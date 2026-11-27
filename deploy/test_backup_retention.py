@@ -15,7 +15,7 @@ SCRIPT = Path(__file__).with_name("backup_retention.py")
 
 
 class BackupRetentionTests(unittest.TestCase):
-    def test_keeps_recent_daily_and_weekly_restore_points(self) -> None:
+    def test_keeps_only_the_latest_three_backups(self) -> None:
         now = datetime(2026, 9, 24, 12, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -30,11 +30,28 @@ class BackupRetentionTests(unittest.TestCase):
                 os.utime(path, (timestamp.timestamp(), timestamp.timestamp()))
             backups = list_backups(directory, include_legacy=False)
             retained = select_retained(backups, now)
-            retained_names = {path.name for path in retained}
-            self.assertEqual(len(retained), 7)
-            self.assertIn("radar-before-abcdef123456-20260924T080000Z.db", retained_names)
-            self.assertIn("radar-before-abcdef123456-20260915T100000Z.db", retained_names)
-            self.assertNotIn("radar-before-abcdef123456-20260815T100000Z.db", retained_names)
+            self.assertEqual(
+                {path.name for path in retained},
+                {
+                    "radar-before-abcdef123456-20260924T100000Z.db",
+                    "radar-before-abcdef123456-20260924T090000Z.db",
+                    "radar-before-abcdef123456-20260924T080000Z.db",
+                },
+            )
+
+    def test_keeps_all_backups_when_there_are_at_most_three(self) -> None:
+        now = datetime(2026, 9, 24, 12, tzinfo=timezone.utc)
+        for count in range(4):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                paths = {
+                    directory / f"radar-before-abcdef123456-20260924T12000{index}Z.db"
+                    for index in range(count)
+                }
+                for path in paths:
+                    path.write_bytes(b"backup")
+                backups = list_backups(directory, include_legacy=False)
+                self.assertEqual(select_retained(backups, now), paths)
 
     def test_preview_and_apply_touch_only_eligible_backups(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

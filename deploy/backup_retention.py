@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Retain bounded local SQLite restore points after a successful deployment."""
+"""Keep only the three most recently modified eligible SQLite backups by default."""
 
 from __future__ import annotations
 
@@ -8,10 +8,11 @@ import os
 import re
 import stat
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 
+KEEP_LATEST = 3
 AUTOMATIC_NAME = re.compile(r"radar-before-[0-9a-f]{12}-\d{8}T\d{6}Z\.db\Z")
 SQUEEZE_ROUTE_AUTOMATIC_NAME = re.compile(
     r"squeeze-route-before-[0-9a-f]{12}-\d{8}T\d{6}Z\.db\Z"
@@ -54,22 +55,7 @@ def list_backups(
 
 
 def select_retained(backups: list[BackupFile], now: datetime) -> set[Path]:
-    retained = {backup.path for backup in backups[:3]}
-    daily_dates: set[date] = set()
-    weekly_dates: set[tuple[int, int]] = set()
-    for backup in backups:
-        age_days = (now.date() - backup.modified_at.date()).days
-        if age_days < 0:
-            retained.add(backup.path)
-        elif age_days < 7 and backup.modified_at.date() not in daily_dates:
-            retained.add(backup.path)
-            daily_dates.add(backup.modified_at.date())
-        elif 7 <= age_days < 35:
-            week = backup.modified_at.isocalendar()[:2]
-            if week not in weekly_dates and len(weekly_dates) < 4:
-                retained.add(backup.path)
-                weekly_dates.add(week)
-    return retained
+    return {backup.path for backup in backups[:KEEP_LATEST]}
 
 
 def main() -> int:
