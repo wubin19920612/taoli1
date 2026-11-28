@@ -77,7 +77,7 @@ class AllowanceAPITests(api_fixture.APIFixture, unittest.TestCase):
     def test_body_validation_rejects_invalid_cap_reason_identity_and_revision(self):
         service = self.start()
         invalid = []
-        for cap in ('1000.00000001', '0', '-1', 'NaN', 'Infinity', 'text', '',
+        for cap in ('1000000.00000001', '0', '-1', 'NaN', 'Infinity', 'text', '',
                     ' 300 ', '3_00', 300, True, None, [], {}, '1e9999999999999999999'):
             invalid.append(registration(cap=cap))
         for reason in ('', ' ', 'x'*201, 'line\nbreak', 'null\0byte', 'delete\x7f',
@@ -201,6 +201,16 @@ class AllowanceFixture(MarginSkewFixture):
 
 
 class AllowanceRiskTests(AllowanceFixture, unittest.TestCase):
+    def test_max_cap_registers_and_covers_native_liability_without_blocking(self):
+        self.grant(cap='1000000')
+        self.assertEqual(self.store.meta(KEY)['items'][0]['cap'], '1000000')
+        self.liabilities[0]['liability'] = '669.44'
+        snapshot = self.snapshot()
+        self.assertEqual(self.classify(snapshot), dict(blocking=[], external=[
+            dict(snapshot['liabilities'][0], allowance_cap='1000000')]))
+        self.reconcile()
+        self.assertTrue(self.engine.can_open(), self.engine.stops.reasons)
+
     def test_exact_cap_and_native_amount_require_no_external_position(self):
         self.grant()
         for amount in ('0.00000001', '274', '300', '300.00000000'):
@@ -291,7 +301,7 @@ class AllowanceRiskTests(AllowanceFixture, unittest.TestCase):
         self.grant()
         valid = self.store.meta(KEY)
         bad_records = []
-        for field, value in (('cap', '1001'), ('cap', 'NaN'), ('cap', '-1'), ('cap', 300),
+        for field, value in (('cap', '1000001'), ('cap', 'NaN'), ('cap', '-1'), ('cap', 300),
                              ('coin', 'usdc'), ('reason', ''), ('registered_at', None)):
             row = dict(valid['items'][0], **{field: value})
             bad_records.append(dict(revision=1, items=[row]))

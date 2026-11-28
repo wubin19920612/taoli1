@@ -4,7 +4,7 @@ import re
 from tools.fill_sim.core import dec
 
 
-EXTERNAL_LIABILITY_CAP_MAX = dec('1000')
+EXTERNAL_LIABILITY_CAP_MAX = dec('1000000')
 ALLOWANCE_KEY = 'external_liability_allowances'
 RECORD_FIELDS = {'exchange_type', 'coin', 'cap', 'reason', 'registered_at'}
 
