@@ -722,7 +722,8 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
                   leg2_multiplier: preset.leg2_multiplier,
                   hours: 1,
                   interval_seconds: 5,
-                  include_current: true
+                  include_current: true,
+                  include_series: false
                 });
                 return [preset.id, { result, error: "" }];
               } catch (caught) {

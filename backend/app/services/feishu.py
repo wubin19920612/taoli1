@@ -179,7 +179,7 @@ class FeishuNotifier:
             template=template,
             prebuilt_text=prebuilt_text,
         )
-        response = await self.client.post(self.config.webhook_url, json=payload)
+        response = await self._post(self.config.webhook_url, "webhook send alert", json=payload)
         self._checked_webhook_payload(response, "send alert")
         kind = "big_spread" if getattr(rule, "id", None) == BIG_SPREAD_RULE_ID else "spread"
         self._schedule_record(payload["content"]["text"], kind=kind, symbol=opportunity.symbol)
@@ -197,7 +197,7 @@ class FeishuNotifier:
             timestamp = str(int(time.time()))
             payload["timestamp"] = timestamp
             payload["sign"] = self._sign(timestamp)
-        response = await self.client.post(self.config.webhook_url, json=payload)
+        response = await self._post(self.config.webhook_url, "webhook send text", json=payload)
         self._checked_webhook_payload(response, "send text")
         if record_mobile:
             self._schedule_record(text)
@@ -218,8 +218,9 @@ class FeishuNotifier:
         self._schedule_record(text, level="urgent")
 
     async def _tenant_access_token(self) -> str:
-        response = await self.client.post(
+        response = await self._post(
             "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+            "get tenant access token",
             json={
                 "app_id": self.config.app_id,
                 "app_secret": self.config.app_secret,
@@ -232,8 +233,9 @@ class FeishuNotifier:
         return token
 
     async def _create_open_platform_text_message(self, token: str, text: str) -> str:
-        response = await self.client.post(
+        response = await self._post(
             "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+            "create text message",
             headers={"Authorization": f"Bearer {token}"},
             json={
                 "receive_id": self.config.alert_chat_id,
@@ -249,11 +251,12 @@ class FeishuNotifier:
         return message_id
 
     async def _send_phone_urgent(self, token: str, message_id: str, user_ids: list[str]) -> None:
-        response = await self.client.patch(
+        response = await self._patch(
             (
                 f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id}/urgent_phone"
                 f"?user_id_type={self.config.phone_user_id_type}"
             ),
+            "send phone urgent",
             headers={"Authorization": f"Bearer {token}"},
             json={"user_id_list": user_ids},
         )
@@ -264,9 +267,44 @@ class FeishuNotifier:
             invalid = ", ".join(str(user_id) for user_id in invalid_user_ids)
             raise RuntimeError(f"Feishu send phone urgent invalid phone user IDs: {invalid}")
 
+    async def _post(self, url: str, action: str, **kwargs) -> httpx.Response:
+        error_type: str | None = None
+        try:
+            return await self.client.post(url, **kwargs)
+        except (httpx.RequestError, httpx.InvalidURL) as exc:
+            error_type = type(exc).__name__
+        raise RuntimeError(f"Feishu {action} request failed: {error_type}") from None
+
+    async def _patch(self, url: str, action: str, **kwargs) -> httpx.Response:
+        error_type: str | None = None
+        try:
+            return await self.client.patch(url, **kwargs)
+        except (httpx.RequestError, httpx.InvalidURL) as exc:
+            error_type = type(exc).__name__
+        raise RuntimeError(f"Feishu {action} request failed: {error_type}") from None
+
+    def _ensure_http_ok(self, response: httpx.Response, prefix: str, action: str) -> None:
+        status_code = getattr(response, "status_code", None)
+        if getattr(response, "is_error", False) or (
+            isinstance(status_code, int) and status_code >= 400
+        ):
+            raise RuntimeError(f"{prefix} {action} failed: HTTP {status_code}") from None
+        error_code: int | None = None
+        failed = False
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            failed = True
+            error_code = exc.response.status_code if exc.response is not None else status_code
+        if failed:
+            raise RuntimeError(f"{prefix} {action} failed: HTTP {error_code}") from None
+
     def _checked_open_platform_payload(self, response: httpx.Response, action: str) -> dict:
-        response.raise_for_status()
-        payload = response.json()
+        self._ensure_http_ok(response, "Feishu", action)
+        try:
+            payload = response.json()
+        except (TypeError, ValueError):
+            raise RuntimeError(f"Feishu {action} response is not valid JSON") from None
         if not isinstance(payload, dict):
             raise RuntimeError(f"Feishu {action} response must be a JSON object")
         code = payload.get("code")
@@ -281,11 +319,11 @@ class FeishuNotifier:
         return payload
 
     def _checked_webhook_payload(self, response: httpx.Response, action: str) -> dict:
-        response.raise_for_status()
+        self._ensure_http_ok(response, "Feishu webhook", action)
         try:
             payload = response.json()
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(f"Feishu webhook {action} response is not valid JSON") from exc
+        except (TypeError, ValueError):
+            raise RuntimeError(f"Feishu webhook {action} response is not valid JSON") from None
         if not isinstance(payload, dict):
             raise RuntimeError(f"Feishu webhook {action} response must be a JSON object")
 

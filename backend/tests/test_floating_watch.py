@@ -131,4 +131,162 @@ def test_index_component_notification_switch_requires_password_and_persists() ->
         assert client.get(path, headers=headers).json() == {"enabled": False}
 
 
+def test_pair_spread_query_route_supports_lightweight_floating_watch_and_legacy_stubs() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.pair_spread import (
+        PairSpreadCurrentLeg,
+        PairSpreadLegQuery,
+        PairSpreadPriceField,
+        PairSpreadQueryResult,
+        PairSpreadValueStats,
+    )
+    from app.services.pair_spread_query import (
+        _REALTIME_PAIR_FUNDING_CACHE,
+        _REALTIME_PAIR_OPEN_INTEREST_CACHE,
+        _REALTIME_PAIR_SPREAD_CACHE,
+        PairSpreadQueryService,
+    )
+
+    _REALTIME_PAIR_SPREAD_CACHE.clear()
+    _REALTIME_PAIR_FUNDING_CACHE.clear()
+    _REALTIME_PAIR_OPEN_INTEREST_CACHE.clear()
+
+    base = datetime(2026, 7, 10, 8, 0, tzinfo=UTC)
+
+    class OfflineRealtimeService(PairSpreadQueryService):
+        right_price = 101.0
+
+        async def _fetch_current_leg(self, exchange: str, symbol: str, market_type=None):
+            price = 100.0 if exchange == "binance" else self.right_price
+            return PairSpreadCurrentLeg(
+                exchange=exchange,
+                symbol=symbol,
+                raw_symbol=symbol,
+                price=price,
+                price_field=PairSpreadPriceField.MID_PRICE,
+                bid_price=price - 0.05,
+                ask_price=price + 0.05,
+                mid_price=price,
+                funding_rate_pct=0.01,
+                open_interest_usdt=10_000.0,
+                timestamp=base,
+            )
+
+    app = create_app(
+        settings=Settings(
+            dashboard_totp_secret=TEST_TOTP_SECRET,
+            dashboard_password="secret",
+            database_url="sqlite:///:memory:",
+        )
+    )
+    app.state.pair_spread_query_service_factory = OfflineRealtimeService
+    headers = session_headers("secret")
+
+    try:
+        with TestClient(app) as client:
+            first_4h = client.get(
+                "/api/pair-spread/query",
+                headers=headers,
+                params={
+                    "leg1_exchange": "binance",
+                    "leg1_symbol": "BTCUSDT",
+                    "leg2_exchange": "okx",
+                    "leg2_symbol": "BTCUSDT",
+                    "hours": 4,
+                    "interval_seconds": 5,
+                    "end_at": base.isoformat(),
+                },
+            )
+            assert first_4h.status_code == 200
+            assert len(first_4h.json()["points"]) == 1
+
+            OfflineRealtimeService.right_price = 103.0
+            floating_1h = client.get(
+                "/api/pair-spread/query",
+                headers=headers,
+                params={
+                    "leg1_exchange": "binance",
+                    "leg1_symbol": "BTCUSDT",
+                    "leg2_exchange": "okx",
+                    "leg2_symbol": "BTCUSDT",
+                    "hours": 1,
+                    "interval_seconds": 5,
+                    "include_current": "true",
+                    "include_series": "false",
+                    "end_at": (base + timedelta(hours=3, minutes=30)).isoformat(),
+                },
+            )
+            assert floating_1h.status_code == 200
+            floating_payload = floating_1h.json()
+            assert floating_payload["points"] == []
+            assert floating_payload["open_interest"] == []
+            assert floating_payload["realtime_funding"] == []
+            assert floating_payload["funding_history"] == []
+            assert floating_payload["point_count"] == 1
+            assert floating_payload["current"]["spread_abs"] == pytest.approx(3.0)
+
+            resumed_4h = client.get(
+                "/api/pair-spread/query",
+                headers=headers,
+                params={
+                    "leg1_exchange": "binance",
+                    "leg1_symbol": "BTCUSDT",
+                    "leg2_exchange": "okx",
+                    "leg2_symbol": "BTCUSDT",
+                    "hours": 4,
+                    "interval_seconds": 5,
+                    "end_at": (base + timedelta(hours=3, minutes=30)).isoformat(),
+                },
+            )
+            assert resumed_4h.status_code == 200
+            assert len(resumed_4h.json()["points"]) == 2
+
+            # Verify legacy fake service.query stubs without include_series remain compatible.
+            class LegacyStubService:
+                async def query(
+                    self,
+                    leg1: PairSpreadLegQuery,
+                    leg2: PairSpreadLegQuery,
+                    *,
+                    hours: int,
+                    interval_minutes: int = 1,
+                    interval_seconds: int | None = None,
+                    leg2_multiplier: float = 1.0,
+                    now: datetime | None = None,
+                    include_current: bool = True,
+                ) -> PairSpreadQueryResult:
+                    return PairSpreadQueryResult(
+                        leg1=leg1,
+                        leg2=leg2,
+                        hours=hours,
+                        interval_minutes=interval_minutes,
+                        interval_seconds=interval_seconds or 60,
+                        leg2_multiplier=leg2_multiplier,
+                        observed_at=now or base,
+                        point_count=0,
+                        spread_abs=PairSpreadValueStats(),
+                        spread_pct=PairSpreadValueStats(),
+                        points=[],
+                    )
+
+            app.state.pair_spread_query_service_factory = LegacyStubService
+            legacy_ok = client.get(
+                "/api/pair-spread/query",
+                headers=headers,
+                params={
+                    "leg1_exchange": "binance",
+                    "leg1_symbol": "BTCUSDT",
+                    "leg2_exchange": "okx",
+                    "leg2_symbol": "BTCUSDT",
+                    "hours": 1,
+                },
+            )
+            assert legacy_ok.status_code == 200
+    finally:
+        _REALTIME_PAIR_SPREAD_CACHE.clear()
+        _REALTIME_PAIR_FUNDING_CACHE.clear()
+        _REALTIME_PAIR_OPEN_INTEREST_CACHE.clear()
+
+
 pytestmark = pytest.mark.usefixtures("legacy_auth_sessions")

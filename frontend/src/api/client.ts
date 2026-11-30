@@ -764,6 +764,7 @@ export async function queryPairSpread(query: {
   leg2_multiplier?: number;
   end_at?: string;
   include_current?: boolean;
+  include_series?: boolean;
 }): Promise<PairSpreadQueryResult> {
   const url = buildUrl("/pair-spread/query", query);
   return sessionFetch(url).then(async (response) => {

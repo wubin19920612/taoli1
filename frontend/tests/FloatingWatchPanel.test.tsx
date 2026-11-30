@@ -456,6 +456,13 @@ describe("FloatingWatchPanel", () => {
 
     await userEvent.click(within(panel).getByText("交易对 1"));
     expect(await within(panel).findByText("+1.800%")).not.toBeNull();
+    const pairQueryCall = vi.mocked(fetch).mock.calls.find(([input]) => String(input).includes("/pair-spread/query"));
+    expect(pairQueryCall).toBeTruthy();
+    const pairQueryUrl = new URL(String(pairQueryCall?.[0]), window.location.origin);
+    expect(pairQueryUrl.searchParams.get("hours")).toBe("1");
+    expect(pairQueryUrl.searchParams.get("interval_seconds")).toBe("5");
+    expect(pairQueryUrl.searchParams.get("include_current")).toBe("true");
+    expect(pairQueryUrl.searchParams.get("include_series")).toBe("false");
     await userEvent.click(within(panel).getByText("BTC / BTC"));
     expect(new URLSearchParams(window.location.search).get("page")).toBe("pair-monitor");
     expect(new URLSearchParams(window.location.search).get("leg1_exchange")).toBe("binance");

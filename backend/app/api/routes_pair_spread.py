@@ -561,6 +561,7 @@ async def query_pair_spread(
     leg2_multiplier: float = Query(default=1.0, gt=0),
     end_at: datetime | None = Query(default=None),
     include_current: bool = Query(default=True),
+    include_series: bool = Query(default=True),
 ) -> PairSpreadQueryResult:
     if interval_seconds is None and interval_minutes not in PAIR_SPREAD_INTERVAL_OPTIONS:
         allowed = ", ".join(str(value) for value in PAIR_SPREAD_INTERVAL_OPTIONS)
@@ -596,6 +597,12 @@ async def query_pair_spread(
     factory = getattr(request.app.state, "pair_spread_query_service_factory", None) or PairSpreadQueryService
     service = factory()
     try:
+        scales_alias_prices = (
+            leg1_alias.price_multiplier != 1.0 or leg2_alias.price_multiplier != 1.0
+        )
+        query_kwargs: dict[str, bool] = {}
+        if not include_series and not scales_alias_prices:
+            query_kwargs["include_series"] = False
         result = await service.query(
             leg1,
             leg2,
@@ -605,12 +612,24 @@ async def query_pair_spread(
             leg2_multiplier=leg2_multiplier,
             now=end_at,
             include_current=include_current,
+            **query_kwargs,
         )
-        return apply_pair_spread_symbol_aliases(
+        aliased = apply_pair_spread_symbol_aliases(
             result,
             leg1_alias=leg1_alias,
             leg2_alias=leg2_alias,
         )
+        if not include_series and scales_alias_prices:
+            return aliased.model_copy(
+                update={
+                    "points": [],
+                    "open_interest": [],
+                    "realtime_funding": [],
+                    "funding_history": [],
+                    "hourly_volume": [],
+                }
+            )
+        return aliased
     except PairSpreadQueryError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     finally:

@@ -174,6 +174,108 @@ def test_pair_open_interest_change_points_calculate_leg_and_net_deltas() -> None
     assert points[1].net_change_usdt == pytest.approx(-20)
 
 
+def test_pair_open_interest_incremental_updates_trim_and_out_of_order_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pair_spread_query_module, "PAIR_SPREAD_REALTIME_MAX_POINTS", 3)
+    rebuild_calls = 0
+    original_rebuild = pair_spread_query_module._rebuild_open_interest_changes
+
+    def counting_rebuild(items: list[PairSpreadOpenInterestPoint]) -> None:
+        nonlocal rebuild_calls
+        rebuild_calls += 1
+        original_rebuild(items)
+
+    monkeypatch.setattr(pair_spread_query_module, "_rebuild_open_interest_changes", counting_rebuild)
+    base = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
+    points: list[PairSpreadOpenInterestPoint] = []
+
+    _append_realtime_open_interest_point(
+        points,
+        PairSpreadOpenInterestPoint(
+            bucket_at=base,
+            leg1_open_interest_usdt=100,
+            leg2_open_interest_usdt=200,
+        ),
+    )
+    first_ref = points[0]
+    _append_realtime_open_interest_point(
+        points,
+        PairSpreadOpenInterestPoint(
+            bucket_at=base + timedelta(seconds=5),
+            leg1_open_interest_usdt=120,
+            leg2_open_interest_usdt=210,
+        ),
+    )
+    assert points[0] is first_ref
+    assert points[1].leg1_change_usdt == pytest.approx(20)
+    assert points[1].leg2_change_usdt == pytest.approx(10)
+    assert points[1].net_change_usdt == pytest.approx(-10)
+
+    # Same-bucket replacement only updates tail without copying earlier items.
+    _append_realtime_open_interest_point(
+        points,
+        PairSpreadOpenInterestPoint(
+            bucket_at=base + timedelta(seconds=5),
+            leg1_open_interest_usdt=125,
+            leg2_open_interest_usdt=230,
+        ),
+    )
+    assert points[0] is first_ref
+    assert len(points) == 2
+    assert points[1].leg1_change_usdt == pytest.approx(25)
+    assert points[1].leg2_change_usdt == pytest.approx(30)
+    assert points[1].net_change_usdt == pytest.approx(5)
+
+    _append_realtime_open_interest_point(
+        points,
+        PairSpreadOpenInterestPoint(
+            bucket_at=base + timedelta(seconds=10),
+            leg1_open_interest_usdt=140,
+            leg2_open_interest_usdt=225,
+        ),
+    )
+    third_ref = points[2]
+
+    # Appending 4th point triggers MAX_POINTS=3 head trim: new head resets deltas to None,
+    # middle point keeps exact object identity, and new tail computes delta from middle point.
+    _append_realtime_open_interest_point(
+        points,
+        PairSpreadOpenInterestPoint(
+            bucket_at=base + timedelta(seconds=15),
+            leg1_open_interest_usdt=150,
+            leg2_open_interest_usdt=255,
+        ),
+    )
+    assert rebuild_calls == 0
+    assert [point.bucket_at for point in points] == [
+        base + timedelta(seconds=5),
+        base + timedelta(seconds=10),
+        base + timedelta(seconds=15),
+    ]
+    assert points[0].leg1_change_usdt is None
+    assert points[0].leg2_change_usdt is None
+    assert points[0].net_change_usdt is None
+    assert points[1] is third_ref
+    assert points[2].leg1_change_usdt == pytest.approx(10)
+    assert points[2].leg2_change_usdt == pytest.approx(30)
+    assert points[2].net_change_usdt == pytest.approx(20)
+
+    # Non-monotonic out-of-order point falls back to full rebuild.
+    _append_realtime_open_interest_point(
+        points,
+        PairSpreadOpenInterestPoint(
+            bucket_at=base + timedelta(seconds=12),
+            leg1_open_interest_usdt=160,
+            leg2_open_interest_usdt=245,
+        ),
+    )
+    assert rebuild_calls == 1
+    assert points[-1].leg1_change_usdt == pytest.approx(10)
+    assert points[-1].leg2_change_usdt == pytest.approx(-10)
+    assert points[-1].net_change_usdt == pytest.approx(-20)
+
+
 def test_pair_open_interest_history_points_keep_per_leg_sources() -> None:
     start = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
     points = build_pair_open_interest_points(
@@ -870,21 +972,182 @@ async def test_historical_window_keeps_newer_realtime_samples_in_cache(
     monkeypatch.setattr(service, "_fetch_current_leg", AsyncMock(side_effect=[
         current_leg(exchange, "BTCUSDT", 100).model_copy(update={
             "mid_price": None, "funding_rate_pct": None,
-        }) for exchange in ("binance", "okx", "binance", "okx")
+        }) for exchange in ("binance", "okx", "binance", "okx", "binance", "okx")
     ]))
     try:
         historical = await service.query(*legs, hours=1, interval_seconds=5, now=historical_end)
         assert [point.bucket_at for point in historical.points] == timestamps[1:3]
         assert historical.actual_samples == 2
-        assert [point.bucket_at for point in _REALTIME_PAIR_SPREAD_CACHE[key]] == timestamps[1:]
+        assert [point.bucket_at for point in _REALTIME_PAIR_SPREAD_CACHE[key]] == timestamps
 
         realtime = await service.query(*legs, hours=1, interval_seconds=5)
         assert [point.bucket_at for point in realtime.points] == timestamps[2:]
         assert realtime.actual_samples == 3
-        assert [point.bucket_at for point in _REALTIME_PAIR_SPREAD_CACHE[key]] == timestamps[2:]
+        assert [point.bucket_at for point in _REALTIME_PAIR_SPREAD_CACHE[key]] == timestamps
+
+        wider = await service.query(*legs, hours=3, interval_seconds=5)
+        assert [point.bucket_at for point in wider.points] == timestamps
     finally:
         await service.aclose()
         _REALTIME_PAIR_SPREAD_CACHE.clear()
+
+
+@pytest.mark.asyncio
+async def test_short_window_lightweight_floating_watch_preserves_4h_realtime_caches_and_appends_sample() -> None:
+    _REALTIME_PAIR_SPREAD_CACHE.clear()
+    _REALTIME_PAIR_FUNDING_CACHE.clear()
+    _REALTIME_PAIR_OPEN_INTEREST_CACHE.clear()
+
+    class FakePairSpreadService(PairSpreadQueryService):
+        async def _fetch_current_leg(
+            self,
+            exchange: str,
+            symbol: str,
+            market_type: MarketType = MarketType.FUTURE,
+        ):
+            is_left = exchange == "binance"
+            price = 100.0 if is_left else self.right_price
+            funding = 0.01 if is_left else self.right_funding
+            oi = self.left_oi if is_left else self.right_oi
+            return current_leg(exchange, symbol, price, market_type).model_copy(
+                update={
+                    "funding_rate_pct": funding,
+                    "open_interest_usdt": oi,
+                }
+            )
+
+    legs = (
+        PairSpreadLegQuery(exchange="binance", symbol="btc"),
+        PairSpreadLegQuery(exchange="okx", symbol="btc"),
+    )
+    base = datetime(2026, 7, 10, 8, 30, 0, tzinfo=UTC)
+    t0 = base
+    t1 = base + timedelta(hours=1, minutes=30)
+    t2 = base + timedelta(hours=3)
+    t3 = base + timedelta(hours=3, minutes=30)
+    t4 = t3 + timedelta(seconds=5)
+
+    service = FakePairSpreadService()
+    try:
+        for ts, right_price, right_funding, left_oi, right_oi in (
+            (t0, 101.0, 0.02, 1_000.0, 2_000.0),
+            (t1, 102.0, 0.03, 1_050.0, 2_100.0),
+            (t2, 103.0, 0.04, 1_100.0, 2_150.0),
+        ):
+            service.right_price = right_price
+            service.right_funding = right_funding
+            service.left_oi = left_oi
+            service.right_oi = right_oi
+            initial_4h = await service.query(*legs, hours=4, interval_seconds=5, now=ts)
+
+        assert [point.bucket_at for point in initial_4h.points] == [t0, t1, t2]
+
+        # Floating watch refreshes 1h window with include_series=False.
+        service.right_price = 104.0
+        service.right_funding = 0.05
+        service.left_oi = 1_160.0
+        service.right_oi = 2_250.0
+        floating_1h = await service.query(
+            *legs,
+            hours=1,
+            interval_seconds=5,
+            now=t3,
+            include_series=False,
+        )
+        assert floating_1h.points == []
+        assert floating_1h.open_interest == []
+        assert floating_1h.realtime_funding == []
+        assert floating_1h.funding_history == []
+        assert floating_1h.point_count == 2
+        assert floating_1h.spread_abs.current == pytest.approx(4.0)
+        assert floating_1h.current is not None
+        assert floating_1h.current.spread_abs == pytest.approx(4.0)
+
+        # Monitor page queries 4h again: 1h~4h history AND floating watch sample must all be intact.
+        service.right_price = 105.0
+        service.right_funding = 0.06
+        service.left_oi = 1_200.0
+        service.right_oi = 2_300.0
+        resumed_4h = await service.query(*legs, hours=4, interval_seconds=5, now=t4)
+
+        assert [point.bucket_at for point in resumed_4h.points] == [t0, t1, t2, t3, t4]
+        assert [point.spread_abs for point in resumed_4h.points] == pytest.approx([1, 2, 3, 4, 5])
+        assert [point.bucket_at for point in resumed_4h.realtime_funding] == [t0, t1, t2, t3, t4]
+        assert [point.bucket_at for point in resumed_4h.open_interest] == [t0, t1, t2, t3, t4]
+        assert resumed_4h.open_interest[0].leg1_change_usdt is None
+        assert resumed_4h.open_interest[3].leg1_change_usdt == pytest.approx(60.0)
+        assert resumed_4h.open_interest[3].leg2_change_usdt == pytest.approx(100.0)
+        assert resumed_4h.open_interest[4].leg1_change_usdt == pytest.approx(40.0)
+        assert resumed_4h.open_interest[4].leg2_change_usdt == pytest.approx(50.0)
+    finally:
+        await service.aclose()
+        _REALTIME_PAIR_SPREAD_CACHE.clear()
+        _REALTIME_PAIR_FUNDING_CACHE.clear()
+        _REALTIME_PAIR_OPEN_INTEREST_CACHE.clear()
+
+
+@pytest.mark.asyncio
+async def test_symbol_spread_short_window_preserves_4h_realtime_cache() -> None:
+    _REALTIME_SYMBOL_SPREAD_CACHE.clear()
+
+    class FakePairSpreadService(PairSpreadQueryService):
+        async def _fetch_current_leg(
+            self,
+            exchange: str,
+            symbol: str,
+            market_type: MarketType = MarketType.FUTURE,
+        ):
+            price = 100.0 if exchange == "binance" else self.okx_price
+            return current_leg(exchange, symbol, price, market_type)
+
+    base = datetime(2026, 7, 10, 8, 30, 0, tzinfo=UTC)
+    t0 = base
+    t1 = base + timedelta(hours=3)
+    t2 = base + timedelta(hours=3, minutes=30)
+
+    service = FakePairSpreadService()
+    try:
+        service.okx_price = 101.0
+        await service.query_symbol_spreads(
+            "btc",
+            base_exchange="binance",
+            exchanges=["binance", "okx"],
+            hours=4,
+            interval_seconds=5,
+            now=t0,
+        )
+        service.okx_price = 102.0
+        await service.query_symbol_spreads(
+            "btc",
+            base_exchange="binance",
+            exchanges=["binance", "okx"],
+            hours=4,
+            interval_seconds=5,
+            now=t1,
+        )
+        service.okx_price = 103.0
+        short_window = await service.query_symbol_spreads(
+            "btc",
+            base_exchange="binance",
+            exchanges=["binance", "okx"],
+            hours=1,
+            interval_seconds=5,
+            now=t2,
+        )
+        assert [point.bucket_at for point in short_window.series[0].points] == [t1, t2]
+
+        resumed_4h = await service.query_symbol_spreads(
+            "btc",
+            base_exchange="binance",
+            exchanges=["binance", "okx"],
+            hours=4,
+            interval_seconds=5,
+            now=t2,
+        )
+        assert [point.bucket_at for point in resumed_4h.series[0].points] == [t0, t1, t2]
+    finally:
+        await service.aclose()
+        _REALTIME_SYMBOL_SPREAD_CACHE.clear()
 
 
 @pytest.mark.asyncio

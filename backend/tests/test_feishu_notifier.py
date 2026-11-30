@@ -661,3 +661,62 @@ async def test_send_phone_urgent_alert_raises_on_invalid_phone_user_ids() -> Non
 
     with pytest.raises(RuntimeError, match="invalid phone user IDs.*ou_bad_user"):
         await notifier.send_phone_urgent_text("BTCUSDT reached 110000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [404, 500])
+async def test_webhook_http_status_error_redacts_secret_url_and_severs_cause(status_code: int) -> None:
+    import httpx
+
+    secret_token = "hook-secret-path-9f8e7d6c"
+    webhook_url = f"https://open.feishu.cn/open-apis/bot/v2/hook/{secret_token}"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, text=f"upstream failed for {webhook_url}", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        notifier = FeishuNotifier(FeishuConfig(webhook_url=webhook_url), client=client)
+        with pytest.raises(RuntimeError, match=f"Feishu webhook send text failed: HTTP {status_code}") as exc_info:
+            await notifier.send_text("hello")
+
+    err = exc_info.value
+    assert secret_token not in str(err)
+    assert webhook_url not in str(err)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert err.__suppress_context__ is True
+
+
+@pytest.mark.asyncio
+async def test_webhook_connect_error_and_invalid_json_redact_secret_url() -> None:
+    import httpx
+
+    secret_token = "hook-secret-connect-1a2b3c4d"
+    webhook_url = f"https://open.feishu.cn/open-apis/bot/v2/hook/{secret_token}"
+
+    def connect_fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"Failed to connect to {request.url}", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(connect_fail)) as client:
+        notifier = FeishuNotifier(FeishuConfig(webhook_url=webhook_url), client=client)
+        with pytest.raises(RuntimeError, match="Feishu webhook send alert request failed: ConnectError") as exc_info:
+            await notifier.send_alert(AlertRule(name="FF spread"), make_opportunity())
+
+    err = exc_info.value
+    assert secret_token not in str(err)
+    assert webhook_url not in str(err)
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert err.__suppress_context__ is True
+
+    def invalid_json(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=f"not-json {secret_token}", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(invalid_json)) as client:
+        notifier = FeishuNotifier(FeishuConfig(webhook_url=webhook_url), client=client)
+        with pytest.raises(RuntimeError, match="Feishu webhook send text response is not valid JSON") as json_exc:
+            await notifier.send_text("hello")
+
+    assert secret_token not in str(json_exc.value)
+    assert json_exc.value.__cause__ is None
+    assert json_exc.value.__suppress_context__ is True

@@ -684,34 +684,41 @@ def _append_realtime_funding_point(
     return points
 
 
+def _with_open_interest_changes(
+    point: PairSpreadOpenInterestPoint,
+    previous: PairSpreadOpenInterestPoint | None,
+) -> PairSpreadOpenInterestPoint:
+    leg1_change = (
+        point.leg1_open_interest_usdt - previous.leg1_open_interest_usdt
+        if previous is not None
+        and point.leg1_open_interest_usdt is not None
+        and previous.leg1_open_interest_usdt is not None
+        else None
+    )
+    leg2_change = (
+        point.leg2_open_interest_usdt - previous.leg2_open_interest_usdt
+        if previous is not None
+        and point.leg2_open_interest_usdt is not None
+        and previous.leg2_open_interest_usdt is not None
+        else None
+    )
+    return point.model_copy(
+        update={
+            "leg1_change_usdt": leg1_change,
+            "leg2_change_usdt": leg2_change,
+            "net_change_usdt": (
+                leg2_change - leg1_change
+                if leg1_change is not None and leg2_change is not None
+                else None
+            ),
+        }
+    )
+
+
 def _rebuild_open_interest_changes(points: list[PairSpreadOpenInterestPoint]) -> None:
     previous: PairSpreadOpenInterestPoint | None = None
     for index, point in enumerate(points):
-        leg1_change = (
-            point.leg1_open_interest_usdt - previous.leg1_open_interest_usdt
-            if previous is not None
-            and point.leg1_open_interest_usdt is not None
-            and previous.leg1_open_interest_usdt is not None
-            else None
-        )
-        leg2_change = (
-            point.leg2_open_interest_usdt - previous.leg2_open_interest_usdt
-            if previous is not None
-            and point.leg2_open_interest_usdt is not None
-            and previous.leg2_open_interest_usdt is not None
-            else None
-        )
-        points[index] = point.model_copy(
-            update={
-                "leg1_change_usdt": leg1_change,
-                "leg2_change_usdt": leg2_change,
-                "net_change_usdt": (
-                    leg2_change - leg1_change
-                    if leg1_change is not None and leg2_change is not None
-                    else None
-                ),
-            }
-        )
+        points[index] = _with_open_interest_changes(point, previous)
         previous = points[index]
 
 
@@ -719,13 +726,35 @@ def _append_realtime_open_interest_point(
     points: list[PairSpreadOpenInterestPoint],
     point: PairSpreadOpenInterestPoint,
 ) -> list[PairSpreadOpenInterestPoint]:
-    if points and points[-1].bucket_at == point.bucket_at:
-        points[-1] = point
-    else:
+    if not points:
+        is_monotonic_tail = True
         points.append(point)
-    if len(points) > PAIR_SPREAD_REALTIME_MAX_POINTS:
-        del points[:-PAIR_SPREAD_REALTIME_MAX_POINTS]
-    _rebuild_open_interest_changes(points)
+    elif points[-1].bucket_at == point.bucket_at:
+        is_monotonic_tail = len(points) < 2 or points[-2].bucket_at < point.bucket_at
+        points[-1] = point
+    elif points[-1].bucket_at < point.bucket_at:
+        is_monotonic_tail = len(points) < 2 or points[-2].bucket_at < points[-1].bucket_at
+        points.append(point)
+    else:
+        is_monotonic_tail = False
+        points.append(point)
+
+    trimmed_head = len(points) > PAIR_SPREAD_REALTIME_MAX_POINTS
+    if trimmed_head:
+        if PAIR_SPREAD_REALTIME_MAX_POINTS <= 0:
+            del points[:]
+        else:
+            del points[:-PAIR_SPREAD_REALTIME_MAX_POINTS]
+
+    if is_monotonic_tail:
+        if points:
+            if trimmed_head:
+                points[0] = _with_open_interest_changes(points[0], None)
+            if not trimmed_head or len(points) > 1:
+                previous = points[-2] if len(points) >= 2 else None
+                points[-1] = _with_open_interest_changes(points[-1], previous)
+    else:
+        _rebuild_open_interest_changes(points)
     return points
 
 
@@ -758,6 +787,7 @@ def _realtime_open_interest_points_from_current(
         return []
     if current.leg1.open_interest_usdt is None and current.leg2.open_interest_usdt is None:
         return []
+    observed_utc = _as_utc(observed_at)
     cached_open_interest = _cached_realtime_series(
         _REALTIME_PAIR_OPEN_INTEREST_CACHE, cache_key, [], warnings,
     )
@@ -765,13 +795,16 @@ def _realtime_open_interest_points_from_current(
         cached_open_interest,
         _open_interest_point_from_current(
             current,
-            _floor_interval(observed_at, interval_seconds),
+            _floor_interval(observed_utc, interval_seconds),
         ),
     )
-    cutoff = observed_at - timedelta(hours=hours)
-    points = [point for point in cached_open_interest if point.bucket_at >= cutoff]
-    _REALTIME_PAIR_OPEN_INTEREST_CACHE[cache_key] = points
-    return points
+    _REALTIME_PAIR_OPEN_INTEREST_CACHE[cache_key] = cached_open_interest
+    cutoff = observed_utc - timedelta(hours=hours)
+    return [
+        point
+        for point in cached_open_interest
+        if cutoff <= point.bucket_at <= observed_utc
+    ]
 
 
 def _realtime_funding_points_from_current(
@@ -785,19 +818,23 @@ def _realtime_funding_points_from_current(
 ) -> list[PairSpreadRealtimeFundingPoint]:
     if current is None:
         return []
+    observed_utc = _as_utc(observed_at)
     cached_funding = _cached_realtime_series(
         _REALTIME_PAIR_FUNDING_CACHE, cache_key, [], warnings,
     )
     current_funding_point = _realtime_funding_point(
         current,
-        _floor_interval(observed_at, interval_seconds),
+        _floor_interval(observed_utc, interval_seconds),
     )
     if current_funding_point is not None:
         _append_realtime_funding_point(cached_funding, current_funding_point)
-    cutoff = observed_at - timedelta(hours=hours)
-    points = [point for point in cached_funding if point.bucket_at >= cutoff]
-    _REALTIME_PAIR_FUNDING_CACHE[cache_key] = points
-    return points
+    _REALTIME_PAIR_FUNDING_CACHE[cache_key] = cached_funding
+    cutoff = observed_utc - timedelta(hours=hours)
+    return [
+        point
+        for point in cached_funding
+        if cutoff <= point.bucket_at <= observed_utc
+    ]
 
 
 def _hyperliquid_history_limit_warning(
@@ -1242,6 +1279,7 @@ class PairSpreadQueryService:
         leg2_multiplier: float = 1.0,
         now: datetime | None = None,
         include_current: bool = True,
+        include_series: bool = True,
     ) -> PairSpreadQueryResult:
         if leg2_multiplier <= 0:
             raise PairSpreadQueryError("leg2_multiplier must be positive")
@@ -1269,6 +1307,7 @@ class PairSpreadQueryService:
                 interval_seconds=resolved_interval_seconds,
                 leg2_multiplier=leg2_multiplier,
                 now=now,
+                include_series=include_series,
             )
         interval_minutes = _interval_minutes_from_seconds(resolved_interval_seconds)
         observed_at = now or utc_now()
@@ -1419,14 +1458,22 @@ class PairSpreadQueryService:
             spread_abs=_stats([point.spread_abs for point in points]),
             spread_pct=_stats([point.spread_pct for point in points]),
             current=current,
-            points=points,
-            hourly_volume=build_pair_hourly_volume_points(leg1_klines, leg2_klines),
-            open_interest=open_interest,
+            points=points if include_series else [],
+            hourly_volume=(
+                build_pair_hourly_volume_points(leg1_klines, leg2_klines)
+                if include_series
+                else []
+            ),
+            open_interest=open_interest if include_series else [],
             open_interest_source=open_interest_sources[0],
             open_interest_leg1_source=open_interest_sources[1],
             open_interest_leg2_source=open_interest_sources[2],
-            funding_history=sorted(funding1 + funding2, key=lambda item: item.funding_time),
-            realtime_funding=realtime_funding,
+            funding_history=(
+                sorted(funding1 + funding2, key=lambda item: item.funding_time)
+                if include_series
+                else []
+            ),
+            realtime_funding=realtime_funding if include_series else [],
             warnings=warnings,
         )
 
@@ -1739,7 +1786,8 @@ class PairSpreadQueryService:
         cached_by_exchange = _cached_realtime_series(
             _REALTIME_SYMBOL_SPREAD_CACHE, cache_key, {}, warnings,
         )
-        cutoff = observed_at - timedelta(hours=hours)
+        observed_utc = _as_utc(observed_at)
+        cutoff = observed_utc - timedelta(hours=hours)
         series: list[SymbolSpreadSeries] = []
         for exchange in result_exchanges:
             if exchange == effective_base_exchange:
@@ -1747,9 +1795,11 @@ class PairSpreadQueryService:
             current_point = _symbol_current_spread_point(base_leg, current_by_exchange[exchange], bucket_at)
             cached_points = cached_by_exchange.setdefault(exchange, [])
             _append_symbol_spread_point(cached_points, current_point)
-            points = [point for point in cached_points if point.bucket_at >= cutoff]
-            if len(points) != len(cached_points):
-                cached_by_exchange[exchange] = points
+            points = [
+                point
+                for point in cached_points
+                if cutoff <= point.bucket_at <= observed_utc
+            ]
             series.append(
                 _symbol_spread_series(
                     exchange=exchange,
@@ -1797,8 +1847,10 @@ class PairSpreadQueryService:
         interval_seconds: int,
         leg2_multiplier: float,
         now: datetime | None = None,
+        include_series: bool = True,
     ) -> PairSpreadQueryResult:
         observed_at = now or utc_now()
+        observed_utc = _as_utc(observed_at)
         warnings: list[str] = []
         current_leg1, current_leg2 = await asyncio.gather(
             self._fetch_current_with_warning(leg1, warnings),
@@ -1817,7 +1869,7 @@ class PairSpreadQueryService:
             suffix = f": {_warnings_text(warnings)}" if warnings else ""
             raise PairSpreadQueryError(f"没有拿到可用于实时采样的当前价格{suffix}")
 
-        bucket_at = _floor_interval(observed_at, interval_seconds)
+        bucket_at = _floor_interval(observed_utc, interval_seconds)
         cache_key = _realtime_cache_key(
             leg1,
             leg2,
@@ -1844,11 +1896,14 @@ class PairSpreadQueryService:
             )
         else:
             _append_unique(warnings, "盘口中间价不完整，本次快照未写入实时价差曲线。")
-        cutoff = observed_at - timedelta(hours=hours)
-        cached_points = [point for point in cached_points if point.bucket_at >= cutoff]
         _REALTIME_PAIR_SPREAD_CACHE[cache_key] = cached_points
-        # Historical window bounds must not discard samples needed by live queries.
-        points = [point for point in cached_points if point.bucket_at <= observed_at]
+        cutoff = observed_utc - timedelta(hours=hours)
+        # Window bounds must not discard older or newer samples needed by other queries.
+        points = [
+            point
+            for point in cached_points
+            if cutoff <= point.bucket_at <= observed_utc
+        ]
 
         realtime_funding = _realtime_funding_points_from_current(
             cache_key,
@@ -1892,8 +1947,8 @@ class PairSpreadQueryService:
             spread_abs=_stats([point.spread_abs for point in points]),
             spread_pct=_stats([point.spread_pct for point in points]),
             current=current,
-            points=points,
-            open_interest=open_interest,
+            points=points if include_series else [],
+            open_interest=open_interest if include_series else [],
             open_interest_source=_combine_open_interest_sources(
                 open_interest_leg1_source,
                 open_interest_leg2_source,
@@ -1901,7 +1956,7 @@ class PairSpreadQueryService:
             open_interest_leg1_source=open_interest_leg1_source,
             open_interest_leg2_source=open_interest_leg2_source,
             funding_history=[],
-            realtime_funding=realtime_funding,
+            realtime_funding=realtime_funding if include_series else [],
             warnings=warnings,
         )
 
