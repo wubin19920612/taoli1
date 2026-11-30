@@ -422,6 +422,7 @@ class TradeAvailabilityService:
     async def aclose(self) -> None:
         if self._owns_client and not self._client.is_closed:
             await self._client.aclose()
+        # Shared adapters may already be closed by MarketCollector.close() during shutdown.
         for adapter in self.adapters.values():
             client = getattr(adapter, "client", None)
             if client is not None and not client.is_closed:

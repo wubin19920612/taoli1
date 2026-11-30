@@ -22,7 +22,14 @@ export default defineConfig(({ mode }) => {
     }
   },
   build: {
-    chunkSizeWarningLimit: 1200
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          charts: ["lightweight-charts"]
+        }
+      }
+    }
   },
   test: {
     environment: "jsdom",

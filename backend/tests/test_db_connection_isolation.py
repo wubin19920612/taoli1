@@ -102,4 +102,142 @@ async def test_attempts_rollback_preserves_uncommitted_shared_write(tmp_path, mo
             await observer.close()
 
 
+async def _pragma_int(db, name: str) -> int:
+    async with db.execute(f"PRAGMA {name}") as cursor:
+        return int((await cursor.fetchone())[0])
+
+
+async def test_sqlite_pragmas_and_bounded_auxiliary_page_caches(tmp_path):
+    db_path = str(tmp_path / "pragmas.db")
+    custom = await connect_database(db_path, cache_size_kib=2048)
+    try:
+        assert await _pragma_int(custom, "journal_size_limit") == 67108864
+        assert await _pragma_int(custom, "temp_store") == 2
+        assert await _pragma_int(custom, "cache_size") == -2048
+    finally:
+        await custom.close()
+
+    app = create_app(
+        settings=Settings(dashboard_auth_disabled=True, database_url=f"sqlite:///{db_path}"),
+        start_background_workers=False,
+    )
+    async with app.router.lifespan_context(app):
+        assert await _pragma_int(app.state.db, "journal_size_limit") == 67108864
+        assert await _pragma_int(app.state.db, "temp_store") == 2
+        aux_connections = [
+            app.state.auth_store.db,
+            app.state.astro_alert_service.attempts.db,
+            app.state.mobile_alert_repo.db,
+            app.state.mobile_inbox.db,
+            app.state.mobile_price_watch.repo.db,
+            app.state.market_identity_repo.db,
+            app.state.pair_spread_preset_repo.db,
+        ]
+        for aux_db in aux_connections:
+            assert aux_db is not app.state.db
+            assert await _pragma_int(aux_db, "synchronous") == 1
+            assert await _pragma_int(aux_db, "temp_store") == 2
+            assert await _pragma_int(aux_db, "cache_size") == -1024
+
+
+async def test_lifespan_shares_query_http_client_and_respects_preinjected_factories():
+    app = create_app(
+        settings=Settings(dashboard_auth_disabled=True, database_url="sqlite:///:memory:"),
+        start_background_workers=False,
+    )
+    async with app.router.lifespan_context(app):
+        pair_a = app.state.pair_spread_query_service_factory()
+        pair_b = app.state.pair_spread_query_service_factory()
+        premium = app.state.premium_index_query_service_factory()
+        assert pair_a is not pair_b
+        assert pair_a.client is pair_b.client is premium.client
+        shared_client = pair_a.client
+        await pair_a.aclose()
+        await premium.aclose()
+        assert not shared_client.is_closed
+    assert shared_client.is_closed
+    assert app.state.pair_spread_query_service_factory is None
+    assert app.state.premium_index_query_service_factory is None
+
+    custom_app = create_app(
+        settings=Settings(dashboard_auth_disabled=True, database_url="sqlite:///:memory:"),
+        start_background_workers=False,
+    )
+    custom_pair_factory = lambda: "custom-pair"
+    custom_premium_factory = lambda: "custom-premium"
+    custom_app.state.pair_spread_query_service_factory = custom_pair_factory
+    custom_app.state.premium_index_query_service_factory = custom_premium_factory
+    async with custom_app.router.lifespan_context(custom_app):
+        assert custom_app.state.pair_spread_query_service_factory is custom_pair_factory
+        assert custom_app.state.premium_index_query_service_factory is custom_premium_factory
+    assert custom_app.state.pair_spread_query_service_factory is custom_pair_factory
+    assert custom_app.state.premium_index_query_service_factory is custom_premium_factory
+
+
+async def test_lifespan_shares_single_exchange_adapter_set_and_closes_idempotently(monkeypatch):
+    import app.main as main_module
+    from app.exchanges.gate import GateAdapter
+    from app.exchanges.hyperliquid import HyperliquidAdapter
+
+    calls = 0
+    created_adapters = []
+
+    def build_adapters():
+        nonlocal calls
+        calls += 1
+        gate = GateAdapter()
+        hl = HyperliquidAdapter()
+        created_adapters.extend([gate, hl])
+        return [gate, hl]
+
+    monkeypatch.setattr(main_module, "default_exchange_adapters", build_adapters)
+    monkeypatch.setattr(main_module, "_start_background_task", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main_module.GateBboRuntime, "start", AsyncMock())
+    monkeypatch.setattr(main_module.GateBboRuntime, "aclose", AsyncMock())
+
+    app = create_app(
+        settings=Settings(
+            dashboard_auth_disabled=True,
+            database_url="sqlite:///:memory:",
+            hl_bbo_enabled=True,
+        ),
+        start_collector=True,
+    )
+    async with app.router.lifespan_context(app):
+        assert calls == 1
+        gate, hl = created_adapters
+        assert gate.bbo_runtime is app.state.gate_bbo_runtime
+        assert hl.bbo_stream is app.state.hyperliquid_bbo_stream
+        assert app.state.trade_availability_service.adapters["gate"] is gate
+        assert app.state.trade_availability_service.adapters["hyperliquid"] is hl
+        assert app.state.market_collector.adapters == [gate, hl]
+        assert app.state.market_validation.adapters["gate"] is gate
+        assert app.state.orderbook_validator.adapters["gate"] is gate
+    assert all(adapter.client.is_closed for adapter in created_adapters)
+
+
+async def test_prune_mobile_alerts_prunes_60_day_event_repositories_safely(monkeypatch, caplog):
+    import app.main as main_module
+    from app.db.repositories import AlertEventRepository, PhonePriceAlertEventRepository
+
+    alert_prune = AsyncMock(return_value=3)
+    phone_prune = AsyncMock(side_effect=RuntimeError("transient prune error"))
+    monkeypatch.setattr(AlertEventRepository, "prune", alert_prune, raising=False)
+    monkeypatch.setattr(PhonePriceAlertEventRepository, "prune", phone_prune, raising=False)
+    monkeypatch.setattr(main_module, "default_exchange_adapters", list)
+
+    before = datetime.now(UTC)
+    app = create_app(
+        settings=Settings(dashboard_auth_disabled=True, database_url="sqlite:///:memory:"),
+        start_background_workers=False,
+    )
+    async with app.router.lifespan_context(app):
+        after = datetime.now(UTC)
+    alert_prune.assert_awaited_once()
+    cutoff = alert_prune.await_args.args[0]
+    assert before.timestamp() - 60 * 86400 - 5 <= cutoff.timestamp() <= after.timestamp() - 60 * 86400 + 5
+    phone_prune.assert_awaited_once()
+    assert "Failed to prune phone price alert event history" in caplog.text
+
+
 pytestmark = pytest.mark.usefixtures("legacy_auth_sessions")

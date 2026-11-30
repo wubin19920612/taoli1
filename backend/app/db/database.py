@@ -90,15 +90,23 @@ class _SnapshotRecoveringConnection(_MaterializingConnection):
 
 
 async def connect_database(
-    path: str, *, recover_stale_snapshots: bool = False, uri: bool = False,
+    path: str,
+    *,
+    recover_stale_snapshots: bool = False,
+    uri: bool = False,
+    cache_size_kib: int | None = None,
 ) -> aiosqlite.Connection:
     factory = _SnapshotRecoveringConnection if recover_stale_snapshots else _MaterializingConnection
     db = await aiosqlite.connect(path, factory=factory, uri=uri)
     db.row_factory = aiosqlite.Row
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA synchronous=NORMAL")
+    await db.execute("PRAGMA journal_size_limit=67108864")
+    await db.execute("PRAGMA temp_store=MEMORY")
     await db.execute("PRAGMA busy_timeout=5000")
     await db.execute("PRAGMA foreign_keys=ON")
+    if isinstance(cache_size_kib, int) and not isinstance(cache_size_kib, bool) and cache_size_kib > 0:
+        await db.execute(f"PRAGMA cache_size=-{cache_size_kib}")
     return db
 
 

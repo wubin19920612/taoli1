@@ -1006,3 +1006,37 @@ async def test_enrichment_round_allocation_experiment(monkeypatch, tmp_path):
     assert all(row["peak_delta_bytes"] > row["retained_delta_bytes"] for row in metrics["rounds"])
     assert metrics["after_loop_bytes"] < metrics["rounds"][-1]["current_bytes"]
     (tmp_path / "enrichment_metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+
+async def test_shared_exchange_adapters_compatible_with_census(monkeypatch):
+    from app import main
+    from app.services.collector import default_exchange_adapters
+
+    monkeypatch.setattr(TaskSupervisor, "start", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "_start_background_task", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main.GateBboRuntime, "start", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr(main.GateBboRuntime, "aclose", lambda self: asyncio.sleep(0))
+    calls = 0
+
+    def build_once():
+        nonlocal calls
+        calls += 1
+        return default_exchange_adapters()
+
+    monkeypatch.setattr(main, "default_exchange_adapters", build_once)
+    app = main.create_app(
+        settings=config.Settings(database_url="sqlite:///:memory:"),
+        start_collector=True,
+    )
+    async with app.router.lifespan_context(app):
+        assert calls == 1
+        targets = census.build_census_targets(app.state)
+        result = census.run_census(targets)
+        assert not result.get("census_errors")
+        rows = {row["name"]: row for row in result["cache_census"]}
+        assert any(name.startswith("market_collector.adapters.") for name in rows)
+        assert all(
+            rows[name]["unique_kb"] == 0
+            for name in rows
+            if name.startswith("trade_availability_service.adapters.") and not rows[name].get("missing")
+        )

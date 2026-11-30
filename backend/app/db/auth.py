@@ -67,6 +67,9 @@ class AuthStore:
         db = await aiosqlite.connect(path)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA busy_timeout=5000")
+        await db.execute("PRAGMA synchronous=NORMAL")
+        await db.execute("PRAGMA temp_store=MEMORY")
+        await db.execute("PRAGMA cache_size=-1024")
         await initialize_sessions(db)
         # Retire locks created by the previous global-failure policy.
         await db.execute("DELETE FROM auth_locks WHERE scope = 'global'")

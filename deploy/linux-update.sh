@@ -120,6 +120,19 @@ echo "Pulling prebuilt images; no build runs on this server"
 "${compose[@]}" pull backend frontend
 "${compose[@]}" up -d --no-build --wait --wait-timeout 120 --remove-orphans
 
+echo "Waiting for backend business readiness (/api/health/ready)"
+for attempt in $(seq 1 18); do
+  if sudo -n docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=5).read()" >/dev/null 2>&1; then
+    echo "Backend readiness check passed"
+    break
+  fi
+  if (( attempt == 18 )); then
+    echo "Backend did not report /api/health/ready within 90s after container start." >&2
+    exit 1
+  fi
+  sleep 5
+done
+
 python3 deploy/backup_retention.py --backup-dir "$ROOT_DIR/backups" --apply
 python3 deploy/backup_retention.py --backup-dir "$ROOT_DIR/backups" --prefix squeeze-route --apply
 

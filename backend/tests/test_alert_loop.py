@@ -997,3 +997,243 @@ async def test_all_eligible_matches_use_regular_alerts_in_evaluation_order() -> 
     assert alert_engine.seen_opportunity_ids == ["lower-edge", "higher-edge"]
     assert [event.opportunity_id for event in event_repo.events] == ["lower-edge", "higher-edge"]
     assert service.calls == ["lower-edge", "higher-edge"]
+
+
+@pytest.mark.asyncio
+async def test_alert_loop_skips_astro_create_when_spread_drops_during_slow_diagnostic(
+    monkeypatch,
+) -> None:
+    from app.core.config import Settings
+    from app.services.astro_alerts import AstroAlertService
+
+    stop_event = asyncio.Event()
+    app = FastAPI()
+    app.state.alert_delivery_store = AsyncMock(spec=AlertDeliveryStore)
+    rule = AlertRule(
+        id="rule-slow-diag",
+        name="FF spread",
+        types=["FF"],
+        min_open_spread_pct=0.5,
+        min_fee_adjusted_open_pct=0.25,
+        min_volume_24h_usdt=1_000_000,
+        consecutive_hits=1,
+    )
+    initial = opportunity()
+    dropped = initial.model_copy(
+        update={
+            "open_spread_pct": 0.35,
+            "fee_adjusted_open_pct": 0.15,
+            "last_seen_at": datetime.now(UTC),
+        }
+    )
+    store = SnapshotStore()
+    store.set_opportunities([initial])
+    event_repo = FakeEventRepo(stop_event)
+    feishu = FakeFeishuNotifier()
+    astro_client = AsyncMock()
+    astro_service = AstroAlertService(
+        astro_client,
+        Settings(astro_alert_auto_create=True, astro_dry_run_only=False),
+    )
+
+    async def slow_report(_service, _item):
+        await asyncio.sleep(0)
+        store.set_opportunities([dropped])
+        return OpportunityTradeAvailabilityReport(
+            text="【交易与充提状态】\n开仓路径：可用",
+            opening_restricted=False,
+        )
+
+    monkeypatch.setattr("app.main.build_opportunity_trade_availability_report", slow_report)
+
+    app.state.alert_rule_repo = FakeRuleRepo([rule])
+    app.state.alert_event_repo = event_repo
+    app.state.settings_repo = FakeSettingsRepo()
+    app.state.snapshot_store = store
+    app.state.alert_engine = FakeAlertEngine(AlertMatch(rule, initial, []))
+    app.state.feishu_notifier = feishu
+    app.state.astro_alert_service = astro_service
+    app.state.trade_availability_service = object()
+
+    await asyncio.wait_for(_run_alert_loop(app, 60, stop_event), timeout=2)
+
+    astro_client.list_pairs.assert_not_awaited()
+    astro_client.add_pair.assert_not_awaited()
+    assert event_repo.events[0].status == "muted"
+    assert "0.350%" in event_repo.events[0].message
+    assert "Astro: 最新信号校验未通过" in event_repo.events[0].message
+    assert feishu.sent_texts == []
+
+
+@pytest.mark.asyncio
+async def test_alert_loop_skips_astro_create_when_spread_drops_during_slow_orderbook_validation() -> None:
+    from app.core.config import Settings
+    from app.services.astro_alerts import AstroAlertService
+
+    stop_event = asyncio.Event()
+    app = FastAPI()
+    app.state.alert_delivery_store = AsyncMock(spec=AlertDeliveryStore)
+    rule = AlertRule(
+        id="rule-slow-ob",
+        name="FF spread",
+        types=["FF"],
+        min_open_spread_pct=0.5,
+        min_fee_adjusted_open_pct=0.25,
+        min_volume_24h_usdt=1_000_000,
+        consecutive_hits=1,
+    )
+    initial = opportunity()
+    dropped = initial.model_copy(
+        update={
+            "open_spread_pct": 0.32,
+            "fee_adjusted_open_pct": 0.12,
+            "last_seen_at": datetime.now(UTC),
+        }
+    )
+    store = SnapshotStore()
+    store.set_opportunities([initial])
+    event_repo = FakeEventRepo(stop_event)
+    feishu = FakeFeishuNotifier()
+    astro_client = AsyncMock()
+    astro_service = AstroAlertService(
+        astro_client,
+        Settings(astro_alert_auto_create=True, astro_dry_run_only=False),
+    )
+
+    class SlowPassingOrderBookValidator:
+        async def validate(self, *args, **kwargs) -> DepthValidationResult:
+            await asyncio.sleep(0)
+            store.set_opportunities([dropped])
+            return DepthValidationResult(
+                passed=True,
+                target_notional_usdt=1000,
+                buy_filled_usdt=1000,
+                sell_filled_usdt=1000,
+                buy_vwap=100,
+                sell_vwap=100.8,
+                quoted_open_pct=0.8,
+                executable_open_pct=0.75,
+                effective_executable_edge_pct=0.5,
+                slippage_loss_pct=0.05,
+                blockers=[],
+                warnings=[],
+            )
+
+    app.state.alert_rule_repo = FakeRuleRepo([rule])
+    app.state.alert_event_repo = event_repo
+    app.state.settings_repo = FakeSettingsRepo()
+    app.state.snapshot_store = store
+    app.state.alert_engine = FakeAlertEngine(AlertMatch(rule, initial, []))
+    app.state.feishu_notifier = feishu
+    app.state.astro_alert_service = astro_service
+    app.state.orderbook_validator = SlowPassingOrderBookValidator()
+
+    await asyncio.wait_for(_run_alert_loop(app, 60, stop_event), timeout=2)
+
+    astro_client.list_pairs.assert_not_awaited()
+    astro_client.add_pair.assert_not_awaited()
+    assert event_repo.events[0].status == "muted"
+    assert "0.320%" in event_repo.events[0].message
+    assert "Astro: 最新信号校验未通过" in event_repo.events[0].message
+    assert feishu.sent_texts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["muted", "collapsed"])
+async def test_big_spread_skips_astro_create_when_muted_or_collapsed_during_slow_orderbook_validation(
+    reason: str,
+) -> None:
+    from app.models.settings import BigSpreadMute
+    from app.services.big_spread_alert import BIG_SPREAD_RULE_ID, BigSpreadAlertEngine
+
+    stop_event = asyncio.Event()
+    app = FastAPI()
+    app.state.alert_delivery_store = AsyncMock(spec=AlertDeliveryStore)
+    rule = AlertRule(
+        id="rule-1",
+        name="FF spread",
+        types=["FF"],
+        min_open_spread_pct=50.0,
+        min_fee_adjusted_open_pct=0.25,
+        min_volume_24h_usdt=1_000_000,
+        consecutive_hits=1,
+    )
+    initial = opportunity().model_copy(
+        update={
+            "open_spread_pct": 4.2,
+            "fee_adjusted_open_pct": 4.0,
+            "last_seen_at": datetime.now(UTC),
+        }
+    )
+    store = SnapshotStore()
+    store.set_opportunities([initial])
+    event_repo = FakeEventRepo(stop_event)
+    feishu = FakeFeishuNotifier()
+    settings_repo = FakeSettingsRepo(
+        risk_settings=RiskSettings(
+            big_spread_alert_enabled=True,
+            big_spread_alert_pct=3.0,
+            big_spread_alert_hits=1,
+            big_spread_alert_auto_create=True,
+        )
+    )
+    astro_calls: list[str] = []
+
+    class BigSpreadAstroStub(FakeAstroAlertService):
+        async def handle_big_spread_alert(self, item: Opportunity) -> AstroAlertActionResult:
+            astro_calls.append(item.id)
+            return await self.handle_alert(item)
+
+    class SlowMutingOrderBookValidator:
+        async def validate(self, *args, **kwargs) -> DepthValidationResult:
+            await asyncio.sleep(0)
+            if reason == "muted":
+                settings_repo.risk_settings = settings_repo.risk_settings.model_copy(
+                    update={
+                        "big_spread_alert_mutes": [
+                            BigSpreadMute(symbol="BTCUSDT", buy_exchange="binance", sell_exchange="okx")
+                        ]
+                    }
+                )
+            else:
+                store.set_opportunities([
+                    initial.model_copy(
+                        update={
+                            "open_spread_pct": 1.8,
+                            "fee_adjusted_open_pct": 1.6,
+                            "last_seen_at": datetime.now(UTC),
+                        }
+                    )
+                ])
+            return DepthValidationResult(
+                passed=True,
+                target_notional_usdt=1000,
+                buy_filled_usdt=1000,
+                sell_filled_usdt=1000,
+                buy_vwap=100,
+                sell_vwap=104.2,
+                quoted_open_pct=4.2,
+                executable_open_pct=4.1,
+                effective_executable_edge_pct=3.8,
+                slippage_loss_pct=0.1,
+                blockers=[],
+                warnings=[],
+            )
+
+    app.state.alert_rule_repo = FakeRuleRepo([rule])
+    app.state.alert_event_repo = event_repo
+    app.state.settings_repo = settings_repo
+    app.state.snapshot_store = store
+    app.state.alert_engine = AlertEngine()
+    app.state.big_spread_alert_engine = BigSpreadAlertEngine()
+    app.state.feishu_notifier = feishu
+    app.state.astro_alert_service = BigSpreadAstroStub()
+    app.state.orderbook_validator = SlowMutingOrderBookValidator()
+
+    await asyncio.wait_for(_run_alert_loop(app, 60, stop_event), timeout=2)
+
+    assert astro_calls == []
+    assert event_repo.events[0].rule_id == BIG_SPREAD_RULE_ID
+    assert event_repo.events[0].status == "muted"
+    assert "未创建（最新信号校验未通过）" in event_repo.events[0].message
+    assert feishu.sent_texts == []

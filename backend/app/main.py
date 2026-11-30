@@ -13,6 +13,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 import aiosqlite
+import httpx
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -70,6 +71,7 @@ from app.db.repositories import (
     SettingsRepository,
 )
 from app.db.schema import initialize_schema
+from app.exchanges.base import DEFAULT_HEADERS, DEFAULT_LIMITS
 from app.exchanges.hyperliquid import HyperliquidAdapter
 from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
 from app.exchanges.gate import GateAdapter
@@ -148,7 +150,9 @@ from app.services.opportunity_trade_availability import (
 )
 from app.services.pair_spread_funding_recorder import PairSpreadFundingRecorder, PairSpreadFundingRepository
 from app.services.pair_spread_presets import PairSpreadPresetRepository
+from app.services.pair_spread_query import PAIR_SPREAD_TIMEOUT, PairSpreadQueryService
 from app.services.phone_price_alerts import PhonePriceAlertEngine, build_phone_price_alert_message
+from app.services.premium_index_query import PremiumIndexQueryService
 from app.services.multi_exchange_premium import MultiExchangePremiumMonitor
 from app.services.risk_labels import effective_open_edge_pct, known_volume_24h_usdt
 from app.services.snapshot_store import SnapshotStore
@@ -374,6 +378,9 @@ async def _order_book_validation_failure(
     return _format_order_book_validation_failure(result)
 
 
+_DEFAULT_ORDER_BOOK_VALIDATION_FAILURE = _order_book_validation_failure
+
+
 async def _restore_alert_delivery_state(app: FastAPI) -> None:
     store: AlertDeliveryStore = app.state.alert_delivery_store
     engine: AlertEngine = app.state.alert_engine
@@ -588,19 +595,29 @@ async def _process_alert_match(
                     ),
                     opening_restricted=True,
                 )
+            latest_opportunity = _find_latest_opportunity(app, match.opportunity.id)
+            if not is_big_spread:
+                message = build_alert_message(
+                    match.rule,
+                    latest_opportunity or match.opportunity,
+                    observations=match.observations,
+                    template=alert_template,
+                    include_rating=False,
+                )
             message = f"{message}\n\n{availability_report.text}"
         # Diagnostics may await network I/O. Honor newly saved mutes before card creation.
         if is_big_spread and getattr(app.state, "settings_repo", None) is not None:
             settings = await app.state.settings_repo.get_risk_settings()
+        now_after_diag = datetime.now(UTC)
         fast_eligibility_failed = is_big_spread and (
             latest_opportunity is None
-            or not big_spread_eligible(latest_opportunity, match.rule, settings, datetime.now(UTC))
+            or not big_spread_eligible(latest_opportunity, match.rule, settings, now_after_diag)
         )
         validation_failure = _latest_signal_validation_failure(
             match,
             latest_opportunity,
             settings,
-            datetime.now(UTC),
+            now_after_diag,
         )
         if fast_eligibility_failed:
             validation_failure = "最新机会已被路线屏蔽，或不满足大价差提醒的类型、黑名单、成交额、时效或身份条件"
@@ -667,38 +684,121 @@ async def _process_alert_match(
                             f"Astro: 订单簿校验未通过：{order_book_failure}"
                         )
                     else:
-                        # No outer wait_for: cancelling add can leave an S7-B attempt
-                        # unknown. Astro already enforces its own HTTP timeout.
-                        with timed("astro"):
-                            if is_big_spread:
-                                astro_result = await astro_alert_service.handle_big_spread_alert(latest_opportunity)
-                            else:
-                                astro_result = await astro_alert_service.handle_alert(latest_opportunity)
-                        if astro_result.status == "skipped" and astro_result.action in {
-                            "unsupported",
-                            "conflict",
-                        }:
-                            card_condition_failure = True
-                        if astro_result.status == "skipped" and astro_result.action == "existing":
-                            existing_card_skipped = True
-                        if astro_result.status == "created":
-                            card_summary = "已建卡（未开仓，需手动开启）" if is_big_spread else "已创建"
-                            if is_big_spread:
-                                # A missing variant can be added alongside an already-open card.
-                                existing_summary = next(
-                                    (part for part in astro_result.message.split("；")
-                                     if part.startswith("已有卡片 ")),
-                                    None,
+                        orderbook_ran = (
+                            getattr(app.state, "orderbook_validator", None) is not None
+                            or _order_book_validation_failure is not _DEFAULT_ORDER_BOOK_VALIDATION_FAILURE
+                        )
+                        refreshed_opportunity = (
+                            _find_latest_opportunity(app, match.opportunity.id)
+                            if orderbook_ran
+                            else latest_opportunity
+                        )
+                        if orderbook_ran:
+                            latest_opportunity = refreshed_opportunity
+                            if not is_big_spread:
+                                message = build_alert_message(
+                                    match.rule,
+                                    latest_opportunity or match.opportunity,
+                                    observations=match.observations,
+                                    template=alert_template,
+                                    include_rating=False,
                                 )
-                                if existing_summary:
-                                    card_summary += f"；{existing_summary}"
-                        elif astro_result.status == "updated":
-                            card_summary = "已更新"
-                        elif astro_result.action == "existing":
-                            card_summary = astro_result.message if is_big_spread else "已有卡片"
+                                if availability_report is not None:
+                                    message = f"{message}\n\n{availability_report.text}"
+                        if is_big_spread and getattr(app.state, "settings_repo", None) is not None:
+                            settings = await app.state.settings_repo.get_risk_settings()
+                        recheck_now = datetime.now(UTC)
+                        recheck_muted = is_big_spread and big_spread_is_muted(
+                            refreshed_opportunity or match.opportunity, settings, recheck_now,
+                        )
+                        recheck_fast_failed = is_big_spread and (
+                            recheck_muted
+                            or refreshed_opportunity is None
+                            or not big_spread_eligible(
+                                refreshed_opportunity, match.rule, settings, recheck_now,
+                            )
+                        )
+                        recheck_signal_failure = (
+                            _latest_signal_validation_failure(
+                                match,
+                                refreshed_opportunity,
+                                settings,
+                                recheck_now,
+                            )
+                            if (orderbook_ran or is_big_spread)
+                            else None
+                        )
+                        if recheck_fast_failed:
+                            fast_eligibility_failed = True
+                            recheck_signal_failure = (
+                                "最新机会已被路线屏蔽，或不满足大价差提醒的类型、黑名单、成交额、时效或身份条件"
+                            )
+                        if recheck_signal_failure is not None:
+                            signal_condition_failure = True
+                            card_summary = "未创建（最新信号校验未通过）"
+                            message = (
+                                f"{message}\n\n"
+                                f"Astro: 最新信号校验未通过：{recheck_signal_failure}"
+                            )
+                        elif is_big_spread and not settings.big_spread_alert_auto_create:
+                            card_summary = "未创建（自动建卡未启用）"
                         else:
-                            card_summary = f"未创建（{astro_result.message[:80]}）"
-                        message = f"{message}\n\n{astro_result.format_message()}"
+                            card_settings = _astro_card_settings_for_opportunity(
+                                astro_alert_service,
+                                refreshed_opportunity,
+                            )
+                            if is_big_spread:
+                                card_settings = (card_settings or AstroCardSettings()).model_copy(
+                                    update={"open_enabled": False},
+                                )
+                            recheck_plan_failure = _astro_plan_validation_failure(
+                                refreshed_opportunity,
+                                card_settings,
+                            )
+                            if recheck_plan_failure is not None:
+                                card_condition_failure = True
+                                card_summary = "未创建（卡片参数校验未通过）"
+                                message = (
+                                    f"{message}\n\n"
+                                    f"Astro: 卡片参数校验未通过：{recheck_plan_failure}"
+                                )
+                            else:
+                                # No outer wait_for: cancelling add can leave an S7-B attempt
+                                # unknown. Astro already enforces its own HTTP timeout.
+                                with timed("astro"):
+                                    if is_big_spread:
+                                        astro_result = await astro_alert_service.handle_big_spread_alert(
+                                            refreshed_opportunity,
+                                        )
+                                    else:
+                                        astro_result = await astro_alert_service.handle_alert(
+                                            refreshed_opportunity,
+                                        )
+                                if astro_result.status == "skipped" and astro_result.action in {
+                                    "unsupported",
+                                    "conflict",
+                                }:
+                                    card_condition_failure = True
+                                if astro_result.status == "skipped" and astro_result.action == "existing":
+                                    existing_card_skipped = True
+                                if astro_result.status == "created":
+                                    card_summary = "已建卡（未开仓，需手动开启）" if is_big_spread else "已创建"
+                                    if is_big_spread:
+                                        # A missing variant can be added alongside an already-open card.
+                                        existing_summary = next(
+                                            (part for part in astro_result.message.split("；")
+                                             if part.startswith("已有卡片 ")),
+                                            None,
+                                        )
+                                        if existing_summary:
+                                            card_summary += f"；{existing_summary}"
+                                elif astro_result.status == "updated":
+                                    card_summary = "已更新"
+                                elif astro_result.action == "existing":
+                                    card_summary = astro_result.message if is_big_spread else "已有卡片"
+                                else:
+                                    card_summary = f"未创建（{astro_result.message[:80]}）"
+                                message = f"{message}\n\n{astro_result.format_message()}"
             except Exception as exc:  # noqa: BLE001 - keep alert delivery independent.
                 logger.exception("astro alert follow-up failed")
                 astro_processing_failed = True
@@ -1102,6 +1202,26 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
+        query_http_client = httpx.AsyncClient(
+            timeout=PAIR_SPREAD_TIMEOUT,
+            headers=DEFAULT_HEADERS,
+            follow_redirects=True,
+            limits=DEFAULT_LIMITS,
+            http2=False,
+            trust_env=True,
+        )
+        injected_pair_factory = False
+        if app.state.pair_spread_query_service_factory is None:
+            app.state.pair_spread_query_service_factory = (
+                lambda: PairSpreadQueryService(client=query_http_client)
+            )
+            injected_pair_factory = True
+        injected_premium_factory = False
+        if app.state.premium_index_query_service_factory is None:
+            app.state.premium_index_query_service_factory = (
+                lambda: PremiumIndexQueryService(client=query_http_client)
+            )
+            injected_premium_factory = True
         app.state.hyperliquid_bbo_stream = None
         app.state.gate_bbo_runtime = GateBboRuntime(app_settings, store)
         if not app.state.settings.dashboard_password:
@@ -1118,23 +1238,34 @@ def create_app(
         app.state.shadow_runtime = ShadowRuntime(app_settings, store)
         await app.state.shadow_runtime.initialize(db)
         app.state.auth_store = await AuthStore.open(db_path)
-        attempts_db = db if db_path == ":memory:" else await connect_database(db_path)
+        attempts_db = (
+            db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
+        )
         if attempts_db is not db:
             # A post-create mark that times out leaves the route unknown; wait longer.
             await attempts_db.execute("PRAGMA busy_timeout=15000")
         app.state.astro_alert_service.attempts = AstroCardAttemptRepository(attempts_db)
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
+        app.state.phone_price_alert_rule_repo = PhonePriceAlertRuleRepository(db)
+        app.state.phone_price_alert_event_repo = PhonePriceAlertEventRepository(db)
         mobile_db = db
         if db_path != ":memory:":
             # A timed-out aiosqlite await cannot cancel a queued SQLite statement.
             # Keep it off the delivery connection and commit the INSERT atomically.
             mobile_db = await aiosqlite.connect(db_path, isolation_level=None, timeout=0.9)
             mobile_db.row_factory = aiosqlite.Row
+            await mobile_db.execute("PRAGMA synchronous=NORMAL")
+            await mobile_db.execute("PRAGMA temp_store=MEMORY")
+            await mobile_db.execute("PRAGMA cache_size=-1024")
         app.state.mobile_alert_repo = MobileAlertRepository(mobile_db)
         app.state.mobile_pins_repo = MobilePinsRepository(mobile_db)
         inbox_db = await aiosqlite.connect(business_path, isolation_level=None, uri=in_memory)
         inbox_db.row_factory = aiosqlite.Row
+        if not in_memory:
+            await inbox_db.execute("PRAGMA synchronous=NORMAL")
+            await inbox_db.execute("PRAGMA temp_store=MEMORY")
+            await inbox_db.execute("PRAGMA cache_size=-1024")
         app.state.mobile_inbox = MobileInbox(inbox_db, app_settings.mobile_inbox_dir)
         app.state.mobile_push_repo = MobilePushRepository(
             mobile_db, app.state.auth_store.db if db_path == ":memory:" else None,
@@ -1161,10 +1292,23 @@ def create_app(
         app.state.feishu_notifier.mobile_push = app.state.mobile_push
 
         async def prune_mobile_alerts():
+            now = datetime.now(UTC)
             try:
-                await app.state.mobile_alert_repo.prune(datetime.now(UTC))
+                await app.state.mobile_alert_repo.prune(now)
             except Exception:
                 logger.warning("Failed to prune mobile alert history")
+            cutoff = now - timedelta(days=60)
+            for repo_attr, label in (
+                ("alert_event_repo", "alert event history"),
+                ("phone_price_alert_event_repo", "phone price alert event history"),
+            ):
+                repo = getattr(app.state, repo_attr, None)
+                prune_fn = getattr(repo, "prune", None)
+                if callable(prune_fn):
+                    try:
+                        await prune_fn(cutoff)
+                    except Exception:
+                        logger.warning("Failed to prune %s", label)
 
         async def daily_alert_retention():
             while not stop_event.is_set():
@@ -1177,24 +1321,48 @@ def create_app(
         app.state.feishu_notifier.event_repo = app.state.mobile_alert_repo
         app.state.alert_delivery_store = AlertDeliveryStore(db)
         await _restore_alert_delivery_state(app)
-        app.state.phone_price_alert_rule_repo = PhonePriceAlertRuleRepository(db)
-        app.state.phone_price_alert_event_repo = PhonePriceAlertEventRepository(db)
         app.state.hyperliquid_trade_status_watch_repo = HyperliquidTradeStatusWatchRepository(db)
         app.state.trade_availability_watch_repo = TradeAvailabilityWatchRepository(db)
+        shared_exchange_adapters = (
+            default_exchange_adapters()
+            if (app.state.trade_availability_service is None or start_collector)
+            else []
+        )
+        if start_collector:
+            for adapter in shared_exchange_adapters:
+                if isinstance(adapter, GateAdapter):
+                    adapter.bbo_runtime = app.state.gate_bbo_runtime
+                    adapter.batch_quotes_executable = app_settings.gate_batch_quotes_executable
+            if start_background_workers and app_settings.hl_bbo_enabled:
+                hyperliquid_adapter = next(
+                    (adapter for adapter in shared_exchange_adapters if isinstance(adapter, HyperliquidAdapter)),
+                    None,
+                )
+                if hyperliquid_adapter is not None:
+                    bbo_stream = HyperliquidBboStream(
+                        max_coins=app_settings.hl_bbo_max_coins,
+                        max_age_seconds=app_settings.hl_bbo_max_age_seconds,
+                    )
+                    app.state.hyperliquid_bbo_stream = bbo_stream
+                    hyperliquid_adapter.bbo_stream = bbo_stream
         if app.state.trade_availability_service is None:
             app.state.trade_availability_service = TradeAvailabilityService(
                 store,
-                default_exchange_adapters(),
+                shared_exchange_adapters,
                 app.state.hyperliquid_trade_status_service,
             )
         app.state.settings_repo = SettingsRepository(db)
         # Isolate watch writes from the mobile push repository's schema savepoint.
-        price_watch_db = await connect_database(business_path, uri=in_memory)
+        price_watch_db = await connect_database(
+            business_path, uri=in_memory, cache_size_kib=None if in_memory else 1024,
+        )
         app.state.mobile_price_watch = MobilePriceWatch(
             MobilePriceWatchRepository(price_watch_db), store,
             app.state.settings_repo.get_risk_settings, app.state.mobile_push,
         )
-        identity_db = db if db_path == ":memory:" else await connect_database(db_path)
+        identity_db = (
+            db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
+        )
         app.state.market_identity_repo = MarketIdentityRepository(identity_db)
         app.state.market_validation = MarketValidationService(app.state.market_identity_repo, store)
         await app.state.market_validation.initialize(seed_reviewed=start_collector)
@@ -1232,7 +1400,9 @@ def create_app(
             else None
         )
         app.state.pair_spread_funding_recorder = PairSpreadFundingRecorder(PairSpreadFundingRepository(db))
-        preset_db = db if db_path == ":memory:" else await connect_database(db_path)
+        preset_db = (
+            db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
+        )
         app.state.pair_spread_preset_repo = PairSpreadPresetRepository(preset_db)
         app.state.index_component_auto_watch = IndexComponentAutoWatchService(
             app.state.index_component_repo,
@@ -1299,28 +1469,14 @@ def create_app(
                 ),
                 name="market-identity-catalog",
             )
-            exchange_adapters = default_exchange_adapters()
-            for adapter in exchange_adapters:
-                if isinstance(adapter, GateAdapter):
-                    adapter.bbo_runtime = app.state.gate_bbo_runtime
-                    adapter.batch_quotes_executable = app_settings.gate_batch_quotes_executable
+            exchange_adapters = shared_exchange_adapters
             if start_background_workers:
                 await app.state.gate_bbo_runtime.start()
-            if start_background_workers and app_settings.hl_bbo_enabled:
-                hyperliquid_adapter = next(
-                    (adapter for adapter in exchange_adapters if isinstance(adapter, HyperliquidAdapter)),
-                    None,
+            if app.state.hyperliquid_bbo_stream is not None:
+                bbo_stream = app.state.hyperliquid_bbo_stream
+                _start_background_task(
+                    supervisor, lambda: bbo_stream.run(stop_event), name="hyperliquid-bbo",
                 )
-                if hyperliquid_adapter is not None:
-                    bbo_stream = HyperliquidBboStream(
-                        max_coins=app_settings.hl_bbo_max_coins,
-                        max_age_seconds=app_settings.hl_bbo_max_age_seconds,
-                    )
-                    app.state.hyperliquid_bbo_stream = bbo_stream
-                    hyperliquid_adapter.bbo_stream = bbo_stream
-                    _start_background_task(
-                        supervisor, lambda: bbo_stream.run(stop_event), name="hyperliquid-bbo",
-                    )
             app.state.market_validation.set_adapters(exchange_adapters)
             history_recorder = OpportunityHistoryRecorder(
                 app.state.history_repo,
@@ -1522,6 +1678,16 @@ def create_app(
                     "feishu_notifier",
                     "fcm",
                 )
+                for adapter in shared_exchange_adapters:
+                    client = getattr(adapter, "client", None)
+                    if client is not None and getattr(client, "is_closed", True) is False:
+                        await client.aclose()
+                if injected_pair_factory:
+                    app.state.pair_spread_query_service_factory = None
+                if injected_premium_factory:
+                    app.state.premium_index_query_service_factory = None
+                if not query_http_client.is_closed:
+                    await query_http_client.aclose()
                 if identity_db is not db:
                     await identity_db.close()
                 if preset_db is not db:
