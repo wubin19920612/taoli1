@@ -617,6 +617,15 @@ class AlertEventRepository:
             for row in rows
         ]
 
+    async def prune(self, before: datetime) -> int:
+        cursor = await self.db.execute(
+            "DELETE FROM alert_events WHERE created_at < ?",
+            (before.isoformat(),),
+        )
+        deleted = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+        await self.db.commit()
+        return deleted
+
 
 class PhonePriceAlertRuleRepository:
     def __init__(self, db: aiosqlite.Connection):
@@ -720,6 +729,15 @@ class PhonePriceAlertEventRepository:
             )
             for row in rows
         ]
+
+    async def prune(self, before: datetime) -> int:
+        cursor = await self.db.execute(
+            "DELETE FROM phone_price_alert_events WHERE created_at < ?",
+            (before.isoformat(),),
+        )
+        deleted = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+        await self.db.commit()
+        return deleted
 
 
 class IndexComponentRepository:
@@ -1522,6 +1540,10 @@ class SettingsRepository:
         if not hasattr(db, "_risk_settings_lock"):
             db._risk_settings_lock = asyncio.Lock()
         self._risk_settings_lock = db._risk_settings_lock
+        self._cached_risk_raw_payload: str | None = None
+        self._cached_risk_settings: RiskSettings | None = None
+        self._cached_alert_template_raw_payload: str | None = None
+        self._cached_alert_template_settings: AlertMessageTemplateSettings | None = None
 
     async def get_index_component_notification_settings(self) -> IndexComponentNotificationSettings:
         cursor = await self.db.execute(
@@ -1652,12 +1674,28 @@ class SettingsRepository:
         cursor = await self.db.execute("SELECT payload FROM app_settings WHERE key = ?", ("risk",))
         row = await cursor.fetchone()
         if row is None:
+            self._cached_risk_raw_payload = None
+            self._cached_risk_settings = None
             return RiskSettings()
-        payload = json.loads(row["payload"])
+        raw_payload = row["payload"]
+        if (
+            self._cached_risk_settings is not None
+            and raw_payload == self._cached_risk_raw_payload
+        ):
+            from app.models import settings as settings_models
+
+            mutes = self._cached_risk_settings.big_spread_alert_mutes
+            if not mutes or all(
+                item.is_active(settings_models.datetime.now(UTC)) for item in mutes
+            ):
+                return self._cached_risk_settings.model_copy(deep=True)
+        payload = json.loads(raw_payload)
         settings = RiskSettings.model_validate(payload)
         if len(payload.get("big_spread_alert_mutes", [])) != len(settings.big_spread_alert_mutes):
-            await self._save_risk_settings_unlocked(settings)
-        return settings
+            return await self._save_risk_settings_unlocked(settings)
+        self._cached_risk_raw_payload = raw_payload
+        self._cached_risk_settings = settings
+        return settings.model_copy(deep=True)
 
     async def set_risk_settings(self, settings: RiskSettings) -> RiskSettings:
         async with self._risk_settings_lock:
@@ -1668,16 +1706,19 @@ class SettingsRepository:
             return await self._save_risk_settings_unlocked(RiskSettings.model_validate(payload))
 
     async def _save_risk_settings_unlocked(self, settings: RiskSettings) -> RiskSettings:
+        raw_payload = settings.model_dump_json()
         await self.db.execute(
             """
             INSERT INTO app_settings (key, payload)
             VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
             """,
-            ("risk", settings.model_dump_json()),
+            ("risk", raw_payload),
         )
         await self.db.commit()
-        return settings
+        self._cached_risk_raw_payload = raw_payload
+        self._cached_risk_settings = settings.model_copy(deep=True)
+        return settings.model_copy(deep=True)
 
     async def mutate_big_spread_mutes(
         self, route: BigSpreadMuteRoute, *, mute: BigSpreadMute | None = None,
@@ -1690,8 +1731,8 @@ class SettingsRepository:
             payload = settings.model_dump()
             payload["big_spread_alert_mutes"] = mutes
             updated = RiskSettings.model_validate(payload)
-            await self._save_risk_settings_unlocked(updated)
-            return updated.big_spread_alert_mutes
+            saved = await self._save_risk_settings_unlocked(updated)
+            return saved.big_spread_alert_mutes
 
     async def get_alert_message_template(self) -> AlertMessageTemplateSettings:
         cursor = await self.db.execute(
@@ -1700,23 +1741,37 @@ class SettingsRepository:
         )
         row = await cursor.fetchone()
         if row is None:
+            self._cached_alert_template_raw_payload = None
+            self._cached_alert_template_settings = None
             return AlertMessageTemplateSettings()
-        return AlertMessageTemplateSettings.model_validate(json.loads(row["payload"]))
+        raw_payload = row["payload"]
+        if (
+            self._cached_alert_template_settings is not None
+            and raw_payload == self._cached_alert_template_raw_payload
+        ):
+            return self._cached_alert_template_settings.model_copy(deep=True)
+        settings = AlertMessageTemplateSettings.model_validate(json.loads(raw_payload))
+        self._cached_alert_template_raw_payload = raw_payload
+        self._cached_alert_template_settings = settings
+        return settings.model_copy(deep=True)
 
     async def set_alert_message_template(
         self,
         settings: AlertMessageTemplateSettings,
     ) -> AlertMessageTemplateSettings:
+        raw_payload = settings.model_dump_json()
         await self.db.execute(
             """
             INSERT INTO app_settings (key, payload)
             VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
             """,
-            ("alert_message_template", settings.model_dump_json()),
+            ("alert_message_template", raw_payload),
         )
         await self.db.commit()
-        return settings
+        self._cached_alert_template_raw_payload = raw_payload
+        self._cached_alert_template_settings = settings.model_copy(deep=True)
+        return settings.model_copy(deep=True)
 
     async def get_astro_card_settings(self) -> AstroCardSettings:
         settings = await self.find_astro_card_settings()

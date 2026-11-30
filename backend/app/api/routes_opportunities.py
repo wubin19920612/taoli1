@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Query, Request, Response
@@ -26,6 +28,13 @@ _OPPORTUNITY_SYMBOL_SEARCH_ALIASES = {
 }
 
 
+@dataclass(frozen=True)
+class OpportunityQueryPage:
+    opportunities: list[Opportunity]
+    total: int
+    excluded_stale: int
+
+
 def _parse_csv(value: str | None, default: list[str]) -> list[str]:
     if value is None:
         return default
@@ -37,6 +46,21 @@ def _normalize_opportunity_symbol_query(value: str) -> str:
     return _OPPORTUNITY_SYMBOL_SEARCH_ALIASES.get(normalized, normalized)
 
 
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is UTC:
+        return value
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _max_quote_age_ms(opportunity: Opportunity, current_utc: datetime) -> float:
+    buy_ts = _as_utc(opportunity.buy_local_timestamp or opportunity.last_seen_at)
+    sell_ts = _as_utc(opportunity.sell_local_timestamp or opportunity.last_seen_at)
+    return max(
+        (current_utc - buy_ts).total_seconds() * 1000,
+        (current_utc - sell_ts).total_seconds() * 1000,
+    )
+
+
 async def _risk_settings(request: Request) -> RiskSettings:
     repo = getattr(request.app.state, "settings_repo", None)
     if repo is None:
@@ -44,41 +68,37 @@ async def _risk_settings(request: Request) -> RiskSettings:
     return await repo.get_risk_settings()
 
 
-@router.get("/opportunities", response_model=list[Opportunity] | OpportunityList)
-async def list_opportunities(
+async def query_opportunities(
     request: Request,
-    response: Response,
-    type: str | None = Query(default=None),
-    exclude_types: str | None = Query(default=None),
-    symbol: str | None = Query(default=None),
-    exchange: str | None = Query(default=None),
-    min_open_spread_pct: float | None = Query(default=None),
-    include_risky: bool = Query(default=False),
-    hidden_risk_labels: str | None = Query(default=None),
-    min_volume_24h_k: float | None = Query(default=None, ge=0),
-    limit: int | None = Query(default=None, ge=1, le=1000),
-    sort_by: Annotated[OpportunitySort | None, Query()] = None,
-    sort_order: Literal["asc", "desc"] = Query(default="desc"),
-    include_metadata: bool = Query(default=False),
-) -> list[Opportunity] | OpportunityList:
+    *,
+    type: str | None = None,
+    exclude_types: str | None = None,
+    symbol: str | None = None,
+    exchange: str | None = None,
+    min_open_spread_pct: float | None = None,
+    include_risky: bool = False,
+    hidden_risk_labels: str | None = None,
+    min_volume_24h_k: float | None = None,
+    limit: int | None = None,
+    sort_by: OpportunitySort | None = None,
+    sort_order: Literal["asc", "desc"] = "desc",
+) -> OpportunityQueryPage:
     settings = await _risk_settings(request)
     opportunities = filter_opportunities(
         request.app.state.snapshot_store.get_opportunities(),
         settings,
     )
     current = utc_now()
-    fresh = []
+    current_utc = _as_utc(current)
+    stale_limit_ms = settings.stale_after_seconds * 1000
+    fresh: list[Opportunity] = []
     excluded_stale = 0
     for item in opportunities:
-        aged = opportunity_with_ages(item, now=current)
-        if max(aged.buy_age_ms, aged.sell_age_ms) > settings.stale_after_seconds * 1000:
+        if _max_quote_age_ms(item, current_utc) > stale_limit_ms:
             excluded_stale += 1
         else:
-            fresh.append(aged)
+            fresh.append(item)
     opportunities = fresh
-    # Keep the existing array contract, including for empty results. Clients that
-    # need JSON metadata can explicitly request the additive envelope.
-    response.headers["X-Excluded-Stale"] = str(excluded_stale)
     if type:
         opportunities = [item for item in opportunities if item.type == type]
     allowed_types = {item.value for item in OpportunityType}
@@ -138,11 +158,57 @@ async def list_opportunities(
             reverse=sort_order == "desc",
         )
         opportunities = known + sorted(missing, key=lambda item: item.id)
+    total = len(opportunities)
     if limit is not None:
         opportunities = opportunities[:limit]
+    aged_opportunities = [opportunity_with_ages(item, now=current) for item in opportunities]
+    return OpportunityQueryPage(
+        opportunities=aged_opportunities,
+        total=total,
+        excluded_stale=excluded_stale,
+    )
+
+
+@router.get("/opportunities", response_model=list[Opportunity] | OpportunityList)
+async def list_opportunities(
+    request: Request,
+    response: Response,
+    type: str | None = Query(default=None),
+    exclude_types: str | None = Query(default=None),
+    symbol: str | None = Query(default=None),
+    exchange: str | None = Query(default=None),
+    min_open_spread_pct: float | None = Query(default=None),
+    include_risky: bool = Query(default=False),
+    hidden_risk_labels: str | None = Query(default=None),
+    min_volume_24h_k: float | None = Query(default=None, ge=0),
+    limit: int | None = Query(default=None, ge=1, le=1000),
+    sort_by: Annotated[OpportunitySort | None, Query()] = None,
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    include_metadata: bool = Query(default=False),
+) -> list[Opportunity] | OpportunityList:
+    page = await query_opportunities(
+        request,
+        type=type,
+        exclude_types=exclude_types,
+        symbol=symbol,
+        exchange=exchange,
+        min_open_spread_pct=min_open_spread_pct,
+        include_risky=include_risky,
+        hidden_risk_labels=hidden_risk_labels,
+        min_volume_24h_k=min_volume_24h_k,
+        limit=limit,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
+    # Keep the existing array contract, including for empty results. Clients that
+    # need JSON metadata can explicitly request the additive envelope.
+    response.headers["X-Excluded-Stale"] = str(page.excluded_stale)
     if include_metadata:
-        return OpportunityList(opportunities=opportunities, excluded_stale=excluded_stale)
-    return opportunities
+        return OpportunityList(
+            opportunities=page.opportunities,
+            excluded_stale=page.excluded_stale,
+        )
+    return page.opportunities
 
 
 @router.get("/markets")

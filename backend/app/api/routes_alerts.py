@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import ValidationError
 
 from app.api.routes_settings import _settings_repo
@@ -62,10 +62,27 @@ async def _alert_message_template(request: Request) -> AlertMessageTemplateSetti
     return await repo.get_alert_message_template()
 
 
-async def _resolve_event_message(request: Request, event: AlertEvent) -> str:
-    if event.rule_id == "big_spread" or event.message.startswith(("【强烈推荐】", "【推荐】", "【需评估】")):
+def _event_needs_message_rebuild(event: AlertEvent) -> bool:
+    return not (
+        event.rule_id == "big_spread"
+        or event.message.startswith(("【强烈推荐】", "【推荐】", "【需评估】"))
+    )
+
+
+async def _resolve_event_message(
+    request: Request,
+    event: AlertEvent,
+    *,
+    rules_by_id: dict[str, AlertRule] | None = None,
+    template: AlertMessageTemplateSettings | None = None,
+) -> str:
+    if not _event_needs_message_rebuild(event):
         return event.message
-    rule = await _rule_repo(request).get(event.rule_id)
+    rule = (
+        rules_by_id.get(event.rule_id)
+        if rules_by_id is not None
+        else await _rule_repo(request).get(event.rule_id)
+    )
     if rule is None:
         return event.message
 
@@ -79,12 +96,12 @@ async def _resolve_event_message(request: Request, event: AlertEvent) -> str:
         return event.message
 
     observations = [observe_alert_metrics(row, row.observed_at) for row in reversed(rows)]
-    template = await _alert_message_template(request)
+    resolved_template = template if template is not None else await _alert_message_template(request)
     return build_alert_message(
         rule,
         rows[0],
         observations=observations,
-        template=template.model_copy(update={"format": "detailed"}),
+        template=resolved_template.model_copy(update={"format": "detailed"}),
         include_rating=False,
     )
 
@@ -122,11 +139,26 @@ async def delete_rule(
 
 
 @router.get("/events", response_model=list[AlertEvent])
-async def list_events(request: Request, limit: int = 100) -> list[AlertEvent]:
+async def list_events(
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> list[AlertEvent]:
     events = await _event_repo(request).list(limit=limit)
+    rules_by_id: dict[str, AlertRule] | None = None
+    template: AlertMessageTemplateSettings | None = None
     resolved: list[AlertEvent] = []
     for event in events:
-        resolved_message = await _resolve_event_message(request, event)
+        if _event_needs_message_rebuild(event):
+            if rules_by_id is None:
+                rules_by_id = {rule.id: rule for rule in await _rule_repo(request).list()}
+            if rules_by_id.get(event.rule_id) is not None and template is None:
+                template = await _alert_message_template(request)
+        resolved_message = await _resolve_event_message(
+            request,
+            event,
+            rules_by_id=rules_by_id,
+            template=template,
+        )
         resolved.append(event.model_copy(update={"message": resolved_message}))
     return resolved
 

@@ -257,15 +257,28 @@ class MarketCollector:
             )
 
         with self.stage_timings.measure(sample, "build"):
-            opportunities = await self._build_labeled_opportunities_async(
-                filtered_markets, now=now, budget=budget, risk=risk,
-            )
-            if self.market_validation is not None:
+            if self.market_validation is None:
+                opportunities = await self._build_labeled_opportunities_async(
+                    filtered_markets, now=now, budget=budget, risk=risk,
+                )
+            else:
+                candidates = await build_all_opportunities_async(
+                    filtered_markets,
+                    budget=budget,
+                    spot_fee_pct=self.fee_settings.spot_fee_pct,
+                    future_fee_pct=self.fee_settings.future_fee_pct,
+                    safety_slippage_pct=self.fee_settings.safety_slippage_pct,
+                    now=now,
+                    stale_after_seconds=risk.stale_after_seconds,
+                )
                 by_key = {
                     (m.exchange, m.market_type, m.raw_symbol): m for m in filtered_markets
                 }
-                accepted = []
-                for item in opportunities:
+                collision_symbols = frozenset(
+                    symbol.upper() for symbol in risk.ticker_collision_symbols
+                )
+                opportunities = []
+                for item in candidates:
                     await budget.maybe_yield()
                     a = by_key.get((item.buy_exchange, item.buy_market_type, item.buy_raw_symbol))
                     b = by_key.get((item.sell_exchange, item.sell_market_type, item.sell_raw_symbol))
@@ -274,9 +287,10 @@ class MarketCollector:
                     item.validation = self.market_validation.validate(a, b, risk, annotated=True)
                     if self.market_validation.should_enforce(item.validation) and not item.validation.capabilities.same_asset_opportunity:
                         continue
-                    item.risk_labels = risk_labels_for(item, risk, now)
-                    accepted.append(item)
-                opportunities = accepted
+                    item.risk_labels = risk_labels_for(
+                        item, risk, now, collision_symbols=collision_symbols,
+                    )
+                    opportunities.append(item)
             filtered_opportunities = filter_opportunities(
                 opportunities,
                 risk,

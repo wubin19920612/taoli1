@@ -214,4 +214,66 @@ async def test_detail_without_collector_omits_runtime(app, client):
     assert "collector_runtime" not in data
 
 
+async def test_health_counts_respect_symbol_and_exchange_exclusions_without_extra_copies(app, client, monkeypatch):
+    from app.models.market import MarketSnapshot, MarketType
+    from app.models.opportunity import Opportunity, OpportunityType
+
+    now = datetime.now(UTC)
+    app.state.snapshot_store.set_markets([
+        MarketSnapshot(
+            symbol="BTCUSDT", base="BTC", exchange="binance",
+            market_type=MarketType.SPOT, bid=99, ask=100, timestamp=now, raw_symbol="BTCUSDT",
+        ),
+        MarketSnapshot(
+            symbol="BADUSDT", base="BAD", exchange="binance",
+            market_type=MarketType.SPOT, bid=1, ask=2, timestamp=now, raw_symbol="BADUSDT",
+        ),
+        MarketSnapshot(
+            symbol="ETHUSDT", base="ETH", exchange="okx",
+            market_type=MarketType.SPOT, bid=10, ask=11, timestamp=now, raw_symbol="ETHUSDT",
+        ),
+    ])
+    app.state.snapshot_store.set_opportunities([
+        Opportunity(
+            id="opp-keep", type=OpportunityType.FF, symbol="BTCUSDT",
+            buy_exchange="binance", buy_market_type=MarketType.FUTURE,
+            sell_exchange="gate", sell_market_type=MarketType.FUTURE,
+            open_spread_pct=1.0, close_spread_pct=0.5, fee_adjusted_open_pct=0.8,
+            spread_width_pct=0.5, buy_bid=99, buy_ask=100, sell_bid=101, sell_ask=102,
+            buy_volume_24h_usdt=1_000_000, sell_volume_24h_usdt=1_000_000,
+            risk_labels=[], last_seen_at=now,
+        ),
+        Opportunity(
+            id="opp-ignored", type=OpportunityType.FF, symbol="ETHUSDT",
+            buy_exchange="okx", buy_market_type=MarketType.FUTURE,
+            sell_exchange="gate", sell_market_type=MarketType.FUTURE,
+            open_spread_pct=1.0, close_spread_pct=0.5, fee_adjusted_open_pct=0.8,
+            spread_width_pct=0.5, buy_bid=9, buy_ask=10, sell_bid=11, sell_ask=12,
+            buy_volume_24h_usdt=1_000_000, sell_volume_24h_usdt=1_000_000,
+            risk_labels=[], last_seen_at=now,
+        ),
+    ])
+    app.state.settings_repo = SimpleNamespace(
+        get_risk_settings=AsyncMock(return_value=RiskSettings()),
+    )
+    get_markets_spy = AsyncMock()
+    monkeypatch.setattr(app.state.snapshot_store, "get_markets", lambda: (_ for _ in ()).throw(AssertionError("get_markets should be skipped when sizes() suffices")))
+    unfiltered = await client.get("/api/health", headers=session_headers("test-password"))
+    assert unfiltered.status_code == 200
+    assert unfiltered.json()["markets"] == 3
+    assert unfiltered.json()["opportunities"] == 2
+    monkeypatch.undo()
+    _ = get_markets_spy
+
+    app.state.settings_repo = SimpleNamespace(
+        get_risk_settings=AsyncMock(
+            return_value=RiskSettings(excluded_symbols=["BADUSDT"], ignored_exchanges=["okx"])
+        ),
+    )
+    filtered = await client.get("/api/health", headers=session_headers("test-password"))
+    assert filtered.status_code == 200
+    assert filtered.json()["markets"] == 1
+    assert filtered.json()["opportunities"] == 1
+
+
 pytestmark = pytest.mark.usefixtures("legacy_auth_sessions")

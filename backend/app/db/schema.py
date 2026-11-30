@@ -216,6 +216,11 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
           created_at TEXT NOT NULL
         );
 
+        CREATE INDEX IF NOT EXISTS idx_alert_events_created_at
+          ON alert_events(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_alert_events_rule_symbol_time
+          ON alert_events(rule_id, symbol, created_at DESC);
+
         CREATE TABLE IF NOT EXISTS phone_price_alert_rules (
           id TEXT PRIMARY KEY,
           payload TEXT NOT NULL,
@@ -727,6 +732,8 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_pair_spread_funding_samples_pair_time
           ON pair_spread_funding_samples(pair_key, bucket_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_pair_spread_funding_samples_time
+          ON pair_spread_funding_samples(bucket_at);
 
         CREATE TABLE IF NOT EXISTS pair_spread_presets (
           id TEXT PRIMARY KEY,

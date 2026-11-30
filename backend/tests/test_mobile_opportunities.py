@@ -228,3 +228,25 @@ async def test_mobile_opportunities_hides_failure_details_and_releases_inflight(
     assert secret not in caplog.text
     clock.now += 3
     assert (await client.get(MOBILE)).status_code == 200
+
+
+async def test_mobile_opportunities_only_copies_ages_for_limited_slice(phone, monkeypatch):
+    app, client, _, _ = phone
+    app.state.snapshot_store.set_opportunities([
+        opportunity(f"item-{i}", open_spread_pct=1.0 + i * 0.01) for i in range(60)
+    ])
+    calls = 0
+    orig = routes_opportunities.opportunity_with_ages
+
+    def counting_with_ages(item, *, now):
+        nonlocal calls
+        calls += 1
+        return orig(item, now=now)
+
+    monkeypatch.setattr(routes_opportunities, "opportunity_with_ages", counting_with_ages)
+    response = await client.get(MOBILE, params={"limit": 5})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 60
+    assert len(payload["items"]) == 5
+    assert calls == 5

@@ -1,7 +1,7 @@
 import logging
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api import routes_opportunities as web
 from app.api.mobile_query_utils import MobileQueryLimits
@@ -70,10 +70,8 @@ async def list_mobile_opportunities(
 ) -> MobileOpportunityList:
     with _limits(request).query(request.state.auth_session_hash):
         try:
-            # The web handler always returns an array with include_metadata=False.
-            opportunities = cast(list[Opportunity], await web.list_opportunities(
+            page = await web.query_opportunities(
                 request,
-                Response(),
                 type=opportunity_type,
                 exclude_types=None,
                 symbol=symbol,
@@ -82,15 +80,14 @@ async def list_mobile_opportunities(
                 include_risky=include_risky,
                 hidden_risk_labels=None,
                 min_volume_24h_k=min_volume_24h_k,
-                limit=None,
+                limit=limit,
                 sort_by=sort_by,
                 sort_order=sort_order,
-                include_metadata=False,
-            ))
+            )
             return MobileOpportunityList(
                 observed_at=utc_now(),
-                total=len(opportunities),
-                items=[_mobile_item(item) for item in opportunities[:limit]],
+                total=page.total,
+                items=[_mobile_item(item) for item in page.opportunities],
             )
         except Exception as exc:  # noqa: BLE001 - use the same response for internal failures.
             logger.warning("Mobile opportunities failed (%s)", type(exc).__name__)

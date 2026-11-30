@@ -799,3 +799,69 @@ async def test_collector_keeps_market_collection_when_index_watchlist_fails() ->
     assert result.markets == [btc]
     assert provider.calls == []
     assert monitor.calls == []
+
+
+@pytest.mark.asyncio
+async def test_collector_with_market_validation_computes_risk_labels_once_for_accepted_only(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from app.models.market_identity import MarketKey, PairCapabilities, PairValidationResult
+    from app.services import collector as collector_module
+
+    clock = FakeClock()
+    now = clock.now()
+    spot_ok = market_on("binance", "BTCUSDT").model_copy(
+        update={"market_type": MarketType.SPOT, "bid": 99, "ask": 100, "timestamp": now}
+    )
+    fut_ok = market_on("okx", "BTCUSDT").model_copy(
+        update={"market_type": MarketType.FUTURE, "bid": 102, "ask": 103, "timestamp": now}
+    )
+    spot_blocked = market_on("binance", "AIUSDT").model_copy(
+        update={"market_type": MarketType.SPOT, "bid": 9, "ask": 10, "timestamp": now}
+    )
+    fut_blocked = market_on("okx", "AIUSDT").model_copy(
+        update={"market_type": MarketType.FUTURE, "bid": 11, "ask": 12, "timestamp": now}
+    )
+
+    def validate(a: MarketSnapshot, b: MarketSnapshot, _risk: RiskSettings, *, annotated: bool = False):
+        assert annotated is True
+        allowed = a.symbol == "BTCUSDT"
+        return PairValidationResult(
+            identity_relation="same" if allowed else "different",
+            unit_status="verified",
+            quote_status="executable",
+            buy_market=MarketKey.from_snapshot(a),
+            sell_market=MarketKey.from_snapshot(b),
+            capabilities=PairCapabilities(same_asset_opportunity=allowed),
+            validated_at=now,
+            expires_at=now + timedelta(minutes=5),
+        )
+
+    validation = SimpleNamespace(
+        _mutation_epoch=1,
+        prepare=lambda rows, _risk: asyncio.sleep(0, result=rows),
+        validate=validate,
+        should_enforce=lambda _res: True,
+    )
+    calls: list[tuple[str, frozenset[str] | None]] = []
+    orig_risk_labels_for = collector_module.risk_labels_for
+
+    def counting_risk_labels_for(item, settings, current=None, *, collision_symbols=None):
+        calls.append((item.symbol, collision_symbols))
+        return orig_risk_labels_for(item, settings, current, collision_symbols=collision_symbols)
+
+    monkeypatch.setattr(collector_module, "risk_labels_for", counting_risk_labels_for)
+    risk = RiskSettings(ticker_collision_symbols=["btcusdt", "aiusdt"])
+    store = SnapshotStore()
+    collector = MarketCollector(
+        [FixedAdapter([spot_ok, fut_ok, spot_blocked, fut_blocked])],
+        store,
+        risk_settings=risk,
+        now_fn=clock.now,
+        market_validation=validation,
+    )
+
+    result = await collector.collect_once()
+
+    assert [item.symbol for item in result.opportunities] == ["BTCUSDT"]
+    assert calls == [("BTCUSDT", frozenset({"BTCUSDT", "AIUSDT"}))]
+    assert "SAME_TICKER_RISK" in result.opportunities[0].risk_labels

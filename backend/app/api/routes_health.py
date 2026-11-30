@@ -5,13 +5,13 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from app.core.security import require_authentication
 from app.models.settings import RiskSettings
 from app.services.data_filters import (
+    excluded_symbol_set,
     filter_exchange_errors,
-    filter_markets,
-    filter_opportunities,
     ignored_exchange_set,
     normalize_exchange,
+    normalize_symbol,
 )
-
+from app.services.market_sessions import is_opportunity_tradable
 from app.services.pair_spread_query import realtime_cache_stats
 
 router = APIRouter()
@@ -24,16 +24,21 @@ async def _risk_settings(request: Request) -> RiskSettings:
     return await repo.get_risk_settings()
 
 
-def _exchange_states(request: Request, settings: RiskSettings) -> dict[str, dict[str, object]]:
+def _exchange_states(
+    request: Request,
+    settings: RiskSettings,
+    *,
+    ignored_exchanges: set[str] | None = None,
+) -> dict[str, dict[str, object]]:
     collector = getattr(request.app.state, "market_collector", None)
     if collector is None:
         return {}
     states = collector.exchange_states()
-    ignored_exchanges = ignored_exchange_set(settings)
+    ignored = ignored_exchanges if ignored_exchanges is not None else ignored_exchange_set(settings)
     return {
         exchange: state
         for exchange, state in states.items()
-        if normalize_exchange(exchange) not in ignored_exchanges
+        if normalize_exchange(exchange) not in ignored
     }
 
 
@@ -47,12 +52,37 @@ async def health(request: Request, response: Response) -> dict:
         return {"status": "ok"}
     store = request.app.state.snapshot_store
     settings = await _risk_settings(request)
+    excluded = excluded_symbol_set(settings)
+    ignored = ignored_exchange_set(settings)
+    if not excluded and not ignored and hasattr(store, "sizes"):
+        markets_count = store.sizes()["markets"]
+    else:
+        markets_count = sum(
+            1
+            for market in store.get_markets()
+            if (not excluded or normalize_symbol(market.symbol) not in excluded)
+            and (not ignored or normalize_exchange(market.exchange) not in ignored)
+        )
+    current = datetime.now(UTC)
+    opportunities_count = sum(
+        1
+        for item in store.get_opportunities()
+        if (not excluded or normalize_symbol(item.symbol) not in excluded)
+        and (
+            not ignored
+            or (
+                normalize_exchange(item.buy_exchange) not in ignored
+                and normalize_exchange(item.sell_exchange) not in ignored
+            )
+        )
+        and is_opportunity_tradable(item, current)
+    )
     result = {
         "status": "ok",
-        "markets": len(filter_markets(store.get_markets(), settings)),
-        "opportunities": len(filter_opportunities(store.get_opportunities(), settings)),
+        "markets": markets_count,
+        "opportunities": opportunities_count,
         "exchange_errors": filter_exchange_errors(store.get_exchange_errors(), settings),
-        "exchange_states": _exchange_states(request, settings),
+        "exchange_states": _exchange_states(request, settings, ignored_exchanges=ignored),
     }
     runtime = getattr(request.app.state, "gate_bbo_runtime", None)
     if runtime is not None:

@@ -3571,4 +3571,172 @@ def test_retired_monitor_endpoints_are_unavailable() -> None:
         assert client.get("/api/settings/announcements").status_code == 200
 
 
+@pytest.mark.parametrize("bad_limit", [0, -1, 501])
+def test_alert_events_endpoint_rejects_out_of_bounds_limit(bad_limit: int) -> None:
+    app = create_app()
+    app.state.alert_event_repo = FakeAlertEventRepository([])
+    client = TestClient(app)
+
+    assert client.get(f"/api/alerts/events?limit={bad_limit}").status_code == 422
+    assert client.get("/api/alerts/events?limit=500").status_code == 200
+
+
+def test_alert_events_endpoint_reuses_rules_and_template_within_single_request() -> None:
+    app = create_app()
+    rule = AlertRule(id="rule-1", name="FF 价差", types=["FF"], consecutive_hits=1)
+    events = [
+        AlertEvent(
+            id=f"evt-{idx}",
+            rule_id="rule-1",
+            opportunity_id="opp-1",
+            symbol="BTCUSDT",
+            status="sent",
+            message="legacy summary",
+            created_at=datetime(2026, 5, 20, 12, 39, 17, tzinfo=UTC),
+        )
+        for idx in range(4)
+    ]
+    history_row = OpportunityHistoryRow(
+        observed_at=datetime(2026, 5, 20, 12, 39, 17, tzinfo=UTC),
+        opportunity_id="opp-1",
+        type=OpportunityType.FF,
+        symbol="BTCUSDT",
+        buy_exchange="binance",
+        buy_market_type=MarketType.FUTURE,
+        sell_exchange="okx",
+        sell_market_type=MarketType.FUTURE,
+        open_spread_pct=1.0,
+        close_spread_pct=0.5,
+        fee_adjusted_open_pct=0.8,
+        spread_width_pct=0.5,
+        buy_volume_24h_usdt=10_000_000,
+        sell_volume_24h_usdt=12_000_000,
+        risk_labels=[],
+    )
+    list_Mock = AsyncMock(return_value=[rule])
+    get_Mock = AsyncMock(side_effect=AssertionError("per-row get() should not be called"))
+    template_Mock = AsyncMock(return_value=AlertMessageTemplateSettings())
+    app.state.alert_rule_repo = Mock(list=list_Mock, get=get_Mock)
+    app.state.alert_event_repo = FakeAlertEventRepository(events)
+    app.state.history_repo = FakeHistoryRepository([history_row])
+    app.state.settings_repo = Mock(get_alert_message_template=template_Mock)
+
+    response = TestClient(app).get("/api/alerts/events?limit=200")
+
+    assert response.status_code == 200
+    assert len(response.json()) == 4
+    assert list_Mock.await_count == 1
+    assert template_Mock.await_count == 1
+
+
+def test_list_opportunities_defers_age_copy_until_after_sort_and_limit(monkeypatch) -> None:
+    from app.api import routes_opportunities
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(routes_opportunities, "utc_now", lambda: now)
+
+    rows = [
+        make_opportunity().model_copy(
+            update={
+                "id": f"fresh-{idx:02d}",
+                "symbol": f"COIN{idx:02d}USDT",
+                "open_spread_pct": 0.5 + idx * 0.1,
+                "buy_local_timestamp": now - timedelta(seconds=5),
+                "sell_local_timestamp": now - timedelta(seconds=3),
+                "last_seen_at": now - timedelta(seconds=5),
+            }
+        )
+        for idx in range(30)
+    ]
+    rows.extend(
+        make_opportunity().model_copy(
+            update={
+                "id": f"stale-{idx}",
+                "buy_local_timestamp": now - timedelta(seconds=45),
+                "sell_local_timestamp": now - timedelta(seconds=2),
+                "last_seen_at": now - timedelta(seconds=45),
+            }
+        )
+        for idx in range(3)
+    )
+    store = SnapshotStore()
+    store.set_opportunities(rows)
+    app = create_app(snapshot_store=store)
+    client = TestClient(app)
+
+    calls = 0
+    orig_with_ages = routes_opportunities.opportunity_with_ages
+
+    def counting_with_ages(item: Opportunity, *, now: datetime) -> Opportunity:
+        nonlocal calls
+        calls += 1
+        return orig_with_ages(item, now=now)
+
+    monkeypatch.setattr(routes_opportunities, "opportunity_with_ages", counting_with_ages)
+    response = client.get("/api/opportunities?limit=10&sort_by=open_spread_pct&sort_order=desc&include_metadata=true")
+
+    assert response.status_code == 200
+    assert response.headers["X-Excluded-Stale"] == "3"
+    body = response.json()
+    assert body["excluded_stale"] == 3
+    assert len(body["opportunities"]) == 10
+    assert [item["id"] for item in body["opportunities"]] == [f"fresh-{idx:02d}" for idx in range(29, 19, -1)]
+    assert body["opportunities"][0]["buy_age_ms"] == 5000.0
+    assert calls == 10
+
+
+@pytest.mark.asyncio
+async def test_sse_stream_skips_serialization_when_snapshot_versions_and_errors_unchanged(monkeypatch) -> None:
+    import json as std_json
+    from types import SimpleNamespace
+    from starlette.requests import Request
+    from app.api import stream as stream_module
+
+    store = SnapshotStore()
+    store.set_opportunities([make_opportunity()])
+    store.mark_published(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    app = create_app(
+        snapshot_store=store,
+        settings=Settings(dashboard_auth_disabled=True),
+    )
+
+    dumps_calls = 0
+    orig_dumps = std_json.dumps
+
+    def counting_dumps(obj, *args, **kwargs):
+        nonlocal dumps_calls
+        dumps_calls += 1
+        return orig_dumps(obj, *args, **kwargs)
+
+    ticks = 0
+
+    async def fake_sleep(_seconds: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 3:
+            # First two sleeps had no store changes; on tick 3 advance opportunities.
+            store.set_opportunities([make_opportunity().model_copy(update={"id": "opp-2"})])
+
+    monkeypatch.setattr(stream_module.json, "dumps", counting_dumps)
+    monkeypatch.setattr(stream_module.asyncio, "sleep", fake_sleep)
+
+    request = Request(
+        {"type": "http", "method": "GET", "path": "/api/stream", "app": app, "headers": []},
+        receive=AsyncMock(return_value={"type": "http.request"}),
+    )
+    gen = stream_module._event_stream(request)
+    try:
+        first_chunk = await anext(gen)
+        assert '"id":"opp"' in first_chunk
+        assert dumps_calls == 1
+
+        second_chunk = await anext(gen)
+        assert '"id":"opp-2"' in second_chunk
+        # Ticks 1 and 2 short-circuited without calling json.dumps; tick 3 serialized once.
+        assert ticks == 3
+        assert dumps_calls == 2
+    finally:
+        await gen.aclose()
+
+
 pytestmark = [*([pytestmark] if "pytestmark" in globals() and not isinstance(pytestmark, list) else globals().get("pytestmark", [])), pytest.mark.usefixtures("legacy_auth_sessions")]

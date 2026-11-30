@@ -239,7 +239,18 @@ async def test_old_db_preserves_rule_events_and_sessions(tmp_path):
         async with db.execute("PRAGMA table_info(alert_events)") as cursor:
             assert [tuple(row) for row in await cursor.fetchall()] == columns
         async with db.execute(schema_query) as cursor:
-            assert [tuple(row) for row in await cursor.fetchall()] == definition
+            schema_rows = [tuple(row) for row in await cursor.fetchall()]
+            assert [
+                row for row in schema_rows
+                if row[0] == "table" or row[1].startswith("sqlite_autoindex")
+            ] == definition
+            assert [
+                row[1] for row in schema_rows
+                if row[0] == "index" and not row[1].startswith("sqlite_autoindex")
+            ] == [
+                "idx_alert_events_created_at",
+                "idx_alert_events_rule_symbol_time",
+            ]
         async with db.execute("SELECT message FROM alert_events") as cursor:
             assert (await cursor.fetchone())[0] == "old message"
         assert await MobileAlertRepository(db).list(0, 200) == []
