@@ -1,8 +1,14 @@
 import asyncio
+import logging
+import os
+import re
 import sqlite3
+import stat
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
+from math import isfinite
+from operator import attrgetter
 from pathlib import Path as FilePath
 from time import monotonic
 from typing import Literal
@@ -16,6 +22,7 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
 from app.api import (
+    mobile_query_utils,
     routes_mobile_app,
     routes_mobile_funding,
     routes_mobile_instruments,
@@ -174,10 +181,34 @@ async def _inbox_lifespan(app: FastAPI):
     yield
 
 
+_ENTITY_TAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e\x80-\xff]*"')
+_ENTITY_TAG_LIST = re.compile(
+    rf'(?:[ \t]*(?:{_ENTITY_TAG.pattern}[ \t]*)?,)*[ \t]*(?:{_ENTITY_TAG.pattern}[ \t]*)?'
+)
+
+
+def _if_none_match_matches(if_none_match: str | None, etag: str) -> bool:
+    if if_none_match is None:
+        return False
+    if if_none_match.strip(" \t") == "*":
+        return True
+    # Opaque tags can contain commas, so validate the list before extracting tags.
+    if not _ENTITY_TAG_LIST.fullmatch(if_none_match):
+        return False
+    opaque_tag = etag.removeprefix("W/")
+    return any(tag.removeprefix("W/") == opaque_tag for tag in _ENTITY_TAG.findall(if_none_match))
+
+
 class _InboxImageResponse(Response):
-    def __init__(self, path: FilePath, media_type: str):
+    def __init__(
+        self, path: FilePath, media_type: str, *, item_id: UUID, number: int,
+        if_none_match: str | None,
+    ):
         super().__init__(media_type=media_type)
         self.path = path
+        self.item_id = item_id
+        self.number = number
+        self.if_none_match = if_none_match
 
     async def __call__(self, scope, receive, send) -> None:
         try:
@@ -186,15 +217,46 @@ class _InboxImageResponse(Response):
             response = JSONResponse({"detail": "收件箱图片已清理"}, status_code=410)
             await response(scope, receive, send)
             return
+        except OSError:
+            response = JSONResponse({"detail": "收件箱图片暂不可读"}, status_code=503)
+            await response(scope, receive, send)
+            return
 
         async def chunks():
             while chunk := await source.read(CHUNK_SIZE):
                 yield chunk
 
-        async with source:
-            response = StreamingResponse(chunks(), media_type=self.media_type,
-                                         headers={"X-Content-Type-Options": "nosniff"})
+        try:
+            try:
+                st = os.fstat(source.wrapped.fileno())
+            except OSError:
+                response = JSONResponse({"detail": "收件箱图片暂不可读"}, status_code=503)
+                await response(scope, receive, send)
+                return
+            if not stat.S_ISREG(st.st_mode):
+                response = JSONResponse({"detail": "收件箱图片已清理"}, status_code=410)
+                await response(scope, receive, send)
+                return
+            etag = f'W/"{self.item_id}-{self.number}-{st.st_size}-{st.st_mtime_ns}"'
+            validation_headers = {
+                "ETag": etag,
+                "Cache-Control": "private, no-cache",
+                "Vary": "Cookie",
+                "X-Content-Type-Options": "nosniff",
+            }
+            if _if_none_match_matches(self.if_none_match, etag):
+                response = Response(status_code=304, headers=validation_headers)
+            else:
+                response = StreamingResponse(
+                    chunks(), media_type=self.media_type,
+                    headers={**validation_headers, "Content-Length": str(st.st_size)},
+                )
             await response(scope, receive, send)
+        finally:
+            try:
+                await source.aclose()
+            except OSError:
+                logging.getLogger(__name__).warning("关闭收件箱图片文件失败", exc_info=True)
 
 
 inbox = APIRouter(prefix="/inbox", dependencies=[Depends(require_session)], route_class=_InboxRoute,
@@ -217,7 +279,11 @@ async def list_inbox_items(request: Request, limit: int = Query(50, ge=1, le=200
 @inbox.get("/{item_id}/images/{number}")
 async def get_inbox_image(request: Request, item_id: UUID, number: int = Path(ge=1, le=MAX_IMAGES)):
     path, media_type = await request.app.state.mobile_inbox.image(item_id, number)
-    return _InboxImageResponse(path, media_type)
+    if_none_match = ", ".join(request.headers.getlist("if-none-match")) or None
+    return _InboxImageResponse(
+        path, media_type, item_id=item_id, number=number,
+        if_none_match=if_none_match,
+    )
 
 
 @inbox.delete("/{item_id}")
@@ -353,6 +419,11 @@ async def update_card_params(payload: CardParamsUpdate, request: Request):
 router.include_router(controls)
 
 
+@router.get("/session", status_code=204, dependencies=[Depends(require_session)])
+async def mobile_session() -> Response:
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/summary", response_model=MobileSummary)
 async def mobile_summary(request: Request):
     return await summary(request, await list_astro_pairs(request))
@@ -426,10 +497,16 @@ async def _history_for_pair(request: Request, pair: dict, hours: int) -> CardHis
     # reference series; the live summary separately prices the executable sides.
     scale_a = alias_a.price_multiplier
     scale_b = reference(pair) * scale_a if ratio_mode(pair) else alias_b.price_multiplier
-    points = []
+    points: list[HistoryPoint] = []
     for point in history.points:
         spread = spread_pct(point.leg1_close * scale_a, point.leg2_close * scale_b)
+        if not isfinite(spread):
+            continue
         points.append(HistoryPoint(t=point.bucket_at, open_spread=spread, close_spread=spread))
+    if len(points) > mobile_query_utils.MAX_POINTS:
+        points = mobile_query_utils.downsample(
+            points, timestamp=attrgetter("t"), value=attrgetter("open_spread"),
+        )
     return CardHistory(
         points=points,
         open_condition=condition(pair, "openPosition"),

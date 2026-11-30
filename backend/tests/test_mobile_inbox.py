@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import aiosqlite
 import httpx
 import pytest
+from anyio import AsyncFile
 from auth_helpers import TEST_TOTP_SECRET
 
 from app.core.config import Settings
@@ -145,6 +146,47 @@ async def test_text_and_multiple_images_idempotent_and_safe_download(signed_in, 
     assert (await client.delete(url)).status_code == 404
     assert (await client.get(f"{url}/images/1")).status_code == 404
     assert _item(await client.get(INBOX)) == [text_only]
+
+
+async def test_image_cache_revalidation(signed_in, monkeypatch):
+    app, client = signed_in
+    created = _item(await _upload(client, images=(PNG,)))
+    item_id = created["id"]
+    item_url = f"{INBOX}/{item_id}"
+    image_url = f"{item_url}/images/1"
+    st = (app.state.mobile_inbox.root / item_id / "1.png").stat()
+    etag = f'W/"{item_id}-1-{len(PNG)}-{st.st_mtime_ns}"'
+    validation_headers = {
+        "etag": etag,
+        "cache-control": "private, no-cache",
+        "vary": "Cookie",
+        "x-content-type-options": "nosniff",
+    }
+    response = await client.get(image_url)
+    assert response.status_code == 200
+    assert response.content == PNG
+    assert response.headers["content-length"] == str(len(PNG))
+    assert {key: response.headers[key] for key in validation_headers} == validation_headers
+
+    async def unexpected_read(*args, **kwargs):
+        pytest.fail("A 304 response must not read the image body")
+
+    strong_etag = etag.removeprefix("W/")
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncFile, "read", unexpected_read)
+        for condition in (etag, strong_etag, f'"other,tag", {etag}, "last"', "*"):
+            response = await client.get(image_url, headers={"If-None-Match": condition})
+            assert response.status_code == 304
+            assert response.content == b""
+            assert {key: response.headers[key] for key in validation_headers} == validation_headers
+
+    for condition in ('W/"different"', strong_etag.strip('"'), f'*, {etag}'):
+        response = await client.get(image_url, headers={"If-None-Match": condition})
+        assert response.status_code == 200
+        assert response.content == PNG
+
+    assert _item(await client.delete(item_url)) == {"ok": True}
+    assert (await client.get(image_url, headers={"If-None-Match": etag})).status_code == 404
 
 
 @pytest.mark.parametrize("fields", [
@@ -338,6 +380,10 @@ async def test_delete_and_purge_commit_database_before_file_cleanup(signed_in, m
     inbox = app.state.mobile_inbox
     deleted = _item(await _upload(client, images=(PNG,)))
     purged = _item(await _upload(client, images=(JPEG,)))
+    purged_image_url = f"{INBOX}/{purged['id']}/images/1"
+    download = await client.get(purged_image_url)
+    assert download.status_code == 200
+    etag = download.headers["etag"]
     await inbox.db.execute("UPDATE mobile_inbox_items SET synced_at = 1 WHERE id = ?", (purged["id"],))
     seen = {}
 
@@ -355,13 +401,23 @@ async def test_delete_and_purge_commit_database_before_file_cleanup(signed_in, m
     assert seen[purged["id"]][0] > 0
     assert (inbox.root / deleted["id"]).exists() and (inbox.root / purged["id"]).exists()
     assert (await client.get(f"{INBOX}/{purged['id']}/images/1")).status_code == 410
+    conditional = await client.get(purged_image_url, headers={"If-None-Match": etag})
+    assert conditional.status_code == 410
+    assert conditional.json() == {"detail": "收件箱图片已清理"}
     assert sum("Could not remove mobile inbox files" in message for message in caplog.messages) == 2
 
 
-async def test_disappearing_image_is_gone_before_response_starts(signed_in, monkeypatch):
+@pytest.mark.parametrize("conditional", [False, True])
+async def test_disappearing_image_is_gone_before_response_starts(signed_in, monkeypatch, conditional):
     app, client = signed_in
     inbox = app.state.mobile_inbox
     item = _item(await _upload(client, images=(PNG,)))
+    image_url = f"{INBOX}/{item['id']}/images/1"
+    headers = {}
+    if conditional:
+        download = await client.get(image_url)
+        assert download.status_code == 200
+        headers["If-None-Match"] = download.headers["etag"]
     image = inbox.image
 
     async def resolve_then_remove(item_id, number):
@@ -370,7 +426,7 @@ async def test_disappearing_image_is_gone_before_response_starts(signed_in, monk
         return path, media_type
 
     monkeypatch.setattr(inbox, "image", resolve_then_remove)
-    response = await client.get(f"{INBOX}/{item['id']}/images/1")
+    response = await client.get(image_url, headers=headers)
     assert response.status_code == 410
     assert response.json() == {"detail": "收件箱图片已清理"}
 

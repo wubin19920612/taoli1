@@ -12,6 +12,7 @@ import httpx
 import pytest
 from auth_helpers import TEST_TOTP_SECRET
 
+from app.api import routes_mobile
 from app.core.config import Settings
 from app.core.totp import totp_at
 from app.db.auth import AuthStore, session_hash
@@ -19,6 +20,7 @@ from app.db.database import connect_database
 from app.db.repositories import MobileAlertRepository
 from app.db.schema import initialize_schema
 from app.main import create_app
+from app.models.settings import RiskSettings, SymbolAlias
 from app.services.feishu import FeishuConfig, FeishuNotifier
 
 
@@ -156,6 +158,43 @@ async def test_scope_whitelist_full_session_token_and_replay(mobile_app):
     assert (await client.get("/api/mobile/summary")).status_code == 401
 
 
+@pytest.mark.parametrize("scope", ["mobile_readonly", "full"])
+async def test_session_probe_checks_cookie_without_loading_mobile_data(mobile_app, monkeypatch, scope):
+    app, client = mobile_app
+    summary = AsyncMock()
+    pins = AsyncMock()
+    control_status = AsyncMock()
+    monkeypatch.setattr(routes_mobile, "summary", summary)
+    monkeypatch.setattr(app.state.mobile_pins_repo, "list", pins)
+    monkeypatch.setattr(app.state.mobile_card_control, "status", control_status)
+
+    path = "/api/mobile/session"
+    assert (await client.get(path)).status_code == 401
+    assert (await client.get(path, headers={"X-Api-Token": "a" * 64})).status_code == 401
+
+    login = await client.post("/api/auth/login", json={
+        "password": "fixture",
+        "code": totp_at(TEST_TOTP_SECRET, int(time.time() // 30)),
+        "scope": scope,
+    })
+    assert login.status_code == 200, login.text
+    cookie = client.cookies.get("taoli1_session")
+    assert cookie
+    response = await client.get(path)
+    assert response.status_code == 204
+    assert response.content == b""
+    assert response.headers["cache-control"] == "no-store"
+
+    assert (await client.post("/api/auth/logout")).status_code == 200
+    client.cookies.set("taoli1_session", cookie)
+    assert (await client.get(path)).status_code == 401
+
+    app.state.astro_client.list_pairs_cached.assert_not_awaited()
+    summary.assert_not_awaited()
+    pins.assert_not_awaited()
+    control_status.assert_not_awaited()
+
+
 async def test_login_scopes_share_rate_limit(mobile_app):
     _, client = mobile_app
     for index in range(30):
@@ -281,6 +320,62 @@ async def test_history_uses_exact_route_and_labels_candle_estimates(mobile_app, 
     for hours, status in ((0, 422), (72, 200), (73, 422)):
         assert (await client.get(path, params={"hours": hours})).status_code == status
     assert (await client.get(f"/api/mobile/cards/{prefix}missing/history")).status_code == 404
+
+
+@pytest.mark.parametrize("by_id", [False, True], ids=["by-name", "by-id"])
+@pytest.mark.parametrize("count", [800, 1200])
+@pytest.mark.parametrize("card_type, symbol_b, scale_b", [("FF", "BTC", 3), ("FFR", "ETH", 8)])
+async def test_card_history_caps_points_after_scaling(mobile_app, by_id, count, card_type, symbol_b, scale_b):
+    app, client = mobile_app
+    name = "BTC" if card_type == "FF" else f"BTC-{symbol_b}"
+    app.state.astro_client.list_pairs_cached.return_value = [
+        {
+            "id": "Card-A", "name": name, "type": card_type, "buyEx": "gate",
+            "sellEx": "binance", "regressionValue": 4,
+        },
+    ]
+    await app.state.settings_repo.set_risk_settings(RiskSettings(symbol_aliases=[
+        SymbolAlias(exchange="gate", symbol="BTC", canonical_symbol="BTC", price_multiplier=2),
+        SymbolAlias(exchange="binance", symbol=symbol_b, canonical_symbol=symbol_b, price_multiplier=3),
+    ]))
+
+    candles = [(30 + i % 7, 28 + i % 5) for i in range(count)]
+    candles[301] = (2, 20)
+    candles[701] = (30, 1)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    points = []
+    expected = {}
+    for i, (a, b) in enumerate(candles):
+        at = start + timedelta(minutes=i)
+        points.append(SimpleNamespace(bucket_at=at, leg1_close=a, leg2_close=b))
+        left, right = a * 2, b * scale_b
+        expected[at] = 200 * (right - left) / (left + right)
+    service = SimpleNamespace(
+        query=AsyncMock(return_value=SimpleNamespace(points=points)), aclose=AsyncMock(),
+    )
+    app.state.pair_spread_query_service_factory = lambda: service
+
+    card_path = "by-id/Card-A" if by_id else name
+    response = await client.get(
+        f"/api/mobile/cards/{card_path}/history", headers={"X-Api-Token": "a" * 64},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert set(data) == {"points", "open_condition", "close_condition", "price_source"}
+    result = data["points"]
+    timestamps = [datetime.fromisoformat(point["t"]) for point in result]
+    if count <= 800:
+        assert timestamps == list(expected)
+    else:
+        assert len(result) <= 800
+        assert timestamps == sorted(set(timestamps))
+        assert timestamps[0] == points[0].bucket_at
+        assert timestamps[-1] == points[-1].bucket_at
+        assert min(expected, key=expected.__getitem__) in timestamps
+        assert max(expected, key=expected.__getitem__) in timestamps
+    for at, point in zip(timestamps, result):
+        assert set(point) == {"t", "open_spread", "close_spread"}
+        assert point["open_spread"] == point["close_spread"] == pytest.approx(expected[at])
 
 
 async def test_mobile_readonly_history_by_id_resolves_duplicate_names(mobile_app):
