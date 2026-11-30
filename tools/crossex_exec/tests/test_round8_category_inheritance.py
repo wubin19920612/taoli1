@@ -10,7 +10,7 @@ from tools.crossex_exec.accounts import FeeSnapshot
 from tools.crossex_exec.admission import SKIP_REASONS
 from tools.crossex_exec.api_data import JournalView
 from tools.crossex_exec.policy import Instrument
-from tools.crossex_exec.universe import Universe
+from tools.crossex_exec.universe import Universe, category
 from test_exec import setUpModule, tearDownModule
 import test_round7 as admission_fixtures
 import test_round8_universe as universe_fixtures
@@ -54,19 +54,30 @@ class CategoryInheritanceTests(unittest.TestCase):
         self.assertEqual({name: self.store.meta(name) for name in before}, before)
         self.assertEqual([gate.category, bybit.category], ['unconfirmed']*2)
 
-    def test_only_okx_and_bitget_futures_can_supply_metadata_crypto(self):
+    def test_only_okx_bitget_and_verified_binance_futures_can_supply_metadata_crypto(self):
         target = native('gate', 'BLESS', 'unconfirmed')
         for ex in ('okx', 'bitget', 'binance', 'bybit', 'aster'):
             for market_type in ('future', 'spot'):
                 donor = native(ex, 'BLESS')
+                if ex == 'binance':
+                    donor.category = category(ex, {'underlyingType': 'COIN', 'underlyingSubType': ['storage']})
                 donor = replace(donor, market=replace(donor.market, market_type=market_type))
                 self.publish([target, donor], [1, 1])
                 with self.subTest(exchange=ex, market_type=market_type):
-                    if ex in ('okx', 'bitget') and market_type == 'future':
+                    if ex in ('okx', 'bitget', 'binance') and market_type == 'future':
                         self.assertEqual(self.universe.eligibility(target), ('crypto', None))
                     else:
                         with self.assertRaisesRegex(ValueError, '^category_unconfirmed$'):
                             self.universe.eligibility(target)
+
+    def test_empty_or_legacy_binance_category_cannot_donate(self):
+        target = native('gate', 'BLESS', 'unconfirmed')
+        for kind in (category('binance', dict(underlyingType='COIN', underlyingSubType=[])), 'crypto'):
+            donor = native('binance', 'BLESS', kind)
+            self.publish([target, donor], [1, 1])
+            self.assertEqual(self.universe.eligibility(donor), ('crypto', None))
+            with self.assertRaisesRegex(ValueError, '^category_unconfirmed$'):
+                self.universe.eligibility(target)
 
     def test_unknown_gate_and_bybit_without_trusted_metadata_stay_unconfirmed(self):
         rows = [native(ex, 'BLESS', 'unconfirmed') for ex in ('gate', 'bybit', 'bitget')]
@@ -101,18 +112,20 @@ class CategoryInheritanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^category_unconfirmed$'):
             self.universe.eligibility(target)
 
-    def test_admin_fields_block_inheritance_including_explicit_unexclude(self):
+    def test_admin_fields_block_inheritance_and_unexclude_restores_it(self):
         target, donor = native('gate', 'BLESS', 'unconfirmed'), native('bitget', 'BLESS')
         self.publish([target, donor], [1, 1])
         self.assertEqual(self.universe.eligibility(target), ('crypto', None))
         for decision, reason in (({'excluded': True}, 'excluded'),
-                                 ({'excluded': False}, 'category_unconfirmed'),
+                                 ({'markets': [donor.market.key]}, 'category_unconfirmed'),
                                  ({'category': 'listed_equity'}, 'category_unconfirmed'),
                                  ({'category': 'crypto', 'markets': [donor.market.key]}, 'category_unconfirmed')):
             self.store.set_meta('universe_decisions', {'BLESS': decision})
             with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, '^'+reason+'$'):
                 self.universe.eligibility(target)
         self.store.set_meta('universe_decisions', {})
+        self.universe.exclude('BLESS', True)
+        self.universe.exclude('BLESS', False)
         self.assertEqual(self.universe.eligibility(target), ('crypto', None))
 
     def test_selected_admin_markets_keep_priority_and_source(self):

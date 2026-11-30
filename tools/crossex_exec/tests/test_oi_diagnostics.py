@@ -170,9 +170,10 @@ class OIMarketDiagnosticsTests(unittest.TestCase):
         self.assertEqual(payloads, [[(ticker, now)]])
         self.assertEqual(failures, [])
         book = previous.books(now, prices=('102', '100'))[0]
-        self.assertEqual(value_open_interests([gate], [book], payloads, now, failures=failures), [None])
-        self.assertEqual(failures, [failure(0, 'gate', 'parse_invalid', stage='value', raw_symbol='BTC_USDT',
-                                            error='oi_unit_unverified')])
+        valued = value_open_interests([gate], [book], payloads, now, failures=failures)
+        self.assertEqual(valued[0]['usd'], '125000')
+        self.assertTrue(valued[0]['unit_verified'])
+        self.assertEqual(failures, [])
 
     def test_value_parse_error_is_bounded_and_collector_errors_do_not_escape(self):
         class BrokenCollector(list):

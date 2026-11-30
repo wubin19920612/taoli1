@@ -8,12 +8,17 @@ import time
 from types import MappingProxyType
 
 from tools.fill_sim.core import dec
-from .policy import Instrument
+from .policy import BinanceCategory, Instrument
 
 
 FORBIDDEN = ('pre_ipo', 'commodity')
 PRE_IPO_BASES = frozenset(('ANTHROPIC', 'OPENAI'))
 COMMODITY_BASES = frozenset(('PAXG', 'XAUT', 'XAU', 'XAG'))
+BINANCE_CRYPTO_SUBTYPES = frozenset({
+    'DEFI', 'HOT', 'BSC', 'NFT', 'AI', 'MEME', 'LAYER1', 'LAYER2', 'PAYMENTS', 'POW', 'STORAGE',
+    'GAMING', 'INFRASTRUCTURE', 'METAVERSE', 'POLKADOT', 'SOLANA', 'DEX', 'CEX', 'PRIVACY',
+    'FAN_TOKEN', 'ZK', 'ORACLE', 'LENDING', 'LSD',
+})
 PREFIXES = (('1000000', 1000000), ('100000', 100000), ('10000', 10000),
             ('1000', 1000), ('1M', 1000000), ('K', 1000))
 
@@ -33,14 +38,17 @@ def category(ex, row):
         return 'commodity'
     if tokens & {'STOCK', 'STOCKS', 'ETF'}:
         return 'listed_equity'
+    if tokens & {'RWA', 'TRADFI', 'EQUITY', 'EQUITIES'}:
+        return 'unconfirmed'
     if ex == 'okx':
         return {'1': 'crypto', '3': 'listed_equity', '4': 'commodity', '5': 'commodity', '6': 'commodity'}.get(row.get('instCategory'), 'unconfirmed')
     if ex == 'bitget':
         return 'crypto' if row.get('isRwa') == 'NO' else 'unconfirmed'
     if ex == 'binance' and row.get('underlyingType') == 'COIN' and isinstance(subs, list):
-        # Unknown subtypes could be new RWA/TradFi categories; never guess.
-        if set(subs) <= {'DEFI', 'HOT', 'BSC', 'NFT', 'AI', 'MEME', 'LAYER1', 'LAYER2', 'PAYMENTS'}:
-            return 'crypto'
+        if not subs:
+            return 'crypto'  # 兼容旧分类，空子类不提供继承证据。
+        if {str(v).upper() for v in subs} <= BINANCE_CRYPTO_SUBTYPES:
+            return BinanceCategory.VERIFIED_CRYPTO
     return 'unconfirmed'
 
 
@@ -51,6 +59,23 @@ def alias(base):
         if base.startswith(prefix) and len(base)-len(prefix) >= 3:
             return base[len(prefix):], multiplier
     return base, 1
+
+
+def validate_resolved_market(market, instrument, store=None):
+    """确认映射允许上游按原生或共同单位报价，其余规格仍逐项校验。"""
+    spec = instrument.spec
+    confirmed = False
+    if instrument.mapping_id and instrument.canonical_base and instrument.multiplier != 1:
+        if store is None:
+            confirmed = True
+        else:
+            row = (store.meta('symbol_mappings', {}) or {}).get(instrument.mapping_id, {})
+            confirmed = (row.get('status') == 'confirmed' and any(
+                leg.get('market_key') == instrument.market.key and dec(leg.get('quantity_multiplier')) == instrument.multiplier
+                for leg in row.get('legs', ())))
+    if confirmed and dec(market.price_multiplier) == dec(spec.price_multiplier) / instrument.multiplier:
+        market = replace(market, price_multiplier=spec.price_multiplier)
+    return spec.validate(market)
 
 
 def check_mapping_ratio(instruments, books):
@@ -163,14 +188,15 @@ class Universe:
             raise ValueError('category_unconfirmed')
         if i.category == 'crypto':
             return dict(category='crypto', underlying_market=None, category_source='metadata')
-        # Even an explicit excluded=False is an administrator decision. Only
-        # exact raw bases may inherit; aliases and canonical mappings are not proof.
-        if i.category == 'unconfirmed' and 'category' not in choice and 'excluded' not in choice:
+        # 解禁后恢复精确同名继承；手动分类和市场选择仍优先。
+        if (i.category == 'unconfirmed' and 'category' not in choice
+                and not choice.get('excluded') and not choice.get('markets')):
             catalog = self._inheritance_catalog() if catalog is None else catalog
             same_base = [other for other in catalog.values() if other.spec.base == i.spec.base]
             if not any(other.category in ('listed_equity', *FORBIDDEN) for other in same_base):
                 sources = sorted({other.market.exchange for other in same_base
-                                  if other.market.exchange in ('okx', 'bitget') and other.market.market_type == 'future'
+                                  if other.market.exchange in ('okx', 'bitget', 'binance') and other.market.market_type == 'future'
+                                  and (other.market.exchange != 'binance' or other.category is BinanceCategory.VERIFIED_CRYPTO)
                                   and other.category == 'crypto' and not other.trading_blocked})
                 if sources:
                     return dict(category='crypto', underlying_market=None, category_source='inherited:'+sources[0])

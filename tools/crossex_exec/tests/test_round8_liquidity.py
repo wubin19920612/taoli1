@@ -197,7 +197,8 @@ class GateTickerOITests(unittest.TestCase):
                 row, = value_open_interests([mapped], [mapped.common_book(native)], payloads, 1000)
                 self.assertEqual(row, dict(market_key=self.market.key, usd='26887353.5280', at=999.5, unit='USDT',
                                            unit_verified=True, source=url, evidence=dict(
-                                               total_size='804216', quanto_multiplier='10', mark_price='3.3433')))
+                                               total_size='804216', quanto_multiplier='10', mark_price='3.3433',
+                                               mark_vs_mid_bps='-7.17')))
 
     def test_single_ticker_and_exact_contract_are_required(self):
         for data in ([], [self.ticker, self.ticker], self.ticker, None):
@@ -230,15 +231,15 @@ class GateTickerOITests(unittest.TestCase):
 
     def test_one_percent_mark_boundary_applies_even_to_a_real_midpoint_of_one(self):
         for price in (dec(1), dec('3.3433')):
-            for ratio in ('.99', '1.01', '.98999', '1.01001'):
+            for ratio in ('.99', '1.01', '.98999', '1.01001', '.85', '1.15'):
                 ticker = dict(self.ticker, mark_price=str(price*dec(ratio)))
                 with self.subTest(price=price, ratio=ratio):
-                    if ratio in ('.99', '1.01'):
-                        self.assertTrue(self.parse([ticker], price=price)['unit_verified'])
-                    else:
-                        with self.assertRaisesRegex(ValueError, '^oi_unit_unverified$'):
-                            self.parse([ticker], price=price)
-        self.assertTrue(self.parse([self.ticker], price=None)['unit_verified'])
+                    row = self.parse([ticker], price=price)
+                    self.assertTrue(row['unit_verified'])
+                    self.assertIn('mark_vs_mid_bps', row['evidence'])
+        without_price = self.parse([self.ticker], price=None)
+        self.assertTrue(without_price['unit_verified'])
+        self.assertNotIn('mark_vs_mid_bps', without_price['evidence'])
 
     def test_missing_receipt_cannot_be_replaced_by_parse_time(self):
         with self.assertRaisesRegex(ValueError, '^oi_missing$'):

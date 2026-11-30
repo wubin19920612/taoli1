@@ -1,9 +1,12 @@
 """Public opening funding snapshots. Ratios and UTC seconds, never account data."""
+from concurrent.futures import Future
+from threading import Lock
 from urllib.parse import urlencode
 from .core import dec
 from .exchanges import check_response, exact
 
 TTL = 300
+INFO_TTL = 60
 
 
 def funding_urls(m):
@@ -11,8 +14,7 @@ def funding_urls(m):
         return []
     raw, ex = m.raw_symbol, m.exchange
     if ex in ("binance", "aster"):
-        # Aster's recommended V3 public API; Binance fundingInfo is an all-symbol
-        # configuration endpoint (not a ticker list). Never assume an 8h interval.
+        # Binance 返回全市场调整表，Aster 按原生合约查询。
         root = ("https://fapi.binance.com/fapi/v1/" if ex == "binance"
                 else "https://fapi.asterdex.com/fapi/v3/")
         return [root + "premiumIndex?" + urlencode({"symbol": raw}),
@@ -28,7 +30,31 @@ def funding_urls(m):
     raise ValueError("unsupported_market")
 
 
+def _intervals(m, info):
+    check_response(m.exchange, info)
+    if not isinstance(info, list):
+        raise ValueError("funding_interval_unavailable")
+    intervals = {}
+    for row in info:
+        if not isinstance(row, dict):
+            raise ValueError("funding_interval_unavailable")
+        symbol = row.get("symbol")
+        hours = dec(row.get("fundingIntervalHours"))
+        if not isinstance(symbol, str) or not symbol or symbol != symbol.strip() or symbol in intervals or hours <= 0:
+            raise ValueError("funding_interval_unavailable")
+        intervals[symbol] = hours * 3600
+    if m.exchange == "aster" and m.raw_symbol not in intervals:
+        raise ValueError("funding_interval_unavailable")
+    return intervals
+
+
 def parse_funding(m, data, received_at, info=None):
+    intervals = (_intervals(m, info) if m.market_type != "spot"
+                 and m.exchange in ("binance", "aster") else None)
+    return _parse_funding(m, data, received_at, intervals)
+
+
+def _parse_funding(m, data, received_at, intervals):
     if m.market_type == "spot":
         return {"spot": True}
     ex = m.exchange
@@ -38,12 +64,8 @@ def parse_funding(m, data, received_at, info=None):
         rate, nxt, interval = r["funding_rate"], dec(r["funding_next_apply"]), dec(r["funding_interval"])
     elif ex in ("binance", "aster"):
         r = exact(data if isinstance(data, list) else [data], "symbol", m.raw_symbol)
-        check_response(ex, info)
-        if not isinstance(info, list):
-            raise ValueError("funding_interval_unavailable")
-        config = exact(info, "symbol", m.raw_symbol)
         rate, nxt = r["lastFundingRate"], dec(r["nextFundingTime"]) / 1000
-        interval = dec(config["fundingIntervalHours"]) * 3600
+        interval = intervals.get(m.raw_symbol, dec(28800))
     elif ex == "bybit":
         if data["result"]["category"] != "linear":
             raise ValueError("funding_market_mismatch")
@@ -68,62 +90,159 @@ def parse_funding(m, data, received_at, info=None):
     rate = dec(rate)
     if interval <= 0 or nxt <= dec(received_at) or nxt - dec(received_at) > interval + 90:
         raise ValueError("invalid_funding_schedule")
-    return dict(rate=str(rate), next=float(nxt), interval=float(interval),
-                captured_at=received_at, market_key=m.key, estimated=True)
+    result = dict(rate=str(rate), next=float(nxt), interval=float(interval),
+                  captured_at=received_at, market_key=m.key, estimated=True)
+    if ex == "binance":
+        result["interval_source"] = "override" if m.raw_symbol in intervals else "default_8h"
+    return result
+
+
+class _InfoCache:
+    def __init__(self):
+        self.lock = Lock()
+        self.entries = {}
+        self.pending = {}
+
+    def release(self, url, waiter):
+        source = None
+        with self.lock:
+            inflight = self.pending.get(url)
+            if inflight is not None:
+                inflight[1].discard(waiter)
+                if not inflight[1]:
+                    source = inflight[2]
+                    if source is not None:
+                        del self.pending[url]
+        if source is not None:
+            source.cancel()
+
+    def get(self, url, m, clock, start, waiter=None):
+        with self.lock:
+            now = clock()
+            self.entries = {key: entry for key, entry in self.entries.items()
+                            if 0 <= now - entry[0] < INFO_TTL}
+            if url in self.entries:
+                return self.entries[url][1]
+            if url in self.pending:
+                if waiter is not None:
+                    self.pending[url][1].add(waiter)
+                return self.pending[url][0]
+            waiters = {waiter} if waiter is not None else {object()}
+            inflight = self.pending[url] = [Future(), waiters, None]
+            shared = inflight[0]
+
+        def finish(source):
+            try:
+                intervals = _intervals(m, source.result())
+                received = clock()
+            except BaseException as exc:
+                with self.lock:
+                    self.pending.pop(url, None)
+                if not shared.done():
+                    shared.set_exception(exc)
+            else:
+                with self.lock:
+                    self.entries[url] = (received, shared)
+                    self.pending.pop(url, None)
+                if not shared.done():
+                    shared.set_result(intervals)
+
+        # 不持缓存锁进入请求队列，避免与队列关闭时触发的回调互锁。
+        try:
+            source = start()
+        except BaseException as exc:
+            source = Future()
+            source.set_exception(exc)
+        cancel_now = False
+        with self.lock:
+            if self.pending.get(url) is inflight:
+                inflight[2] = source
+                if not inflight[1]:
+                    del self.pending[url]
+                    cancel_now = True
+        if cancel_now:
+            source.cancel()
+            shared.cancel()
+            return shared
+        source.add_done_callback(finish)
+        return shared
+
+
+def _info_cache(owner):
+    cache = vars(owner).get("_funding_info_cache")
+    if cache is None:
+        cache = vars(owner).setdefault("_funding_info_cache", _InfoCache())
+    return cache
 
 
 def fetch_funding(client, m, clock, reserved=False, record=None):
-    """At most two sequential GETs; second admission is nonblocking too."""
     urls = funding_urls(m)
     if not urls:
         return {"spot": True}
-    payloads = []
-    for i, url in enumerate(urls):
-        data = client.fetch(m.exchange, url, reserved=reserved and i == 0)
-        received = clock()
-        if i == 0:
-            captured = received
+    data = client.fetch(m.exchange, urls[0], reserved=reserved)
+    captured = clock()
+    if record is not None:
+        record.append(dict(url=urls[0], received_at=captured, response=data))
+    intervals = None
+    if len(urls) == 2:
         if record is not None:
-            record.append(dict(url=url, received_at=received, response=data))
-        payloads.append(data)
-    result = parse_funding(m, payloads[0], captured, payloads[1] if len(payloads) > 1 else None)
+            info = client.fetch(m.exchange, urls[1])
+            record.append(dict(url=urls[1], received_at=clock(), response=info))
+            intervals = _intervals(m, info)
+        else:
+            def fetch_info():
+                source = Future()
+                source.set_result(client.fetch(m.exchange, urls[1]))
+                return source
+            intervals = _info_cache(client).get(urls[1], m, clock, fetch_info).result()
+    result = _parse_funding(m, data, captured, intervals)
     result["source_urls"] = urls
     return result
 
 
 def queue_funding(requests, m, clock):
-    """Each GET, including fundingInfo, enters the same opening-priority queue."""
-    from concurrent.futures import Future
+    """即时费率逐次排队，只有同一配置 URL 的请求共享在途结果。"""
     result = Future()
-    urls, payloads, captured = funding_urls(m), [], []
-    current = []
-
-    def cancel_current(future):
-        if future.cancelled() and current:
-            current[0].cancel()
-    result.add_done_callback(cancel_current)
+    urls = funding_urls(m)
     if not urls:
         result.set_result({"spot": True})
         return result
 
-    def completed(future):
+    def complete(data, captured, info=None):
+        if not result.set_running_or_notify_cancel():
+            return
+        try:
+            snapshot = _parse_funding(m, data, captured, info.result() if info is not None else None)
+            snapshot["source_urls"] = urls
+            result.set_result(snapshot)
+        except Exception as exc:
+            result.set_exception(exc)
+
+    def premium_done(source):
         if result.cancelled():
             return
         try:
-            payloads.append(future.result())
-            captured.append(clock())
-            if len(payloads) < len(urls):
-                current[:] = [requests.submit(m.exchange, urls[len(payloads)], 1)]
-                current[0].add_done_callback(completed)
+            data, captured = source.result(), clock()
+            if len(urls) == 2:
+                info = _info_cache(requests).get(urls[1], m, clock,
+                                                lambda: requests.submit(m.exchange, urls[1], 1),
+                                                waiter=result)
+                if result.cancelled():
+                    _info_cache(requests).release(urls[1], result)
+                    return
+                info.add_done_callback(lambda done: complete(data, captured, done))
             else:
-                snapshot = parse_funding(m, payloads[0], captured[0],
-                                         payloads[1] if len(payloads) > 1 else None)
-                snapshot["source_urls"] = urls
-                if result.set_running_or_notify_cancel():
-                    result.set_result(snapshot)
+                complete(data, captured)
         except Exception as exc:
             if result.set_running_or_notify_cancel():
                 result.set_exception(exc)
-    current[:] = [requests.submit(m.exchange, urls[0], 1)]
-    current[0].add_done_callback(completed)
+
+    primary = requests.submit(m.exchange, urls[0], 1)
+    def on_cancel(done):
+        if done.cancelled():
+            primary.cancel()
+            if len(urls) == 2:
+                _info_cache(requests).release(urls[1], result)
+    result.add_done_callback(on_cancel)
+    primary.add_done_callback(premium_done)
     return result

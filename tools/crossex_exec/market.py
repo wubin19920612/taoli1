@@ -12,7 +12,7 @@ from .policy import mapped_instrument
 from .baseline import BATCH_URLS, FRESH_SECONDS, parse_tickers, supported_base
 from .liquidity import VOLUME_URLS, parse_batch
 from .universe import Universe, category, alias, PRE_IPO_BASES, COMMODITY_BASES
-from .open_interest import oi_urls, parse_oi, record_oi_failure
+from .open_interest import OIStaleError, bybit_ticker_oi_url, oi_urls, parse_oi, record_oi_failure
 from .external_fx import NATIVE_USD, spot_urls, parse_spot_quote, quote_band
 
 OPENING_OI_TIMEOUT = 3
@@ -219,6 +219,8 @@ class MarketData:
         self._mapping_lock=threading.Lock()
         self._fx_lock=threading.Lock()
         self._fx_cache={}
+        self._funding_lock=threading.Lock()
+        self._funding_info_cache={}
         self.closed=False
 
     def close(self):
@@ -373,24 +375,93 @@ class MarketData:
                             for ex,url in BATCH_URLS.items()],priority=2,partial=True)
         return {ex:rows for ex,rows in zip(BATCH_URLS,results) if rows is not None}
 
-    def funding(self,instruments):
-        results=[]
+    def _cached_binance_funding_info(self, now):
+        with self._funding_lock:
+            entry = self._funding_info_cache.get('binance')
+            if entry is not None and 0 <= now - entry['at'] < 60:
+                return deepcopy(entry['data'])
+            return None
+
+    def _store_binance_funding_info(self, info, captured_at):
+        _validate_binance_funding_info(info)
+        with self._funding_lock:
+            existing = self._funding_info_cache.get('binance')
+            if (0 <= self.clock() - captured_at < 60
+                    and (existing is None or captured_at >= existing['at'])):
+                self._funding_info_cache['binance'] = dict(at=captured_at, data=deepcopy(info))
+
+    def _fetch_funding(self, instruments, *, include_history, priority):
+        instruments = tuple(instruments)
+        if not instruments:
+            return []
+        now = self.clock()
+        cached_binance = (self._cached_binance_funding_info(now)
+                          if any(i.market.exchange == 'binance' and i.market.market_type != 'spot'
+                                 for i in instruments) else None)
+
+        def stamped(data):
+            return data, self.clock()
+
+        items = []
+        plans = []
+        binance_info_slot = None
         for i in instruments:
-            m=i.market
-            urls=funding_urls(m)
-            data=self.batch([(m.exchange,u,None) for u in urls])
-            snapshot=parse_funding(m,data[0],self.clock(),data[1] if len(data)>1 else None)
-            history=self.fetch(m.exchange,history_url(m,self.clock()))
-            results.append(parse_history(m,history,snapshot,self.clock()))
+            m = i.market
+            urls = funding_urls(m)
+            if not urls:
+                plans.append((m, None, None, None, None))
+                continue
+            primary_slot = len(items)
+            items.append((m.exchange, urls[0], stamped))
+            info_slot = None
+            cached_info = None
+            if len(urls) > 1:
+                if m.exchange == 'binance':
+                    if cached_binance is not None:
+                        cached_info = cached_binance
+                    else:
+                        if binance_info_slot is None:
+                            binance_info_slot = len(items)
+                            items.append((m.exchange, urls[1], stamped))
+                        info_slot = binance_info_slot
+                else:
+                    info_slot = len(items)
+                    items.append((m.exchange, urls[1], stamped))
+            hist_slot = None
+            if include_history:
+                hist_slot = len(items)
+                items.append((m.exchange, history_url(m, now), stamped))
+            plans.append((m, primary_slot, info_slot, cached_info, hist_slot))
+        responses = self.batch(items, priority=priority) if items else []
+        results = []
+        stored_binance_info = False
+        for m, primary_slot, info_slot, cached_info, hist_slot in plans:
+            if primary_slot is None:
+                results.append(parse_funding(m, None, self.clock(), None))
+                continue
+            primary_data, primary_at = _unpack_stamped(responses[primary_slot], self.clock())
+            info_data = cached_info
+            info_at = None
+            if info_slot is not None:
+                info_data, info_at = _unpack_stamped(responses[info_slot], self.clock())
+                if m.exchange == 'binance':
+                    _validate_binance_funding_info(info_data)
+            snapshot = parse_funding(m, primary_data, primary_at, info_data)
+            if m.exchange == 'binance' and info_slot is not None and not stored_binance_info:
+                self._store_binance_funding_info(info_data, info_at)
+                stored_binance_info = True
+            if include_history:
+                hist_data, hist_at = _unpack_stamped(responses[hist_slot], self.clock())
+                results.append(parse_history(m, hist_data, snapshot, hist_at))
+            else:
+                results.append(snapshot)
         return results
 
+    def funding(self,instruments):
+        return self._fetch_funding(instruments, include_history=True, priority=1)
+
     def current_funding(self,instruments):
-        results=[]
-        for i in instruments:
-            urls=funding_urls(i.market)
-            data=self.batch([(i.market.exchange,u,None) for u in urls],priority=0)
-            results.append(parse_funding(i.market,data[0],self.clock(),data[1] if len(data)>1 else None))
-        return results
+        return self._fetch_funding(instruments, include_history=False, priority=0)
 
     def turnovers(self,instruments):
         rows=self.store.meta('market_tickers',{})
@@ -496,6 +567,7 @@ class MarketData:
             return results
         errors = _DeferredBatchErrors() if failures is not None else None
         pending = []
+        bybit_fallbacks = []
         try:
             responses=self.batch(items,priority=1,partial=True,deadline=deadline,errors=errors)
         except Exception:
@@ -510,23 +582,61 @@ class MarketData:
             raw=responses[span]
             if len(raw) != span.stop-span.start or any(row is None for row in raw):
                 if failures is not None:
-                    pending.append((n, market, span, None))
+                    pending.append((n, market, errors, span, None))
                 continue
             try:
                 _parse_instrument_oi(instrument,raw,None,self.clock())
             except OI_DATA_ERRORS as error:
+                if isinstance(error, OIStaleError) and market.exchange == 'bybit' and time.monotonic() < deadline:
+                    bybit_fallbacks.append((n, instrument))
+                    continue
                 if failures is not None:
-                    pending.append((n, market, span, error))
+                    pending.append((n, market, errors, span, error))
                 continue
             results[n]=raw
+        fb_responses = None
+        fb_errors = None
+        if bybit_fallbacks:
+            # Bybit 5m 换桶过期时在剩余 deadline 内并发回退 V5 linear tickers，保留原始接收时刻
+            fb_items = [(inst.market.exchange, bybit_ticker_oi_url(inst.market), gate_received)
+                        for _, inst in bybit_fallbacks]
+            fb_errors = _DeferredBatchErrors() if failures is not None else None
+            try:
+                fb_responses = self.batch(fb_items, priority=1, partial=True, deadline=deadline, errors=fb_errors)
+            except Exception as exc:
+                if failures is not None:
+                    kind_err = TimeoutError('public_deadline') if isinstance(exc, TimeoutError) else None
+                    for n, inst in bybit_fallbacks:
+                        pending.append((n, inst.market, None, slice(0, 0), kind_err))
+            else:
+                for idx, (n, inst) in enumerate(bybit_fallbacks):
+                    fb_span = slice(idx, idx + 1)
+                    fb_raw = fb_responses[fb_span]
+                    if len(fb_raw) != 1 or fb_raw[0] is None:
+                        if failures is not None:
+                            pending.append((n, inst.market, fb_errors, fb_span, None))
+                        continue
+                    try:
+                        _parse_instrument_oi(inst, fb_raw, None, self.clock())
+                    except OI_DATA_ERRORS as fb_error:
+                        if failures is not None:
+                            pending.append((n, inst.market, fb_errors, fb_span, fb_error))
+                        continue
+                    results[n] = fb_raw
         if pending:
             if isinstance(responses, _PartialBatch):
                 _publish_job_errors(errors, responses.failed_jobs, len(responses))
+            if isinstance(fb_responses, _PartialBatch):
+                _publish_job_errors(fb_errors, fb_responses.failed_jobs, len(fb_responses))
+            pending.sort(key=lambda item: item[0])
             rows = []
-            for n, market, span, error in pending:
+            for n, market, batch_errors, span, error in pending:
                 kind = 'parse_invalid'
                 if error is None:
-                    kind = 'timeout' if 'timeout' in errors[span] else 'request_failed'
+                    kind = ('timeout' if batch_errors is not None and 'timeout' in batch_errors[span]
+                            else 'request_failed')
+                elif batch_errors is None and isinstance(error, TimeoutError):
+                    kind, error = 'timeout', None
                 record_oi_failure(rows, n, market, 'payload', kind, error)
             _extend_diagnostics(failures, rows)
         return results
@@ -536,6 +646,18 @@ class MarketData:
         return value_open_interests(instruments,books,payloads,self.clock())
 
 
+def _validate_binance_funding_info(info):
+    check_response('binance', info)
+    if not isinstance(info, list) or any(not isinstance(row, dict) for row in info):
+        raise ValueError('funding_interval_unavailable')
+
+
+def _unpack_stamped(item, fallback_now):
+    if isinstance(item, tuple) and len(item) == 2:
+        return item
+    return item, fallback_now
+
+
 def _parse_instrument_oi(instrument, payloads, price, now):
     market = instrument.market
     if market.exchange == 'gate':
@@ -543,6 +665,11 @@ def _parse_instrument_oi(instrument, payloads, price, now):
         spec = getattr(instrument, 'spec', None)
         return parse_oi(market, [tickers], price, now, received_at=received_at,
                         contract_size=getattr(spec, 'contract_size', None))
+    if market.exchange == 'bybit' and isinstance(payloads[0], tuple):
+        if len(payloads) != 1:
+            raise ValueError('oi_ambiguous')
+        ticker_data, received_at = payloads[0]
+        return parse_oi(market, [ticker_data], 1 if price is None else price, now, received_at=received_at)
     # A unit price validates base quantities before a book is available.
     return parse_oi(market, payloads, 1 if price is None else price, now)
 

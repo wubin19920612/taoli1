@@ -1,5 +1,6 @@
 """Pure Decimal execution policy. All sizes are base units, all rates fractions."""
 from dataclasses import dataclass, asdict, replace
+from enum import Enum
 from decimal import ROUND_CEILING, ROUND_FLOOR
 from tools.fill_sim.core import Book, Market, Spec, common_step, opening, dec, walk
 
@@ -16,6 +17,12 @@ def _crossex_leverage_target(default_leverage):
     if MIN_OPENING_LEVERAGE <= cap < dec(TARGET_LEVERAGE) and cap == cap.to_integral_value():
         return str(int(cap))
     return TARGET_LEVERAGE
+
+
+class BinanceCategory(str, Enum):
+    """分类值兼容旧调用，标记非空白名单子类提供的供体证据。"""
+    VERIFIED_CRYPTO = 'crypto'
+    __str__ = str.__str__
 
 
 @dataclass
@@ -57,15 +64,21 @@ class Instrument:
 
     def dump(self):
         row = asdict(self)
+        if self.category is BinanceCategory.VERIFIED_CRYPTO:
+            row['category'] = 'crypto'
+            row['binance_subtypes_verified'] = True
         if self.default_leverage is None:
             del row['default_leverage']  # Preserve legacy fingerprints when the rule does not lower the target.
         return row
 
     @classmethod
     def load(cls, row):
+        category = row.get('category', 'unconfirmed')
+        if category == 'crypto' and row.get('binance_subtypes_verified') is True:
+            category = BinanceCategory.VERIFIED_CRYPTO
         return cls(Market(**row['market']),Spec(**row['spec']),row['symbol'],row['tick'],
-                   default_leverage=row.get('default_leverage'),
-                   **{k:row[k] for k in ('category','canonical_base','quantity_multiplier','mapping_id','rule_type') if k in row})
+                   category=category, default_leverage=row.get('default_leverage'),
+                   **{k:row[k] for k in ('canonical_base','quantity_multiplier','mapping_id','rule_type') if k in row})
 
     @property
     def trading_blocked(self):
@@ -128,7 +141,7 @@ def funding_cost_bps(funding):
 
 
 def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=None,
-           quantity=None, min_turnover=1000000, min_excess_bps=15):
+           quantity=None, min_turnover=1000000, min_excess_bps=15, min_target_net_bps=5):
     if len(instruments)!=2 or len(books)!=2 or len(funding)!=2 or len(fees)!=2:
         raise ValueError('two_legs_required')
     if instruments[0].spec.base!=instruments[1].spec.base or instruments[0].market.exchange==instruments[1].market.exchange:
@@ -152,9 +165,11 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
             raise ValueError('funding_blacklist')
     # Minimums apply to the final rounded LIMIT, not the preliminary VWAP.
     specs=[replace(i.spec,min_qty='0',min_notional='0') for i in instruments]
+    fee_bps = 2 * sum(map(dec, fees)) * 10000
     if quantity is None:
         # Standalone pricing estimation; Engine admission always supplies a size plan.
-        result=opening(*books,*specs,100,*fees,threshold=dec(min_excess_bps)+baseline+funding_cost)
+        effective_min_net = max(dec(min_excess_bps), 2*dec(min_target_net_bps) + fee_bps + funding_cost)
+        result=opening(*books,*specs,100,*fees,threshold=effective_min_net+baseline+funding_cost)
         if result['status']!='opened':
             raise ValueError('review_rejected')
         quantity=dec(result['quantity'])
@@ -170,10 +185,12 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
         raise ValueError('size_too_small')
     gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
     excess=gross-baseline
-    net=excess-2*sum(map(dec,fees))*10000-funding_cost
-    if net<dec(min_excess_bps):
+    net = excess - fee_bps - funding_cost
+    target_net = excess/2 - fee_bps - funding_cost
+    if net < dec(min_excess_bps) or target_net < dec(min_target_net_bps):
         raise ValueError('review_rejected')
     result.update(quantity=str(quantity),buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
+                  target_net_bps=str(target_net), target_spread_bps=str(baseline + excess/2),
                   baseline_bps=str(baseline),excess_bps=str(excess),funding_cost_bps=str(funding_cost),limits=prices)
     return result
 
@@ -199,12 +216,75 @@ def send_review(pair, orders, fees, now):
     cost=funding_cost_bps(funding)
     gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
     excess=gross-dec(pair['baseline_at_open'])
-    net=excess-2*sum(map(dec,fees))*10000-cost
-    minimum=dec(pair.get('config_at_open',{}).get('values',{}).get('min_excess_bps',15))
-    if net<minimum or dec(fills[0]['deepest'])>dec(orders[0]['price'])/multipliers[0] or dec(fills[1]['deepest'])<dec(orders[1]['price'])/multipliers[1]:
+    values = pair.get('config_at_open', {}).get('values', {})
+    minimum = dec(values.get('min_excess_bps', 15))
+    min_target = dec(values.get('min_target_net_bps', 5))
+    fee_bps = 2 * sum(map(dec, fees)) * 10000
+    net = excess - fee_bps - cost
+    target_net = excess/2 - fee_bps - cost
+    if (net < minimum or target_net < min_target
+            or dec(fills[0]['deepest']) > dec(orders[0]['price'])/multipliers[0]
+            or dec(fills[1]['deepest']) < dec(orders[1]['price'])/multipliers[1]):
         raise ValueError('send_spread_or_limit_changed')
     return dict(buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
-                excess_bps=str(excess),funding_cost_bps=str(cost))
+                excess_bps=str(excess),funding_cost_bps=str(cost),target_net_bps=str(target_net))
+
+
+def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec(0), *, funding_settled_ok=False):
+    """按多头开仓名义额计算净收益。盘口、数量及传入的资金费现金流均对应本次平仓。
+
+    可用 open_orders 传入两腿原生成交订单；按平仓占比分摊实际开仓手续费。
+    缺少账单时使用开仓快照的费率估算，平仓费按当前盘口逐档成交额计算。
+    """
+    quantity = dec(quantity)
+    if len(books) != 2 or len(fees) != 2 or quantity <= 0:
+        raise ValueError('invalid_close_inputs')
+    if accrued_funding_usd is None:
+        raise ValueError('close_funding_unknown')
+    if now is not None and not funding_settled_ok:
+        for s in pair.get('funding') or ():
+            if s and not s.get('spot') and (s.get('next') is None or dec(now) >= dec(s['next'])):
+                raise ValueError('close_funding_unsettled')
+    fill = pair.get('fill', {})
+    orders = pair.get('open_orders')
+    if orders is not None:
+        orders = sorted(orders, key=lambda order: order['leg'])
+        if [order['leg'] for order in orders] != [0, 1] or any(o.get('reduce_only') for o in orders):
+            raise ValueError('invalid_open_orders')
+    funding = dec(accrued_funding_usd)
+    pnl = funding
+    for leg, (side, levels_key, fee_key) in enumerate((('buy', 'bids', 'fee_a'), ('sell', 'asks', 'fee_b'))):
+        book = books[leg]
+        levels = book[levels_key] if isinstance(book, dict) else getattr(book, levels_key)
+        close_value = dec(walk(levels, quantity=quantity)['notional'])
+        rate = dec(fees[leg])
+        order = orders[leg] if orders is not None else {}
+        native_price = order.get('vwap') or order.get('average_price')
+        multiplier = dec(order.get('instrument', {}).get('quantity_multiplier', '1'))
+        if multiplier <= 0 or rate < 0 or close_value <= 0:
+            raise ValueError('invalid_close_inputs')
+        entry = dec(native_price)/multiplier if native_price is not None else dec(fill[side]['vwap'])
+        if entry <= 0:
+            raise ValueError('invalid_entry_price')
+        open_value = quantity * entry
+        if orders is not None:
+            filled = dec(order['filled']) * multiplier
+            if filled < quantity:
+                raise ValueError('invalid_open_quantity')
+        if order.get('fee') is not None and not order.get('accounting_pending'):
+            open_fee = dec(order['fee']) * quantity / filled
+        else:
+            opening_rate = dec(fill.get(fee_key, rate))
+            if opening_rate < 0:
+                raise ValueError('invalid_open_fee')
+            open_fee = open_value * opening_rate
+        if leg == 0:
+            long_notional = open_value
+            pnl += close_value - open_value
+        else:
+            pnl += open_value - close_value
+        pnl -= open_fee + close_value * rate
+    return pnl * 10000 / long_notional
 
 
 def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale_age,

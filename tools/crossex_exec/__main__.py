@@ -1,5 +1,6 @@
 """python -m tools.crossex_exec run --env-file /private/path (shadow by default)."""
 import argparse
+from collections import deque
 from contextlib import contextmanager
 import http.client
 import json
@@ -178,6 +179,33 @@ def emit_engine_alert(store,reason):
     emit('alert',reason=reason,**details)
 
 
+def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0):
+    """单线程页内快扫：纯本地跳过在预算内连续推进，进入重度阶段立即让权回 tick。"""
+    if not engine.can_open():
+        return
+    polled = source.poll()
+    if polled:
+        seen_ids = {r.get('id') for r in polled if isinstance(r, dict) and r.get('id') is not None}
+        tail = [r for r in pending_rows if not (isinstance(r, dict) and r.get('id') in seen_ids)]
+        pending_rows.clear()
+        pending_rows.extend(polled)
+        pending_rows.extend(tail[:max(0, 600 - len(pending_rows))])
+    if not pending_rows:
+        return
+    mono = monotonic or getattr(time, 'monotonic', time.time)
+    batch_started = mono()
+    while pending_rows:
+        if not engine.can_open():
+            break
+        row = pending_rows.popleft()
+        row_id = row.get('id') if isinstance(row, dict) else None
+        if row_id is not None and store.db.execute('SELECT 1 FROM triggers WHERE id=?', (row_id,)).fetchone():
+            continue
+        engine.ingest(row)
+        if bool(getattr(engine, 'last_ingest_yielded', True)) or mono() - batch_started >= budget_seconds:
+            break
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description='CrossEx/Bitget execution; no keys in CLI or process environment')
     sub=parser.add_subparsers(dest='command',required=True)
@@ -256,24 +284,20 @@ def main(argv=None):
                 engine.risk='STOP'
             signal.signal(signal.SIGTERM,stop)
             signal.signal(signal.SIGINT,stop)
-            source=ShadowAPI(config.get('TAOLI_BASE_URL','http://127.0.0.1:8000'),config.get('TAOLI_API_TOKEN',''))
+            source=ShadowAPI(config.get('TAOLI_BASE_URL','http://127.0.0.1:8000'),
+                             config.get('TAOLI_API_TOKEN',''),limit=200,status='open')
             api_service=None
             try:
                 engine.startup(tuple(filter(None,config.get('CROSSEX_BASES','').split(','))))
                 api_service=start_api(config,path,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin)
                 last_status=0
+                pending_rows=deque()
                 while not shutdown and store.meta('state')!='HALTED':
                     try:
                         engine.tick()
+                        engine.reconcile_if_refresh_pending()
                         now=time.time()
-                        rows=source.poll() if engine.can_open() else []
-                        if rows:
-                            # Each accepted pair can take 10s to confirm; service exits
-                            # this batch after one fresh trigger to revisit risk/positions.
-                            for row in rows:
-                                if not store.db.execute('SELECT 1 FROM triggers WHERE id=?',(row.get('id'),)).fetchone():
-                                    engine.ingest(row)
-                                    break
+                        consume_triggers(engine,store,source,pending_rows)
                         if now-last_status>=300:
                             emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
                                  stop_reason=store.meta('stop_reason'),active_pairs=len(store.pairs(active=True)),

@@ -10,8 +10,8 @@ from urllib.error import HTTPError
 
 from tools.fill_sim.core import EXCHANGES, Market, dec, funding_pnl
 from tools.fill_sim.engine import Engine
-from tools.fill_sim.funding import funding_urls, parse_funding, fetch_funding
-from tools.fill_sim.network import PublicClient, Limiter, RateLimited
+from tools.fill_sim.funding import funding_urls, parse_funding, fetch_funding, queue_funding
+from tools.fill_sim.network import PublicClient, Limiter, RateLimited, ShadowAPI
 from tools.fill_sim.reporting import summarize
 from tools.fill_sim.storage import atomic_json
 from tools.fill_sim.__main__ import guard, window, default_fees_json, unconfigured_fees
@@ -48,13 +48,91 @@ class FundingParserTests(base.OfflineCase):
         self.assertEqual((s["next"], s["interval"], s["rate"]), (100,3600,"-0.001"))
         self.assertAlmostEqual(funding_pnl([s,{"spot":True}],90,100,100,100)[0], .1)
 
-    def test_missing_interval_never_defaults_to_eight_hours(self):
+    def test_default_interval_requires_valid_binance_table(self):
         d = {"symbol":"BTCUSDT", "lastFundingRate":"0", "nextFundingTime":100000}
+        other = {"symbol": "ETHUSDT", "fundingIntervalHours": 4}
+        for info in ([], [other]):
+            result = parse_funding(market("binance"), d, 90, info)
+            self.assertEqual((result["interval"], result["interval_source"]), (28800, "default_8h"))
+            with self.assertRaises(ValueError):
+                parse_funding(market("aster"), d, 90, info)
         for ex in ("binance", "aster"):
-            for info in (None, [], [{"symbol":"ETHUSDT","fundingIntervalHours":8}],
-                         [{"symbol":"BTCUSDT","fundingIntervalHours":0}]):
-                with self.subTest(exchange=ex, info=info), self.assertRaises((ValueError, KeyError)):
-                    parse_funding(market(ex),d,90,info)
+            for info in (None, {}, [None], [other, other], [dict(other, fundingIntervalHours=0)],
+                         [dict(other, symbol="")], [dict(other, code=-1003)]):
+                with self.subTest(exchange=ex, info=info), self.assertRaises(ValueError):
+                    parse_funding(market(ex), d, 90, info)
+        override = parse_funding(market("binance"), d, 90, [dict(other, symbol="BTCUSDT")])
+        self.assertEqual((override["interval"], override["interval_source"]), (14400, "override"))
+
+    def test_info_cache_ttl_instance_isolation_and_record_bypass(self):
+        now = [90]
+        calls = []
+
+        class Client:
+            def fetch(self, ex, url, reserved=False):
+                calls.append(url)
+                if "fundingInfo" in url:
+                    return []
+                return dict(symbol="BTCUSDT", lastFundingRate="0", nextFundingTime=200000)
+
+        first, second = Client(), Client()
+        for owner, at, record in ((first, 90, None), (first, 149, None), (second, 149, None),
+                                  (first, 149, []), (first, 150, None)):
+            now[0] = at
+            fetch_funding(owner, market("binance"), lambda: now[0], record=record)
+            if record is not None:
+                self.assertEqual(len(record), 2)
+        self.assertEqual(sum("fundingInfo" in url for url in calls), 4)
+
+    def test_shared_info_survives_waiter_cancellation_and_retries_failure(self):
+        class Queue:
+            def __init__(self):
+                self.configs = []
+
+            def submit(self, ex, url, priority):
+                source = Future()
+                if "fundingInfo" in url:
+                    self.configs.append(source)
+                else:
+                    source.set_result(dict(symbol=url.split("=")[-1], lastFundingRate="0", nextFundingTime=300000))
+                return source
+
+        requests = Queue()
+        now = [90]
+        def queued(symbol):
+            return queue_funding(requests, Market("binance", "future", symbol), lambda: now[0])
+        a, b = queued("BTCUSDT"), queued("ETHUSDT")
+        self.assertEqual(len(requests.configs), 1)
+        self.assertTrue(a.cancel())
+        requests.configs[0].set_exception(OSError("offline"))
+        with self.assertRaises(OSError):
+            b.result(timeout=1)
+        a, b = queued("BTCUSDT"), queued("ETHUSDT")
+        a.cancel()
+        requests.configs[1].set_result([])
+        self.assertEqual(b.result(timeout=1)["interval_source"], "default_8h")
+        now[0] += 59
+        self.assertEqual(queued("BTCUSDT").result(timeout=1)["interval"], 28800)
+        now[0] += 1
+        fresh = queued("ETHUSDT")
+        self.assertEqual(len(requests.configs), 3)
+        requests.configs[2].set_result([dict(symbol="ETHUSDT", fundingIntervalHours=4)])
+        self.assertEqual(fresh.result(timeout=1)["interval"], 14400)
+
+    def test_shadow_query_and_payload_limits(self):
+        for limit, status in ((True, None), (0, None), (501, None), (50, "all")):
+            with self.assertRaises(ValueError):
+                ShadowAPI("http://local", limit=limit, status=status)
+        for limit, status in ((50, None), (200, "open"), (500, "closed")):
+            data = [{}] * limit
+            api = ShadowAPI("http://local/", transport=lambda *a, **kw: data,
+                            clock=lambda: 10, limit=limit, status=status)
+            self.assertEqual(api.url, f"http://local/api/shadow/trades?limit={limit}" +
+                             (f"&status={status}" if status else ""))
+            self.assertEqual(api.poll(), data)
+            api.next_poll = 0
+            data.append({})
+            self.assertIsNone(api.poll())
 
     def test_actual_one_hour_interval_not_normalized_to_eight(self):
         d = {"symbol":"BTCUSDT", "lastFundingRate":"0.001", "nextFundingTime":100000}

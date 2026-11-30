@@ -177,6 +177,18 @@ class Baseline:
 
     def _record(self, mids, bases, at, active, quotes_valid):
         now = self.clock() if at is None else at
+        try:
+            self._record_round(mids, bases, now, active, quotes_valid)
+        except BaseException:
+            self._clear_quotes(now, active)
+            raise
+
+    def _clear_quotes(self, now, active):
+        with active_transaction(self.store, active) as accepted:
+            if accepted:
+                self.store.set_meta('baseline_quotes', dict(at=now, mids={}))
+
+    def _record_round(self, mids, bases, now, active, quotes_valid):
         # Public catalogs can contain identities unsupported by this strategy.
         # Isolate them before quotes, samples AND empty-round status writes;
         # never normalize/rename them or abort valid pairs in the same round.
@@ -199,12 +211,9 @@ class Baseline:
                         continue
                     ma, mb = dec(mids[a][base]), dec(mids[b][base])
                     yield (pair_key(base,a,b), int(now//SAMPLE_SECONDS), now, str((mb/ma-1)*10000))
-        # Revoke references before exposing any new samples or partial results.
-        # Only a completed round can publish the captured reference set again.
-        with active_transaction(self.store, active) as accepted:
-            if not accepted:
-                return
-            self.store.set_meta('baseline_quotes', dict(at=now, mids={}))
+        initially_valid = bool(mids) and quotes_valid()
+        if not initially_valid:
+            self._clear_quotes(now, active)
         versioned = hasattr(self.store, 'baseline_window')
         if versioned:
             if not self.store.add_baseline_samples(samples(), now, active):
@@ -215,7 +224,7 @@ class Baseline:
                     return
                 self.store.add_baseline_samples(samples(), now)
         with self.store.baseline_reader() if versioned else nullcontext(None) as reader:
-            self._record_states(bases, now, active, reader)
+            self._record_states(bases, now, active, reader, quotes_valid if initially_valid else None)
         if versioned:
             self.store.prune_baseline_states(bases, active)
         else:
@@ -226,11 +235,15 @@ class Baseline:
         with active_transaction(self.store, active) as accepted:
             if not accepted:
                 return
-            self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if quotes_valid() else {}))
+            self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if initially_valid and quotes_valid() else {}))
 
-    def _record_states(self, bases, now, active, reader):
+    def _record_states(self, bases, now, active, reader, quotes_valid=None):
         keys = (pair_key(base,a,b) for base in bases for a,b in combinations(sorted(BATCH_URLS), 2))
+        revoked = False
         while True:
+            if quotes_valid is not None and not revoked and not quotes_valid():
+                self._clear_quotes(now, active)
+                revoked = True
             batch = list(islice(keys, 64))
             if not batch:
                 return

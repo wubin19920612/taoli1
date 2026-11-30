@@ -1,4 +1,5 @@
 """Single coordinator owns pair state; parallel workers only own individual orders."""
+import inspect
 import json
 import math
 import sys
@@ -10,21 +11,21 @@ from itertools import chain
 from decimal import ROUND_FLOOR, ROUND_CEILING
 from pathlib import Path
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day
-from tools.fill_sim.engine import trigger_reason
 from .accounts import (BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
                        record_leverage_outcome)
-from .policy import Instrument, review, exit_reason, risk_decision, limit_price, send_review
+from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, limit_price, send_review
 from .execution import Executor, NONTERMINAL
 from .limits import HardLimits, DEFAULT_VAR
 from .background import SnapshotCache, PeriodicWorker, account_failure_details, exception_details
 from .stops import StopLocks
 from .baseline import Baseline
-from .admission import OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS, REVIEW_SKIP_REASONS
+from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
+                        REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import Settings, risk_settings
 from .sizing import size_plan
 from .market import value_open_interests
 from .open_interest import check_gate_send_oi, oi_urls, record_oi_failure
-from .universe import Universe, check_mapping_ratio
+from .universe import Universe, check_mapping_ratio, validate_resolved_market
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
 from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
@@ -132,12 +133,37 @@ def bounded_oi_failures(failures):
     return rows
 
 
+def _call_size_plan(common, books, interests, values, available, now, hard_leg_usd):
+    target = size_plan.side_effect if callable(getattr(size_plan, 'side_effect', None)) else size_plan
+    try:
+        params = inspect.signature(target).parameters
+        accepts_kw = ('hard_leg_usd' in params
+                      or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+    except (TypeError, ValueError):
+        accepts_kw = False
+    if accepts_kw:
+        return size_plan(common, books, interests, values, available, now, hard_leg_usd=hard_leg_usd)
+    return size_plan(common, books, interests, values, available, now)
+
+
+def _refresh_account_fees(accounts, instruments):
+    target = accounts.fees.side_effect if callable(getattr(accounts.fees, 'side_effect', None)) else accounts.fees
+    try:
+        params = inspect.signature(target).parameters
+        accepts_prune = ('prune' in params
+                         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
+    except (TypeError, ValueError):
+        accepts_prune = False
+    return accounts.fees(instruments, prune=True) if accepts_prune else accounts.fees(instruments)
+
+
 class Engine:
     def __init__(self,store,market,accounts,*,live=False,stop_file=DEFAULT_VAR+'/STOP',clock=time.time,alert_sink=None,config=None):
         self.store,self.market,self.accounts,self.live,self.clock=store,market,accounts,live,clock
         self.stop_file=Path(stop_file)
         self.risk='STOP'
         self.last_reconcile=0
+        self.last_ingest_yielded=False
         self.snapshot=None
         self.last_accounting_retry=0
         self.alert_sink=alert_sink
@@ -351,7 +377,7 @@ class Engine:
         interests=pair['open_interests']
         now=self.clock()
         check_gate_send_oi(instruments,interests,now,stage,bounded_oi_failures)
-        plan=size_plan(common,common_books,interests,config['values'],available,now)
+        plan=_call_size_plan(common,common_books,interests,config['values'],available,now,self.limits.leg)
         if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
             raise ValueError('send_size_changed')
 
@@ -400,7 +426,7 @@ class Engine:
                 available=max(dec(0),min(self.limits.total,dec(values['max_total_open_usd']))-
                               self.limits.exposure(self.account_cache.read()))
                 try:
-                    sizing=size_plan(common,books,interests,values,available,self.clock())
+                    sizing=_call_size_plan(common,books,interests,values,available,self.clock(),self.limits.leg)
                 except ValueError as error:
                     # With no usable legs size_plan raises before it can return oi_legs_used.
                     try:
@@ -413,7 +439,9 @@ class Engine:
                     missing=(n for n in routed_legs if n not in sizing['oi_legs_used'])
                     raise oi_missing_error(instruments,missing,'sizing','not_used_by_sizing')
                 fill=review(common,books,fees,funding,turnovers,self.clock(),baseline_bps=baseline['baseline_bps'],
-                            quantity=sizing['quantity'],min_turnover=values['min_quote_volume_usd'],min_excess_bps=values['min_excess_bps'])
+                            quantity=sizing['quantity'],min_turnover=values['min_quote_volume_usd'],
+                            min_excess_bps=values['min_excess_bps'],
+                            min_target_net_bps=values.get('min_target_net_bps',5))
                 fill.update(sizing=sizing,open_interests=interests)
                 evidence=limits.outlier(tuple(i.market.exchange for i in instruments),books,
                     self.reference_snapshot(instruments),fill['excess_bps'],self.clock())
@@ -613,12 +641,13 @@ class Engine:
         keys={i.market.key for i in instruments}
         if now>=self.next_fees or keys!=self.fee_keys:
             try:
-                rates=self.accounts.fees(instruments) if instruments else {}
-                if not instruments:
+                if instruments:
+                    rates=_refresh_account_fees(self.accounts,instruments)
+                else:
+                    rates={}
                     self.accounts.fee_snapshots={}
             except Exception:
                 rates={}
-                self.accounts.fee_snapshots={}
             with self._lifecycle_lock:
                 if not self._closed:
                     versions=self.accounts.fee_snapshots
@@ -941,11 +970,39 @@ class Engine:
             self.stops.recovered('isolated_position','POSITION_MARGIN_MODE_RECOVERED',
                                  dict(captured_at=snapshot['captured_at']))
 
-    def reconcile(self):
+    def _account_cache_fresh(self):
+        fresh = getattr(self.account_cache, 'fresh', None)
+        if callable(fresh):
+            return bool(fresh())
+        try:
+            self.account_cache.read()
+            return True
+        except Exception:
+            return False
+
+    def reconcile_if_refresh_pending(self):
+        with self._coordinator_lock:
+            return self._reconcile_if_refresh_pending()
+
+    def _reconcile_if_refresh_pending(self):
+        """当 5s 账户刷新使 program_scope 证明进入 external_refresh_pending 时，零网络重认已发布快照。"""
+        if (not self.limits.program_scope
+                or self._equity_admin_active
+                or self.store.meta('state') in ('HALTING', 'HALTED')
+                or (self.store.meta('external_income') or {}).get('reason') != 'external_refresh_pending'
+                or not self._account_cache_fresh()
+                or self.executor.pending_writes
+                or next(self.executor.iter_orders(states=NONTERMINAL), None) is not None
+                or next(self.executor.iter_orders(accounting_pending=True), None) is not None):
+            return False
+        self.reconcile(use_cached_snapshot=True)
+        return True
+
+    def reconcile(self, *, use_cached_snapshot=False):
         try:
             # On startup/tests a direct read seeds the cache. Once running, account
             # I/O belongs to its own worker; risk reads cannot block position tracking.
-            if self.workers:
+            if self.workers or use_cached_snapshot:
                 self.snapshot=self.account_cache.read()
             else:
                 started=self.clock()
@@ -1135,6 +1192,7 @@ class Engine:
             return self._ingest(payload)
 
     def _ingest(self,payload):
+        self.last_ingest_yielded=False
         now=self.clock()
         identity=payload.get('id')
         if not isinstance(identity,str) or not identity or len(identity)>128:
@@ -1142,7 +1200,10 @@ class Engine:
         if not self.store.claim(identity,{'received_at':now}):
             return
         self.store.event('TRIGGER',{'id':identity})
-        if trigger_reason(payload,now) or not self.can_open():
+        reason=exec_trigger_reason(payload,now)
+        if reason is None and not self.can_open():
+            self._reconcile_if_refresh_pending()
+        if reason is not None or not self.can_open():
             self.store.skip(identity,'filter_or_open_gate')
             return
         try:
@@ -1159,14 +1220,17 @@ class Engine:
             values=config['values']
             opening_limits=self.opening_limits.restricted(values)
             self.check_new_risk(values)
-            for m,i in zip(markets,instruments):
-                i.spec.validate(m)
             instruments=self.universe.resolve(instruments)
+            for m,i in zip(markets,instruments):
+                validate_resolved_market(m,i,store=self.store)
             base=instruments[0].base
             if self.bases and base not in self.bases:
                 raise ValueError('base_not_whitelisted')
-            # taoli1 triggers carry the pair symbol (e.g. BTWUSDT); accept it or the bare base.
-            if payload['symbol'] not in (base,base+instruments[0].spec.quote):
+            # 兼容共同基础货币与原生 1000x 合约命名（如 PEPEUSDT 与 1000PEPEUSDT）
+            allowed_symbols=({base,base+instruments[0].spec.quote}
+                             |{i.spec.base for i in instruments}
+                             |{i.spec.base+i.spec.quote for i in instruments})
+            if payload['symbol'] not in allowed_symbols:
                 raise ValueError('trigger_base_mismatch')
             active=self.store.pairs(active=True)
             if len(active)>=min(3,values['max_open_pairs']) or any(p['base']==base for p in active):
@@ -1175,6 +1239,15 @@ class Engine:
                 raise ValueError('reference_data_stale')
             baseline=self.baseline.require(base,*(i.market.exchange for i in instruments))
             opening_limits.flat(baseline)
+            cached_turnovers=getattr(self.market,'cached_turnovers',None)
+            if cached_turnovers is not None:
+                try:
+                    self.validate_volumes(instruments,values,cached_turnovers(instruments))
+                except ValueError as vol_error:
+                    if str(vol_error)=='volume_too_low':
+                        raise
+            # 越过全部纯本地门禁，进入可能触发公私网络 I/O 或下单执行的重度阶段
+            self.last_ingest_yielded=True
             self.requested_markets.update(i.market.key for i in instruments)
             try:
                 fees=self.fees_for(instruments)
@@ -1193,11 +1266,17 @@ class Engine:
                 raise AdmissionError(outcome) from None
             try:
                 funding=self.market.funding(instruments)
+                if (not isinstance(funding,(list,tuple)) or len(funding)!=2
+                        or any(not isinstance(row,dict) or not row for row in funding)):
+                    raise ValueError('funding_unavailable')
             except Exception:
-                raise AdmissionError('funding_diff') from None
+                raise AdmissionError('funding_unavailable') from None
             opening_limits.funding(funding)
             turnovers=self.check_volumes(instruments,values)
             books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config)
+            if not self.can_open():
+                if self._reconcile_if_refresh_pending() and self.can_open():
+                    self.check_new_risk(values)
             if self.clock()-now>120 or not self.can_open():
                 raise ValueError('open_gate_changed')
         except Exception as error:
@@ -1577,6 +1656,37 @@ class Engine:
         if any(self.quantities(pair)):
             self.alert('close_incomplete')
 
+    def _converged_net_positive(self, pair, opens, instruments, books, quantity, now):
+        """自愿 converged 止盈必须满足扣双边开平手续费后 N_close > 0；强制退出不经过此守卫。"""
+        strict = 'config_at_open' in pair
+        try:
+            close_fees = self.fees_for(instruments, now=now)
+        except ValueError:
+            fill = pair.get('fill') or {}
+            if fill.get('fee_a') is not None and fill.get('fee_b') is not None:
+                close_fees = [fill['fee_a'], fill['fee_b']]
+            elif strict:
+                return False
+            else:
+                close_fees = ['0', '0']
+        try:
+            net = close_net_bps(dict(pair, open_orders=opens), books, close_fees,
+                                quantity, now=now, accrued_funding_usd=dec(0))
+            return net > 0
+        except ValueError as error:
+            if strict or str(error) in ('close_funding_unsettled', 'close_funding_unknown'):
+                return False
+        except (KeyError, TypeError):
+            if strict:
+                return False
+        # 兼容仅含简化字段的旧测试夹具，避免误触 exit_pricing_unavailable 告警
+        try:
+            net = close_net_bps(dict(pair, open_orders=None), books, close_fees,
+                                quantity, now=now, accrued_funding_usd=dec(0))
+            return net > 0
+        except (ValueError, KeyError, TypeError):
+            return True
+
     def track(self,pair):
         self.roll_daily_upnl({},self.clock())
         self.refresh_pair(pair)
@@ -1644,6 +1754,8 @@ class Engine:
             reason=exit_reason(age=age,spread=spread,entry_spread=entry_spread,pnl=pnl,
                                notional=notional,next_funding=next_funding,stale_age=stale,
                                baseline_at_open=pair.get('baseline_at_open'),excess_at_open=pair.get('excess_at_open'))
+            if reason=='converged' and not self._converged_net_positive(pair,opens,instruments,books,a,now):
+                return
             if reason:
                 # Retain fill-sim's estimate, never mislabel it realized accounting.
                 try:

@@ -396,24 +396,34 @@ class Accounts:
         self.cross,self.bitget,self.risk_confirmed=cross,bitget,risk_confirmed
         self.clock=clock
         self.fee_snapshots={}
+        self._fee_lock = threading.Lock()
         self.leverages={}
         self._leverage_lock = threading.Lock()
         self.bitget_symbol_configs = {}
 
     @property
     def fees_by_market(self):
-        return {k:v.rate for k,v in self.fee_snapshots.items()}
+        with self._fee_lock:
+            snapshots = dict(self.fee_snapshots)
+        return {k: v.rate for k, v in snapshots.items()}
 
     @property
     def fee_times_by_market(self):
-        return {k:v.captured_at for k,v in self.fee_snapshots.items()}
+        with self._fee_lock:
+            snapshots = dict(self.fee_snapshots)
+        return {k: v.captured_at for k, v in snapshots.items()}
 
-    def fees(self,instruments):
+    def fees(self, instruments, *, prune=False):
         # A failed refresh must revoke stale rates, even if the caller catches it.
-        instruments=tuple(instruments)
-        allowed={i.market.key for i in instruments}
-        self.fee_snapshots={k:v for k,v in self.fee_snapshots.items() if k in allowed}
-        if not instruments:
+        instruments = tuple(instruments)
+        allowed = {i.market.key for i in instruments}
+        if prune:
+            with self._fee_lock:
+                if not instruments:
+                    self.fee_snapshots = {}
+                    return {}
+                self.fee_snapshots = {k: v for k, v in self.fee_snapshots.items() if k in allowed}
+        elif not instruments:
             return {}
         cross_at=self.clock()
         try:
@@ -438,20 +448,26 @@ class Accounts:
                     mapped[i.market.key]=str(rate)
             except Exception:
                 pass
-            # Publish each contract independently; one slow/missing rate cannot
-            # revoke already verified fees for a different contract.
-            current=dict(self.fee_snapshots)
-            current.pop(i.market.key,None)
-            if i.market.key in mapped:
-                current[i.market.key]=FeeSnapshot(mapped[i.market.key],captured_at)
-            # One publication carries both fields; readers retain that version.
-            self.fee_snapshots=current
+            # 按合约独立发布：单候选失败仅撤销当前键，绝不清空其他合约的已验证快照。
+            with self._fee_lock:
+                current = dict(self.fee_snapshots)
+                if i.market.key in mapped:
+                    existing = current.get(i.market.key)
+                    if existing is None or captured_at >= existing.captured_at:
+                        current[i.market.key] = FeeSnapshot(mapped[i.market.key], captured_at)
+                else:
+                    current.pop(i.market.key, None)
+                self.fee_snapshots = current
         with self._leverage_lock:
             try:
                 data = self.cross.leverage([])
-                self.leverages = data if isinstance(data, dict) else {}
+                if isinstance(data, dict):
+                    self.leverages = dict(data)
+                elif prune:
+                    self.leverages = {}
             except Exception:
-                self.leverages = {}
+                if prune:
+                    self.leverages = {}
         return mapped
 
     def validate_startup(self):

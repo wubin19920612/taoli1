@@ -5,7 +5,7 @@ from tools.fill_sim.core import common_step, dec, walk
 from .policy import limit_price
 
 
-def size_plan(instruments, books, interests, config, remaining_total, now):
+def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150):
     if len(instruments) != 2 or len(books) != 2 or len(interests) != 2:
         raise ValueError('two_legs_required')
     valid = []
@@ -31,20 +31,31 @@ def size_plan(instruments, books, interests, config, remaining_total, now):
         depths.append(sum((p*q for p, q in eligible), dec(0)))
         # Include outward tick rounding in the budget before flooring quantity.
         deepest = max((p for p, q in eligible), default=band) if side == 'buy' else min((p for p, q in eligible), default=band)
-        prices.append(dec(limit_price(deepest, side, i.tick)))
+        top_sell = max(dec(levels[0][0]), dec(limit_price(levels[0][0], side, i.tick)))
+        prices.append(dec(limit_price(deepest, side, i.tick)) if side == 'buy' else top_sell)
     remaining = max(dec(0), dec(remaining_total))
-    constraints = dict(order_usd_max=min(dec(config['order_usd_max']), dec(150)),
+    cap_usd = min(dec(config['order_usd_max']), dec(hard_leg_usd), dec(150))
+    constraints = dict(order_usd_max=cap_usd,
                        depth=min(depths)*dec(config['depth_fraction']),
                        oi=min(v for _, v in valid)*dec(config['oi_fraction']),
                        remaining_total=remaining*max(prices)/sum(prices))
+    max_qty_cap = min(dec(i.spec.max_qty) for i in instruments)
+    constraints['exchange_max'] = max_qty_cap * max(prices)
     limiting = min(constraints, key=constraints.get)
     budget = constraints[limiting]
     step = common_step(*(i.spec.qty_step for i in instruments))
-    quantity = (budget/max(prices)/step).to_integral_value(rounding=ROUND_FLOOR)*step
+    raw_qty = min(budget/max(prices), max_qty_cap)
+    quantity = (raw_qty/step).to_integral_value(rounding=ROUND_FLOOR)*step
     if quantity <= 0:
         raise ValueError('size_too_small')
     fills = [walk(books[0].asks, quantity=quantity), walk(books[1].bids, quantity=quantity)]
     limits = [limit_price(f['deepest'], side, i.tick) for f, side, i in zip(fills, ('buy', 'sell'), instruments)]
+    if any(quantity * dec(p) > cap_usd for p in limits):
+        quantity = (min(cap_usd / max(map(dec, limits)), max_qty_cap) / step).to_integral_value(rounding=ROUND_FLOOR) * step
+        if quantity <= 0:
+            raise ValueError('size_too_small')
+        fills = [walk(books[0].asks, quantity=quantity), walk(books[1].bids, quantity=quantity)]
+        limits = [limit_price(f['deepest'], side, i.tick) for f, side, i in zip(fills, ('buy', 'sell'), instruments)]
     if any(quantity > dec(i.spec.max_qty) for i in instruments):
         raise ValueError('final_size_above_max')
     if any(quantity < dec(i.spec.min_qty) or quantity*dec(p) < dec(i.spec.min_notional)

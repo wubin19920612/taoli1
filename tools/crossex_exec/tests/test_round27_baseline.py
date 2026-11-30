@@ -240,6 +240,53 @@ class BaselineTests(unittest.TestCase):
                              self.legacy.status('BTC', 'binance', 'bitget'))
         self.assertTrue(self.store.baseline_state(key)['blocked'])
 
+    def test_previous_quotes_remain_readable_during_statistics(self):
+        engine = self.engine(('BTC',))
+        engine.refresh_baselines()
+        previous = self.baseline.latest('BTC')
+        self.assertTrue(previous['mids'])
+        self.now += 30
+        entered, release = threading.Event(), threading.Event()
+
+        def slow(values):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('statistics_not_released')
+            return median(values)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(module, 'median', slow):
+            work = pool.submit(engine.refresh_baselines)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertEqual(self.baseline.latest('BTC'), previous)
+            finally:
+                release.set()
+            work.result(5)
+        self.assertEqual(self.baseline.latest('BTC')['at'], self.now)
+
+    def test_fake_database_revokes_initially_invalid_quotes_and_base_exceptions(self):
+        from test_invariants import FakeDatabase
+        baseline = Baseline(FakeDatabase(), lambda: self.now)
+        mids = {'binance': {'BTC': '100'}, 'bitget': {'BTC': '101'}}
+        baseline.record(mids, ('BTC',))
+        self.assertTrue(baseline.latest('BTC')['mids'])
+        self.now += 30
+        observed = []
+
+        def observe(values):
+            observed.append(baseline.latest('BTC')['mids'])
+            return median(values)
+
+        with patch.object(module, 'median', observe):
+            baseline.record(mids, ('BTC',), quotes_valid=lambda: False)
+        self.assertTrue(observed)
+        self.assertTrue(all(row == {} for row in observed))
+        baseline.record(mids, ('BTC',))
+        with patch.object(module, 'median', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                baseline.record(mids, ('BTC',))
+        self.assertEqual(baseline.latest('BTC')['mids'], {})
+
     def test_failed_calculation_leaves_reference_set_revoked(self):
         engine = self.engine(('BTC',))
         engine.refresh_baselines()

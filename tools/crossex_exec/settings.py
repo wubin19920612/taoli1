@@ -22,6 +22,7 @@ SCHEMA = {
     'daily_loss_stop_usd': rule(20, 1, 20),
     'total_loss_stop_usd': rule(100, 1, 100),
     'min_excess_bps': rule(15, 15),
+    'min_target_net_bps': rule(5, 0),
     'max_book_skew_ms': rule(500, 0, 500),
     'max_book_age_seconds': rule(1, 0, 1),
     'max_funding_diff_bps_h': rule(2, 0, 2),

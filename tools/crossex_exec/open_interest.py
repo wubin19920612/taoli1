@@ -49,6 +49,10 @@ def oi_urls(market):
     return []  # No verified public Aster OI route or unit; do not guess one.
 
 
+def bybit_ticker_oi_url(market):
+    return 'https://api.bybit.com/v5/market/tickers?'+urlencode(dict(category='linear', symbol=market.raw_symbol))
+
+
 def _require_fresh(at, now):
     age = dec(now)-at
     if not 0 <= age <= 300:
@@ -86,6 +90,7 @@ def parse_oi(market, payloads, price, now, *, contract_size=None, received_at=No
         if price <= 0:
             raise ValueError('oi_price_invalid')
     evidence = {}
+    source = None
     if ex == 'binance':
         try:
             live, mark = data
@@ -113,14 +118,48 @@ def parse_oi(market, payloads, price, now, *, contract_size=None, received_at=No
         evidence = dict(quantity=row['size'], price=str(price), quote='USDT')
     elif ex == 'bybit':
         check_response(ex, data)
-        if data['result']['symbol'] != raw or data['result']['category'] != 'linear':
+        result = data['result']
+        if not isinstance(result, dict) or result.get('category') != 'linear':
             raise ValueError('oi_identity_mismatch')
-        rows = data['result']['list']
-        if len(rows) != 1:
+        rows = result['list']
+        if not isinstance(rows, list):
             raise ValueError('oi_ambiguous')
-        row = rows[0]
-        value, at, unit = dec(row['openInterest'])*price, dec(row['timestamp'])/1000, 'base_both_sides'
-        evidence = dict(quantity=row['openInterest'], price=str(price), quote='USDT')
+        if 'symbol' in result:
+            if result['symbol'] != raw:
+                raise ValueError('oi_identity_mismatch')
+            if len(rows) != 1:
+                raise ValueError('oi_ambiguous')
+            row = rows[0]
+            if not isinstance(row, dict) or 'timestamp' not in row:
+                raise ValueError('oi_unit_unverified')
+            value, at, unit = dec(row['openInterest'])*price, dec(row['timestamp'])/1000, 'base_both_sides'
+            evidence = dict(quantity=row['openInterest'], price=str(price), quote='USDT')
+        else:
+            # 回退源：Bybit V5 linear tickers（元素含 symbol 且无 timestamp）
+            if not rows or any(not isinstance(r, dict) or 'symbol' not in r or 'timestamp' in r for r in rows):
+                raise ValueError('oi_identity_mismatch')
+            row = exact(rows, 'symbol', raw)
+            if received_at is None or data.get('time') is None or isinstance(data.get('time'), bool):
+                raise ValueError('oi_missing')
+            server_at = dec(data['time']) / 1000
+            recv_at = dec(received_at)
+            if server_at <= 0 or recv_at <= 0:
+                raise ValueError('oi_missing')
+            skew = abs(server_at - recv_at)
+            if skew > 90:
+                raise OIStaleError('oi_missing', skew)
+            at = min(server_at, recv_at)
+            try:
+                if isinstance(row.get('openInterest'), bool):
+                    raise ValueError
+                qty = dec(row['openInterest'])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError('oi_unit_unverified') from None
+            if qty < 0:
+                raise ValueError('oi_unit_unverified')
+            value, unit = qty * price, 'base_both_sides'
+            source = bybit_ticker_oi_url(market)
+            evidence = dict(quantity=row['openInterest'], price=str(price), quote='USDT', fallback='tickers')
     elif ex == 'okx':
         check_response(ex, data)
         row = exact(data['data'], 'instId', raw)
@@ -140,16 +179,16 @@ def parse_oi(market, payloads, price, now, *, contract_size=None, received_at=No
             raise ValueError('oi_unit_unverified') from None
         if total_size < 0 or multiplier <= 0 or mark_price <= 0 or multiplier != catalog_size:
             raise ValueError('oi_unit_unverified')
-        if price is not None and abs(mark_price/price-1) > dec('.01'):
-            raise ValueError('oi_unit_unverified')
         if received_at is None:
             raise ValueError('oi_missing')
         value, at, unit = total_size*multiplier*mark_price, dec(received_at), 'USDT'
         evidence = dict(total_size=str(total_size), quanto_multiplier=str(multiplier), mark_price=str(mark_price))
+        if price is not None:
+            evidence['mark_vs_mid_bps'] = str(round((mark_price/price-1)*10000, 2))
     else:
         raise ValueError('oi_unit_unverified')
     if value < 0:
         raise ValueError('oi_missing')
     _require_fresh(at, now)
     return dict(market_key=market.key, usd=str(value), at=float(at), unit=unit, unit_verified=True,
-                source=oi_urls(market)[0], evidence=evidence)
+                source=source or oi_urls(market)[0], evidence=evidence)

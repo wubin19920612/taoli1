@@ -307,8 +307,13 @@ class PublicClient:
 
 
 class ShadowAPI:
-    def __init__(self, base, token="", transport=get_json, clock=time.time):
-        self.url = base.rstrip("/") + "/api/shadow/trades?limit=50"
+    def __init__(self, base, token="", transport=get_json, clock=time.time, *, limit=50, status=None):
+        if type(limit) is not int or not 1 <= limit <= 500 or status not in (None, "open", "closed"):
+            raise ValueError("invalid_shadow_query")
+        self.limit = limit
+        self.url = base.rstrip("/") + f"/api/shadow/trades?limit={limit}"
+        if status is not None:
+            self.url += "&status=" + status
         self._token, self.transport, self.clock = token, transport, clock
         self.failures, self.streak, self.next_poll = 0, 0, 0
 
@@ -317,7 +322,7 @@ class ShadowAPI:
             return None
         try:
             data = self.transport(self.url, headers={"X-Api-Token": self._token}, timeout=3)
-            if not isinstance(data, list) or len(data) > 50 or any(not isinstance(x, dict) for x in data):
+            if not isinstance(data, list) or len(data) > self.limit or any(not isinstance(x, dict) for x in data):
                 raise ValueError("invalid_api_payload")
         except (OSError, ValueError, http.client.HTTPException):
             self.failures += 1

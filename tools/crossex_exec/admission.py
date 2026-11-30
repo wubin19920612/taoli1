@@ -2,7 +2,7 @@
 from statistics import median
 from copy import copy
 
-from tools.fill_sim.core import dec
+from tools.fill_sim.core import Market, dec, timestamp
 from .baseline import BATCH_URLS, FRESH_SECONDS
 
 
@@ -24,7 +24,34 @@ SKIP_REASONS = ('book_skew', 'book_stale', 'funding_diff', 'baseline_not_flat',
 REVIEW_SKIP_REASONS = SKIP_REASONS + (
     'baseline_warming', 'structural_spread', 'pair_cooldown', 'mapping_unconfirmed',
     'excluded', 'external_contract_forbidden', 'leverage_set_failed', 'leverage_set_skipped',
+    'funding_unavailable',
 )
+
+
+def exec_trigger_reason(payload, now):
+    """执行器本地首筛，时间单位为 UTC 秒。"""
+    try:
+        if (payload.get('strategy_version') != 'shadow-v2' or payload.get('variant') != 'conv-half'
+                or payload.get('spread_tier') not in ('0.5–1%', '1–2%', '2–5%', '>5%')
+                or payload.get('liquidity') not in ('gt50k', '5k-50k', '500-5k')
+                or payload.get('fake_flag') is not False):
+            return 'skipped_filter'
+        if not isinstance(payload.get('symbol'), str) or not payload['symbol'].strip():
+            return 'invalid_trigger'
+        buy, sell = (Market.from_payload(payload[key]) for key in ('buy_market_key', 'sell_market_key'))
+        if buy.market_type != 'future' or sell.market_type != 'future':
+            return 'unsupported_spot'
+        if buy.exchange == sell.exchange:
+            return 'same_exchange'
+        opened = dec(timestamp(payload['opened_at']))
+        now = dec(now)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
+        return 'invalid_trigger'
+    if now - opened > 120:
+        return 'skipped_stale_trigger'
+    if opened > now + 5:
+        return 'skipped_future_trigger'
+    return None
 
 
 class AdmissionError(ValueError):
