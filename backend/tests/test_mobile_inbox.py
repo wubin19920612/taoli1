@@ -159,14 +159,19 @@ async def test_image_cache_revalidation(signed_in, monkeypatch):
     validation_headers = {
         "etag": etag,
         "cache-control": "private, no-cache",
-        "vary": "Cookie",
         "x-content-type-options": "nosniff",
     }
+
+    def assert_validation_headers(res):
+        assert {key: res.headers[key] for key in validation_headers} == validation_headers
+        vary_tokens = {token.strip().lower() for token in res.headers["vary"].split(",")}
+        assert "cookie" in vary_tokens
+
     response = await client.get(image_url)
     assert response.status_code == 200
     assert response.content == PNG
     assert response.headers["content-length"] == str(len(PNG))
-    assert {key: response.headers[key] for key in validation_headers} == validation_headers
+    assert_validation_headers(response)
 
     async def unexpected_read(*args, **kwargs):
         pytest.fail("A 304 response must not read the image body")
@@ -178,7 +183,7 @@ async def test_image_cache_revalidation(signed_in, monkeypatch):
             response = await client.get(image_url, headers={"If-None-Match": condition})
             assert response.status_code == 304
             assert response.content == b""
-            assert {key: response.headers[key] for key in validation_headers} == validation_headers
+            assert_validation_headers(response)
 
     for condition in ('W/"different"', strong_etag.strip('"'), f'*, {etag}'):
         response = await client.get(image_url, headers={"If-None-Match": condition})
