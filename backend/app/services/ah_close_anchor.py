@@ -111,6 +111,7 @@ class LiveBboCheck:
     reason: str | None
     quote_time: datetime | None
     mid: float | None
+    observed_time: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -173,32 +174,50 @@ class ExecutionAssessment:
 class _DebounceTracker:
     direction: int = 0
     hits: int = 0
-    last_ts_a: datetime | None = None
-    last_ts_b: datetime | None = None
+    last_obs_a: datetime | None = None
+    last_obs_b: datetime | None = None
+    last_quote_a: datetime | None = None
+    last_quote_b: datetime | None = None
 
     def reset(self) -> None:
         self.direction = 0
         self.hits = 0
-        self.last_ts_a = None
-        self.last_ts_b = None
+        self.last_obs_a = None
+        self.last_obs_b = None
+        self.last_quote_a = None
+        self.last_quote_b = None
 
-    def record(self, direction: int, ts_a: datetime, ts_b: datetime) -> int:
+    def record(
+        self,
+        direction: int,
+        obs_a: datetime,
+        obs_b: datetime,
+        quote_a: datetime,
+        quote_b: datetime,
+    ) -> int:
         if direction != self.direction:
             self.direction = direction
             self.hits = 1
-            self.last_ts_a = ts_a
-            self.last_ts_b = ts_b
+            self.last_obs_a = obs_a
+            self.last_obs_b = obs_b
+            self.last_quote_a = quote_a
+            self.last_quote_b = quote_b
             return self.hits
-        # 相同缓存重复读取不计次，必须两腿源时间戳均有推进
+        # 双腿均须经过新一轮采集观测，且至少有一腿存在新的上游盘口更新时间（允许单边异动，但禁止无上游更新时凭空计次）
         if (
-            self.last_ts_a is not None
-            and self.last_ts_b is not None
-            and ts_a > self.last_ts_a
-            and ts_b > self.last_ts_b
+            self.last_obs_a is not None
+            and self.last_obs_b is not None
+            and self.last_quote_a is not None
+            and self.last_quote_b is not None
+            and obs_a > self.last_obs_a
+            and obs_b > self.last_obs_b
+            and (quote_a > self.last_quote_a or quote_b > self.last_quote_b)
         ):
             self.hits += 1
-            self.last_ts_a = ts_a
-            self.last_ts_b = ts_b
+            self.last_obs_a = obs_a
+            self.last_obs_b = obs_b
+            self.last_quote_a = max(self.last_quote_a, quote_a)
+            self.last_quote_b = max(self.last_quote_b, quote_b)
         return self.hits
 
 
@@ -224,17 +243,25 @@ def validate_live_bbo(
     snapshot: MarketSnapshot | None,
     now: datetime,
     max_age_seconds: float,
+    *,
+    max_book_change_age_seconds: float = 120.0,
 ) -> LiveBboCheck:
-    """校验实时 BBO 合法性：严格拦截 HL 合成参考价（midPx）与陈旧/无上游时间戳报价。"""
+    """校验实时 BBO 合法性：严格拦截 HL 合成参考价（midPx）与陈旧/无上游时间戳报价。
+
+    区分两层时效：
+    - snapshot.timestamp（采集轮观测时间）须在 max_age_seconds（默认 30s）内，防止采集停摆或缓存僵死；
+    - snapshot.book_timestamp（交易所最近一次盘口变动时间）须在 max_book_change_age_seconds（默认 120s，
+      与 HyperliquidBboStream.quote_max_age_seconds 对齐）内，兼容休市清淡盘口静默挂单，避免误杀单边异动。
+    """
     if snapshot is None:
-        return LiveBboCheck(False, "missing_snapshot", None, None)
+        return LiveBboCheck(False, "missing_snapshot", None, None, None)
     if snapshot.is_estimated:
-        return LiveBboCheck(False, "estimated_quote", None, None)
+        return LiveBboCheck(False, "estimated_quote", None, None, None)
     est_fields = {f.lower() for f in (snapshot.estimated_fields or ())}
     if est_fields & {"bid", "ask", "bbo"}:
-        return LiveBboCheck(False, "estimated_bbo_fields", None, None)
+        return LiveBboCheck(False, "estimated_bbo_fields", None, None, None)
     if snapshot.data_source and "reference" in snapshot.data_source.lower():
-        return LiveBboCheck(False, "reference_quote", None, None)
+        return LiveBboCheck(False, "reference_quote", None, None, None)
     bid, ask = snapshot.bid, snapshot.ask
     if (
         not math.isfinite(bid)
@@ -243,16 +270,21 @@ def validate_live_bbo(
         or ask <= 0
         or ask < bid
     ):
-        return LiveBboCheck(False, "invalid_bid_ask", None, None)
+        return LiveBboCheck(False, "invalid_bid_ask", None, None, None)
     if snapshot.book_timestamp is None or snapshot.quote_time_source not in {"upstream", "ws"}:
-        return LiveBboCheck(False, "missing_upstream_book_time", None, None)
+        return LiveBboCheck(False, "missing_upstream_book_time", None, None, None)
 
     now_utc = _as_utc(now)
+    observed_ts = _as_utc(snapshot.timestamp)
+    obs_age = (now_utc - observed_ts).total_seconds()
+    if obs_age < -_MAX_CLOCK_SKEW_FUTURE_SECONDS or obs_age > max_age_seconds:
+        return LiveBboCheck(False, f"stale_snapshot:{obs_age:.1f}s", None, None, observed_ts)
+
     quote_ts = _as_utc(snapshot.book_timestamp)
-    age = (now_utc - quote_ts).total_seconds()
-    if age < -_MAX_CLOCK_SKEW_FUTURE_SECONDS or age > max_age_seconds:
-        return LiveBboCheck(False, f"stale_quote:{age:.1f}s", quote_ts, None)
-    return LiveBboCheck(True, None, quote_ts, (bid + ask) / 2.0)
+    book_age = (now_utc - quote_ts).total_seconds()
+    if book_age < -_MAX_CLOCK_SKEW_FUTURE_SECONDS or book_age > max_book_change_age_seconds:
+        return LiveBboCheck(False, f"stale_quote:{book_age:.1f}s", quote_ts, None, observed_ts)
+    return LiveBboCheck(True, None, quote_ts, (bid + ask) / 2.0, observed_ts)
 
 
 def sweep_orderbook_notional(
@@ -1133,10 +1165,20 @@ class AhCloseAnchorMonitor:
         )
         chk_a = validate_live_bbo(leg_a, now_utc, pair.max_quote_age_seconds)
         chk_b = validate_live_bbo(leg_b, now_utc, pair.max_quote_age_seconds)
-        bbo_valid = chk_a.ok and chk_b.ok and chk_a.mid is not None and chk_b.mid is not None and chk_a.quote_time is not None and chk_b.quote_time is not None
+        bbo_valid = (
+            chk_a.ok
+            and chk_b.ok
+            and chk_a.mid is not None
+            and chk_b.mid is not None
+            and chk_a.quote_time is not None
+            and chk_b.quote_time is not None
+            and chk_a.observed_time is not None
+            and chk_b.observed_time is not None
+        )
+        # 用两腿采集观测时间差衡量同步偏差，避免休市清淡盘口“最近改价时间不同步”误杀单边异动
         leg_skew = (
-            abs((chk_a.quote_time - chk_b.quote_time).total_seconds())
-            if (chk_a.quote_time and chk_b.quote_time)
+            abs((chk_a.observed_time - chk_b.observed_time).total_seconds())
+            if (chk_a.observed_time and chk_b.observed_time)
             else float("inf")
         )
 
@@ -1147,24 +1189,85 @@ class AhCloseAnchorMonitor:
         )
         if session.phase == "ANCHOR_CAPTURE" and not anchor_locked_for_today:
             target_utc = session.anchor_target_cst.astimezone(UTC)
-            # 要求双腿报价时间落在 [target_utc, target_utc + 120s] 锁锚容差内，拒绝 16:15 前旧报价或 16:29 漂移报价
+            window_end_utc = target_utc + timedelta(seconds=120)
+            # 严格保持 16:15 下界与双腿上游同步差：盘口时间与观测时间均须落在 [target_utc, target_utc + 120s] 且上游时间差 <= 5s
+            quote_skew = (
+                abs((chk_a.quote_time - chk_b.quote_time).total_seconds())
+                if (chk_a.quote_time and chk_b.quote_time)
+                else float("inf")
+            )
             anchor_window_ok = (
                 bbo_valid
                 and leg_skew <= pair.anchor_max_leg_skew_seconds
+                and quote_skew <= pair.anchor_max_leg_skew_seconds
                 and chk_a.quote_time is not None
                 and chk_b.quote_time is not None
-                and target_utc <= chk_a.quote_time <= target_utc + timedelta(seconds=120)
-                and target_utc <= chk_b.quote_time <= target_utc + timedelta(seconds=120)
+                and chk_a.observed_time is not None
+                and chk_b.observed_time is not None
+                and target_utc <= chk_a.quote_time <= window_end_utc
+                and target_utc <= chk_b.quote_time <= window_end_utc
+                and target_utc <= chk_a.observed_time <= window_end_utc
+                and target_utc <= chk_b.observed_time <= window_end_utc
             )
+            anchor_mid_a: float | None = None
+            anchor_mid_b: float | None = None
+            anchor_payload: dict[str, Any] = {}
             if anchor_window_ok:
                 assert chk_a.mid is not None and chk_b.mid is not None
-                anc_spread = symmetric_spread_pct(chk_a.mid, chk_b.mid)
+                assert chk_a.quote_time is not None and chk_b.quote_time is not None
+                assert chk_a.observed_time is not None and chk_b.observed_time is not None
+                anchor_mid_a = chk_a.mid
+                anchor_mid_b = chk_b.mid
+                anchor_payload = {
+                    "capture_method": "snapshot_bbo",
+                    "leg_a_mid": chk_a.mid,
+                    "leg_b_mid": chk_b.mid,
+                    "leg_a_quote_time": chk_a.quote_time.isoformat(),
+                    "leg_b_quote_time": chk_b.quote_time.isoformat(),
+                    "leg_a_observed_time": chk_a.observed_time.isoformat(),
+                    "leg_b_observed_time": chk_b.observed_time.isoformat(),
+                    "leg_skew_s": round(leg_skew, 3),
+                }
+            elif (
+                target_utc + timedelta(seconds=30) <= now_utc <= window_end_utc
+                and self._l2_budget_available(pair, now_utc)
+            ):
+                # 16:15:30–16:17:00 仍未从 BBO 缓存集齐 >=16:15 改价时间戳时，做一次双腿并发 L2 实盘锚点快照
+                self._record_l2_check(pair, now_utc)
+                book_a, book_b = await self._fetch_pair_orderbooks(pair)
+                l2_now = now_utc if deterministic else datetime.now(UTC)
+                if (
+                    _validate_orderbook(book_a, l2_now, "leg_a") is None
+                    and _validate_orderbook(book_b, l2_now, "leg_b") is None
+                    and book_a is not None
+                    and book_b is not None
+                ):
+                    ts_a = _as_utc(book_a.timestamp)
+                    ts_b = _as_utc(book_b.timestamp)
+                    l2_skew = abs((ts_a - ts_b).total_seconds())
+                    if (
+                        target_utc <= ts_a <= window_end_utc
+                        and target_utc <= ts_b <= window_end_utc
+                        and l2_skew <= pair.anchor_max_leg_skew_seconds
+                    ):
+                        anchor_mid_a = (book_a.bids[0].price + book_a.asks[0].price) / 2.0
+                        anchor_mid_b = (book_b.bids[0].price + book_b.asks[0].price) / 2.0
+                        anchor_payload = {
+                            "capture_method": "l2_orderbook",
+                            "leg_a_mid": anchor_mid_a,
+                            "leg_b_mid": anchor_mid_b,
+                            "leg_a_quote_time": ts_a.isoformat(),
+                            "leg_b_quote_time": ts_b.isoformat(),
+                            "leg_skew_s": round(l2_skew, 3),
+                        }
+            if anchor_mid_a is not None and anchor_mid_b is not None:
+                anc_spread = symmetric_spread_pct(anchor_mid_a, anchor_mid_b)
                 state.anchor_date = session.anchor_date_str
                 state.anchor_target_at = target_utc
                 state.anchor_captured_at = now_utc
                 state.anchor_spread_pct = anc_spread
-                state.anchor_leg_a_mid = chk_a.mid
-                state.anchor_leg_b_mid = chk_b.mid
+                state.anchor_leg_a_mid = anchor_mid_a
+                state.anchor_leg_b_mid = anchor_mid_b
                 state.anchor_source = "live_bbo"
                 state.updated_at = now_utc
                 ev = AhCloseAnchorEvent(
@@ -1174,13 +1277,7 @@ class AhCloseAnchorMonitor:
                     spread_pct=anc_spread,
                     anchor_spread_pct=anc_spread,
                     anchor_source="live_bbo",
-                    payload_json=json.dumps({
-                        "leg_a_mid": chk_a.mid,
-                        "leg_b_mid": chk_b.mid,
-                        "leg_a_quote_time": chk_a.quote_time.isoformat(),
-                        "leg_b_quote_time": chk_b.quote_time.isoformat(),
-                        "leg_skew_s": round(leg_skew, 3),
-                    }),
+                    payload_json=json.dumps(anchor_payload),
                     notify_required=False,
                     delivery_status="skipped",
                     created_at=now_utc,
@@ -1262,6 +1359,7 @@ class AhCloseAnchorMonitor:
 
         assert chk_a.mid is not None and chk_b.mid is not None
         assert chk_a.quote_time is not None and chk_b.quote_time is not None
+        assert chk_a.observed_time is not None and chk_b.observed_time is not None
         assert leg_a is not None and leg_b is not None
         cur_spread = symmetric_spread_pct(chk_a.mid, chk_b.mid)
 
@@ -1278,7 +1376,9 @@ class AhCloseAnchorMonitor:
 
             if reverted:
                 esc_trk.reset()
-                hits = exit_trk.record(direction, chk_a.quote_time, chk_b.quote_time)
+                hits = exit_trk.record(
+                    direction, chk_a.observed_time, chk_b.observed_time, chk_a.quote_time, chk_b.quote_time
+                )
                 if hits >= pair.exit_confirm_hits:
                     price_unknown, val_diff, shadow_pnl, detail = await self._compute_exit_valuation(
                         pair, state, now_utc
@@ -1346,7 +1446,12 @@ class AhCloseAnchorMonitor:
                     or (direction == -1 and ep_diff >= state.entry_diff_pct + pair.escalation_step_pct)
                 )
                 if widened:
-                    if esc_trk.record(direction, chk_a.quote_time, chk_b.quote_time) >= pair.exit_confirm_hits:
+                    if (
+                        esc_trk.record(
+                            direction, chk_a.observed_time, chk_b.observed_time, chk_a.quote_time, chk_b.quote_time
+                        )
+                        >= pair.exit_confirm_hits
+                    ):
                         ep_id = state.episode_id or uuid4().hex[:10]
                         event_key = f"{pair.pair_id}:{ep_id}:escalation"
                         notify_req = state.episode_anchor_source == "live_bbo"
@@ -1402,7 +1507,9 @@ class AhCloseAnchorMonitor:
             return
 
         direction = 1 if diff_pct <= -pair.entry_threshold_pct else -1
-        hits = entry_trk.record(direction, chk_a.quote_time, chk_b.quote_time)
+        hits = entry_trk.record(
+            direction, chk_a.observed_time, chk_b.observed_time, chk_a.quote_time, chk_b.quote_time
+        )
         if hits < pair.confirm_hits:
             return
 
@@ -1585,6 +1692,7 @@ class AhCloseAnchorMonitor:
 
     async def run(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
+            ok = True
             try:
                 # 生产循环不传固定 now，确保 L2 扫盘返回后按真实时间复核竞价/窗口边界
                 await self.step()
@@ -1598,8 +1706,9 @@ class AhCloseAnchorMonitor:
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - 监控异常绝不能中断主服务
+                ok = False
                 logger.exception("ah_close_anchor monitor loop step failed")
-            beat()
+            beat("ah-close-anchor", ok)
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.poll_interval_seconds)
             except TimeoutError:

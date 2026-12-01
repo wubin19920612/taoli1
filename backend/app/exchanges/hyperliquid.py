@@ -20,7 +20,7 @@ class HyperliquidAdapter(ExchangeAdapter):
     name = "hyperliquid"
     info_url = "https://api.hyperliquid.xyz/info"
     perp_dex_concurrency = 3
-    priority_order_book_markets = frozenset({"io:ANTH"})
+    priority_order_book_markets = frozenset({"io:ANTH", "xyz:GIGADEV"})
 
     def __init__(self, client=None, *, bbo_stream: HyperliquidBboStream | None = None):
         super().__init__(client)

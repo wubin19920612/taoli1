@@ -633,3 +633,184 @@ async def test_delivery_preclaim_timeout_no_resend_and_exit_cancels_pending_entr
         assert "【休市平仓·开盘重锚】" in notifier.sent[0]["text"]
     finally:
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_run_loop_under_task_supervisor_beats_without_error():
+    import asyncio
+    from app.runtime.supervisor import TaskSupervisor
+
+    conn, repo, store, bn_ad, hl_ad, notifier, monitor = await _make_env()
+    try:
+        monitor.poll_interval_seconds = 0.01
+        stop_event = asyncio.Event()
+        calls = 0
+
+        async def _fake_step(_now=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("transient step error")
+            stop_event.set()
+
+        monitor.step = _fake_step  # type: ignore[method-assign]
+        supervisor = TaskSupervisor(initial_backoff=0.05, max_backoff=0.1)
+        recorded_beats: list[tuple[str, bool]] = []
+        orig_beat = supervisor.beat
+
+        def _spy_beat(name: str, ok: bool) -> None:
+            recorded_beats.append((name, ok))
+            orig_beat(name, ok)
+
+        supervisor.beat = _spy_beat  # type: ignore[method-assign]
+        supervisor.start(
+            "ah-close-anchor",
+            lambda: monitor.run(stop_event),
+            restart=False,
+            critical=False,
+        )
+        await asyncio.wait_for(supervisor.tasks["ah-close-anchor"], timeout=2.0)
+        snap = supervisor.snapshot()["ah-close-anchor"]
+        # 第 1 轮异常被捕获并上报 beat(..., False) 继续执行，第 2 轮成功上报 beat(..., True)
+        assert calls == 2
+        assert recorded_beats == [("ah-close-anchor", False), ("ah-close-anchor", True)]
+        assert snap["iterations"] == 2
+        assert snap["last_ok_at"] is not None
+        assert snap["last_error"] is None
+        assert snap["restarts"] == 0
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_quiet_resting_book_allows_one_sided_dislocation_and_rejects_frozen_collector():
+    conn, repo, store, bn_ad, hl_ad, notifier, monitor = await _make_env()
+    try:
+        # 1) 严格保持 16:15 下界：16:15:10 采集到 HL 16:14:50 旧改价时间不得从缓存直接锁锚
+        t_anc_early = _cst(2026, 9, 8, 16, 15, 10)
+        bn_anc = _mk_snap(exchange="binance", raw_symbol="GIGADEVUSDT", bid=34.995, ask=35.005, ts=t_anc_early)
+        hl_anc = _mk_snap(
+            exchange="hyperliquid",
+            raw_symbol="xyz:GIGADEV",
+            dex="xyz",
+            bid=35.98,
+            ask=36.02,
+            ts=t_anc_early,
+            book_timestamp=t_anc_early - timedelta(seconds=20),
+        )
+        store.set_markets([bn_anc, hl_anc])
+        await monitor.step(t_anc_early)
+        assert await repo.get_state("gigadev_bn_hl") is None
+
+        # 同轮采集但双腿上游改价时间相差 15s (>5s) -> 同样不得从缓存直接锁锚
+        t_anc_skew = _cst(2026, 9, 8, 16, 15, 20)
+        bn_skew = _mk_snap(
+            exchange="binance",
+            raw_symbol="GIGADEVUSDT",
+            bid=34.995,
+            ask=35.005,
+            ts=t_anc_skew,
+            book_timestamp=_cst(2026, 9, 8, 16, 15, 5),
+        )
+        hl_skew = _mk_snap(
+            exchange="hyperliquid",
+            raw_symbol="xyz:GIGADEV",
+            dex="xyz",
+            bid=35.98,
+            ask=36.02,
+            ts=t_anc_skew,
+            book_timestamp=t_anc_skew,
+        )
+        store.set_markets([bn_skew, hl_skew])
+        await monitor.step(t_anc_skew)
+        assert await repo.get_state("gigadev_bn_hl") is None
+
+        # 16:15:35 仍未从 BBO 缓存锁锚时，触发一次并发 L2 实盘快照锁 live_bbo 锚（要求 L2 时间 >= 16:15:00）
+        t_anc_l2 = _cst(2026, 9, 8, 16, 15, 35)
+        bn_ad.book = _mk_book(exchange="binance", raw_symbol="GIGADEVUSDT", mid=35.0, ts=t_anc_l2, spread_bps=4.0)
+        hl_ad.book = _mk_book(exchange="hyperliquid", raw_symbol="xyz:GIGADEV", mid=36.0, ts=t_anc_l2, spread_bps=12.0)
+        await monitor.step(t_anc_l2)
+        st0 = await repo.get_state("gigadev_bn_hl")
+        assert st0 is not None and st0.anchor_source == "live_bbo"
+        anc_events = await repo.list_recent_events("gigadev_bn_hl", limit=5)
+        assert json.loads(anc_events[0].payload_json)["capture_method"] == "l2_orderbook"
+
+        # 2) 双腿上游盘口时间均未推进时，即使 collector timestamp 刷新，也不得推进防抖计次
+        fixed_bn_ts = _cst(2026, 9, 8, 18, 50, 0)
+        fixed_hl_ts = _cst(2026, 9, 8, 18, 50, 0)
+        bn_calls_before = bn_ad.fetch_calls
+        for idx in range(4):
+            t_no_upd = fixed_bn_ts + timedelta(seconds=10 + idx * 10)
+            bn_s = _mk_snap(
+                exchange="binance",
+                raw_symbol="GIGADEVUSDT",
+                bid=33.995,
+                ask=34.005,
+                ts=t_no_upd,
+                book_timestamp=fixed_bn_ts,
+            )
+            hl_s = _mk_snap(
+                exchange="hyperliquid",
+                raw_symbol="xyz:GIGADEV",
+                dex="xyz",
+                bid=35.98,
+                ask=36.02,
+                ts=t_no_upd,
+                book_timestamp=fixed_hl_ts,
+            )
+            store.set_markets([bn_s, hl_s])
+            await monitor.step(t_no_upd)
+        assert bn_ad.fetch_calls == bn_calls_before
+        assert notifier.sent == []
+
+        # 3) 单边异动：Binance 异动推进 book_timestamp，Hyperliquid 静默挂单（book_timestamp 停在 45-65s 前，collector timestamp 持续刷新）
+        hl_resting_book_ts = _cst(2026, 9, 8, 19, 0, 0)
+        for idx in range(3):
+            t = hl_resting_book_ts + timedelta(seconds=45 + idx * 10)
+            bn_s = _mk_snap(exchange="binance", raw_symbol="GIGADEVUSDT", bid=33.995, ask=34.005, ts=t)
+            hl_s = _mk_snap(
+                exchange="hyperliquid",
+                raw_symbol="xyz:GIGADEV",
+                dex="xyz",
+                bid=35.98,
+                ask=36.02,
+                ts=t,
+                book_timestamp=hl_resting_book_ts,
+            )
+            store.set_markets([bn_s, hl_s])
+            bn_ad.book = _mk_book(exchange="binance", raw_symbol="GIGADEVUSDT", mid=34.0, ts=t, spread_bps=4.0, depth_usdt=150_000.0)
+            hl_ad.book = _mk_book(exchange="hyperliquid", raw_symbol="xyz:GIGADEV", mid=36.0, ts=t, spread_bps=12.0, depth_usdt=25_000.0)
+            await monitor.step(t)
+
+        assert len(notifier.sent) == 1
+        assert "【休市错位】" in notifier.sent[0]["text"]
+
+        # 4) 采集僵死（timestamp 超 30s）与古旧盘口（book_timestamp 超 120s，且不得被更大的 max_age_seconds 抬高）均被严格拦截
+        now = _cst(2026, 9, 8, 20, 0, 0)
+        frozen_collector = _mk_snap(
+            exchange="hyperliquid",
+            raw_symbol="xyz:GIGADEV",
+            dex="xyz",
+            bid=35.98,
+            ask=36.02,
+            ts=now - timedelta(seconds=40),
+            book_timestamp=now - timedelta(seconds=40),
+        )
+        chk_frozen = validate_live_bbo(frozen_collector, now, 30.0)
+        assert chk_frozen.ok is False
+        assert chk_frozen.reason is not None and chk_frozen.reason.startswith("stale_snapshot:")
+
+        ancient_book = _mk_snap(
+            exchange="hyperliquid",
+            raw_symbol="xyz:GIGADEV",
+            dex="xyz",
+            bid=35.98,
+            ask=36.02,
+            ts=now - timedelta(seconds=2),
+            book_timestamp=now - timedelta(seconds=135),
+        )
+        chk_ancient = validate_live_bbo(ancient_book, now, 150.0, max_book_change_age_seconds=120.0)
+        assert chk_ancient.ok is False
+        assert chk_ancient.reason is not None and chk_ancient.reason.startswith("stale_quote:")
+    finally:
+        await conn.close()

@@ -159,3 +159,61 @@ async def test_feishu_send_text_forwards_optional_kind_and_symbol():
     assert recorded[0]["level"] == "normal"
     assert len(pushed) == 1
     assert pushed[0][0] == "spread"
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_priority_order_book_falls_back_to_l2_for_xyz_gigadev():
+    from time import monotonic
+    from app.exchanges.hyperliquid import HyperliquidAdapter
+    from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
+
+    assert "xyz:GIGADEV" in HyperliquidAdapter.priority_order_book_markets
+    assert "io:ANTH" in HyperliquidAdapter.priority_order_book_markets
+
+    # 构造真实的 HyperliquidBboStream，但令 xyz:GIGADEV 报价静默超时 >120s，验证实际过期判定 + REST l2Book 回退链路
+    bbo_stream = HyperliquidBboStream()
+    now_mono = monotonic()
+    bbo_stream._connected = True
+    bbo_stream._last_message_at = now_mono
+    bbo_stream._coins.add("xyz:GIGADEV")
+    bbo_stream._quotes["xyz:GIGADEV"] = (36.90, 10.0, 36.95, 10.0, 1_796_124_000_000, now_mono - 130.0)
+    assert bbo_stream.get_fresh("xyz:GIGADEV") is None
+
+    adapter = HyperliquidAdapter(bbo_stream=bbo_stream)
+    book_ms = 1_796_124_300_000
+    book_ts = datetime.fromtimestamp(book_ms / 1000, tz=UTC)
+    posted_payloads: list[tuple[str, dict]] = []
+
+    async def _fake_post_json(url: str, payload: dict):
+        posted_payloads.append((url, payload))
+        return {
+            "coin": "xyz:GIGADEV",
+            "time": book_ms,
+            "levels": [
+                [{"px": "36.88", "sz": "50.0", "n": 2}],
+                [{"px": "36.98", "sz": "40.0", "n": 1}],
+            ],
+        }
+
+    adapter.post_json = _fake_post_json  # type: ignore[method-assign]
+    est_row = _snapshot(
+        exchange="hyperliquid",
+        raw_symbol="xyz:GIGADEV",
+        bid=36.93,
+        ask=36.93,
+        dex="xyz",
+    ).model_copy(update={"is_estimated": True, "estimated_fields": ["bid", "ask"], "quote_kind": "reference"})
+
+    enriched = await adapter._attach_priority_order_books([est_row])
+    await adapter.client.aclose()
+
+    assert posted_payloads == [(adapter.info_url, {"type": "l2Book", "coin": "xyz:GIGADEV"})]
+    assert len(enriched) == 1
+    out = enriched[0]
+    assert out.is_estimated is False
+    assert out.estimated_fields == []
+    assert out.quote_kind == "book"
+    assert out.quote_time_source == "upstream"
+    assert out.book_timestamp == book_ts
+    assert out.bid == pytest.approx(36.88)
+    assert out.ask == pytest.approx(36.98)
