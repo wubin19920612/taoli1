@@ -1257,8 +1257,10 @@ class Engine:
             try:
                 self.accounts.check_instruments(instruments)
             except LeverageMismatch as mismatch:
-                self.accounts.ensure_opening_leverage(
-                    mismatch.contracts, self.store, lambda: self.live and self.can_open(), instruments=instruments)
+                # 纯影子模式（engine 与 executor 均非实盘）不向交易所发改杠杆写请求，保留真实费率与全仓模式校验继续影子复核
+                if self.live or self.executor.live:
+                    self.accounts.ensure_opening_leverage(
+                        mismatch.contracts, self.store, lambda: self.live and self.can_open(), instruments=instruments)
             except BitgetLeverageSkipped as error:
                 outcome = 'leverage_set_skipped'
                 record_leverage_outcome(self.store, error, exchange='bitget', symbol=error.symbol,

@@ -961,3 +961,27 @@ def test_signed_bitget_write_does_not_log_credentials_or_signature(engine, trans
         assert all(value not in attempt_log for value in ('test-key', 'test-secret', 'test-pass', headers['ACCESS-SIGN']))
     finally:
         server.close()
+
+
+def test_pure_shadow_mode_skips_leverage_write_and_records_shadow_pair(engine, http):
+    engine.live = engine.executor.live = False
+
+    # 纯影子模式下逐仓（isolated）与真实费率缺失仍必须严格拦截
+    http.responses[BG_SETTINGS]['symbolConfigList'] = [dict(symbol=BITGET, category='USDT-FUTURES',
+                                                           marginMode='isolated', leverage='20')]
+    rejected(engine, 'leverage_set_skipped', 'shadow-isolated-blocked')
+    http.responses[BG_SETTINGS]['symbolConfigList'] = []
+    saved_fees = dict(engine.accounts.fee_snapshots)
+    engine.accounts.fee_snapshots = {}
+    with patch.object(engine, 'fees_for', return_value=['.0002', '.0002']):
+        rejected(engine, 'review_failed_closed', 'shadow-no-fee-blocked')
+    assert events(engine, 'SKIP')[-1]['cause'] == 'actual_fee_missing'
+    engine.accounts.fee_snapshots = saved_fees
+    http.calls.clear()
+
+    # 未交易新币：CrossEx 当前 20x，Bitget symbolConfigList 无该币记录，纯影子模式不发写请求并完整落库 SHADOW
+    engine.accounts.leverages[GATE] = http.responses[GATE_LEVERAGE][GATE] = '20'
+    pair = engine.ingest(trigger('shadow-new-coin'))
+    assert pair is not None and pair['state'] == 'SHADOW'
+    assert http.writes == events(engine, 'LEVERAGE_SET') == events(engine, 'LEVERAGE_SET_ATTEMPT') == []
+    assert [o['state'] for o in engine.executor.orders(pair_id=pair['id'])] == ['SHADOW', 'SHADOW']
