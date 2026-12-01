@@ -5,7 +5,7 @@ import re
 import sqlite3
 import stat
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import datetime
 from math import isfinite
 from operator import attrgetter
@@ -341,6 +341,8 @@ class _CardControlRoute(_MobileInputRoute):
                 return HTTPException(422, "请至少提供一个修改项" if group == "修改项" else "请提供预期值对象")
             if path == ("card_id",):
                 return HTTPException(422, "卡片编号无效")
+            if path == ("params_version",):
+                return HTTPException(422, "参数版本格式无效")
             return HTTPException(422, "改卡请求字段或格式无效")
         if request.url.path == "/api/mobile/ops/unlock" and isinstance(exc.body, dict):
             challenge_id = exc.body.get("challenge_id")
@@ -354,14 +356,21 @@ class _CardControlRoute(_MobileInputRoute):
         async def handle_request(request):
             # Authenticate before accessing service state, including for malformed requests.
             await require_session(request)
-            if request.method == "POST":
-                service = getattr(request.app.state, "mobile_card_control", None)
-                if service is None or not await service.control_enabled():
-                    raise HTTPException(503, "手机改卡未启用")
-            try:
-                return await handle(request)
-            except (sqlite3.Error, ValueError):
-                raise HTTPException(503, "手机改卡服务暂不可用") from None
+            with ExitStack() as stack:
+                if request.method == "POST":
+                    service = getattr(request.app.state, "mobile_card_control", None)
+                    if service is not None and request.url.path in (
+                        "/api/mobile/ops/challenge", "/api/mobile/ops/unlock",
+                    ):
+                        request.state.ops_session_gen = stack.enter_context(
+                            service.session_operation(request.state.auth_session_hash)
+                        )
+                    if service is None or not await service.control_enabled():
+                        raise HTTPException(503, "手机改卡未启用")
+                try:
+                    return await handle(request)
+                except (sqlite3.Error, ValueError):
+                    raise HTTPException(503, "手机改卡服务暂不可用") from None
 
         return handle_request
 
@@ -372,6 +381,11 @@ controls = APIRouter(route_class=_CardControlRoute)
 @router.post("/ops/kill", dependencies=[Depends(require_session)])
 async def kill_card_control(request: Request):
     return await request.app.state.mobile_card_control.kill(request.state.auth_session_hash, browser_label(request))
+
+
+@router.post("/ops/lock", dependencies=[Depends(require_session)])
+async def lock_card_control(request: Request):
+    return await request.app.state.mobile_card_control.lock(request.state.auth_session_hash)
 
 
 @controls.get("/ops/status")
@@ -392,12 +406,18 @@ async def revoke_ops_device(payload: OpsDevice, request: Request):
 
 @controls.post("/ops/challenge")
 async def issue_device_challenge(payload: OpsDevice, request: Request):
-    return await request.app.state.mobile_card_control.challenge(request.state.auth_session_hash, payload.device_id)
+    return await request.app.state.mobile_card_control.challenge(
+        request.state.auth_session_hash, payload.device_id,
+        session_gen=getattr(request.state, "ops_session_gen", None),
+    )
 
 
 @controls.post("/ops/unlock")
 async def unlock_card_control(payload: UnlockCode | DeviceProof, request: Request):
-    return await request.app.state.mobile_card_control.unlock(request.state.auth_session_hash, client_ip(request), payload)
+    return await request.app.state.mobile_card_control.unlock(
+        request.state.auth_session_hash, client_ip(request), payload,
+        session_gen=getattr(request.state, "ops_session_gen", None),
+    )
 
 
 @controls.get("/ops/settings", response_model=UnlockSettings)

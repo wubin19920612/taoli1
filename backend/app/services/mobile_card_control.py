@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 import time
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,6 +16,7 @@ from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 from starlette.datastructures import State
 
 from app.db.repositories import MobileOpsRepository
@@ -32,7 +33,9 @@ from app.services.astro_client import AstroClientError
 from app.services.mobile_summary import (
     AMOUNT_FIELDS,
     CONDITION_FIELDS,
-    card_amounts,
+    _compact_number,
+    _param_values,
+    card_params_version,
     condition,
     decimal_number,
     number,
@@ -49,6 +52,7 @@ FIELDS = {
     "disable_close": ("disableClose", "禁止清仓"),
 }
 CONFLICT = "卡片已变化，请刷新"
+SESSION_LOCKED = "会话已锁定，请重新解锁"
 CONDITION_TOLERANCE = Decimal("1e-6")
 AMOUNT_TOLERANCE = Decimal("1e-9")
 PARAM_FIELDS = {**CONDITION_FIELDS, **AMOUNT_FIELDS, "leverage": "leverage"}
@@ -95,15 +99,6 @@ async def _latest_pair(client, card_id: str) -> dict:
     if len(pairs) != 1 or not isinstance(pairs[0].get("name"), str) or not pairs[0]["name"].strip():
         raise HTTPException(409, CONFLICT)
     return pairs[0]
-
-
-def _compact_number(value) -> str:
-    fixed = format(Decimal(str(value)), "f")
-    return fixed.rstrip("0").rstrip(".") if "." in fixed else fixed
-
-
-def _param_values(pair: dict) -> dict:
-    return {key: condition(pair, field) for key, field in CONDITION_FIELDS.items()} | card_amounts(pair)
 
 
 def _param_matches(key, current, requested) -> bool:
@@ -156,10 +151,7 @@ def _validate_final_params(pair, changes):
         raise HTTPException(422, f"{CARD_PARAM_LABELS['min_notional']}不能大于最大持仓")
 
 
-def _prepare_params(pair: dict, change: CardParamsUpdate, max_leverage: int):
-    current = _param_values(pair)
-    if any(not _param_matches(key, current[key], old) for key, old in change.expected.items()):
-        raise HTTPException(409, CONFLICT)
+def _prepare_params(pair: dict, current: dict, change: CardParamsUpdate, max_leverage: int):
     updates, changed = {}, []
     for key, value in change.changes.items():
         field = PARAM_FIELDS[key]
@@ -176,7 +168,7 @@ def _prepare_params(pair: dict, change: CardParamsUpdate, max_leverage: int):
     updated = dict(pair, **updates)
     _validate_final_params(pair, change.changes)
     _validate_final_params(updated, {})
-    return current, updated, changed
+    return updated, changed
 
 
 def _notice_percent(value):
@@ -210,8 +202,12 @@ class MobileCardControl:
         self._windows: dict[str, UnlockWindow] = {}
         self._attempts: dict[str, deque[float]] = {}
         self._kill_attempts: dict[str, deque[float]] = {}
+        self._lock_attempts: dict[str, deque[float]] = {}
         self._switch_lock = asyncio.Lock()
         self._unlock_generation = 0
+        self._session_generations: dict[str, int] = {}
+        self._session_gen_seq: int = 0
+        self._session_inflight: dict[str, int] = {}
 
     async def switch_status(self) -> dict:
         try:
@@ -259,15 +255,55 @@ class MobileCardControl:
         await self.set_runtime_switch(False, f"mobile:{browser}")
         return {"enabled": False}
 
-    def _window(self, session: str) -> UnlockWindow | None:
+    @contextmanager
+    def session_operation(self, session: str):
+        # 首次等待前固定代次，最后一个在途请求结束后才允许回收。
+        self._session_inflight[session] = self._session_inflight.get(session, 0) + 1
+        try:
+            yield self._session_generations.get(session, 0)
+        finally:
+            self._session_inflight[session] -= 1
+            if self._session_inflight[session] == 0:
+                del self._session_inflight[session]
+
+    def _check_session_generation(self, session: str, session_gen: int) -> None:
+        if session_gen != self._session_generations.get(session, 0):
+            raise HTTPException(409, SESSION_LOCKED)
+
+    async def lock(self, session: str) -> dict:
+        async with self._switch_lock:
+            now = time.time()
+            had_window = self._window(session, now) is not None
+            if (not had_window
+                    and self._session_inflight.get(session, 0) == 0
+                    and not any(
+                        challenge.session_hash == session and challenge.expires_at > now
+                        for challenge in self._challenges.values()
+                    )):
+                self._admit_attempt(self._lock_attempts, session, 30)
+            self._session_gen_seq += 1
+            self._session_generations[session] = self._session_gen_seq
+            self._windows.pop(session, None)
+            self._challenges = {k: c for k, c in self._challenges.items() if c.session_hash != session}
+            if len(self._session_generations) > 256:
+                challenge_sessions = {c.session_hash for c in self._challenges.values()}
+                self._session_generations = {
+                    s: gen for s, gen in self._session_generations.items()
+                    if (s == session or s in self._windows or s in challenge_sessions
+                        or self._session_inflight.get(s, 0) > 0)
+                }
+            card_update_logger.info("astro_card_lock had_window=%s", had_window)
+        return {"ok": True, "locked": True, "unlocked_until": None, "server_now": now}
+
+    def _window(self, session: str, now: float) -> UnlockWindow | None:
         window = self._windows.get(session)
-        if window is not None and window.until <= time.time():
+        if window is not None and window.until <= now:
             del self._windows[session]
             return None
         return window
 
     def require_unlock(self, session: str) -> str:
-        window = self._window(session)
+        window = self._window(session, time.time())
         if window is None:
             raise HTTPException(403, "请先解锁")
         return window.method
@@ -275,11 +311,16 @@ class MobileCardControl:
     async def status(self, session: str) -> dict:
         switch = await self.switch_status()
         enabled = switch["effective"]
-        window = self._window(session) if enabled else None
+        unlock_minutes = await self.repo.unlock_minutes()
+        devices = await self.repo.devices()
+        now = time.time()
+        window = self._window(session, now) if enabled else None
         return {"enabled": enabled, "env_enabled": switch["env_enabled"], "runtime_enabled": switch["runtime_enabled"],
                 "changed_at": switch["changed_at"], "changed_by": switch["changed_by"],
                 "unlocked_until": window.until if window else None,
-                "unlock_minutes": await self.repo.unlock_minutes(), "devices": await self.repo.devices()}
+                "unlock_minutes": unlock_minutes, "devices": devices,
+                "max_leverage": self.state.settings.mobile_max_leverage, "supports_session_lock": True,
+                "server_now": now}
 
     async def _verify_factor(self, ip: str, *, code: UnlockCode | None = None, signature_valid: bool = False):
         totp = (self.state.settings.dashboard_totp_secret, code.code.get_secret_value()) if code else None
@@ -307,17 +348,22 @@ class MobileCardControl:
         if not await self.repo.revoke_device(device_id, time.time()):
             raise HTTPException(404, "设备不存在或已吊销")
 
-    async def challenge(self, session: str, device_id: str) -> dict:
-        if await self.repo.active_public_key(device_id) is None:
-            raise HTTPException(404, "设备不存在或已吊销")
-        now = time.time()
-        self._challenges = {k: c for k, c in self._challenges.items() if c.expires_at > now}
-        if len(self._challenges) >= 100:
-            del self._challenges[next(iter(self._challenges))]
-        challenge_id = secrets.token_urlsafe(16)
-        nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
-        self._challenges[challenge_id] = Challenge(session, device_id, nonce, now + 60)
-        return {"challenge_id": challenge_id, "nonce": nonce, "expires_at": now + 60}
+    async def challenge(self, session: str, device_id: str, *, session_gen: int | None = None) -> dict:
+        operation = self.session_operation(session) if session_gen is None else nullcontext(session_gen)
+        with operation as generation:
+            key = await self.repo.active_public_key(device_id)
+            async with self._switch_lock:
+                self._check_session_generation(session, generation)
+                if key is None:
+                    raise HTTPException(404, "设备不存在或已吊销")
+                now = time.time()
+                self._challenges = {k: c for k, c in self._challenges.items() if c.expires_at > now}
+                if len(self._challenges) >= 100:
+                    del self._challenges[next(iter(self._challenges))]
+                challenge_id = secrets.token_urlsafe(16)
+                nonce = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+                self._challenges[challenge_id] = Challenge(session, device_id, nonce, now + 60)
+                return {"challenge_id": challenge_id, "nonce": nonce, "expires_at": now + 60}
 
     def consume_challenge(self, challenge_id: str) -> Challenge | None:
         return self._challenges.pop(challenge_id, None)
@@ -330,24 +376,30 @@ class MobileCardControl:
         key = await self.repo.active_public_key(proof.device_id)
         return key is not None and challenge.expires_at > time.time() and _verify_signature(key, proof, challenge.nonce)
 
-    async def unlock(self, session: str, ip: str, proof: UnlockCode | DeviceProof) -> dict:
-        generation = self._unlock_generation
-        if isinstance(proof, DeviceProof):
-            valid = await self._device_proof_valid(session, proof)
-            await self._verify_factor(ip, signature_valid=valid)
-            method = "设备签名"
-        else:
-            await self._verify_factor(ip, code=proof)
-            method = "验证码"
-        minutes = await self.repo.unlock_minutes()
-        async with self._switch_lock:
-            if generation != self._unlock_generation or not await self.control_enabled():
-                raise HTTPException(503, "手机改卡未启用")
-            now = time.time()
-            self._windows = {s: w for s, w in self._windows.items() if w.until > now}
-            until = now + minutes * 60
-            self._windows[session] = UnlockWindow(until, method)
-        return {"unlocked_until": until}
+    async def unlock(
+        self, session: str, ip: str, proof: UnlockCode | DeviceProof, *, session_gen: int | None = None,
+    ) -> dict:
+        operation = self.session_operation(session) if session_gen is None else nullcontext(session_gen)
+        with operation as generation:
+            self._check_session_generation(session, generation)
+            global_gen = self._unlock_generation
+            if isinstance(proof, DeviceProof):
+                valid = await self._device_proof_valid(session, proof)
+                await self._verify_factor(ip, signature_valid=valid)
+                method = "设备签名"
+            else:
+                await self._verify_factor(ip, code=proof)
+                method = "验证码"
+            minutes = await self.repo.unlock_minutes()
+            async with self._switch_lock:
+                if global_gen != self._unlock_generation or not await self.control_enabled():
+                    raise HTTPException(503, "手机改卡未启用")
+                self._check_session_generation(session, generation)
+                now = time.time()
+                self._windows = {s: w for s, w in self._windows.items() if w.until > now}
+                until = now + minutes * 60
+                self._windows[session] = UnlockWindow(until, method)
+        return {"unlocked_until": until, "server_now": now}
 
     def _admit_attempt(self, sessions: dict[str, deque[float]], session: str, limit: int):
         now = time.time()
@@ -434,9 +486,26 @@ class MobileCardControl:
         await self._notify_change(change.card_id, name, title, body, recorded)
         return dict(result, changed=True)
 
-    async def update_params(self, request, session: str, change: CardParamsUpdate) -> CardParamsResult:
+    async def update_params(
+        self, request, session: str, change: CardParamsUpdate,
+    ) -> CardParamsResult | JSONResponse:
         async with self._locked_card(session, change) as (client, pair, _):
-            current, updated, changed = _prepare_params(pair, change, self.state.settings.mobile_max_leverage)
+            current = _param_values(pair)
+            current_version = card_params_version(pair)
+            expected_changed = any(not _param_matches(key, current[key], old) for key, old in change.expected.items())
+            version_changed = change.params_version is not None and change.params_version != current_version
+            if expected_changed or version_changed:
+                try:
+                    current_card, = (await summary(request, [pair])).cards
+                    return JSONResponse(status_code=409, content={
+                        "detail": CONFLICT,
+                        "card": current_card.model_dump(mode="json"),
+                        "params_version": current_version,
+                    })
+                except Exception:
+                    logger.warning("手机改卡冲突快照构建失败，降级返回 409", exc_info=True)
+                    raise HTTPException(409, CONFLICT) from None
+            updated, changed = _prepare_params(pair, current, change, self.state.settings.mobile_max_leverage)
             card, = (await summary(request, [updated])).cards
             result = CardParamsResult(card_id=change.card_id, changed=changed, card=card)
             method = await self._write_method(session, change)

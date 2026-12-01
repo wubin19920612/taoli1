@@ -1,16 +1,19 @@
 import asyncio
+import hashlib
 import json
 import logging
+import sqlite3
 from dataclasses import replace
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
 import test_mobile_card_control as controls
-from test_mobile_card_control import CONTROL, FREE, PAIR, unlock_code
+from test_mobile_card_control import CONTROL, FREE, LOCK, PAIR, unlock_code
 
 from app.core.config import Settings, get_settings
 from app.services.astro_client import AstroClientError
+from app.services.mobile_summary import card_params_version, summary
 
 mobile_app = controls.mobile_app
 clock = controls.clock
@@ -27,6 +30,34 @@ OLD = {"open_condition_pct": 2.55, "close_condition_pct": 0.5, "max_trade_usdt":
 def payload(changes, expected=None):
     return {"card_id": CARD["id"], "changes": changes,
             "expected": {key: OLD.get(key) for key in changes} if expected is None else expected}
+
+
+def test_params_version_hashes_only_the_six_normalized_values():
+    pair = dict(CARD, openPosition="-0.0", closePosition="Infinity", maxTradeUSDT="1e-7",
+                leverage="2.00", minNotional=None, maxNotional="1e2")
+    canonical = (b"close_condition_pct=null|leverage=2|max_notional=100|max_trade_usdt=0.0000001"
+                 b"|min_notional=null|open_condition_pct=0")
+    version = hashlib.sha256(canonical).hexdigest()[:32]
+    assert card_params_version(pair) == version
+    equivalent = dict(pair, openPosition=0, closePosition=None, maxTradeUSDT="0.000000100",
+                      leverage=2, maxNotional=100, profit=9, status=False, aExPosition=123)
+    assert card_params_version(equivalent) == version
+    assert card_params_version(dict(equivalent, type="FFR", regressionValue=2.5, openPosition=2.5)) == version
+    for field, value in [("openPosition", 0.01), ("closePosition", 0), ("maxTradeUSDT", 1e-8),
+                         ("leverage", 3), ("minNotional", 0), ("maxNotional", 101)]:
+        assert card_params_version(dict(pair, **{field: value})) != version
+
+
+@pytest.mark.parametrize("field", ["maxTradeUSDT", "minNotional", "maxNotional", "leverage"])
+def test_params_version_preserves_exact_decimal_fields(field):
+    def version(value):
+        return card_params_version(dict(CARD, **{field: value}))
+
+    precise = Decimal("1.00000000000000000000000000001")
+    assert version(precise) == version(str(precise))
+    assert version(precise) != version("1.00000000000000000000000000002")
+    assert version("-0.00") == version(0) != version(None)
+    assert version("1e-10000") == version("10e-10001") != version(0)
 
 
 @pytest.fixture
@@ -65,6 +96,8 @@ async def test_schema_and_finite_numbers_fail_closed(unlocked):
         (payload({"max_notional": 100}, {"max_notional": False}), "最大持仓"),
         (payload({"leverage": 2}, {"leverage": float("-inf")}), "杠杆"),
     ]
+    cases.extend((dict(payload({"leverage": 2}), params_version=value), "参数版本")
+                 for value in (1234567890123456, True, "f" * 15, "a" * 65, "A" * 32, "g" * 32, "a" * 32 + "\n"))
     for body, label in cases:
         response = await client.post(PARAMS, content=json.dumps(body), headers={"Content-Type": "application/json"})
         assert response.status_code == 422 and label in response.json()["detail"], response.text
@@ -103,6 +136,107 @@ async def test_expected_is_checked_on_locked_reread_including_extra_expected_key
     app.state.mobile_push.send_urgent.assert_not_awaited()
 
 
+@pytest.mark.parametrize("conflict", ["stale_version", "expected_only", "expected_with_matching_version"])
+async def test_conflict_returns_locked_authoritative_card_without_side_effects(unlocked, monkeypatch, conflict):
+    app, client = unlocked
+    astro = app.state.astro_client
+    latest = dict(CARD, leverage="5")
+    lock = app.state.astro_alert_service.pair_lock(CARD["name"])
+
+    async def read():
+        return [latest if lock.locked() else CARD]
+
+    async def project(request, pairs):
+        assert lock.locked() and pairs == [latest]
+        return await summary(request, pairs)
+
+    astro.list_pairs.side_effect = read
+    monkeypatch.setattr("app.services.mobile_card_control.summary", project)
+    body = payload({"open_condition_pct": 3})
+    current_version = card_params_version(latest)
+    if conflict == "stale_version":
+        body["params_version"] = card_params_version(CARD)
+        assert body["params_version"] != current_version
+    else:
+        body["expected"]["leverage"] = 1
+        if conflict == "expected_with_matching_version":
+            body["params_version"] = current_version
+    response = await client.post(PARAMS, json=body)
+    assert response.status_code == 409
+    result = response.json()
+    card = result["card"]
+    assert result == {"detail": "卡片已变化，请刷新", "card": card, "params_version": current_version}
+    assert card["id"] == CARD["id"] and card["leverage"] == 5 and card["params_version"] == current_version
+    assert card["open_condition"] == pytest.approx(2.55)
+    assert astro.list_pairs.await_count == 2
+    astro.list_pairs_cached.assert_not_awaited()
+    astro.update_pair.assert_not_awaited()
+    assert (await client.get("/api/mobile/alerts")).json() == []
+    app.state.mobile_push.send_urgent.assert_not_awaited()
+
+
+async def test_large_amount_change_invalidates_summary_version_on_locked_reread(unlocked):
+    app, client = unlocked
+    astro = app.state.astro_client
+    original = dict(CARD, maxTradeUSDT=str(10**35))
+    latest = dict(original, maxTradeUSDT=str(10**35 + 1), status=False)
+    astro.list_pairs_cached.return_value = [original]
+    old_card, = (await client.get("/api/mobile/summary")).json()["cards"]
+    lock = app.state.astro_alert_service.pair_lock(CARD["name"])
+
+    async def read():
+        return [latest if lock.locked() else original]
+
+    astro.list_pairs.side_effect = read
+    body = dict(payload({"leverage": 2}), params_version=old_card["params_version"])
+    response = await client.post(PARAMS, json=body)
+    assert response.status_code == 409
+    result = response.json()
+    latest_version = card_params_version(latest)
+    assert latest_version != old_card["params_version"]
+    assert result["detail"] == "卡片已变化，请刷新"
+    assert result["card"]["params_version"] == result["params_version"] == latest_version
+    assert old_card["enabled"] is True and result["card"]["enabled"] is False
+    assert result["card"]["leverage"] == 1
+    astro.update_pair.assert_not_awaited()
+    app.state.mobile_push.send_urgent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, ValueError, TimeoutError, None],
+                         ids=["sqlite", "value", "timeout", "nonfinite_notional"])
+async def test_conflict_projection_failure_still_returns_409(unlocked, monkeypatch, caplog, error):
+    app, client = unlocked
+    if error is None:
+        app.state.astro_client.list_pairs.return_value = [dict(CARD, aExPosition=1e308, avgOpenAExPrice=100)]
+    else:
+        monkeypatch.setattr(app.state.settings_repo, "get_risk_settings", AsyncMock(side_effect=error("offline")))
+    response = await client.post(PARAMS, json=payload({"leverage": 3}, {"leverage": 2}))
+    assert (response.status_code, response.json()) == (409, {"detail": "卡片已变化，请刷新"})
+    assert any(
+        record.levelno == logging.WARNING and record.exc_info
+        and record.getMessage() == "手机改卡冲突快照构建失败，降级返回 409"
+        for record in caplog.records
+    )
+    app.state.astro_client.list_pairs_cached.assert_not_awaited()
+    app.state.astro_client.update_pair.assert_not_awaited()
+    assert (await client.get("/api/mobile/alerts")).json() == []
+    app.state.mobile_push.send_urgent.assert_not_awaited()
+
+
+@pytest.mark.parametrize("optional_version", [{}, {"params_version": None}])
+async def test_legacy_expected_allows_an_unedited_field_to_change(unlocked, optional_version):
+    app, client = unlocked
+    astro = app.state.astro_client
+    latest = dict(CARD, leverage="5")
+    astro.list_pairs.side_effect = [[CARD], [latest]]
+    response = await client.post(PARAMS, json=payload({"open_condition_pct": 3}) | optional_version)
+    assert response.status_code == 200
+    updated = dict(latest, openPosition="0.03")
+    astro.update_pair.assert_awaited_once_with(updated)
+    assert response.json()["changed"] == ["open_condition_pct"]
+    assert response.json()["card"]["params_version"] == card_params_version(updated)
+
+
 async def test_noop_at_expected_tolerance_boundaries_does_not_write_or_notify(unlocked):
     app, client = unlocked
     app.state.astro_client.list_pairs.return_value = [dict(CARD, openPosition="0.01")]
@@ -135,7 +269,9 @@ async def test_one_leverage_edit_preserves_locked_latest_card_including_exact_de
     astro.list_pairs.side_effect = read
     astro.update_pair.side_effect = write
     assert (await client.post("/api/mobile/pins", json={"card_id": CARD["id"], "pinned": True})).status_code == 200
-    response = await client.post(PARAMS, json=payload({"leverage": 10, "max_trade_usdt": 10}))
+    previous_version = card_params_version(CARD)
+    response = await client.post(PARAMS, json=dict(payload({"leverage": 10, "max_trade_usdt": 10}),
+                                                  params_version=previous_version))
     assert response.status_code == 200, response.text
     assert reads == [False, True] and latest["leverage"] == "1"
     astro.update_pair.assert_awaited_once()
@@ -143,6 +279,8 @@ async def test_one_leverage_edit_preserves_locked_latest_card_including_exact_de
     summary_card, = (await client.get("/api/mobile/summary")).json()["cards"]
     assert response.json() == {"ok": True, "card_id": CARD["id"], "changed": ["leverage"], "card": summary_card}
     assert summary_card["holding"] and summary_card["pinned_at"] and summary_card["leverage"] == 10
+    assert summary_card["params_version"] == card_params_version(dict(latest, leverage="10"))
+    assert summary_card["params_version"] != previous_version
 
 
 @pytest.mark.parametrize("kind", ["FF", "FFR"])
@@ -306,7 +444,7 @@ async def test_stored_conditions_must_still_be_ordered_after_round_trip(unlocked
     astro.update_pair.assert_not_awaited()
 
 
-@pytest.mark.parametrize("race,status", [("expired", 403), ("disabled", 503), ("projection_error", 503)])
+@pytest.mark.parametrize("race,status", [("expired", 403), ("locked", 403), ("disabled", 503), ("projection_error", 503)])
 async def test_rechecks_write_authority_after_building_summary_card(unlocked, clock, monkeypatch, race, status):
     app, client = unlocked
     get_risk = app.state.settings_repo.get_risk_settings
@@ -314,6 +452,8 @@ async def test_rechecks_write_authority_after_building_summary_card(unlocked, cl
     async def while_projecting():
         if race == "expired":
             clock.now += 301
+        elif race == "locked":
+            assert (await client.post(LOCK)).status_code == 200
         elif race == "disabled":
             app.state.settings = replace(app.state.settings, astro_dry_run_only=True)
         else:

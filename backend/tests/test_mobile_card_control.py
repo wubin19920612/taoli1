@@ -14,14 +14,17 @@ import pytest
 from auth_helpers import TEST_TOTP_SECRET
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from fastapi import HTTPException
 from test_mobile_api import mobile_app as mobile_app  # noqa: PLC0414 - pytest fixture
 
 from app.core.config import Settings, get_settings
 from app.core.totp import totp_at
+from app.models.mobile import UnlockCode
 from app.services.astro_client import AstroClientError
 from app.services.fcm import SendResult
 
 OPS = "/api/mobile/ops"
+LOCK = OPS + "/lock"
 CONTROL = "/api/mobile/cards/control"
 FREE = {"card_id": "Card_1-A", "field": "disable_open", "expected": False, "value": True}
 PAIR = {
@@ -125,12 +128,13 @@ async def unlock_code(client, code):
     return await client.post(OPS + "/unlock", json={"code": code})
 
 
-async def test_default_status_and_env_switch(phone, monkeypatch):
+async def test_default_status_and_env_switch(phone, clock, monkeypatch):
     _, client = phone
     response = await client.get(OPS + "/status")
     assert response.status_code == 200
     assert response.json() == {"enabled": False, "unlocked_until": None, "unlock_minutes": 5, "devices": [],
-                               "runtime_enabled": True, "env_enabled": False, "changed_at": None, "changed_by": None}
+                               "runtime_enabled": True, "env_enabled": False, "changed_at": None, "changed_by": None,
+                               "max_leverage": 10, "supports_session_lock": True, "server_now": clock.now}
     assert Settings().mobile_card_control_enabled is False
     monkeypatch.setattr("app.core.config.find_dotenv", lambda **kwargs: "")
     monkeypatch.setenv("MOBILE_CARD_CONTROL_ENABLED", "true")
@@ -158,13 +162,14 @@ async def test_disabled_rejects_every_write_before_side_effects(phone, switch, d
 
 async def test_session_required_and_exact_readonly_post_permissions(enabled, other_client):
     _, client = enabled
+    assert (await other_client.post(LOCK)).status_code == 401
     other_client.headers["X-Api-Token"] = "a" * 64
-    for path, payload in POSTS.items():
+    for path, payload in (POSTS | {LOCK: None}).items():
         assert (await other_client.post(path, json=payload)).status_code == 401
         assert (await client.post(path + "/", json=payload)).status_code == 403
     for path in (OPS + "/settings", OPS + "/status"):
         assert (await other_client.get(path)).status_code == 401
-    for method, path in (("PUT", CONTROL), ("POST", OPS + "/extra"),
+    for method, path in (("PUT", CONTROL), ("PUT", LOCK), ("POST", OPS + "/extra"),
                          ("POST", "/api/astro/instrument/card/update")):
         assert (await client.request(method, path)).status_code == 403
 
@@ -180,7 +185,8 @@ async def test_binding_and_unlock_share_totp_replay_with_login(enabled, clock):
     status = (await client.get(OPS + "/status")).json()
     assert status == {"enabled": True, "unlocked_until": None, "unlock_minutes": 5,
                       "devices": [{"device_id": device_id, "label": "测试手机", "created_at": clock.now}],
-                      "runtime_enabled": True, "env_enabled": True, "changed_at": None, "changed_by": None}
+                      "runtime_enabled": True, "env_enabled": True, "changed_at": None, "changed_by": None,
+                      "max_leverage": 10, "supports_session_lock": True, "server_now": clock.now}
     assert (await unlock_code(client, clock.code())).status_code == 401
     # A different IP still cannot replay either code and has its own failure budget.
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.2", 1)),
@@ -304,7 +310,9 @@ async def test_challenge_capacity_and_single_use_under_concurrency(enabled, devi
     body = proof(key, device_id, issued[1])
     responses = await asyncio.gather(*(client.post(OPS + "/unlock", json=body) for _ in range(2)))
     assert sorted(r.status_code for r in responses) == [200, 401]
-    assert next(r for r in responses if r.status_code == 200).json() == {"unlocked_until": clock.now + 300}
+    assert next(r for r in responses if r.status_code == 200).json() == {
+        "unlocked_until": clock.now + 300, "server_now": clock.now,
+    }
 
 
 async def test_malformed_unlock_consumes_the_presented_challenge(enabled, device, clock):
@@ -319,7 +327,7 @@ async def test_malformed_unlock_consumes_the_presented_challenge(enabled, device
 async def test_settings_are_persisted_and_apply_only_to_new_windows(enabled, clock, other_client, tmp_path):
     _, client = enabled
     assert (await client.post(OPS + "/settings", json={"unlock_minutes": 30})).status_code == 403
-    assert (await unlock_code(client, clock.code())).json() == {"unlocked_until": clock.now + 300}
+    assert (await unlock_code(client, clock.code())).json() == {"unlocked_until": clock.now + 300, "server_now": clock.now}
     for value in (0, 31, 1.5, True, "3"):
         assert (await client.post(OPS + "/settings", json={"unlock_minutes": value})).status_code == 422
     for value in (1, 30):
@@ -333,7 +341,256 @@ async def test_settings_are_persisted_and_apply_only_to_new_windows(enabled, clo
     clock.now += 300
     assert (await client.get(OPS + "/status")).json()["unlocked_until"] is None
     assert (await client.post(OPS + "/settings", json={"unlock_minutes": 2})).status_code == 403
-    assert (await unlock_code(other_client, clock.code())).json() == {"unlocked_until": clock.now + 1800}
+    assert (await unlock_code(other_client, clock.code())).json() == {
+        "unlocked_until": clock.now + 1800, "server_now": clock.now,
+    }
+
+
+async def test_status_samples_window_and_server_time_together(enabled, clock, monkeypatch):
+    app, client = enabled
+    app.state.settings = replace(app.state.settings, mobile_max_leverage=4)
+    until = (await unlock_code(client, clock.code())).json()["unlocked_until"]
+    ticks = iter([until - 0.5, until])
+    monkeypatch.setattr("app.services.mobile_card_control.time", SimpleNamespace(time=ticks.__next__))
+    for stamp, expected_until in [(until - 0.5, until), (until, None)]:
+        status = (await client.get(OPS + "/status")).json()
+        assert status["server_now"] == stamp and status["unlocked_until"] == expected_until
+        assert status["max_leverage"] == 4 and status["supports_session_lock"] is True
+
+
+async def test_status_observes_window_expiry_during_device_read(enabled, clock, monkeypatch):
+    app, client = enabled
+    until = (await unlock_code(client, clock.code())).json()["unlocked_until"]
+    repo = app.state.mobile_card_control.repo
+    read_devices = repo.devices
+
+    async def devices_at_expiry():
+        devices = await read_devices()
+        clock.now = until
+        return devices
+
+    monkeypatch.setattr(repo, "devices", devices_at_expiry)
+    status = (await client.get(OPS + "/status")).json()
+    assert status["server_now"] == until and status["unlocked_until"] is None
+
+
+async def test_lock_only_clears_callers_window_and_challenges(enabled, device, other_client, clock, caplog):
+    app, client = enabled
+    key, device_id = device
+    assert (await login(other_client, clock.code(1))).status_code == 200
+    for phone_client in (client, other_client):
+        signed = proof(key, device_id, await challenge(phone_client, device_id))
+        assert (await phone_client.post(OPS + "/unlock", json=signed)).status_code == 200
+    old_proofs = [proof(key, device_id, await challenge(client, device_id)) for _ in range(2)]
+    other_proof = proof(key, device_id, await challenge(other_client, device_id))
+    before = (await other_client.get(OPS + "/status")).json()
+    assert before["enabled"] is True and before["unlocked_until"] == clock.now + 300
+    with caplog.at_level(logging.INFO, logger="astro_card_update"):
+        for _ in range(2):
+            response = await client.post(LOCK)
+            assert response.status_code == 200
+            assert response.json() == {"ok": True, "locked": True, "unlocked_until": None, "server_now": clock.now}
+    assert [r.getMessage() for r in caplog.records if r.name == "astro_card_update"] == [
+        "astro_card_lock had_window=True", "astro_card_lock had_window=False",
+    ]
+    assert (await client.get(OPS + "/status")).json() == dict(before, unlocked_until=None)
+    assert (await client.post(OPS + "/settings", json={"unlock_minutes": 5})).status_code == 403
+    for signed in old_proofs:
+        assert (await client.post(OPS + "/unlock", json=signed)).status_code == 401
+    assert (await other_client.get(OPS + "/status")).json() == before
+    assert (await other_client.post(OPS + "/unlock", json=other_proof)).status_code == 200
+    assert (await client.get("/api/mobile/alerts")).json() == []
+    app.state.astro_client.update_pair.assert_not_awaited()
+
+
+@pytest.mark.parametrize("disabled", ["env", "runtime"])
+async def test_lock_succeeds_with_switch_off(enabled, device, clock, disabled):
+    app, client = enabled
+    service = app.state.mobile_card_control
+    key, device_id = device
+    assert (await unlock_code(client, clock.code(1))).status_code == 200
+    signed = proof(key, device_id, await challenge(client, device_id))
+    if disabled == "env":
+        app.state.settings = replace(app.state.settings, mobile_card_control_enabled=False)
+    else:
+        await service.set_runtime_switch(False, "web")
+    before = await service.switch_status()
+    assert before["effective"] is False
+    response = await client.post(LOCK)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "locked": True, "unlocked_until": None, "server_now": clock.now}
+    assert await service.switch_status() == before
+    if disabled == "env":
+        app.state.settings = replace(app.state.settings, mobile_card_control_enabled=True)
+    else:
+        await service.set_runtime_switch(True, "web")
+    assert (await client.get(OPS + "/status")).json()["unlocked_until"] is None
+    assert (await client.post(OPS + "/unlock", json=signed)).status_code == 401
+
+
+async def test_lock_rate_limit_is_independent_per_session(enabled, other_client, clock):
+    _, client = enabled
+    for _ in range(30):
+        assert (await client.post(LOCK)).status_code == 200
+    clock.now += 59
+    assert (await client.post(LOCK)).status_code == 429
+    assert (await login(other_client, clock.code())).status_code == 200
+    assert (await other_client.post(LOCK)).status_code == 200
+    assert (await client.post(CONTROL, json=FREE)).status_code == 200
+    assert (await client.post(OPS + "/kill")).status_code == 200
+    clock.now += 1
+    assert (await client.post(LOCK)).status_code == 200
+
+
+async def test_lock_revokes_active_state_after_idle_lock_quota_is_exhausted(enabled, device, clock, monkeypatch):
+    app, client = enabled
+    key, device_id = device
+    for _ in range(30):
+        assert (await client.post(LOCK)).status_code == 200
+    assert (await client.post(LOCK)).status_code == 429
+
+    assert (await unlock_code(client, clock.code(1))).status_code == 200
+    assert (await client.get(OPS + "/status")).json()["unlocked_until"] == clock.now + 300
+    assert (await client.post(LOCK)).status_code == 200
+    assert (await client.get(OPS + "/status")).json()["unlocked_until"] is None
+
+    signed = proof(key, device_id, await challenge(client, device_id))
+    assert (await client.post(LOCK)).status_code == 200
+    assert (await client.post(OPS + "/unlock", json=signed)).status_code == 401
+
+    # 仅有在途 challenge 时也必须绕过空闲限频，阻止旧请求落盘。
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = app.state.mobile_card_control.repo.active_public_key
+
+    async def paused_key(target_device_id):
+        entered.set()
+        await asyncio.wait_for(release.wait(), timeout=5)
+        return await original(target_device_id)
+
+    monkeypatch.setattr(app.state.mobile_card_control.repo, "active_public_key", paused_key)
+    pending = asyncio.create_task(client.post(OPS + "/challenge", json={"device_id": device_id}))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    assert (await client.post(LOCK)).status_code == 200
+    release.set()
+    assert (await pending).status_code == 409
+    assert (await client.post(LOCK)).status_code == 429
+
+
+@pytest.mark.parametrize("pause_at_route", [False, True], ids=["verification", "route_control_enabled"])
+@pytest.mark.parametrize("operation", ["totp", "device", "challenge"])
+async def test_lock_invalidates_inflight_operation(
+    enabled, device, clock, monkeypatch, operation, pause_at_route,
+):
+    app, client = enabled
+    service = app.state.mobile_card_control
+    key, device_id = device
+    if operation == "totp":
+        target, method = app.state.auth_store, "verify_mobile_factor"
+        path, body = OPS + "/unlock", {"code": clock.code(1)}
+    else:
+        target, method = service.repo, "active_public_key"
+        path, body = OPS + "/challenge", {"device_id": device_id}
+        if operation == "device":
+            path, body = OPS + "/unlock", proof(key, device_id, await challenge(client, device_id))
+    if pause_at_route:
+        target, method = service, "control_enabled"
+    original = getattr(target, method)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, pause)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        pending = tasks.create_task(client.post(path, json=body))
+        await entered.wait()
+        assert (await client.post(LOCK)).status_code == 200
+        assert list(service._session_inflight.values()) == [1]
+        resume.set()
+    response = pending.result()
+    assert (response.status_code, response.json()) == (409, {"detail": "会话已锁定，请重新解锁"})
+    assert not service._session_inflight and not service._challenges
+    if operation == "device" or (operation == "totp" and not pause_at_route):
+        assert (await client.post(path, json=body)).status_code == 401
+    assert (await client.get(OPS + "/status")).json()["unlocked_until"] is None
+    fresh = proof(key, device_id, await challenge(client, device_id))
+    assert (await client.post(OPS + "/unlock", json=fresh)).json() == {
+        "unlocked_until": clock.now + 300, "server_now": clock.now,
+    }
+
+
+@pytest.mark.parametrize("global_cycle", [False, True])
+async def test_inflight_unlock_distinguishes_session_lock_and_global_kill(
+    enabled, other_client, clock, monkeypatch, global_cycle,
+):
+    app, client = enabled
+    assert (await login(other_client, clock.code(), "full")).status_code == 200
+    service = app.state.mobile_card_control
+    unlock_minutes = service.repo.unlock_minutes
+
+    async def lock_during_unlock():
+        assert (await other_client.post(LOCK)).status_code == 200
+        if global_cycle:
+            assert (await client.post(LOCK)).status_code == 200
+            assert (await other_client.post(OPS + "/kill")).status_code == 200
+            assert (await other_client.put("/api/settings/mobile-card-control", json={"enabled": True})).status_code == 200
+        return await unlock_minutes()
+
+    monkeypatch.setattr(service.repo, "unlock_minutes", lock_during_unlock)
+    response = await unlock_code(client, clock.code(1))
+    if global_cycle:
+        assert (response.status_code, response.json()) == (503, {"detail": "手机改卡未启用"})
+        assert not service._windows
+    else:
+        assert response.status_code == 200 and response.json()["unlocked_until"] == clock.now + 300
+
+
+async def test_generation_cleanup_preserves_windows_challenges_and_inflight_requests(enabled, device, clock, monkeypatch):
+    app, _ = enabled
+    service = app.state.mobile_card_control
+    _, device_id = device
+    await service.lock("window")
+    await service.unlock("window", "127.0.0.1", UnlockCode(code=clock.code(1)))
+    await service.lock("challenge")
+    await service.challenge("challenge", device_id)
+    await service.lock("idle")
+    idle_gen = service._session_generations["idle"]
+    active_key = service.repo.active_public_key
+    started, resume = asyncio.Queue(), asyncio.Event()
+
+    async def pause(device_id):
+        started.put_nowait(None)
+        await resume.wait()
+        return await active_key(device_id)
+
+    monkeypatch.setattr(service.repo, "active_public_key", pause)
+    first = asyncio.create_task(service.challenge("pending", device_id))
+    second = asyncio.create_task(service.challenge("pending", device_id))
+    try:
+        async with asyncio.timeout(5):
+            await started.get()
+            await started.get()
+        assert service._session_inflight["pending"] == 2
+        await service.lock("pending")
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert service._session_inflight["pending"] == 1
+        for index in range(256):
+            await service.lock(f"idle-{index}")
+        generations = service._session_generations
+        assert {"pending", "window", "challenge", "idle-255"} <= generations.keys()
+        assert "idle" not in generations and len(generations) <= 256
+        await service.lock("idle")
+        assert service._session_generations["idle"] > idle_gen
+    finally:
+        resume.set()
+        _, outcome = await asyncio.gather(first, second, return_exceptions=True)
+    assert isinstance(outcome, HTTPException) and outcome.status_code == 409
+    assert not service._session_inflight
+    assert {c.session_hash for c in service._challenges.values()} == {"challenge"}
 
 
 async def test_only_disable_open_false_to_true_is_free(enabled):

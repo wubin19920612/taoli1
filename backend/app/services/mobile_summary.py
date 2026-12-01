@@ -1,5 +1,6 @@
 """Request-local projection of the Astro floating panel and its instrument snapshots."""
 
+import hashlib
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
@@ -7,6 +8,7 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import cache
 from math import isfinite
+from sys import int_info
 from time import monotonic
 
 from app.api.routes_instruments import (
@@ -53,12 +55,13 @@ def number(value):
 
 
 def decimal_number(value):
-    if number(value) is None:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
         return None
     try:
-        return Decimal(str(value))
+        parsed = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
     except InvalidOperation:
         return None
+    return parsed if parsed.is_finite() else None
 
 
 def malformed(value):
@@ -107,9 +110,37 @@ AMOUNT_FIELDS = {"max_trade_usdt": "maxTradeUSDT", "min_notional": "minNotional"
 
 def card_amounts(pair):
     values = {key: number(pair.get(field)) for key, field in AMOUNT_FIELDS.items()}
-    leverage = decimal_number(pair.get("leverage"))
+    raw_leverage = pair.get("leverage")
+    leverage = decimal_number(raw_leverage) if number(raw_leverage) is not None else None
     values["leverage"] = int(leverage) if leverage is not None and leverage == leverage.to_integral_value() else None
     return values
+
+
+def _param_values(pair: dict) -> dict:
+    return {key: condition(pair, field) for key, field in CONDITION_FIELDS.items()} | card_amounts(pair)
+
+
+def _compact_number(value: Decimal | float | int) -> str:
+    exact = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+    if exact.is_zero():
+        return "0"
+    # Avoid expanding an upstream exponent into thousands of zeroes just to hash it.
+    notation = "e" if abs(exact.adjusted()) > int_info.default_max_str_digits else "f"
+    digits, marker, exponent = format(exact, notation).partition("e")
+    if "." in digits:
+        digits = digits.rstrip("0").rstrip(".")
+    return digits + marker + exponent
+
+
+def card_params_version(pair: dict) -> str:
+    values = {key: condition(pair, field) for key, field in CONDITION_FIELDS.items()}
+    values.update({key: decimal_number(pair.get(field)) for key, field in AMOUNT_FIELDS.items()})
+    values["leverage"] = decimal_number(pair.get("leverage"))
+    parts = []
+    for key, value in sorted(values.items()):
+        canonical = "null" if value is None else _compact_number(value)
+        parts.append(f"{key}={canonical}")
+    return hashlib.sha256("|".join(parts).encode("ascii")).hexdigest()[:32]
 
 
 @dataclass(frozen=True)
@@ -386,6 +417,7 @@ def build_card(pair, legs, lookup, now, stale_after):
         open_condition=open_condition,
         close_condition=close_condition,
         **card_amounts(pair),
+        params_version=card_params_version(pair),
         open_auto=open_auto,
         close_auto=close_auto,
         gap_to_open=difference(open_now, open_condition) if open_auto else None,

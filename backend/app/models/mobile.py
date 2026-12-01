@@ -561,6 +561,7 @@ class CardParamsUpdate(_OpsInput):
     card_id: CardId
     changes: dict[CardParam, int | FiniteFloat] = Field(min_length=1)
     expected: dict[CardParam, int | FiniteFloat | None]
+    params_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{16,64}$")
 
     @model_validator(mode="after")
     def require_expected(self):
@@ -598,6 +599,7 @@ class MobileCard(BaseModel):
     leverage: int | None = None
     min_notional: float | None = None
     max_notional: float | None = None
+    params_version: str | None = None
     open_auto: bool
     close_auto: bool
     gap_to_open: float | None = None
