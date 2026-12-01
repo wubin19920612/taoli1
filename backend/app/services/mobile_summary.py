@@ -14,6 +14,7 @@ from app.api.routes_instruments import (
     _best_symbol,
     _candidate_symbols,
     _market_age_seconds,
+    _market_hyperliquid_dex,
     _market_identity,
     _matches_hyperliquid_dex,
     _risk_settings,
@@ -147,6 +148,53 @@ def legs_for(pair):
     return tuple(legs)
 
 
+def select_default_hyperliquid_dex(available_dexes) -> str:
+    """Astro 缺省 HlDex 回退规则：主站优先，其次 xyz，再次唯一非下架子 DEX。"""
+    normalized = {
+        (dex.strip().lower() or "main")
+        for dex in available_dexes
+        if isinstance(dex, str)
+    }
+    if not normalized or "main" in normalized:
+        return "main"
+    if "xyz" in normalized:
+        return "xyz"
+    if len(normalized) == 1:
+        return next(iter(normalized))
+    return "main"
+
+
+def infer_hyperliquid_card_dex_from_store(request, settings, resolver, leg) -> tuple[str, bool]:
+    """从内存行情快照推断卡片缺省 Hyperliquid DEX；返回 (dex, authoritative)。"""
+    requested = normalize_pair_spread_symbol(leg.symbol)
+    scope = resolver.resolve(
+        exchange="hyperliquid",
+        symbol=requested,
+        market_type=leg.market_type,
+    ).dex
+    if scope is not None:
+        return "main", True
+    store = getattr(request.app.state, "snapshot_store", None)
+    if store is None:
+        return "main", False
+    candidates = _candidate_symbols(requested, settings, None)
+    candidate_set = set(candidates)
+    rows = [
+        row
+        for row in store.get_all_markets()
+        if row.exchange == "hyperliquid"
+        and row.market_type == leg.market_type
+        and row.symbol.upper() in candidate_set
+    ]
+    if not rows:
+        return "main", False
+    best = _best_symbol(candidates, rows)
+    dexes = [_market_hyperliquid_dex(row) for row in rows if row.symbol.upper() == best]
+    if not dexes:
+        return "main", False
+    return select_default_hyperliquid_dex(dexes), True
+
+
 def market_lookup(request, settings):
     # Index the same collector publication once. The instrument page selects
     # its canonical candidate within the requested DEX, then the latest row per
@@ -187,10 +235,10 @@ def market_lookup(request, settings):
                     identity = _market_identity(row)
                     if identity not in latest or row.timestamp > latest[identity].timestamp:
                         latest[identity] = row
-            by_query[key] = sorted(latest.values(), key=lambda row: row.raw_symbol)
-        requested_dex = (leg.dex or "main") if leg.exchange == "hyperliquid" else ""
-        matches = []
-        for row in by_query[key]:
+            by_query[key] = (scope, sorted(latest.values(), key=lambda row: row.raw_symbol))
+        scope, candidate_rows = by_query[key]
+        annotated_rows = []
+        for row in candidate_rows:
             if row.exchange != leg.exchange or row.market_type != leg.market_type:
                 continue
             row = validator.annotate(row) if validator else row
@@ -198,9 +246,19 @@ def market_lookup(request, settings):
             if not market_dex and leg.exchange == "hyperliquid":
                 prefix, separator, _ = row.raw_symbol.partition(":")
                 market_dex = (prefix if separator else "") or "main"
-            if (market_dex or "").lower() == requested_dex:
-                matches.append(row)
-        return matches
+            annotated_rows.append(((market_dex or "").lower(), row))
+        if leg.exchange == "hyperliquid":
+            if leg.dex:
+                requested_dex = leg.dex
+            elif scope is not None:
+                requested_dex = "main"
+            else:
+                requested_dex = select_default_hyperliquid_dex(
+                    [market_dex for market_dex, _ in annotated_rows]
+                )
+        else:
+            requested_dex = ""
+        return [row for market_dex, row in annotated_rows if market_dex == requested_dex]
 
     return lookup
 
@@ -221,14 +279,26 @@ def difference(left, right):
     return left - right if left is not None and right is not None else None
 
 
+def _card_leg_dex(leg, selected_market: MarketSnapshot | None, fallback_market: MarketSnapshot | None) -> str | None:
+    if leg.exchange != "hyperliquid":
+        return None
+    if leg.dex:
+        return leg.dex
+    matched = selected_market or fallback_market
+    if matched is not None:
+        return _market_hyperliquid_dex(matched)
+    return "main"
+
+
 def build_card(pair, legs, lookup, now, stale_after):
-    markets, ages = [], []
+    markets, fallback_markets, ages = [], [], []
     error = "" if legs else "无法从卡片名称识别两腿标的"
     for leg in legs:
         candidates = [(row, _market_age_seconds(row, now)) for row in lookup(leg)]
         # InstrumentMarketCandidate.data_status is live exactly at this cutoff.
         selected = next(((row, age) for row, age in candidates if age <= stale_after), None)
         markets.append(selected[0] if selected else None)
+        fallback_markets.append(candidates[0][0] if candidates else None)
         ages.append(selected[1] if selected else min((age for _, age in candidates), default=None))
         if not selected and not error:
             venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
@@ -236,6 +306,7 @@ def build_card(pair, legs, lookup, now, stale_after):
             error = f"未找到 {venue} {market_type}实时行情"
 
     a, b = markets or (None, None)
+    fallback_a, fallback_b = fallback_markets or (None, None)
     qty_a, qty_b = (abs(number(pair.get(k)) or 0) for k in ("aExPosition", "bExPosition"))
     avg_a, avg_b = (positive(pair.get(k)) for k in ("avgOpenAExPrice", "avgOpenBExPrice"))
     holding = bool(qty_a or qty_b)
@@ -303,8 +374,8 @@ def build_card(pair, legs, lookup, now, stale_after):
         symbol_b=legs[1].symbol if legs else None,
         raw_symbol_a=a.raw_symbol if a else None,
         raw_symbol_b=b.raw_symbol if b else None,
-        dex_a=(legs[0].dex or "main") if legs and legs[0].exchange == "hyperliquid" else None,
-        dex_b=(legs[1].dex or "main") if legs and legs[1].exchange == "hyperliquid" else None,
+        dex_a=_card_leg_dex(legs[0], a, fallback_a) if legs else None,
+        dex_b=_card_leg_dex(legs[1], b, fallback_b) if legs else None,
         enabled=enabled,
         disable_open=disable_open,
         disable_close=disable_close,

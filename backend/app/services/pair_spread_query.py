@@ -1242,7 +1242,7 @@ class PairSpreadQueryService:
             return leg
         try:
             _, dex = await self._resolve_hyperliquid_coin(leg.symbol)
-        except Exception as exc:  # noqa: BLE001 - keep query failures in the API's 502 path.
+        except Exception as exc:  # keep query failures in the API's 502 path.
             raise PairSpreadQueryError(f"Hyperliquid DEX 解析失败: {exc}") from exc
         return leg.model_copy(update={"dex": _hyperliquid_public_dex(dex)})
 
@@ -4546,6 +4546,65 @@ class PairSpreadQueryService:
                 f"hyperliquid symbol {requested_coin} 同时存在于多个 perp DEX（{dex_labels}），请先选择 DEX"
             )
         raise RuntimeError(f"hyperliquid symbol not found: {symbol}")
+
+    async def resolve_default_hyperliquid_dex(self, symbol: str) -> str:
+        """解析卡片未显式指定 HlDex 时的默认 Hyperliquid DEX（main -> xyz -> 唯一非下架子 DEX）。"""
+        try:
+            requested = symbol.strip().upper()
+            if ":" in requested:
+                embedded_dex, requested = requested.split(":", 1)
+                normalized_embedded = normalize_hyperliquid_dex(embedded_dex)
+                if normalized_embedded is not None:
+                    return normalized_embedded
+            normalized_symbol = normalize_pair_spread_symbol(requested)
+            requested_coin = _hyperliquid_coin(normalized_symbol).upper()
+
+            await self._ensure_hyperliquid_dex_coins("")
+            if ("", requested_coin) in self._hyperliquid_coin_by_base:
+                return HYPERLIQUID_MAIN_DEX
+
+            dex_names = await self._fetch_hyperliquid_dex_names()
+            if "xyz" in dex_names:
+                await self._ensure_hyperliquid_dex_coins("xyz")
+                if ("xyz", requested_coin) in self._hyperliquid_coin_by_base:
+                    return "xyz"
+
+            had_all_fresh = all(d in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
+            await asyncio.gather(*(self._ensure_hyperliquid_dex_coins(d) for d in dex_names))
+            matched_dexes = [
+                _hyperliquid_public_dex(candidate_dex)
+                for candidate_dex in dex_names
+                if (candidate_dex.strip().lower(), requested_coin) in self._hyperliquid_coin_by_base
+            ]
+            if (
+                not matched_dexes
+                and self._can_use_shared_http_cache()
+                and not had_all_fresh
+                and any(d not in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
+            ):
+                assert self._shared_cache is not None
+                self._shared_cache.invalidate(("hl_perp_dexs",))
+                self._hyperliquid_dex_names = None
+                dex_names = await self._fetch_hyperliquid_dex_names()
+                await asyncio.gather(
+                    *(self._ensure_hyperliquid_dex_coins(d, force_refresh=True) for d in dex_names)
+                )
+                matched_dexes = [
+                    _hyperliquid_public_dex(candidate_dex)
+                    for candidate_dex in dex_names
+                    if (candidate_dex.strip().lower(), requested_coin) in self._hyperliquid_coin_by_base
+                ]
+        except Exception as exc:  # keep query failures in the API's 502 path.
+            raise PairSpreadQueryError(f"Hyperliquid DEX 解析失败: {exc}") from exc
+
+        if not matched_dexes or HYPERLIQUID_MAIN_DEX in matched_dexes:
+            return HYPERLIQUID_MAIN_DEX
+        if "xyz" in matched_dexes:
+            return "xyz"
+        unique_dexes = set(matched_dexes)
+        if len(unique_dexes) == 1:
+            return next(iter(unique_dexes))
+        return HYPERLIQUID_MAIN_DEX
 
     def _index_hyperliquid_meta_coins(self, dex: str, meta: dict[str, Any]) -> None:
         for asset in meta.get("universe", []):

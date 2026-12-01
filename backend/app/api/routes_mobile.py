@@ -32,12 +32,13 @@ from app.api import (
     routes_mobile_price_watch,
 )
 from app.api.routes_astro import list_astro_pairs
+from app.api.routes_instruments import _risk_settings
 from app.api.routes_pair_spread import (
     _resolved_leg,
     _supports_include_open_interest,
-    _symbol_alias_resolver,
 )
 from app.core.security import browser_label, client_ip, require_session
+from app.models.market import MarketType
 from app.models.mobile import (
     CARD_PARAM_LABELS,
     EQN_NEWS_CHANNELS,
@@ -67,6 +68,7 @@ from app.models.settings import FeeSettings
 from app.services.mobile_inbox import CHUNK_SIZE, INVALID_FORM, InboxError
 from app.services.mobile_summary import (
     condition,
+    infer_hyperliquid_card_dex_from_store,
     legs_for,
     number,
     positive,
@@ -77,6 +79,7 @@ from app.services.mobile_summary import (
     text_field,
 )
 from app.services.pair_spread_query import PairSpreadQueryError, PairSpreadQueryService
+from app.services.symbol_aliases import SymbolAliasResolver
 
 router = APIRouter(prefix="/mobile")
 router.include_router(routes_mobile_app.router)
@@ -470,27 +473,63 @@ async def _resolved_card_legs(request: Request, pair: dict):
     route = legs_for(pair)
     if not route:
         raise HTTPException(422, "无法从卡片名称识别两腿标的")
-    resolver = await _symbol_alias_resolver(request)
+    settings = await _risk_settings(request)
+    resolver = SymbolAliasResolver(settings.symbol_aliases)
+    resolved = []
+    needs_upstream_dex = []
     try:
-        return [
-            _resolved_leg(
+        for leg in route:
+            dex: str | None = None
+            authoritative = True
+            if leg.exchange == "hyperliquid":
+                if leg.dex or leg.market_type != MarketType.FUTURE:
+                    dex = leg.dex or "main"
+                else:
+                    dex, authoritative = infer_hyperliquid_card_dex_from_store(
+                        request, settings, resolver, leg
+                    )
+            resolved.append(
+                _resolved_leg(
+                    resolver,
+                    exchange=leg.exchange,
+                    symbol=leg.symbol,
+                    market_type=leg.market_type,
+                    dex=dex,
+                )
+            )
+            needs_upstream_dex.append(not authoritative)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(422, "不支持该卡片的历史行情") from exc
+    return resolved, resolver, route, needs_upstream_dex
+
+
+async def _refine_card_legs_with_service(resolved, resolver, route, needs_upstream_dex, service):
+    if not any(needs_upstream_dex) or not hasattr(service, "resolve_default_hyperliquid_dex"):
+        return resolved
+    updated = list(resolved)
+    for idx, (leg, need_lookup) in enumerate(zip(route, needs_upstream_dex)):
+        if not need_lookup:
+            continue
+        inferred_dex = await service.resolve_default_hyperliquid_dex(resolved[idx][0].symbol)
+        if inferred_dex != "main":
+            updated[idx] = _resolved_leg(
                 resolver,
                 exchange=leg.exchange,
                 symbol=leg.symbol,
                 market_type=leg.market_type,
-                dex=(leg.dex or "main") if leg.exchange == "hyperliquid" else None,
+                dex=inferred_dex,
             )
-            for leg in route
-        ]
-    except ValidationError as exc:
-        raise HTTPException(422, "不支持该卡片的历史行情") from exc
+    return updated
 
 
 async def _history_for_pair(request: Request, pair: dict, hours: int) -> CardHistory:
-    (a, alias_a), (b, alias_b) = await _resolved_card_legs(request, pair)
+    resolved, resolver, route, needs_upstream_dex = await _resolved_card_legs(request, pair)
     factory = request.app.state.pair_spread_query_service_factory or PairSpreadQueryService
     service = factory()
     try:
+        (a, alias_a), (b, alias_b) = await _refine_card_legs_with_service(
+            resolved, resolver, route, needs_upstream_dex, service
+        )
         extra_kwargs: dict[str, bool] = {}
         if _supports_include_open_interest(service.query):
             extra_kwargs["include_open_interest"] = False
@@ -583,7 +622,8 @@ async def mobile_range_backtest(payload: MobileRangeBacktestRequest, request: Re
         pair = await _pair_by_id(request, payload.card_id)
         if pair is None:
             raise HTTPException(404, "未找到卡片")
-        (leg1, _), (leg2, _) = await _resolved_card_legs(request, pair)
+        resolved, resolver, route, needs_upstream_dex = await _resolved_card_legs(request, pair)
+        (leg1, _), (leg2, _) = resolved
         try:
             query = PairRangeBacktestRequest(
                 leg1=leg1, leg2=leg2, direction="long1_short2", start_at=payload.start_at, end_at=payload.end_at,
@@ -596,6 +636,11 @@ async def mobile_range_backtest(payload: MobileRangeBacktestRequest, request: Re
         service = factory()
         try:
             async with asyncio.timeout(RANGE_TIMEOUT_SECONDS):
+                if any(needs_upstream_dex):
+                    (leg1, _), (leg2, _) = await _refine_card_legs_with_service(
+                        resolved, resolver, route, needs_upstream_dex, service
+                    )
+                    query = query.model_copy(update={"leg1": leg1, "leg2": leg2})
                 result = await service.query_range_backtest(query, fee_settings=fees)
         except TimeoutError:
             raise HTTPException(504, "区间估算超时") from None

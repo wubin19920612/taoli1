@@ -356,3 +356,172 @@ async def test_seven_day_1m_window_keeps_all_10081_points_and_exact_chunk_bounda
     assert PairSpreadQueryService._build_ms_chunks(1000, 1000, 60_000) == [(1000, 1000)]
     exact_boundary = PairSpreadQueryService._build_ms_chunks(0, 1500 * 60_000, 1500 * 60_000)
     assert exact_boundary[-1][1] == 1500 * 60_000
+
+
+@pytest.mark.asyncio
+async def test_mobile_summary_and_card_history_fallback_for_implicit_hyperliquid_dex() -> None:
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.api.routes_mobile import _history_for_pair
+    from app.models.market import MarketSnapshot, MarketType
+    from app.services.mobile_summary import summary as build_mobile_summary
+    from app.services.snapshot_store import SnapshotStore
+
+    now = datetime.now(UTC)
+
+    def snap(exchange: str, base: str, bid: float, ask: float, *, dex: str | None = None) -> MarketSnapshot:
+        return MarketSnapshot(
+            symbol=f"{base}USDT",
+            base=base,
+            raw_symbol=f"{dex}:{base}" if dex else base,
+            dex=dex,
+            market_type=MarketType.FUTURE,
+            exchange=exchange,
+            bid=bid,
+            ask=ask,
+            timestamp=now,
+        )
+
+    xau_cl = {
+        "id": "CkRKYyLBKh",
+        "name": "XAU-CL",
+        "type": "FR",
+        "status": True,
+        "buyEx": "gc-lighter",
+        "sellEx": "hl",
+        "regressionValue": 50,
+    }
+    unitree = {
+        "id": "nZxnw8x1Wx",
+        "name": "UNITREE",
+        "type": "FF",
+        "status": True,
+        "buyEx": "hl",
+        "sellEx": "hl",
+        "aHlDex": "para",
+        "aEffectiveHlDex": "para",
+    }
+    ambiguous_non_xyz = {
+        "id": "ambig",
+        "name": "DUAL",
+        "type": "FF",
+        "status": True,
+        "buyEx": "binance",
+        "sellEx": "hl",
+    }
+
+    store = SnapshotStore()
+    store.set_all_markets(
+        [
+            snap("lighter", "XAU", 3000.0, 3001.0),
+            snap("hyperliquid", "CL", 60.0, 60.1, dex="xyz"),
+            snap("hyperliquid", "UNITREE", 10.0, 10.1, dex="para"),
+            snap("hyperliquid", "UNITREE", 10.2, 10.3, dex="xyz"),
+            snap("binance", "DUAL", 5.0, 5.1),
+            snap("hyperliquid", "DUAL", 5.0, 5.1, dex="para"),
+            snap("hyperliquid", "DUAL", 5.2, 5.3, dex="flx"),
+        ]
+    )
+
+    point = SimpleNamespace(bucket_at=now, leg1_close=3000.0, leg2_close=60.0)
+    warm_query = AsyncMock(return_value=SimpleNamespace(points=[point]))
+    warm_service = SimpleNamespace(query=warm_query, aclose=AsyncMock())
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                snapshot_store=store,
+                astro_client=SimpleNamespace(_pairs_cached_at=0.0),
+                pair_spread_query_service_factory=lambda: warm_service,
+            )
+        )
+    )
+
+    mobile = await build_mobile_summary(request, [xau_cl, unitree, ambiguous_non_xyz])
+    by_id = {card.id: card for card in mobile.cards}
+    assert by_id["CkRKYyLBKh"].dex_b == "xyz"
+    assert by_id["CkRKYyLBKh"].raw_symbol_b == "xyz:CL"
+    assert by_id["CkRKYyLBKh"].metric_error == ""
+    assert (by_id["nZxnw8x1Wx"].dex_a, by_id["nZxnw8x1Wx"].dex_b) == ("para", "xyz")
+    assert (by_id["nZxnw8x1Wx"].raw_symbol_a, by_id["nZxnw8x1Wx"].raw_symbol_b) == (
+        "para:UNITREE",
+        "xyz:UNITREE",
+    )
+    assert by_id["nZxnw8x1Wx"].metric_error == ""
+    assert by_id["ambig"].dex_b == "main"
+    assert by_id["ambig"].metric_error == "未找到 Hyperliquid 永续实时行情"
+
+    # Warm snapshot_store path resolves implicit dex="xyz" with zero upstream DEX calls.
+    await _history_for_pair(request, xau_cl, 24)
+    leg_a, leg_b = warm_query.await_args.args
+    assert (leg_a.exchange, leg_b.exchange, leg_b.symbol, leg_b.dex) == (
+        "lighter",
+        "hyperliquid",
+        "CLUSDT",
+        "xyz",
+    )
+
+    await _history_for_pair(request, unitree, 24)
+    leg_a, leg_b = warm_query.await_args.args
+    assert (leg_a.dex, leg_b.dex) == ("para", "xyz")
+
+    # Cold snapshot_store path resolves via PairSpreadQueryService.resolve_default_hyperliquid_dex.
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode()) if req.content else {}
+        info_type = body.get("type")
+        dex = body.get("dex", "")
+        if info_type == "perpDexs":
+            return httpx.Response(200, json=[None, {"name": "xyz"}, {"name": "para"}, {"name": "flx"}])
+        if info_type == "metaAndAssetCtxs":
+            universes = {
+                "": [{"name": "BTC"}],
+                "xyz": [{"name": "xyz:CL"}, {"name": "xyz:UNITREE"}],
+                "para": [{"name": "para:UNITREE"}],
+                "flx": [{"name": "flx:SOLO"}],
+            }
+            assets = universes.get(dex, [])
+            ctxs = [{"markPx": "10", "funding": "0"} for _ in assets]
+            return httpx.Response(200, json=[{"universe": assets}, ctxs])
+        if info_type == "candleSnapshot":
+            coin = body.get("req", {}).get("coin")
+            assert coin in {"xyz:UNITREE", "para:UNITREE"}
+            ms = int(now.timestamp() // 60 * 60 * 1000)
+            px = "10.2" if coin == "xyz:UNITREE" else "10.0"
+            return httpx.Response(200, json=[{"t": ms, "c": px}])
+        raise AssertionError(f"unexpected request: {body}")
+
+    cache = PairSpreadSharedCache()
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        cold_store = SnapshotStore()
+        cold_request = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    snapshot_store=cold_store,
+                    pair_spread_query_service_factory=lambda: PairSpreadQueryService(
+                        client=client, shared_cache=cache
+                    ),
+                )
+            )
+        )
+        history = await _history_for_pair(cold_request, unitree, 1)
+        assert len(history.points) == 1
+        assert history.points[0].open_spread == pytest.approx((10.2 - 10.0) / 10.1 * 100)
+
+        probe = PairSpreadQueryService(client=client, shared_cache=cache)
+        assert await probe.resolve_default_hyperliquid_dex("BTCUSDT") == "main"
+        assert await probe.resolve_default_hyperliquid_dex("CL") == "xyz"
+        assert await probe.resolve_default_hyperliquid_dex("CLUSDT") == "xyz"
+        assert await probe.resolve_default_hyperliquid_dex("UNITREEUSDT") == "xyz"
+        assert await probe.resolve_default_hyperliquid_dex("SOLOUSDT") == "flx"
+
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as malformed_exc:
+            await _history_for_pair(
+                cold_request,
+                {"id": "bad", "name": ":BTC", "type": "FF", "buyEx": "hl", "sellEx": "binance"},
+                1,
+            )
+        assert malformed_exc.value.status_code == 422
