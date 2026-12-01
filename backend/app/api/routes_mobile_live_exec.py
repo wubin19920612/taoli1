@@ -14,7 +14,7 @@ from app.exchanges.base import utc_now
 
 router = APIRouter(prefix="/live-exec", dependencies=[Depends(require_session)])
 logger = logging.getLogger(__name__)
-UTC_CURSOR_PATTERN = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]00:00)"
+UTC_CURSOR_PATTERN = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-]00:00)"
 
 
 def _limits(request: Request, attribute: str, label: str) -> MobileQueryLimits:
