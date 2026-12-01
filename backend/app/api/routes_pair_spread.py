@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -333,6 +334,17 @@ async def stop_pair_spread_funding_record(
     return _display_funding_status(status, leg1_alias=leg1_alias, leg2_alias=leg2_alias)
 
 
+def _supports_include_open_interest(query_fn: object) -> bool:
+    try:
+        param = inspect.signature(query_fn).parameters.get("include_open_interest")  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def _diagnostic_historical_interval_seconds(requested: int) -> int:
     if requested <= 60:
         return 60
@@ -398,6 +410,9 @@ async def diagnose_pair_spread(
     factory = getattr(request.app.state, "pair_spread_query_service_factory", None) or PairSpreadQueryService
     service = factory()
     try:
+        diag_kwargs: dict[str, bool] = {}
+        if _supports_include_open_interest(service.query):
+            diag_kwargs["include_open_interest"] = False
         result = await service.query(
             leg1,
             leg2,
@@ -407,6 +422,7 @@ async def diagnose_pair_spread(
             leg2_multiplier=leg2_multiplier,
             now=end_at,
             include_current=False,
+            **diag_kwargs,
         )
         rule_repo = getattr(request.app.state, "alert_rule_repo", None)
         event_repo = getattr(request.app.state, "alert_event_repo", None)
@@ -562,6 +578,7 @@ async def query_pair_spread(
     end_at: datetime | None = Query(default=None),
     include_current: bool = Query(default=True),
     include_series: bool = Query(default=True),
+    include_open_interest: bool | None = Query(default=None),
 ) -> PairSpreadQueryResult:
     if interval_seconds is None and interval_minutes not in PAIR_SPREAD_INTERVAL_OPTIONS:
         allowed = ", ".join(str(value) for value in PAIR_SPREAD_INTERVAL_OPTIONS)
@@ -603,6 +620,11 @@ async def query_pair_spread(
         query_kwargs: dict[str, bool] = {}
         if not include_series and not scales_alias_prices:
             query_kwargs["include_series"] = False
+        effective_include_oi = (
+            include_current if include_open_interest is None else include_open_interest
+        )
+        if not effective_include_oi and _supports_include_open_interest(service.query):
+            query_kwargs["include_open_interest"] = False
         result = await service.query(
             leg1,
             leg2,

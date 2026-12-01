@@ -32,7 +32,11 @@ from app.api import (
     routes_mobile_price_watch,
 )
 from app.api.routes_astro import list_astro_pairs
-from app.api.routes_pair_spread import _resolved_leg, _symbol_alias_resolver
+from app.api.routes_pair_spread import (
+    _resolved_leg,
+    _supports_include_open_interest,
+    _symbol_alias_resolver,
+)
 from app.core.security import browser_label, client_ip, require_session
 from app.models.mobile import (
     CARD_PARAM_LABELS,
@@ -487,7 +491,17 @@ async def _history_for_pair(request: Request, pair: dict, hours: int) -> CardHis
     factory = request.app.state.pair_spread_query_service_factory or PairSpreadQueryService
     service = factory()
     try:
-        history = await service.query(a, b, hours=hours, interval_seconds=60, include_current=False)
+        extra_kwargs: dict[str, bool] = {}
+        if _supports_include_open_interest(service.query):
+            extra_kwargs["include_open_interest"] = False
+        history = await service.query(
+            a,
+            b,
+            hours=hours,
+            interval_seconds=60,
+            include_current=False,
+            **extra_kwargs,
+        )
     except PairSpreadQueryError as exc:
         raise HTTPException(502, str(exc)) from exc
     finally:

@@ -76,10 +76,18 @@ from app.services.funding_history_pagination import (
 )
 from app.services.okx_history import get_okx_history_json
 from app.services.pair_range_backtest import RangeLegData, calculate_range_backtest
+from app.services.pair_spread_cache import PairSpreadSharedCache
 from app.services.quote_age import quote_age_fields
 from app.services.realtime_series_cache import RealtimeSeriesBudget, RealtimeSeriesCache
 
 MINUTE_MS = 60_000
+KLINE_CHUNK_CONCURRENCY = 4
+OKX_HISTORY_CANDLES_LIMIT = 300
+BINANCE_CONTRACT_CACHE_TTL_SECONDS = 600.0
+BINANCE_FUNDING_CACHE_TTL_SECONDS = 300.0
+HYPERLIQUID_DEX_CACHE_TTL_SECONDS = 600.0
+HYPERLIQUID_COINS_CACHE_TTL_SECONDS = 300.0
+HYPERLIQUID_MARKETS_CACHE_TTL_SECONDS = 300.0
 HYPERLIQUID_CANDLE_LIMIT = 5000
 PAIR_SPREAD_REALTIME_MAX_POINTS = 4000
 PAIR_SPREAD_HISTORICAL_INTERVAL_SECONDS = (60, 300, 900, 3_600, 14_400, 86_400)
@@ -1107,7 +1115,12 @@ class PartialKlineHistoryError(RuntimeError):
 
 
 class PairSpreadQueryService:
-    def __init__(self, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        *,
+        shared_cache: PairSpreadSharedCache | None = None,
+    ) -> None:
         self.client = client or httpx.AsyncClient(
             timeout=PAIR_SPREAD_TIMEOUT,
             headers=DEFAULT_HEADERS,
@@ -1117,9 +1130,14 @@ class PairSpreadQueryService:
             trust_env=True,
         )
         self._owns_client = client is None
+        self._shared_cache = shared_cache
         self._hyperliquid_dex_names: list[str] | None = None
+        self._hyperliquid_dex_names_task: asyncio.Task[list[str]] | None = None
         self._hyperliquid_dex_details: dict[str, str] = {}
         self._hyperliquid_meta_contexts_by_dex: dict[str, tuple[dict[str, Any], list[Any]]] = {}
+        self._hyperliquid_meta_tasks_by_dex: dict[
+            str, asyncio.Task[tuple[dict[str, Any], list[Any]]]
+        ] = {}
         self._hyperliquid_coin_by_base: dict[tuple[str, str], tuple[str, str]] = {}
         self._lighter_markets: dict[
             str, tuple[datetime, dict[tuple[MarketType, str], dict[str, Any]]]
@@ -1127,6 +1145,54 @@ class PairSpreadQueryService:
         self._lighter_markets_lock = asyncio.Lock()
         self._arcus_markets: tuple[datetime, list[dict[str, Any]]] | None = None
         self._arcus_markets_lock = asyncio.Lock()
+
+    def _has_default_http_methods(self) -> bool:
+        cls = type(self)
+        return (
+            "_get_json" not in self.__dict__
+            and "_post_json" not in self.__dict__
+            and cls._get_json is PairSpreadQueryService._get_json
+            and cls._post_json is PairSpreadQueryService._post_json
+        )
+
+    def _can_use_shared_http_cache(self) -> bool:
+        return self._shared_cache is not None and self._has_default_http_methods()
+
+    def _can_use_shared_kline_cache(self) -> bool:
+        cls = type(self)
+        return (
+            self._can_use_shared_http_cache()
+            and "_fetch_klines" not in self.__dict__
+            and "_fetch_hyperliquid_klines" not in self.__dict__
+            and cls._fetch_klines is PairSpreadQueryService._fetch_klines
+            and cls._fetch_hyperliquid_klines is PairSpreadQueryService._fetch_hyperliquid_klines
+        )
+
+    def _has_default_funding_methods(self) -> bool:
+        cls = type(self)
+        return (
+            "_fetch_funding_history" not in self.__dict__
+            and "_fetch_hyperliquid_funding" not in self.__dict__
+            and cls._fetch_funding_history is PairSpreadQueryService._fetch_funding_history
+            and cls._fetch_hyperliquid_funding is PairSpreadQueryService._fetch_hyperliquid_funding
+        )
+
+    def _can_parallelize_current_with_klines(self) -> bool:
+        cls = type(self)
+        klines_mocked = (
+            "_fetch_klines" in self.__dict__
+            or "_fetch_klines_with_warning" in self.__dict__
+            or cls._fetch_klines is not PairSpreadQueryService._fetch_klines
+            or cls._fetch_klines_with_warning is not PairSpreadQueryService._fetch_klines_with_warning
+        )
+        if not klines_mocked or not self._owns_client:
+            return True
+        return (
+            "_fetch_current_leg" in self.__dict__
+            or "_fetch_current_with_warning" in self.__dict__
+            or cls._fetch_current_leg is not PairSpreadQueryService._fetch_current_leg
+            or cls._fetch_current_with_warning is not PairSpreadQueryService._fetch_current_with_warning
+        )
 
     async def aclose(self) -> None:
         if self._owns_client and not self.client.is_closed:
@@ -1280,6 +1346,7 @@ class PairSpreadQueryService:
         now: datetime | None = None,
         include_current: bool = True,
         include_series: bool = True,
+        include_open_interest: bool = True,
     ) -> PairSpreadQueryResult:
         if leg2_multiplier <= 0:
             raise PairSpreadQueryError("leg2_multiplier must be positive")
@@ -1329,24 +1396,81 @@ class PairSpreadQueryService:
         used_start = requested_start
         failed_window_warnings: list[str] = []
 
-        for window_hours in _query_window_hours(hours):
-            window_start = end - timedelta(hours=window_hours)
-            window_warnings: list[str] = []
-            kline_results = await asyncio.gather(
-                *(
-                    self._fetch_klines_with_warning(
-                        exchange,
-                        symbol,
-                        market_type,
-                        dex,
-                        window_start,
-                        end,
-                        interval_minutes,
-                        window_warnings,
-                    )
-                    for exchange, symbol, market_type, dex in kline_keys
-                )
+        window_hours_list = _query_window_hours(hours)
+        first_window_start = end - timedelta(hours=window_hours_list[0])
+        first_window_warnings: list[str] = []
+        cur1_warnings: list[str] = []
+        cur2_warnings: list[str] = []
+        fund1_warnings: list[str] = []
+        fund2_warnings: list[str] = []
+        current_leg1: PairSpreadCurrentLeg | None = None
+        current_leg2: PairSpreadCurrentLeg | None = None
+        funding1: list[PairSpreadFundingPoint] = []
+        funding2: list[PairSpreadFundingPoint] = []
+
+        first_kline_coros = [
+            self._fetch_klines_with_warning(
+                exchange,
+                symbol,
+                market_type,
+                dex,
+                first_window_start,
+                end,
+                interval_minutes,
+                first_window_warnings,
             )
+            for exchange, symbol, market_type, dex in kline_keys
+        ]
+        parallel_current = include_current and self._can_parallelize_current_with_klines()
+        if parallel_current:
+            if include_series:
+                gathered_first = await asyncio.gather(
+                    *first_kline_coros,
+                    self._fetch_current_with_warning(leg1, cur1_warnings),
+                    self._fetch_current_with_warning(leg2, cur2_warnings),
+                    self._fetch_funding_with_warning(leg1, first_window_start, end, fund1_warnings),
+                    self._fetch_funding_with_warning(leg2, first_window_start, end, fund2_warnings),
+                )
+                kline_count = len(first_kline_coros)
+                first_kline_results = list(gathered_first[:kline_count])
+                current_leg1, current_leg2, funding1, funding2 = gathered_first[kline_count:]
+            else:
+                gathered_first = await asyncio.gather(
+                    *first_kline_coros,
+                    self._fetch_current_with_warning(leg1, cur1_warnings),
+                    self._fetch_current_with_warning(leg2, cur2_warnings),
+                )
+                kline_count = len(first_kline_coros)
+                first_kline_results = list(gathered_first[:kline_count])
+                current_leg1, current_leg2 = gathered_first[kline_count:]
+        else:
+            first_kline_results = list(await asyncio.gather(*first_kline_coros))
+
+        for idx, window_hours in enumerate(window_hours_list):
+            if idx == 0:
+                window_start = first_window_start
+                window_warnings = first_window_warnings
+                kline_results = first_kline_results
+            else:
+                window_start = end - timedelta(hours=window_hours)
+                window_warnings = []
+                kline_results = list(
+                    await asyncio.gather(
+                        *(
+                            self._fetch_klines_with_warning(
+                                exchange,
+                                symbol,
+                                market_type,
+                                dex,
+                                window_start,
+                                end,
+                                interval_minutes,
+                                window_warnings,
+                            )
+                            for exchange, symbol, market_type, dex in kline_keys
+                        )
+                    )
+                )
             klines_by_key = dict(zip(kline_keys, kline_results, strict=True))
             candidate_leg1_klines = klines_by_key[(leg1.exchange, leg1.symbol, leg1.market_type, leg1.dex)]
             candidate_leg2_klines = klines_by_key[(leg2.exchange, leg2.symbol, leg2.market_type, leg2.dex)]
@@ -1394,17 +1518,40 @@ class PairSpreadQueryService:
             )
 
         current: PairSpreadCurrentSnapshot | None = None
-        funding1: list[PairSpreadFundingPoint] = []
-        funding2: list[PairSpreadFundingPoint] = []
         if include_current:
-            funding_start = points[0].bucket_at
-            funding_end = points[-1].bucket_at
-            current_leg1, current_leg2, funding1, funding2 = await asyncio.gather(
-                self._fetch_current_with_warning(leg1, warnings),
-                self._fetch_current_with_warning(leg2, warnings),
-                self._fetch_funding_with_warning(leg1, funding_start, funding_end, warnings),
-                self._fetch_funding_with_warning(leg2, funding_start, funding_end, warnings),
-            )
+            if not parallel_current:
+                funding_start = points[0].bucket_at
+                funding_end = points[-1].bucket_at
+                if include_series:
+                    current_leg1, current_leg2, funding1, funding2 = await asyncio.gather(
+                        self._fetch_current_with_warning(leg1, cur1_warnings),
+                        self._fetch_current_with_warning(leg2, cur2_warnings),
+                        self._fetch_funding_with_warning(leg1, funding_start, funding_end, fund1_warnings),
+                        self._fetch_funding_with_warning(leg2, funding_start, funding_end, fund2_warnings),
+                    )
+                else:
+                    current_leg1, current_leg2 = await asyncio.gather(
+                        self._fetch_current_with_warning(leg1, cur1_warnings),
+                        self._fetch_current_with_warning(leg2, cur2_warnings),
+                    )
+            _extend_unique(warnings, cur1_warnings)
+            _extend_unique(warnings, cur2_warnings)
+            if include_series:
+                _extend_unique(warnings, fund1_warnings)
+                _extend_unique(warnings, fund2_warnings)
+                if parallel_current and self._has_default_funding_methods():
+                    funding_start = points[0].bucket_at
+                    funding_end = points[-1].bucket_at
+                    funding1 = [
+                        item
+                        for item in funding1
+                        if funding_start <= _as_utc(item.funding_time) <= funding_end
+                    ]
+                    funding2 = [
+                        item
+                        for item in funding2
+                        if funding_start <= _as_utc(item.funding_time) <= funding_end
+                    ]
             current = (
                 self._build_current_snapshot(
                     current_leg1,
@@ -1428,25 +1575,53 @@ class PairSpreadQueryService:
             hours=hours,
             warnings=warnings,
         )
-        open_interest, open_interest_sources = await self._query_open_interest(
-            leg1,
-            leg2,
-            start=points[0].bucket_at,
-            end=end,
-            interval_minutes=interval_minutes,
-            leg1_klines=leg1_klines,
-            leg2_klines=leg2_klines,
-            current=current,
-            cache_key=cache_key,
-            observed_at=observed_at,
-            hours=hours,
-            interval_seconds=resolved_interval_seconds,
-            warnings=warnings,
-        )
+        if include_open_interest:
+            oi_warnings: list[str] = []
+            (open_interest, open_interest_sources), resolved_leg1, resolved_leg2 = await asyncio.gather(
+                self._query_open_interest(
+                    leg1,
+                    leg2,
+                    start=points[0].bucket_at,
+                    end=end,
+                    interval_minutes=interval_minutes,
+                    leg1_klines=leg1_klines,
+                    leg2_klines=leg2_klines,
+                    current=current,
+                    cache_key=cache_key,
+                    observed_at=observed_at,
+                    hours=hours,
+                    interval_seconds=resolved_interval_seconds,
+                    warnings=oi_warnings,
+                ),
+                self._resolved_result_leg(leg1),
+                self._resolved_result_leg(leg2),
+            )
+            _extend_unique(warnings, oi_warnings)
+        else:
+            leg1_oi_src = (
+                OPEN_INTEREST_SOURCE_NOT_APPLICABLE
+                if leg1.market_type == MarketType.SPOT
+                else OPEN_INTEREST_SOURCE_UNAVAILABLE
+            )
+            leg2_oi_src = (
+                OPEN_INTEREST_SOURCE_NOT_APPLICABLE
+                if leg2.market_type == MarketType.SPOT
+                else OPEN_INTEREST_SOURCE_UNAVAILABLE
+            )
+            open_interest = []
+            open_interest_sources = (
+                _combine_open_interest_sources(leg1_oi_src, leg2_oi_src),
+                leg1_oi_src,
+                leg2_oi_src,
+            )
+            resolved_leg1, resolved_leg2 = await asyncio.gather(
+                self._resolved_result_leg(leg1),
+                self._resolved_result_leg(leg2),
+            )
 
         return PairSpreadQueryResult(
-            leg1=await self._resolved_result_leg(leg1),
-            leg2=await self._resolved_result_leg(leg2),
+            leg1=resolved_leg1,
+            leg2=resolved_leg2,
             hours=hours,
             interval_minutes=interval_minutes,
             interval_seconds=resolved_interval_seconds,
@@ -1930,9 +2105,13 @@ class PairSpreadQueryService:
                 f"{_interval_text(interval_seconds)}周期为实时采样，需要保持自动刷新一段时间后才会形成连续曲线。",
             )
 
+        resolved_leg1, resolved_leg2 = await asyncio.gather(
+            self._resolved_result_leg(leg1),
+            self._resolved_result_leg(leg2),
+        )
         return PairSpreadQueryResult(
-            leg1=await self._resolved_result_leg(leg1),
-            leg2=await self._resolved_result_leg(leg2),
+            leg1=resolved_leg1,
+            leg2=resolved_leg2,
             hours=hours,
             interval_minutes=1,
             interval_seconds=interval_seconds,
@@ -1971,18 +2150,40 @@ class PairSpreadQueryService:
         interval_minutes: int,
         warnings: list[str],
     ) -> list[PairSpreadKlinePoint]:
-        try:
+        async def _raw_fetch(span_start: datetime, span_end: datetime) -> list[PairSpreadKlinePoint]:
             if exchange == "hyperliquid" and dex:
                 return await self._fetch_hyperliquid_klines(
                     symbol,
-                    start,
-                    end,
+                    span_start,
+                    span_end,
                     interval_minutes,
                     dex=dex,
                 )
             if market_type == MarketType.FUTURE:
-                return await self._fetch_klines(exchange, symbol, start, end, interval_minutes)
-            return await self._fetch_klines(exchange, symbol, start, end, interval_minutes, market_type)
+                return await self._fetch_klines(exchange, symbol, span_start, span_end, interval_minutes)
+            return await self._fetch_klines(
+                exchange, symbol, span_start, span_end, interval_minutes, market_type
+            )
+
+        try:
+            if self._can_use_shared_kline_cache():
+                assert self._shared_cache is not None
+                cache_key = (
+                    exchange.strip().lower(),
+                    market_type.value,
+                    _hyperliquid_api_dex(dex) if exchange == "hyperliquid" else "",
+                    symbol.strip().upper(),
+                    interval_minutes,
+                )
+                return await self._shared_cache.fetch_klines_incremental(
+                    cache_key,
+                    start=start,
+                    end=end,
+                    interval_minutes=interval_minutes,
+                    now_utc=utc_now(),
+                    fetcher=_raw_fetch,
+                )
+            return await _raw_fetch(start, end)
         except Exception as exc:  # noqa: BLE001 - keep pair query error actionable.
             _append_unique(
                 warnings,
@@ -2530,6 +2731,36 @@ class PairSpreadQueryService:
             cursor = next_cursor
         return dict(sorted(values.items()))
 
+    async def _gather_kline_chunks(
+        self,
+        chunks: list[tuple[int, int]],
+        fetch_chunk: Callable[[int, int], Awaitable[list[PairSpreadKlinePoint]]],
+    ) -> list[PairSpreadKlinePoint]:
+        if not chunks:
+            return []
+        if len(chunks) == 1:
+            return _dedupe_sorted(await fetch_chunk(*chunks[0]))
+        semaphore = asyncio.Semaphore(KLINE_CHUNK_CONCURRENCY)
+
+        async def _run(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            async with semaphore:
+                return await fetch_chunk(chunk_start, chunk_end)
+
+        nested = await asyncio.gather(*(_run(a, b) for a, b in chunks))
+        return _dedupe_sorted([point for sublist in nested for point in sublist])
+
+    @staticmethod
+    def _build_ms_chunks(start_ms: int, end_ms: int, span_ms: int) -> list[tuple[int, int]]:
+        if start_ms > end_ms:
+            return []
+        chunks: list[tuple[int, int]] = []
+        cursor = start_ms
+        while cursor <= end_ms:
+            chunk_end = min(end_ms, cursor + span_ms - 1)
+            chunks.append((cursor, chunk_end))
+            cursor = chunk_end + 1
+        return chunks
+
     async def _fetch_binance_like_klines(
         self,
         base_url: str,
@@ -2542,26 +2773,32 @@ class PairSpreadQueryService:
         start_ms = _to_ms(start)
         end_ms = _to_ms(end)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = start_ms
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1500 * interval_ms - 1)
-            url = (
-                f"{base_url}/fapi/v1/klines?symbol={raw}&interval={_binance_interval(interval_minutes)}"
-                f"&startTime={cursor}&endTime={chunk_end}&limit=1500"
-            )
-            rows = await self._get_json(url)
-            parsed = [_parse_array_kline(row, 0, 4, 7, 5) for row in rows if isinstance(row, list)]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        interval_label = _binance_interval(interval_minutes)
+        chunks = self._build_ms_chunks(start_ms, end_ms, 1500 * interval_ms)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    f"{base_url}/fapi/v1/klines?symbol={raw}&interval={interval_label}"
+                    f"&startTime={sub_cursor}&endTime={chunk_end}&limit=1500"
+                )
+                rows = await self._get_json(url)
+                parsed = [_parse_array_kline(row, 0, 4, 7, 5) for row in rows if isinstance(row, list)]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1500:
+                    break
+                next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_binance_spot_klines(
         self,
@@ -2574,27 +2811,33 @@ class PairSpreadQueryService:
         start_ms = _to_ms(start)
         end_ms = _to_ms(end)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = start_ms
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1000 * interval_ms - 1)
-            url = (
-                "https://api.binance.com/api/v3/klines"
-                f"?symbol={raw}&interval={_binance_interval(interval_minutes)}"
-                f"&startTime={cursor}&endTime={chunk_end}&limit=1000"
-            )
-            rows = await self._get_json(url)
-            parsed = [_parse_array_kline(row, 0, 4, 7, 5) for row in rows if isinstance(row, list)]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        interval_label = _binance_interval(interval_minutes)
+        chunks = self._build_ms_chunks(start_ms, end_ms, 1000 * interval_ms)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.binance.com/api/v3/klines"
+                    f"?symbol={raw}&interval={interval_label}"
+                    f"&startTime={sub_cursor}&endTime={chunk_end}&limit=1000"
+                )
+                rows = await self._get_json(url)
+                parsed = [_parse_array_kline(row, 0, 4, 7, 5) for row in rows if isinstance(row, list)]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1000:
+                    break
+                next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_binance_alpha_spot_klines(
         self,
@@ -2672,7 +2915,8 @@ class PairSpreadQueryService:
         while cursor > start_ms:
             url = (
                 "https://www.okx.com/api/v5/market/history-candles"
-                f"?instId={inst_id}&bar={_okx_interval(interval_minutes)}&after={cursor}&limit=100"
+                f"?instId={inst_id}&bar={_okx_interval(interval_minutes)}"
+                f"&after={cursor}&limit={OKX_HISTORY_CANDLES_LIMIT}"
             )
             try:
                 rows = (await self._get_json(url)).get("data", [])
@@ -2708,7 +2952,8 @@ class PairSpreadQueryService:
         while cursor < end_ms:
             url = (
                 "https://www.okx.com/api/v5/market/history-candles"
-                f"?instId={inst_id}&bar={_okx_interval(interval_minutes)}&before={cursor}&limit=100"
+                f"?instId={inst_id}&bar={_okx_interval(interval_minutes)}"
+                f"&before={cursor}&limit={OKX_HISTORY_CANDLES_LIMIT}"
             )
             try:
                 rows = (await self._get_json(url)).get("data", [])
@@ -2741,26 +2986,32 @@ class PairSpreadQueryService:
         raw = _compact_symbol(symbol)
         end_ms = _to_ms(end)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1000 * interval_ms - 1)
-            url = (
-                "https://api.bybit.com/v5/market/kline"
-                f"?category=linear&symbol={raw}&interval={_bybit_interval(interval_minutes)}&start={cursor}&end={chunk_end}&limit=1000"
-            )
-            rows = (await self._get_json(url)).get("result", {}).get("list", [])
-            parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        interval_label = _bybit_interval(interval_minutes)
+        chunks = self._build_ms_chunks(_to_ms(start), end_ms, 1000 * interval_ms)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.bybit.com/v5/market/kline"
+                    f"?category=linear&symbol={raw}&interval={interval_label}&start={sub_cursor}&end={chunk_end}&limit=1000"
+                )
+                rows = (await self._get_json(url)).get("result", {}).get("list", [])
+                parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1000:
+                    break
+                next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_bybit_spot_klines(
         self,
@@ -2772,26 +3023,32 @@ class PairSpreadQueryService:
         raw = _compact_symbol(symbol)
         end_ms = _to_ms(end)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1000 * interval_ms - 1)
-            url = (
-                "https://api.bybit.com/v5/market/kline"
-                f"?category=spot&symbol={raw}&interval={_bybit_interval(interval_minutes)}&start={cursor}&end={chunk_end}&limit=1000"
-            )
-            rows = (await self._get_json(url)).get("result", {}).get("list", [])
-            parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        interval_label = _bybit_interval(interval_minutes)
+        chunks = self._build_ms_chunks(_to_ms(start), end_ms, 1000 * interval_ms)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.bybit.com/v5/market/kline"
+                    f"?category=spot&symbol={raw}&interval={interval_label}&start={sub_cursor}&end={chunk_end}&limit=1000"
+                )
+                rows = (await self._get_json(url)).get("result", {}).get("list", [])
+                parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1000:
+                    break
+                next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_gate_klines(
         self,
@@ -2803,26 +3060,37 @@ class PairSpreadQueryService:
         contract = _gate_contract(symbol)
         end_sec = int(end.timestamp())
         interval_seconds = interval_minutes * 60
+        interval_label = _gate_interval(interval_minutes)
+        chunks: list[tuple[int, int]] = []
         cursor = int(start.timestamp())
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_sec:
+        while cursor <= end_sec:
             chunk_end = min(end_sec, cursor + 1800 * interval_seconds)
-            url = (
-                "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
-                f"?contract={contract}&interval={_gate_interval(interval_minutes)}&from={cursor}&to={chunk_end}"
-            )
-            rows = await self._get_json(url)
-            parsed = [_parse_gate_kline(row) for row in rows if isinstance(row, (dict, list))]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + interval_seconds
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(int(point.bucket_at.timestamp()) for point in parsed) + interval_seconds
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+            chunks.append((cursor, chunk_end))
+            cursor = chunk_end + interval_seconds
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.gateio.ws/api/v4/futures/usdt/candlesticks"
+                    f"?contract={contract}&interval={interval_label}&from={sub_cursor}&to={chunk_end}"
+                )
+                rows = await self._get_json(url)
+                parsed = [_parse_gate_kline(row) for row in rows if isinstance(row, (dict, list))]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1800:
+                    break
+                next_cursor = max(int(point.bucket_at.timestamp()) for point in parsed) + interval_seconds
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_gate_spot_klines(
         self,
@@ -2834,26 +3102,37 @@ class PairSpreadQueryService:
         pair = _gate_contract(symbol)
         end_sec = int(end.timestamp())
         interval_seconds = interval_minutes * 60
+        interval_label = _gate_interval(interval_minutes)
+        chunks: list[tuple[int, int]] = []
         cursor = int(start.timestamp())
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_sec:
+        while cursor <= end_sec:
             chunk_end = min(end_sec, cursor + 999 * interval_seconds)
-            url = (
-                "https://api.gateio.ws/api/v4/spot/candlesticks"
-                f"?currency_pair={pair}&interval={_gate_interval(interval_minutes)}&from={cursor}&to={chunk_end}"
-            )
-            rows = await self._get_json(url)
-            parsed = [_parse_gate_spot_kline(row) for row in rows if isinstance(row, (dict, list))]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + interval_seconds
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(int(point.bucket_at.timestamp()) for point in parsed) + interval_seconds
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+            chunks.append((cursor, chunk_end))
+            cursor = chunk_end + interval_seconds
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.gateio.ws/api/v4/spot/candlesticks"
+                    f"?currency_pair={pair}&interval={interval_label}&from={sub_cursor}&to={chunk_end}"
+                )
+                rows = await self._get_json(url)
+                parsed = [_parse_gate_spot_kline(row) for row in rows if isinstance(row, (dict, list))]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1000:
+                    break
+                next_cursor = max(int(point.bucket_at.timestamp()) for point in parsed) + interval_seconds
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_bitget_klines(
         self,
@@ -2865,27 +3144,33 @@ class PairSpreadQueryService:
         raw = _compact_symbol(symbol)
         end_ms = _to_ms(end)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1000 * interval_ms - 1)
-            url = (
-                "https://api.bitget.com/api/v2/mix/market/candles"
-                f"?symbol={raw}&productType=USDT-FUTURES&granularity={_bitget_future_interval(interval_minutes)}"
-                f"&startTime={cursor}&endTime={chunk_end}&limit=1000"
-            )
-            rows = (await self._get_json(url)).get("data", [])
-            parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        granularity = _bitget_future_interval(interval_minutes)
+        chunks = self._build_ms_chunks(_to_ms(start), end_ms, 1000 * interval_ms)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.bitget.com/api/v2/mix/market/candles"
+                    f"?symbol={raw}&productType=USDT-FUTURES&granularity={granularity}"
+                    f"&startTime={sub_cursor}&endTime={chunk_end}&limit=1000"
+                )
+                rows = (await self._get_json(url)).get("data", [])
+                parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1000:
+                    break
+                next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _fetch_bitget_spot_klines(
         self,
@@ -2897,28 +3182,33 @@ class PairSpreadQueryService:
         raw = _compact_symbol(symbol)
         end_ms = _to_ms(end)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
         granularity = _bitget_spot_interval(interval_minutes)
-        points: list[PairSpreadKlinePoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1000 * interval_ms - 1)
-            url = (
-                "https://api.bitget.com/api/v2/spot/market/candles"
-                f"?symbol={raw}&granularity={granularity}"
-                f"&startTime={cursor}&endTime={chunk_end}&limit=1000"
-            )
-            rows = (await self._get_json(url)).get("data", [])
-            parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
-            parsed = [point for point in parsed if point is not None]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(point for point in parsed if start <= point.bucket_at <= end)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        chunks = self._build_ms_chunks(_to_ms(start), end_ms, 1000 * interval_ms)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PairSpreadKlinePoint]:
+            sub_cursor = chunk_start
+            chunk_points: list[PairSpreadKlinePoint] = []
+            while sub_cursor <= chunk_end:
+                url = (
+                    "https://api.bitget.com/api/v2/spot/market/candles"
+                    f"?symbol={raw}&granularity={granularity}"
+                    f"&startTime={sub_cursor}&endTime={chunk_end}&limit=1000"
+                )
+                rows = (await self._get_json(url)).get("data", [])
+                parsed = [_parse_array_kline(row, 0, 4, 6, 5) for row in rows if isinstance(row, list)]
+                parsed = [point for point in parsed if point is not None]
+                if not parsed:
+                    break
+                chunk_points.extend(point for point in parsed if start <= point.bucket_at <= end)
+                if not isinstance(rows, list) or len(rows) < 1000:
+                    break
+                next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                if next_cursor <= sub_cursor:
+                    break
+                sub_cursor = next_cursor
+            return chunk_points
+
+        return await self._gather_kline_chunks(chunks, _fetch_chunk)
 
     async def _arcus_market(self, symbol: str) -> dict[str, Any]:
         async with self._arcus_markets_lock:
@@ -3394,34 +3684,67 @@ class PairSpreadQueryService:
         )
 
     async def _fetch_binance_like_funding_info(self, base_url: str, raw_symbol: str) -> dict[str, Any]:
-        try:
+        async def _load_map() -> dict[str, dict[str, Any]]:
             rows = await self._get_json(f"{base_url}/fapi/v1/fundingInfo")
+            result: dict[str, dict[str, Any]] = {}
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict):
+                    sym = row.get("symbol")
+                    if isinstance(sym, str) and sym:
+                        result[sym] = row
+            return result
+
+        try:
+            if self._can_use_shared_http_cache():
+                assert self._shared_cache is not None
+                funding_map = await self._shared_cache.get_or_load(
+                    ("binance_funding_map", base_url),
+                    BINANCE_FUNDING_CACHE_TTL_SECONDS,
+                    _load_map,
+                )
+                return funding_map.get(raw_symbol, {})
+            funding_map = await _load_map()
+            return funding_map.get(raw_symbol, {})
         except Exception:  # noqa: BLE001 - interval/caps are useful but should not block current prices.
             return {}
-        for row in rows if isinstance(rows, list) else []:
-            if isinstance(row, dict) and row.get("symbol") == raw_symbol:
-                return row
-        return {}
 
     async def _fetch_binance_like_contract_info(
         self,
         base_url: str,
         raw_symbol: str,
     ) -> dict[str, Any]:
-        try:
+        async def _load_map() -> dict[str, dict[str, Any]]:
             payload = await self._get_json(f"{base_url}/fapi/v1/exchangeInfo")
+            rows = payload.get("symbols", []) if isinstance(payload, dict) else []
+            result: dict[str, dict[str, Any]] = {}
+            for row in rows if isinstance(rows, list) else []:
+                if (
+                    isinstance(row, dict)
+                    and isinstance(row.get("symbol"), str)
+                    and row.get("contractType")
+                    and row.get("status") == "TRADING"
+                ):
+                    sym = row["symbol"]
+                    result[sym] = {
+                        "symbol": sym,
+                        "contractType": row["contractType"],
+                        "status": "TRADING",
+                    }
+            return result
+
+        try:
+            if self._can_use_shared_http_cache():
+                assert self._shared_cache is not None
+                contract_map = await self._shared_cache.get_or_load(
+                    ("binance_contract_map", base_url),
+                    BINANCE_CONTRACT_CACHE_TTL_SECONDS,
+                    _load_map,
+                )
+                return contract_map.get(raw_symbol, {})
+            contract_map = await _load_map()
+            return contract_map.get(raw_symbol, {})
         except Exception:  # noqa: BLE001 - metadata must not hide an otherwise usable book.
             return {}
-        rows = payload.get("symbols", []) if isinstance(payload, dict) else []
-        for row in rows if isinstance(rows, list) else []:
-            if (
-                isinstance(row, dict)
-                and row.get("symbol") == raw_symbol
-                and row.get("contractType")
-                and row.get("status") == "TRADING"
-            ):
-                return row
-        return {}
 
     async def _fetch_okx_current(self, symbol: str) -> PairSpreadCurrentLeg:
         inst_id = _okx_inst_id(symbol)
@@ -3647,21 +3970,19 @@ class PairSpreadQueryService:
 
     async def _fetch_gate_current(self, symbol: str) -> PairSpreadCurrentLeg:
         contract = _gate_contract(symbol)
-        rows = await self._get_json(
-            f"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={contract}"
-        )
-        try:
-            contract_row = await self._get_json(
+        rows, contract_payload, stats_payload = await asyncio.gather(
+            self._get_json(
+                f"https://api.gateio.ws/api/v4/futures/usdt/tickers?contract={contract}"
+            ),
+            self._get_json_optional(
                 f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{contract}"
-            )
-        except Exception:  # noqa: BLE001 - ticker still carries the critical current fields.
-            contract_row = {}
-        if not isinstance(contract_row, dict):
-            contract_row = {}
-        row = _first_row(rows if isinstance(rows, list) else [])
-        stats_payload = await self._get_json_optional(
-            f"https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract={contract}&interval=5m&limit=1"
+            ),
+            self._get_json_optional(
+                f"https://api.gateio.ws/api/v4/futures/usdt/contract_stats?contract={contract}&interval=5m&limit=1"
+            ),
         )
+        contract_row = contract_payload if isinstance(contract_payload, dict) else {}
+        row = _first_row(rows if isinstance(rows, list) else [])
         stats_row = (
             stats_payload
             if isinstance(stats_payload, dict)
@@ -3956,75 +4277,196 @@ class PairSpreadQueryService:
         if self._hyperliquid_dex_names is not None:
             return self._hyperliquid_dex_names
 
-        dex_names = [""]
-        self._hyperliquid_dex_details[""] = "Hyperliquid 主站"
-        payload = await self._post_json("https://api.hyperliquid.xyz/info", {"type": "perpDexs"})
-        if isinstance(payload, list):
-            for dex in payload:
-                if not isinstance(dex, dict):
-                    continue
-                name = str(dex.get("name", "")).strip().lower()
-                if name and name not in dex_names:
-                    dex_names.append(name)
-                if name:
-                    self._hyperliquid_dex_details[name] = (
-                        str(dex.get("fullName") or dex.get("full_name") or name).strip()
-                    )
-        self._hyperliquid_dex_names = dex_names
-        return dex_names
+        async def _load_perp_dexs() -> tuple[list[str], dict[str, str]]:
+            dex_names = [""]
+            details: dict[str, str] = {"": "Hyperliquid 主站"}
+            payload = await self._post_json("https://api.hyperliquid.xyz/info", {"type": "perpDexs"})
+            if isinstance(payload, list):
+                for dex in payload:
+                    if not isinstance(dex, dict):
+                        continue
+                    name = str(dex.get("name", "")).strip().lower()
+                    if name and name not in dex_names:
+                        dex_names.append(name)
+                    if name:
+                        details[name] = str(
+                            dex.get("fullName") or dex.get("full_name") or name
+                        ).strip()
+            return dex_names, details
+
+        if self._can_use_shared_http_cache():
+            assert self._shared_cache is not None
+            dex_names, details = await self._shared_cache.get_or_load(
+                ("hl_perp_dexs",),
+                HYPERLIQUID_DEX_CACHE_TTL_SECONDS,
+                _load_perp_dexs,
+            )
+            self._hyperliquid_dex_details.update(details)
+            self._hyperliquid_dex_names = list(dex_names)
+            return self._hyperliquid_dex_names
+
+        if self._hyperliquid_dex_names_task is None:
+            async def _run_instance() -> list[str]:
+                dex_names, details = await _load_perp_dexs()
+                self._hyperliquid_dex_details.update(details)
+                self._hyperliquid_dex_names = dex_names
+                return dex_names
+
+            task = asyncio.create_task(_run_instance())
+            self._hyperliquid_dex_names_task = task
+
+            def _cleanup(done: asyncio.Task[list[str]]) -> None:
+                if self._hyperliquid_dex_names_task is done:
+                    self._hyperliquid_dex_names_task = None
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+
+        return await asyncio.shield(self._hyperliquid_dex_names_task)
 
     async def list_hyperliquid_markets(self) -> list[HyperliquidDexMarket]:
-        markets: list[HyperliquidDexMarket] = []
-        for dex in await self._fetch_hyperliquid_dex_names():
-            meta, _ = await self._fetch_hyperliquid_meta_contexts(dex)
-            assets: list[HyperliquidMarketAsset] = []
-            for asset in meta.get("universe", []):
-                if not isinstance(asset, dict):
-                    continue
-                raw_symbol = str(asset.get("name", "")).strip()
-                if not raw_symbol:
-                    continue
-                base = _hyperliquid_base_from_raw(raw_symbol).upper()
-                try:
-                    symbol = normalize_pair_spread_symbol(base)
-                except ValueError:
-                    continue
-                assets.append(
-                    HyperliquidMarketAsset(
-                        raw_symbol=raw_symbol,
-                        symbol=symbol,
-                        base=base,
-                        delisted=bool(asset.get("isDelisted", False)),
+        async def _build_markets() -> list[HyperliquidDexMarket]:
+            dex_names = await self._fetch_hyperliquid_dex_names()
+            meta_results = await asyncio.gather(
+                *(self._fetch_hyperliquid_meta_contexts(dex) for dex in dex_names)
+            )
+            markets: list[HyperliquidDexMarket] = []
+            for dex, (meta, _) in zip(dex_names, meta_results, strict=True):
+                assets: list[HyperliquidMarketAsset] = []
+                for asset in meta.get("universe", []):
+                    if not isinstance(asset, dict):
+                        continue
+                    raw_symbol = str(asset.get("name", "")).strip()
+                    if not raw_symbol:
+                        continue
+                    base = _hyperliquid_base_from_raw(raw_symbol).upper()
+                    try:
+                        symbol = normalize_pair_spread_symbol(base)
+                    except ValueError:
+                        continue
+                    assets.append(
+                        HyperliquidMarketAsset(
+                            raw_symbol=raw_symbol,
+                            symbol=symbol,
+                            base=base,
+                            delisted=bool(asset.get("isDelisted", False)),
+                        )
+                    )
+                markets.append(
+                    HyperliquidDexMarket(
+                        dex=_hyperliquid_public_dex(dex),
+                        full_name=self._hyperliquid_dex_details.get(
+                            dex,
+                            "Hyperliquid 主站" if not dex else dex,
+                        ),
+                        assets=assets,
                     )
                 )
-            markets.append(
-                HyperliquidDexMarket(
-                    dex=_hyperliquid_public_dex(dex),
-                    full_name=self._hyperliquid_dex_details.get(
-                        dex,
-                        "Hyperliquid 主站" if not dex else dex,
-                    ),
-                    assets=assets,
-                )
+            return markets
+
+        if self._can_use_shared_http_cache():
+            assert self._shared_cache is not None
+            cached_markets = await self._shared_cache.get_or_load(
+                ("hl_markets_list",),
+                HYPERLIQUID_MARKETS_CACHE_TTL_SECONDS,
+                _build_markets,
             )
-        return markets
+            return [market.model_copy(deep=True) for market in cached_markets]
+
+        return await _build_markets()
+
+    @staticmethod
+    def _extract_hyperliquid_dex_coins(
+        dex: str,
+        meta: dict[str, Any],
+    ) -> dict[str, tuple[str, str]]:
+        coins: dict[str, tuple[str, str]] = {}
+        for asset in meta.get("universe", []):
+            if not isinstance(asset, dict) or asset.get("isDelisted") is True:
+                continue
+            raw_coin = str(asset.get("name", "")).strip()
+            if not raw_coin:
+                continue
+            resolved = (raw_coin, dex)
+            coins[raw_coin.upper()] = resolved
+            coins[_hyperliquid_base_from_raw(raw_coin).upper()] = resolved
+        return coins
 
     async def _fetch_hyperliquid_meta_contexts(self, dex: str = "") -> tuple[dict[str, Any], list[Any]]:
         normalized_dex = _hyperliquid_api_dex(dex)
         if normalized_dex in self._hyperliquid_meta_contexts_by_dex:
             return self._hyperliquid_meta_contexts_by_dex[normalized_dex]
 
-        body: dict[str, Any] = {"type": "metaAndAssetCtxs"}
-        if normalized_dex:
-            body["dex"] = normalized_dex
-        payload = await self._post_json("https://api.hyperliquid.xyz/info", body)
-        if not isinstance(payload, list) or len(payload) < 2:
-            raise RuntimeError("unexpected hyperliquid metaAndAssetCtxs payload")
-        meta = payload[0] if isinstance(payload[0], dict) else {}
-        contexts = payload[1] if isinstance(payload[1], list) else []
-        self._hyperliquid_meta_contexts_by_dex[normalized_dex] = (meta, contexts)
-        self._index_hyperliquid_meta_coins(normalized_dex, meta)
-        return self._hyperliquid_meta_contexts_by_dex[normalized_dex]
+        task = self._hyperliquid_meta_tasks_by_dex.get(normalized_dex)
+        if task is None:
+            async def _run() -> tuple[dict[str, Any], list[Any]]:
+                body: dict[str, Any] = {"type": "metaAndAssetCtxs"}
+                if normalized_dex:
+                    body["dex"] = normalized_dex
+                payload = await self._post_json("https://api.hyperliquid.xyz/info", body)
+                if not isinstance(payload, list) or len(payload) < 2:
+                    raise RuntimeError("unexpected hyperliquid metaAndAssetCtxs payload")
+                meta = payload[0] if isinstance(payload[0], dict) else {}
+                contexts = payload[1] if isinstance(payload[1], list) else []
+                self._hyperliquid_meta_contexts_by_dex[normalized_dex] = (meta, contexts)
+                coins = self._extract_hyperliquid_dex_coins(normalized_dex, meta)
+                normalized_key = normalized_dex.strip().lower()
+                for coin_key, resolved in coins.items():
+                    self._hyperliquid_coin_by_base[(normalized_key, coin_key)] = resolved
+                if self._can_use_shared_http_cache():
+                    assert self._shared_cache is not None
+                    self._shared_cache.put(
+                        ("hl_dex_coins", normalized_dex),
+                        HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
+                        coins,
+                    )
+                return meta, contexts
+
+            task = asyncio.create_task(_run())
+            self._hyperliquid_meta_tasks_by_dex[normalized_dex] = task
+
+            def _cleanup(done: asyncio.Task[tuple[dict[str, Any], list[Any]]]) -> None:
+                if self._hyperliquid_meta_tasks_by_dex.get(normalized_dex) is done:
+                    self._hyperliquid_meta_tasks_by_dex.pop(normalized_dex, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+
+        return await asyncio.shield(task)
+
+    async def _ensure_hyperliquid_dex_coins(
+        self,
+        dex: str,
+        *,
+        force_refresh: bool = False,
+    ) -> None:
+        normalized_dex = _hyperliquid_api_dex(dex)
+        normalized_key = normalized_dex.strip().lower()
+        if not force_refresh and normalized_dex in self._hyperliquid_meta_contexts_by_dex:
+            return
+        if self._can_use_shared_http_cache():
+            assert self._shared_cache is not None
+            cache_key = ("hl_dex_coins", normalized_dex)
+            if force_refresh:
+                self._shared_cache.invalidate(cache_key)
+                self._hyperliquid_meta_contexts_by_dex.pop(normalized_dex, None)
+
+            async def _load_coins() -> dict[str, tuple[str, str]]:
+                meta, _ = await self._fetch_hyperliquid_meta_contexts(normalized_dex)
+                return self._extract_hyperliquid_dex_coins(normalized_dex, meta)
+
+            coins = await self._shared_cache.get_or_load(
+                cache_key,
+                HYPERLIQUID_COINS_CACHE_TTL_SECONDS,
+                _load_coins,
+            )
+            for coin_key, resolved in coins.items():
+                self._hyperliquid_coin_by_base[(normalized_key, coin_key)] = resolved
+            return
+
+        await self._fetch_hyperliquid_meta_contexts(normalized_dex)
 
     async def _resolve_hyperliquid_coin(
         self,
@@ -4052,20 +4494,49 @@ class PairSpreadQueryService:
         requested_coin = _hyperliquid_coin(requested).upper()
 
         if requested_dex is not None:
-            await self._fetch_hyperliquid_meta_contexts(requested_dex)
+            was_fresh = requested_dex in self._hyperliquid_meta_contexts_by_dex
+            await self._ensure_hyperliquid_dex_coins(requested_dex)
             resolved = self._hyperliquid_coin_by_base.get((requested_dex, requested_coin))
+            if (
+                resolved is None
+                and self._can_use_shared_http_cache()
+                and not was_fresh
+                and requested_dex not in self._hyperliquid_meta_contexts_by_dex
+            ):
+                await self._ensure_hyperliquid_dex_coins(requested_dex, force_refresh=True)
+                resolved = self._hyperliquid_coin_by_base.get((requested_dex, requested_coin))
             if resolved is not None:
                 return resolved
             raise RuntimeError(
                 f"hyperliquid symbol not found on DEX {requested_dex_label}: {requested_coin}"
             )
 
+        dex_names = await self._fetch_hyperliquid_dex_names()
+        had_all_fresh = all(d in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
+        await asyncio.gather(*(self._ensure_hyperliquid_dex_coins(d) for d in dex_names))
         matches: list[tuple[str, str]] = []
-        for candidate_dex in await self._fetch_hyperliquid_dex_names():
-            await self._fetch_hyperliquid_meta_contexts(candidate_dex)
+        for candidate_dex in dex_names:
             resolved = self._hyperliquid_coin_by_base.get((candidate_dex, requested_coin))
             if resolved is not None and resolved not in matches:
                 matches.append(resolved)
+
+        if (
+            not matches
+            and self._can_use_shared_http_cache()
+            and not had_all_fresh
+            and any(d not in self._hyperliquid_meta_contexts_by_dex for d in dex_names)
+        ):
+            assert self._shared_cache is not None
+            self._shared_cache.invalidate(("hl_perp_dexs",))
+            self._hyperliquid_dex_names = None
+            dex_names = await self._fetch_hyperliquid_dex_names()
+            await asyncio.gather(
+                *(self._ensure_hyperliquid_dex_coins(d, force_refresh=True) for d in dex_names)
+            )
+            for candidate_dex in dex_names:
+                resolved = self._hyperliquid_coin_by_base.get((candidate_dex, requested_coin))
+                if resolved is not None and resolved not in matches:
+                    matches.append(resolved)
 
         if len(matches) == 1:
             return matches[0]

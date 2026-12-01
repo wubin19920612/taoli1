@@ -156,8 +156,21 @@ def _downsample(points: list[PairSpreadPoint]) -> list[PairSpreadPoint]:
 
 def _funding_history(
     funding: dict[Literal["leg1", "leg2"], list[PairSpreadFundingPoint]],
+    *,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
 ) -> list[MobilePairSpreadFundingPoint]:
-    tagged = [(leg, point) for leg, points in funding.items() for point in points]
+    deduped: dict[tuple[Literal["leg1", "leg2"], datetime], PairSpreadFundingPoint] = {}
+    for leg, points in funding.items():
+        for point in points:
+            if (
+                start_at is not None
+                and end_at is not None
+                and not (start_at <= point.funding_time <= end_at)
+            ):
+                continue
+            deduped[(leg, point.funding_time)] = point
+    tagged = [(leg, point) for (leg, _), point in deduped.items()]
     tagged.sort(key=lambda entry: entry[1].funding_time)
     return [
         MobilePairSpreadFundingPoint(funding_time=point.funding_time, leg=leg, funding_rate_pct=point.funding_rate_pct)
@@ -258,10 +271,14 @@ async def query_pair_spread(
 
         service._fetch_funding_with_warning = collect_funding
         try:
+            extra_kwargs: dict[str, bool] = {}
+            if web._supports_include_open_interest(service.query):
+                extra_kwargs["include_open_interest"] = False
             result = await service.query(
                 leg1, leg2, hours=hours, interval_minutes=interval_minutes,
                 interval_seconds=resolved_interval, leg2_multiplier=leg2_multiplier,
                 now=end_at, include_current=include_current,
+                **extra_kwargs,
             )
         except PairSpreadQueryError as exc:
             _log_upstream(str(exc))
@@ -271,7 +288,14 @@ async def query_pair_spread(
         display_result = apply_pair_spread_symbol_aliases(
             result.model_copy(update={"funding_history": []}), leg1_alias=alias1, leg2_alias=alias2,
         )
-        return _mobile_result(display_result, _funding_history(funding))
+        return _mobile_result(
+            display_result,
+            _funding_history(
+                funding,
+                start_at=result.first_seen_at,
+                end_at=result.last_seen_at,
+            ),
+        )
 
     limits = _limits(request)
     with limits.query(request.state.auth_session_hash) as started:

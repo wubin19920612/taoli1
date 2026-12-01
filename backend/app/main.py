@@ -148,6 +148,7 @@ from app.services.opportunity_trade_availability import (
     OpportunityTradeAvailabilityReport,
     build_opportunity_trade_availability_report,
 )
+from app.services.pair_spread_cache import PairSpreadSharedCache
 from app.services.pair_spread_funding_recorder import PairSpreadFundingRecorder, PairSpreadFundingRepository
 from app.services.pair_spread_presets import PairSpreadPresetRepository
 from app.services.pair_spread_query import PAIR_SPREAD_TIMEOUT, PairSpreadQueryService
@@ -1210,18 +1211,33 @@ def create_app(
             http2=False,
             trust_env=True,
         )
+        pair_spread_shared_cache = PairSpreadSharedCache()
+        app.state.pair_spread_shared_cache = pair_spread_shared_cache
         injected_pair_factory = False
         if app.state.pair_spread_query_service_factory is None:
             app.state.pair_spread_query_service_factory = (
-                lambda: PairSpreadQueryService(client=query_http_client)
+                lambda: PairSpreadQueryService(
+                    client=query_http_client,
+                    shared_cache=pair_spread_shared_cache,
+                )
             )
             injected_pair_factory = True
         injected_premium_factory = False
         if app.state.premium_index_query_service_factory is None:
             app.state.premium_index_query_service_factory = (
-                lambda: PremiumIndexQueryService(client=query_http_client)
+                lambda: PremiumIndexQueryService(
+                    client=query_http_client,
+                    shared_cache=pair_spread_shared_cache,
+                )
             )
             injected_premium_factory = True
+        injected_stats_query_service = False
+        if getattr(app.state.instrument_statistics_service, "query_service", None) is None:
+            app.state.instrument_statistics_service.query_service = PairSpreadQueryService(
+                client=query_http_client,
+                shared_cache=pair_spread_shared_cache,
+            )
+            injected_stats_query_service = True
         app.state.hyperliquid_bbo_stream = None
         app.state.gate_bbo_runtime = GateBboRuntime(app_settings, store)
         if not app.state.settings.dashboard_password:
@@ -1686,6 +1702,10 @@ def create_app(
                     app.state.pair_spread_query_service_factory = None
                 if injected_premium_factory:
                     app.state.premium_index_query_service_factory = None
+                if injected_stats_query_service:
+                    app.state.instrument_statistics_service.query_service = None
+                pair_spread_shared_cache.clear()
+                app.state.pair_spread_shared_cache = None
                 if not query_http_client.is_closed:
                     await query_http_client.aclose()
                 if identity_db is not db:
@@ -1711,6 +1731,7 @@ def create_app(
     app.state.instrument_statistics_service = InstrumentStatisticsService()
     app.state.market_collector = None
     app.state.orderbook_validator = None
+    app.state.pair_spread_shared_cache = None
     app.state.pair_spread_query_service_factory = None
     app.state.premium_index_query_service_factory = None
     app.state.pair_spread_funding_recorder = None

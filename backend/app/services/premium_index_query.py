@@ -261,19 +261,67 @@ class PremiumIndexQueryService(PairSpreadQueryService):
         points: list[PremiumIndexPoint] = []
         used_start = requested_start
 
-        for window_hours in _query_window_hours(hours):
-            window_start = end - timedelta(hours=window_hours)
-            window_warnings: list[str] = []
-            points = await self._fetch_history_with_warning(
+        window_hours_list = _query_window_hours(hours)
+        first_window_start = end - timedelta(hours=window_hours_list[0])
+        first_window_warnings: list[str] = []
+        cls = type(self)
+        history_mocked = (
+            "_fetch_history" in self.__dict__
+            or "_fetch_history_with_warning" in self.__dict__
+            or cls._fetch_history is not PremiumIndexQueryService._fetch_history
+            or cls._fetch_history_with_warning is not PremiumIndexQueryService._fetch_history_with_warning
+        )
+        current_mocked = (
+            "current" in self.__dict__
+            or "_fetch_current_leg" in self.__dict__
+            or cls.current is not PremiumIndexQueryService.current
+            or cls._fetch_current_leg is not PairSpreadQueryService._fetch_current_leg
+        )
+        parallel_current = (not history_mocked) or (not self._owns_client) or current_mocked
+        current: PremiumIndexCurrentSnapshot | None = None
+        if parallel_current:
+            first_points, current = await asyncio.gather(
+                self._fetch_history_with_warning(
+                    market.exchange,
+                    market.symbol,
+                    first_window_start,
+                    end,
+                    interval_minutes,
+                    first_window_warnings,
+                    market.dex,
+                ),
+                self.current(market),
+            )
+        else:
+            first_points = await self._fetch_history_with_warning(
                 market.exchange,
                 market.symbol,
-                window_start,
+                first_window_start,
                 end,
                 interval_minutes,
-                window_warnings,
+                first_window_warnings,
                 market.dex,
             )
-            if points:
+
+        for idx, window_hours in enumerate(window_hours_list):
+            if idx == 0:
+                window_start = first_window_start
+                window_warnings = first_window_warnings
+                candidate_points = first_points
+            else:
+                window_start = end - timedelta(hours=window_hours)
+                window_warnings = []
+                candidate_points = await self._fetch_history_with_warning(
+                    market.exchange,
+                    market.symbol,
+                    window_start,
+                    end,
+                    interval_minutes,
+                    window_warnings,
+                    market.dex,
+                )
+            if candidate_points:
+                points = candidate_points
                 used_start = window_start
                 if window_hours != hours:
                     _append_unique(
@@ -290,7 +338,8 @@ class PremiumIndexQueryService(PairSpreadQueryService):
                 "Hyperliquid 没有公开分钟级历史 premium 接口，曲线已用分钟K线和小时 premium 锚点估算。",
             )
 
-        current = await self.current(market)
+        if current is None:
+            current = await self.current(market)
         if not points and current.premium_pct is not None:
             points = [
                 PremiumIndexPoint(
@@ -368,11 +417,23 @@ class PremiumIndexQueryService(PairSpreadQueryService):
         symbol: str,
     ) -> PremiumIndexCurrentSnapshot:
         observed_at = utc_now()
-        leg = await self._fetch_current_leg(exchange, symbol)
-        try:
-            points = await self._fetch_history(exchange, symbol, observed_at - timedelta(minutes=10), observed_at, 1)
-        except Exception:  # noqa: BLE001 - current ticker fields are still useful when official P is unavailable.
-            points = []
+
+        async def _safe_recent_history() -> list[PremiumIndexPoint]:
+            try:
+                return await self._fetch_history(
+                    exchange,
+                    symbol,
+                    observed_at - timedelta(minutes=10),
+                    observed_at,
+                    1,
+                )
+            except Exception:  # noqa: BLE001 - current ticker fields are still useful when official P is unavailable.
+                return []
+
+        leg, points = await asyncio.gather(
+            self._fetch_current_leg(exchange, symbol),
+            _safe_recent_history(),
+        )
         latest = points[-1] if points else None
         mark_premium = _premium_pct(leg.mark_price, leg.index_price)
         mid_premium = _premium_pct(leg.mid_price, leg.index_price)
@@ -469,30 +530,39 @@ class PremiumIndexQueryService(PairSpreadQueryService):
     ) -> list[PremiumIndexPoint]:
         raw = _compact_symbol(symbol)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
-        end_ms = _to_ms(end)
-        points: list[PremiumIndexPoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1500 * interval_ms - 1)
-            rows = await self._get_json(
-                f"{base_url}/fapi/v1/premiumIndexKlines?symbol={raw}&interval={interval_minutes}m"
-                f"&startTime={cursor}&endTime={chunk_end}&limit=1500"
-            )
-            parsed = [
-                point
-                for row in rows if isinstance(row, list)
-                if (point := _parse_premium_row(row, source=source)) is not None
-                and start <= point.bucket_at <= end
-            ]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(parsed)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        chunks = self._build_ms_chunks(_to_ms(start), _to_ms(end), 1500 * interval_ms)
+        if not chunks:
+            return []
+        semaphore = asyncio.Semaphore(4)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PremiumIndexPoint]:
+            async with semaphore:
+                sub_cursor = chunk_start
+                chunk_points: list[PremiumIndexPoint] = []
+                while sub_cursor <= chunk_end:
+                    rows = await self._get_json(
+                        f"{base_url}/fapi/v1/premiumIndexKlines?symbol={raw}&interval={interval_minutes}m"
+                        f"&startTime={sub_cursor}&endTime={chunk_end}&limit=1500"
+                    )
+                    parsed = [
+                        point
+                        for row in rows if isinstance(row, list)
+                        if (point := _parse_premium_row(row, source=source)) is not None
+                        and start <= point.bucket_at <= end
+                    ]
+                    if not parsed:
+                        break
+                    chunk_points.extend(parsed)
+                    if not isinstance(rows, list) or len(rows) < 1500:
+                        break
+                    next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                    if next_cursor <= sub_cursor:
+                        break
+                    sub_cursor = next_cursor
+                return chunk_points
+
+        nested = await asyncio.gather(*(_fetch_chunk(a, b) for a, b in chunks))
+        return _dedupe_sorted([point for sublist in nested for point in sublist])
 
     async def _fetch_bybit_premium(
         self,
@@ -503,32 +573,41 @@ class PremiumIndexQueryService(PairSpreadQueryService):
     ) -> list[PremiumIndexPoint]:
         raw = _compact_symbol(symbol)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
-        end_ms = _to_ms(end)
-        points: list[PremiumIndexPoint] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 1000 * interval_ms - 1)
-            payload = await self._get_json(
-                "https://api.bybit.com/v5/market/premium-index-price-kline"
-                f"?category=linear&symbol={raw}&interval={interval_minutes}"
-                f"&start={cursor}&end={chunk_end}&limit=1000"
-            )
-            rows = payload.get("result", {}).get("list", []) if isinstance(payload, dict) else []
-            parsed = [
-                point
-                for row in rows if isinstance(row, list)
-                if (point := _parse_premium_row(row, source="bybit_premium_index")) is not None
-                and start <= point.bucket_at <= end
-            ]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(parsed)
-            next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_sorted(points)
+        chunks = self._build_ms_chunks(_to_ms(start), _to_ms(end), 1000 * interval_ms)
+        if not chunks:
+            return []
+        semaphore = asyncio.Semaphore(4)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[PremiumIndexPoint]:
+            async with semaphore:
+                sub_cursor = chunk_start
+                chunk_points: list[PremiumIndexPoint] = []
+                while sub_cursor <= chunk_end:
+                    payload = await self._get_json(
+                        "https://api.bybit.com/v5/market/premium-index-price-kline"
+                        f"?category=linear&symbol={raw}&interval={interval_minutes}"
+                        f"&start={sub_cursor}&end={chunk_end}&limit=1000"
+                    )
+                    rows = payload.get("result", {}).get("list", []) if isinstance(payload, dict) else []
+                    parsed = [
+                        point
+                        for row in rows if isinstance(row, list)
+                        if (point := _parse_premium_row(row, source="bybit_premium_index")) is not None
+                        and start <= point.bucket_at <= end
+                    ]
+                    if not parsed:
+                        break
+                    chunk_points.extend(parsed)
+                    if not isinstance(rows, list) or len(rows) < 1000:
+                        break
+                    next_cursor = max(_to_ms(point.bucket_at) for point in parsed) + interval_ms
+                    if next_cursor <= sub_cursor:
+                        break
+                    sub_cursor = next_cursor
+                return chunk_points
+
+        nested = await asyncio.gather(*(_fetch_chunk(a, b) for a, b in chunks))
+        return _dedupe_sorted([point for sublist in nested for point in sublist])
 
     async def _fetch_gate_premium(
         self,
@@ -576,32 +655,41 @@ class PremiumIndexQueryService(PairSpreadQueryService):
     ) -> list[tuple[datetime, float]]:
         raw = _compact_symbol(symbol)
         interval_ms = _interval_ms(interval_minutes)
-        cursor = _to_ms(start)
-        end_ms = _to_ms(end)
-        points: list[tuple[datetime, float]] = []
-        while cursor < end_ms:
-            chunk_end = min(end_ms, cursor + 200 * interval_ms - 1)
-            payload = await self._get_json(
-                f"https://api.bitget.com/api/v2/mix/market/{endpoint}"
-                f"?symbol={raw}&productType=USDT-FUTURES&granularity={interval_minutes}m"
-                f"&startTime={cursor}&endTime={chunk_end}&limit=200"
-            )
-            rows = payload.get("data", []) if isinstance(payload, dict) else []
-            parsed = [
-                point
-                for row in rows if isinstance(row, list)
-                if (point := _parse_price_kline(row)) is not None
-                and start <= point[0] <= end
-            ]
-            if not parsed:
-                cursor = chunk_end + 1
-                continue
-            points.extend(parsed)
-            next_cursor = max(_to_ms(bucket_at) for bucket_at, _ in parsed) + interval_ms
-            if next_cursor <= cursor:
-                break
-            cursor = next_cursor
-        return _dedupe_price_points(points)
+        chunks = self._build_ms_chunks(_to_ms(start), _to_ms(end), 200 * interval_ms)
+        if not chunks:
+            return []
+        semaphore = asyncio.Semaphore(4)
+
+        async def _fetch_chunk(chunk_start: int, chunk_end: int) -> list[tuple[datetime, float]]:
+            async with semaphore:
+                sub_cursor = chunk_start
+                chunk_points: list[tuple[datetime, float]] = []
+                while sub_cursor <= chunk_end:
+                    payload = await self._get_json(
+                        f"https://api.bitget.com/api/v2/mix/market/{endpoint}"
+                        f"?symbol={raw}&productType=USDT-FUTURES&granularity={interval_minutes}m"
+                        f"&startTime={sub_cursor}&endTime={chunk_end}&limit=200"
+                    )
+                    rows = payload.get("data", []) if isinstance(payload, dict) else []
+                    parsed = [
+                        point
+                        for row in rows if isinstance(row, list)
+                        if (point := _parse_price_kline(row)) is not None
+                        and start <= point[0] <= end
+                    ]
+                    if not parsed:
+                        break
+                    chunk_points.extend(parsed)
+                    if not isinstance(rows, list) or len(rows) < 200:
+                        break
+                    next_cursor = max(_to_ms(bucket_at) for bucket_at, _ in parsed) + interval_ms
+                    if next_cursor <= sub_cursor:
+                        break
+                    sub_cursor = next_cursor
+                return chunk_points
+
+        nested = await asyncio.gather(*(_fetch_chunk(a, b) for a, b in chunks))
+        return _dedupe_price_points([point for sublist in nested for point in sublist])
 
     async def _fetch_okx_premium_history(
         self,

@@ -4551,6 +4551,16 @@ export function PairMonitorPage() {
   const [fundingSummaryError, setFundingSummaryError] = useState("");
   const [fundingSummaryRequestFailed, setFundingSummaryRequestFailed] = useState(false);
   const initialDayCompareLoadedRef = useRef(false);
+  const activeQuerySeqRef = useRef(0);
+  const premiumRequestSeqRef = useRef(0);
+  const dayCompareRequestSeqRef = useRef(0);
+  const premiumCompareRef = useRef<PairPremiumCompareResult | null>(null);
+  premiumCompareRef.current = premiumCompare;
+  const auxBusyRef = useRef(false);
+  auxBusyRef.current = premiumLoading || dayCompareLoading;
+  const lastResultPairConfigIdRef = useRef<string>(
+    initialCachedState?.result ? pairConfigId(pairFormFromResult(initialCachedState.result)) : ""
+  );
   const savedPresetGroups = useMemo(() => groupSavedPairPresets(savedPresets), [savedPresets]);
   const normalizedSavedPresetSearch = savedPresetSearch.trim().toLowerCase();
   const filteredSavedPresetGroups = useMemo(() => {
@@ -4847,15 +4857,18 @@ export function PairMonitorPage() {
   }, [fundingRecordStatus?.watched, result]);
 
   const loadPremiumCompare = useCallback(async (pairResult: PairSpreadQueryResult) => {
+    const reqSeq = ++premiumRequestSeqRef.current;
     setPremiumLoading(true);
     setPremiumError("");
     try {
       if (!supportsPremiumCompare(pairResult)) {
-        setPremiumCompare({
-          left: null,
-          right: null,
-          warnings: ["溢价指数只适用于合约腿；当前价差组合包含现货，已跳过溢价指数对比。"]
-        });
+        if (premiumRequestSeqRef.current === reqSeq) {
+          setPremiumCompare({
+            left: null,
+            right: null,
+            warnings: ["溢价指数只适用于合约腿；当前价差组合包含现货，已跳过溢价指数对比。"]
+          });
+        }
         return;
       }
       const [left, right] = await Promise.allSettled([
@@ -4874,6 +4887,9 @@ export function PairMonitorPage() {
           interval_minutes: intervalMinutesParam(resultIntervalSeconds(pairResult))
         })
       ]);
+      if (premiumRequestSeqRef.current !== reqSeq) {
+        return;
+      }
       const warnings: string[] = [];
       if (left.status === "rejected") {
         warnings.push(`左腿溢价指数失败：${left.reason instanceof Error ? left.reason.message : String(left.reason)}`);
@@ -4887,22 +4903,54 @@ export function PairMonitorPage() {
         warnings
       });
     } catch (exc) {
-      setPremiumError(exc instanceof Error ? exc.message : String(exc));
+      if (premiumRequestSeqRef.current === reqSeq) {
+        setPremiumError(exc instanceof Error ? exc.message : String(exc));
+      }
     } finally {
-      setPremiumLoading(false);
+      if (premiumRequestSeqRef.current === reqSeq) {
+        setPremiumLoading(false);
+      }
     }
   }, []);
 
   const refreshPremiumCompareCurrent = useCallback(async (pairResult: PairSpreadQueryResult) => {
+    const existingSnapshot = premiumCompareRef.current;
+    const expectedIntervalMinutes = intervalMinutesParam(resultIntervalSeconds(pairResult));
+    const hasAnyLoadedLeg = Boolean(existingSnapshot?.left || existingSnapshot?.right);
+    const sameLegs = Boolean(
+      existingSnapshot &&
+      hasAnyLoadedLeg &&
+      (!existingSnapshot.left || (
+        existingSnapshot.left.exchange === pairResult.leg1.exchange &&
+        existingSnapshot.left.symbol === pairResult.leg1.symbol &&
+        (existingSnapshot.left.dex ?? "") === (pairResult.leg1.dex ?? "") &&
+        existingSnapshot.left.hours === pairResult.hours &&
+        existingSnapshot.left.interval_minutes === expectedIntervalMinutes
+      )) &&
+      (!existingSnapshot.right || (
+        existingSnapshot.right.exchange === pairResult.leg2.exchange &&
+        existingSnapshot.right.symbol === pairResult.leg2.symbol &&
+        (existingSnapshot.right.dex ?? "") === (pairResult.leg2.dex ?? "") &&
+        existingSnapshot.right.hours === pairResult.hours &&
+        existingSnapshot.right.interval_minutes === expectedIntervalMinutes
+      ))
+    );
+    if (!sameLegs) {
+      await loadPremiumCompare(pairResult);
+      return;
+    }
+    const reqSeq = ++premiumRequestSeqRef.current;
     setPremiumLoading(true);
     setPremiumError("");
     try {
       if (!supportsPremiumCompare(pairResult)) {
-        setPremiumCompare((existing) => existing ?? {
-          left: null,
-          right: null,
-          warnings: ["溢价指数只适用于合约腿；当前价差组合包含现货，已跳过溢价指数对比。"]
-        });
+        if (premiumRequestSeqRef.current === reqSeq) {
+          setPremiumCompare((existing) => existing ?? {
+            left: null,
+            right: null,
+            warnings: ["溢价指数只适用于合约腿；当前价差组合包含现货，已跳过溢价指数对比。"]
+          });
+        }
         return;
       }
       const [left, right] = await Promise.allSettled([
@@ -4917,6 +4965,9 @@ export function PairMonitorPage() {
           dex: pairResult.leg2.dex ?? undefined
         })
       ]);
+      if (premiumRequestSeqRef.current !== reqSeq) {
+        return;
+      }
       setPremiumCompare((existing) => {
         if (!existing) {
           return existing;
@@ -4943,17 +4994,22 @@ export function PairMonitorPage() {
         };
       });
     } catch (exc) {
-      setPremiumError(exc instanceof Error ? exc.message : String(exc));
+      if (premiumRequestSeqRef.current === reqSeq) {
+        setPremiumError(exc instanceof Error ? exc.message : String(exc));
+      }
     } finally {
-      setPremiumLoading(false);
+      if (premiumRequestSeqRef.current === reqSeq) {
+        setPremiumLoading(false);
+      }
     }
-  }, []);
+  }, [loadPremiumCompare]);
 
   const loadDayCompare = useCallback(async (
     pairResult: PairSpreadQueryResult,
     days = dayCompareDays,
     settings = dayCompareSettings
   ) => {
+    const reqSeq = ++dayCompareRequestSeqRef.current;
     setDayCompareLoading(true);
     setDayCompareError("");
     try {
@@ -4998,6 +5054,9 @@ export function PairMonitorPage() {
           });
         })
       );
+      if (dayCompareRequestSeqRef.current !== reqSeq) {
+        return;
+      }
       const warnings: string[] = [];
       const historicalSeries = settled.flatMap((item, index): PairDayCompareSeries[] => {
         const offsetDays = offsets[index];
@@ -5026,10 +5085,14 @@ export function PairMonitorPage() {
       setDayCompareSeries(plan.useCurrentResult ? [currentSeries, ...historicalSeries] : historicalSeries);
       setDayCompareError(warnings.join("；"));
     } catch (exc) {
-      setDayCompareSeries([]);
-      setDayCompareError(exc instanceof Error ? exc.message : String(exc));
+      if (dayCompareRequestSeqRef.current === reqSeq) {
+        setDayCompareSeries([]);
+        setDayCompareError(exc instanceof Error ? exc.message : String(exc));
+      }
     } finally {
-      setDayCompareLoading(false);
+      if (dayCompareRequestSeqRef.current === reqSeq) {
+        setDayCompareLoading(false);
+      }
     }
   }, [dayCompareDays, dayCompareSettings]);
 
@@ -5053,6 +5116,7 @@ export function PairMonitorPage() {
     dayCompareDays?: number;
     dayCompareSettings?: DayCompareSettings;
   }) => {
+    const querySeq = ++activeQuerySeqRef.current;
     setLoading(true);
     setError("");
     setDiagnostic(null);
@@ -5067,6 +5131,9 @@ export function PairMonitorPage() {
         rawValues = form.getFieldsValue(true) as LegacyPairSpreadFormValues;
       }
       const values = await resolvePairHyperliquidDexes(normalizePairFormForSymbolMode(rawValues, querySymbolMode));
+      if (activeQuerySeqRef.current !== querySeq) {
+        return;
+      }
       form.setFieldsValue(values);
       const queryHours = clampHours(override?.hours ?? hours);
       const requestedIntervalSeconds = clampIntervalSeconds(
@@ -5095,8 +5162,26 @@ export function PairMonitorPage() {
         interval_seconds: queryIntervalSeconds,
         hours: queryHours
       });
-      setResult(next);
+      if (activeQuerySeqRef.current !== querySeq) {
+        return;
+      }
       const resultValues = pairFormFromResult(next);
+      const nextPairId = pairConfigId(resultValues);
+      const pairChanged = Boolean(
+        lastResultPairConfigIdRef.current && lastResultPairConfigIdRef.current !== nextPairId
+      );
+      lastResultPairConfigIdRef.current = nextPairId;
+      if (pairChanged) {
+        premiumRequestSeqRef.current += 1;
+        dayCompareRequestSeqRef.current += 1;
+        setPremiumLoading(false);
+        setDayCompareLoading(false);
+        setPremiumCompare(null);
+        setPremiumError("");
+        setDayCompareSeries([]);
+        setDayCompareError("");
+      }
+      setResult(next);
       form.setFieldsValue(resultValues);
       const actualIntervalSeconds = resultIntervalSeconds(next);
       setHours(next.hours);
@@ -5118,20 +5203,36 @@ export function PairMonitorPage() {
           ? pairIdentityMetadataFromUrlOrResult(next)
           : pairIdentityMetadataFromResult(next)
       );
+      // 主查询结果就绪后立即释放主 loading，附属溢价/日对比面板在后台并发加载。
+      setLoading(false);
+      const auxTasks: Promise<unknown>[] = [];
       if (queryShowPremiumCompare) {
-        if (override?.premiumMode === "current" && premiumCompare) {
-          await refreshPremiumCompareCurrent(next);
+        if (override?.premiumMode === "current" && premiumCompareRef.current && !pairChanged) {
+          auxTasks.push(refreshPremiumCompareCurrent(next));
         } else {
-          await loadPremiumCompare(next);
+          auxTasks.push(loadPremiumCompare(next));
         }
+      } else {
+        premiumRequestSeqRef.current += 1;
+        setPremiumLoading(false);
       }
       if (queryShowDayCompare) {
-        await loadDayCompare(next, queryDayCompareDays, queryDayCompareSettings);
+        auxTasks.push(loadDayCompare(next, queryDayCompareDays, queryDayCompareSettings));
+      } else {
+        dayCompareRequestSeqRef.current += 1;
+        setDayCompareLoading(false);
+      }
+      if (auxTasks.length > 0) {
+        void Promise.all(auxTasks);
       }
     } catch (exc) {
-      setError(exc instanceof Error ? exc.message : String(exc));
+      if (activeQuerySeqRef.current === querySeq) {
+        setError(exc instanceof Error ? exc.message : String(exc));
+      }
     } finally {
-      setLoading(false);
+      if (activeQuerySeqRef.current === querySeq) {
+        setLoading(false);
+      }
     }
   }, [
     form,
@@ -5140,7 +5241,6 @@ export function PairMonitorPage() {
     loadPremiumCompare,
     loadDayCompare,
     pairSymbolMode,
-    premiumCompare,
     refreshPremiumCompareCurrent,
     resolvePairHyperliquidDexes,
     dayCompareDays,
@@ -5369,12 +5469,12 @@ export function PairMonitorPage() {
     }
     const timer = window.setInterval(() => {
       if (isPageHidden()) return;
-      if (!loading) {
+      if (!loading && !auxBusyRef.current) {
         void runQuery({ premiumMode: "current" });
       }
     }, clampIntervalSeconds(resultIntervalSeconds(result)) * 1000);
     const offVisible = onPageVisible(() => {
-      if (!loading) {
+      if (!loading && !auxBusyRef.current) {
         void runQuery({ premiumMode: "current" });
       }
     });
@@ -6079,6 +6179,9 @@ export function PairMonitorPage() {
               setShowPremiumCompare(checked);
               if (checked && result) {
                 void loadPremiumCompare(result);
+              } else if (!checked) {
+                premiumRequestSeqRef.current += 1;
+                setPremiumLoading(false);
               }
             }}
           />
@@ -6107,6 +6210,8 @@ export function PairMonitorPage() {
                 void loadDayCompare(result, dayCompareDays, dayCompareSettings);
               }
               if (!checked) {
+                dayCompareRequestSeqRef.current += 1;
+                setDayCompareLoading(false);
                 setDayCompareSeries([]);
                 setDayCompareError("");
               }
@@ -6141,6 +6246,8 @@ export function PairMonitorPage() {
               if (showDayCompare && result && nextSettings.mode === "query") {
                 void loadDayCompare(result, dayCompareDays, nextSettings);
               } else if (nextSettings.mode === "custom") {
+                dayCompareRequestSeqRef.current += 1;
+                setDayCompareLoading(false);
                 setDayCompareSeries([]);
                 setDayCompareError("");
               }
@@ -6203,6 +6310,8 @@ export function PairMonitorPage() {
                     );
                   }
                   if (showDayCompare) {
+                    dayCompareRequestSeqRef.current += 1;
+                    setDayCompareLoading(false);
                     setDayCompareSeries([]);
                     setDayCompareError("");
                   }
@@ -6234,6 +6343,8 @@ export function PairMonitorPage() {
                     );
                   }
                   if (showDayCompare) {
+                    dayCompareRequestSeqRef.current += 1;
+                    setDayCompareLoading(false);
                     setDayCompareSeries([]);
                     setDayCompareError("");
                   }
