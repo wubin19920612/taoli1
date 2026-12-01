@@ -1,5 +1,7 @@
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from app.models.market import MarketSnapshot, MarketType
@@ -165,4 +167,184 @@ def is_opportunity_tradable(
         opportunity.sell_raw_symbol,
         opportunity.symbol,
         at,
+    )
+
+
+CN_HK_TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+# SSE's 2026 calendar and the State Council's 2027 holiday notice.
+_SSE_HOLIDAYS = frozenset({
+    date(2026, 1, 1), date(2026, 1, 2),
+    date(2026, 2, 16), date(2026, 2, 17), date(2026, 2, 18),
+    date(2026, 2, 19), date(2026, 2, 20), date(2026, 2, 23),
+    date(2026, 4, 6),
+    date(2026, 5, 1), date(2026, 5, 4), date(2026, 5, 5),
+    date(2026, 6, 19), date(2026, 9, 25),
+    date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5),
+    date(2026, 10, 6), date(2026, 10, 7),
+    date(2027, 1, 1),
+    date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9),
+    date(2027, 2, 10), date(2027, 2, 11), date(2027, 2, 12),
+    date(2027, 4, 5),
+    date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+    date(2027, 6, 9), date(2027, 9, 15),
+    date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5),
+    date(2027, 10, 6), date(2027, 10, 7),
+})
+
+# HKEX securities market circulars CT/075/25 and CT/077/26.
+_HKEX_HOLIDAYS = frozenset({
+    date(2026, 1, 1),
+    date(2026, 2, 17), date(2026, 2, 18), date(2026, 2, 19),
+    date(2026, 4, 3), date(2026, 4, 6), date(2026, 4, 7),
+    date(2026, 5, 1), date(2026, 5, 25), date(2026, 6, 19), date(2026, 7, 1),
+    date(2026, 10, 1), date(2026, 10, 19), date(2026, 12, 25),
+    date(2027, 1, 1), date(2027, 2, 8), date(2027, 2, 9),
+    date(2027, 3, 26), date(2027, 3, 29), date(2027, 4, 5),
+    date(2027, 5, 13), date(2027, 6, 9), date(2027, 7, 1),
+    date(2027, 9, 16), date(2027, 10, 1), date(2027, 10, 8), date(2027, 12, 27),
+})
+_HKEX_HALF_DAYS = frozenset({
+    date(2026, 2, 16), date(2026, 12, 24), date(2026, 12, 31),
+    date(2027, 2, 5), date(2027, 12, 24), date(2027, 12, 31),
+})
+
+_SSE_CLOSE = time(15)
+_HKEX_CLOSE = time(16, 10)
+_HKEX_HALF_DAY_CLOSE = time(12, 10)
+_CAPTURE_DURATION = timedelta(minutes=15)
+_CnHkPhase = Literal[
+    "MARKET_OPEN", "ANCHOR_CAPTURE", "OFF_HOURS_STRICT", "PRE_OPEN_SHADOW", "OPEN_EXIT"
+]
+
+
+@dataclass(frozen=True)
+class CnHkSessionWindow:
+    now_cst: datetime
+    sse_trading_day: bool
+    hkex_trading_day: bool
+    sse_open: bool
+    hkex_open: bool
+    phase: _CnHkPhase
+    anchor_date_str: str
+    anchor_target_cst: datetime
+    anchor_kline_close_utc: datetime
+    next_reopen_exit_cst: datetime
+    next_reopen_hard_deadline_cst: datetime
+
+
+def parse_date_csv(raw: str) -> frozenset[date]:
+    """Read comma-separated YYYY-MM-DD values, skipping malformed entries."""
+    dates: set[date] = set()
+    for token in raw.split(","):
+        token = token.strip()
+        try:
+            parsed = date.fromisoformat(token)
+        except ValueError:
+            continue
+        if token == parsed.isoformat():
+            dates.add(parsed)
+    return frozenset(dates)
+
+
+def _adjacent_cn_hk_trading_day(day: date, common_holidays: frozenset[date], step: int) -> date:
+    one_day = timedelta(days=step)
+    candidate = day + one_day
+    while candidate.weekday() >= 5 or candidate in common_holidays:
+        candidate += one_day
+    return candidate
+
+
+def _cn_hk_anchor_target(
+    day: date,
+    sse_holidays: frozenset[date],
+    hkex_holidays: frozenset[date],
+    hkex_half_days: frozenset[date],
+) -> datetime:
+    if day in hkex_holidays:
+        target = time(15, 15)
+    elif day not in hkex_half_days:
+        target = time(16, 15)
+    elif day in sse_holidays:
+        target = time(12, 15)
+    else:
+        target = time(15, 15)
+    return datetime.combine(day, target, CN_HK_TIMEZONE)
+
+
+def cn_hk_session_at(
+    at: datetime | None = None,
+    *,
+    sse_extra_holidays: frozenset[date] = frozenset(),
+    hkex_extra_holidays: frozenset[date] = frozenset(),
+    hkex_extra_half_days: frozenset[date] = frozenset(),
+) -> CnHkSessionWindow:
+    """Return the close-anchor phase and cash-equity sessions. Naive inputs use UTC."""
+    now_cst = _as_utc(at or datetime.now(UTC)).astimezone(CN_HK_TIMEZONE)
+    today = now_cst.date()
+    clock = now_cst.time()
+    sse_holidays = _SSE_HOLIDAYS | sse_extra_holidays
+    hkex_holidays = _HKEX_HOLIDAYS | hkex_extra_holidays
+    hkex_half_days = _HKEX_HALF_DAYS | hkex_extra_half_days
+    common_holidays = sse_holidays & hkex_holidays
+    weekday = today.weekday() < 5
+    sse_trading_day = weekday and today not in sse_holidays
+    hkex_trading_day = weekday and today not in hkex_holidays
+    trading_day = sse_trading_day or hkex_trading_day
+
+    # Cash-equity trading sessions include the opening and closing auctions.
+    sse_open = sse_trading_day and (
+        time(9, 15) <= clock < time(9, 25)
+        or time(9, 30) <= clock < time(11, 30)
+        or time(13) <= clock < _SSE_CLOSE
+    )
+    hkex_half_day = today in hkex_half_days
+    hkex_morning_close = _HKEX_HALF_DAY_CLOSE if hkex_half_day else time(12)
+    hkex_open = hkex_trading_day and (
+        time(9) <= clock < hkex_morning_close
+        or (not hkex_half_day and time(13) <= clock < _HKEX_CLOSE)
+    )
+
+    today_target = (
+        _cn_hk_anchor_target(today, sse_holidays, hkex_holidays, hkex_half_days)
+        if trading_day else None
+    )
+    phase: _CnHkPhase
+    if today_target is not None and now_cst >= today_target:
+        anchor_date = today
+        anchor_target = today_target
+        reopen_date = _adjacent_cn_hk_trading_day(today, common_holidays, 1)
+        phase = (
+            "ANCHOR_CAPTURE" if now_cst < anchor_target + _CAPTURE_DURATION
+            else "OFF_HOURS_STRICT"
+        )
+    else:
+        anchor_date = _adjacent_cn_hk_trading_day(today, common_holidays, -1)
+        anchor_target = _cn_hk_anchor_target(
+            anchor_date, sse_holidays, hkex_holidays, hkex_half_days
+        )
+        reopen_date = today if trading_day else _adjacent_cn_hk_trading_day(
+            today, common_holidays, 1
+        )
+        if not trading_day or clock < time(9):
+            phase = "OFF_HOURS_STRICT"
+        elif clock < time(9, 25):
+            phase = "PRE_OPEN_SHADOW"
+        elif time(9, 45) <= clock < time(10):
+            phase = "OPEN_EXIT"
+        else:
+            phase = "MARKET_OPEN"
+
+    return CnHkSessionWindow(
+        now_cst=now_cst,
+        sse_trading_day=sse_trading_day,
+        hkex_trading_day=hkex_trading_day,
+        sse_open=sse_open,
+        hkex_open=hkex_open,
+        phase=phase,
+        anchor_date_str=anchor_date.isoformat(),
+        anchor_target_cst=anchor_target,
+        anchor_kline_close_utc=anchor_target.astimezone(UTC),
+        next_reopen_exit_cst=datetime.combine(reopen_date, time(9, 45), CN_HK_TIMEZONE),
+        next_reopen_hard_deadline_cst=datetime.combine(reopen_date, time(10), CN_HK_TIMEZONE),
     )

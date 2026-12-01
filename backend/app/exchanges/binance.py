@@ -102,6 +102,11 @@ class BinanceAdapter(ExchangeAdapter):
         else:
             url = f"{self.futures_base_url}/fapi/v1/depth?symbol={raw}&limit={limit}"
         payload = await self.get_json(url)
+        ex_ts = (
+            parse_datetime_ms(payload.get("T") or payload.get("E"))
+            if isinstance(payload, dict)
+            else None
+        )
         return order_book_snapshot(
             exchange=self.name,
             market_type=market_type,
@@ -109,6 +114,7 @@ class BinanceAdapter(ExchangeAdapter):
             raw_symbol=raw,
             bids=payload.get("bids", []) if isinstance(payload, dict) else [],
             asks=payload.get("asks", []) if isinstance(payload, dict) else [],
+            timestamp=ex_ts,
         )
 
     async def _fetch_funding_intervals(self) -> dict[str, int]:
@@ -138,6 +144,7 @@ class BinanceAdapter(ExchangeAdapter):
             if not bid or not ask:
                 continue
             symbol, base, quote = normalize_usdt_symbol(raw_symbol)
+            book_ts = parse_datetime_ms(item.get("time"))
             rows.append(
                 MarketSnapshot(
                     symbol=symbol,
@@ -150,6 +157,8 @@ class BinanceAdapter(ExchangeAdapter):
                     bid_size=bid_size,
                     ask_size=ask_size,
                     timestamp=now,
+                    book_timestamp=book_ts,
+                    quote_time_source="upstream" if book_ts is not None else "received",
                     raw_symbol=raw_symbol,
                     data_source="Binance public bookTicker",
                 )

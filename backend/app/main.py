@@ -77,6 +77,7 @@ from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
 from app.exchanges.gate import GateAdapter
 from app.services.gate_bbo_runtime import GateBboRuntime
 from app.services.astro_card_attempts import AstroCardAttemptRepository
+from app.db.ah_close_anchor_repo import AhCloseAnchorRepository
 from app.db.market_identity_repository import MarketIdentityRepository
 from app.services.market_validation_review import AlertFilterChanged, MarketValidationService
 from app.services.market_identity_catalog import OfficialMarketIdentityCatalog
@@ -154,6 +155,8 @@ from app.services.pair_spread_presets import PairSpreadPresetRepository
 from app.services.pair_spread_query import PAIR_SPREAD_TIMEOUT, PairSpreadQueryService
 from app.services.phone_price_alerts import PhonePriceAlertEngine, build_phone_price_alert_message
 from app.services.premium_index_query import PremiumIndexQueryService
+from app.services.ah_close_anchor import AhCloseAnchorMonitor
+from app.services.market_sessions import parse_date_csv
 from app.services.multi_exchange_premium import MultiExchangePremiumMonitor
 from app.services.risk_labels import effective_open_edge_pct, known_volume_24h_usdt
 from app.services.snapshot_store import SnapshotStore
@@ -1476,6 +1479,7 @@ def create_app(
             )
         collector: MarketCollector | None = None
         announcement_provider = None
+        ah_anchor_db = None
         if start_collector:
             _start_background_task(
                 supervisor,
@@ -1600,6 +1604,35 @@ def create_app(
                 supervisor, lambda: app.state.multi_exchange_premium_monitor.run_loop(stop_event),
                 name="multi-exchange-premium-loop",
             )
+            if app_settings.ah_close_anchor_enabled:
+                try:
+                    ah_anchor_db = await connect_database(
+                        business_path, cache_size_kib=512, uri=in_memory
+                    )
+                    ah_anchor_repo = AhCloseAnchorRepository(ah_anchor_db)
+                    app.state.ah_close_anchor_monitor = AhCloseAnchorMonitor(
+                        ah_anchor_repo,
+                        store,
+                        {adapter.name: adapter for adapter in exchange_adapters},
+                        notifier=app.state.feishu_notifier,
+                        notify_enabled=app_settings.ah_close_anchor_notify_enabled,
+                        feishu_live_send_enabled=app_settings.feishu_live_send_enabled,
+                        poll_interval_seconds=app_settings.ah_close_anchor_poll_seconds,
+                        sse_extra_holidays=parse_date_csv(app_settings.ah_close_anchor_sse_extra_holidays),
+                        hkex_extra_holidays=parse_date_csv(app_settings.ah_close_anchor_hkex_extra_holidays),
+                        hkex_extra_half_days=parse_date_csv(app_settings.ah_close_anchor_hkex_extra_half_days),
+                    )
+                    _start_background_task(
+                        supervisor,
+                        lambda: app.state.ah_close_anchor_monitor.run(stop_event),
+                        name="ah-close-anchor",
+                    )
+                except Exception:  # noqa: BLE001 - 可选监控初始化失败绝不能阻断主服务启动
+                    logger.exception("Failed to initialize ah-close-anchor monitor; continuing without it")
+                    if ah_anchor_db is not None and ah_anchor_db is not db:
+                        await ah_anchor_db.close()
+                    ah_anchor_db = None
+                    app.state.ah_close_anchor_monitor = None
             announcement_monitor = AnnouncementMonitor(
                 app.state.announcement_repo,
                 alert_sender=text_alert_sender,
@@ -1714,6 +1747,8 @@ def create_app(
                     await preset_db.close()
                 if attempts_db is not db:
                     await attempts_db.close()
+                if ah_anchor_db is not None and ah_anchor_db is not db:
+                    await ah_anchor_db.close()
                 await price_watch_db.close()
                 if mobile_db is not db:
                     await mobile_db.close()
@@ -1742,6 +1777,7 @@ def create_app(
     app.state.trade_availability_watch_repo = None
     app.state.trade_availability_monitor = None
     app.state.trade_availability_service = None
+    app.state.ah_close_anchor_monitor = None
     app.state.account_position_service = None
     app.state.account_connection_service = None
     app.state.alert_engine = AlertEngine()

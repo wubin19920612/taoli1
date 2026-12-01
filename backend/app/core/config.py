@@ -123,6 +123,12 @@ class Settings:
     shadow_slippage_bps: str = '{"gt50k":2,"5k-50k":5,"500-5k":15,"lt500":30,"unknown":30}'
     native_route_exchanges: str = "hyperliquid,lighter,bitget"
     crossex_catalog_refresh_seconds: int = 1800
+    ah_close_anchor_enabled: bool = False
+    ah_close_anchor_notify_enabled: bool = False
+    ah_close_anchor_poll_seconds: float = 15.0
+    ah_close_anchor_sse_extra_holidays: str = ""
+    ah_close_anchor_hkex_extra_holidays: str = ""
+    ah_close_anchor_hkex_extra_half_days: str = ""
 
     dashboard_totp_secret: str = ""
     dashboard_api_token: str = ""
@@ -201,6 +207,8 @@ class Settings:
         timeout = self.collector_risk_settings_timeout_seconds
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("collector_risk_settings_timeout_seconds must be finite and positive")
+        if not math.isfinite(self.ah_close_anchor_poll_seconds) or self.ah_close_anchor_poll_seconds < 5.0:
+            raise ValueError("ah_close_anchor_poll_seconds must be finite and >= 5.0")
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -411,4 +419,10 @@ def get_settings() -> Settings:
         shadow_slippage_bps=os.getenv("SHADOW_SLIPPAGE_BPS", Settings.shadow_slippage_bps),
         native_route_exchanges=os.getenv("NATIVE_ROUTE_EXCHANGES", "hyperliquid,lighter,bitget"),
         crossex_catalog_refresh_seconds=int(os.getenv("CROSSEX_CATALOG_REFRESH_SECONDS", "1800")),
+        ah_close_anchor_enabled=bool_env("AH_CLOSE_ANCHOR_ENABLED", False),
+        ah_close_anchor_notify_enabled=bool_env("AH_CLOSE_ANCHOR_NOTIFY_ENABLED", False),
+        ah_close_anchor_poll_seconds=float(os.getenv("AH_CLOSE_ANCHOR_POLL_SECONDS", "15")),
+        ah_close_anchor_sse_extra_holidays=os.getenv("AH_CLOSE_ANCHOR_SSE_EXTRA_HOLIDAYS", "").strip(),
+        ah_close_anchor_hkex_extra_holidays=os.getenv("AH_CLOSE_ANCHOR_HKEX_EXTRA_HOLIDAYS", "").strip(),
+        ah_close_anchor_hkex_extra_half_days=os.getenv("AH_CLOSE_ANCHOR_HKEX_EXTRA_HALF_DAYS", "").strip(),
     )

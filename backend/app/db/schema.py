@@ -773,6 +773,62 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_trade_availability_watch_updated
           ON trade_availability_watchlist(updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS ah_close_anchor_state (
+          pair_id TEXT PRIMARY KEY,
+          anchor_date TEXT,
+          anchor_target_at TEXT,
+          anchor_captured_at TEXT,
+          anchor_spread_pct REAL,
+          anchor_leg_a_mid REAL,
+          anchor_leg_b_mid REAL,
+          anchor_source TEXT,
+          state TEXT NOT NULL DEFAULT 'IDLE',
+          episode_id TEXT,
+          episode_anchor_date TEXT,
+          episode_anchor_spread_pct REAL,
+          episode_anchor_source TEXT,
+          signal_dir INTEGER,
+          entry_diff_pct REAL,
+          entry_spread_pct REAL,
+          entry_leg_a_mid REAL,
+          entry_leg_b_mid REAL,
+          entry_leg_a_vwap REAL,
+          entry_leg_b_vwap REAL,
+          entry_sim_qty_a REAL,
+          entry_sim_qty_b REAL,
+          entry_opened_at TEXT,
+          exit_deadline_at TEXT,
+          hard_deadline_at TEXT,
+          escalated INTEGER NOT NULL DEFAULT 0,
+          cooldown_until TEXT,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ah_close_anchor_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_key TEXT NOT NULL UNIQUE,
+          pair_id TEXT NOT NULL,
+          episode_id TEXT,
+          event_type TEXT NOT NULL,
+          direction INTEGER,
+          diff_pct REAL,
+          spread_pct REAL,
+          anchor_spread_pct REAL,
+          anchor_source TEXT,
+          payload_json TEXT NOT NULL,
+          notify_required INTEGER NOT NULL DEFAULT 0,
+          delivery_status TEXT NOT NULL DEFAULT 'skipped',
+          delivery_attempts INTEGER NOT NULL DEFAULT 0,
+          delivery_error TEXT,
+          created_at TEXT NOT NULL,
+          delivered_at TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_ah_close_anchor_events_pair_time
+          ON ah_close_anchor_events(pair_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ah_close_anchor_events_delivery
+          ON ah_close_anchor_events(delivery_status, created_at ASC);
         """
     )
     await _ensure_opportunity_history_columns(db)

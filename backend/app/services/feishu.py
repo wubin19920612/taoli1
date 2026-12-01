@@ -184,7 +184,15 @@ class FeishuNotifier:
         kind = "big_spread" if getattr(rule, "id", None) == BIG_SPREAD_RULE_ID else "spread"
         self._schedule_record(payload["content"]["text"], kind=kind, symbol=opportunity.symbol)
 
-    async def send_text(self, text: str, *, record_mobile: bool = True) -> None:
+    async def send_text(
+        self,
+        text: str,
+        *,
+        record_mobile: bool = True,
+        kind: str | None = None,
+        symbol: str | None = None,
+        level: str = "normal",
+    ) -> None:
         if not self.config.webhook_url:
             raise RuntimeError("Feishu webhook is not configured")
         payload: dict = {
@@ -200,7 +208,7 @@ class FeishuNotifier:
         response = await self._post(self.config.webhook_url, "webhook send text", json=payload)
         self._checked_webhook_payload(response, "send text")
         if record_mobile:
-            self._schedule_record(text)
+            self._schedule_record(text, kind=kind, symbol=symbol, level=level)
 
     async def send_phone_urgent_text(self, text: str) -> None:
         user_ids = self.config.phone_user_ids or []
