@@ -123,3 +123,20 @@ def test_lighter_spread_is_visible_with_gc_route() -> None:
     assert comparison.executable_spread_pct > 0
     assert comparison.astro_supported is True
     assert comparison.astro_blocker is None
+
+
+def test_build_instrument_spreads_deduplicates_two_leg_validation_reasons() -> None:
+    now = datetime(2026, 9, 13, tzinfo=UTC)
+    gate = market("gate", MarketType.FUTURE, bid=99, ask=100).model_copy(
+        update={"identity_checked": True, "quote_kind": "reference"}
+    )
+    bybit = market("bybit", MarketType.FUTURE, bid=102, ask=103).model_copy(
+        update={"identity_checked": True}
+    )
+
+    [comparison] = build_instrument_spreads([gate, bybit], now=now)
+
+    assert comparison.astro_supported is False
+    assert comparison.reference_only is True
+    assert len(comparison.validation_reasons) == len(set(comparison.validation_reasons))
+    assert comparison.astro_blocker == "；".join(comparison.validation_reasons)

@@ -135,17 +135,19 @@ def build_instrument_spreads(
             buy_market,
             sell_market,
         )
+        blocker_messages: list[str] = []
         if buy_market.identity_checked or sell_market.identity_checked:
             validation = validate_pair(buy_market, sell_market, now=current, stale_after_seconds=stale_after_seconds)
+            blocker_messages = list(dict.fromkeys(issue.message for issue in validation.blockers))
             mandatory = set(validation.reason_codes) - {"ASSET_IDENTITY_UNVERIFIED", "UNIT_UNVERIFIED"}
             if not validation.capabilities.manual_card and (buy_market.identity_enforced or sell_market.identity_enforced or mandatory):
                 astro_supported = False
-                astro_blocker = "；".join(issue.message for issue in validation.blockers)
+                astro_blocker = "；".join(blocker_messages)
         comparisons.append(
             InstrumentSpreadComparison(
                 id=_comparison_id(buy_market, sell_market),
                 reference_only=buy_market.quote_kind != "book" or sell_market.quote_kind != "book",
-                validation_reasons=[issue.message for issue in validation.blockers] if (buy_market.identity_checked or sell_market.identity_checked) and not astro_supported else [],
+                validation_reasons=blocker_messages if not astro_supported else [],
                 buy_exchange=buy_market.exchange,
                 buy_market_type=buy_market.market_type,
                 buy_raw_symbol=buy_market.raw_symbol,
