@@ -6,12 +6,13 @@ import sys
 import time
 import threading
 import uuid
+from copy import deepcopy
 from functools import lru_cache
 from itertools import chain
 from decimal import ROUND_FLOOR, ROUND_CEILING
 from pathlib import Path
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day
-from .accounts import (BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
+from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
                        record_leverage_outcome)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, limit_price, send_review
 from .execution import Executor, NONTERMINAL
@@ -23,7 +24,7 @@ from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_m
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import Settings, risk_settings
 from .sizing import size_plan
-from .market import value_open_interests
+from .market import MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
 from .open_interest import check_gate_send_oi, oi_urls, record_oi_failure
 from .universe import Universe, check_mapping_ratio, validate_resolved_market
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
@@ -174,6 +175,9 @@ class Engine:
         # account/alert/stop state uses the SAME Store RLock, never an AB/BA pair.
         self._alert_lock=self._lifecycle_lock=store.lock
         self._coordinator_lock=threading.RLock()
+        self._review_cache_lock = threading.Lock()
+        self._funding_review_cache = {}
+        self._oi_payload_cache = {}
         self._account_fresh_streak=self._liability_clear_streak=0
         self._account_fresh_at=None
         self._equity_admin_active=False
@@ -390,7 +394,176 @@ class Engine:
         except Exception:
             return [None,None]
 
-    def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None):
+    def _review_cache_enabled(self):
+        methods = {'funding', 'open_interest_payloads', 'opening_books', 'books', 'batch', 'turnovers', 'cached_turnovers'}
+        return isinstance(self.market, MarketData) and methods.isdisjoint(vars(self.market))
+
+    @staticmethod
+    def _funding_cacheable(row, now):
+        try:
+            return (isinstance(row, dict) and row.get('history_ok') is True
+                    and row.get('captured_at') is not None and 0 <= now - float(row['captured_at']) < 180
+                    and row.get('next') is not None and dec(row['next']) - dec(now) >= 1860)
+        except (ValueError, TypeError, ArithmeticError):
+            return False
+
+    def _cached_or_fetch_funding(self, instruments):
+        if not self._review_cache_enabled():
+            return self.market.funding(instruments)
+        rows = []
+        missing = []
+        with self._review_cache_lock:
+            now = self.clock()
+            for idx, inst in enumerate(instruments):
+                row = self._funding_review_cache.get(inst.market.key)
+                if not self._funding_cacheable(row, now):
+                    missing.append((idx, inst))
+                    row = None
+                rows.append(row)
+        if missing:
+            missing_indices = {idx for idx, _ in missing}
+            fetched = self.market.funding([inst for _, inst in missing])
+            if (not isinstance(fetched, (list, tuple)) or len(fetched) != len(missing)
+                    or any(not isinstance(row, dict) or not row for row in fetched)):
+                raise ValueError('funding_unavailable')
+            expired_cached = []
+            with self._review_cache_lock:
+                now = self.clock()
+                for (idx, inst), row in zip(missing, fetched):
+                    rows[idx] = row
+                    if self._funding_cacheable(row, now):
+                        self._funding_review_cache[inst.market.key] = deepcopy(row)
+                    else:
+                        self._funding_review_cache.pop(inst.market.key, None)
+                for idx, inst in enumerate(instruments):
+                    if idx not in missing_indices and not self._funding_cacheable(rows[idx], now):
+                        self._funding_review_cache.pop(inst.market.key, None)
+                        expired_cached.append((idx, inst))
+            if expired_cached:
+                refetched = self.market.funding([inst for _, inst in expired_cached])
+                if (not isinstance(refetched, (list, tuple)) or len(refetched) != len(expired_cached)
+                        or any(not isinstance(row, dict) or not row for row in refetched)):
+                    raise ValueError('funding_unavailable')
+                with self._review_cache_lock:
+                    now = self.clock()
+                    for (idx, inst), row in zip(expired_cached, refetched):
+                        rows[idx] = row
+                        if self._funding_cacheable(row, now):
+                            self._funding_review_cache[inst.market.key] = deepcopy(row)
+        return deepcopy(rows)
+
+    def _cached_oi_raw(self, inst, now):
+        """在缓存锁内校验接收时间和交易所原始时间戳。"""
+        entry = self._oi_payload_cache.get(inst.market.key)
+        if entry is not None and 0 <= now - entry['at'] < 120:
+            try:
+                _parse_instrument_oi(inst, entry['raw'], None, now)
+            except OI_DATA_ERRORS:
+                return None
+            return entry['raw']
+        return None
+
+    def _has_cold_review_dependency(self, instruments):
+        with self._review_cache_lock:
+            now = self.clock()
+            return any(not self._funding_cacheable(self._funding_review_cache.get(i.market.key), now)
+                       or (oi_urls(i.market) and self._cached_oi_raw(i, now) is None)
+                       for i in instruments)
+
+    def _cached_or_fetch_oi_payloads(self, instruments, *, failures=None):
+        if not self._review_cache_enabled():
+            return self.market.open_interest_payloads(instruments, failures=failures)
+        rows = [[] for _ in instruments]
+        missing = []
+        with self._review_cache_lock:
+            now = self.clock()
+            for idx, inst in enumerate(instruments):
+                if not oi_urls(inst.market):
+                    continue
+                raw = self._cached_oi_raw(inst, now)
+                if raw is None:
+                    self._oi_payload_cache.pop(inst.market.key, None)
+                    missing.append((idx, inst))
+                else:
+                    rows[idx] = deepcopy(raw)
+        if not missing:
+            return rows
+        missing_indices = {idx for idx, _ in missing}
+        sub_failures = [] if failures is not None else None
+        fetched = self.market.open_interest_payloads([inst for _, inst in missing], failures=sub_failures)
+        if sub_failures:
+            failures.extend(dict(row, leg=missing[row['leg']][0]) for row in sub_failures)
+        for (idx, inst), raw in zip(missing, fetched):
+            rows[idx] = raw
+            if not isinstance(raw, list) or not raw:
+                continue
+            now = self.clock()
+            try:
+                _parse_instrument_oi(inst, raw, None, now)
+            except OI_DATA_ERRORS:
+                continue
+            with self._review_cache_lock:
+                self._oi_payload_cache[inst.market.key] = {'at': now, 'raw': deepcopy(raw)}
+        expired_cached = []
+        now_after = self.clock()
+        for idx, inst in enumerate(instruments):
+            if idx not in missing_indices and oi_urls(inst.market):
+                try:
+                    _parse_instrument_oi(inst, rows[idx], None, now_after)
+                except OI_DATA_ERRORS:
+                    with self._review_cache_lock:
+                        self._oi_payload_cache.pop(inst.market.key, None)
+                    rows[idx] = []
+                    expired_cached.append((idx, inst))
+        if expired_cached:
+            retry_failures = [] if failures is not None else None
+            refetched = self.market.open_interest_payloads([inst for _, inst in expired_cached], failures=retry_failures)
+            if retry_failures:
+                failures.extend(dict(row, leg=expired_cached[row['leg']][0]) for row in retry_failures)
+                failures.sort(key=lambda item: item['leg'])
+            for (idx, inst), raw in zip(expired_cached, refetched):
+                rows[idx] = raw
+                if isinstance(raw, list) and raw:
+                    now = self.clock()
+                    try:
+                        _parse_instrument_oi(inst, raw, None, now)
+                    except OI_DATA_ERRORS:
+                        continue
+                    with self._review_cache_lock:
+                        self._oi_payload_cache[inst.market.key] = {'at': now, 'raw': deepcopy(raw)}
+        return rows
+
+    def _prefetch_review_books(self, instruments, fees, baseline, values, limits):
+        timings = []
+        started = self.clock()
+        books = self.fetch_opening_books(instruments, timings=timings)
+        fetched = self.clock()
+        attempt = (books, timings, started, fetched)
+        try:
+            limits.books(books, self.clock())
+        except AdmissionError as error:
+            if error.reason in ('book_stale', 'book_skew'):
+                return attempt
+            raise
+        check_mapping_ratio([i.common() for i in instruments], books)
+        self.universe.check_identity_prices(instruments, books)
+        # 开仓通道已将两腿归一到共同单位。最优档给出任意可成交数量的毛价差上界。
+        asks = [dec(p) for p, q in books[0].asks if dec(q) > 0]
+        bids = [dec(p) for p, q in books[1].bids if dec(q) > 0]
+        if not asks or not bids:
+            raise AdmissionError('review_rejected')
+        min_ask, max_bid = min(asks), max(bids)
+        if min_ask <= 0:
+            raise AdmissionError('review_rejected')
+        # 预留 1e-9 bps 吸收 walk() 乘除的 28 位 Decimal 末位舍入，杜绝临界值假阴性。
+        top_excess = (max_bid / min_ask - 1) * 10000 - dec(baseline['baseline_bps']) + dec('1e-9')
+        fee_bps = 2 * sum(map(dec, fees)) * 10000
+        if (top_excess - fee_bps < dec(values['min_excess_bps'])
+                or top_excess / 2 - fee_bps < dec(values.get('min_target_net_bps', 5))):
+            raise AdmissionError('review_rejected')
+        return attempt
+
+    def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None):
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -398,7 +571,7 @@ class Engine:
         routed_legs=[n for n,i in enumerate(instruments) if oi_urls(i.market)]
         failures=[]
         try:
-            payloads=self.market.open_interest_payloads(instruments,failures=failures)
+            payloads=self._cached_or_fetch_oi_payloads(instruments,failures=failures)
         except Exception:
             raise oi_missing_error(instruments,routed_legs,'payload','request_failed',failures) from None
         payload_count=len(payloads or ())
@@ -407,10 +580,13 @@ class Engine:
             raise oi_missing_error(instruments,missing,'payload','request_failed',failures,unmatched=routed_legs)
         first_book_timing=None
         for attempt in range(BOOK_RETRIES+1):
-            started=self.clock()
-            timings=[]
-            books=self.fetch_opening_books(instruments,timings=timings)
-            fetched=self.clock()
+            if attempt == 0 and prefetched_book_attempt is not None:
+                books, timings, started, fetched = prefetched_book_attempt
+            else:
+                started=self.clock()
+                timings=[]
+                books=self.fetch_opening_books(instruments,timings=timings)
+                fetched=self.clock()
             checkpoint='after_fetch'
             try:
                 limits.books(books,self.clock())
@@ -1255,7 +1431,11 @@ class Engine:
                 self.accounts.fees(instruments)
                 fees=self.fees_for(instruments)
             try:
-                self.accounts.check_instruments(instruments)
+                if (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
+                        and 'check_instruments' not in vars(self.accounts)):
+                    self.accounts.check_instruments(instruments, use_cached_settings=True)
+                else:
+                    self.accounts.check_instruments(instruments)
             except LeverageMismatch as mismatch:
                 # 纯影子模式（engine 与 executor 均非实盘）不向交易所发改杠杆写请求，保留真实费率与全仓模式校验继续影子复核
                 if self.live or self.executor.live:
@@ -1266,8 +1446,12 @@ class Engine:
                 record_leverage_outcome(self.store, error, exchange='bitget', symbol=error.symbol,
                                         step='check_instruments', outcome=outcome)
                 raise AdmissionError(outcome) from None
+            review_options = {}
+            if self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
+                review_options['prefetched_book_attempt'] = self._prefetch_review_books(
+                    instruments, fees, baseline, values, opening_limits)
             try:
-                funding=self.market.funding(instruments)
+                funding=self._cached_or_fetch_funding(instruments)
                 if (not isinstance(funding,(list,tuple)) or len(funding)!=2
                         or any(not isinstance(row,dict) or not row for row in funding)):
                     raise ValueError('funding_unavailable')
@@ -1275,7 +1459,7 @@ class Engine:
                 raise AdmissionError('funding_unavailable') from None
             opening_limits.funding(funding)
             turnovers=self.check_volumes(instruments,values)
-            books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config)
+            books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
             if not self.can_open():
                 if self._reconcile_if_refresh_pending() and self.can_open():
                     self.check_new_risk(values)

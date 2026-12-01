@@ -2,6 +2,7 @@
 import re
 import threading
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from tools.fill_sim.core import dec
 from .background import exception_details
@@ -400,6 +401,8 @@ class Accounts:
         self.leverages={}
         self._leverage_lock = threading.Lock()
         self.bitget_symbol_configs = {}
+        self._bitget_settings_lock = threading.Lock()
+        self._bitget_settings_cache = None
 
     @property
     def fees_by_market(self):
@@ -564,15 +567,34 @@ class Accounts:
                 raise failure from None
         return dict(result,complete=True)
 
-    def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False):
+    def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False):
         self.bitget_symbol_configs.pop(symbol, None)
+        cached = None
+        if use_cached_settings and deadline is None and 'settings' not in getattr(self.bitget, '__dict__', {}):
+            with self._bitget_settings_lock:
+                entry = self._bitget_settings_cache
+                if entry is not None and 0 <= self.clock() - entry[0] < 60:
+                    cached = entry
         try:
-            data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
+            if cached is not None:
+                data = deepcopy(cached[1])
+            else:
+                data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
         except Exception:
+            with self._bitget_settings_lock:
+                self._bitget_settings_cache = None
             raise BitgetLeverageSkipped(symbol, 'settings_read_failed') from None
-        leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
-        if deadline is not None:
-            deadline()
+        try:
+            leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
+            if deadline is not None:
+                deadline()
+            elif cached is None:
+                with self._bitget_settings_lock:
+                    self._bitget_settings_cache = (self.clock(), deepcopy(data))
+        except Exception:
+            with self._bitget_settings_lock:
+                self._bitget_settings_cache = None
+            raise
         if leverage is not None:
             self.bitget_symbol_configs[symbol] = dict(marginMode='crossed', leverage=str(leverage))
         return leverage
@@ -600,13 +622,13 @@ class Accounts:
         finally:
             self._leverage_lock.release()
 
-    def check_instruments(self,instruments):
+    def check_instruments(self,instruments,*,use_cached_settings=False):
         mismatches = []
         for i in instruments:
             if i.market.key not in self.fees_by_market:
                 raise ValueError('actual_fee_missing')
             if i.market.exchange=='bitget':
-                leverage = self._bitget_leverage(i.symbol, allow_missing=True)
+                leverage = self._bitget_leverage(i.symbol, allow_missing=True, use_cached_settings=use_cached_settings)
                 if not self.risk_confirmed:
                     raise ValueError('bitget_risk_units_unconfirmed')
                 exchange = 'bitget'
