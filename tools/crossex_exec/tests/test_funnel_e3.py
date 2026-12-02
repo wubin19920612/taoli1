@@ -187,7 +187,7 @@ class FunnelE3EngineTests(unittest.TestCase):
         # 提高 min_target_net_bps 超出半收敛净利时拒绝开仓
         Settings(self.store).update({'min_target_net_bps': 120}, source='admin_api')
         self.assertIsNone(self.engine.ingest(self.trigger('target-net-high')))
-        self.assertEqual(self.skips()[-1]['reason'], 'review_failed_closed')
+        self.assertEqual(self.skips()[-1]['reason'], 'review_rejected')
 
         # refresh_reference 遇到异常时不清空现有有效 fee_snapshots
         existing = dict(self.accounts.fee_snapshots)

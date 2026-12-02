@@ -11,10 +11,10 @@ from functools import lru_cache
 from itertools import chain
 from decimal import ROUND_FLOOR, ROUND_CEILING
 from pathlib import Path
-from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day
+from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
                        record_leverage_outcome)
-from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, limit_price, send_review
+from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, limit_price, send_review, _review_funding_cost
 from .execution import Executor, NONTERMINAL
 from .limits import HardLimits, DEFAULT_VAR
 from .background import SnapshotCache, PeriodicWorker, account_failure_details, exception_details
@@ -36,6 +36,7 @@ from .flatness import flat_projection, FINAL_FLAT_LOCKS
 from .external_fx import NATIVE_USD, require_fresh_fx
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
 from .program_risk import require_program_proof, program_notionals
+from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
 
 
 ACCOUNT_RECOVERY_SNAPSHOTS = 3
@@ -134,17 +135,22 @@ def bounded_oi_failures(failures):
     return rows
 
 
-def _call_size_plan(common, books, interests, values, available, now, hard_leg_usd):
-    target = size_plan.side_effect if callable(getattr(size_plan, 'side_effect', None)) else size_plan
+def _supported_options(func, **options):
+    target = func.side_effect if callable(getattr(func, 'side_effect', None)) else func
     try:
         params = inspect.signature(target).parameters
-        accepts_kw = ('hard_leg_usd' in params
-                      or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
     except (TypeError, ValueError):
-        accepts_kw = False
-    if accepts_kw:
-        return size_plan(common, books, interests, values, available, now, hard_leg_usd=hard_leg_usd)
-    return size_plan(common, books, interests, values, available, now)
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return options
+    return {k: v for k, v in options.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY}
+
+
+def _call_size_plan(common, books, interests, values, available, now, hard_leg_usd, *, edge_check=None):
+    options = {'hard_leg_usd': hard_leg_usd}
+    if edge_check is not None:
+        options['edge_check'] = edge_check
+    return size_plan(common, books, interests, values, available, now, **_supported_options(size_plan, **options))
 
 
 def _refresh_account_fees(accounts, instruments):
@@ -165,6 +171,10 @@ class Engine:
         self.risk='STOP'
         self.last_reconcile=0
         self.last_ingest_yielded=False
+        self._watch = {}
+        self._watch_recent_until: dict[tuple[str, str], float] = {}
+        self._stop_epoch = 0
+        self._last_stop_mtime_ns = None
         self.snapshot=None
         self.last_accounting_retry=0
         self.alert_sink=alert_sink
@@ -269,8 +279,10 @@ class Engine:
                 return self._check_pair(intents)
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
-                if reason in SKIP_REASONS:
-                    pair=self.store.get_pair(intents[0]['pair_id']) or {}
+                if reason == 'opening_pair_missing':
+                    raise
+                pair=self.store.get_pair(intents[0]['pair_id']) or {}
+                if reason in SKIP_REASONS or 'watch_pause_epoch' in pair:
                     self.store.skip(pair.get('trigger_id','pair:'+str(pair.get('id'))),reason,
                                     stage='send',pair_id=pair.get('id'),**getattr(error,'gate_oi_details',{}))
                 raise
@@ -286,16 +298,25 @@ class Engine:
         config=pair.get('config_at_open')
         limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
         self.check_send_config(pair,instruments)
+        self._check_watch_epoch(pair)
         if config:
-            self.check_volumes(instruments,config['values'])
+            if 'watch_pause_epoch' in pair:
+                self.check_cached_volumes(instruments,config['values'])
+            else:
+                self.check_volumes(instruments,config['values'])
         venues=tuple(i.market.exchange for i in instruments)
         for attempt in range(BOOK_RETRIES+1):
             try:
                 state=self.baseline.require(pair['base'],*venues)
                 limits.flat(state)
+                skew=limits.books(pair['last_books'],self.clock(),send=True)
+                if config:
+                    books = [Book(**book) for book in pair['last_books']]
+                    effective, _, _ = self._top_pricing(instruments, books, state, config['values'], limits, self.clock())
+                    if effective > dec(pair['baseline_at_open']):
+                        pair['baseline_at_open'] = str(effective)
                 limits.flat(dict(state,baseline_bps=pair['baseline_at_open']))
                 fees=self.fees_for(instruments)
-                skew=limits.books(pair['last_books'],self.clock(),send=True)
                 limits.funding(pair['funding'])
                 self.check_send_size(pair,orders,instruments)
                 pricing=send_review(pair,orders,fees,self.clock())
@@ -303,7 +324,7 @@ class Engine:
                                                       pricing['excess_bps'],self.clock())
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
                             excess_at_open=pricing['excess_bps'])
-                pair['fill'].update(pricing)
+                pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
                 pair['last_good']=[b['received_at'] for b in pair['last_books']]
                 self.store.pair(pair)
                 # A retry may spend time waiting on the public limiter. Recheck
@@ -313,10 +334,12 @@ class Engine:
                 limits.books(pair['last_books'],self.clock(),send=True)
                 if config and self.settings.read()!=config:
                     raise ValueError('config_version_changed')
+                self._check_watch_epoch(pair)
                 return
             except AdmissionError as error:
                 if error.reason in ('book_skew','book_stale') and attempt<BOOK_RETRIES:
-                    pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments)]
+                    options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
+                    pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
                     continue
                 self.store.skip(pair.get('trigger_id','pair:'+pair['id']),error.reason,
                                 stage='send',pair_id=pair['id'])
@@ -342,12 +365,22 @@ class Engine:
                 limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
                 # Last check: all preceding reads/commits consume this budget.
                 # Success performs no further I/O before releasing BOTH senders.
+                self._check_watch_epoch(pair)
                 now=self.clock()
+                if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
+                    raise ValueError('open_gate_changed')
                 limits.books(pair['last_books'],now,send=True)
                 if config:
                     check_gate_send_oi(instruments,pair['open_interests'],now,'release',bounded_oi_failures)
+                    send_review(pair, sorted(intents, key=lambda order: order['leg']),
+                                self.fees_for(instruments, now), now)
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
+                if 'watch_pause_epoch' in pair:
+                    # Both orders still carry the write-ahead SENT state. Keep
+                    # the gate decision until the executor journals both UNSENTs.
+                    pair['release_rejection'] = reason
+                    self.store.pair(pair)
                 if reason in SKIP_REASONS:
                     self.store.skip(pair.get('trigger_id','pair:'+pair['id']),reason,
                                     stage='release',pair_id=pair['id'],**getattr(error,'gate_oi_details',{}))
@@ -385,11 +418,17 @@ class Engine:
         if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
             raise ValueError('send_size_changed')
 
-    def fetch_opening_books(self,instruments,*,timings=None):
+    def fetch_opening_books(self,instruments,*,timings=None,timeout_seconds=None):
         # Both legs are refreshed together under the shared public limiter.
         try:
             fetch=getattr(self.market,'opening_books',None)
-            books=fetch(instruments,timings=timings) if fetch else self.market.books(instruments)
+            if fetch:
+                options = {'timings': timings}
+                if timeout_seconds is not None:
+                    options['deadline'] = time.monotonic() + float(timeout_seconds)
+                books = fetch(instruments, **_supported_options(fetch, **options))
+            else:
+                books = self.market.books(instruments)
             return [i.common_book(b) for i,b in zip(instruments,books)]
         except Exception:
             return [None,None]
@@ -407,8 +446,8 @@ class Engine:
         except (ValueError, TypeError, ArithmeticError):
             return False
 
-    def _cached_or_fetch_funding(self, instruments):
-        if not self._review_cache_enabled():
+    def _cached_or_fetch_funding(self, instruments, *, watch_enabled=False, cache_only=False):
+        if not (watch_enabled or cache_only or self._review_cache_enabled()):
             return self.market.funding(instruments)
         rows = []
         missing = []
@@ -421,6 +460,8 @@ class Engine:
                     row = None
                 rows.append(row)
         if missing:
+            if cache_only:
+                raise AdmissionError('funding_unavailable')
             missing_indices = {idx for idx, _ in missing}
             fetched = self.market.funding([inst for _, inst in missing])
             if (not isinstance(fetched, (list, tuple)) or len(fetched) != len(missing)
@@ -470,8 +511,8 @@ class Engine:
                        or (oi_urls(i.market) and self._cached_oi_raw(i, now) is None)
                        for i in instruments)
 
-    def _cached_or_fetch_oi_payloads(self, instruments, *, failures=None):
-        if not self._review_cache_enabled():
+    def _cached_or_fetch_oi_payloads(self, instruments, *, failures=None, watch_enabled=False, cache_only=False):
+        if not (watch_enabled or cache_only or self._review_cache_enabled()):
             return self.market.open_interest_payloads(instruments, failures=failures)
         rows = [[] for _ in instruments]
         missing = []
@@ -488,6 +529,8 @@ class Engine:
                     rows[idx] = deepcopy(raw)
         if not missing:
             return rows
+        if cache_only:
+            raise AdmissionError('oi_missing')
         missing_indices = {idx for idx, _ in missing}
         sub_failures = [] if failures is not None else None
         fetched = self.market.open_interest_payloads([inst for _, inst in missing], failures=sub_failures)
@@ -533,20 +576,7 @@ class Engine:
                         self._oi_payload_cache[inst.market.key] = {'at': now, 'raw': deepcopy(raw)}
         return rows
 
-    def _prefetch_review_books(self, instruments, fees, baseline, values, limits):
-        timings = []
-        started = self.clock()
-        books = self.fetch_opening_books(instruments, timings=timings)
-        fetched = self.clock()
-        attempt = (books, timings, started, fetched)
-        try:
-            limits.books(books, self.clock())
-        except AdmissionError as error:
-            if error.reason in ('book_stale', 'book_skew'):
-                return attempt
-            raise
-        check_mapping_ratio([i.common() for i in instruments], books)
-        self.universe.check_identity_prices(instruments, books)
+    def _top_pricing(self, instruments, books, baseline, values, limits, now):
         # 开仓通道已将两腿归一到共同单位。最优档给出任意可成交数量的毛价差上界。
         asks = [dec(p) for p, q in books[0].asks if dec(q) > 0]
         bids = [dec(p) for p, q in books[1].bids if dec(q) > 0]
@@ -555,15 +585,47 @@ class Engine:
         min_ask, max_bid = min(asks), max(bids)
         if min_ask <= 0:
             raise AdmissionError('review_rejected')
-        # 预留 1e-9 bps 吸收 walk() 乘除的 28 位 Decimal 末位舍入，杜绝临界值假阴性。
-        top_excess = (max_bid / min_ask - 1) * 10000 - dec(baseline['baseline_bps']) + dec('1e-9')
+        gross = (max_bid / min_ask - 1) * 10000
+        assessment = self.baseline.short_window_assessment(
+            instruments[0].base, *(i.market.exchange for i in instruments), gross, now,
+            baseline_6h_bps=baseline['baseline_bps'])
+        if assessment['persistent']:
+            raise AdmissionError('structural_spread')
+        effective = dec(assessment['effective_baseline_bps'])
+        if abs(effective) > limits.baseline_bps:
+            raise AdmissionError('baseline_not_flat')
+        return effective, gross - effective, (min_ask, max_bid)
+
+    def _prefetch_review_books(self, instruments, fees, baseline, values, limits):
+        timings = []
+        started = self.clock()
+        books = self.fetch_opening_books(instruments, timings=timings)
+        attempt = (books, timings, started, self.clock())
+        try:
+            limits.books(books, self.clock())
+        except AdmissionError as error:
+            if error.reason in ('book_stale', 'book_skew'):
+                return attempt
+            raise
+        check_mapping_ratio([i.common() for i in instruments], books)
+        self.universe.check_identity_prices(instruments, books)
+        _, top_excess, _ = self._top_pricing(instruments, books, baseline, values, limits, self.clock())
+        # 给逐档成交均价的 Decimal 舍入预留余量。
+        top_excess += dec('1e-9')
         fee_bps = 2 * sum(map(dec, fees)) * 10000
+        frac = dec(values.get('convergence_fraction', 0.5))
         if (top_excess - fee_bps < dec(values['min_excess_bps'])
-                or top_excess / 2 - fee_bps < dec(values.get('min_target_net_bps', 5))):
+                or top_excess * frac - fee_bps < dec(values.get('min_target_net_bps', 5))):
+            # 近门槛信号继续核验资费、成交量及实际成本，只有正式复核才可入队。
+            required = max(dec(values['min_excess_bps']) + fee_bps,
+                           (dec(values.get('min_target_net_bps', 5)) + fee_bps) / frac)
+            if values.get('watch_window_seconds', 0) > 0 and required - top_excess <= 10:
+                return attempt
             raise AdmissionError('review_rejected')
         return attempt
 
-    def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None):
+    def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None,
+                       timeout_seconds=None):
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -571,7 +633,9 @@ class Engine:
         routed_legs=[n for n,i in enumerate(instruments) if oi_urls(i.market)]
         failures=[]
         try:
-            payloads=self._cached_or_fetch_oi_payloads(instruments,failures=failures)
+            payloads=self._cached_or_fetch_oi_payloads(instruments, failures=failures,
+                            watch_enabled=values.get('watch_window_seconds', 0) > 0,
+                            cache_only=timeout_seconds is not None)
         except Exception:
             raise oi_missing_error(instruments,routed_legs,'payload','request_failed',failures) from None
         payload_count=len(payloads or ())
@@ -579,13 +643,21 @@ class Engine:
             missing=(n for n in routed_legs if n>=payload_count or not payloads[n])
             raise oi_missing_error(instruments,missing,'payload','request_failed',failures,unmatched=routed_legs)
         first_book_timing=None
-        for attempt in range(BOOK_RETRIES+1):
+        fee_bps = 2 * sum(map(dec, fees)) * 10000
+        frac = dec(values.get('convergence_fraction', 0.5))
+        stress = values.get('funding_stress_seconds', -1)
+        min_net = dec(values['min_excess_bps'])
+        min_target = dec(values.get('min_target_net_bps', 5))
+        retries = BOOK_RETRIES if timeout_seconds is None else 0
+        for attempt in range(retries+1):
+            top_prices = None
             if attempt == 0 and prefetched_book_attempt is not None:
                 books, timings, started, fetched = prefetched_book_attempt
             else:
                 started=self.clock()
                 timings=[]
-                books=self.fetch_opening_books(instruments,timings=timings)
+                options = {} if timeout_seconds is None else {'timeout_seconds': timeout_seconds}
+                books=self.fetch_opening_books(instruments,timings=timings,**options)
                 fetched=self.clock()
             checkpoint='after_fetch'
             try:
@@ -601,8 +673,16 @@ class Engine:
                 limits.books(books,self.clock())
                 available=max(dec(0),min(self.limits.total,dec(values['max_total_open_usd']))-
                               self.limits.exposure(self.account_cache.read()))
+                now = self.clock()
+                effective, top_excess, top_prices = self._top_pricing(instruments, books, baseline, values, limits, now)
+
+                def edge_check(q, fills_q, limits_q):
+                    excess = (dec(fills_q[1]['vwap']) / dec(fills_q[0]['vwap']) - 1) * 10000 - effective
+                    funding_cost = _review_funding_cost(funding, now, stress, fills_q)
+                    return excess - fee_bps - funding_cost >= min_net and excess * frac - fee_bps - funding_cost >= min_target
+
                 try:
-                    sizing=_call_size_plan(common,books,interests,values,available,self.clock(),self.limits.leg)
+                    sizing=_call_size_plan(common,books,interests,values,available,now,self.limits.leg,edge_check=edge_check)
                 except ValueError as error:
                     # With no usable legs size_plan raises before it can return oi_legs_used.
                     try:
@@ -614,10 +694,10 @@ class Engine:
                 if any(n not in sizing['oi_legs_used'] for n in routed_legs):
                     missing=(n for n in routed_legs if n not in sizing['oi_legs_used'])
                     raise oi_missing_error(instruments,missing,'sizing','not_used_by_sizing')
-                fill=review(common,books,fees,funding,turnovers,self.clock(),baseline_bps=baseline['baseline_bps'],
+                fill=review(common,books,fees,funding,turnovers,now,baseline_bps=effective,
                             quantity=sizing['quantity'],min_turnover=values['min_quote_volume_usd'],
-                            min_excess_bps=values['min_excess_bps'],
-                            min_target_net_bps=values.get('min_target_net_bps',5))
+                            min_excess_bps=min_net,min_target_net_bps=min_target,
+                            convergence_fraction=frac,funding_stress_seconds=stress)
                 fill.update(sizing=sizing,open_interests=interests)
                 evidence=limits.outlier(tuple(i.market.exchange for i in instruments),books,
                     self.reference_snapshot(instruments),fill['excess_bps'],self.clock())
@@ -637,8 +717,14 @@ class Engine:
                             first_book_timing=error.details
                     except Exception:
                         pass  # Diagnostics never change the rejection.
-                if error.reason not in ('book_skew','book_stale') or attempt==BOOK_RETRIES:
+                if error.reason not in ('book_skew','book_stale') or attempt==retries:
                     raise
+            except ValueError as error:
+                if (values.get('watch_window_seconds', 0) > 0 and top_prices and len(error.args) == 1
+                        and type(error.args[0]) is str and error.args[0] == 'review_rejected'):
+                    cost = fee_bps + _review_funding_cost(funding, now, stress, [dict(notional=p) for p in top_prices])
+                    error.top_gap_bps = max(min_net + cost, (min_target + cost) / frac) - top_excess
+                raise
 
     def reference_snapshot(self,instruments):
         snapshot=self.baseline.latest(instruments[0].base)
@@ -863,12 +949,36 @@ class Engine:
                 self.store.event('BACKGROUND_FAILED',dict(worker=worker,error_type=kind,location=location))
 
     def close(self):
-        with self._lifecycle_lock:
+        with self._coordinator_lock, self._lifecycle_lock:
             self._closed=True
+            if self._watch and not self.store.closed:
+                self._abandon_watches()
         for worker in self.workers:
             worker.close()
 
+    def _observe_stop_file(self):
+        with self.store.lock:
+            try:
+                mtime = self.stop_file.stat().st_mtime_ns
+            except FileNotFoundError:
+                mtime = None
+            if mtime != self._last_stop_mtime_ns:
+                self._stop_epoch += 1
+                self._last_stop_mtime_ns = mtime
+            return mtime is not None
+
+    def _current_pause_epoch(self):
+        with self.store.lock:
+            self._observe_stop_file()
+            return self.store.watch_pause_epoch(), self._stop_epoch
+
+    def _check_watch_epoch(self, pair):
+        if 'watch_pause_epoch' in pair and self._current_pause_epoch() != tuple(pair['watch_pause_epoch']):
+            raise ValueError('open_gate_changed')
+
     def can_open(self,ignore_cids=()):
+        if self._observe_stop_file():
+            return False
         try:
             if self.limits.program_scope:
                 self.require_external_income()
@@ -885,7 +995,7 @@ class Engine:
                 recent+=1
                 rejected+=o['state']=='REJECTED' or o.get('rejected',False)
         local_ok=(self.store.meta('single_failures',0)<3 and (not recent or dec(rejected)/recent<=dec('.3')))
-        return (local_ok and not exposed and self.risk=='RUN' and not self._equity_admin_active and not self.stop_file.exists() and not self.stops
+        return (local_ok and not exposed and self.risk=='RUN' and not self._equity_admin_active and not self.stops
                 and not self.executor.pending_writes and not any(o['cid'] not in ignore_cids
                     for o in self.executor.iter_orders(states=NONTERMINAL))
                 and not self.store.meta('position_mismatch')
@@ -894,6 +1004,9 @@ class Engine:
                 and self.store.meta('state') not in ('HALTED','HALTING') and 0<=self.clock()-self.last_reconcile<60)
 
     def startup(self,bases=()):
+        recover_watches = getattr(self.store, 'recover_watches', None)
+        if recover_watches is not None:
+            recover_watches()
         self.store.assert_startable()
         previous=self.store.meta('live_mode')
         if previous is not None and previous!=self.live and self.store.pairs(active=True):
@@ -1367,6 +1480,59 @@ class Engine:
         with self._coordinator_lock:
             return self._ingest(payload)
 
+    def _finish_watch(self, item, reason, stage):
+        self.store.skip(item.trigger_id, reason, stage=stage, watch_attempts=item.attempts)
+        self._watch.pop(item.key)
+
+    def _abandon_watches(self):
+        for item in list(self._watch.values()):
+            self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
+
+    def step_watch(self):
+        """先清理终态，再按绝对到期时间最多复核一个候选。"""
+        with self._coordinator_lock:
+            if not self._watch:
+                return False
+            epoch = self._current_pause_epoch()
+            if self._last_stop_mtime_ns is not None or self.store.meta('state') in ('HALTING', 'HALTED'):
+                self._abandon_watches()
+                return False
+            now = self.clock()
+            for item in list(self._watch.values()):
+                if item.pause_epoch != epoch:
+                    self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
+                elif now >= item.expires_at or item.attempts > len(WATCH_OFFSETS):
+                    self._finish_watch(item, item.last_reason, 'watch_expired')
+            item = min(self._watch.values(), key=lambda candidate: candidate.next_at, default=None)
+            if item is None or item.next_at > now or not self.can_open():
+                return False
+            item.attempts += 1
+            self.last_ingest_yielded = False
+            self._review_claimed(item.payload, item.claimed_at, item=item)
+            return self.last_ingest_yielded
+
+    def _watch_rejection(self, payload, key, claimed_at, config, reason, item, pause_epoch):
+        now = self.clock()
+        if item is None:
+            expires_at = min(claimed_at + float(config['values']['watch_window_seconds']),
+                             timestamp(payload['opened_at']) + 120)
+            item = WatchCandidate(payload['id'], key, deepcopy(payload), claimed_at, expires_at,
+                                  config['version'], pause_epoch, reason)
+            if now >= expires_at:
+                self.store.skip(item.trigger_id, reason, stage='watch_expired', watch_attempts=1)
+                return
+            if (len(self._watch) >= MAX_WATCH_CANDIDATES
+                    or (key not in self._watch_recent_until and len(self._watch_recent_until) >= 256)):
+                self.store.skip(item.trigger_id, reason, stage='watch_full')
+                return
+            self.store.mark_watching(item.trigger_id)
+            self._watch[key] = item
+            self._watch_recent_until[key] = max(self._watch_recent_until.get(key, 0.0), expires_at)
+        else:
+            item.last_reason = reason
+            if now >= item.expires_at or item.attempts > len(WATCH_OFFSETS):
+                self._finish_watch(item, reason, 'watch_expired')
+
     def _ingest(self,payload):
         self.last_ingest_yielded=False
         now=self.clock()
@@ -1382,18 +1548,40 @@ class Engine:
         if reason is not None or not self.can_open():
             self.store.skip(identity,'filter_or_open_gate')
             return
+        return self._review_claimed(payload, now)
+
+    def _review_claimed(self, payload, claimed_at, *, item=None):
+        identity = payload['id']
+        now = self.clock()
+        watch_eligible = False
         try:
             markets=[Market.from_payload(payload[k]) for k in ('buy_market_key','sell_market_key')]
+            key = tuple(m.key for m in markets)
+            if item is None:
+                # A queued trigger remains admissible for 120s after opened_at.
+                self._watch_recent_until = {k: end for k, end in self._watch_recent_until.items()
+                                            if end + 120 > now}
+                if key in self._watch or timestamp(payload['opened_at']) < self._watch_recent_until.get(key, 0.0):
+                    self.store.skip(identity, 'filter_or_open_gate', stage='watch_duplicate')
+                    return
             mapping=self.market.mapping
             unmapped=[str(m.key) for m in markets if m.key not in mapping]
             if unmapped:
                 self.store.skip(identity,'market_unmapped',stage='review',markets=unmapped)
+                self._watch.pop(key, None)
                 return
             instruments=[mapping[m.key] for m in markets]
             for i in instruments:
                 self.external.check_order(dict(instrument=i.dump()))
             config=self.settings.read()
+            if config.get('fallback') is True:
+                raise ValueError('config_unreadable')
+            if item is not None and config['version'] != item.config_version:
+                self._finish_watch(item, 'config_version_changed', 'watch_abandoned')
+                return
             values=config['values']
+            if values.get('watch_window_seconds', 0) > 0:
+                pause_epoch = item.pause_epoch if item is not None else self._current_pause_epoch()
             opening_limits=self.opening_limits.restricted(values)
             self.check_new_risk(values)
             instruments=self.universe.resolve(instruments)
@@ -1428,15 +1616,21 @@ class Engine:
             try:
                 fees=self.fees_for(instruments)
             except ValueError:
+                if item is not None:
+                    raise AdmissionError('actual_fee_missing_or_stale') from None
                 self.accounts.fees(instruments)
                 fees=self.fees_for(instruments)
             try:
-                if (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
+                if item is not None and isinstance(self.accounts, Accounts):
+                    self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
+                elif (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
                         and 'check_instruments' not in vars(self.accounts)):
                     self.accounts.check_instruments(instruments, use_cached_settings=True)
                 else:
                     self.accounts.check_instruments(instruments)
             except LeverageMismatch as mismatch:
+                if item is not None:
+                    raise AdmissionError('leverage_set_skipped') from mismatch
                 # 纯影子模式（engine 与 executor 均非实盘）不向交易所发改杠杆写请求，保留真实费率与全仓模式校验继续影子复核
                 if self.live or self.executor.live:
                     def leverage_can_open():
@@ -1458,27 +1652,69 @@ class Engine:
                                         step='check_instruments', outcome=outcome)
                 raise AdmissionError(outcome) from None
             review_options = {}
-            if self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
+            if item is not None:
+                if self._has_cold_review_dependency(instruments):
+                    self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
+                    return
+                review_options['timeout_seconds'] = 0.75
+            elif self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
                 review_options['prefetched_book_attempt'] = self._prefetch_review_books(
                     instruments, fees, baseline, values, opening_limits)
             try:
-                funding=self._cached_or_fetch_funding(instruments)
+                funding=self._cached_or_fetch_funding(instruments, watch_enabled=values.get('watch_window_seconds', 0) > 0,
+                                                       cache_only=item is not None)
                 if (not isinstance(funding,(list,tuple)) or len(funding)!=2
                         or any(not isinstance(row,dict) or not row for row in funding)):
                     raise ValueError('funding_unavailable')
             except Exception:
                 raise AdmissionError('funding_unavailable') from None
             opening_limits.funding(funding)
-            turnovers=self.check_volumes(instruments,values)
+            turnovers=(self.check_cached_volumes(instruments,values) if item is not None
+                       else self.check_volumes(instruments,values))
+            if values.get('watch_window_seconds', 0) > 0:
+                # 过期/临近结算的资费与无效费率都不能被瞬时盘口失败掩盖。
+                at = self.clock()
+                if any(not row.get('history_ok') or not 0 <= at-row['captured_at'] <= 300
+                       or row['next']-at < 1800 for row in funding):
+                    raise AdmissionError('funding_unknown_or_near')
+                if any(max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding):
+                    raise AdmissionError('funding_blacklist')
+                if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
+                    raise AdmissionError('fee_or_market_invalid')
+                watch_eligible = True
             books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
             if not self.can_open():
                 if self._reconcile_if_refresh_pending() and self.can_open():
                     self.check_new_risk(values)
             if self.clock()-now>120 or not self.can_open():
                 raise ValueError('open_gate_changed')
+            pair=dict(id=uuid.uuid4().hex,trigger_id=identity,base=base,state='OPENING',opened_at=self.clock(),
+                      baseline_at_open=fill['baseline_bps'],excess_at_open=fill['excess_bps'],
+                      open_book_skew_ms=float(book_skew_ms(books)),close_book_skew_ms=None,outlier_at_open=evidence,
+                      instruments=[i.dump() for i in instruments],fill=fill,funding=funding,turnovers=turnovers,
+                      config_at_open=config,sizing=fill['sizing'],open_interests=fill['open_interests'],
+                      remaining=['0','0'],last_books=[b.to_dict() for b in books],last_good=[b.received_at for b in books],
+                      next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0)
+            if item is not None:
+                pair['watch_expires_at'] = item.expires_at
+                pair['watch_pause_epoch'] = item.pause_epoch
+                self._commit_watch_open(item, pair, instruments, fees)
         except Exception as error:
             reason=(error.reason if isinstance(error,AdmissionError) else str(error)
-                    if isinstance(error,ValueError) and str(error) in REVIEW_SKIP_REASONS else 'review_failed_closed')
+                    if isinstance(error,ValueError) and str(error) in REVIEW_SKIP_REASONS + (
+                        'review_rejected', 'size_too_small', 'config_unreadable') else 'review_failed_closed')
+            if watch_eligible and (self._current_pause_epoch() != pause_epoch or self._last_stop_mtime_ns is not None
+                                   or self.store.meta('state') in ('HALTING', 'HALTED')):
+                self._abandon_watches()
+                if item is None:
+                    self.store.skip(identity, 'open_gate_changed', stage='watch_abandoned')
+                return
+            if item is not None and self.clock() >= item.expires_at:
+                self._finish_watch(item, reason if reason in RECOVERABLE else item.last_reason, 'watch_expired')
+                return
+            if watch_eligible and reason in RECOVERABLE and getattr(error, 'top_gap_bps', 0) <= 10:
+                self._watch_rejection(payload, key, claimed_at, config, reason, item, pause_epoch)
+                return
             diagnostics={}
             try:
                 details=getattr(error,'details',None) if isinstance(error,AdmissionError) or reason=='oi_missing' else None
@@ -1491,39 +1727,80 @@ class Engine:
                         diagnostics['book_timing']=details
             except Exception:
                 pass
-            self.store.skip(identity,reason,stage='review',
+            self.store.skip(identity,reason,stage='review' if item is None else 'watch_abandoned',
                             **(review_failure_details(error) if reason=='review_failed_closed' else {}),
                             **diagnostics)
+            if item is not None:
+                self._watch.pop(item.key)
             return
-        pair=dict(id=uuid.uuid4().hex,trigger_id=identity,base=base,state='OPENING',opened_at=self.clock(),
-                  baseline_at_open=fill['baseline_bps'],excess_at_open=fill['excess_bps'],
-                  open_book_skew_ms=float(book_skew_ms(books)),close_book_skew_ms=None,outlier_at_open=evidence,
-                  instruments=[i.dump() for i in instruments],fill=fill,funding=funding,turnovers=turnovers,
-                  config_at_open=config,sizing=fill['sizing'],open_interests=fill['open_interests'],
-                  remaining=['0','0'],last_books=[b.to_dict() for b in books],last_good=[b.received_at for b in books],
-                  next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0)
-        self.store.pair(pair)
+        if item is None:
+            self.store.pair(pair)
+        else:
+            self._watch.pop(item.key)
         self.store.event('REVIEW',{'pair_id':pair['id'],'fill_sim_estimate':fill,'funding':funding,'turnovers':turnovers})
         intents=[self.new_intent(pair,n,fill['quantity'],fill['limits'][n],False) for n in (0,1)]
         results=self.executor.execute_pair(intents)
         # The shared gate may have refreshed and committed the opening snapshot.
         pair=self.store.get_pair(pair['id'])
-        if not self.live:
+        if item is not None and len(results) == 2 and all(o['state'] == 'UNSENT' for o in results):
+            self.store.skip(identity, pair.get('release_rejection', 'open_gate_changed'),
+                            stage='release' if 'release_rejection' in pair else 'send', pair_id=pair['id'])
+            pair=self.store.get_pair(pair['id'])
+        if not self.live and pair['state'] != 'SKIPPED':
             pair['state']='SHADOW'
             self.store.pair(pair)
             return pair
-        self.refresh_pair(pair)
+        if pair['state'] != 'SKIPPED':
+            self.refresh_pair(pair)
         if self.store.meta('state')=='HALTING':
             self.flatten_all('account_equity_drop')
             return pair
         if self.store.meta('flatten_requested'):
             self.flatten_all('margin_ratio')
             return pair
+        if pair['state'] == 'SKIPPED':
+            return pair
         if any(o['state']=='UNKNOWN' for o in results):
             self.alert('unknown_order')
         else:
             self.balance(pair)
         return pair
+
+    def _commit_watch_open(self, item, pair, instruments, fees):
+        """行情请求结束后再核验账户与本地快照；仓位和触发关联一起提交。"""
+        values = pair['config_at_open']['values']
+        account_version = self.account_cache.version
+        self.check_new_risk(values)
+        if not self.can_open():
+            raise ValueError('open_gate_changed')
+        with self.store.transaction():
+            if self.account_cache.version != account_version:
+                raise ValueError('open_gate_changed')
+            self.check_send_config(pair, instruments)
+            active = self.store.pairs(active=True)
+            if len(active) >= min(3, values['max_open_pairs']) or any(p['base'] == pair['base'] for p in active):
+                raise ValueError('position_limit')
+            self.check_cached_volumes(instruments, values)
+            if self.fees_for(instruments) != fees:
+                raise ValueError('fees_changed')
+            limits = self.opening_limits.restricted(values)
+            limits.funding(pair['funding'])
+            exposure = self.limits.exposure(self.account_cache.read())
+            planned = dec(pair['fill']['quantity']) * sum(map(dec, pair['fill']['limits']))
+            if exposure + planned > min(self.limits.total, dec(values['max_total_open_usd'])):
+                raise ValueError('total_notional_limit')
+            now = self.clock()
+            for leg in pair['sizing']['oi_legs_used']:
+                if not 0 <= dec(now) - dec(pair['open_interests'][leg]['at']) <= 300:
+                    raise AdmissionError('oi_missing')
+            if any(not 0 <= now-row['captured_at'] <= 300 or row['next']-now < 1800 for row in pair['funding']):
+                raise AdmissionError('funding_unknown_or_near')
+            limits.books(pair['last_books'], now)
+            if (self._current_pause_epoch() != item.pause_epoch or self._last_stop_mtime_ns is not None
+                    or self.store.meta('state') in ('HALTING', 'HALTED') or self.clock() >= item.expires_at):
+                raise ValueError('open_gate_changed')
+            self.store.pair(pair)
+            self.store.complete_watch_open(item.trigger_id, pair['id'])
 
     def new_intent(self,pair,leg,quantity,price,reduce,estimate=None):
         i=Instrument.load(pair['instruments'][leg])
@@ -1950,7 +2227,9 @@ class Engine:
             pnl=a*(dec(sell['vwap'])-entry[0]+entry[1]-dec(buy['vwap']))
             reason=exit_reason(age=age,spread=spread,entry_spread=entry_spread,pnl=pnl,
                                notional=notional,next_funding=next_funding,stale_age=stale,
-                               baseline_at_open=pair.get('baseline_at_open'),excess_at_open=pair.get('excess_at_open'))
+                               baseline_at_open=pair.get('baseline_at_open'),excess_at_open=pair.get('excess_at_open'),
+                               convergence_fraction=(pair.get('config_at_open') or {}).get('values', {}).get(
+                                   'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')))
             if reason=='converged' and not self._converged_net_positive(pair,opens,instruments,books,a,now):
                 return
             if reason:

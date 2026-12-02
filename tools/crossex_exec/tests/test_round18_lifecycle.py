@@ -137,7 +137,7 @@ class LifecycleTests(unittest.TestCase):
             self.engines.append(engine)
             return engine
         def stop_after_tick(seconds):
-            self.assertEqual(seconds, .2)
+            self.assertEqual(seconds, .1)
             handlers[signal.SIGTERM](signal.SIGTERM, None)
         fake_fcntl = SimpleNamespace(flock=lambda *args:None, LOCK_EX=1, LOCK_NB=2)
         clock = SimpleNamespace(time=time.time, sleep=sleep or stop_after_tick)

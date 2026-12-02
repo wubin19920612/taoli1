@@ -75,6 +75,12 @@ def validate_resolved_market(market, instrument, store=None):
                 for leg in row.get('legs', ())))
     if confirmed and dec(market.price_multiplier) == dec(spec.price_multiplier) / instrument.multiplier:
         market = replace(market, price_multiplier=spec.price_multiplier)
+    if (instrument.market.exchange == 'bitget' and instrument.market.market_type == 'future'
+            and dec(spec.contract_size) == 1 and dec(spec.qty_step) > 0
+            and market.contract_size_multiplier is not None
+            and dec(market.contract_size_multiplier) == dec(spec.qty_step)):
+        # Bitget 的 sizeMultiplier 在此表示数量步长，规格校验仍使用原生合约面值。
+        market = replace(market, contract_size_multiplier=spec.contract_size)
     return spec.validate(market)
 
 

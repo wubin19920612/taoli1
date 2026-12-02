@@ -182,7 +182,7 @@ class BitgetLeverageSkipped(ValueError):
     def __init__(self, symbol, cause):
         super().__init__('leverage_set_skipped')
         self.symbol = symbol
-        self.cause = cause if cause in ('settings_read_failed', 'settings_invalid', 'not_crossed',
+        self.cause = cause if cause in ('settings_read_failed', 'settings_cache_miss', 'settings_invalid', 'not_crossed',
                                        'duplicate_rows', 'invalid_leverage') else 'settings_invalid'
 
 
@@ -567,7 +567,7 @@ class Accounts:
                 raise failure from None
         return dict(result,complete=True)
 
-    def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False):
+    def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False, cache_only=False):
         self.bitget_symbol_configs.pop(symbol, None)
         cached = None
         if use_cached_settings and deadline is None and 'settings' not in getattr(self.bitget, '__dict__', {}):
@@ -575,6 +575,8 @@ class Accounts:
                 entry = self._bitget_settings_cache
                 if entry is not None and 0 <= self.clock() - entry[0] < 60:
                     cached = entry
+        if cache_only and cached is None:
+            raise BitgetLeverageSkipped(symbol, 'settings_cache_miss')
         try:
             if cached is not None:
                 data = deepcopy(cached[1])
@@ -622,13 +624,14 @@ class Accounts:
         finally:
             self._leverage_lock.release()
 
-    def check_instruments(self,instruments,*,use_cached_settings=False):
+    def check_instruments(self,instruments,*,use_cached_settings=False,cache_only=False):
         mismatches = []
         for i in instruments:
             if i.market.key not in self.fees_by_market:
                 raise ValueError('actual_fee_missing')
             if i.market.exchange=='bitget':
-                leverage = self._bitget_leverage(i.symbol, allow_missing=True, use_cached_settings=use_cached_settings)
+                leverage = self._bitget_leverage(i.symbol, allow_missing=True,
+                                                 use_cached_settings=use_cached_settings, cache_only=cache_only)
                 if not self.risk_confirmed:
                     raise ValueError('bitget_risk_units_unconfirmed')
                 exchange = 'bitget'

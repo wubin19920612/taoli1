@@ -140,8 +140,51 @@ def funding_cost_bps(funding):
     return max(dec(0),hourly[0]-hourly[1])*2*10000
 
 
+def discrete_funding_cost_bps(funding, now, *, stress_seconds=600, leg_notionals=None):
+    """将压力窗口内两腿应付的结算费用折算为买腿开仓名义额的基点数。"""
+    try:
+        if len(funding) != 2:
+            raise ValueError
+        schedules = [(dec(s['rate']), dec(s['interval']), dec(s['next'])) for s in funding]
+        if any(interval <= 0 for _, interval, _ in schedules):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError('funding_unknown_or_near') from None
+    now = dec(now)
+    exit_at = min(now + 7200, min(at for _, _, at in schedules) - 300)
+    horizon = exit_at + dec(stress_seconds)
+    cost = dec(0)
+    if horizon <= now:
+        return cost
+    sell_weight = (dec(leg_notionals[1]) / dec(leg_notionals[0])
+                   if leg_notionals and dec(leg_notionals[0]) > 0 else dec(1))
+    for (rate, interval, first), sign, weight in zip(schedules, (1, -1), (dec(1), sell_weight)):
+        if first <= now:
+            first += ((now - first) // interval + 1) * interval
+        if first <= horizon:
+            # 左开右闭，直接计算场次，避免按间隔逐次循环。
+            count = (horizon - first) // interval + 1
+            cost += count * 10000 * weight * max(dec(0), sign * rate)
+    return cost
+
+
+def _review_funding_cost(funding, now, stress, fills):
+    if stress is None or int(stress) < 0:
+        return funding_cost_bps(funding)
+    return discrete_funding_cost_bps(funding, now, stress_seconds=int(stress),
+                                     leg_notionals=(fills[0]['notional'], fills[1]['notional']))
+
+
+def _convergence_fraction(value):
+    frac = dec(value)
+    if not dec('0.5') <= frac <= dec('0.9'):
+        raise ValueError('invalid_convergence_fraction')
+    return frac
+
+
 def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=None,
-           quantity=None, min_turnover=1000000, min_excess_bps=15, min_target_net_bps=5):
+           quantity=None, min_turnover=1000000, min_excess_bps=15, min_target_net_bps=5,
+           convergence_fraction='0.5', funding_stress_seconds=None):
     if len(instruments)!=2 or len(books)!=2 or len(funding)!=2 or len(fees)!=2:
         raise ValueError('two_legs_required')
     if instruments[0].spec.base!=instruments[1].spec.base or instruments[0].market.exchange==instruments[1].market.exchange:
@@ -151,7 +194,7 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
     if baseline_bps is None:
         raise ValueError('baseline_warming')
     baseline=dec(baseline_bps)
-    funding_cost=funding_cost_bps(funding)
+    frac = _convergence_fraction(convergence_fraction)
     for i,b,f,s in zip(instruments,books,fees,funding):
         i.spec.validate(i.market)
         if i.market.market_type!='future' or f is None or not 0<=dec(f)<dec('.02'):
@@ -161,36 +204,42 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
         if (not s or not s.get('history_ok') or not 0<=now-s['captured_at']<=300
                 or s['next']-now<1800):
             raise ValueError('funding_unknown_or_near')
-        if max(abs(dec(s['rate'])),dec(s['max_abs_24h']))>dec('.005'):
+        if max(abs(dec(s.get('rate'))),dec(s['max_abs_24h']))>dec('.005'):
             raise ValueError('funding_blacklist')
     # Minimums apply to the final rounded LIMIT, not the preliminary VWAP.
     specs=[replace(i.spec,min_qty='0',min_notional='0') for i in instruments]
     fee_bps = 2 * sum(map(dec, fees)) * 10000
     if quantity is None:
-        # Standalone pricing estimation; Engine admission always supplies a size plan.
-        effective_min_net = max(dec(min_excess_bps), 2*dec(min_target_net_bps) + fee_bps + funding_cost)
-        result=opening(*books,*specs,100,*fees,threshold=effective_min_net+baseline+funding_cost)
-        if result['status']!='opened':
+        # 复用开仓估量和逐档成交；净利门槛在取得两腿实际名义额后统一判断。
+        result=opening(*books,*specs,100,*fees)
+        if result['status'] not in ('opened', 'thin', 'gone'):
             raise ValueError('review_rejected')
-        quantity=dec(result['quantity'])
+        fills = [result['buy'], result['sell']]
     else:
         result=dict(status='opened',fee_a=fees[0],fee_b=fees[1])
-        quantity=dec(quantity)
-    fills=[walk(books[0].asks,quantity=quantity),walk(books[1].bids,quantity=quantity)]
+        fills=[walk(books[0].asks,quantity=quantity),walk(books[1].bids,quantity=quantity)]
+    funding_cost = _review_funding_cost(funding, now, funding_stress_seconds, fills)
+    gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
+    excess=gross-baseline
+    net = excess - fee_bps - funding_cost
+    target_net = excess * frac - fee_bps - funding_cost
+    rejected = net < dec(min_excess_bps) or target_net < dec(min_target_net_bps)
+    if quantity is None:
+        if rejected:
+            raise ValueError('review_rejected')
+        quantity = result['quantity']
+    quantity = dec(quantity)
     prices=[limit_price(f['deepest'],side,i.tick) for f,side,i in zip(fills,('buy','sell'),instruments)]
     if any(quantity>dec(i.spec.max_qty) or quantity*dec(p)>150 for i,p in zip(instruments,prices)):
         raise ValueError('final_size_above_max')
     if any(quantity<dec(i.spec.min_qty) or quantity*dec(p)<dec(i.spec.min_notional)
            for i,p in zip(instruments,prices)):
         raise ValueError('size_too_small')
-    gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
-    excess=gross-baseline
-    net = excess - fee_bps - funding_cost
-    target_net = excess/2 - fee_bps - funding_cost
-    if net < dec(min_excess_bps) or target_net < dec(min_target_net_bps):
+    if rejected:
         raise ValueError('review_rejected')
-    result.update(quantity=str(quantity),buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
-                  target_net_bps=str(target_net), target_spread_bps=str(baseline + excess/2),
+    result.update(status='opened',quantity=str(quantity),buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
+                  target_net_bps=str(target_net), target_spread_bps=str(baseline + excess * (1-frac)),
+                  convergence_fraction=str(frac),
                   baseline_bps=str(baseline),excess_bps=str(excess),funding_cost_bps=str(funding_cost),limits=prices)
     return result
 
@@ -213,21 +262,23 @@ def send_review(pair, orders, fees, now):
     funding=pair['funding']
     if any(not s.get('history_ok') or not 0<=now-s['captured_at']<=300 or s['next']-now<1800 for s in funding):
         raise ValueError('send_funding_stale')
-    cost=funding_cost_bps(funding)
     gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
     excess=gross-dec(pair['baseline_at_open'])
     values = pair.get('config_at_open', {}).get('values', {})
+    frac = _convergence_fraction(values.get('convergence_fraction', pair.get('fill', {}).get('convergence_fraction', '0.5')))
+    cost = _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1), fills)
     minimum = dec(values.get('min_excess_bps', 15))
     min_target = dec(values.get('min_target_net_bps', 5))
     fee_bps = 2 * sum(map(dec, fees)) * 10000
     net = excess - fee_bps - cost
-    target_net = excess/2 - fee_bps - cost
+    target_net = excess * frac - fee_bps - cost
     if (net < minimum or target_net < min_target
             or dec(fills[0]['deepest']) > dec(orders[0]['price'])/multipliers[0]
             or dec(fills[1]['deepest']) < dec(orders[1]['price'])/multipliers[1]):
         raise ValueError('send_spread_or_limit_changed')
     return dict(buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
-                excess_bps=str(excess),funding_cost_bps=str(cost),target_net_bps=str(target_net))
+                excess_bps=str(excess),funding_cost_bps=str(cost),target_net_bps=str(target_net),
+                target_spread_bps=str(dec(pair['baseline_at_open']) + excess * (1 - frac)))
 
 
 def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec(0), *, funding_settled_ok=False):
@@ -288,7 +339,7 @@ def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec
 
 
 def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale_age,
-                baseline_at_open=None, excess_at_open=None):
+                baseline_at_open=None, excess_at_open=None, convergence_fraction=None):
     if stale_age>=60:
         return 'stale_exit'
     if age>=7200:
@@ -299,8 +350,11 @@ def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale
         return 'loss_limit'
     if dec(spread)>=dec(entry_spread)+50:
         return 'adverse_spread'
-    target=(dec(baseline_at_open)+dec(excess_at_open)/2
-            if baseline_at_open is not None and excess_at_open is not None else dec(entry_spread)/2)
+    if baseline_at_open is not None and excess_at_open is not None:
+        frac = dec('0.5') if convergence_fraction is None else dec(convergence_fraction)
+        target = dec(baseline_at_open) + dec(excess_at_open) * (1-frac)
+    else:
+        target = dec(entry_spread)/2
     if dec(spread)<=target:
         return 'converged'
     return None

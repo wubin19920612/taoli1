@@ -326,6 +326,25 @@ class Baseline:
     def latest(self, base):
         return self.store.latest_baseline(base)
 
+    def short_window_assessment(self, base, buy, sell, gross_top_bps, now=None, *, baseline_6h_bps):
+        """读取最近十分钟的有向样本，判断当前价差是否已持续存在。"""
+        now = self.clock() if now is None else now
+        rows = self.store.baseline_samples(pair_key(base, buy, sell), now - 600, now)
+        b6 = dec(baseline_6h_bps)
+        if len(rows) < 16 or not 0 <= now - rows[-1][0] <= 60:
+            return dict(active=False, effective_baseline_bps=str(b6), b10m_bps=None,
+                        persistent=False, sample_count=len(rows))
+        values = [dec(v) for _, v in rows]
+        if buy > sell:
+            values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
+        b10m = median(values)
+        b0 = max(dec(0), b6)
+        effective = max(b6, b10m) if b6 < 0 else max(b0, b10m)
+        gross = dec(gross_top_bps)
+        cut = b0 + (gross - b0) / 2
+        return dict(active=True, effective_baseline_bps=str(effective), b10m_bps=str(b10m),
+                    persistent=gross > b0 and sum(v >= cut for v in values) >= 16, sample_count=len(rows))
+
     def status(self, base, buy, sell, now=None, *, active=lambda: True, preserve_newer=False):
         now = self.clock() if now is None else now
         key = pair_key(base, buy, sell)

@@ -359,8 +359,9 @@ class MarketData:
     def books(self,instruments):
         return self._books(instruments,parse_book)
 
-    def opening_books(self,instruments,*,timings=None):
-        return self._books(instruments,parse_execution_book,opening_books=True,timings=timings)
+    def opening_books(self,instruments,*,timings=None,deadline=None):
+        options = {} if deadline is None else {'deadline': deadline}
+        return self._books(instruments,parse_execution_book,opening_books=True,timings=timings,**options)
 
     def _books(self,instruments,parser,**batch_options):
         return self.batch([(i.market.exchange,endpoint(i.market,'depth').replace('/fapi/v1/','/fapi/v3/')

@@ -88,7 +88,7 @@ class TimingTests(unittest.TestCase):
 
     def test_every_upper_bound_rejects_relaxation_and_invalid_config(self):
         caps = dict(CROSSEX_MAX_BOOK_SKEW_MS='500', CROSSEX_MAX_BOOK_AGE_SECONDS='1',
-                    CROSSEX_MAX_FUNDING_DIFF_BPS_H='2', CROSSEX_MAX_FUNDING_RATE_8H='0.002',
+                    CROSSEX_MAX_FUNDING_DIFF_BPS_H='10', CROSSEX_MAX_FUNDING_RATE_8H='0.005',
                     CROSSEX_MAX_BASELINE_BPS='50', CROSSEX_MAX_BASELINE_MAD_BPS='50',
                     CROSSEX_MAX_NORMAL_DEVIATION_BPS='10', CROSSEX_MAX_REFERENCE_AGE_SECONDS='90')
         for name,cap in caps.items():
@@ -120,19 +120,20 @@ class FatFingerTests(unittest.TestCase):
     def funding(self, rates=('0','0'), intervals=(28800,28800)):
         return [dict(rate=r,interval=i) for r,i in zip(rates,intervals)]
 
-    def test_hourly_difference_two_bps_inclusive_both_signs_and_unequal_periods(self):
+    def test_hourly_difference_ten_bps_inclusive_both_signs_and_unequal_periods(self):
         for sign in (1,-1):
             for intervals in ((3600,28800), (14400,3600)):
-                rate = dec(sign)*dec('.0002')*intervals[0]/3600
-                self.guard().funding(self.funding((str(rate),'0'),intervals))
+                rate = dec(sign)*dec('.0005')*intervals[0]/3600
+                other = -dec(sign)*dec('.0005')*intervals[1]/3600
+                self.guard().funding(self.funding((str(rate),str(other)),intervals))
                 with self.subTest(sign=sign,intervals=intervals), self.assertRaisesRegex(ValueError,'funding_diff'):
-                    self.guard().funding(self.funding((str(rate*dec('1.0001')),'0'),intervals))
+                    self.guard().funding(self.funding((str(rate*dec('1.0001')),str(other)),intervals))
         self.guard().funding(self.funding(('.002','.00025'), (28800,3600)))
 
     def test_each_leg_absolute_eight_hour_cap_inclusive_for_positive_and_negative(self):
         for sign in (1,-1):
             for interval in (3600,14400,28800):
-                value = dec(sign)*dec('.002')*interval/28800
+                value = dec(sign)*dec('.005')*interval/28800
                 self.guard().funding(self.funding((str(value),str(value)),(interval,interval)))
                 for leg in (0,1):
                     rows = self.funding((str(value),str(value)),(interval,interval))
@@ -439,7 +440,8 @@ class EngineAdmissionTests(unittest.TestCase):
                     mids['bybit']={'BTC':'101' if reason=='not_single_venue_outlier' else '100'}
                 self.engine.baseline.record(mids,('BTC',))
                 if reason=='funding_diff':
-                    p['funding'][0]['rate']='.001601'
+                    p['funding'][0]['rate']='.004001'
+                    p['funding'][1]['rate']='-.004'
                     self.store.pair(p)
                 orders=[self.engine.new_intent(p,n,'1','100.03' if n==0 else '101.96',False) for n in (0,1)]
                 with self.assertRaisesRegex(ValueError,reason):

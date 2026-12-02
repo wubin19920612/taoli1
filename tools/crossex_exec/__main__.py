@@ -267,6 +267,8 @@ def main(argv=None):
     with open(str(path)+'.lock','a',encoding='utf-8') as process_lock:
         fcntl.flock(process_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with Store(path) as store, fatal_events(store):
+            if hasattr(store, 'recover_watches'):
+                store.recover_watches()
             store.assert_startable()
             cross=CrossEx(Transport('gate',Credentials(config.get('CROSSEX_API_KEY',''),config.get('CROSSEX_API_SECRET','')),live=live),
                           config.get('CROSSEX_POSITION_MODE','DUAL'))
@@ -297,7 +299,9 @@ def main(argv=None):
                         engine.tick()
                         engine.reconcile_if_refresh_pending()
                         now=time.time()
-                        consume_triggers(engine,store,source,pending_rows)
+                        watched=engine.step_watch()
+                        if not watched:
+                            consume_triggers(engine,store,source,pending_rows)
                         if now-last_status>=300:
                             emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
                                  stop_reason=store.meta('stop_reason'),active_pairs=len(store.pairs(active=True)),

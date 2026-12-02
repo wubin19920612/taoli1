@@ -48,6 +48,7 @@ class Store(PublicStore):
     def __init__(self, path):
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
+        self.closed = False
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.executescript('''
@@ -88,6 +89,8 @@ class Store(PublicStore):
             CREATE INDEX IF NOT EXISTS orders_sent ON orders(coalesce(json_extract(value,'$.sent_ms'),0));
             CREATE INDEX IF NOT EXISTS orders_send_activity ON orders(coalesce(json_extract(value,'$.sent_ms'),json_extract(value,'$.sent_persisted_ms'),0));
             CREATE INDEX IF NOT EXISTS pairs_state ON pairs(json_extract(value,'$.state'));
+            CREATE INDEX IF NOT EXISTS triggers_watching ON triggers(id) WHERE json_extract(value,'$.watching')=1;
+            CREATE INDEX IF NOT EXISTS opening_transitions ON events(id) WHERE kind IN ('OPENING_PAUSED','OPENING_RESUMED');
         ''')
         with self.lock:
             self.initialize_public()
@@ -99,7 +102,9 @@ class Store(PublicStore):
         self.close()
 
     def close(self):
-        self.db.close()
+        with self.lock:
+            self.db.close()
+            self.closed = True
 
     @contextmanager
     def transaction(self):
@@ -327,6 +332,15 @@ class Store(PublicStore):
             trigger = json.loads(row[0]) if row else {}
             if trigger.get('skip_reason'):
                 return
+            pair_id = trigger.get('pair_id')
+            if pair_id:
+                if next(self.iter_orders(pair_id=pair_id, exclude_states=('INTENT', 'UNSENT', 'SHADOW')), None):
+                    return
+                self.db.execute("""UPDATE pairs SET value=json_set(value,'$.state','SKIPPED')
+                                   WHERE id=? AND json_extract(value,'$.state')='OPENING'""", (pair_id,))
+                trigger['abandoned_pair_id'] = trigger.pop('pair_id')
+            if trigger.get('watching'):
+                trigger['watching'] = False
             trigger['skip_reason'] = reason
             self.db.execute('INSERT INTO triggers VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
                             (identity, encode(trigger)))
@@ -335,6 +349,41 @@ class Store(PublicStore):
                 counts[reason] = counts.get(reason, 0)+1
                 self.set_meta('opening_skip_counts', counts)
             self.event('SKIP', dict(id=identity, reason=reason, **details))
+
+    def mark_watching(self, identity):
+        with self.transaction():
+            updated = self.db.execute("""UPDATE triggers SET value=json_set(value,'$.watching',json('true'))
+                WHERE id=? AND json_extract(value,'$.skip_reason') IS NULL
+                AND json_extract(value,'$.pair_id') IS NULL""", (identity,))
+            if updated.rowcount != 1:
+                raise ValueError('watch_claim_changed')
+
+    def watch_pause_epoch(self):
+        """用暂停/恢复日志序号识别两次复核之间已经结束的暂停。"""
+        with self.lock:
+            return self.db.execute("""SELECT coalesce(max(id),0) FROM events
+                WHERE kind IN ('OPENING_PAUSED','OPENING_RESUMED')""").fetchone()[0]
+
+    def complete_watch_open(self, identity, pair_id):
+        with self.transaction():
+            updated = self.db.execute("""UPDATE triggers SET value=json_set(value,'$.watching',json('false'),'$.pair_id',?)
+                WHERE id=? AND json_extract(value,'$.watching')=1 AND json_extract(value,'$.skip_reason') IS NULL""",
+                (pair_id, identity))
+            if updated.rowcount != 1:
+                raise ValueError('watch_claim_changed')
+
+    def recover_watches(self):
+        """启动时对照实际持久化的仓位，补全认领或结束孤立候选。"""
+        with self.transaction():
+            rows = self.db.execute("""SELECT t.id, (SELECT p.id FROM pairs p
+                WHERE json_extract(p.value,'$.trigger_id')=t.id LIMIT 1)
+                FROM triggers t WHERE json_extract(t.value,'$.watching')=1
+                AND json_extract(t.value,'$.skip_reason') IS NULL""").fetchall()
+            for identity, pair_id in rows:
+                if pair_id is None:
+                    self.skip(identity, 'open_gate_changed', stage='watch_abandoned')
+                else:
+                    self.complete_watch_open(identity, pair_id)
 
 
 class BaselineReader:

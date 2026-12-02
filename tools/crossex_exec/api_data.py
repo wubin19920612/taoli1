@@ -469,6 +469,9 @@ class JournalView:
                     "'external_income','account_snapshot_version','account_snapshot_error')")}
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline_state'").fetchone():
                     meta['baseline_status']=public_read(conn,'baseline_status',budget=budget)
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='triggers_watching'").fetchone():
+                    meta['watch_active_count'] = conn.execute(
+                        "SELECT count(*) FROM triggers WHERE json_extract(value,'$.watching')=1").fetchone()[0]
                 events = {}
                 for kind in ('RECONCILE', 'ALERT'):
                     row = conn.execute('SELECT at,value FROM events WHERE kind=? ORDER BY id DESC LIMIT 1', (kind,)).fetchone()
@@ -555,6 +558,8 @@ class JournalView:
                               total_open_usd=complete_sum(l['notional_usd'] for p in active for l in p['legs'])),
                     config_version=(meta.get('runtime_config') or {}).get('version',0),
                     program_risk=program_risk,
+                    **({'watch_active_count': meta.get('watch_active_count', 0)}
+                       if current.get('watch_window_seconds', 0) or meta.get('watch_active_count') else {}),
                     effective_risk_limits=risk,
                     equity_baseline_revision=meta.get('equity_baseline_revision',0),
                     account_snapshot=dict(captured_at=utc(captured),completed_at=utc(refresh.get('completed_at')),
