@@ -619,7 +619,8 @@ class Engine:
             # 近门槛信号继续核验资费、成交量及实际成本，只有正式复核才可入队。
             required = max(dec(values['min_excess_bps']) + fee_bps,
                            (dec(values.get('min_target_net_bps', 5)) + fee_bps) / frac)
-            if values.get('watch_window_seconds', 0) > 0 and required - top_excess <= 10:
+            max_gap = dec(values.get('watch_max_gap_bps', 10))
+            if values.get('watch_window_seconds', 0) > 0 and required - top_excess <= max_gap:
                 return attempt
             raise AdmissionError('review_rejected')
         return attempt
@@ -1712,7 +1713,8 @@ class Engine:
             if item is not None and self.clock() >= item.expires_at:
                 self._finish_watch(item, reason if reason in RECOVERABLE else item.last_reason, 'watch_expired')
                 return
-            if watch_eligible and reason in RECOVERABLE and getattr(error, 'top_gap_bps', 0) <= 10:
+            max_gap = dec(config['values'].get('watch_max_gap_bps', 10)) if watch_eligible else dec(10)
+            if watch_eligible and reason in RECOVERABLE and (item is not None or getattr(error, 'top_gap_bps', 0) <= max_gap):
                 self._watch_rejection(payload, key, claimed_at, config, reason, item, pause_epoch)
                 return
             diagnostics={}

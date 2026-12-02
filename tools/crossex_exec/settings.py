@@ -26,6 +26,7 @@ SCHEMA = {
     'convergence_fraction': rule(0.5, 0.5, 0.9),
     'funding_stress_seconds': rule(-1, -1, 3600, integer=True),
     'watch_window_seconds': rule(0, 0, 30),
+    'watch_max_gap_bps': rule(10, 0, 500),
     'max_book_skew_ms': rule(500, 0, 500),
     'max_book_age_seconds': rule(1, 0, 1),
     'max_funding_diff_bps_h': rule(2, 0, 10),

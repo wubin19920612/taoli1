@@ -69,6 +69,21 @@ def test_disabled_and_far_rejections_are_immediate(sim):
     assert sim.skips() == [dict(id=k, reason='review_rejected', stage='review') for k in ('off', 'reversed')]
 
 
+def test_watch_max_gap_bps_catches_first_second_sweep_rebound(sim):
+    """复现首秒被扫至 -12 bp、+1s 反抽至 +52 bp 的实盘脉冲场景。"""
+    settings(sim, watch_window_seconds=12, watch_max_gap_bps=150)
+    price(sim, -12)
+    assert sim.engine.ingest(sim.trigger('aria-rebound')) is None
+    assert active(sim) == 1 and sim.skips() == []
+    sim.now[0] += 1
+    price(sim, -15)
+    assert sim.engine.step_watch() and active(sim) == 1
+    sim.now[0] += 2
+    price(sim, 52)
+    assert sim.engine.step_watch() and active(sim) == 0
+    assert len(sim.store.pairs(active=True)) == 1 and sim.skips() == []
+
+
 def test_absolute_backoff_to_atomic_pair_and_single_execution(sim):
     settings(sim, watch_window_seconds=12)
     row = enqueue(sim)
