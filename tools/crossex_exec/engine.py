@@ -946,8 +946,9 @@ class Engine:
             with self._lifecycle_lock:
                 if not self._closed:
                     versions=self.accounts.fee_snapshots
-                    self.store.set_meta('actual_fees',dict(at=now,rates={k:v.rate for k,v in versions.items()},
-                        maker_rates=self.maker_fees_for(instruments, now),
+                    published_at=self.clock()
+                    self.store.set_meta('actual_fees',dict(at=published_at,rates={k:v.rate for k,v in versions.items()},
+                        maker_rates=self.maker_fees_for(instruments, published_at),
                         times={k:v.captured_at for k,v in versions.items()}))
                     if keys-set(rates):
                         self.store.event('FEES_UNAVAILABLE',{'markets':sorted(keys-set(rates))})
