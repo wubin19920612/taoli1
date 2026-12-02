@@ -32,8 +32,8 @@ def exec_trigger_reason(payload, now):
     """执行器本地首筛，时间单位为 UTC 秒。"""
     try:
         tier, liquidity = payload.get('spread_tier'), payload.get('liquidity')
-        eligible = ((tier in ('0.5–1%', '1–2%', '2–5%', '>5%') and liquidity in ('gt50k', '5k-50k', '500-5k'))
-                    or (tier == '0.3–0.5%' and liquidity in ('gt50k', '5k-50k')))
+        eligible = (tier in ('0.2–0.3%', '0.3–0.5%', '0.5–1%', '1–2%', '2–5%', '>5%')
+                    and liquidity in ('gt50k', '5k-50k', '500-5k'))
         if (payload.get('strategy_version') != 'shadow-v2' or payload.get('variant') != 'conv-half'
                 or not eligible or payload.get('fake_flag') is not False):
             return 'skipped_filter'

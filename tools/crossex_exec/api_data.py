@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from tools.fill_sim.core import Market, walk
+from tools.fill_sim.core import Market, dec, walk
 from .limits import DEFAULT_VAR, MAX_LEG_USD, MAX_TOTAL_USD, MAX_EQUITY_DROP_USD
 from .admission import SKIP_REASONS
 from .public_store import public_read
@@ -156,11 +156,16 @@ def _vwap(orders):
 
 
 def _gap(orders, field):
-    entry = [_entries(orders, leg) for leg in (0, 1)]
-    if any(len(rows) != 1 for rows in entry):
-        return None
-    a, b = (number(rows[0].get(field)) for rows in entry)
-    return abs(a-b) if a is not None and b is not None else None
+    times = []
+    for leg in (0, 1):
+        try:
+            values = [number(o.get(field)) for o in _entries(orders, leg) if dec(o.get('filled', 0)) > 0]
+        except ValueError:
+            return None
+        if not values or None in values:
+            return None
+        times.append(min(values) if field == 'sent_ms' else max(values))
+    return abs(times[0] - times[1])
 
 
 def _instruments(pair):

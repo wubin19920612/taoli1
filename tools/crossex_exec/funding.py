@@ -134,13 +134,15 @@ def funding_continuity(store,anchor,snapshot):
     for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
         if not dec(row.get('filled',0)):
             continue
-        at=milliseconds(row['fill_ms'])
-        if at<epoch:
-            continue
-        key='|'.join((*route_symbol(row['instrument']),row['position_side']))
-        if not any(r['position_key']==key and r['created_ms']<=at
-                   and (r['closed_ms'] is None or at<=r['closed_ms']) for r in after.values()):
-            raise ValueError('program_funding_lifetime_missing')
+        times = (d['ts_ms'] for d in row['fills_detail']) if row.get('fills_detail') else (row['fill_ms'],)
+        for timestamp in times:
+            at = milliseconds(timestamp)
+            if at < epoch:
+                continue
+            key = '|'.join((*route_symbol(row['instrument']), row['position_side']))
+            if not any(r['position_key'] == key and r['created_ms'] <= at
+                       and (r['closed_ms'] is None or at <= r['closed_ms']) for r in after.values()):
+                raise ValueError('program_funding_lifetime_missing')
     expected,actual=defaultdict(lambda:dec(0)),defaultdict(lambda:dec(0))
     for rows,sign in ((after,1),(before,-1)):
         for row in rows.values():

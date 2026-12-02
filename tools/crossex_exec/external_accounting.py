@@ -5,12 +5,12 @@ Trade history proves quantity changes and checks account-book PnL/fees. The
 account book is the single cash source, so trades are not counted a second time.
 """
 from collections import defaultdict
-from functools import lru_cache
 
 from tools.fill_sim.core import dec, day
 from .external import ExternalUnverifiable, plain, route_symbol, digest, canonical_json
 from .external_fx import NATIVE_USD, quote_band, upper_contribution
 from .program_risk import journal_pnl, journal_fingerprint
+from .inventory import replay_pair_cashflows
 from .position_values import key_currency, usd_value
 from .funding import funding_positions, funding_continuity, daily_continuity, certify_daily
 from .cash_identity import cash_identity, program_contract_identity
@@ -88,7 +88,7 @@ def unique_rows(rows,key,start,end):
 
 
 def program_activity(store,activity,captured,anchor=None):
-    """Return settled daily funding only after program cash matches its fills."""
+    """逐笔核对程序现金流水后，返回已结算资金费。"""
     if activity['complete'] is not True:
         raise ValueError('history_coverage')
     start,end=activity['from_ms'],activity['to_ms']
@@ -96,29 +96,22 @@ def program_activity(store,activity,captured,anchor=None):
         raise ValueError('history_coverage')
     owned={}
     expected,actual=defaultdict(lambda:dec(0)),defaultdict(lambda:dec(0))
-    @lru_cache(maxsize=64)
-    def entries(pair_id):
-        return {r['leg']:r for r in store.iter_orders(pair_id=pair_id,reduce_only=False) if r.get('vwap')}
+    pairs = defaultdict(list)
     for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
         key=route_symbol(row['instrument'])
         owned[key]=program_contract_identity(row['instrument']) if key[0]=='crossex' else None
         if row['state'] not in ('TERMINAL','REJECTED') or row.get('accounting_pending'):
             raise ValueError('program_accounting_pending')
-        value=-dec(row.get('fee') or 0)
         quantity=dec(row.get('filled',0))
         if quantity and row.get('vwap') is None:
             raise ValueError('program_accounting_pending')
-        if row['reduce_only'] and quantity:
-            entry=entries(row['pair_id']).get(row['leg'])
-            if not entry:
-                raise ValueError('program_entry_missing')
-            value+=quantity*(dec(row['vwap'])-dec(entry['vwap']))*(1 if row['leg']==0 else -1)
-        if value:
-            at=row.get('fill_ms')
-            if at is None:
+        pairs[row['pair_id']].append(row)
+    for orders in pairs.values():
+        for row, at, value in replay_pair_cashflows(orders):
+            if value and not row.get('fills_detail') and row.get('fill_ms') is None:
                 raise ValueError('program_cash_time_unknown')
-            if start<=dec(at)<=end:
-                expected[key]+=value
+            if start <= at <= end:
+                expected[route_symbol(row['instrument'])] += value
     funding=new_funding=dec(0)
     def is_new(name,identity):
         return anchor is not None and identity not in anchor['history_index'][name]
@@ -469,7 +462,8 @@ class ExternalAccounting:
             i=external[symbol]
             if (row['exchange_type']!=i['exchange_type'] or row['business_type']!=i['business']
                     or row['fee_coin']!=i['quote'] or row['side'] not in ('BUY','SELL')
-                    or dec(row['qty'])<=0 or dec(row['price'])<=0 or dec(row['fee'])<0):
+                    or dec(row['qty'])<=0 or dec(row['price'])<=0
+                    or dec(row['fee']) < -dec(row['qty']) * dec(row['price']) * dec('.01')):
                 raise ValueError('trade_identity')
             if row['transaction_id'] in anchor['history_index']['crossex_trades']:
                 continue

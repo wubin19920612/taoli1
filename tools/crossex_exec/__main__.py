@@ -297,10 +297,12 @@ def main(argv=None):
                 while not shutdown and store.meta('state')!='HALTED':
                     try:
                         engine.tick()
-                        engine.reconcile_if_refresh_pending()
+                        maker_busy=getattr(engine, 'step_maker', lambda: False)() is True
+                        if not maker_busy:
+                            engine.reconcile_if_refresh_pending()
                         now=time.time()
-                        watched=engine.step_watch()
-                        if not watched:
+                        watched=not maker_busy and engine.step_watch()
+                        if not maker_busy and not watched:
                             consume_triggers(engine,store,source,pending_rows)
                         if now-last_status>=300:
                             emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,

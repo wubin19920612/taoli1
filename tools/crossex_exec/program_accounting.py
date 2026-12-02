@@ -1,5 +1,7 @@
 """Risk evidence from own executions, own funding, and own marked inventory."""
+from collections import defaultdict
 from tools.fill_sim.core import dec, day
+from .inventory import leg_inventory
 from .external import ExternalUnverifiable, plain, route_symbol
 from .external_accounting import midnight, history_index, settlement_state, BITGET_FUNDING
 from .ownership import program_contracts, journal_positions, require_program_observation
@@ -95,24 +97,21 @@ class _FundingStore:
 
 
 def program_floating(store,snapshot):
-    entries,remaining={},{}
+    groups = defaultdict(list)
     for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
         quantity=dec(row.get('filled',0))
         if not quantity:
             continue
-        leg=(row['pair_id'],row['leg'])
-        remaining[leg]=remaining.get(leg,dec(0))+quantity*(-1 if row['reduce_only'] else 1)
-        if not row['reduce_only']:
-            if leg in entries or row.get('vwap') is None:
-                raise ValueError('program_entry_unverifiable')
-            entries[leg]=row
-    values={}
-    for leg,qty in remaining.items():
-        if qty<0 or leg not in entries:
+        if quantity < 0 or row.get('vwap') is None:
             raise ValueError('program_entry_unverifiable')
+        groups[row['pair_id'], row['leg']].append(row)
+    values={}
+    for (_, leg), orders in groups.items():
+        inventory = leg_inventory(orders, leg)
+        qty = inventory['native_qty']
         if not qty:
             continue
-        row=entries[leg]
+        row = next(row for row in orders if not row['reduce_only'])
         key='|'.join((*route_symbol(row['instrument']),row['position_side']))
         remote=dec(snapshot['positions'].get(key,0))
         if remote<=0:
@@ -120,7 +119,7 @@ def program_floating(store,snapshot):
         mark=dec(snapshot['notionals'][key])/remote
         if mark<=0:
             raise ValueError('program_position_mark_unknown')
-        values[key]=values.get(key,dec(0))+qty*(mark-dec(row['vwap']))*(1 if row['position_side']=='long' else -1)
+        values[key]=values.get(key,dec(0))+qty*(mark-inventory['avg_entry_native'])*(1 if row['position_side']=='long' else -1)
     return values
 
 

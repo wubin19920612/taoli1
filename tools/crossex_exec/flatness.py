@@ -10,6 +10,8 @@ FINAL_FLAT_LOCKS = FLATTEN_LOCKS | frozenset(('unknown_order','unknown_close','a
 
 
 def require_local_flat(store, executor=None):
+    if any(p.get('maker_phase') not in (None, 'DONE') for p in store.iter_pairs(active=True)):
+        raise ValueError('local_orders_pending')
     if executor and (executor.pending_writes or executor.owned):
         raise ValueError('local_orders_pending')
     for row in store.iter_orders():

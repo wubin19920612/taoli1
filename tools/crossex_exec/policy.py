@@ -3,6 +3,7 @@ from dataclasses import dataclass, asdict, replace
 from enum import Enum
 from decimal import ROUND_CEILING, ROUND_FLOOR
 from tools.fill_sim.core import Book, Market, Spec, common_step, opening, dec, walk
+from .inventory import leg_inventory
 
 
 TARGET_LEVERAGE = '3'
@@ -281,6 +282,48 @@ def send_review(pair, orders, fees, now):
                 target_spread_bps=str(dec(pair['baseline_at_open']) + excess * (1 - frac)))
 
 
+def _opening_cost(orders, leg, quantity, fill, side, fee_key, rate):
+    if orders is None:
+        value = quantity * dec(fill[side]['vwap'])
+        opening_rate = dec(fill.get(fee_key, rate))
+        if opening_rate < 0:
+            raise ValueError('invalid_open_fee')
+        return value, value * opening_rate
+
+    rows = []
+    multiplier = None
+    estimated_fee = dec(0)
+    for order in orders:
+        if order['leg'] != leg:
+            continue
+        qty = dec(order['filled'])
+        if not qty:
+            continue
+        unit = dec(order.get('instrument', {}).get('quantity_multiplier', '1'))
+        if unit <= 0 or multiplier is not None and multiplier != unit:
+            raise ValueError('invalid_close_inputs')
+        multiplier = unit
+        price = order.get('vwap') or order.get('average_price')
+        if price is None:
+            price = dec(fill[side]['vwap']) * unit
+        row = dict(order, vwap=price, created_at=order.get('created_at', 0))
+        if row.get('fee') is None or row.get('accounting_pending'):
+            opening_rate = dec(fill.get(fee_key, rate))
+            if opening_rate < 0:
+                raise ValueError('invalid_open_fee')
+            estimated_fee += qty * dec(price) * opening_rate - dec(row.get('fee') or 0)
+        rows.append(row)
+    if not rows:
+        raise ValueError('invalid_open_orders')
+    inventory = leg_inventory(rows, leg)
+    filled = inventory['native_qty'] * multiplier
+    if filled < quantity:
+        raise ValueError('invalid_open_quantity')
+    value = quantity * (inventory['avg_entry_native'] / multiplier)
+    fee = (inventory['unamortized_open_fee'] + estimated_fee) * quantity / filled
+    return value, fee
+
+
 def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec(0), *, funding_settled_ok=False):
     """按多头开仓名义额计算净收益。盘口、数量及传入的资金费现金流均对应本次平仓。
 
@@ -299,8 +342,8 @@ def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec
     fill = pair.get('fill', {})
     orders = pair.get('open_orders')
     if orders is not None:
-        orders = sorted(orders, key=lambda order: order['leg'])
-        if [order['leg'] for order in orders] != [0, 1] or any(o.get('reduce_only') for o in orders):
+        orders = tuple(orders)
+        if {o['leg'] for o in orders} != {0, 1} or any(o.get('reduce_only') for o in orders):
             raise ValueError('invalid_open_orders')
     funding = dec(accrued_funding_usd)
     pnl = funding
@@ -309,26 +352,11 @@ def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec
         levels = book[levels_key] if isinstance(book, dict) else getattr(book, levels_key)
         close_value = dec(walk(levels, quantity=quantity)['notional'])
         rate = dec(fees[leg])
-        order = orders[leg] if orders is not None else {}
-        native_price = order.get('vwap') or order.get('average_price')
-        multiplier = dec(order.get('instrument', {}).get('quantity_multiplier', '1'))
-        if multiplier <= 0 or rate < 0 or close_value <= 0:
+        if rate < 0 or close_value <= 0:
             raise ValueError('invalid_close_inputs')
-        entry = dec(native_price)/multiplier if native_price is not None else dec(fill[side]['vwap'])
-        if entry <= 0:
+        open_value, open_fee = _opening_cost(orders, leg, quantity, fill, side, fee_key, rate)
+        if open_value <= 0:
             raise ValueError('invalid_entry_price')
-        open_value = quantity * entry
-        if orders is not None:
-            filled = dec(order['filled']) * multiplier
-            if filled < quantity:
-                raise ValueError('invalid_open_quantity')
-        if order.get('fee') is not None and not order.get('accounting_pending'):
-            open_fee = dec(order['fee']) * quantity / filled
-        else:
-            opening_rate = dec(fill.get(fee_key, rate))
-            if opening_rate < 0:
-                raise ValueError('invalid_open_fee')
-            open_fee = open_value * opening_rate
         if leg == 0:
             long_notional = open_value
             pnl += close_value - open_value

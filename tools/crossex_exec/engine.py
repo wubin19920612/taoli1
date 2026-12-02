@@ -16,6 +16,8 @@ from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_
                        record_leverage_outcome)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, limit_price, send_review, _review_funding_cost
 from .execution import Executor, NONTERMINAL
+from . import maker
+from .inventory import leg_inventory, replay_pair_cashflows
 from .limits import HardLimits, DEFAULT_VAR
 from .background import SnapshotCache, PeriodicWorker, account_failure_details, exception_details
 from .stops import StopLocks
@@ -30,7 +32,7 @@ from .universe import Universe, check_mapping_ratio, validate_resolved_market
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
 from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
-                        journal_positions, require_program_observation)
+                        journal_positions, program_contracts, require_program_observation)
 from .program_accounting import ProgramAccounting, read_program_snapshot
 from .flatness import flat_projection, FINAL_FLAT_LOCKS
 from .external_fx import NATIVE_USD, require_fresh_fx
@@ -185,13 +187,16 @@ class Engine:
         # account/alert/stop state uses the SAME Store RLock, never an AB/BA pair.
         self._alert_lock=self._lifecycle_lock=store.lock
         self._coordinator_lock=threading.RLock()
+        self._maker_step_lock=threading.Lock()
         self._review_cache_lock = threading.Lock()
         self._funding_review_cache = {}
         self._oi_payload_cache = {}
         self._account_fresh_streak=self._liability_clear_streak=0
         self._account_fresh_at=None
+        self._account_refresh_seq=self._account_published_seq=0
         self._equity_admin_active=False
         self._closed=False
+        self._startup_order_lists = set()
         self.workers=[]
         self.bases=None
         self.baseline=Baseline(store,clock)
@@ -262,6 +267,14 @@ class Engine:
                 raise ValueError('actual_fee_missing_or_stale')
             rates.append(version.rate)
         return rates
+
+    def maker_fees_for(self, instruments, now=None):
+        now = self.clock() if now is None else now
+        snapshots = getattr(self.accounts, 'maker_fee_snapshots', {})
+        if not isinstance(snapshots, dict):
+            return {}
+        return {i.market.key: snap.rate for i in instruments if (snap := snapshots.get(i.market.key))
+                and 0 <= now-snap.captured_at <= 3600}
 
     def check_order(self,intent):
         with self.store.lock:
@@ -609,10 +622,18 @@ class Engine:
             raise
         check_mapping_ratio([i.common() for i in instruments], books)
         self.universe.check_identity_prices(instruments, books)
-        _, top_excess, _ = self._top_pricing(instruments, books, baseline, values, limits, self.clock())
+        effective, top_excess, _ = self._top_pricing(instruments, books, baseline, values, limits, self.clock())
         # 给逐档成交均价的 Decimal 舍入预留余量。
         top_excess += dec('1e-9')
         fee_bps = 2 * sum(map(dec, fees)) * 10000
+        if values.get('maker_enabled') == 1:
+            rates = self.maker_fees_for(instruments)
+            for leg, inst in enumerate(instruments):
+                if inst.market.key in rates:
+                    cost = sum(map(dec, fees)) + dec(fees[1-leg]) + max(dec(0), dec(rates[inst.market.key]))
+                    fee_bps = min(fee_bps, cost * 10000)
+                    sides = [book.asks if leg else book.bids for book in books]
+                    top_excess = max(top_excess, (dec(sides[1][0][0])/dec(sides[0][0][0])-1)*10000-effective+dec('1e-9'))
         frac = dec(values.get('convergence_fraction', 0.5))
         if (top_excess - fee_bps < dec(values['min_excess_bps'])
                 or top_excess * frac - fee_bps < dec(values.get('min_target_net_bps', 5))):
@@ -721,6 +742,8 @@ class Engine:
                 if error.reason not in ('book_skew','book_stale') or attempt==retries:
                     raise
             except ValueError as error:
+                if values.get('maker_enabled') == 1 and str(error) == 'review_rejected' and top_prices:
+                    error.maker_context = books, effective, interests, available
                 if (values.get('watch_window_seconds', 0) > 0 and top_prices and len(error.args) == 1
                         and type(error.args[0]) is str and error.args[0] == 'review_rejected'):
                     cost = fee_bps + _review_funding_cost(funding, now, stress, [dict(notional=p) for p in top_prices])
@@ -737,15 +760,21 @@ class Engine:
         return snapshot
 
     def refresh_accounts(self):
+        with self._lifecycle_lock:
+            self._account_refresh_seq += 1
+            seq = self._account_refresh_seq
         started=self.clock()
         revision=self.store.meta('equity_baseline_revision',0)
         try:
             snapshot=self.read_account_snapshot()
             with self._lifecycle_lock:
                 if not self._closed:
-                    if self._equity_admin_active or revision!=self.store.meta('equity_baseline_revision',0):
+                    prior = self.store.meta('account_snapshot') or {}
+                    if (seq < self._account_published_seq or started < prior.get('captured_at', 0)
+                            or self._equity_admin_active or revision!=self.store.meta('equity_baseline_revision',0)):
                         self.store.event('ACCOUNT_REFRESH_SUPERSEDED',dict(started_at=started,revision=revision))
                         return
+                    self._account_published_seq = seq
                     if self.limits.program_scope:
                         # A certificate belongs to one account observation. The
                         # coordinator must recompute PnL before this new cache
@@ -761,6 +790,9 @@ class Engine:
         except Exception as error:
             with self._lifecycle_lock:
                 if not self._closed:
+                    if seq < self._account_published_seq:
+                        self.store.event('ACCOUNT_REFRESH_SUPERSEDED',dict(started_at=started,revision=revision))
+                        return
                     self._account_fresh_streak=self._liability_clear_streak=0
                     self.risk='STOP'
                     self.last_reconcile=0
@@ -915,6 +947,7 @@ class Engine:
                 if not self._closed:
                     versions=self.accounts.fee_snapshots
                     self.store.set_meta('actual_fees',dict(at=now,rates={k:v.rate for k,v in versions.items()},
+                        maker_rates=self.maker_fees_for(instruments, now),
                         times={k:v.captured_at for k,v in versions.items()}))
                     if keys-set(rates):
                         self.store.event('FEES_UNAVAILABLE',{'markets':sorted(keys-set(rates))})
@@ -977,7 +1010,17 @@ class Engine:
         if 'watch_pause_epoch' in pair and self._current_pause_epoch() != tuple(pair['watch_pause_epoch']):
             raise ValueError('open_gate_changed')
 
+    def active_maker_pair(self):
+        return next((p for p in self.store.iter_pairs(active=True) if p.get('entry_mode') == 'maker_taker'
+                     and p.get('maker_phase') not in (None, 'DONE')), None)
+
     def can_open(self,ignore_cids=()):
+        return self._can_open(ignore_cids)
+
+    def _can_open(self, ignore_cids=(), *, reserved_pair=None):
+        active = self.active_maker_pair()
+        if active and active['id'] != reserved_pair:
+            return False
         if self._observe_stop_file():
             return False
         try:
@@ -992,7 +1035,7 @@ class Engine:
                     for field in ('remaining','remote_remaining'))
         recent=rejected=0
         for o in self.executor.iter_orders(sent_since=self.clock()*1000-3600000):
-            if o['cid'] not in ignore_cids:
+            if o['cid'] not in ignore_cids and o.get('post_only_cancelled') is not True:
                 recent+=1
                 rejected+=o['state']=='REJECTED' or o.get('rejected',False)
         local_ok=(self.store.meta('single_failures',0)<3 and (not recent or dec(rejected)/recent<=dec('.3')))
@@ -1015,17 +1058,24 @@ class Engine:
         self.store.set_meta('live_mode',self.live)
         known={o['cid'] for o in self.executor.iter_orders(states=NONTERMINAL)
                if o['instrument']['market']['exchange']=='bitget'}
+        known_cross={o['cid'] for o in self.executor.iter_orders(states=NONTERMINAL)
+                     if o['instrument']['market']['exchange']!='bitget'}
         # Even a failed account/mode check cannot strand a durable INTENT or SENT.
         if self.limits.program_scope:
             retain_crash_claims(self.store)
         self.executor.recover()
         for pair in self.store.pairs(active=True):
+            if pair.get('maker_phase') not in (None,'DONE'):
+                pair['maker_phase']='RECOVERY'
+                self.store.pair(pair)
+                continue
             self.refresh_pair(pair)
             if self.needs_recovery(pair):
                 self.recover_pair(pair)
         started=self.clock()
         try:
-            self.snapshot=self.accounts.validate_startup()
+            validate = self.accounts.validate_startup
+            self.snapshot=validate(**_supported_options(validate, include_crossex_orders=True))
         except Exception:
             if self.store.meta('state')!='HALTING':
                 raise
@@ -1034,11 +1084,24 @@ class Engine:
             self.flatten_all('startup_halt_recovery')
             return
         self.account_cache.publish(self.snapshot,started)
+        self._startup_order_lists = {'open_orders','crossex_open_orders'}.intersection(self.snapshot)
         if any(o['clientOid'] not in known for o in self.snapshot.get('open_orders',[])):
             if self.store.meta('state')!='HALTING':
                 raise ValueError('foreign_bitget_unfilled_orders')
             self.alert('foreign_bitget_unfilled_orders')
+        if self._unknown_cross_orders(self.snapshot.get('crossex_open_orders',()), known_cross):
+            if self.store.meta('state')!='HALTING':
+                raise ValueError('foreign_crossex_unfilled_orders')
+            self.alert('foreign_crossex_unfilled_orders')
         self.limits.initialize(self.snapshot)
+        recovering = self.active_maker_pair()
+        if recovering and self.store.meta('state') != 'HALTING':
+            for _ in range(7):
+                self.step_maker()
+                after = self.active_maker_pair()
+                if not after or after == recovering:
+                    break
+                recovering = after
         # Rebuild from the immutable journal, including crash after terminal before pair save.
         for pair in self.store.pairs(active=True):
             self.refresh_pair(pair)
@@ -1054,6 +1117,10 @@ class Engine:
         if self.store.meta('state')!='HALTED':
             self.start_background(bases)
 
+    def _unknown_cross_orders(self, orders, known):
+        registered = {r['identity']['symbol'] for r in self.external.records().values() if r['registered']}
+        return any(o.get('text') not in known and o.get('symbol') not in registered for o in orders)
+
     def totals(self,*,program=True):
         if program and self.limits.program_scope:
             value=require_program_proof(self.store,self.snapshot,self.clock())
@@ -1061,24 +1128,32 @@ class Engine:
         total=daily=dec(0)
         today=day(self.clock())
         @lru_cache(maxsize=64)
-        def entries(pair_id):
-            return {o['leg']:o for o in self.executor.iter_orders(pair_id=pair_id,reduce_only=False) if o.get('vwap')}
-        for o in self.executor.iter_orders(exclude_states=('SHADOW',)):
-            if o['state']=='SHADOW':
-                continue
-            if o.get('accounting_pending'):
-                self.alert('accounting_pending')
-                continue
-            realized=-dec(o.get('fee') or 0)
-            if o['reduce_only'] and dec(o['filled']):
-                entry=entries(o['pair_id']).get(o['leg'])
-                if not entry or not o.get('vwap'):
+        def cashflows(pair_id):
+            rows = list(self.executor.iter_orders(pair_id=pair_id, exclude_states=('SHADOW','UNSENT')))
+            result = {}
+            for leg in (0, 1):
+                accounted = [o for o in rows if o.get('leg') == leg and not o.get('accounting_pending')]
+                try:
+                    for row, at, value in replay_pair_cashflows(accounted):
+                        sums = result.setdefault(row['cid'], [dec(0),dec(0)])
+                        sums[0] += value
+                        if day(int(at // 1000)) == today:
+                            sums[1] += value
+                except (ValueError, KeyError, TypeError):
                     self.alert('entry_accounting_unknown')
-                    continue
-                realized+=dec(o['filled'])*(dec(o['vwap'])-dec(entry['vwap']))*(1 if o['leg']==0 else -1)
-            total+=realized
-            if day((o.get('fill_ms') or o['created_at']*1000)/1000)==today:
-                daily+=realized
+            return result
+        for row in self.executor.iter_orders(exclude_states=('SHADOW','UNSENT')):
+            if row.get('accounting_pending'):
+                self.alert('accounting_pending')
+            elif not dec(row.get('filled',0)):
+                fee = dec(row.get('fee') or 0)
+                total -= fee
+                if fee and day((row.get('fill_ms') or row['created_at']*1000)/1000)==today:
+                    daily -= fee
+            else:
+                realized, today_cash = cashflows(row['pair_id']).get(row['cid'], (0,0))
+                total += realized
+                daily += today_cash
         floating=dec(self.snapshot['upnl']) if self.snapshot else dec(0)
         program_floating=floating
         external=bool(self.external.records()) and program
@@ -1133,6 +1208,20 @@ class Engine:
                 self.store.set_meta('last_upnl',observation)
             return baseline
 
+    def _entry_prices(self, pair, rows, *, fallback=False):
+        filled = [o for o in rows if dec(o.get('filled',0)) > 0]
+        if fallback:
+            filled = [dict(o, vwap=o.get('vwap') or o.get('average_price') or o['price']) for o in filled]
+        prices = []
+        for leg, raw in enumerate(pair['instruments']):
+            price = leg_inventory(filled, leg)['avg_entry_native']
+            if price is None and fallback and not filled:
+                legacy = [o for o in rows if o['leg'] == leg and not o['reduce_only']]
+                if len(legacy) == 1:
+                    price = dec(legacy[0].get('vwap') or legacy[0].get('average_price') or legacy[0]['price'])
+            prices.append(price / Instrument.load(raw).multiplier if price else None)
+        return prices
+
     def save_tracking_upnl(self,pair,books,now):
         """Persist a per-position exit-price estimate before any tracking close."""
         if not all(books):
@@ -1141,15 +1230,15 @@ class Engine:
             self.save_program_tracking_upnl(pair,books,now)
             return
         positions=dict((self.store.meta('last_upnl') or {}).get('positions',{}))
-        entries={o['leg']:o for o in self.executor.iter_orders(pair_id=pair['id'],reduce_only=False)}
         try:
+            rows=self.executor.orders(pair_id=pair['id'],exclude_states=('SHADOW','UNSENT'))
+            prices=self._entry_prices(pair, rows, fallback=True)
             for n,q in enumerate(self.quantities(pair)):
                 key=self.position_key(pair,n)
                 if not q:
                     positions.pop(key,None)
                     continue
-                entry=entries[n]
-                price=dec(entry.get('vwap') or entry.get('average_price') or entry['price'])/Instrument.load(entry['instrument']).multiplier
+                price=prices[n]
                 mark=dec(walk(books[n].bids if n==0 else books[n].asks,quantity=q)['vwap'])
                 positions[key]=str(q*(mark-price)*(1 if n==0 else -1))
         except (KeyError,ValueError,TypeError):
@@ -1165,7 +1254,7 @@ class Engine:
                 prior=self.store.meta('program_last_upnl') or {}
                 positions={k:v for k,v in prior.get('positions',{}).items() if k in owned}
                 quantities=journal_positions(self.store,pair_id=pair['id'])
-                entries={o['leg']:o for o in self.executor.iter_orders(pair_id=pair['id'],reduce_only=False)}
+                prices=self._entry_prices(pair,self.executor.orders(pair_id=pair['id'],exclude_states=('SHADOW','UNSENT')))
                 fx=(self.store.meta('account_snapshot') or {}).get('external_fx',{})
                 for n in (0,1):
                     key=self.position_key(pair,n)
@@ -1173,9 +1262,8 @@ class Engine:
                     if not native:
                         positions.pop(key,None)
                         continue
-                    entry=entries[n]
-                    multiplier=Instrument.load(entry['instrument']).multiplier
-                    price=dec(entry['vwap'])/multiplier
+                    multiplier=Instrument.load(pair['instruments'][n]).multiplier
+                    price=prices[n]
                     quantity=native*multiplier
                     mark=dec(walk(books[n].bids if n==0 else books[n].asks,quantity=quantity)['vwap'])
                     value=quantity*(mark-price)*(1 if n==0 else -1)
@@ -1276,7 +1364,7 @@ class Engine:
 
     def _reconcile_if_refresh_pending(self):
         """当 5s 账户刷新使 program_scope 证明进入 external_refresh_pending 时，零网络重认已发布快照。"""
-        if (not self.limits.program_scope
+        if (not self.limits.program_scope or self.active_maker_pair()
                 or self._equity_admin_active
                 or self.store.meta('state') in ('HALTING', 'HALTED')
                 or (self.store.meta('external_income') or {}).get('reason') != 'external_refresh_pending'
@@ -1311,6 +1399,12 @@ class Engine:
                 self.risk='STOP'
                 if equity_halt:
                     self.flatten_all('circuit_breaker')
+                return
+            if (self.limits.program_scope and self.snapshot.get('program_contracts') !=
+                    [list(k) for k in sorted(program_contracts(self.store))]):
+                self.risk = 'STOP'
+                self.store.set_meta('external_income', dict(verified=False, reason='external_refresh_pending', at=self.clock()))
+                self.enforce_account_protection()
                 return
             same=self.reconcile_positions(self.snapshot)
             self.last_reconcile=self.clock()
@@ -1358,6 +1452,8 @@ class Engine:
                     daily=min(daily,dec(equity)-dec(daily_base['equity']))
             recent=rejected=0
             for o in self.store.iter_orders(sent_since=self.clock()*1000-3600000):
+                if o.get('post_only_cancelled') is True:
+                    continue
                 recent+=1
                 rejected+=o['state']=='REJECTED' or o.get('rejected',False)
             settings=self.risk_settings()
@@ -1683,7 +1779,30 @@ class Engine:
                 if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
                     raise AdmissionError('fee_or_market_invalid')
                 watch_eligible = True
-            books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
+            try:
+                books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
+            except ValueError as taker_error:
+                if (values.get('maker_enabled') != 1 or str(taker_error) != 'review_rejected'
+                        or not hasattr(taker_error, 'maker_context')):
+                    raise
+                rates = self.maker_fees_for(instruments)
+                if not rates:
+                    raise
+                books, effective, interests, available = taker_error.maker_context
+                try:
+                    quote = maker.quote_maker(instruments, books, fees, rates, funding, turnovers, effective,
+                                              values, available, self.limits.leg, interests, self.clock())
+                except ValueError as error:
+                    if str(error) == 'review_rejected':
+                        error.top_gap_bps = min(error.top_gap_bps, getattr(taker_error, 'top_gap_bps', dec('1e20')))
+                    raise
+                evidence = opening_limits.outlier(tuple(i.market.exchange for i in instruments), books,
+                         self.reference_snapshot(instruments), quote['excess_bps'], self.clock())
+                quote.update(taker_fees=fees)
+                if self.clock()-now > 120:
+                    raise ValueError('open_gate_changed')
+                return self._open_maker_pair(identity, base, instruments, books, quote, funding, turnovers,
+                                             evidence, config, item=item)
             if not self.can_open():
                 if self._reconcile_if_refresh_pending() and self.can_open():
                     self.check_new_risk(values)
@@ -1812,8 +1931,383 @@ class Engine:
                     reduce_only=reduce,created_at=self.clock(),estimate=(str(dec(estimate)*i.multiplier) if estimate is not None else None)
                     if reduce else str(dec(pair['fill']['buy' if leg==0 else 'sell']['vwap'])*i.multiplier))
 
+    def _open_maker_pair(self, identity, base, instruments, books, quote, funding, turnovers, evidence, config, *, item=None):
+        values, reservation = config['values'], quote['reservation']
+        leg = reservation['maker_leg']
+        fees = quote['taker_fees']
+        fill = dict(quote, buy=dict(vwap=quote['limits'][0]), sell=dict(vwap=quote['limits'][1]),
+                    fee_a=fees[0], fee_b=fees[1], convergence_fraction=values['convergence_fraction'])
+        with self.executor.lock, self.store.transaction():
+            now = self.clock()
+            active = self.store.pairs(active=True)
+            if (not self.can_open() or self.settings.read() != config or len(active) >= min(3, values['max_open_pairs'])
+                    or any(p['base'] == base for p in active)):
+                raise ValueError('open_gate_changed')
+            epoch = self._current_pause_epoch()
+            if item and (epoch != item.pause_epoch or now >= item.expires_at):
+                raise ValueError('open_gate_changed')
+            anchor = require_program_proof(self.store, self.account_cache.read(), now) if self.live else self.store.meta('external_income')
+            pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
+                        entry_mode='maker_taker', maker_phase='RESERVED', maker_reservation=reservation,
+                        certified_proof_anchor=deepcopy(anchor), expires_at=now+float(values['maker_ttl_seconds']),
+                        watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
+                        open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
+                        instruments=[i.dump() for i in instruments], fill=fill, funding=funding, turnovers=turnovers,
+                        config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
+                        remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
+                        next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0)
+            intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
+                          role='maker_open', time_in_force='POC')
+            pair['maker_cid'] = intent['cid']
+            self.store.pair(pair)
+            self.executor.prepare(intent)
+            if item:
+                self.store.complete_watch_open(identity, pair['id'])
+        if item:
+            self._watch.pop(item.key, None)
+        def authorize(order):
+            current = self.store.get_pair(pair['id']) or {}
+            if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
+                    or current.get('maker_cid') != order['cid'] or current.get('maker_reservation') != reservation):
+                raise ValueError('open_gate_changed')
+            self._check_watch_epoch(pair)
+            self.check_send_config(pair, instruments)
+            self.check_cached_volumes(instruments, values)
+            self.check_order(order)
+            limits = self.opening_limits.restricted(values)
+            baseline = self.baseline.require(base, *(i.market.exchange for i in instruments))
+            limits.flat(baseline)
+            effective, _, _ = self._top_pricing(instruments, books, baseline, values, limits, self.clock())
+            if effective > dec(pair['baseline_at_open']):
+                raise ValueError('baseline_changed')
+            limits.funding(funding)
+            check_gate_send_oi(instruments, pair['open_interests'], self.clock(), 'send', bounded_oi_failures)
+            rates = self.maker_fees_for(instruments)
+            limits.outlier(tuple(i.market.exchange for i in instruments), books, self.reference_snapshot(instruments),
+                           quote['excess_bps'], self.clock())
+            if (not self._can_open(reserved_pair=pair['id']) or self.fees_for(instruments) != fees
+                    or instruments[leg].market.key not in rates
+                    or max(dec(0), dec(rates[instruments[leg].market.key])) != dec(reservation['maker_fee_rate'])
+                    or self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at
+                    or any(s['next']-self.clock() < 1800 or self.clock()-s['captured_at'] > 300 for s in funding)):
+                raise ValueError('open_gate_changed')
+            limits.books(books, self.clock(), send=True)
+            self._check_watch_epoch(pair)
+        pair['maker_phase'] = 'POST_SENT'
+        self.store.pair(pair)
+        order = self.executor.execute_maker_open(intent, authorize_send=authorize)
+        if order['state'] in ('UNSENT','REJECTED','SHADOW'):
+            pair.update(maker_phase='DONE', state={'UNSENT':'SKIPPED','REJECTED':'CLOSED','SHADOW':'SHADOW'}[order['state']])
+            if order['state'] == 'REJECTED':
+                pair.update(exit_reason='post_only_rejected' if order.get('post_only_cancelled') else 'maker_rejected',
+                            closed_at=self.clock())
+        elif order['state'] == 'ACK':
+            pair.update(maker_phase='RESTING', last_hedge_book_at=self.clock())
+        else:
+            pair['maker_phase'] = 'RECOVERY'
+            self.alert('unknown_order')
+        self.store.pair(pair)
+        if order['state'] == 'REJECTED':
+            self._reconcile_maker_done(pair)
+        return pair
+
+    def _maker_stopped(self, pair):
+        return (self._observe_stop_file() or self.store.meta('state') in ('HALTING','HALTED')
+                or self.store.meta('flatten_requested') or self._current_pause_epoch() != tuple(pair['watch_pause_epoch']))
+
+    def _maker_risk_breached(self, pair):
+        try:
+            snap = self.account_cache.read()
+            margins = snap['margins']
+            if any(m is not None and dec(m) < 2 for m in margins):
+                self.store.set_meta('flatten_requested', True)
+            return (self.limits.check_equity(snap) or self.limits.liabilities(snap)['blocking']
+                    or len(margins) != 2 or any(m is None or dec(m) < 3 for m in margins)
+                    or self.store.meta('account_snapshot_error') or self.store.meta('position_mismatch')
+                    or self.store.meta('daily_loss_day') == day(self.clock()) or bool(self.stops)
+                    or any(o['cid'] != pair['maker_cid'] for o in self.executor.iter_orders(states=('UNKNOWN',))))
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            return True
+
+    def _cancel_maker(self, pair, row, reason):
+        pair.update(maker_phase='CANCEL_PENDING', cancel_reason=reason,
+                    cancel_started_at=pair.get('cancel_started_at', self.clock()), cancel_count=pair.get('cancel_count',0)+1)
+        self.store.pair(pair)
+        try:
+            self.executor.adapter(row).cancel(row)
+        except Exception:
+            self.store.event('CANCEL_UNKNOWN', cid=row['cid'])
+
+    def step_maker(self):
+        if not self._maker_step_lock.acquire(blocking=False):
+            return False
+        try:
+            with self._coordinator_lock:
+                pair = self.active_maker_pair()
+                if pair is None:
+                    return False
+                previous = pair.copy()
+                work = self._step_maker(pair)
+                if pair != previous:
+                    self.store.pair(pair)
+                if pair['maker_phase'] == 'DONE' and not (pair.get('repair_stopped') or pair.get('maker_position_wait')):
+                    self._reconcile_maker_done(pair)
+            if work is not None:
+                self._poll_maker_work(pair, work)
+            return True
+        finally:
+            self._maker_step_lock.release()
+
+    def _reconcile_maker_done(self, pair):
+        if self.limits.program_scope:
+            contracts = [list(k) for k in sorted(program_contracts(self.store))]
+            def matches():
+                cached = self.store.meta('account_snapshot') or {}
+                return (cached.get('program_contracts') == contracts
+                        and cached.get('captured_at', 0) >= pair.get('remote_captured_at', 0))
+            if not matches():
+                self.refresh_accounts()
+                if not matches():
+                    return
+        if not self._reconcile_if_refresh_pending():
+            self.reconcile()
+
+    def _poll_maker_work(self, pair, rows):
+        """锁外补账或单次查单，回锁后仅推进仍属于该阶段的委托。"""
+        if pair['maker_phase'] == 'SETTLING':
+            for row in rows:
+                self.executor.account(row)
+            return
+        recovery = pair['maker_phase'] == 'RECOVERY'
+        for row in rows:
+            if recovery and self.live and row['state'] in NONTERMINAL:
+                cancel = self.executor.adapter(row).cancel
+                try:
+                    cancel(row, **_supported_options(cancel, deadline=time.monotonic() + .8))
+                except Exception:
+                    self.store.event('CANCEL_UNKNOWN', cid=row['cid'])
+            try:
+                self.executor.poll_order_once(row, deadline_seconds=.8)
+            except Exception:
+                pass
+        with self._coordinator_lock:
+            current = self.store.get_pair(pair['id'])
+            if not current or current['maker_phase'] != pair['maker_phase']:
+                return
+            if recovery:
+                orders = self.executor.orders(pair_id=current['id'])
+                if any(o['state'] in (*NONTERMINAL, 'INTENT') for o in orders):
+                    self.alert('unknown_order')
+                    return
+                leg = current['maker_reservation']['maker_leg']
+                qty = sum(dec(o['filled']) for o in orders if not o['reduce_only'] and o['leg'] == leg)
+                current.update(M_final=str(qty * Instrument.load(current['instruments'][leg]).multiplier),
+                               maker_phase='REDUCING' if qty else 'SETTLING')
+                current.pop('pending_hedge_cid', None)
+                current.pop('pending_hedge_deadline', None)
+                current.pop('pending_reduce_cid', None)
+                current.pop('pending_reduce_deadline', None)
+            elif current.get('pending_reduce_cid') == rows[0]['cid']:
+                row = self.executor.order(rows[0]['cid'])
+                if row['state'] not in NONTERMINAL:
+                    current.pop('pending_reduce_cid')
+                    current.pop('pending_reduce_deadline')
+                elif self.clock() >= current['pending_reduce_deadline']:
+                    current['maker_phase'] = 'RECOVERY'
+                    self.alert('unknown_order')
+            elif current.get('pending_hedge_cid') == rows[0]['cid']:
+                row = self.executor.order(rows[0]['cid'])
+                if row['state'] == 'TERMINAL':
+                    filled = dec(row['filled']) * Instrument.load(row['instrument']).multiplier
+                    current.update(H_filled=str(dec(current['H_filled']) + filled),
+                                   hedge_attempts=current['hedge_attempts'] + 1)
+                    gap = dec(current['M_final']) - dec(current['H_filled'])
+                    if not gap:
+                        current['maker_phase'] = 'SETTLING'
+                    elif gap < dec(current['fill']['min_hedgeable_qty']) or current['hedge_attempts'] >= 2:
+                        current['maker_phase'] = 'REDUCING'
+                    current.pop('pending_hedge_cid')
+                    current.pop('pending_hedge_deadline')
+                elif self.clock() >= current['pending_hedge_deadline'] or row['state'] == 'UNKNOWN':
+                    current['maker_phase'] = 'RECOVERY'
+                    self.alert('unknown_order')
+            self.store.pair(current)
+
+    def _step_maker(self, pair):
+        phase, now = pair['maker_phase'], self.clock()
+        reservation = pair['maker_reservation']
+        maker_leg, hedge_leg = reservation['maker_leg'], reservation['hedge_leg']
+        instruments = [Instrument.load(raw) for raw in pair['instruments']]
+        minimum = dec(pair['fill']['min_hedgeable_qty'])
+        def fetch_book():
+            return self.fetch_opening_books([instruments[hedge_leg]], timeout_seconds=.6)[0]
+
+        def hedge_book(book, quantity):
+            return maker.check_resting_hedge_book(reservation, book, quantity, self.clock(),
+                         pair['config_at_open']['values'].get('max_book_age_seconds', 1))
+        if phase in ('RESTING','CANCEL_PENDING'):
+            row = self.executor.order(pair['maker_cid'])
+            if phase == 'RESTING':
+                reason = ('maker_risk_gate' if self._maker_risk_breached(pair) else
+                          'maker_stopped' if self._maker_stopped(pair) else 'maker_ttl' if now >= pair['expires_at'] else
+                          'funding_near' if any(s['next']-now < 1800 for s in pair['funding']) else None)
+                if reason:
+                    self._cancel_maker(pair, row, reason)
+                    return
+            if now-pair.get('last_poll_at',-1) >= .25:
+                pair['last_poll_at'] = now
+                try:
+                    row = self.executor.poll_order_once(row)
+                except Exception:
+                    row = self.executor.order(row['cid'])
+                    if phase == 'RESTING' and row['state'] != 'UNKNOWN':
+                        self._cancel_maker(pair, row, 'maker_status_unavailable')
+                        return
+            if row['state'] == 'UNKNOWN':
+                pair['maker_phase'] = 'RECOVERY'
+                self.alert('unknown_order')
+                return
+            seen = dec(row['filled']) * instruments[maker_leg].multiplier
+            pair['M_seen'] = str(seen)
+            if row['state'] == 'TERMINAL':
+                if not seen and not pair.get('cancel_reason') and (row.get('post_only_cancelled') or row.get('rejected')):
+                    pair['cancel_reason'] = 'post_only_rejected' if row.get('post_only_cancelled') else 'maker_rejected'
+                pair.update(M_final=str(seen), maker_phase='SETTLING' if not seen else
+                            'REDUCING' if self._maker_stopped(pair) or pair.get('cancel_reason') == 'maker_risk_gate'
+                            else 'HEDGE_PENDING')
+            elif phase == 'CANCEL_PENDING':
+                age = self.clock()-pair['cancel_started_at']
+                if age >= self.executor.confirm_timeout:
+                    pair['maker_phase'] = 'RECOVERY'
+                    self.alert('unknown_order')
+                elif age >= 1.5 and pair['cancel_count'] == 1:
+                    self._cancel_maker(pair,row,pair['cancel_reason'])
+            elif seen >= minimum:
+                self._cancel_maker(pair,row,'fill_lock_cancel')
+            elif seen and now-pair.setdefault('oldest_unhedged_at', now) >= 1:
+                self._cancel_maker(pair,row,'dust_timeout')
+            elif now-pair.get('last_hedge_book_at',-1) >= .60:
+                pair['last_hedge_book_at'] = now
+                ok, reason = hedge_book(fetch_book(), dec(reservation['quantity'])-seen)
+                if not ok:
+                    self._cancel_maker(pair,row,reason)
+            return
+        if phase == 'HEDGE_PENDING':
+            if pair.get('pending_hedge_cid'):
+                return [self.executor.order(pair['pending_hedge_cid'])]
+            gap = dec(pair['M_final'])-dec(pair['H_filled'])
+            quantity = maker.floor_step(gap, instruments[hedge_leg].common().spec.qty_step) if gap > 0 else dec(0)
+            if gap <= 0:
+                pair['maker_phase'] = 'SETTLING'
+            elif (self._maker_stopped(pair) or quantity < minimum or pair['hedge_attempts'] >= 2
+                  or not hedge_book(book := fetch_book(), quantity)[0]):
+                pair['maker_phase'] = 'REDUCING'
+            else:
+                intent = dict(self.new_intent(pair,hedge_leg,quantity,reservation['hedge_limit_price'],False),
+                              role='hedge_open', time_in_force='IOC', reserved_hedge_authorized=True)
+                def authorize(order):
+                    if self._maker_stopped(pair):
+                        raise ValueError('reserved_hedge_stopped')
+                    self.external.check_order(order)
+                    self.limits.check_order(order)
+                    ok, reason = hedge_book(book, quantity)
+                    if not ok or self._maker_stopped(pair):
+                        raise ValueError(reason or 'reserved_hedge_stopped')
+                try:
+                    row = self.executor.execute_reserved_hedge(intent, authorize_send=authorize)
+                except Exception:
+                    row = self.executor.order(intent['cid']) or {'state':'UNSENT'}
+                if row['state'] in ('UNSENT','REJECTED'):
+                    pair['maker_phase'] = 'REDUCING'
+                elif row['state'] == 'UNKNOWN':
+                    pair['maker_phase'] = 'RECOVERY'
+                    self.alert('unknown_order')
+                else:
+                    pair.update(pending_hedge_cid=row['cid'], pending_hedge_deadline=self.clock()+self.executor.confirm_timeout)
+                    return [row]
+            return
+        if phase in ('RESERVED','POST_SENT','RECOVERY'):
+            pair['maker_phase'] = 'RECOVERY'
+            self.executor.flush()
+            with self.executor.lock:
+                for row in self.executor.iter_orders(pair_id=pair['id'], states=('INTENT',)):
+                    if row['cid'] not in self.executor.owned:
+                        self.executor.save(dict(row, state='UNSENT', reason='orphan_before_send',
+                                                accounting_pending=False), 'UNSENT')
+            return self.executor.orders(pair_id=pair['id'], states=NONTERMINAL)
+        if phase not in ('REDUCING','SETTLING'):
+            raise ValueError('invalid_maker_phase')
+        if phase == 'REDUCING' and pair.get('pending_reduce_cid'):
+            return [self.executor.order(pair['pending_reduce_cid'])]
+        rows = self.executor.orders(pair_id=pair['id'], exclude_states=('SHADOW', 'UNSENT'))
+        if any(o['state'] in NONTERMINAL or o['state']=='INTENT' for o in rows):
+            pair['maker_phase'] = 'RECOVERY'
+            return
+        if self.executor.pending_writes:
+            self.executor.flush()
+            if self.executor.pending_writes:
+                return
+        self.refresh_pair(pair)
+        local_left, local_right = map(dec, pair['remaining'])
+        if (dec(pair.get('M_final', 0)) or local_left or local_right) and not self.resolve_exposure(pair):
+            return
+        left, right = map(dec, pair.get('maker_observed_remaining', self.quantities(pair)))
+        local_gap, remote_gap = local_left - local_right, left - right
+        if ((not local_gap and (left, right) != (local_left, local_right))
+                or local_gap and local_gap * remote_gap <= 0):
+            pair['maker_phase'] = 'SETTLING'
+            if now >= pair.setdefault('maker_position_deadline', now + self.executor.confirm_timeout):
+                pair.update(maker_phase='DONE', maker_position_wait=True)
+                self.store.set_meta('position_mismatch', True)
+                self.alert('position_mismatch')
+                self.refresh_pair(pair)
+            return
+        pair.pop('maker_position_deadline', None)
+        if local_gap:
+            pair['maker_phase'] = 'REDUCING'
+            attempt = pair.get('maker_reductions', 0)
+            if attempt < 3:
+                pair['maker_reductions'] = attempt + 1
+                self.store.pair(pair)
+                try:
+                    row = self.reduce(pair, int(local_gap < 0), min(abs(local_gap), abs(remote_gap)),
+                                      (5,15,30)[attempt], defer_confirm=True)
+                    if row['state'] in NONTERMINAL:
+                        pair.update(pending_reduce_cid=row['cid'],
+                                    pending_reduce_deadline=self.clock()+self.executor.confirm_timeout)
+                        return [row]
+                    return
+                except Exception as error:
+                    self.store.event('MAKER_REDUCTION_FAILED', dict(pair_id=pair['id'], attempt=attempt+1,
+                                                                    **review_failure_details(error)))
+                    if attempt < 2 and not (str(error).startswith('reduction_below_min') or str(error) == 'invalid_price'):
+                        return
+            pair.update(repair_stopped=True, maker_phase='DONE', next_close=self.clock()+2)
+            self.store.pair(pair)
+            self.unhedged(pair)
+            return
+        if phase == 'REDUCING':
+            pair['maker_phase'] = 'SETTLING'
+            return
+        if not pair.get('settling_account_tried'):
+            pending = [o for o in rows if o['state'] == 'TERMINAL' and o.get('accounting_pending')]
+            if pending:
+                pair['settling_account_tried'] = True
+                return pending
+        if left:
+            buy, sell = self._entry_prices(pair, rows, fallback=True)
+            gross = (sell/buy-1)*10000
+            pair['excess_at_open'] = str(gross-dec(pair['baseline_at_open']))
+            pair['fill'].update(quantity=str(left), gross_bps=float(gross), excess_bps=pair['excess_at_open'],
+                                buy=dict(vwap=str(buy), notional=str(left*buy), qty=str(left)),
+                                sell=dict(vwap=str(sell), notional=str(right*sell), qty=str(right)))
+        else:
+            pair['exit_reason'] = pair.get('cancel_reason') or 'maker_unfilled'
+        pair['maker_phase'] = 'DONE'
+        self.refresh_pair(pair)
+
     def refresh_pair(self,pair):
-        orders=self.executor.orders(pair_id=pair['id'])
+        orders=self.executor.orders(pair_id=pair['id'], exclude_states=('SHADOW', 'UNSENT'))
         entries=sorted([o for o in orders if not o['reduce_only']],key=lambda o:o['leg'])
         for field,name in (('sent_ms','send_delta_ms'),('fill_ms','fill_delta_ms')):
             values=[o.get(field) for o in entries]
@@ -1844,7 +2338,9 @@ class Engine:
         pair['remaining']=[str(q) for q in remaining]
         pair['accounting_pending']=pending
         pair['net_usd']=str(cash-fees) if not pending and not any(remaining) and not unknown else None
-        if unknown:
+        if pair.get('entry_mode') == 'maker_taker' and pair.get('maker_phase') not in (None,'DONE'):
+            pair['state']='OPENING'
+        elif unknown:
             pair['state']='UNKNOWN'
         elif not any(remaining) and not any(map(dec,pair.get('remote_remaining',['0','0']))) and not pair.get('remote_pending'):
             pair.update(state='CLOSED',closed_at=pair.get('closed_at',self.clock()))
@@ -1909,10 +2405,21 @@ class Engine:
         """Query, cancel if unresolved, then read BOTH positions; never rewrite fills."""
         if not self.live:
             return False
-        self.executor.recover(startup=False,pair_id=pair['id'])
+        if pair.get('maker_phase') not in ('REDUCING', 'SETTLING'):
+            self.executor.recover(startup=False,pair_id=pair['id'],retry_accounting=False)
         try:
+            started = self.clock()
             snapshot=self.accounts.position_snapshot()
+            if pair.get('maker_phase') in ('REDUCING','SETTLING'):
+                latest = max((max(float(o.get('fill_observed_at',0)),float(o.get('fill_ms') or 0)/1000)
+                              for o in self.executor.iter_orders(pair_id=pair['id']) if dec(o.get('filled',0))), default=0)
+                if latest and snapshot.get('captured_at',started) <= latest:
+                    raise ValueError('account_snapshot_stale')
             self.save_remote(pair,snapshot)
+            if pair.get('entry_mode') == 'maker_taker' or pair.get('maker_position_wait'):
+                pair['maker_observed_remaining'] = [
+                    str(dec(snapshot['positions'].get(self.position_key(pair, n), 0)) * Instrument.load(raw).multiplier)
+                    for n, raw in enumerate(pair['instruments'])]
             self.roll_daily_upnl(snapshot,snapshot.get('captured_at',self.clock()))
         except Exception:
             self.alert('unknown_exposure_unavailable')
@@ -1920,6 +2427,22 @@ class Engine:
         self.store.event('POSITION_RECOVERY',{'pair_id':pair['id'],'remaining':pair['remote_remaining'],
             'unresolved':[o['cid'] for o in self.executor.iter_orders(pair_id=pair['id'],states=NONTERMINAL)]})
         self.refresh_pair(pair)
+        local = list(map(dec, pair['remaining']))
+        if (pair.get('maker_phase') == 'DONE' and pair.get('entry_mode') == 'maker_taker'
+                and local[0] == local[1] > 0 and self.quantities(pair) != local
+                and not next(self.executor.iter_orders(pair_id=pair['id'], states=(*NONTERMINAL, 'INTENT')), None)):
+            pair['maker_position_wait'] = True
+        if pair.get('maker_position_wait'):
+            if list(map(dec, pair['maker_observed_remaining'])) != local:
+                deadline = pair.setdefault('maker_position_deadline', started + self.executor.confirm_timeout)
+                self.store.pair(pair)
+                if self.clock() >= deadline:
+                    self.store.set_meta('position_mismatch', True)
+                    self.alert('position_mismatch')
+                return False
+            pair.pop('maker_position_wait')
+            pair.pop('maker_position_deadline', None)
+            self.store.pair(pair)
         self.clear_repair_locks(pair)
         self.stops.discard('unknown_exposure_unavailable')
         return True
@@ -1946,19 +2469,25 @@ class Engine:
             deepest,estimate=priced['deepest'],priced['vwap']
         except ValueError:
             deepest=levels[-1][0]
-        price=limit_price(deepest,side,i.tick,bps)
+        try:
+            price=limit_price(deepest,side,i.tick,bps)
+        except ValueError as error:
+            if not (str(error) == 'invalid_price' and side == 'sell' and dec(deepest) >= dec(i.tick) > 0
+                    and 0 <= dec(bps) < 10000):
+                raise
+            price = i.tick
         if quantity*dec(price)<dec(i.spec.min_notional):
             raise ValueError('reduction_below_min_notional')
         skew=book_skew_ms(pair['last_books'])
         pair['close_book_skew_ms']=float(skew) if skew is not None else None
         return self.new_intent(pair,leg,quantity,price,True,estimate)
 
-    def reduce(self,pair,leg,quantity,bps):
+    def reduce(self,pair,leg,quantity,bps,*,defer_confirm=False):
         if not self.live:
             raise ValueError('shadow_position_cannot_reduce')
         intent=self.reduction_intent(pair,leg,quantity,bps)
         self.store.pair(pair)
-        return self.executor.execute(intent)
+        return self.executor.execute(intent,defer_confirm=defer_confirm)
 
     def unhedged(self,pair):
         a,b=self.quantities(pair)
@@ -2056,7 +2585,7 @@ class Engine:
             return
         if self.clock()<pair.get('next_close',0):
             # Backoff governs new reductions, never delayed fill confirmation.
-            self.executor.recover(startup=False,pair_id=pair['id'])
+            self.executor.recover(startup=False,pair_id=pair['id'],retry_accounting=False)
             self.refresh_pair(pair)
             return
         pair.update(exit_reason=pair.get('exit_reason',reason),close_attempts=pair.get('close_attempts',0)+1)
@@ -2068,8 +2597,10 @@ class Engine:
             # retain a durable exit obligation. Delay starts AFTER this round.
             if pair['state']!='CLOSED':
                 pair['next_close']=self.clock()+min(60,2**min(pair['close_attempts'],6))
+                if pair.get('maker_position_wait') and self.clock() < pair.get('maker_position_deadline', 0):
+                    pair['next_close'] = 0
                 self.store.pair(pair)
-                if pair.get('remote_pending') or len(set(self.quantities(pair)))>1:
+                if not pair.get('maker_position_wait') and (pair.get('remote_pending') or len(set(self.quantities(pair)))>1):
                     self.unhedged(pair)
                 self.store.event('CLOSE_RETRY',dict(pair_id=pair['id'],attempt=pair['close_attempts'],
                                                    next_close=pair['next_close']))
@@ -2218,12 +2749,12 @@ class Engine:
             sell=walk(books[0].bids,quantity=a)
             buy=walk(books[1].asks,quantity=b)
             spread=(dec(buy['vwap'])/dec(sell['vwap'])-1)*10000
-            opens=list(self.store.iter_orders(pair_id=pair['id'],reduce_only=False))
-            if len(opens)!=2:
+            rows=self.executor.orders(pair_id=pair['id'],exclude_states=('SHADOW','UNSENT'))
+            entry=self._entry_prices(pair,rows,fallback=True)
+            if not all(entry):
                 self.alert('entry_accounting_unknown')
                 return
-            opens.sort(key=lambda o:o['leg'])
-            entry=[dec(o.get('vwap') or o.get('average_price') or o['price'])/Instrument.load(o['instrument']).multiplier for o in opens]
+            opens=[o for o in rows if not o['reduce_only'] and dec(o.get('filled',0))]
             entry_spread=(entry[1]/entry[0]-1)*10000
             notional=a*entry[0]
             pnl=a*(dec(sell['vwap'])-entry[0]+entry[1]-dec(buy['vwap']))
@@ -2251,22 +2782,55 @@ class Engine:
         status=dict(attempt_id=uuid.uuid4().hex,verified=False,program_flat=False,account_flat=False,
                     external_positions={},started_at=self.clock(),captured_at=None,reason=reason)
         self.store.set_meta('flatten_status',status)
-        if halting and self.clock()<self.next_halt and reason!='shutdown':
+        if (halting and self.clock()<self.next_halt and reason!='shutdown' and
+                not any(p.get('maker_position_wait') and not p.get('next_close') for p in self.store.iter_pairs(active=True))):
             return status
         if halting:
             self.halt_attempts+=1
         try:
-            self.executor.recover(startup=False)
+            managed = self.active_maker_pair()
+            check_orders = (bool(managed) or self.settings.read()['values'].get('maker_enabled') == 1
+                            or isinstance(self.accounts, Accounts))
+            # 运行中的挂单由下一拍在协调锁外撤查。关机没有下一拍，必须在退出前确认。
+            self.executor.recover(startup=False, managed_pair_id=managed['id'] if managed and reason != 'shutdown' else None,
+                                  retry_accounting=False)
             for p in self.store.pairs(active=True):
                 try:
+                    if p.get('maker_phase') not in (None,'DONE'):
+                        if next(self.executor.iter_orders(pair_id=p['id'], states=(*NONTERMINAL, 'INTENT')),None):
+                            p['maker_phase']='RECOVERY'
+                            self.store.pair(p)
+                            self.alert('unknown_order')
+                            continue
+                        if p.get('entry_mode') == 'maker_taker':
+                            self.refresh_pair(p)
+                            p['maker_position_wait'] = True
+                        p.update(maker_phase='DONE', exit_reason=reason)
+                        self.store.pair(p)
                     self.close_pair(p,reason)
                 except Exception:
                     self.alert('flatten_retry_pending')
-            if reason=='shutdown' or self.store.meta('state')=='HALTING' or self.external.records():
+            # 全部减仓结束后再补齐平仓证明所需的账单。
+            if not self.store.pairs(active=True):
+                pending = {o['pair_id'] for o in self.executor.iter_orders(states=('TERMINAL',), accounting_pending=True)}
+                for pid in pending:
+                    self.executor.recover(startup=False, pair_id=pid)
+                    closed = self.store.get_pair(pid)
+                    if closed:
+                        self.refresh_pair(closed)
+            if check_orders or reason=='shutdown' or self.store.meta('state')=='HALTING' or self.external.records():
                 # A process must not exit successfully with residual or unknown program exposure.
                 try:
                     captured=self.clock()
                     raw=self.accounts.position_snapshot()
+                    if ((check_orders or 'open_orders' in self._startup_order_lists) and
+                            hasattr(self.accounts.bitget,'open_orders') and self.accounts.bitget.open_orders()):
+                        raise ValueError('foreign_bitget_unfilled_orders')
+                    cross_orders = (self.accounts.cross.open_orders() if
+                                    (check_orders or 'crossex_open_orders' in self._startup_order_lists)
+                                    and hasattr(self.accounts.cross,'open_orders') else [])
+                    if self._unknown_cross_orders(cross_orders,set()):
+                        raise ValueError('foreign_crossex_unfilled_orders')
                     captured=raw.get('captured_at',captured)
                     if not 0<=self.clock()-captured<=10:
                         raise ValueError('flatten_snapshot_stale')
@@ -2282,7 +2846,7 @@ class Engine:
                             program_flat=False
                         remote=projection['positions']
                         status=dict(status,verified=True,program_flat=program_flat,
-                            account_flat=program_flat and not bool(raw['positions']),
+                            account_flat=program_flat and not raw['positions'] and not cross_orders,
                             external_positions=plain(projection['external_positions']),captured_at=captured,
                             remaining_positions=plain(remote),local_active_pairs=len(self.store.pairs(active=True)))
                         self.store.set_meta('flatten_status',status)
@@ -2301,8 +2865,10 @@ class Engine:
                             if {'unhedged_position','repair_stopped'}.intersection(self.stops.reasons):
                                 for pair in self.store.iter_pairs(exclude_states=('SHADOW','SKIPPED')):
                                     self.clear_repair_locks(pair)
-                except Exception:
+                except Exception as error:
                     status=dict(status,verified=False,program_flat=False,account_flat=False)
+                    if str(error) in ('foreign_bitget_unfilled_orders','foreign_crossex_unfilled_orders'):
+                        self.alert(str(error))
                     self.store.set_meta('flatten_status',status)
                     self.alert('flatten_snapshot_unavailable')
                     return status
@@ -2315,20 +2881,30 @@ class Engine:
                 self.next_halt=self.clock()+min(60,2**min(self.halt_attempts,6))
 
     def tick(self):
+        if self.store.meta('state') != 'HALTED':
+            self.step_maker()
         with self._coordinator_lock:
             return self._tick()
 
     def _tick(self):
         if self.store.meta('state')=='HALTED':
             return
+        managed = self.active_maker_pair()
+        exclusive = managed and self.store.meta('state') != 'HALTING' and not self.store.meta('flatten_requested')
+        defer = exclusive and managed['maker_phase'] != 'RECOVERY' and self.clock() < managed['expires_at']+5
         self.stops.flush()
         self.roll_daily_upnl({},self.clock())
         pending={o['pair_id'] for o in self.executor.iter_orders(states=NONTERMINAL)}
-        self.executor.recover(startup=False)
+        skip = set()
+        if exclusive:
+            if managed['maker_phase'] in ('POST_SENT','RESTING','CANCEL_PENDING'):
+                skip.add(managed['maker_cid'])
+            skip.update(o['cid'] for o in self.executor.iter_orders(pair_id=managed['id'],states=('TERMINAL',),accounting_pending=True))
+        self.executor.recover(startup=False, managed_pair_id=managed['id'] if managed else None, retry_accounting=False)
         active=self.store.pairs(active=True)
         active_ids={p['id'] for p in active}
         for p in chain(active,(self.store.get_pair(pid) for pid in pending-active_ids)):
-            if p is None:
+            if p is None or p.get('maker_phase') not in (None,'DONE'):
                 continue
             self.refresh_pair(p)
             if p['id'] in pending or self.needs_recovery(p):
@@ -2339,9 +2915,20 @@ class Engine:
         if self.store.meta('state')=='HALTING':
             self.flatten_all('circuit_breaker')
             return
+        for p in self.store.pairs(active=True):
+            if p.get('maker_phase') not in (None,'DONE'):
+                continue
+            if not defer and self.clock()-self.last_reconcile>=60:
+                self.reconcile()
+                if self.store.meta('state') in ('HALTING','HALTED'):
+                    return
+            if self.clock()>=p.get('next_track',0):
+                self.track(p)
         if self.clock()-self.last_accounting_retry>=60:
             pending_pairs=set()
             for o in self.store.iter_orders(states=('TERMINAL',),accounting_pending=True):
+                if o['cid'] in skip:
+                    continue
                 self.executor.account(o)
                 pending_pairs.add(o['pair_id'])
             for pid in pending_pairs:
@@ -2349,14 +2936,7 @@ class Engine:
                 if p is not None:
                     self.refresh_pair(p)
             self.last_accounting_retry=self.clock()
-        for p in self.store.pairs(active=True):
-            if self.clock()-self.last_reconcile>=60:
-                self.reconcile()
-                if self.store.meta('state') in ('HALTING','HALTED'):
-                    return
-            if self.clock()>=p.get('next_track',0):
-                self.track(p)
-        if self.clock()-self.last_reconcile>=60:
+        if not defer and self.clock()-self.last_reconcile>=60:
             self.reconcile()
         if self.store.meta('state')=='HALTING':
             self.flatten_all('circuit_breaker')

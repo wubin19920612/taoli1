@@ -1,15 +1,25 @@
-"""Program contracts are claimed by durable orders, never by ticker aliases."""
+"""按持久化订单和活跃双腿预留认领原生合约。"""
 from tools.fill_sim.core import dec
 from .external import ExternalRegistry, ExternalUnverifiable, route_symbol
 from .accounts import remote_positions
 from .position_values import position_identity
 
 
+MAKER_RESERVED_PHASES = frozenset(('RESERVED', 'POST_SENT', 'RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'))
+MAKER_ACTIVE_PHASES = MAKER_RESERVED_PHASES | frozenset(('REDUCING', 'SETTLING', 'RECOVERY'))
+
+
+def reserved_contracts(store):
+    return {route_symbol(inst) for pair in store.iter_pairs(active=True)
+            if pair.get('entry_mode') == 'maker_taker' and pair.get('maker_phase') in MAKER_ACTIVE_PHASES
+            for inst in pair['instruments']}
+
+
 def program_contracts(store):
     # No cache: INTENT publication and every admission read share Store.lock.
     with store.lock:
         claims={tuple(k) for k in store.meta('program_crash_claims',[])}
-        return claims|{route_symbol(row['instrument']) for row in
+        return claims|reserved_contracts(store)|{route_symbol(row['instrument']) for row in
                        store.iter_orders(exclude_states=('SHADOW','UNSENT'))}
 
 
@@ -20,6 +30,7 @@ def retain_crash_claims(store):
         old=store.meta('program_crash_claims',[])
         claims={tuple(k) for k in old}
         claims|={route_symbol(r['instrument']) for r in store.iter_orders(states=('INTENT',))}
+        claims.update(reserved_contracts(store))
         value=[list(k) for k in sorted(claims)]
         if value!=old:
             store.set_meta('program_crash_claims',value)

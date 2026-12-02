@@ -1,8 +1,10 @@
 """Program-only risk evidence and exact native-coin external debt attribution."""
+from collections import defaultdict
 from tools.fill_sim.core import dec, day
-from .external import digest
+from .external import digest, route_symbol
+from .inventory import replay_pair_cashflows
 from .external_fx import require_fresh_fx
-from .position_values import key_currency
+from .position_values import key_currency, usd_value
 
 
 # Independent account/position reads may straddle a mark-price update. Use the
@@ -18,34 +20,27 @@ def journal_fingerprint(store):
 
 
 def journal_pnl(store, now, *, fx=None):
-    entries={}
-    for r in store.iter_orders(reduce_only=False,exclude_states=('SHADOW','UNSENT')):
-        if dec(r.get('filled',0)):
-            key=(r['pair_id'],r['leg'])
-            if key in entries or r.get('vwap') is None:
-                raise ValueError('program_entry_unverifiable')
-            entries[key]=dec(r['vwap'])
-    total=daily=dec(0)
+    pairs = defaultdict(list)
     for r in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
         if r['state'] not in ('TERMINAL','REJECTED') or r.get('accounting_pending'):
             raise ValueError('program_accounting_pending')
         qty=dec(r.get('filled',0))
         if r.get('fee') is None or (qty and (r.get('vwap') is None or r.get('fill_ms') is None)):
             raise ValueError('program_cash_unverifiable')
-        value=-dec(r['fee'])
-        if qty and r['reduce_only']:
-            value+=qty*(dec(r['vwap'])-entries[(r['pair_id'],r['leg'])])*(1 if r['leg']==0 else -1)
-        if fx is not None and value:
-            from .external import route_symbol
-            from .position_values import usd_value
-            coin=key_currency('|'.join((*route_symbol(r['instrument']),r['position_side'])))
-            value=usd_value(value,coin,fx,now,upper=False)
-        total+=value
-        if day((r.get('fill_ms') or r['created_at']*1000)/1000)==day(now):
-            daily+=value
+        pairs[r['pair_id']].append(r)
+    total = daily = dec(0)
+    today = day(now)
+    for orders in pairs.values():
+        for r, at, value in replay_pair_cashflows(orders):
+            if fx is not None and value:
+                coin = key_currency('|'.join((*route_symbol(r['instrument']), r['position_side'])))
+                value = usd_value(value, coin, fx, now, upper=False)
+            total += value
+            if day(int(at // 1000)) == today:
+                daily += value
     offset=store.meta('risk_pnl_baseline',{})
     total-=dec(offset.get('total',0))
-    if offset.get('day')==day(now):
+    if offset.get('day')==today:
         daily-=dec(offset.get('daily',0))
     return daily,total
 

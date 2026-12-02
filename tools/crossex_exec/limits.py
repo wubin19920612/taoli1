@@ -7,6 +7,8 @@ from .stops import StopLocks
 from .settings import risk_settings
 from .position_values import notional_values, key_currency, usd_value
 from .program_risk import require_program_proof, program_notionals, debt_attribution
+from .external import route_symbol
+from .ownership import MAKER_RESERVED_PHASES
 
 
 MAX_LEG_USD = dec('150')
@@ -180,10 +182,19 @@ class HardLimits:
         return bool(breached)
 
     def exposure(self,snapshot,intent=None):
+        # 父单预留与订单覆盖必须属于同一账本时点。
+        with self.lock:
+            return self._exposure(snapshot, intent)
+
+    def _exposure(self,snapshot,intent):
         orders=self.store.iter_orders(exclude_states=('SHADOW','UNSENT'))
         if intent is not None and self.store.order(intent['cid']) is None:
             orders=chain(orders,[dict(intent,state='INTENT',filled='0')])
         positions,pending={},dec(0)
+        reservations = {p['id']: p for p in self.store.iter_pairs(active=True)
+                        if p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') in MAKER_RESERVED_PHASES
+                        and p.get('maker_reservation') is not None}
+        covered = {}
         now=self.clock()
         def converted(key,amount):
             return usd_value(amount,key_currency(key),snapshot.get('external_fx',{}),now,upper=True)
@@ -197,9 +208,23 @@ class HardLimits:
             qty+=filled*(-1 if o['reduce_only'] else 1)
             if not o['reduce_only']:
                 price=max(price,dec(o['price']),dec(o.get('vwap') or 0))
+                if o.get('pair_id') in reservations:
+                    allocation = (o['pair_id'], o['leg'])
+                    planned = dec(o['quantity']) if o['state'] in ('INTENT','SENT','ACK','UNKNOWN') else filled
+                    covered[allocation] = covered.get(allocation, dec(0)) + planned
                 if o['state'] in ('INTENT','SENT','ACK','UNKNOWN'):
                     pending+=converted(key,max(dec(0),dec(o['quantity'])-filled)*dec(o['price']))
             positions[key]=(qty,price)
+        for pair_id, pair in reservations.items():
+            reservation = pair['maker_reservation']
+            for leg, side in enumerate(('long', 'short')):
+                quantity = dec(reservation['reserved_leg_native_qty'][leg])
+                upper = dec(reservation['reserved_upper_price'][leg])
+                if min(quantity, upper) <= 0:
+                    raise ValueError('invalid_maker_reservation')
+                key = '|'.join((*route_symbol(pair['instruments'][leg]), side))
+                remainder = max(dec(0), quantity - covered.get((pair_id, leg), dec(0)))
+                pending += converted(key, remainder * upper)
         view=program_notionals(self.store,snapshot,now) if self.program_scope else snapshot
         notionals={k:dec(v) for k,v in notional_values(view,now).items()}
         if any(v<0 for v in notionals.values()):
@@ -214,19 +239,30 @@ class HardLimits:
             return
         with self.lock:
             snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
-            breached=self.check_equity(snapshot)
+            reserved = intent.get('role') == 'hedge_open' and intent.get('reserved_hedge_authorized') is True
+            pair=self.store.get_pair(intent['pair_id']) or {}
+            if reserved:
+                from .maker import authorize_reserved_hedge
+                # 每次发送前绑定当前快照与原始委托，布尔标记本身不授予权限。
+                authorize_reserved_hedge(self.store, self, snapshot, pair, intent, self.clock())
+            breached=False if reserved else self.check_equity(snapshot)
             venue='bitget' if intent['instrument']['market']['exchange']=='bitget' else 'crossex'
             key='|'.join((venue,intent['instrument']['symbol'],intent['position_side']))
             notional=usd_value(dec(intent['quantity'])*dec(intent['price']),key_currency(key),
                                snapshot.get('external_fx',{}),self.clock(),upper=True)
             total=self.exposure(snapshot,intent)
-            pair=self.store.get_pair(intent['pair_id']) or {}
             values=pair.get('config_at_open',{}).get('values',{})
             if breached or self.store.meta('state') in ('HALTING','HALTED'):
                 raise ValueError('account_equity_halt')
             if self.liabilities(snapshot)['blocking']:
                 raise ValueError('account_liability')
-            if notional>min(self.leg,MAX_LEG_USD,dec(values.get('order_usd_max',MAX_LEG_USD))):
+            cap = min(self.leg, MAX_LEG_USD, dec(values.get('order_usd_max', MAX_LEG_USD)))
+            maker = pair.get('entry_mode') == 'maker_taker' or intent.get('role') in ('maker_open', 'hedge_open')
+            if intent.get('role') == 'hedge_open':
+                cap = min(cap, dec((pair.get('maker_reservation') or {}).get('hedge_max_usd', 0)))
+            elif maker:
+                cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
+            if notional>cap:
                 raise ValueError('leg_notional_limit')
             if total>min(self.total,MAX_TOTAL_USD,dec(values.get('max_total_open_usd',MAX_TOTAL_USD))):
                 raise ValueError('total_notional_limit')
@@ -234,7 +270,7 @@ class HardLimits:
                 self.store.set_meta('flatten_requested',True)
             if len(snapshot['margins'])!=2 or any(m is None or dec(m)<3 for m in snapshot['margins']):
                 raise ValueError('margin_open_limit')
-            if self.program_scope:
+            if (self.program_scope or maker) and not reserved:
                 proof=require_program_proof(self.store,snapshot,self.clock())
                 settings=risk_settings(self.store)
                 if (dec(proof['program_daily'])<=-dec(settings['daily_loss_stop_usd'])

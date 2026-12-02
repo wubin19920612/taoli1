@@ -43,12 +43,20 @@ def checked_status(data, i, *, gate):
         average=str(dec(average)) if average is not None and dec(average)>0 else None
     except ValueError:
         average=None
-    return dict(oid=identifier(data[oid]), venue_state=state, filled=str(data[qty]), terminal=state in terminal,
-                rejected=state in ('FAIL','REJECT'),average_price=average)
+    status = dict(oid=identifier(data[oid]), venue_state=state, filled=str(data[qty]), terminal=state in terminal,
+                  rejected=state in ('FAIL','REJECT'), average_price=average)
+    if gate and 'finish_as' in data:
+        status['finish_as'] = data['finish_as']
+    if i.get('time_in_force') in ('POC', 'post_only') and not filled and (
+            state in ('CANCELLED', 'cancelled') or status['rejected'] and data.get('finish_as') == 'POC'):
+        status.update(post_only_cancelled=True, rejected=False)
+    return status
 
 
 def summarize_fills(rows, i, gate):
-    unique, cost, quantity, fee, times = set(), dec(0), dec(0), dec(0), []
+    seen_by_tid = {}
+    details = []
+    cost = quantity = fee = dec(0)
     for r in rows:
         oid = str(r['order_id' if gate else 'orderId'])
         if oid != i['oid']:
@@ -56,30 +64,40 @@ def summarize_fills(rows, i, gate):
         if r['symbol'] != i['instrument']['symbol']:
             raise APIError('invalid_response')
         tid = identifier(r['transaction_id' if gate else 'execId'])
-        if tid in unique:
-            continue
-        unique.add(tid)
         q, p = dec(r['qty' if gate else 'execQty']), dec(r['price' if gate else 'execPrice'])
         if q <= 0 or p <= 0:
             raise APIError('invalid_response')
-        quantity += q
-        cost += q*p
         if gate:
             if r['fee_coin'] != 'USDT':
                 raise APIError('invalid_response')
-            fee += dec(r['fee'])
+            row_fee = dec(r['fee'])
         else:
             if not r['feeDetail']:
                 raise APIError('invalid_response')
+            row_fee = dec(0)
             for part in r['feeDetail']:
                 if part['feeCoin'] != 'USDT' or part.get('deduction','no') != 'no':
                     raise APIError('invalid_response')
-                fee += dec(part['fee'])  # UTA v3 documents a positive fee cost.
-        times.append(float(dec(r['create_time' if gate else 'createdTime'])))
+                row_fee += dec(part['fee'])
+        at = dec(r['create_time' if gate else 'createdTime'])
+        role = r.get('match_role' if gate else 'tradeScope')
+        amounts = (q, p, row_fee)
+        if tid in seen_by_tid:
+            if amounts != seen_by_tid[tid]:
+                raise APIError('invalid_response')
+            continue
+        seen_by_tid[tid] = amounts
+        quantity += q
+        cost += q*p
+        fee += row_fee
+        ts_ms = int(at) if at == at.to_integral_value() else float(at)
+        details.append(dict(tid=tid, qty=str(q), price=str(p), fee=str(row_fee), ts_ms=ts_ms, role=role))
     if quantity != dec(i['filled']):
         raise APIError('invalid_response')
+    details.sort(key=lambda f: (f['ts_ms'], f['tid']))
     return dict(vwap=str(cost/quantity) if quantity else None, fee=str(fee),
-                fill_ms=max(times) if times else None, trade_ids=sorted(unique), accounting_pending=False)
+                fill_ms=details[-1]['ts_ms'] if details else None, trade_ids=sorted(seen_by_tid),
+                accounting_pending=False, fills_detail=details)
 
 
 class CrossEx:
@@ -90,9 +108,13 @@ class CrossEx:
 
     def place(self, i, before_send=None):
         validate_intent(i)
+        tif = i.get('time_in_force', 'IOC')
+        if (tif not in ('IOC', 'POC') or i['reduce_only'] and tif != 'IOC'
+                or i.get('role') == 'maker_open' and tif != 'POC'):
+            raise ValueError('invalid_time_in_force')
         data = self.http.request('POST','/api/v4/crossex/orders', body=dict(
             text=i['cid'], symbol=i['instrument']['symbol'], side=i['side'].upper(), type='LIMIT',
-            time_in_force='IOC', qty=i['quantity'], price=i['price'],
+            time_in_force=tif, qty=i['quantity'], price=i['price'],
             reduce_only='true' if i['reduce_only'] else 'false',
             position_side='NONE' if self.mode=='SINGLE' else i['position_side'].upper()),
             before_send=before_send, group='write')
@@ -101,26 +123,76 @@ class CrossEx:
         return identifier(data['order_id'])
 
     def detail(self, i, deadline=None):
-        data = self.http.request('GET','/api/v4/crossex/orders/'+quote(identifier(i.get('oid') or i['cid'])),deadline=deadline)
+        try:
+            data = self.http.request('GET','/api/v4/crossex/orders/'+quote(identifier(i.get('oid') or i['cid'])),deadline=deadline)
+        except APIError as err:
+            symbol = i.get('instrument', {}).get('symbol')
+            if err.kind != 'not_found' or not symbol or not i.get('cid'):
+                raise
+            path = '/api/v4/crossex/history_orders'
+            params = dict(symbol=symbol, text=i['cid'], limit=100)
+            if i.get('oid'):
+                params['order_id'] = i['oid']
+            if i.get('created_at') is not None:
+                params.update({'from': int(i['created_at'] * 1000) - 1000, 'to': int(time.time() * 1000) + 1000})
+            for page in range(1, 21):
+                data = self.http.request('GET', path, dict(params, page=page), deadline=deadline)
+                try:
+                    rows, _ = page_rows(data, path, cursor=False, limit=100)
+                    matches = [r for r in rows if r.get('text') == i['cid']
+                               and (not i.get('oid') or str(r.get('order_id')) == i['oid'])]
+                except (ValueError, AttributeError):
+                    raise APIError('invalid_response') from None
+                if len(matches) == 1:
+                    return checked_status(matches[0], i, gate=True)
+                if matches:
+                    raise APIError('invalid_response')
+                if len(rows) < 100:
+                    raise
+            else:
+                raise APIError('invalid_response')
         return checked_status(data,i,gate=True)
 
-    def cancel(self, i):
-        return self.http.request('DELETE','/api/v4/crossex/orders/'+quote(identifier(i.get('oid') or i['cid'])),group='write')
+    def cancel(self, i, *, deadline=None):
+        return self.http.request('DELETE','/api/v4/crossex/orders/'+quote(identifier(i.get('oid') or i['cid'])),
+                                 group='write', deadline=deadline)
 
-    def fills(self, i):
+    def _order_history(self, i, path, end, **filters):
         rows = []
-        end = int(time.time()*1000)+1000
+        params = {'symbol': i['instrument']['symbol'], 'from': int(i['created_at'] * 1000) - 1000,
+                  'to': end, 'limit': 1000, **filters}
         for page in range(1,21):
-            batch = self.http.request('GET','/api/v4/crossex/history_trades',
-                {'symbol':i['instrument']['symbol'],'from':int(i['created_at']*1000)-1000,'to':end,'page':page,'limit':1000})
+            data = self.http.request('GET', path, dict(params, page=page))
             try:
-                batch,_=page_rows(batch,'/api/v4/crossex/history_trades',cursor=False,limit=1000)
+                batch, _ = page_rows(data, path, cursor=False, limit=1000)
             except ValueError:
                 raise APIError('invalid_response') from None
             rows.extend(batch)
             if len(batch) < 1000:
-                return summarize_fills(rows,i,True)
+                return rows
         raise APIError('invalid_response')
+
+    def fills(self, i):
+        end = int(time.time() * 1000) + 1000
+        rows = self._order_history(i, '/api/v4/crossex/history_trades', end)
+        summary = summarize_fills(rows, i, True)
+        if any(dec(f['fee']) < 0 for f in summary['fills_detail']):
+            self._verify_rebate(i, summary, end)
+        return summary
+
+    def _verify_rebate(self, i, summary, end):
+        symbol = i['instrument']['symbol']
+        rows = self._order_history(i, '/api/v4/crossex/account_book', end, statement_type='TRADING_FEE')
+        try:
+            matched = [r for r in rows if str(r['business_id']) == str(i['oid'])
+                       and r['coin'] == 'USDT' and r.get('symbol', symbol) == symbol
+                       and r.get('statement_type', 'TRADING_FEE') == 'TRADING_FEE']
+            ids = [str(r['id']) for r in matched if r.get('id') is not None]
+            if (not matched or len(set(ids)) != len(ids)
+                    or -sum(dec(r['change']) for r in matched) != dec(summary['fee'])):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise APIError('invalid_response') from None
 
     def account(self):
         return self.http.request('GET','/api/v4/crossex/accounts',group='account')
@@ -176,6 +248,15 @@ class Bitget:
 
     def place(self, i, before_send=None):
         validate_intent(i)
+        raw_tif = i.get('time_in_force', 'ioc')
+        if raw_tif in ('IOC', 'ioc'):
+            tif = 'ioc'
+        elif raw_tif in ('POC', 'post_only') and not i['reduce_only']:
+            tif = 'post_only'
+        else:
+            raise ValueError('invalid_time_in_force')
+        if i.get('role') == 'maker_open' and tif != 'post_only':
+            raise ValueError('invalid_time_in_force')
         if len(i['cid']) > 32:
             raise ValueError('bitget_client_id_too_long')
         expected = ('sell' if i['position_side']=='long' else 'buy') if i['reduce_only'] else ('buy' if i['position_side']=='long' else 'sell')
@@ -183,7 +264,7 @@ class Bitget:
             raise ValueError('inconsistent_position_direction')
         data = dict(symbol=i['instrument']['symbol'], category='USDT-FUTURES', marginMode='crossed',
                     qty=i['quantity'], price=i['price'], side=i['side'], orderType='limit',
-                    timeInForce='ioc',clientOid=i['cid'])
+                    timeInForce=tif,clientOid=i['cid'])
         if self.mode == 'hedge_mode':
             # UTA closes by opposite side + the existing position side.
             # reduceOnly is documented ONLY for one-way mode.
@@ -199,10 +280,10 @@ class Bitget:
         params = {'orderId':i['oid']} if i.get('oid') else {'clientOid':i['cid']}
         return checked_status(self.http.request('GET','/api/v3/trade/order-info',params,deadline=deadline),i,gate=False)
 
-    def cancel(self, i):
+    def cancel(self, i, *, deadline=None):
         body = dict(category='USDT-FUTURES')
         body.update({'orderId':i['oid']} if i.get('oid') else {'clientOid':i['cid']})
-        return self.http.request('POST','/api/v3/trade/cancel-order',body=body,group='write')
+        return self.http.request('POST','/api/v3/trade/cancel-order',body=body,group='write',deadline=deadline)
 
     def paged(self, path, params, *, request_deadline=None):
         rows, seen = [], set()
@@ -279,3 +360,8 @@ class Bitget:
     def fee(self, symbol):
         return self.http.request('GET','/api/v3/account/fee-rate',
                                  dict(symbol=symbol,category='USDT-FUTURES'),group='fee')['takerFeeRate']
+
+    def fee_rates(self, symbol):
+        data = self.http.request('GET', '/api/v3/account/fee-rate',
+                                 dict(symbol=symbol, category='USDT-FUTURES'), group='fee')
+        return data['takerFeeRate'], data.get('makerFeeRate')

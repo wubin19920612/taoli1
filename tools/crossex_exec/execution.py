@@ -154,10 +154,16 @@ class Executor:
             return [job.result() if job else i for i,job in zip(dispatched,jobs)]
 
     def prepare(self,i):
-        self.external.check_order(i)
-        validate_intent(i)
         with self.lock:
             existing=self.order(i['cid'])
+            if existing is not None:
+                fields = ('pair_id', 'leg', 'instrument', 'side', 'position_side', 'quantity', 'price',
+                          'reduce_only', 'role')
+                if (any(existing.get(k) != i.get(k) for k in fields)
+                        or existing.get('time_in_force', 'IOC') != i.get('time_in_force', 'IOC')):
+                    raise ValueError('cid_intent_mismatch')
+            self.external.check_order(i)
+            validate_intent(i)
             if existing is None:
                 i=dict(i,state='INTENT',filled='0',oid=None,accounting_pending=True)
                 self.store.save_order(i,'INTENT')
@@ -168,7 +174,15 @@ class Executor:
         with self.ownership([intent]):
             return self._execute(intent,send_gate=send_gate,defer_confirm=defer_confirm)
 
-    def _execute(self,intent,*,send_gate=None,defer_confirm=False):
+    def execute_maker_open(self, intent, *, authorize_send):
+        with self.ownership([intent]):
+            return self._execute(dict(intent, time_in_force='POC'), authorize_send=authorize_send, defer_confirm=True)
+
+    def execute_reserved_hedge(self, intent, *, authorize_send):
+        with self.ownership([intent]):
+            return self._execute(dict(intent, time_in_force='IOC'), authorize_send=authorize_send, defer_confirm=True)
+
+    def _execute(self,intent,*,send_gate=None,defer_confirm=False,authorize_send=None):
         with self.lock:
             mutex=self.locks.setdefault(intent['cid'],threading.Lock())
         with mutex:
@@ -190,6 +204,14 @@ class Executor:
                 return i if defer_confirm else self.confirm(i)
             adapter=self.adapter(i)
             def sent():
+                if authorize_send is not None:
+                    with self.lock, self.store.lock:
+                        self.external.check_order(i)
+                        authorize_send(i)
+                        row = dict(i, state='SENT', sent_persisted_ms=self.clock()*1000)
+                        self.store.save_order(row, 'SENT')
+                        i.update(row)
+                    return
                 if send_gate:
                     send_gate.wait()
                     # The barrier action already committed both records. Only
@@ -216,7 +238,7 @@ class Executor:
                 i['sent_ms']=self.clock()*1000
             sent.on_send=on_send
             try:
-                if self.check_order and not send_gate:
+                if self.check_order and not send_gate and authorize_send is None:
                     self.check_order(i)  # known breaches never reach adapter.place
                 oid=adapter.place(i,before_send=sent)
                 i.update(oid=oid,state='ACK',ack_ms=self.clock()*1000)
@@ -232,24 +254,63 @@ class Executor:
                 if kind=='rejected':
                     i.update(state='REJECTED',accounting_pending=False,reason=kind)
                     i=zero_rejection(i,'placement_rejection')
+                    if i.get('time_in_force') == 'POC' and (getattr(error, 'post_only_cancelled', False)
+                            or getattr(error, 'api_code', None) == 'POC'):
+                        i['post_only_cancelled'] = True
                     self.save(i,'REJECTED')
                     return i
                 i.update(state='UNKNOWN',reason=kind)
                 self.save(i,'UNKNOWN')
             return i if defer_confirm else self.confirm(i)
 
-    def confirm(self,i):
+    def poll_order_once(self, order_or_cid, *, deadline_seconds=1.2):
+        cid = order_or_cid['cid'] if isinstance(order_or_cid, dict) else order_or_cid
+        with self.ownership([{'cid': cid}]):
+            with self.lock:
+                mutex = self.locks.setdefault(cid, threading.Lock())
+            with mutex:
+                row = self.order(cid)
+                if row['state'] not in NONTERMINAL:
+                    return row
+                status = self.adapter(row).detail(row, deadline=time.monotonic()+deadline_seconds)
+                previous, filled = dec(row.get('filled', 0)), dec(status['filled'])
+                if filled < previous:
+                    row.update(state='UNKNOWN', reason='invalid_response')
+                    self.save(row, 'UNKNOWN')
+                    raise APIError('invalid_response')
+                if filled > previous:
+                    if previous and row.get('fill_observed_at') is not None and row.get('role') in ('maker_open', 'hedge_open'):
+                        row.setdefault('prior_fill_observations', []).append([row['fill_observed_at'], str(previous)])
+                    row['fill_observed_at'] = self.clock()
+                    row['average_price'] = status.get('average_price')
+                row.update({key: status[key] for key in ('oid', 'venue_state', 'filled', 'rejected',
+                           'post_only_cancelled', 'average_price') if status.get(key) is not None})
+                if status['terminal']:
+                    row.update(state='TERMINAL', terminal_ms=self.clock()*1000, accounting_pending=True)
+                    self.save(row, 'TERMINAL')
+                    return row if filled else self.account(row)
+                self.save(row)
+                return row
+
+    def confirm(self,i,*,defer_account=False):
         adapter=self.adapter(i)
         deadline=time.monotonic()+self.confirm_timeout
         while time.monotonic()<deadline:
             try:
                 status=adapter.detail(i,deadline=deadline)
+                managed = defer_account or i.get('role') in ('maker_open','hedge_open')
+                if managed and dec(status['filled']) < dec(i.get('filled',0)):
+                    raise APIError('invalid_response')
                 if not i.get('oid'):
                     i.update(oid=status['oid'],state='ACK',ack_ms=self.clock()*1000)
                     self.save(i,'ACK')
                 if dec(status['filled'])>dec(i.get('filled',0)):
                     i['fill_observed_at']=self.clock()
+                    if managed:
+                        i['average_price'] = status.get('average_price')
                 i.update(venue_state=status['venue_state'],filled=status['filled'],rejected=status['rejected'])
+                if status.get('post_only_cancelled'):
+                    i['post_only_cancelled'] = True
                 # Persist partial/late fill observation even if confirmation times out.
                 self.save(i)
                 if status.get('average_price') is not None:
@@ -257,7 +318,7 @@ class Executor:
                 if status['terminal']:
                     i.update(state='TERMINAL',terminal_ms=self.clock()*1000)
                     self.save(i,'TERMINAL')
-                    return self.account(i)
+                    return i if defer_account and dec(i['filled']) else self.account(i)
             except Exception:
                 pass
             time.sleep(min(self.poll_interval,max(0,deadline-time.monotonic())))
@@ -278,7 +339,7 @@ class Executor:
         self.save(i,'FILLS' if not i['accounting_pending'] else 'FILLS_PENDING')
         return i
 
-    def cancel(self,i):
+    def cancel(self,i,*,defer_account=False):
         if not self.live:
             return
         try:
@@ -286,9 +347,9 @@ class Executor:
         except Exception:
             self.store.event('CANCEL_UNKNOWN',cid=i['cid'])
         # Cancellation ACK is not a terminal fill confirmation.
-        return self.confirm(i)
+        return self.confirm(i,defer_account=defer_account)
 
-    def recover(self,*,startup=True,pair_id=None):
+    def recover(self,*,startup=True,pair_id=None,skip_cids=frozenset(),managed_pair_id=None,retry_accounting=True):
         self.flush()
         for row in self.iter_orders(pair_id=pair_id,states=('REJECTED',)):
             if row.get('fee') is not None:
@@ -302,8 +363,13 @@ class Executor:
                     # atomically and a failed commit leaves the old proof invalid.
                     self.store.save_order(repaired,'REJECTION_ACCOUNTING_RECOVERED')
         for i in chain(self.iter_orders(pair_id=pair_id, states=(*NONTERMINAL,'INTENT')),
-                       self.iter_orders(pair_id=pair_id, states=('TERMINAL',), accounting_pending=True)):
+                       self.iter_orders(pair_id=pair_id, states=('TERMINAL',), accounting_pending=True) if retry_accounting else ()):
             with self.lock:
+                if managed_pair_id is not None and i['pair_id'] == managed_pair_id:
+                    continue
+                if (not startup and pair_id is None and i['cid'] in skip_cids
+                        and self.store.meta('state') not in ('HALTING','HALTED') and not self.store.meta('flatten_requested')):
+                    continue
                 # Do not retire a legitimate INTENT waiting at transport/barrier.
                 # A durable SENT/UNKNOWN without an owner is ALWAYS reconciled.
                 if i['cid'] in self.owned:
@@ -315,9 +381,12 @@ class Executor:
                     self.save(i,'UNSENT')
                     continue
             if i['state'] in NONTERMINAL:
-                i=self.confirm(i)
+                if self.live and i.get('time_in_force') == 'POC':
+                    self.cancel(i,defer_account=not retry_accounting)
+                    continue
+                i=self.confirm(i,defer_account=not retry_accounting)
                 if i['state'] in NONTERMINAL and self.live:
-                    self.cancel(i)
+                    self.cancel(i,defer_account=not retry_accounting)
             elif i['state']=='TERMINAL' and i.get('accounting_pending'):
                 self.account(i)
         self.flush()

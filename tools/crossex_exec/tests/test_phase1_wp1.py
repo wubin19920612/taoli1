@@ -70,7 +70,7 @@ def test_old_settings_receive_defaults_and_new_bounds_apply(database_path):
 
 
 @pytest.mark.parametrize('liquidity,reason', [('gt50k', None), ('5k-50k', None),
-                                              ('500-5k', 'skipped_filter'), ('lt500', 'skipped_filter')])
+                                              ('500-5k', None), ('lt500', 'skipped_filter')])
 def test_lower_tier_requires_liquidity(liquidity, reason):
     payload = dict(strategy_version='shadow-v2', variant='conv-half', spread_tier='0.3–0.5%',
                    liquidity=liquidity, fake_flag=False, symbol='BTC', opened_at=NOW,

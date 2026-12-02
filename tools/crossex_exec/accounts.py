@@ -5,6 +5,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from tools.fill_sim.core import dec
+from .adapters import Bitget
 from .background import exception_details
 from .history import error_details
 from .policy import MIN_OPENING_LEVERAGE, TARGET_LEVERAGE, Instrument, _crossex_leverage_target
@@ -397,6 +398,8 @@ class Accounts:
         self.cross,self.bitget,self.risk_confirmed=cross,bitget,risk_confirmed
         self.clock=clock
         self.fee_snapshots={}
+        self.maker_fee_snapshots = {}
+        self._fee_refresh_times = {}
         self._fee_lock = threading.Lock()
         self.leverages={}
         self._leverage_lock = threading.Lock()
@@ -416,17 +419,26 @@ class Accounts:
             snapshots = dict(self.fee_snapshots)
         return {k: v.captured_at for k, v in snapshots.items()}
 
+    @property
+    def maker_fees_by_market(self):
+        with self._fee_lock:
+            return {k: v.rate for k, v in self.maker_fee_snapshots.items()}
+
+    @property
+    def maker_fee_times_by_market(self):
+        with self._fee_lock:
+            return {k: v.captured_at for k, v in self.maker_fee_snapshots.items()}
+
     def fees(self, instruments, *, prune=False):
         # A failed refresh must revoke stale rates, even if the caller catches it.
         instruments = tuple(instruments)
         allowed = {i.market.key for i in instruments}
         if prune:
             with self._fee_lock:
-                if not instruments:
-                    self.fee_snapshots = {}
-                    return {}
                 self.fee_snapshots = {k: v for k, v in self.fee_snapshots.items() if k in allowed}
-        elif not instruments:
+                self.maker_fee_snapshots = {k: v for k, v in self.maker_fee_snapshots.items() if k in allowed}
+                self._fee_refresh_times = {k: t for k, t in self._fee_refresh_times.items() if k in allowed}
+        if not instruments:
             return {}
         cross_at=self.clock()
         try:
@@ -436,9 +448,17 @@ class Accounts:
         mapped={}
         for i in instruments:
             captured_at=self.clock() if i.market.exchange=='bitget' else cross_at
+            rate = maker = None
             try:
                 if i.market.exchange=='bitget':
-                    rate=self.bitget.fee(i.symbol)
+                    if (getattr(type(self.bitget), 'fee', None) is Bitget.fee
+                            and 'fee' not in getattr(self.bitget, '__dict__', {})
+                            and hasattr(self.bitget, 'fee_rates')):
+                        rate, maker = self.bitget.fee_rates(i.symbol)
+                    else:
+                        rate = self.bitget.fee(i.symbol)
+                        if hasattr(self.bitget, 'maker_fee'):
+                            maker = self.bitget.maker_fee(i.symbol)
                 else:
                     rows=[r for r in cross if r['exchange_type']==i.market.exchange.upper()]
                     if len(rows)!=1:
@@ -447,20 +467,23 @@ class Accounts:
                     if len(specials)>1:
                         raise ValueError('fee_market_ambiguous')
                     rate=specials[0]['taker_fee_rate'] if specials else rows[0]['future_taker_fee']
-                if 0<=dec(rate)<dec('.02'):
-                    mapped[i.market.key]=str(rate)
+                    maker = (specials[0].get('maker_fee_rate', rows[0].get('future_maker_fee'))
+                             if specials else rows[0].get('future_maker_fee'))
             except Exception:
                 pass
             # 按合约独立发布：单候选失败仅撤销当前键，绝不清空其他合约的已验证快照。
             with self._fee_lock:
-                current = dict(self.fee_snapshots)
-                if i.market.key in mapped:
-                    existing = current.get(i.market.key)
-                    if existing is None or captured_at >= existing.captured_at:
-                        current[i.market.key] = FeeSnapshot(mapped[i.market.key], captured_at)
-                else:
-                    current.pop(i.market.key, None)
-                self.fee_snapshots = current
+                key = i.market.key
+                taker = self._fee_snapshot(rate, dec(0), captured_at)
+                if taker is not None:
+                    mapped[key] = taker.rate
+                # 失效也记录采样时间，防止慢请求在新快照撤销费率后重新发布旧值。
+                if key in self._fee_refresh_times and self._fee_refresh_times[key] > captured_at:
+                    continue
+                self._fee_refresh_times[key] = captured_at
+                self.fee_snapshots = self._updated_fee(self.fee_snapshots, key, taker, captured_at)
+                maker = self._fee_snapshot(maker, dec('-.005'), captured_at)
+                self.maker_fee_snapshots = self._updated_fee(self.maker_fee_snapshots, key, maker, captured_at)
         with self._leverage_lock:
             try:
                 data = self.cross.leverage([])
@@ -473,10 +496,32 @@ class Accounts:
                     self.leverages = {}
         return mapped
 
-    def validate_startup(self):
+    @staticmethod
+    def _fee_snapshot(rate, minimum, captured_at):
+        try:
+            if minimum <= dec(rate) < dec('.02'):
+                return FeeSnapshot(str(rate), captured_at)
+        except ValueError:
+            pass
+        return None
+
+    @staticmethod
+    def _updated_fee(snapshots, key, value, captured_at):
+        if key in snapshots and snapshots[key].captured_at > captured_at:
+            return snapshots
+        current = dict(snapshots)
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+        return current
+
+    def validate_startup(self, *, include_crossex_orders=False):
         # Empty positions never imply a mode. Failure propagates to abort startup.
         snapshot=self.snapshot()
         snapshot['open_orders']=self.bitget.open_orders()
+        if include_crossex_orders and hasattr(self.cross, 'open_orders'):
+            snapshot['crossex_open_orders'] = self.cross.open_orders()
         return snapshot
 
     def position_snapshot(self):
