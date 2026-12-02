@@ -285,7 +285,7 @@ def main(argv=None):
             signal.signal(signal.SIGTERM,stop)
             signal.signal(signal.SIGINT,stop)
             source=ShadowAPI(config.get('TAOLI_BASE_URL','http://127.0.0.1:8000'),
-                             config.get('TAOLI_API_TOKEN',''),limit=200,status='open')
+                             config.get('TAOLI_API_TOKEN',''),limit=200,status='open',poll_interval=0.25)
             api_service=None
             try:
                 engine.startup(tuple(filter(None,config.get('CROSSEX_BASES','').split(','))))
@@ -307,7 +307,9 @@ def main(argv=None):
                             last_status=now
                     except Exception:
                         engine.alert('cycle_failed_closed')
-                    time.sleep(.2)
+                        time.sleep(.2)
+                        continue
+                    time.sleep(.1)
                 if shutdown:
                     return finish_shutdown(engine)
                 return 0

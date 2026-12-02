@@ -307,10 +307,12 @@ class PublicClient:
 
 
 class ShadowAPI:
-    def __init__(self, base, token="", transport=get_json, clock=time.time, *, limit=50, status=None):
-        if type(limit) is not int or not 1 <= limit <= 500 or status not in (None, "open", "closed"):
+    def __init__(self, base, token="", transport=get_json, clock=time.time, *, limit=50, status=None, poll_interval=1):
+        if (type(limit) is not int or not 1 <= limit <= 500 or status not in (None, "open", "closed")
+                or type(poll_interval) not in (int, float) or not 0.1 <= poll_interval <= 60):
             raise ValueError("invalid_shadow_query")
         self.limit = limit
+        self.poll_interval = poll_interval
         self.url = base.rstrip("/") + f"/api/shadow/trades?limit={limit}"
         if status is not None:
             self.url += "&status=" + status
@@ -330,5 +332,5 @@ class ShadowAPI:
             self.next_poll = self.clock() + min(30, 2 ** min(self.streak, 5))
             return None
         self.streak = 0
-        self.next_poll = self.clock() + 1
+        self.next_poll = self.clock() + self.poll_interval
         return data

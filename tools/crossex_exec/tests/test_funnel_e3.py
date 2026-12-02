@@ -310,6 +310,78 @@ class ProgramScopeRefreshReconcileTests(ExternalFixture, unittest.TestCase):
         skips = [json.loads(e['value']) for e in self.store.events() if e['kind'] == 'SKIP']
         self.assertEqual(skips, [])
 
+    def test_ensure_opening_leverage_recertifies_refresh_pending_and_respects_risk(self):
+        from tools.crossex_exec.accounts import LeverageMismatch
+        self.engine.reconcile()
+        self.assertTrue(self.engine.can_open())
+
+        legs = [instrument(), instrument('bitget')]
+        self.market.mapping = {i.market.key: i for i in legs}
+        self.store.set_meta('mapping', dict(at=self.now, instruments={i.market.key: i.dump() for i in legs}))
+        self.market.open_interest_payloads = lambda instruments, **_: oi_payloads(instruments, self.now)
+        self.market.funding = lambda instruments: [
+            dict(rate='0', interval=28800, next=self.now + 5000, captured_at=self.now,
+                 history_ok=True, max_abs_24h='0')
+            for _ in instruments
+        ]
+        self.market.turnovers = lambda instruments: ['5000000'] * len(instruments)
+        self.market.cached_turnovers = lambda instruments: ['5000000'] * len(instruments)
+        self.market.books = lambda instruments: [
+            Book([['100', '10']], [['100', '10']], self.now, self.now),
+            Book([['102', '10']], [['102', '10']], self.now, self.now),
+        ]
+        self.accounts.fee_snapshots = {i.market.key: FeeSnapshot('.0002', self.now) for i in legs}
+        seed_baseline(self.store, self.now, '0')
+        self.engine.baseline.record({'binance': {'BTC': '100'}, 'bitget': {'BTC': '102'}, 'bybit': {'BTC': '100'}}, ('BTC',))
+
+        def check_raises_mismatch(instruments):
+            raise LeverageMismatch([('crossex', instruments[0].symbol)])
+
+        self.accounts.check_instruments = check_raises_mismatch
+        captured_checks = []
+
+        def fake_ensure(contracts, store, can_open, *, instruments=()):
+            # 模拟改杠杆前瞬间 5s 后台刷新将证明标成 external_refresh_pending
+            self.now += 0.5
+            self.engine.refresh_accounts()
+            captured_checks.append(('before_recert', self.engine.can_open()))
+            with patch.object(self.accounts, 'snapshot', side_effect=AssertionError('must reuse cached snapshot')):
+                captured_checks.append(('recertified', can_open()))
+            # 若存在 STOP 文件，必须拒绝
+            self.engine.stop_file.touch()
+            try:
+                captured_checks.append(('with_stop', can_open()))
+            finally:
+                self.engine.stop_file.unlink()
+            # 若重认后 check_new_risk 失败，必须拒绝
+            self.now += 0.5
+            self.engine.refresh_accounts()
+            with patch.object(self.engine, 'check_new_risk', side_effect=ValueError('runtime_loss_limit')):
+                captured_checks.append(('risk_fail', can_open()))
+            raise ValueError('leverage_set_skipped')
+
+        self.accounts.ensure_opening_leverage = fake_ensure
+        self.engine.live = self.engine.executor.live = True
+        payload = dict(
+            id='lev-5s-refresh',
+            strategy_version='shadow-v2',
+            variant='conv-half',
+            spread_tier='1–2%',
+            liquidity='500-5k',
+            fake_flag=False,
+            symbol='BTCUSDT',
+            opened_at=self.now,
+            buy_market_key=legs[0].dump()['market'],
+            sell_market_key=legs[1].dump()['market'],
+        )
+        self.assertIsNone(self.engine.ingest(payload))
+        self.assertEqual(captured_checks, [
+            ('before_recert', False),
+            ('recertified', True),
+            ('with_stop', False),
+            ('risk_fail', False),
+        ])
+
 
 class MainLoopFastScanTests(unittest.TestCase):
     """验证 __main__.py ShadowAPI(limit=200, status='open') 参数与页内同步快扫/让权逻辑。"""
@@ -402,6 +474,23 @@ class MainLoopFastScanTests(unittest.TestCase):
                   patch.object(cli, 'emit')):
                 self.assertEqual(cli.main(['run', '--env-file', 'unused']), 0)
                 shadow_cls.assert_called_once_with(
-                    'http://127.0.0.1:8123', 'tok-test', limit=200, status='open'
+                    'http://127.0.0.1:8123', 'tok-test', limit=200, status='open', poll_interval=0.25
                 )
                 engine.reconcile_if_refresh_pending.assert_called_once()
+
+    def test_shadow_api_poll_interval_cadence_and_validation(self):
+        from tools.fill_sim.network import ShadowAPI
+        now = [100.0]
+        calls = []
+        api = ShadowAPI('http://127.0.0.1:8123', 'tok',
+                        transport=lambda url, **kw: (calls.append(url), [])[1],
+                        clock=lambda: now[0], limit=200, status='open', poll_interval=0.25)
+        self.assertEqual(api.poll(), [])
+        now[0] += 0.20
+        self.assertIsNone(api.poll())
+        now[0] += 0.05
+        self.assertEqual(api.poll(), [])
+        self.assertEqual(len(calls), 2)
+        for bad in (0, -0.5, 0.05, 61, True, float('nan'), '0.25'):
+            with self.assertRaisesRegex(ValueError, '^invalid_shadow_query$'):
+                ShadowAPI('http://127.0.0.1:8123', poll_interval=bad)
