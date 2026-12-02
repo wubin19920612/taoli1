@@ -16,6 +16,7 @@ from app.models.market_identity import MarketKey, MarketValidationSettings, utc
 from app.models.settings import RiskSettings
 from app.runtime.cooperative import YieldBudget
 from app.services import pair_validation
+from app.services.astro_thresholds import astro_pair_bases
 from app.services.market_identity import MarketIdentityRegistry
 from app.services.orderbook_validator import OrderBookDepthValidator
 from app.services.pair_validation import validate_pair
@@ -992,9 +993,12 @@ class MarketValidationService:
                 continue
             name = str(card.get("name") or "")
             kind = str(card.get("type") or "FF").upper()
-            bases = name.split("-", 1) if kind.endswith("R") else [name, name]
+            bases = astro_pair_bases(card)
             matched, errors = [], []
-            for index, side in enumerate(("a", "b")):
+            if bases is None:
+                errors.append("卡片标的无法解析")
+            for index, base in enumerate(bases or ()):
+                side = ("a", "b")[index]
                 route = str(card.get("buyEx" if index == 0 else "sellEx") or "").removeprefix("gc-")
                 exchange = {"hl": "hyperliquid", "bitgetr": "bitget"}.get(route, route)
                 market_type = (
@@ -1004,8 +1008,8 @@ class MarketValidationService:
                 )
                 dex = card.get(side + "EffectiveHlDex") or card.get(side + "HlDex")
                 try:
-                    symbol = normalize_pair_spread_symbol(bases[index])
-                except (ValueError, IndexError):
+                    symbol = normalize_pair_spread_symbol(base)
+                except ValueError:
                     errors.append("卡片标的无法解析")
                     continue
                 candidates = [
@@ -1021,10 +1025,21 @@ class MarketValidationService:
                     errors.append("原始市场存在歧义或行情缺失")
                 else:
                     matched.append(self.annotate(next(iter(unique.values()))))
+            same_asset = (
+                len(matched) == 2
+                and (
+                    matched[0].symbol == matched[1].symbol
+                    or (bases is not None and bases[0].upper() == bases[1].upper())
+                    or (
+                        getattr(matched[0], "asset_id", None) is not None
+                        and getattr(matched[0], "asset_id", None) == getattr(matched[1], "asset_id", None)
+                    )
+                )
+            )
             validation = (
                 validate_pair(
                     *matched,
-                    comparison_kind="custom_cross_asset" if kind.endswith("R") else "same_asset",
+                    comparison_kind="same_asset" if same_asset else "custom_cross_asset",
                 )
                 if len(matched) == 2
                 else None

@@ -317,6 +317,47 @@ async def test_ratio_rejects_missing_reference_and_failed_round_trip_before_writ
     app.state.astro_client.update_pair.assert_not_awaited()
 
 
+async def test_fr_thresholds_round_trip_with_k_under_shared_symbol_lock(unlocked):
+    app, client = unlocked
+    pair = dict(CARD, name="SOL-SOL", type="FR", regressionValue="10", rateMultiply="K",
+                openPosition="0.01", closePosition="Infinity")
+    astro = app.state.astro_client
+    astro.list_pairs.return_value = [pair]
+    lock = app.state.astro_alert_service.pair_lock("SOL")
+
+    async def write(updated):
+        assert lock.locked()
+        assert Decimal(updated["openPosition"]) == Decimal(10) * 198 / 202 / 1000
+        assert Decimal(updated["closePosition"]) == Decimal(10) * 201 / 199 / 1000
+
+    astro.update_pair.side_effect = write
+    changes = {"open_condition_pct": 2, "close_condition_pct": -1}
+    response = await client.post(PARAMS, json=payload(changes, {"open_condition_pct": 0, "close_condition_pct": None}))
+    assert response.status_code == 200, response.text
+    card = response.json()["card"]
+    assert (card["open_condition"], card["close_condition"]) == pytest.approx((2, -1))
+    astro.update_pair.assert_awaited_once()
+
+
+async def test_invalid_fr_multiplier_rejected_before_write(unlocked):
+    app, client = unlocked
+    astro = app.state.astro_client
+    astro.list_pairs.return_value = [dict(CARD, type="FR", regressionValue=10, rateMultiply="bad")]
+    response = await client.post(PARAMS, json=payload({"open_condition_pct": 2}, {"open_condition_pct": None}))
+    assert (response.status_code, response.json()["detail"]) == (422, "比值卡倍率无效，请在网页改")
+    astro.update_pair.assert_not_awaited()
+
+
+async def test_fr_rename_with_same_lock_key_conflicts_on_reread(unlocked):
+    app, client = unlocked
+    astro = app.state.astro_client
+    pair = dict(CARD, name="SOL-SOL", type="FR")
+    astro.list_pairs.side_effect = [[pair], [dict(pair, name="SOL")]]
+    response = await client.post(PARAMS, json=payload({"leverage": 2}))
+    assert (response.status_code, response.json()["detail"]) == (409, "卡片已变化，请刷新")
+    astro.update_pair.assert_not_awaited()
+
+
 @pytest.mark.parametrize("inactive,expected", [("Infinity", None), (None, None), ("-1", -100), ("-2", -200)])
 async def test_inactive_other_side_skips_ordering_but_expected_uses_actual_percent(unlocked, inactive, expected):
     app, client = unlocked

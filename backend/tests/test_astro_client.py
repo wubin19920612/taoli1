@@ -68,6 +68,25 @@ async def test_list_pairs_sends_signed_raw_body_request() -> None:
 
 
 @pytest.mark.asyncio
+async def test_list_pairs_raises_bad_gateway_when_success_response_omits_data() -> None:
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 0})
+
+    config = AstroSdkConfig(
+        base_url="https://astro.example",
+        admin_prefix="admin",
+        api_key="secret-key",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = AstroSdkClient(config, client=http_client)
+
+        with pytest.raises(AstroClientError, match="did not contain a list") as exc_info:
+            await client.list_pairs()
+
+    assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
 async def test_add_pair_sends_signed_add_payload() -> None:
     captured: dict[str, object] = {}
 

@@ -747,14 +747,6 @@ async def _process_alert_match(
                         elif is_big_spread and not settings.big_spread_alert_auto_create:
                             card_summary = "未创建（自动建卡未启用）"
                         else:
-                            card_settings = _astro_card_settings_for_opportunity(
-                                astro_alert_service,
-                                refreshed_opportunity,
-                            )
-                            if is_big_spread:
-                                card_settings = (card_settings or AstroCardSettings()).model_copy(
-                                    update={"open_enabled": False},
-                                )
                             recheck_plan_failure = _astro_plan_validation_failure(
                                 refreshed_opportunity,
                                 card_settings,
@@ -772,11 +764,11 @@ async def _process_alert_match(
                                 with timed("astro"):
                                     if is_big_spread:
                                         astro_result = await astro_alert_service.handle_big_spread_alert(
-                                            refreshed_opportunity,
+                                            refreshed_opportunity, card_settings_override=card_settings,
                                         )
                                     else:
                                         astro_result = await astro_alert_service.handle_alert(
-                                            refreshed_opportunity,
+                                            refreshed_opportunity, card_settings_override=card_settings,
                                         )
                                 if astro_result.status == "skipped" and astro_result.action in {
                                     "unsupported",

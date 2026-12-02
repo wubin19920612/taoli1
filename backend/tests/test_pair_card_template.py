@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.models.astro import AstroCardCreateRequest
 from app.services.astro_alerts import AstroAlertService
-from app.services.astro_planner import AstroPairPlanner, _decimal_position, _ratio_position, position_to_pct
+from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _decimal_position, _ratio_position, position_to_pct
 from test_astro_instrument_routes import _install_exact_books, instrument_app, route
 from test_astro_planner import opportunity
 
@@ -58,10 +58,15 @@ def test_planner_overrides_and_strict_rounding(ratio, opening, closing):
     if ratio:
         opp = opp.model_copy(update={"buy_raw_symbol": "BTCUSDT", "sell_raw_symbol": "ETHUSDT"})
     thresholds = AstroCardCreateRequest(open_spread_pct=opening, close_spread_pct=closing)
-    plan = AstroPairPlanner().plan(opp, thresholds=thresholds)
+    plan = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type="FF")).plan(opp, thresholds=thresholds)
+    if opening == 0.123456:
+        assert not plan.can_submit and plan.pair is None
+        assert "换算后相等或顺序错误" in plan.blockers[-1]
+        return
     encode = _ratio_position if ratio else _decimal_position
     assert plan.pair["openPosition"] == encode(opening)
-    assert Decimal(plan.pair["openPosition"]) > Decimal(plan.pair["closePosition"])
+    assert (Decimal(plan.pair["openPosition"]) < Decimal(plan.pair["closePosition"])) is ratio
+    assert plan.pair["openPosition"] != plan.pair["closePosition"]
     assert abs(position_to_pct(plan.pair["closePosition"], plan.pair["type"]) - closing) < 0.0002
     assert ("当前价差已达到开仓线，建卡后可能立即开仓" in plan.warnings) == (opening <= opp.open_spread_pct)
 
@@ -94,8 +99,8 @@ def test_preview_and_creation_use_same_override(connected):
     remote.pairs = []
     overrides = {"open_spread_pct": 0.8, "close_spread_pct": 0.2}
     preview = client.post("/api/astro/instrument/preview", json={**route(), **overrides}).json()
-    assert preview["pair"]["openPosition"] == "0.008000"
-    assert preview["pair"]["closePosition"] == "0.002000"
+    assert preview["pair"]["openPosition"] == "0.992032"
+    assert preview["pair"]["closePosition"] == "0.998002"
     assert "当前价差已达到开仓线，建卡后可能立即开仓" in preview["warnings"]
     response = client.post("/api/astro/instrument/card", json={"route": route(),
         "card": {**overrides, "card_variant": "non_gc"}, "expected_open_spread_pct": preview["source_open_spread_pct"]})
@@ -117,7 +122,8 @@ def test_lookup_live_card_count(connected, count):
     assert data["other_dex_cards"] == []
     assert remote.reads == 1
     if count == 1:
-        assert data["open_spread_pct"] == pytest.approx(float(data["open_position"]) * 100)
+        # Book prices 100 / 101 give a stored ratio of 0.990099.
+        assert data["open_spread_pct"] == pytest.approx(0.9950258756)
         assert data["status"] is True
         assert data["disable_open"] is False
     else:
@@ -143,8 +149,8 @@ def test_update_preserves_every_other_field_and_logs(connected, caplog):
     assert response.status_code == 200
     assert response.json()["status"] == "updated"
     assert "→" in response.json()["message"]
-    assert remote.updated == [{**before, "openPosition": "0.007000", "closePosition": "0.001000"}]
-    assert "astro_card_update pair=BTC before=" in caplog.text
+    assert remote.updated == [{**before, "openPosition": "0.993024", "closePosition": "0.999000"}]
+    assert "astro_card_update pair=BTC-BTC before=" in caplog.text
 
 
 @pytest.mark.parametrize("offset", [-0.01, 0, 0.01])
@@ -160,8 +166,8 @@ def test_update_warns_at_executable_open_spread_without_blocking(connected, offs
     assert response.json()["status"] == "updated"
     warning = "当前价差已达到开仓线，修改后可能立即开仓"
     assert response.json()["warnings"] == ([warning] if offset <= 0 else [])
-    assert remote.updated == [{**before, "openPosition": _decimal_position(opening),
-                               "closePosition": _decimal_position(closing)}]
+    assert remote.updated == [{**before, "openPosition": _ratio_position(opening),
+                               "closePosition": _ratio_position(closing)}]
 
 
 @pytest.mark.parametrize("field", ["expected_open_position", "expected_close_position"])
@@ -204,9 +210,11 @@ def test_ratio_preview_lookup_and_update_use_inverse_mapping(connected):
     app.state.snapshot_store.set_all_markets(markets)
     _install_exact_books(app)
     selected = {**route(), "buy_raw_symbol": "BTC-USDT-SWAP", "sell_raw_symbol": "ETHUSDT", "comparison_kind": "custom_cross_asset"}
-    preview_response = client.post("/api/astro/instrument/preview", json={**selected, "open_spread_pct": 1.2, "close_spread_pct": 0.3})
+    preview_response = client.post("/api/astro/instrument/preview", json={**selected, "open_spread_pct": 1.2, "close_spread_pct": 0.3, "futures_card_type": "FF"})
     assert preview_response.status_code == 200
     preview = preview_response.json()
+    assert preview["can_use_ff"] is False
+    assert any("强制使用 FR" in warning for warning in preview["warnings"])
     assert preview["pair"]["type"] == "FR"
     assert preview["pair"]["openPosition"] == _ratio_position(1.2)
     remote.pairs = [preview["pair"]]
@@ -246,9 +254,12 @@ def _hyperliquid_route(client, app, monkeypatch, buy_hl):
 def test_lookup_other_dex_cards_and_strict_update(connected, monkeypatch, buy_hl, exchange, dex_fields, expected_dex):
     client, remote, app = connected
     selected, pair = _hyperliquid_route(client, app, monkeypatch, buy_hl)
+    catalog = AsyncMock(side_effect=TimeoutError("Gate catalog unavailable"))
+    monkeypatch.setattr(app.state.astro_hl_gc_catalog, "supports_opportunity", catalog)
     prefix, exchange_key = ("a", "buyEx") if buy_hl else ("b", "sellEx")
     card = {**pair, exchange_key: exchange, **{f"{prefix}{key}": value for key, value in dex_fields.items()},
-            "openPosition": "0.012000", "closePosition": "-0.002000", "status": False}
+            "regressionValue": "10", "rateMultiply": "K",
+            "openPosition": "0.008", "closePosition": "0.012", "status": False}
     remote.pairs = [card]
     response = client.post("/api/astro/instrument/card/lookup", json=selected)
     assert response.status_code == 200
@@ -260,13 +271,17 @@ def test_lookup_other_dex_cards_and_strict_update(connected, monkeypatch, buy_hl
     assert lookup["other_dex_cards"] == ([] if same_dex else [{
         "pair_name": pair["name"], "buy_ex": card["buyEx"], "sell_ex": card["sellEx"],
         "buy_dex": expected_dex if buy_hl else None, "sell_dex": None if buy_hl else expected_dex,
-        "open_spread_pct": 1.2, "close_spread_pct": -0.2, "status": False,
+        "open_spread_pct": pytest.approx(200 * 2 / 18), "close_spread_pct": pytest.approx(-200 * 2 / 22), "status": False,
     }])
-    if same_dex:
-        return
     response = client.post("/api/astro/instrument/card/update", json={"route": selected, "open_spread_pct": 1, "close_spread_pct": 0})
-    assert response.status_code == 404
-    assert not remote.updated
+    if same_dex:
+        assert response.status_code == 200
+        assert response.json()["status"] == "updated"
+        assert remote.updated[0][exchange_key] == exchange
+    else:
+        assert response.status_code == 404
+        assert not remote.updated
+    catalog.assert_not_awaited()
 
 
 def test_lookup_keeps_current_card_and_all_other_dex_cards_from_one_read(connected, monkeypatch):
@@ -281,3 +296,81 @@ def test_lookup_keeps_current_card_and_all_other_dex_cards_from_one_read(connect
     assert lookup["count"] == 1
     assert [card["buy_dex"] for card in lookup["other_dex_cards"]] == ["xyz", "abc"]
     assert remote.reads == 1
+
+
+@pytest.mark.parametrize("mult,opening,closing,new_open,new_close", [
+    ("1", "8", "12", "9.900498", "9.950125"),
+    ("K", "0.008", "0.012", "0.00990050", "0.00995012"),
+])
+def test_template_uses_stored_ratio_scale(connected, mult, opening, closing, new_open, new_close):
+    client, remote, _ = connected
+    [card] = remote.pairs
+    card.update(id="ratio", regressionValue="10", rateMultiply=mult, openPosition=opening, closePosition=closing)
+    lookup = client.post("/api/astro/instrument/card/lookup", json=route()).json()
+    assert (lookup["pair_id"], lookup["pair_type"], lookup["regression_value"], lookup["rate_multiply"]) == (
+        "ratio", "FR", "10", mult,
+    )
+    assert lookup["matches"] == [{
+        "card_id": "ratio", "pair_name": "BTC-BTC", "pair_type": "FR", "buy_ex": "okx", "sell_ex": "binance",
+        "open_position": opening, "close_position": closing, "open_spread_pct": pytest.approx(200 * 2 / 18),
+        "close_spread_pct": pytest.approx(-200 * 2 / 22), "status": True, "disable_open": False,
+        "regression_value": "10", "rate_multiply": mult,
+    }]
+    response = client.post("/api/astro/instrument/card/update", json={
+        "route": route(), "open_spread_pct": 1, "close_spread_pct": 0.5, "card_id": "ratio",
+    })
+    assert response.status_code == 200
+    assert remote.updated == [{**card, "openPosition": new_open, "closePosition": new_close}]
+
+
+def test_legacy_ff_lookup_despite_entry_blocker_and_update_by_id(connected, monkeypatch):
+    client, remote, app = connected
+    [fr] = remote.pairs
+    fr["id"] = "ratio"
+    legacy = dict(fr, id="legacy", name="BTC", type="FF", openPosition="0.012", closePosition="0.002")
+    remote.pairs.append(legacy)
+    # Keep exact markets available while the live order book cannot qualify for creation.
+    with monkeypatch.context() as blocked:
+        blocked.setattr("app.api.routes_astro.ManualReview.qualify", AsyncMock(side_effect=ValueError("盘口复核失败")))
+        assert client.post("/api/astro/instrument/preview", json=route()).json()["can_submit"] is False
+        lookup = client.post("/api/astro/instrument/card/lookup", json=route()).json()
+    assert (lookup["count"], lookup["pair_id"]) == (2, None)
+    assert [(c["pair_type"], c["card_id"]) for c in lookup["matches"]] == [("FR", "ratio"), ("FF", "legacy")]
+    assert lookup["matches"][1]["open_spread_pct"] == pytest.approx(1.2)
+    url = "/api/astro/instrument/card/update"
+    payload = {"route": route(), "open_spread_pct": 1.5, "close_spread_pct": 0.5}
+    assert client.post(url, json=payload).status_code == 409
+    assert client.post(url, json={**payload, "card_id": "absent"}).status_code == 404
+    assert not remote.updated
+    assert client.post(url, json={**payload, "card_id": "legacy"}).status_code == 200
+    assert remote.updated == [{**legacy, "openPosition": "0.015000", "closePosition": "0.005000"}]
+
+
+@pytest.mark.parametrize("field,value,detail", [
+    ("regressionValue", None, "比值卡缺少有效回归基准，请在 Astro 网页修改"),
+    ("regressionValue", "0", "比值卡缺少有效回归基准，请在 Astro 网页修改"),
+    ("rateMultiply", "invalid", "比值卡倍率无效，请在 Astro 网页修改"),
+])
+def test_template_rejects_invalid_remote_scale(connected, field, value, detail):
+    client, remote, _ = connected
+    [card] = remote.pairs
+    if value is None:
+        del card[field]
+    else:
+        card[field] = value
+        lookup = client.post("/api/astro/instrument/card/lookup", json=route()).json()
+        assert lookup["found"] and lookup["open_spread_pct"] is None and lookup["close_spread_pct"] is None
+    response = client.post("/api/astro/instrument/card/update", json={
+        "route": route(), "open_spread_pct": 1, "close_spread_pct": 0,
+    })
+    assert response.status_code == 422 and response.json()["detail"] == detail
+    assert not remote.updated
+
+
+def test_update_rounding_collision_returns_422_and_preserves_card(connected):
+    client, remote, _ = connected
+    response = client.post("/api/astro/instrument/card/update", json={
+        "route": route(), "open_spread_pct": 0.123456, "close_spread_pct": 0.123455,
+    })
+    assert response.status_code == 422 and "换算后相等或顺序错误" in response.json()["detail"]
+    assert not remote.updated

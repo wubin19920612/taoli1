@@ -39,7 +39,7 @@ def test_mapping_raw_markets_and_safe_defaults(raw, dex):
 
 @pytest.mark.parametrize("funding,spread", [(0.02, 0.8), (-1.0, 0.8), (0, -0.2), (0, 0.000001)])
 def test_thresholds_match_astro_decimal_values(funding, spread):
-    settings = AstroCardSettings(max_trade_usdt=100)
+    settings = AstroCardSettings(futures_card_type="FF", max_trade_usdt=100)
     opp = arb_opportunity(net_funding_next_pct=funding, open_spread_pct=spread)
     # Use an Astro-supported route to isolate the threshold algorithm.
     astro = AstroPairPlanner(AstroPlannerConfig.from_card_settings(settings)).plan(
@@ -47,6 +47,32 @@ def test_thresholds_match_astro_decimal_values(funding, spread):
     arb = ArbMvpPlanner(settings).plan(opp, "arb_paper")
     assert arb.pair["openSpread"] == astro.pair["openPosition"]
     assert arb.pair["closeSpread"] == astro.pair["closePosition"]
+
+
+def test_arb_mvp_keeps_ff_decimal_spreads_with_astro_fr_settings():
+    planner = ArbMvpPlanner(AstroCardSettings(futures_card_type="FR"))
+    opp = arb_opportunity(open_spread_pct=0.8, net_funding_next_pct=-0.2)
+
+    plan = planner.plan(opp, "arb_paper")
+
+    assert plan.can_submit is True
+    assert plan.pair is not None
+    assert plan.pair["type"] == "FF"
+    assert plan.pair["openSpread"] == "0.008000"
+    assert plan.pair["closeSpread"] == "0.002000"
+
+
+@pytest.mark.parametrize("target", ["arb_paper", "arb_live"])
+def test_arb_mvp_blocks_mismatched_price_multipliers(target):
+    planner = ArbMvpPlanner(AstroCardSettings())
+    opp = arb_opportunity(buy_price_multiplier=1, sell_price_multiplier=10)
+
+    plan = planner.plan(opp, target)
+
+    assert plan.can_submit is False
+    assert plan.pair is None
+    assert plan.sdk_payload is None
+    assert any("两腿价格倍率不同" in blocker for blocker in plan.blockers)
 
 
 def test_rh_paper_only():

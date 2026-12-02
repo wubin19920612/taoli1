@@ -335,14 +335,16 @@ async def test_history_uses_exact_route_and_labels_candle_estimates(mobile_app, 
 
 @pytest.mark.parametrize("by_id", [False, True], ids=["by-name", "by-id"])
 @pytest.mark.parametrize("count", [800, 1200])
-@pytest.mark.parametrize("card_type, symbol_b, scale_b", [("FF", "BTC", 3), ("FFR", "ETH", 8)])
-async def test_card_history_caps_points_after_scaling(mobile_app, by_id, count, card_type, symbol_b, scale_b):
+@pytest.mark.parametrize("card_type, symbol_b, unit, scale_b", [
+    ("FF", "BTC", None, 3), ("FFR", "ETH", None, 8), ("FR", "ETH", "K", 0.008),
+])
+async def test_card_history_caps_points_after_scaling(mobile_app, by_id, count, card_type, symbol_b, unit, scale_b):
     app, client = mobile_app
     name = "BTC" if card_type == "FF" else f"BTC-{symbol_b}"
     app.state.astro_client.list_pairs_cached.return_value = [
         {
             "id": "Card-A", "name": name, "type": card_type, "buyEx": "gate",
-            "sellEx": "binance", "regressionValue": 4,
+            "sellEx": "binance", "regressionValue": 4, "rateMultiply": unit,
         },
     ]
     await app.state.settings_repo.set_risk_settings(RiskSettings(symbol_aliases=[
@@ -387,6 +389,15 @@ async def test_card_history_caps_points_after_scaling(mobile_app, by_id, count, 
     for at, point in zip(timestamps, result):
         assert set(point) == {"t", "open_spread", "close_spread"}
         assert point["open_spread"] == point["close_spread"] == pytest.approx(expected[at])
+
+
+@pytest.mark.parametrize("field", ["rateMultiply", "regressionValue"])
+async def test_invalid_fr_history_scale_returns_422(mobile_app, field):
+    app, client = mobile_app
+    card = {"name": "SOL", "type": "FR", "buyEx": "gate", "sellEx": "binance", field: "Infinity"}
+    app.state.astro_client.list_pairs_cached.return_value = [card]
+    response = await client.get("/api/mobile/cards/SOL/history", headers={"X-Api-Token": "a" * 64})
+    assert (response.status_code, response.json()["detail"]) == (422, "比值卡倍率配置异常")
 
 
 async def test_mobile_readonly_history_by_id_resolves_duplicate_names(mobile_app):

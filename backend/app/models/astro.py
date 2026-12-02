@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field, model_validator
 from app.models.market import MarketType
 
 AstroCardVariant = Literal["both", "non_gc", "gc"]
+AstroFuturesCardType = Literal["FR", "FF"]
 CardTarget = Literal["astro", "arb_paper", "arb_live"]
 
 
@@ -24,6 +25,8 @@ class AstroFieldAssumption(BaseModel):
 
 
 class AstroPairPlan(BaseModel):
+    futures_card_type: AstroFuturesCardType | None = None
+    can_use_ff: bool = False
     opportunity_id: str
     symbol: str
     source_open_spread_pct: float | None = None
@@ -67,6 +70,8 @@ class AstroThresholdOverrides(BaseModel):
 
 
 class AstroCardCreateRequest(AstroThresholdOverrides):
+    futures_card_type: AstroFuturesCardType | None = None
+    confirm_paused_ff_override: bool = False
     target: CardTarget = "astro"
     max_trade_usdt: float | None = Field(default=None, gt=0)
     leverage: int | None = Field(default=None, ge=1)
@@ -103,10 +108,11 @@ class AstroInstrumentCardCreateRequest(BaseModel):
 
 
 class AstroInstrumentPreviewRequest(AstroInstrumentRouteRequest, AstroThresholdOverrides):
-    pass
+    futures_card_type: AstroFuturesCardType | None = None
 
 
 class AstroInstrumentCardUpdateRequest(AstroThresholdOverrides):
+    card_id: str | None = None
     route: AstroInstrumentRouteRequest
     open_spread_pct: float = Field(ge=-50, le=50, allow_inf_nan=False)
     close_spread_pct: float = Field(ge=-50, le=50, allow_inf_nan=False)

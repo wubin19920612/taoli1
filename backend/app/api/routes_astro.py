@@ -1,6 +1,8 @@
 import logging
 import time
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -10,6 +12,7 @@ from app.models.astro import (
     AstroAlertActionResult,
     AstroCardCreateRequest,
     AstroCardRouteVariant,
+    AstroFuturesCardType,
     AstroInstrumentCardCreateRequest,
     AstroInstrumentRouteRequest,
     AstroInstrumentPreviewRequest,
@@ -33,14 +36,15 @@ from app.models.orderbook import DepthValidationResult
 from app.models.pair_spread import normalize_pair_spread_symbol
 from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
 from app.services.astro_client import AstroClientError, AstroSdkClient
-from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, position_to_pct
-from app.services.astro_alerts import _same_exchange_route, _same_route
+from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _future_pair_bases
+from app.services.astro_thresholds import is_ratio_pair_type, parse_positive_decimal, parse_rate_multiply, position_to_pct
+from app.services.astro_alerts import _same_logical_exchange_route, _same_logical_route, settings_with_create_overrides
 from app.services.arb_mvp_client import ArbMvpClient
 from app.services.arb_mvp_planner import ArbMvpPlanner
 from app.services.astro_preadd import AstroPreaddService
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.instrument_spreads import instrument_market_age_seconds
-from app.services.market_labels import astro_pair_route_variants
+from app.services.market_labels import astro_exchange_id, astro_pair_route_variants
 from app.services.market_validation_review import ManualReview
 from app.services.spread_engine import Mode, build_directional_opportunity
 
@@ -225,29 +229,6 @@ def _optional_settings_repo(request: Request) -> SettingsRepository | None:
     return getattr(request.app.state, "settings_repo", None)
 
 
-def _settings_with_create_overrides(
-    settings: AstroCardSettings,
-    card_request: AstroCardCreateRequest | None,
-) -> AstroCardSettings:
-    if card_request is None:
-        return settings
-    updates = {
-        key: value
-        for key, value in {
-            "max_trade_usdt": card_request.max_trade_usdt,
-            "leverage": card_request.leverage,
-            "min_notional": card_request.min_notional,
-            "max_notional": card_request.max_notional,
-            "open_enabled": card_request.open_enabled,
-            "card_variant": card_request.card_variant,
-        }.items()
-        if value is not None
-    }
-    if not updates:
-        return settings
-    return settings.model_copy(update=updates)
-
-
 async def _effective_astro_card_settings(request: Request) -> AstroCardSettings:
     repo = _optional_settings_repo(request)
     if repo is None:
@@ -327,10 +308,13 @@ async def _build_astro_preview(
     opportunity: Opportunity,
     manual_warnings: list[str] | None = None,
     thresholds: AstroThresholdOverrides | None = None,
+    futures_card_type: AstroFuturesCardType | None = None,
 ) -> AstroPairPlan:
     context = ManualReview()
     try:
-        return await _build_astro_preview_reviewed(request, opportunity, manual_warnings, context, thresholds)
+        return await _build_astro_preview_reviewed(
+            request, opportunity, manual_warnings, context, thresholds, futures_card_type,
+        )
     finally:
         context.log("astro_manual_preview_timing", opportunity.symbol)
 
@@ -341,6 +325,7 @@ async def _build_astro_preview_reviewed(
     manual_warnings: list[str] | None,
     manual_review: ManualReview,
     thresholds: AstroThresholdOverrides | None = None,
+    futures_card_type: AstroFuturesCardType | None = None,
 ) -> AstroPairPlan:
     risk_settings, risk_warnings = await _manual_risk_settings(request)
     opportunity, review_error = await _review_manual_opportunity(request, opportunity, risk_settings, manual_review)
@@ -353,8 +338,12 @@ async def _build_astro_preview_reviewed(
             warnings=_unique_warnings([*(manual_warnings or []), *risk_warnings]),
         )
     settings, settings_warnings = await _manual_astro_card_settings(request)
+    if futures_card_type is not None:
+        settings = settings.model_copy(update={"futures_card_type": futures_card_type})
     planner = AstroPairPlanner(AstroPlannerConfig.from_card_settings(settings))
     plan = planner.plan(opportunity, allow_manual_override=True, thresholds=thresholds)
+    if futures_card_type == "FF" and plan.futures_card_type == "FR" and not plan.can_use_ff:
+        plan.warnings.append("当前双腿标的或价格倍率要求比值卡，已强制使用 FR。")
     hl_gc_supported = await request.app.state.astro_hl_gc_catalog.supports_opportunity(opportunity)
     route_variants = [
         AstroCardRouteVariant(
@@ -520,7 +509,7 @@ async def _arb_plan_reviewed(request, opportunity, target, card_request, manual_
             opportunity_id=opportunity.id, symbol=opportunity.symbol, can_submit=False,
             blockers=[error], warnings=warnings), "market_validation"
     saved, settings_warnings = await _manual_astro_card_settings(request)
-    effective = _settings_with_create_overrides(saved.model_copy(update={
+    effective = settings_with_create_overrides(saved.model_copy(update={
         "max_trade_usdt": await default_max_position(request),
     }), card_request)
     plan = ArbMvpPlanner(effective).plan(opportunity, target)
@@ -586,11 +575,14 @@ async def _create_arb_card(request, opportunity, card_request, manual_warnings=N
 
 
 @router.get("/preview/{opportunity_id}", response_model=AstroPairPlan)
-async def preview_astro_pair(opportunity_id: str, request: Request, target: CardTarget = "astro") -> AstroPairPlan:
+async def preview_astro_pair(
+    opportunity_id: str, request: Request, target: CardTarget = "astro",
+    futures_card_type: AstroFuturesCardType | None = None,
+) -> AstroPairPlan:
     opportunity = _find_opportunity(request, opportunity_id)
     if target != "astro":
         return await _build_arb_preview(request, opportunity, target)
-    return await _build_astro_preview(request, opportunity)
+    return await _build_astro_preview(request, opportunity, futures_card_type=futures_card_type)
 
 
 @router.post("/instrument/preview", response_model=AstroPairPlan)
@@ -602,7 +594,7 @@ async def preview_astro_instrument_pair(
     opportunity, warnings = await _find_instrument_opportunity(request, route)
     if target != "astro":
         return await _build_arb_preview(request, opportunity, target, warnings)
-    return await _build_astro_preview(request, opportunity, warnings, route)
+    return await _build_astro_preview(request, opportunity, warnings, route, route.futures_card_type)
 
 
 async def _create_astro_card(
@@ -655,19 +647,10 @@ async def _create_astro_card_reviewed(
     settings_repo = _optional_settings_repo(request)
     saved_settings, settings_warnings = await _manual_astro_card_settings(request)
     warnings.extend(settings_warnings)
-    effective_settings = _settings_with_create_overrides(saved_settings, card_request)
+    effective_settings = settings_with_create_overrides(saved_settings, card_request)
     settings_for_service = saved_settings if not settings_warnings else None
     if card_request is not None and card_request.save_as_default:
-        requested_default_settings = saved_settings.model_copy(
-            update={
-                "max_trade_usdt": effective_settings.max_trade_usdt,
-                "leverage": effective_settings.leverage,
-                "min_notional": effective_settings.min_notional,
-                "max_notional": effective_settings.max_notional,
-                "open_enabled": effective_settings.open_enabled,
-                "card_variant": effective_settings.card_variant,
-            }
-        )
+        requested_default_settings = effective_settings
         if settings_repo is not None:
             try:
                 await settings_repo.set_astro_card_settings(requested_default_settings)
@@ -740,14 +723,46 @@ async def create_astro_card_from_instrument(
     return await _create_astro_card(request, opportunity, payload.card, warnings)
 
 
-async def _instrument_card_plan(request: Request, route: AstroInstrumentRouteRequest):
-    opportunity, warnings = await _find_instrument_opportunity(request, route)
-    plan = await _build_astro_preview(request, opportunity, warnings)
-    if not plan.can_submit or not plan.pair:
-        raise HTTPException(status_code=422, detail="；".join(plan.blockers) or "无法规划卡片路线")
-    variants = [dict(plan.pair, buyEx=variant.buy_exchange, sellEx=variant.sell_exchange)
-                for variant in plan.route_variants]
-    return opportunity, plan.pair, variants or [plan.pair]
+async def _instrument_card_plan(request: Request, route: AstroInstrumentRouteRequest, *, for_update: bool = False):
+    opportunity, _ = await _find_instrument_opportunity(request, route)
+    if for_update:
+        # Threshold changes can trigger immediate execution. Retain the live review
+        # for writes and use the reviewed quote for the immediate-opening warning.
+        risk, _ = await _manual_risk_settings(request)
+        opportunity, error = await _review_manual_opportunity(request, opportunity, risk, ManualReview())
+        if error:
+            raise HTTPException(status_code=422, detail=error)
+        if opportunity.identity_enforced:
+            validation = opportunity.validation
+            if validation is None or not validation.capabilities.manual_card or validation.expires_at <= datetime.now(UTC):
+                blockers = [issue.message for issue in validation.blockers] if validation else []
+                raise HTTPException(status_code=422, detail="；".join(blockers) or "市场身份未确认或已过期，请刷新报价")
+
+    # Existing cards are identified by their two markets, independent of entry thresholds.
+    bases = _future_pair_bases(opportunity)
+    pair = {"type": "FR" if bases else str(opportunity.type),
+            "name": "-".join(bases) if bases else _base_name(opportunity.symbol)}
+    if opportunity.buy_market_type == MarketType.FUTURE and opportunity.sell_market_type == MarketType.SPOT:
+        pair["type"] = "FS"
+    for exchange_key, dex_key, exchange, market_type, raw, dex in (
+        ("buyEx", "aHlDex", opportunity.buy_exchange, opportunity.buy_market_type, opportunity.buy_raw_symbol, opportunity.buy_dex),
+        ("sellEx", "bHlDex", opportunity.sell_exchange, opportunity.sell_market_type, opportunity.sell_raw_symbol, opportunity.sell_dex),
+    ):
+        exchange_id = astro_exchange_id(exchange, market_type, raw, opportunity.symbol)
+        pair[exchange_key] = exchange_id
+        if exchange_id == "hl":
+            if not raw:
+                raise HTTPException(status_code=422, detail="HL 市场缺少原始合约标识")
+            raw_dex, separator, _ = raw.partition(":")
+            if separator and dex and raw_dex.lower() != dex.lower():
+                raise HTTPException(status_code=422, detail="HL 原始合约与 DEX 不一致")
+            pair[dex_key] = dex or (raw_dex if separator else "main")
+    # Existing GC cards remain addressable after Gate stops listing a market.
+    variants = [dict(pair, buyEx=buy, sellEx=sell)
+                for buy, sell in astro_pair_route_variants(pair, hl_gc_supported=True)]
+    if not variants:
+        raise HTTPException(status_code=422, detail="无法规划卡片路线")
+    return opportunity, pair, variants
 
 
 async def _list_instrument_cards(request: Request) -> list[dict]:
@@ -759,14 +774,36 @@ async def _list_instrument_cards(request: Request) -> list[dict]:
 
 async def _matching_instrument_cards(request: Request, variants: list[dict]) -> list[dict]:
     pairs = await _list_instrument_cards(request)
-    return [pair for pair in pairs if any(_same_route(pair, variant) for variant in variants)]
+    return [pair for pair in pairs if any(_same_logical_route(pair, variant) for variant in variants)]
+
+
+def _card_threshold_pct(card: dict, field: str) -> float | None:
+    try:
+        value = position_to_pct(card[field], card["type"], regression_value=card.get("regressionValue"),
+                                rate_multiply=card.get("rateMultiply"))
+        return value if isfinite(value) else None
+    except (KeyError, ValueError, ArithmeticError):
+        return None
+
+
+def _card_details(card: dict) -> dict:
+    return {
+        "card_id": card.get("id"), "pair_name": card.get("name"), "pair_type": card.get("type"),
+        "buy_ex": card.get("buyEx"), "sell_ex": card.get("sellEx"),
+        "status": card.get("status"), "disable_open": card.get("disableOpen"),
+        "open_position": str(card["openPosition"]) if card.get("openPosition") is not None else None,
+        "close_position": str(card["closePosition"]) if card.get("closePosition") is not None else None,
+        "open_spread_pct": _card_threshold_pct(card, "openPosition"),
+        "close_spread_pct": _card_threshold_pct(card, "closePosition"),
+        "regression_value": card.get("regressionValue"), "rate_multiply": card.get("rateMultiply"),
+    }
 
 
 @router.post("/instrument/card/lookup")
 async def lookup_astro_instrument_card(route: AstroInstrumentRouteRequest, request: Request) -> dict:
     _, _, variants = await _instrument_card_plan(request, route)
     all_pairs = await _list_instrument_cards(request)
-    pairs = [pair for pair in all_pairs if any(_same_route(pair, variant) for variant in variants)]
+    pairs = [pair for pair in all_pairs if any(_same_logical_route(pair, variant) for variant in variants)]
     other_dex_cards = [
         {
             "pair_name": card.get("name"), "buy_ex": card.get("buyEx"), "sell_ex": card.get("sellEx"),
@@ -774,24 +811,18 @@ async def lookup_astro_instrument_card(route: AstroInstrumentRouteRequest, reque
                        if card.get("buyEx") in {"hl", "gc-hl"} else None,
             "sell_dex": (card.get("bEffectiveHlDex") or card.get("bHlDex") or "main")
                         if card.get("sellEx") in {"hl", "gc-hl"} else None,
-            "open_spread_pct": position_to_pct(card["openPosition"], card["type"]),
-            "close_spread_pct": position_to_pct(card["closePosition"], card["type"]),
+            "open_spread_pct": _card_threshold_pct(card, "openPosition"),
+            "close_spread_pct": _card_threshold_pct(card, "closePosition"),
             "status": card.get("status"),
         }
         for card in all_pairs
-        if any(_same_exchange_route(card, variant) and not _same_route(card, variant) for variant in variants)
+        if any(_same_logical_exchange_route(card, variant) and not _same_logical_route(card, variant) for variant in variants)
     ]
-    pair = pairs[0] if len(pairs) == 1 else None
+    matches = [_card_details(card) for card in pairs]
+    detail = matches[0] if len(matches) == 1 else _card_details({})
     return {
-        "found": bool(pairs), "count": len(pairs),
-        "pair_name": pair.get("name") if pair else None,
-        "status": pair.get("status") if pair else None,
-        "disable_open": pair.get("disableOpen") if pair else None,
-        "open_position": str(pair["openPosition"]) if pair else None,
-        "close_position": str(pair["closePosition"]) if pair else None,
-        "open_spread_pct": position_to_pct(pair["openPosition"], pair["type"]) if pair else None,
-        "close_spread_pct": position_to_pct(pair["closePosition"], pair["type"]) if pair else None,
-        "other_dex_cards": other_dex_cards,
+        **detail, "pair_id": detail["card_id"], "found": bool(matches), "count": len(matches),
+        "matches": matches, "other_dex_cards": other_dex_cards,
     }
 
 
@@ -804,9 +835,11 @@ async def update_astro_instrument_card(payload: AstroInstrumentCardUpdateRequest
     service = getattr(request.app.state, "astro_alert_service", None)
     if service is None or not hasattr(service, "pair_lock"):
         raise HTTPException(status_code=503, detail="Astro 建卡锁未就绪")
-    opportunity, planned, variants = await _instrument_card_plan(request, payload.route)
+    opportunity, planned, variants = await _instrument_card_plan(request, payload.route, for_update=True)
     async with service.pair_lock(str(planned["name"])):
         pairs = await _matching_instrument_cards(request, variants)
+        if payload.card_id is not None:
+            pairs = [pair for pair in pairs if pair.get("id") == payload.card_id]
         if not pairs:
             raise HTTPException(status_code=404, detail="未找到对应卡片")
         if len(pairs) != 1:
@@ -821,9 +854,20 @@ async def update_astro_instrument_card(payload: AstroInstrumentCardUpdateRequest
                     matches = False
                 if not matches:
                     raise HTTPException(status_code=409, detail="卡片已被修改，请刷新")
-        opening, closing, *_ = AstroPairPlanner().position_thresholds(opportunity, thresholds=payload)
+        if is_ratio_pair_type(pair.get("type")):
+            if parse_positive_decimal(pair.get("regressionValue")) is None:
+                raise HTTPException(status_code=422, detail="比值卡缺少有效回归基准，请在 Astro 网页修改")
+            if parse_rate_multiply(pair.get("rateMultiply")) is None:
+                raise HTTPException(status_code=422, detail="比值卡倍率无效，请在 Astro 网页修改")
+        try:
+            opening, closing, *_ = AstroPairPlanner().position_thresholds(
+                opportunity, thresholds=payload, pair_type_override=pair["type"],
+                regression_value=pair.get("regressionValue"), rate_multiply=pair.get("rateMultiply"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         updated = dict(pair, openPosition=opening, closePosition=closing)
-        before = f"{pair['openPosition']}/{pair['closePosition']}"
+        before = f"{pair.get('openPosition')}/{pair.get('closePosition')}"
         after = f"{opening}/{closing}"
         try:
             await _astro_client(request).update_pair(updated)

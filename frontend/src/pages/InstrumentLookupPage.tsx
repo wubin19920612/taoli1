@@ -1,4 +1,4 @@
-import { AstroCardCreateModal, type AstroSizingFormValues } from "../components/astroCard/AstroCardCreateModal";
+import { AstroCardCreateModal, previewFuturesType, useAstroSubmitResult, type AstroSizingFormValues, type FuturesPreviewSelection } from "../components/astroCard/AstroCardCreateModal";
 import { getArbMvpStatus } from "../api/client";
 import {
   BellOutlined,
@@ -56,7 +56,7 @@ import {
 import type {
   ArbMvpStatus,
   CardTarget,
-  AstroActionResult,
+  AstroFuturesCardType,
   AstroCardVariant,
   AstroInstrumentRouteRequest,
   AstroPairPlan,
@@ -1192,6 +1192,7 @@ export function InstrumentLookupPage() {
   const [tradeOnlyIssues, setTradeOnlyIssues] = useState(false);
   const [tradeMarketTypeFilter, setTradeMarketTypeFilter] = useState<"all" | MarketType>("all");
   const [loading, setLoading] = useState(false);
+  const [switchingInstrument, setSwitchingInstrument] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [watchSaving, setWatchSaving] = useState(false);
   const [error, setError] = useState("");
@@ -1214,12 +1215,14 @@ export function InstrumentLookupPage() {
   const [astroSpread, setAstroSpread] = useState<InstrumentSpreadComparison | null>(null);
   const [astroReversed, setAstroReversed] = useState(false);
   const [astroPlan, setAstroPlan] = useState<AstroPairPlan | null>(null);
+  const [futuresPreviewSelection, setFuturesPreviewSelection] = useState<FuturesPreviewSelection | null>(null);
   const selectedCardVariant: AstroCardVariant = Form.useWatch("card_variant", astroSizingForm)
     ?? astroPlan?.card_variant ?? "both";
   const [astroPreviewLoading, setAstroPreviewLoading] = useState(false);
   const [astroPreviewError, setAstroPreviewError] = useState("");
   const [astroSubmitLoading, setAstroSubmitLoading] = useState(false);
-  const [astroSubmitResult, setAstroSubmitResult] = useState<AstroActionResult | null>(null);
+  const submission = useAstroSubmitResult();
+  const { setResult: setAstroSubmitResult } = submission;
   const [astroSubmitError, setAstroSubmitError] = useState("");
   const requestIdRef = useRef(0);
   const marketCapRequestIdRef = useRef(0);
@@ -1227,20 +1230,43 @@ export function InstrumentLookupPage() {
   const astroPreviewRequestIdRef = useRef(0);
   const astroSubmitRequestIdRef = useRef(0);
 
+  const resetAstroPreview = useCallback(() => {
+    astroPreviewRequestIdRef.current += 1;
+    astroSubmitRequestIdRef.current += 1;
+    setAstroSymbol("");
+    setAstroSpread(null);
+    setAstroReversed(false);
+    setAstroPlan(null);
+    setFuturesPreviewSelection(null);
+    setReadyPreviewTarget(null);
+    setAstroPreviewLoading(false);
+    setAstroPreviewError("");
+    setAstroSubmitLoading(false);
+    setAstroSubmitResult(null);
+    setAstroSubmitError("");
+    astroSizingForm.resetFields();
+  }, [astroSizingForm, setAstroSubmitResult]);
+
   const runLookup = useCallback(async (value: string, background = false, assetOverride?: string | null) => {
     const normalized = normalizeSymbol(value);
     if (!normalized) {
       setError("请输入有效标的");
       return;
     }
+    const selection = assetSelectionRef.current;
+    const assetId = assetOverride === null ? undefined : assetOverride ?? (selection.symbol === normalized ? selection.assetId : undefined);
+    const changesInstrument = !background && selection.symbol !== "" &&
+      (normalized !== selection.symbol || assetId !== selection.assetId);
+    setSwitchingInstrument(changesInstrument);
+    if (changesInstrument) resetAstroPreview();
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     background ? setRefreshing(true) : setLoading(true);
     if (!background) setError("");
     try {
-      const assetId = assetOverride === null ? undefined : assetOverride ?? (assetSelectionRef.current.symbol === normalized ? assetSelectionRef.current.assetId : undefined);
       const next = await lookupInstrument(normalized, undefined, assetId);
       if (requestId !== requestIdRef.current) return;
+      setSwitchingInstrument(false);
       assetSelectionRef.current = { symbol: normalized, assetId };
       setSelectedAsset(assetId ?? "");
       setResult(next);
@@ -1288,11 +1314,12 @@ export function InstrumentLookupPage() {
     } finally {
       if (requestId === requestIdRef.current) {
         setDiagnosticsLoading(false);
+        setSwitchingInstrument(false);
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, []);
+  }, [resetAstroPreview]);
 
   useEffect(() => {
     void runLookup(startingSymbol);
@@ -1690,28 +1717,22 @@ export function InstrumentLookupPage() {
     window.open(url.toString(), "_blank", "noopener,noreferrer");
   };
 
+  useEffect(() => {
+    if (!astroSpread) return;
+    let active = true;
+    void getArbMvpStatus().then(status => { if (active) setArbStatus(status); }).catch(() => {});
+    return () => { active = false; };
+  }, [astroSpread]);
+
   const closeAstroPreview = () => {
-    if (astroSubmitLoading) return;
-    astroPreviewRequestIdRef.current += 1;
-    astroSubmitRequestIdRef.current += 1;
-    setAstroSymbol("");
-    setAstroSpread(null);
-    setAstroReversed(false);
-    setAstroPlan(null);
-    setReadyPreviewTarget(null);
-    setAstroPreviewLoading(false);
-    setAstroPreviewError("");
-    setAstroSubmitLoading(false);
-    setAstroSubmitResult(null);
-    setAstroSubmitError("");
-    astroSizingForm.resetFields();
+    if (!astroSubmitLoading) resetAstroPreview();
   };
 
   const openAstroPreview = async (
     spread: InstrumentSpreadComparison,
     reversed = false
   ) => {
-    if (!result || astroSubmitLoading) return;
+    if (!result || switchingInstrument || astroSubmitLoading) return;
     const selectedSpread = reversed ? reverseInstrumentSpread(result, spread) : spread;
     if (!selectedSpread) {
       message.error("无法读取反向路线的最新盘口，请刷新后重试");
@@ -1727,10 +1748,8 @@ export function InstrumentLookupPage() {
     setArbStatus(null);
     astroSizingRef.current = {};
     arbSizingRef.current = {};
-    void getArbMvpStatus().then((status) => {
-      if (requestId === astroPreviewRequestIdRef.current) setArbStatus(status);
-    }).catch(() => {});
     setAstroPlan(null);
+    setFuturesPreviewSelection(null);
     setReadyPreviewTarget(null);
     setAstroPreviewError("");
     setAstroSubmitResult(null);
@@ -1762,8 +1781,9 @@ export function InstrumentLookupPage() {
     }
   };
 
-  const changeCardTarget = async (target: CardTarget) => {
-    if (astroSubmitLoading || target === cardTarget || !astroSpread) return;
+  const changeCardTarget = async (target: CardTarget, futuresCardType?: AstroFuturesCardType) => {
+    if (astroSubmitLoading || (!futuresCardType && target === cardTarget) || !astroSpread) return;
+    const currentSizing = futuresCardType ? astroSizingForm.getFieldsValue(true) : undefined;
     if (!astroPreviewLoading && readyPreviewTarget === cardTarget && astroPlan?.pair) {
       const sizing = astroSizingForm.getFieldsValue(["max_trade_usdt", "leverage", "min_notional", "max_notional"]);
       if (cardTarget === "astro") astroSizingRef.current = sizing;
@@ -1771,6 +1791,10 @@ export function InstrumentLookupPage() {
     }
     const requestId = ++astroPreviewRequestIdRef.current;
     setCardTarget(target);
+    setFuturesPreviewSelection(futuresCardType ? {
+      type: futuresCardType,
+      canUseFf: (astroPlan ? astroPlan.can_use_ff : futuresPreviewSelection?.canUseFf) === true
+    } : null);
     setAstroPlan(null);
     setReadyPreviewTarget(null);
     setAstroPreviewLoading(true);
@@ -1778,22 +1802,23 @@ export function InstrumentLookupPage() {
     setAstroSubmitError("");
     setAstroSubmitResult(null);
     try {
-      const plan = await previewInstrumentAstroPair(astroRoute(astroSymbol, astroSpread), target);
+      const plan = await previewInstrumentAstroPair(astroRoute(astroSymbol, astroSpread), target, {}, futuresCardType);
       if (requestId !== astroPreviewRequestIdRef.current) return;
       setAstroPlan(plan);
+      if (plan.can_submit) setFuturesPreviewSelection(null);
       if (plan.pair) {
         setReadyPreviewTarget(target);
         if (target === "astro") {
           astroSizingForm.setFieldsValue({
-          max_trade_usdt: planNumber(plan, "maxTradeUSDT", 10),
-          leverage: planNumber(plan, "leverage", 1),
-          min_notional: planNumber(plan, "minNotional", 10),
-          max_notional: planNumber(plan, "maxNotional", 10),
-          open_enabled: plan.pair.status === true && plan.pair.disableOpen !== true,
-          card_variant: plan.card_variant ?? "both",
-          save_as_default: false
-        });
-          astroSizingForm.setFieldsValue(astroSizingRef.current);
+            max_trade_usdt: planNumber(plan, "maxTradeUSDT", 10),
+            leverage: planNumber(plan, "leverage", 1),
+            min_notional: planNumber(plan, "minNotional", 10),
+            max_notional: planNumber(plan, "maxNotional", 10),
+            open_enabled: plan.pair.status === true && plan.pair.disableOpen !== true,
+            card_variant: plan.card_variant ?? "both",
+            save_as_default: false,
+            ...(currentSizing ?? astroSizingRef.current)
+          });
         } else {
           astroSizingForm.setFieldsValue({
             max_trade_usdt: Number(plan.pair.maxPositionUsd ?? arbStatus?.default_max_position_usd ?? 100),
@@ -1812,7 +1837,7 @@ export function InstrumentLookupPage() {
   };
 
   const submitAstroCard = async () => {
-    if (astroSubmitLoading || astroPreviewLoading || readyPreviewTarget !== cardTarget) return;
+    if (astroSubmitLoading || astroPreviewLoading || readyPreviewTarget !== cardTarget || (submission.required && !submission.confirmed)) return;
     const previewRequestId = astroPreviewRequestIdRef.current;
     if (
       !astroSymbol
@@ -1822,7 +1847,6 @@ export function InstrumentLookupPage() {
     ) return;
     const requestId = ++astroSubmitRequestIdRef.current;
     setAstroSubmitLoading(true);
-    setAstroSubmitResult(null);
     setAstroSubmitError("");
     try {
       const sizing = await astroSizingForm.validateFields();
@@ -1832,9 +1856,13 @@ export function InstrumentLookupPage() {
           Modal.confirm({ title: `将在 arb-mvp live（主网）上架卡片 ${String(astroPlan?.pair?.name ?? "")}，不会下单`,
             okText: "确认上架", cancelText: "取消", onOk: () => resolve(true), onCancel: () => resolve(false) });
         });
-        if (!confirmed) return;
+        if (!confirmed || requestId !== astroSubmitRequestIdRef.current) return;
       }
-      const payload = { ...sizing, target: cardTarget, ...(cardTarget !== "astro" ? {open_enabled: false} : {}) };
+      const payload = {
+        ...sizing, target: cardTarget, futures_card_type: previewFuturesType(astroPlan, cardTarget),
+        ...(submission.confirmed ? { confirm_paused_ff_override: true } : {}),
+        ...(cardTarget !== "astro" ? { open_enabled: false } : {})
+      };
 
       const next = await createInstrumentAstroCard(
         astroRoute(astroSymbol, astroSpread),
@@ -2032,7 +2060,7 @@ export function InstrumentLookupPage() {
                 size="small"
                 type="primary"
                 icon={<PlusOutlined />}
-                disabled={spread.quoteUnavailable}
+                disabled={spread.quoteUnavailable || switchingInstrument}
                 onClick={() => void openAstroPreview(spread)}
               >
                 建卡
@@ -2042,7 +2070,7 @@ export function InstrumentLookupPage() {
               <Button
                 size="small"
                 icon={<SwapOutlined />}
-                disabled={spread.quoteUnavailable}
+                disabled={spread.quoteUnavailable || switchingInstrument}
                 onClick={() => void openAstroPreview(spread, true)}
               >
                 反向
@@ -2524,10 +2552,12 @@ export function InstrumentLookupPage() {
         astroSymbol={astroSymbol}
         astroReversed={astroReversed}
         astroPlan={astroPlan}
+        futuresPreviewSelection={futuresPreviewSelection}
         astroPreviewLoading={astroPreviewLoading}
         astroPreviewError={astroPreviewError}
         astroSubmitLoading={astroSubmitLoading}
-        astroSubmitResult={astroSubmitResult}
+        submission={submission}
+        changeFuturesCardType={type => void changeCardTarget("astro", type)}
         astroSubmitError={astroSubmitError}
         astroSizingForm={astroSizingForm}
         cardTarget={cardTarget}

@@ -105,10 +105,9 @@ class AstroSdkClient:
         response = await self._post(self.config.list_path, payload)
         if response.get("code") != 0:
             raise AstroClientError(response.get("message", "Astro list request failed"))
-        data = response.get("data", [])
-        if not isinstance(data, list):
+        if "data" not in response or not isinstance(response["data"], list):
             raise AstroClientError("Astro list response did not contain a list", 502)
-        return [item for item in data if isinstance(item, dict)]
+        return [item for item in response["data"] if isinstance(item, dict)]
 
     async def add_pair(self, pair: dict[str, Any]) -> dict[str, Any]:
         return await self._mutate_pair("add", pair)

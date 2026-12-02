@@ -29,6 +29,7 @@ from app.models.index_component import (
     index_watch_symbol,
 )
 from app.models.market import MarketSnapshot, MarketType
+from app.services.astro_thresholds import astro_pair_bases
 from app.services.pair_spread_presets import PairSpreadPresetRepository
 
 AlertSender = Callable[[str], None | Awaitable[None]]
@@ -40,15 +41,9 @@ class AstroPairReader(Protocol):
 
 
 def _astro_watch_symbols(pair: dict) -> set[str]:
-    name = str(pair.get("name") or "").strip()
-    if not name:
+    bases = astro_pair_bases(pair)
+    if bases is None:
         return set()
-    if str(pair.get("type") or "").upper().endswith("R"):
-        bases = name.split("-", 1)
-        if len(bases) != 2 or not all(bases):
-            return set()
-    else:
-        bases = [name]
     try:
         return {index_watch_symbol(base) for base in bases}
     except ValueError:

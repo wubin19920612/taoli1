@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -81,6 +82,23 @@ def test_instrument_lookup_groups_exact_symbol_across_all_exchanges() -> None:
     )
     assert payload["spreads"][0]["astro_supported"] is True
     assert payload["markets"][0]["market_id"] == "binance:future::BTCUSDT:1"
+
+
+def test_single_name_fr_exposes_both_live_routes() -> None:
+    now = datetime.now(UTC)
+    store = SnapshotStore()
+    store.set_all_markets([market("SOLUSDT", ex, MarketType.FUTURE, 100, now) for ex in ("okx", "gate")])
+    app = create_app(snapshot_store=store, settings=Settings(dashboard_auth_disabled=True, database_url="sqlite:///:memory:"))
+    with TestClient(app) as client:
+        app.state.astro_client = SimpleNamespace(list_pairs_cached=AsyncMock(return_value=[
+            {"name": "SOL", "type": "FR", "buyEx": "gc-okx", "sellEx": "gate"},
+        ]))
+        response = client.get("/api/instruments/SOL")
+    assert response.status_code == 200
+    routes = response.json()["astro_routes"]
+    assert {(r["side"], r["exchange"], r["matched_raw_symbol"]) for r in routes} == {
+        ("buy", "okx", "SOLUSDT"), ("sell", "gate", "SOLUSDT"),
+    }
 
 
 def test_statistics_endpoint_reuses_exact_lookup_without_blocking_basic_quotes() -> None:

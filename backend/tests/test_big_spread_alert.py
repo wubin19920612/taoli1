@@ -553,7 +553,7 @@ async def test_big_spread_sent_card_warning_prefix(card_state, warn):
             enabled=True,
             status="created" if card_state == "created" else "skipped",
             action="existing" if card_state == "existing" else "create",
-            message="已有卡片 IMX，当前开仓：关" if card_state == "existing" else "建卡完成",
+            message="已有卡片 IMX（FF），当前开仓：关" if card_state == "existing" else "建卡完成",
         )
         service = Mock()
         service.card_settings = AstroCardSettings()
@@ -622,7 +622,7 @@ async def test_existing_card_state_is_reported_without_remote_changes(remote_sta
     assert pair == original
     assert len(app.state.feishu_notifier.sent_texts) == 1
     message = app.state.feishu_notifier.sent_texts[0]
-    assert message.splitlines()[-1] == f"卡片：已有卡片 IMX，当前开仓：{expected}"
+    assert message.splitlines()[-1] == f"卡片：已有卡片 IMX（FF），当前开仓：{expected}"
     assert "Astro:" not in message
 
 
@@ -643,7 +643,7 @@ async def test_existing_card_state_is_reported_when_missing_variant_is_created(a
     assert client.added[0]["buyEx"] == "gc-binance"
     assert client.added[0]["status"] is False and client.added[0]["disableOpen"] is True
     message = app.state.feishu_notifier.sent_texts[0]
-    assert message.splitlines()[-1] == "卡片：已建卡（未开仓，需手动开启）；已有卡片 IMX，当前开仓：开"
+    assert message.splitlines()[-1] == "卡片：已建卡（未开仓，需手动开启）；已有卡片 IMX（FF），当前开仓：开"
     assert "Astro:" not in message
 
 

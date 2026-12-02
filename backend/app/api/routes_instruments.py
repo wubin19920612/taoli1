@@ -17,6 +17,7 @@ from app.models.instrument import (
 from app.models.market import MarketSnapshot, MarketType
 from app.models.pair_spread import normalize_hyperliquid_dex, normalize_pair_spread_symbol
 from app.models.settings import RiskSettings
+from app.services.astro_thresholds import astro_pair_bases
 from app.services.data_filters import ignored_exchange_set
 from app.services.instrument_spreads import build_instrument_spreads, instrument_market_id
 from app.services.symbol_aliases import SymbolAliasResolver, canonical_query_symbol
@@ -126,16 +127,7 @@ def _market_age_seconds(market: MarketSnapshot, now: datetime) -> float:
 
 
 def _astro_pair_bases(pair: dict[str, Any]) -> tuple[str, str] | None:
-    name = str(pair.get("name") or "").strip()
-    if not name:
-        return None
-    pair_type = str(pair.get("type") or "FF").upper()
-    if not pair_type.endswith("R"):
-        return name, name
-    left, separator, right = name.partition("-")
-    if not separator or not left.strip() or not right.strip():
-        return None
-    return left.strip(), right.strip()
+    return astro_pair_bases(pair)
 
 
 def _astro_route_exchange(route: str) -> str | None:
@@ -197,7 +189,10 @@ async def _astro_route_statuses(
             or None,
         )
         for index, side in enumerate(("buy", "sell")):
-            astro_raw_symbol = normalize_pair_spread_symbol(bases[index])
+            try:
+                astro_raw_symbol = normalize_pair_spread_symbol(bases[index])
+            except ValueError:
+                continue
             leg_symbol = canonical_query_symbol(astro_raw_symbol)
             if leg_symbol != canonical_symbol:
                 continue

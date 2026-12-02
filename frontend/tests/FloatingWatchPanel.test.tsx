@@ -833,6 +833,48 @@ describe("FloatingWatchPanel", () => {
     expect(vi.mocked(fetch).mock.calls.some(([input]) => String(input).includes("/instruments/ANTHROPICUSDT"))).toBe(true);
   });
 
+  it.each([
+    { rateMultiply: "K", regressionValue: 10, valid: true },
+    { rateMultiply: "1/k", regressionValue: 0.00001, valid: true },
+    { rateMultiply: "1e3", regressionValue: 10, valid: true },
+    { rateMultiply: "invalid", regressionValue: 10, valid: false },
+    { rateMultiply: "K", regressionValue: 0, valid: false }
+  ])("aligns single-name FR quotes, conditions and navigation for $regressionValue / $rateMultiply", async config => {
+    const { valid, ...scale } = config;
+    const card = {
+      name: "SOL", type: "FR", status: true, buyEx: "bitget", sellEx: "gc-okx",
+      openPosition: "0.0098", closePosition: "0.0102", ...scale
+    };
+    const quotes = astroInstrument("SOLUSDT", [
+      astroFutureVenue("bitget", "SOLUSDT", 199, 201),
+      astroFutureVenue("okx", "SOLUSDT", 19900, 20100)
+    ]);
+    vi.mocked(fetch).mockImplementation(async input => {
+      const url = String(input);
+      if (url.includes("/astro/pairs")) return Response.json([card]);
+      if (url.includes("/instruments/SOLUSDT")) return Response.json(quotes);
+      if (url.includes("/settings/floating-watch")) return Response.json({ symbols: [], pair_ids: [] });
+      return Response.json({});
+    });
+    render(<FloatingWatchPanel visible onClose={vi.fn()} />);
+    const panel = within(await screen.findByRole("complementary", { name: "关注浮窗" }));
+    await userEvent.click(await panel.findByText("Astro 1"));
+    const link = panel.getByRole<HTMLButtonElement>("button", { name: "打开 Astro 交易对 SOL 的价差查询" });
+    if (!valid) {
+      expect(await panel.findByText("卡片倍率配置异常")).not.toBeNull();
+      expect(panel.getByText("开 - / 平 -")).not.toBeNull();
+      expect(link.disabled).toBe(true);
+      return;
+    }
+    expect(await panel.findByText("开 -1.00% / 平 1.00%")).not.toBeNull();
+    expect(panel.getByText("开 2.02% / 平 -1.98%")).not.toBeNull();
+    await userEvent.click(link);
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("leg1_symbol")).toBe("SOLUSDT");
+    expect(params.get("leg2_symbol")).toBe("SOLUSDT");
+    expect(Number(params.get("leg2_multiplier"))).toBeCloseTo(100);
+  });
+
   it("opens an Astro ratio card with its actual legs, original symbols, and market multiplier", async () => {
     window.history.replaceState({}, "", "/?page=dashboard&leg1_dex=stale&leg2_dex=stale");
     render(<FloatingWatchPanel visible onClose={vi.fn()} />);

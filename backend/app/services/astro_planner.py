@@ -1,17 +1,28 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
+from typing import Any
 
-from app.models.astro import AstroFieldAssumption, AstroPairPlan, AstroThresholdOverrides
+from app.models.astro import AstroFieldAssumption, AstroFuturesCardType, AstroPairPlan, AstroThresholdOverrides
 from app.models.market import MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.settings import AstroCardSettings
+from app.services.astro_thresholds import (
+    ASTRO_POSITION_QUANTUM,
+    compact_decimal,
+    decimal_position,
+    is_ratio_pair_type,
+    parse_positive_decimal,
+    parse_rate_multiply,
+    position_to_pct as position_to_pct,
+    ratio_position,
+    strict_close_position,
+)
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.market_labels import astro_exchange_id, astro_exchange_route_variants
 from app.services.market_sessions import is_opportunity_tradable
 
 SUPPORTED_ASTRO_TYPES = {OpportunityType.SF, OpportunityType.FF}
-ASTRO_POSITION_QUANTUM = Decimal("0.000001")
 
 
 @dataclass(frozen=True)
@@ -24,6 +35,7 @@ class AstroPlannerConfig:
     default_close_position_buffer_pct: float = 0.1
     default_unfavorable_funding_weight: float = 1
     default_close_position_floor_pct: float = 0
+    default_futures_card_type: AstroFuturesCardType = "FR"
 
     @classmethod
     def from_card_settings(cls, settings: AstroCardSettings) -> "AstroPlannerConfig":
@@ -36,6 +48,7 @@ class AstroPlannerConfig:
             default_close_position_buffer_pct=settings.close_position_buffer_pct,
             default_unfavorable_funding_weight=settings.unfavorable_funding_weight,
             default_close_position_floor_pct=settings.close_position_floor_pct,
+            default_futures_card_type=settings.futures_card_type,
         )
 
 
@@ -55,34 +68,11 @@ def _base_name(symbol: str) -> str:
     return normalized
 
 
-def _decimal_position(percent_value: float) -> str:
-    value = (Decimal(str(percent_value)) / Decimal(100)).quantize(
-        Decimal("0.000001"),
-        rounding=ROUND_HALF_UP,
-    )
-    return f"{value:.6f}"
+_decimal_position = decimal_position
 
 
 def _ratio_position(percent_value: float) -> str:
-    spread = Decimal(str(percent_value)) / Decimal(100)
-    value = ((Decimal(2) + spread) / (Decimal(2) - spread)).quantize(
-        Decimal("0.000001"),
-        rounding=ROUND_HALF_UP,
-    )
-    return f"{value:.6f}"
-
-
-def _strict_close_position(open_position: str, close_position: str) -> tuple[str, bool]:
-    open_value = Decimal(open_position)
-    close_value = Decimal(close_position)
-    if close_value < open_value:
-        return close_position, False
-    return f"{open_value - ASTRO_POSITION_QUANTUM:.6f}", True
-
-
-def position_to_pct(position: str, pair_type: str) -> float:
-    value = Decimal(str(position))
-    return float(Decimal(200) * (value - 1) / (value + 1) if pair_type == "FR" else value * 100)
+    return ratio_position(percent_value)[0]
 
 
 def _raw_base_name(symbol: str | None) -> str | None:
@@ -97,14 +87,39 @@ def _raw_base_name(symbol: str | None) -> str | None:
     return _base_name(normalized) or None
 
 
-def _fr_pair_bases(opportunity: Opportunity) -> tuple[str, str] | None:
+def _distinct_fr_pair_bases(opportunity: Opportunity) -> tuple[str, str] | None:
+    bases = _future_pair_bases(opportunity)
+    if bases is None or bases[0] == bases[1]:
+        return None
+    return bases
+
+
+_fr_pair_bases = _distinct_fr_pair_bases
+
+
+def _future_pair_bases(opportunity: Opportunity) -> tuple[str, str] | None:
     if opportunity.type != OpportunityType.FF:
         return None
-    buy_base = _raw_base_name(opportunity.buy_raw_symbol)
-    sell_base = _raw_base_name(opportunity.sell_raw_symbol)
-    if buy_base is None or sell_base is None or buy_base == sell_base:
+    fallback = _base_name(opportunity.symbol)
+    return (
+        _raw_base_name(opportunity.buy_raw_symbol) or fallback,
+        _raw_base_name(opportunity.sell_raw_symbol) or fallback,
+    )
+
+
+def _fr_regression_value(opportunity: Opportunity) -> Decimal | None:
+    buy = parse_positive_decimal(opportunity.buy_price_multiplier)
+    sell = parse_positive_decimal(opportunity.sell_price_multiplier)
+    if buy is None or sell is None:
         return None
-    return buy_base, sell_base
+    return sell / buy
+
+
+def _requires_fr(opportunity: Opportunity) -> bool:
+    if opportunity.type != OpportunityType.FF:
+        return False
+    ref = _fr_regression_value(opportunity)
+    return _distinct_fr_pair_bases(opportunity) is not None or ref is None or ref != 1
 
 
 def _hyperliquid_dex(raw_symbol: str | None) -> str | None:
@@ -112,13 +127,6 @@ def _hyperliquid_dex(raw_symbol: str | None) -> str | None:
         return None
     dex, _ = raw_symbol.split(":", 1)
     return dex.strip().lower() or None
-
-
-def _compact_number(value: float) -> str:
-    decimal = Decimal(str(value)).normalize()
-    if decimal == decimal.to_integral():
-        return str(decimal.quantize(Decimal(1)))
-    return format(decimal, "f")
 
 
 def _has_next_cycle_inputs(opportunity: Opportunity) -> bool:
@@ -191,10 +199,7 @@ def _astro_close_decision(
         if not allow_negative:
             close_spread_pct = max(close_spread_pct, 0)
         adjusted_for_astro = True
-        note = (
-            f"{note} Adjusted below openPosition to satisfy Astro's "
-            "openPosition > closePosition rule."
-        )
+        note = f"{note} Applied the configured close spread buffer."
 
     return ClosePositionDecision(
         close_spread_pct=close_spread_pct,
@@ -231,9 +236,19 @@ class AstroPairPlanner:
     def __init__(self, config: AstroPlannerConfig | None = None):
         self.config = config or AstroPlannerConfig()
 
+    def _futures_card_options(self, opportunity: Opportunity) -> tuple[AstroFuturesCardType | None, bool]:
+        if opportunity.type != OpportunityType.FF:
+            return None, False
+        if _requires_fr(opportunity):
+            return "FR", False
+        return self.config.default_futures_card_type, True
+
     def position_thresholds(
         self, opportunity: Opportunity, *, allow_negative: bool = False,
         thresholds: AstroThresholdOverrides | None = None,
+        pair_type_override: str | None = None,
+        regression_value: Any = None,
+        rate_multiply: Any = None,
     ) -> tuple[str, str, ClosePositionDecision, bool, str]:
         close_decision = _astro_close_decision(
             opportunity,
@@ -241,26 +256,44 @@ class AstroPairPlanner:
             allow_negative=allow_negative,
         )
         open_pct = opportunity.open_spread_pct
-        if thresholds is not None and thresholds.open_spread_pct is not None:
+        manual = thresholds is not None and thresholds.open_spread_pct is not None
+        if manual:
             open_pct = thresholds.open_spread_pct
             close_decision = ClosePositionDecision(
                 close_spread_pct=thresholds.close_spread_pct,
                 source="manual_template", note="Uses manually selected template thresholds.",
             )
-        fr_pair_bases = _fr_pair_bases(opportunity)
-        position_value = _ratio_position if fr_pair_bases is not None else _decimal_position
-        open_position = position_value(open_pct)
-        close_position = position_value(close_decision.close_spread_pct)
-        close_position, rounded_close_adjusted = _strict_close_position(
-            open_position,
-            close_position,
+        pair_type = pair_type_override if pair_type_override is not None else self._futures_card_options(opportunity)[0]
+        is_ratio = is_ratio_pair_type(pair_type)
+        if is_ratio:
+            ref = _fr_regression_value(opportunity) if regression_value is None else parse_positive_decimal(regression_value)
+            mult = parse_rate_multiply(rate_multiply)
+            if ref is None or mult is None:
+                raise ValueError("regressionValue 和 rateMultiply 必须为正的有限数")
+            open_position, quantum = ratio_position(open_pct, regression_value=ref, rate_multiply=mult)
+            close_position, _ = ratio_position(close_decision.close_spread_pct, regression_value=ref, rate_multiply=mult)
+        else:
+            quantum = ASTRO_POSITION_QUANTUM
+            open_position = decimal_position(open_pct)
+            close_position = decimal_position(close_decision.close_spread_pct)
+
+        if manual:
+            opening, closing = Decimal(open_position), Decimal(close_position)
+            if (is_ratio and opening >= closing) or (not is_ratio and closing >= opening):
+                raise ValueError("开仓与平仓阈值换算后相等或顺序错误，请拉大间距")
+            return open_position, close_position, close_decision, False, close_decision.note
+
+        close_position, rounded_close_adjusted = strict_close_position(
+            open_position, close_position, is_ratio=is_ratio, quantum=quantum,
         )
         close_position_note = close_decision.note
         if rounded_close_adjusted:
-            close_position_note = (
-                f"{close_position_note} Lowered by one Astro precision unit after rounding "
-                "to preserve openPosition > closePosition."
+            adjustment = (
+                "Raised by one Astro precision unit after rounding to preserve openPosition < closePosition."
+                if is_ratio else
+                "Lowered by one Astro precision unit after rounding to preserve openPosition > closePosition."
             )
+            close_position_note = f"{close_position_note} {adjustment}"
 
         return open_position, close_position, close_decision, rounded_close_adjusted, close_position_note
 
@@ -320,23 +353,15 @@ class AstroPairPlanner:
                 if not validation.blockers:
                     blockers.append("市场核验已过期，请刷新报价。")
 
-        open_position, close_position, close_decision, rounded_close_adjusted, close_position_note = self.position_thresholds(
-            opportunity, allow_negative=allow_manual_override or allow_negative_open,
-            thresholds=thresholds,
-        )
-        fr_pair_bases = _fr_pair_bases(opportunity)
-        pair_type = (
-            "FR"
-            if fr_pair_bases is not None
-            else "FS"
-            if allow_manual_override and is_reverse_sf
-            else str(opportunity.type)
-        )
-        pair_name = (
-            f"{fr_pair_bases[0]}-{fr_pair_bases[1]}"
-            if fr_pair_bases is not None
-            else _base_name(opportunity.symbol)
-        )
+        if (
+            parse_positive_decimal(opportunity.buy_price_multiplier) is None
+            or parse_positive_decimal(opportunity.sell_price_multiplier) is None
+        ):
+            blockers.append("市场价格倍率无效，必须为正的有限数。")
+        futures_card_type, can_use_ff = self._futures_card_options(opportunity)
+        pair_type = futures_card_type or ("FS" if allow_manual_override and is_reverse_sf else str(opportunity.type))
+        fr_pair_bases = _future_pair_bases(opportunity) if pair_type == "FR" else None
+        pair_name = "-".join(fr_pair_bases) if fr_pair_bases is not None else _base_name(opportunity.symbol)
 
         buy_astro_exchange = astro_exchange_id(
             opportunity.buy_exchange,
@@ -355,7 +380,32 @@ class AstroPairPlanner:
         ):
             blockers.append("Lighter 仅支持与已知 GC 交易所、Aster 或 Bitget 配对，未提交未知路由。")
 
-        assumptions = [
+        plan = AstroPairPlan(
+            opportunity_id=opportunity.id,
+            symbol=opportunity.symbol,
+            source_open_spread_pct=opportunity.open_spread_pct,
+            quoted_at=opportunity.last_seen_at,
+            futures_card_type=futures_card_type,
+            can_use_ff=can_use_ff,
+            can_submit=False,
+            blockers=blockers,
+            warnings=[
+                "Dry-run only: this plan does not call Astro add/update/delete and cannot open positions.",
+                "Astro SDK add action restarts astro-core; existing pairs are skipped instead of updated.",
+                *manual_risk_warnings,
+            ],
+        )
+        ref = _fr_regression_value(opportunity) if pair_type == "FR" else None
+        try:
+            open_position, close_position, close_decision, rounded_close_adjusted, close_position_note = self.position_thresholds(
+                opportunity, allow_negative=allow_manual_override or allow_negative_open,
+                thresholds=thresholds, pair_type_override=pair_type, regression_value=ref,
+            )
+        except ValueError as exc:
+            plan.blockers.append(str(exc))
+            return plan
+
+        plan.assumptions = [
             AstroFieldAssumption(
                 field="name",
                 source=f"symbol={opportunity.symbol}",
@@ -397,41 +447,24 @@ class AstroPairPlanner:
             ),
         ]
 
-        warnings = [
-            "Dry-run only: this plan does not call Astro add/update/delete and cannot open positions.",
-            "Astro SDK add action restarts astro-core; existing pairs are skipped instead of updated.",
-            *manual_risk_warnings,
-        ]
         if allow_negative_open and opportunity.open_spread_pct < 0:
-            warnings.append(
-                "Negative openPosition was explicitly enabled for a funding-only reverse-entry card."
+            plan.warnings.append(
+                "A negative open spread was explicitly enabled for a funding-only reverse-entry card."
             )
         if close_decision.adjusted_for_astro:
-            warnings.append(
-                "closePosition was adjusted below openPosition because the live close spread is not lower than the open spread."
+            plan.warnings.append(
+                "closePosition was adjusted because the calculated close spread reached or exceeded the open spread."
             )
         if rounded_close_adjusted:
-            warnings.append(
-                "closePosition was lowered by one Astro precision unit after rounding "
-                "to keep openPosition greater than closePosition."
-            )
+            plan.warnings.append(close_position_note)
         if close_decision.source == "unknown":
-            warnings.append(
+            plan.warnings.append(
                 "Funding data was unavailable, so closePosition used the "
                 "spread-disappearance floor."
             )
 
-        if blockers:
-            return AstroPairPlan(
-                opportunity_id=opportunity.id,
-                symbol=opportunity.symbol,
-                source_open_spread_pct=opportunity.open_spread_pct,
-                quoted_at=opportunity.last_seen_at,
-                can_submit=False,
-                blockers=blockers,
-                warnings=warnings,
-                assumptions=assumptions,
-            )
+        if plan.blockers:
+            return plan
 
         pair = {
             "name": pair_name,
@@ -441,31 +474,23 @@ class AstroPairPlanner:
             "disableOpen": not self.config.default_open_enabled,
             "closePosition": close_position,
             "disableClose": False,
-            "maxTradeUSDT": _compact_number(self.config.default_max_trade_usdt),
-            "leverage": _compact_number(self.config.default_leverage),
+            "maxTradeUSDT": compact_decimal(self.config.default_max_trade_usdt),
+            "leverage": compact_decimal(self.config.default_leverage),
             "buyEx": buy_astro_exchange,
             "sellEx": sell_astro_exchange,
             "startTime": "0",
-            "minNotional": _compact_number(self.config.default_min_notional),
-            "maxNotional": _compact_number(self.config.default_max_notional),
+            "minNotional": compact_decimal(self.config.default_min_notional),
+            "maxNotional": compact_decimal(self.config.default_max_notional),
         }
-        if fr_pair_bases is not None:
-            pair.update({"regressionValue": "1", "rateMultiply": "1"})
+        if ref is not None:
+            pair.update({"regressionValue": compact_decimal(ref), "rateMultiply": "1"})
         buy_hl_dex = _hyperliquid_dex(opportunity.buy_raw_symbol)
         sell_hl_dex = _hyperliquid_dex(opportunity.sell_raw_symbol)
         if buy_astro_exchange == "hl" and buy_hl_dex is not None:
             pair["aHlDex"] = buy_hl_dex
         if sell_astro_exchange == "hl" and sell_hl_dex is not None:
             pair["bHlDex"] = sell_hl_dex
-        return AstroPairPlan(
-            opportunity_id=opportunity.id,
-            symbol=opportunity.symbol,
-            source_open_spread_pct=opportunity.open_spread_pct,
-            quoted_at=opportunity.last_seen_at,
-            can_submit=True,
-            pair=pair,
-            sdk_payload={"action": "add", "pair": pair},
-            blockers=[],
-            warnings=warnings,
-            assumptions=assumptions,
-        )
+        plan.can_submit = True
+        plan.pair = pair
+        plan.sdk_payload = {"action": "add", "pair": pair}
+        return plan

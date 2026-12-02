@@ -1,7 +1,8 @@
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from hashlib import sha1
 from itertools import combinations
@@ -19,6 +20,7 @@ from app.models.astro_preadd import (
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.services.astro_alerts import AstroAlertService
+from app.services.astro_planner import _base_name, _raw_base_name
 from app.services.data_filters import filter_markets, ignored_exchange_set
 from app.services.market_labels import astro_exchange_route_variants
 
@@ -46,9 +48,22 @@ def _finite_or_none(value: float | None) -> float | None:
     return value if value is not None and isfinite(value) else None
 
 
+def _utc_timestamp(ts: datetime) -> datetime:
+    return ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+
+
+def _effective_dex(market: MarketSnapshot) -> str | None:
+    dex = (market.dex or "").strip().lower()
+    if not dex and market.exchange == "hyperliquid" and ":" in (market.raw_symbol or ""):
+        dex = market.raw_symbol.partition(":")[0].strip().lower()
+    return dex or None
+
+
 def _leg_snapshot(market: MarketSnapshot) -> AstroPreaddLegSnapshot:
     return AstroPreaddLegSnapshot(
         exchange=market.exchange,
+        raw_symbol=market.raw_symbol, dex=_effective_dex(market),
+        price_multiplier=market.symbol_alias_price_multiplier,
         premium_index_pct=_premium_proxy(market),
         funding_rate_pct=_finite_or_none(market.funding_rate_pct),
         funding_interval_hours=market.funding_interval_hours,
@@ -56,8 +71,23 @@ def _leg_snapshot(market: MarketSnapshot) -> AstroPreaddLegSnapshot:
     )
 
 
-def _candidate_id(symbol: str, buy: str, sell: str) -> str:
-    return sha1(f"{symbol}:{buy}->{sell}".encode()).hexdigest()[:16]
+def _market_key(market: MarketSnapshot | AstroPreaddLegSnapshot) -> tuple[str, str | None, str | None]:
+    dex = _effective_dex(market) if isinstance(market, MarketSnapshot) else market.dex
+    return market.exchange, dex, market.raw_symbol
+
+
+def _candidate_id(symbol: str, buy: MarketSnapshot, sell: MarketSnapshot) -> str:
+    identity = f"{symbol}:{buy.exchange}->{sell.exchange}"
+    legs = (buy, sell)
+    if any(
+        _effective_dex(leg) or ":" in leg.raw_symbol
+        or _raw_base_name(leg.raw_symbol) != _base_name(symbol)
+        or leg.symbol_alias_price_multiplier != 1.0
+        for leg in legs
+    ):
+        keys = [(*_market_key(leg), leg.symbol_alias_price_multiplier) for leg in legs]
+        identity = json.dumps([symbol, *keys], separators=(",", ":"))
+    return sha1(identity.encode()).hexdigest()[:16]
 
 
 def _fmt_pct(value: float | None, digits: int = 3) -> str:
@@ -132,24 +162,27 @@ def find_preadd_candidates(
     *,
     now: datetime | None = None,
 ) -> AstroPreaddPreview:
-    current = now or datetime.now(UTC)
-    grouped: dict[str, dict[str, MarketSnapshot]] = defaultdict(dict)
+    current = _utc_timestamp(now or datetime.now(UTC))
+    grouped: dict[str, dict[tuple[str, str | None, str | None], MarketSnapshot]] = defaultdict(dict)
     for market in markets:
         if market.market_type != MarketType.FUTURE or market.exchange not in settings.exchanges:
             continue
-        observed = market.timestamp.replace(tzinfo=UTC) if market.timestamp.tzinfo is None else market.timestamp
+        observed = _utc_timestamp(market.timestamp)
         if (current - observed).total_seconds() > settings.stale_after_seconds:
             continue
         if market.bid >= market.ask:
             continue
-        previous = grouped[market.symbol].get(market.exchange)
-        if previous is None or market.timestamp > previous.timestamp:
-            grouped[market.symbol][market.exchange] = market
+        key = _market_key(market)
+        previous = grouped[market.symbol].get(key)
+        if previous is None or observed > _utc_timestamp(previous.timestamp):
+            grouped[market.symbol][key] = market
 
     items: list[tuple[float, AstroPreaddCandidate]] = []
     warnings: list[str] = []
-    for symbol, by_exchange in grouped.items():
-        for left, right in combinations(by_exchange.values(), 2):
+    for symbol, by_market in grouped.items():
+        for left, right in combinations(by_market.values(), 2):
+            if left.exchange == right.exchange:
+                continue
             if not astro_exchange_route_variants(left.exchange, right.exchange):
                 continue
             mids = ((left.bid + left.ask) / 2, (right.bid + right.ask) / 2)
@@ -205,7 +238,7 @@ def find_preadd_candidates(
             sell = right if buy is left else left
             spread = 2 * (sell.bid - buy.ask) / (sell.bid + buy.ask) * 100
             items.append((strength, AstroPreaddCandidate(
-                id=_candidate_id(symbol, buy.exchange, sell.exchange),
+                id=_candidate_id(symbol, buy, sell),
                 symbol=symbol,
                 buy_exchange=buy.exchange,
                 sell_exchange=sell.exchange,
@@ -223,8 +256,17 @@ def find_preadd_candidates(
                 buy_leg=_leg_snapshot(buy),
                 sell_leg=_leg_snapshot(sell),
                 live_spread_pct=spread,
-                observed_at=min(left.timestamp, right.timestamp),
+                observed_at=min(_utc_timestamp(left.timestamp), _utc_timestamp(right.timestamp)),
             )))
+    # A legacy (no DEX) ID cannot select between two different raw-market routes.
+    id_counts = Counter(item.id for _, item in items)
+    ambiguous_ids = {key for key, count in id_counts.items() if count > 1}
+    if ambiguous_ids:
+        warnings.extend(
+            f"{item.symbol} {_market_key(item.buy_leg)} → {_market_key(item.sell_leg)} 对应多个同 ID 原始市场，未预建"
+            for _, item in items if item.id in ambiguous_ids
+        )
+        items = [(strength, item) for strength, item in items if item.id not in ambiguous_ids]
     items.sort(key=lambda item: item[0], reverse=True)
     return AstroPreaddPreview(
         items=[item for _, item in items[:50]],
@@ -306,7 +348,11 @@ class AstroPreaddService:
             for item in selected:
                 fresh = await self.preview(config)
                 fresh_item = next(
-                    (candidate for candidate in fresh.items if candidate.id == item.id),
+                    (candidate for candidate in fresh.items if candidate.id == item.id
+                     and _market_key(candidate.buy_leg) == _market_key(item.buy_leg)
+                     and _market_key(candidate.sell_leg) == _market_key(item.sell_leg)
+                     and candidate.buy_leg.price_multiplier == item.buy_leg.price_multiplier
+                     and candidate.sell_leg.price_multiplier == item.sell_leg.price_multiplier),
                     None,
                 )
                 if fresh_item is None:
@@ -314,30 +360,34 @@ class AstroPreaddService:
                     result.results.append(f"{item.symbol} 信号已消失或交易所被忽略，未预建")
                     continue
                 item = fresh_item
-                by_market: dict[tuple[str, str], MarketSnapshot] = {}
+                by_market: dict[tuple[str, str | None, str | None], MarketSnapshot] = {}
                 for market in self.store.get_all_markets():
-                    if market.market_type != MarketType.FUTURE:
+                    if market.market_type != MarketType.FUTURE or market.symbol != item.symbol:
                         continue
-                    key = (market.symbol, market.exchange)
+                    key = _market_key(market)
                     previous = by_market.get(key)
-                    if previous is None or market.timestamp > previous.timestamp:
+                    if previous is None or _utc_timestamp(market.timestamp) > _utc_timestamp(previous.timestamp):
                         by_market[key] = market
-                buy = by_market.get((item.symbol, item.buy_exchange))
-                sell = by_market.get((item.symbol, item.sell_exchange))
-                if buy is None or sell is None:
+                buy = by_market.get(_market_key(item.buy_leg))
+                sell = by_market.get(_market_key(item.sell_leg))
+                if (buy is None or sell is None
+                        or buy.symbol_alias_price_multiplier != item.buy_leg.price_multiplier
+                        or sell.symbol_alias_price_multiplier != item.sell_leg.price_multiplier):
                     result.skipped += 1
                     result.results.append(f"{item.symbol} 行情已变化，未预建")
                     continue
                 observed = datetime.now(UTC)
-                if any((observed - market.timestamp).total_seconds() > config.stale_after_seconds for market in (buy, sell)):
+                if any((observed - _utc_timestamp(market.timestamp)).total_seconds() > config.stale_after_seconds for market in (buy, sell)):
                     result.skipped += 1
                     result.results.append(f"{item.symbol} 行情已过期，未预建")
                     continue
                 opportunity = Opportunity(
                     id=f"astro-preadd:{item.id}", type=OpportunityType.FF, symbol=item.symbol,
                     buy_exchange=buy.exchange, buy_market_type=MarketType.FUTURE,
-                    buy_raw_symbol=buy.raw_symbol, sell_exchange=sell.exchange,
+                    buy_raw_symbol=buy.raw_symbol, buy_dex=_effective_dex(buy),
+                    buy_price_multiplier=buy.symbol_alias_price_multiplier, sell_exchange=sell.exchange,
                     sell_market_type=MarketType.FUTURE, sell_raw_symbol=sell.raw_symbol,
+                    sell_dex=_effective_dex(sell), sell_price_multiplier=sell.symbol_alias_price_multiplier,
                     open_spread_pct=item.card_open_spread_pct,
                     close_spread_pct=0,
                     fee_adjusted_open_pct=item.card_open_spread_pct,

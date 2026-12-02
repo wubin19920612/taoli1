@@ -578,6 +578,7 @@ async def test_auto_watch_tracks_floating_pairs_running_cards_and_positions() ->
                 {"name": "BTC", "type": "FF", "status": True, "aExPosition": "0"},
                 {"name": "VANRY", "type": "FF", "status": False, "aExPosition": "-1"},
                 {"name": "OPENAI-OAI", "type": "FR", "status": True},
+                {"name": "SOL", "type": "FR", "status": True},
                 {"name": "UNUSED", "type": "FF", "status": False},
             ]
             fail = False
@@ -600,7 +601,7 @@ async def test_auto_watch_tracks_floating_pairs_running_cards_and_positions() ->
         assert by_source == {
             "floating_symbols": {"TTWOUSDT"},
             "floating_pairs": {"OPENAIUSDT", "OAIUSDT"},
-            "astro_cards": {"BTCUSDT", "OPENAIUSDT", "OAIUSDT"},
+            "astro_cards": {"BTCUSDT", "OPENAIUSDT", "OAIUSDT", "SOLUSDT"},
             "positions": {"VANRYUSDT"},
         }
         assert await repo.is_symbol_watched("TTWOUSDT")

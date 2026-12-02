@@ -6,7 +6,8 @@ from app.models.astro import AstroPairPlan
 from app.models.market import MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.settings import AstroCardSettings
-from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _fr_pair_bases
+from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _distinct_fr_pair_bases
+from app.services.astro_thresholds import parse_positive_decimal
 
 
 def _decimal_size(value: float) -> str:
@@ -30,8 +31,14 @@ class ArbMvpPlanner:
                 or opportunity.buy_market_type != MarketType.FUTURE
                 or opportunity.sell_market_type != MarketType.FUTURE):
             blockers.append("arb-mvp 只支持永续-永续（FF），不支持 SF/FS")
-        if _fr_pair_bases(opportunity) is not None:
+        if _distinct_fr_pair_bases(opportunity) is not None:
             blockers.append("arb-mvp 不支持两腿基础币不同的 FR 卡片")
+        buy_mult = parse_positive_decimal(opportunity.buy_price_multiplier)
+        sell_mult = parse_positive_decimal(opportunity.sell_price_multiplier)
+        if buy_mult is None or sell_mult is None:
+            blockers.append("arb-mvp 市场价格倍率无效，必须为正的有限数")
+        elif buy_mult != sell_mult:
+            blockers.append("arb-mvp 不支持两腿价格倍率不同的卡片")
         legs = []
         for exchange, raw in ((opportunity.buy_exchange, opportunity.buy_raw_symbol),
                               (opportunity.sell_exchange, opportunity.sell_raw_symbol)):
@@ -65,15 +72,19 @@ class ArbMvpPlanner:
                     blockers.append("市场核验已过期，请刷新报价。")
         pair = None
         if not blockers:
-            open_position, close_position, _, _, _ = AstroPairPlanner(
-                AstroPlannerConfig.from_card_settings(settings)
-            ).position_thresholds(opportunity, allow_negative=True)
-            pair = {"name": name, "type": "FF", "legA": legs[0], "legB": legs[1],
-                    "openSpread": open_position, "closeSpread": close_position,
-                    "maxPositionUsd": _decimal_size(settings.max_trade_usdt),
-                    "minOrderUsd": _decimal_size(settings.min_notional),
-                    "maxOrderUsd": _decimal_size(settings.max_notional),
-                    "disableOpen": True, "disableClose": False, "maxSlippage": "0.002"}
+            try:
+                open_position, close_position, _, _, _ = AstroPairPlanner(
+                    AstroPlannerConfig.from_card_settings(settings)
+                ).position_thresholds(opportunity, allow_negative=True, pair_type_override="FF")
+            except ValueError as exc:
+                blockers.append(str(exc))
+            else:
+                pair = {"name": name, "type": "FF", "legA": legs[0], "legB": legs[1],
+                        "openSpread": open_position, "closeSpread": close_position,
+                        "maxPositionUsd": _decimal_size(settings.max_trade_usdt),
+                        "minOrderUsd": _decimal_size(settings.min_notional),
+                        "maxOrderUsd": _decimal_size(settings.max_notional),
+                        "disableOpen": True, "disableClose": False, "maxSlippage": "0.002"}
         return AstroPairPlan(opportunity_id=opportunity.id, symbol=opportunity.symbol,
                              source_open_spread_pct=opportunity.open_spread_pct,
                              quoted_at=opportunity.last_seen_at, can_submit=not blockers,

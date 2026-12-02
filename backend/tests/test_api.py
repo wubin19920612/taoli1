@@ -323,7 +323,7 @@ class FakeAstroSubmitService:
             pair_type="FF",
         )
 
-    async def handle_alert(self, opportunity: Opportunity):
+    async def handle_alert(self, opportunity: Opportunity, *, card_settings_override=None):
         self.calls.append(opportunity)
         from app.models.astro import AstroAlertActionResult
 
@@ -2907,21 +2907,26 @@ def test_service_control_endpoints_require_password_even_when_dashboard_password
     assert controller.calls == []
 
 
-def test_astro_preview_endpoint_returns_dry_run_pair_for_seeded_opportunity() -> None:
+@pytest.mark.parametrize("preference,name,kind,opening", [
+    (None, "BTC-BTC", "FR", "0.995012"),
+    ("FF", "BTC", "FF", "0.005000"),
+    ("FR", "BTC-BTC", "FR", "0.995012"),
+])
+def test_astro_preview_endpoint_returns_dry_run_pair_for_seeded_opportunity(preference, name, kind, opening) -> None:
     store = SnapshotStore()
     store.set_opportunities([make_opportunity()])
     app = create_app(snapshot_store=store)
     client = TestClient(app)
 
-    response = client.get("/api/astro/preview/opp")
+    response = client.get("/api/astro/preview/opp", params={"futures_card_type": preference} if preference else {})
 
     assert response.status_code == 200
     payload = response.json()
     assert payload["mode"] == "dry_run"
     assert payload["can_submit"] is True
-    assert payload["pair"]["name"] == "BTC"
-    assert payload["pair"]["type"] == "FF"
-    assert payload["pair"]["openPosition"] == "0.005000"
+    assert payload["pair"]["name"] == name
+    assert payload["pair"]["type"] == kind
+    assert payload["pair"]["openPosition"] == opening
     assert payload["sdk_payload"]["action"] == "add"
     assert any(item["field"] == "openPosition" for item in payload["assumptions"])
 
@@ -3152,6 +3157,7 @@ def test_astro_manual_card_create_endpoint_forwards_overrides_and_saves_defaults
                 "open_enabled": True,
                 "card_variant": "non_gc",
                 "save_as_default": True,
+                "futures_card_type": "FF",
             },
         )
         assert response.status_code == 200
@@ -3166,6 +3172,8 @@ def test_astro_manual_card_create_endpoint_forwards_overrides_and_saves_defaults
     assert service.requests[0].open_enabled is True
     assert service.requests[0].card_variant == "non_gc"
     assert service.requests[0].save_as_default is True
+    assert service.requests[0].futures_card_type == "FF"
+    assert saved.json()["futures_card_type"] == "FF"
     assert saved.status_code == 200
     assert saved.json()["max_trade_usdt"] == 88
     assert saved.json()["leverage"] == 2

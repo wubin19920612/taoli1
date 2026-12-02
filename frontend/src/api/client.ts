@@ -22,6 +22,7 @@ import type {
   AstroAutomationSettings,
   AstroActionResult,
   AstroCardCreateRequest,
+  AstroFuturesCardType,
   AstroCardVariant,
   AstroInstrumentRouteRequest,
   AstroCardSettings,
@@ -990,8 +991,12 @@ export async function getAstroStatus(): Promise<AstroSdkStatus> {
   return fetchJson<AstroSdkStatus>("/astro/status");
 }
 
-export async function previewAstroPair(opportunityId: string, target: CardTarget = "astro"): Promise<AstroPairPlan> {
-  return fetchJson<AstroPairPlan>(`/astro/preview/${opportunityId}${target === "astro" ? "" : `?target=${target}`}`);
+export async function previewAstroPair(opportunityId: string, target: CardTarget = "astro", futuresCardType?: AstroFuturesCardType): Promise<AstroPairPlan> {
+  const params = new URLSearchParams();
+  if (target !== "astro" || futuresCardType) params.set("target", target);
+  if (target === "astro" && futuresCardType) params.set("futures_card_type", futuresCardType);
+  const query = params.toString();
+  return fetchJson<AstroPairPlan>(`/astro/preview/${opportunityId}${query ? `?${query}` : ""}`);
 }
 
 export async function createAstroCard(
@@ -1006,11 +1011,12 @@ export async function createAstroCard(
 
 export async function previewInstrumentAstroPair(
   route: AstroInstrumentRouteRequest, target: CardTarget = "astro",
-  thresholds: Pick<AstroCardCreateRequest, "open_spread_pct" | "close_spread_pct"> = {}
+  thresholds: Pick<AstroCardCreateRequest, "open_spread_pct" | "close_spread_pct"> = {},
+  futuresCardType?: AstroFuturesCardType
 ): Promise<AstroPairPlan> {
   return fetchJson<AstroPairPlan>(`/astro/instrument/preview${target === "astro" ? "" : `?target=${target}`}`, {
     method: "POST",
-    body: JSON.stringify({ ...route, ...(target === "astro" ? thresholds : {}) })
+    body: JSON.stringify({ ...route, ...(target === "astro" ? { ...thresholds, futures_card_type: futuresCardType } : {}) })
   });
 }
 
@@ -1022,6 +1028,7 @@ export function lookupInstrumentAstroCard(route: AstroInstrumentRouteRequest) {
 
 export function updateInstrumentAstroCard(payload: {
   route: AstroInstrumentRouteRequest; open_spread_pct: number; close_spread_pct: number;
+  card_id?: string;
   expected_open_position?: string; expected_close_position?: string;
 }) {
   return fetchJson<AstroActionResult>("/astro/instrument/card/update", {

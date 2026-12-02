@@ -8,6 +8,7 @@ import {
   Form,
   Input,
   InputNumber,
+  Radio,
   Segmented,
   Select,
   Space,
@@ -152,6 +153,7 @@ const defaultAstroCardSettings: AstroCardSettings = {
   max_notional: 10,
   open_enabled: false,
   card_variant: "both",
+  futures_card_type: "FR",
   close_position_buffer_pct: 0.1,
   unfavorable_funding_weight: 1,
   close_position_floor_pct: 0
@@ -160,7 +162,8 @@ const defaultAstroCardSettings: AstroCardSettings = {
 function normalizeAstroCardSettings(values?: Partial<AstroCardSettings>): AstroCardSettings {
   return {
     ...defaultAstroCardSettings,
-    ...(values ?? {})
+    ...values,
+    futures_card_type: values?.futures_card_type ?? "FR"
   };
 }
 
@@ -444,7 +447,7 @@ export function SettingsPage() {
       ruleForm.setFieldsValue(ruleToForm(nextRuleDefaults));
       templateForm.setFieldsValue(nextAlertTemplate);
       astroAutomationForm.setFieldsValue(astroAutomation);
-      astroCardForm.setFieldsValue(astroCard);
+      astroCardForm.setFieldsValue(normalizeAstroCardSettings(astroCard));
       setRuleDefaults(nextRuleDefaults);
       setAlertTemplatePreview(nextAlertTemplate);
       setRules(nextRules);
@@ -513,7 +516,7 @@ export function SettingsPage() {
   const saveAstroCardDefaults = async () => {
     const values = await astroCardForm.validateFields();
     const saved = await updateAstroCardSettings(normalizeAstroCardSettings(values));
-    astroCardForm.setFieldsValue(saved);
+    astroCardForm.setFieldsValue(normalizeAstroCardSettings(saved));
     message.success("Astro 卡片默认参数已保存");
   };
 
@@ -1267,6 +1270,15 @@ export function SettingsPage() {
                         <InputNumber min={0} step={0.01} suffix="%" className="wide-input" />
                       </Form.Item>
                     </div>
+                    <Form.Item
+                      label="合约对合约默认卡型" name="futures_card_type"
+                      extra="异基础币或两腿价格倍率不同时自动锁定 FR；SF/FS 与 arb-mvp 不受影响。"
+                    >
+                      <Radio.Group name="futures_card_type">
+                        <Radio value="FR">FR（首选，等值比率对冲，忽略币价涨跌）</Radio>
+                        <Radio value="FF">FF（传统等币数量价差）</Radio>
+                      </Radio.Group>
+                    </Form.Item>
                     <Form.Item
                       label="默认建卡路线"
                       name="card_variant"

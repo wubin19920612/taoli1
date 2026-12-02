@@ -342,8 +342,8 @@ async def test_invalid_open_close_position_order_is_adjusted_before_create() -> 
     assert result.status == "created"
     assert result.action == "add"
     assert client.list_calls == 1
-    assert client.added[0]["openPosition"] == "0.008800"
-    assert client.added[0]["closePosition"] == "0.007800"
+    assert client.added[0]["openPosition"] == "0.991239"
+    assert client.added[0]["closePosition"] == "0.992230"
 
 
 @pytest.mark.asyncio
@@ -359,9 +359,9 @@ async def test_missing_pair_creates_paused_disable_open_card() -> None:
 
     assert result.status == "created"
     assert result.action == "add"
-    assert result.pair_name == "BTC"
-    assert result.pair_type == "FF"
-    assert "已创建暂停卡片 BTC FF binance->okx" in result.message
+    assert result.pair_name == "BTC-BTC"
+    assert result.pair_type == "FR"
+    assert "已创建暂停卡片 BTC-BTC FR binance->okx" in result.message
     assert "同步创建 gc-binance->gc-okx（共 2 张）" in result.message
     assert [(item["buyEx"], item["sellEx"]) for item in client.added] == [
         ("binance", "okx"),
@@ -369,7 +369,7 @@ async def test_missing_pair_creates_paused_disable_open_card() -> None:
     ]
     assert client.added[0]["status"] is False
     assert client.added[0]["disableOpen"] is True
-    assert client.added[0]["type"] == "FF"
+    assert client.added[0]["type"] == "FR"
 
 
 @pytest.mark.asyncio
@@ -472,7 +472,7 @@ async def test_non_gc_selection_creates_plain_lighter_route() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual", [False, True])
 async def test_lighter_creation_adds_missing_gc_sibling_to_existing_plain_card(manual: bool) -> None:
-    client = FakeAstroClient(pairs=[{"name": "BTC", "type": "FF", "buyEx": "lighter", "sellEx": "okx"}])
+    client = FakeAstroClient(pairs=[{"name": "BTC-BTC", "type": "FR", "buyEx": "lighter", "sellEx": "okx"}])
     service = AstroAlertService(
         client,
         Settings(astro_alert_auto_create=True, astro_manual_card_create=True, astro_dry_run_only=False),
@@ -625,7 +625,7 @@ async def test_manual_rh_lighter_create_keeps_the_native_route_and_paused_state(
 @pytest.mark.asyncio
 async def test_manual_rh_lighter_create_does_not_rewrite_an_existing_card() -> None:
     client = FakeAstroClient(pairs=[{
-        "name": "BTC", "type": "FF", "buyEx": "bitget", "sellEx": "rh-lighter",
+        "name": "BTC-BTC", "type": "FR", "buyEx": "bitget", "sellEx": "rh-lighter",
         "status": True, "disableOpen": False,
     }])
     service = AstroAlertService(
@@ -713,7 +713,7 @@ async def test_new_listing_risk_label_does_not_override_card_defaults() -> None:
     )
 
     assert result.status == "created"
-    assert "已创建暂停卡片 UNITREE FF binance->okx，禁开=true" in result.message
+    assert "已创建暂停卡片 UNITREE-UNITREE FR binance->okx，禁开=true" in result.message
     assert client.added[0]["status"] is False
     assert client.added[0]["disableOpen"] is True
 
@@ -937,7 +937,7 @@ async def test_hl_gc_requires_exact_market_for_every_create_entrypoint(
     for card in client.added:
         if ":" in raw_symbol:
             assert card["aHlDex" if hl_buy else "bHlDex"] == raw_symbol.split(":")[0]
-        assert card["name"] == coin
+        assert card["name"] == f"{coin}-{coin}"
     assert client.updated == []
 
 
@@ -983,7 +983,7 @@ async def test_aster_card_variant_applies_to_every_create_entrypoint(
     ]
     assert result.status == "created"
     assert [(pair["buyEx"], pair["sellEx"]) for pair in client.added] == expected
-    assert all(pair["name"] == "ZCAT" and pair["type"] == "FF" for pair in client.added)
+    assert all(pair["name"] == "ZCAT-ZCAT" and pair["type"] == "FR" for pair in client.added)
     assert client.updated == []
 
 
@@ -1040,8 +1040,8 @@ async def test_old_mixed_aster_card_does_not_block_new_gc_aster(aster_buy: bool)
 async def test_existing_base_and_gc_routes_are_both_skipped_when_variants_allowed() -> None:
     client = FakeAstroClient(
         [
-            {"name": "BTC", "type": "FF", "buyEx": "binance", "sellEx": "okx"},
-            {"name": "BTC", "type": "FF", "buyEx": "gc-binance", "sellEx": "gc-okx"},
+            {"name": "BTC-BTC", "type": "FR", "buyEx": "binance", "sellEx": "okx"},
+            {"name": "BTC-BTC", "type": "FR", "buyEx": "gc-binance", "sellEx": "gc-okx"},
         ]
     )
     service = AstroAlertService(
@@ -1157,6 +1157,7 @@ async def test_existing_same_name_different_type_is_not_overwritten() -> None:
     service = AstroAlertService(
         client,
         Settings(astro_alert_auto_create=True, astro_dry_run_only=False),
+        card_settings=AstroCardSettings(futures_card_type="FF"),
     )
 
     result = await service.handle_alert(opportunity())
@@ -1184,6 +1185,7 @@ async def test_manual_create_warns_for_same_name_conflict_and_adds_new_route() -
         client,
         Settings(astro_manual_card_create=True, astro_dry_run_only=False),
         add_restart_delay_seconds=0,
+        card_settings=AstroCardSettings(futures_card_type="FF"),
     )
 
     result = await service.handle_manual_create(opportunity())
@@ -1213,6 +1215,7 @@ async def test_existing_same_name_different_type_can_be_created_when_variants_al
         client,
         Settings(astro_alert_auto_create=True, astro_dry_run_only=False),
         add_restart_delay_seconds=0,
+        card_settings=AstroCardSettings(futures_card_type="FF"),
     )
     service.allow_same_name_variants = True
 
@@ -1295,3 +1298,182 @@ async def test_sdk_failure_returns_failed_result_without_raising() -> None:
     assert "Astro HTTP 429" in result.message
     assert not client.added
     assert not client.updated
+
+
+def coexistence_service(cards):
+    return AstroAlertService(
+        FakeAstroClient(cards),
+        Settings(astro_alert_auto_create=True, astro_manual_card_create=True, astro_dry_run_only=False),
+        card_settings=AstroCardSettings(card_variant="non_gc", open_enabled=True),
+        add_restart_delay_seconds=0,
+    )
+
+
+def legacy_ff(**updates):
+    return {"name": "BTC", "type": "FF", "buyEx": "binance", "sellEx": "okx",
+            "status": False, "disableOpen": True, "aExPosition": "0.00", "bExPosition": 0, **updates}
+
+
+@pytest.mark.parametrize("entry", ["alert", "big_spread_alert", "preadd"])
+@pytest.mark.asyncio
+async def test_automatic_paths_skip_occupied_ff_route(entry):
+    service = coexistence_service([legacy_ff(status=True, disableOpen=False)])
+    if entry == "preadd":
+        result = await service.handle_preadd(opportunity(), service.card_settings)
+    else:
+        result = await getattr(service, f"handle_{entry}")(opportunity())
+    assert (result.status, result.action) == ("skipped", "existing")
+    assert "BTC" in result.message and "FF" in result.message
+    if entry == "big_spread_alert":
+        assert result.message.startswith("已有卡片 BTC（FF），当前开仓：开")
+    assert service.client.added == service.client.updated == []
+
+
+@pytest.mark.parametrize("changed", [
+    {"status": True}, {"status": 0}, {"disableOpen": False}, {"disableOpen": 1},
+    {"aExPosition": "0.000001"}, {"bExPosition": -1}, {"aExPosition": None},
+    {"bExPosition": " "}, {"aExPosition": "NaN"}, {"bExPosition": False}, {},
+])
+@pytest.mark.asyncio
+async def test_any_unverified_legacy_card_blocks_confirmed_manual_create(changed):
+    suspect = legacy_ff(**changed)
+    if not changed:
+        del suspect["bExPosition"]
+    service = coexistence_service([legacy_ff(), suspect])
+    result = await service.handle_manual_create(opportunity(), AstroCardCreateRequest(confirm_paused_ff_override=True))
+    assert (result.status, result.action) == ("skipped", "conflict")
+    assert "BTC（FF）" in result.message and "binance->okx" in result.message
+    assert service.client.added == service.client.updated == []
+
+
+@pytest.mark.asyncio
+async def test_verified_legacy_card_requires_confirmation_and_forces_paused_submission():
+    old = legacy_ff()
+    service = coexistence_service([old])
+    pending = await service.handle_manual_create(opportunity())
+    assert (pending.status, pending.action) == ("skipped", "confirm_paused_ff_override")
+    assert "BTC（FF）" in pending.message and "binance->okx" in pending.message
+    assert not service.client.added
+    result = await service.handle_manual_create(
+        opportunity(), AstroCardCreateRequest(open_enabled=True, confirm_paused_ff_override=True),
+    )
+    assert result.status == "created" and any("删除旧卡" in msg and "双倍敞口" in msg for msg in result.warnings)
+    [new] = service.client.added
+    assert (new["name"], new["type"]) == ("BTC-BTC", "FR")
+    assert new["status"] is False and new["disableOpen"] is True
+    [attempt] = await service.attempts.list_attempts()
+    assert attempt["open_enabled"] is False
+    assert old == legacy_ff() and not service.client.updated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_type,second_type", [("FF", "FR"), ("FR", "FF")])
+@pytest.mark.parametrize("state", ["pending", "unknown"])
+async def test_switching_type_keeps_unresolved_barrier_until_exact_card_visible(first_type, second_type, state):
+    from app.services.astro_card_attempts import route_key
+
+    ff = legacy_ff()
+    fr = dict(ff, name="BTC-BTC", type="FR")
+    first, second = (ff, fr) if first_type == "FF" else (fr, ff)
+    service = coexistence_service([second])
+    key = route_key(first)
+    await service.attempts.mark_pending(first, "alert", False)
+    await service.attempts.mark(key, state, "上次提交未决")
+    for preference in (first_type, second_type):
+        settings = service.card_settings.model_copy(update={"futures_card_type": preference})
+        result = await service.handle_alert(opportunity(), card_settings_override=settings)
+        assert (result.status, result.action) == ("skipped", "uncertain")
+        assert (await service.attempts.get(key))["state"] == state
+    service.client.pairs.append(first)
+    result = await service.handle_alert(opportunity(), card_settings_override=settings)
+    assert result.action == "existing"
+    assert (await service.attempts.get(key))["state"] == "reconciled"
+    assert not service.client.added
+
+
+def test_ff_fr_and_spot_future_names_share_pair_lock():
+    service = coexistence_service([])
+    assert service.pair_lock("BTC") is service.pair_lock(" btc-btc ")
+    assert service.pair_lock("BTC") is not service.pair_lock("BTC-ETH")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("planned_type", ["FR", "FF"])
+@pytest.mark.parametrize("state", ["pending", "unknown"])
+async def test_alias_ff_fr_share_locks_occupancy_and_exact_attempt_barrier(planned_type, state, monkeypatch):
+    from app.services.astro_card_attempts import route_key
+
+    opp = opportunity().model_copy(update={
+        "symbol": "EDGEUSDT", "buy_raw_symbol": "EDGEXUSDT", "sell_raw_symbol": "EDGEX-USDT-SWAP",
+    })
+    ff = legacy_ff(name="EDGE", status=True, disableOpen=False)
+    fr = dict(ff, name="EDGEX-EDGEX", type="FR")
+    old, planned = (ff, fr) if planned_type == "FR" else (fr, ff)
+    service = coexistence_service([old])
+    request = AstroCardCreateRequest(futures_card_type=planned_type, confirm_paused_ff_override=True)
+    locks = [service.pair_lock(name) for name in ("EDGE", "EDGEX-EDGEX")]
+    list_pairs = service.client.list_pairs
+
+    async def list_while_locked():
+        assert all(lock.locked() for lock in locks)
+        return await list_pairs()
+
+    monkeypatch.setattr(service.client, "list_pairs", list_while_locked)
+    result = await service.handle_manual_create(opp, request)
+    assert (result.status, result.action) == ("skipped", "conflict")
+    assert not any(lock.locked() for lock in locks)
+
+    # Only the other SDK identity is visible during the retry.
+    service.client.pairs = [planned]
+    key = route_key(old)
+    await service.attempts.mark_pending(old, "alert", False)
+    if state == "unknown":
+        await service.attempts.mark(key, state, "timeout")
+    result = await service.handle_manual_create(opp, request)
+    assert (result.status, result.action) == ("skipped", "uncertain")
+    assert (await service.attempts.get(key))["state"] == state
+    service.client.pairs.append(old)
+    assert (await service.handle_manual_create(opp, request)).action == "existing"
+    assert (await service.attempts.get(key))["state"] == "reconciled"
+    assert service.client.added == service.client.updated == []
+
+
+@pytest.mark.asyncio
+async def test_single_name_fr_is_existing_even_with_confirmed_override():
+    service = coexistence_service([legacy_ff(type="FR")])
+    result = await service.handle_manual_create(opportunity(), AstroCardCreateRequest(confirm_paused_ff_override=True))
+    assert (result.status, result.action) == ("skipped", "existing")
+    assert service.client.added == service.client.updated == []
+
+
+@pytest.mark.asyncio
+async def test_alias_route_preserves_hl_dex_and_does_not_merge_custom_assets():
+    old = legacy_ff(name="EDGE", buyEx="hl", aHlDex="abc", status=True, disableOpen=False)
+    service = coexistence_service([old])
+    opp = opportunity().model_copy(update={
+        "symbol": "EDGEUSDT", "buy_exchange": "hyperliquid", "buy_dex": "xyz",
+        "buy_raw_symbol": "xyz:EDGEX", "sell_raw_symbol": "EDGEUSDT",
+    })
+    result = await service.handle_manual_create(opp)
+    assert (result.status, result.action) == ("skipped", "conflict")
+    assert "hl(abc)" in result.message and "hl(xyz)" in result.message
+    assert not service.client.added
+
+    custom = opp.model_copy(update={"comparison_kind": "custom_cross_asset"})
+    assert (await service.handle_manual_create(custom)).status == "created"
+    [card] = service.client.added
+    assert (card["type"], card["name"], card["aHlDex"]) == ("FR", "EDGEX-EDGE", "xyz")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("big", [False, True])
+async def test_alert_submit_honors_preflight_card_settings(big):
+    service = coexistence_service([])
+    snapshot = AstroCardSettings(futures_card_type="FF", open_enabled=True, card_variant="gc", leverage=3)
+    handler = service.handle_big_spread_alert if big else service.handle_alert
+    result = await handler(opportunity(), card_settings_override=snapshot)
+    assert result.status == "created"
+    [card] = service.client.added
+    assert (card["name"], card["type"], card["leverage"], card["buyEx"]) == ("BTC", "FF", "3", "gc-binance")
+    assert card["status"] is (not big) and card["disableOpen"] is big
+    assert snapshot.open_enabled is True

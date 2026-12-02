@@ -66,6 +66,7 @@ from app.models.mobile_inbox import MAX_IMAGES, InboxItem
 from app.models.pair_range_backtest import PairRangeBacktestRequest
 from app.models.pair_spread import PairSpreadLegQuery
 from app.models.settings import FeeSettings
+from app.services.astro_thresholds import effective_ratio_scale
 from app.services.mobile_inbox import CHUNK_SIZE, INVALID_FORM, InboxError
 from app.services.mobile_summary import (
     condition,
@@ -74,7 +75,6 @@ from app.services.mobile_summary import (
     number,
     positive,
     ratio_mode,
-    reference,
     spread_pct,
     summary,
     text_field,
@@ -545,6 +545,9 @@ async def _refine_card_legs_with_service(resolved, resolver, route, needs_upstre
 
 
 async def _history_for_pair(request: Request, pair: dict, hours: int) -> CardHistory:
+    ratio_scale = effective_ratio_scale(pair)
+    if ratio_scale is None:
+        raise HTTPException(422, "比值卡倍率配置异常")
     resolved, resolver, route, needs_upstream_dex = await _resolved_card_legs(request, pair)
     factory = request.app.state.pair_spread_query_service_factory or PairSpreadQueryService
     service = factory()
@@ -571,7 +574,7 @@ async def _history_for_pair(request: Request, pair: dict, hours: int) -> CardHis
     # Only aligned candle closes exist historically. Both sides use this
     # reference series; the live summary separately prices the executable sides.
     scale_a = alias_a.price_multiplier
-    scale_b = reference(pair) * scale_a if ratio_mode(pair) else alias_b.price_multiplier
+    scale_b = float(ratio_scale) * scale_a if ratio_mode(pair) else alias_b.price_multiplier
     points: list[HistoryPoint] = []
     for point in history.points:
         spread = spread_pct(point.leg1_close * scale_a, point.leg2_close * scale_b)

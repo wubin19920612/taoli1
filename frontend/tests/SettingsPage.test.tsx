@@ -586,8 +586,12 @@ describe("SettingsPage", { timeout: 45000 }, () => {
     await userEvent.clear(positionValueInput);
     await userEvent.type(positionValueInput, "80");
     await userEvent.click(screen.getAllByLabelText("创建后允许开仓")[0]);
+    expect((screen.getByRole("radio", { name: /^FR（首选/ }) as HTMLInputElement).checked).toBe(true);
+    await userEvent.click(screen.getByRole("radio", { name: /^FF（传统/ }));
     await userEvent.click(screen.getByText("仅 GC"));
     await userEvent.click(screen.getByRole("button", { name: /保存 Astro 卡片默认参数/ }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/settings/astro-card"),
+      expect.objectContaining({ method: "PUT", body: expect.stringContaining('"futures_card_type":"FF"') })));
 
     await waitFor(() => {
       expect(fetch).toHaveBeenCalledWith(

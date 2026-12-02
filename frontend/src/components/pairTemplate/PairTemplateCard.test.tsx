@@ -11,7 +11,7 @@ vi.mock("../../api/client", () => ({
   createInstrumentAstroCard: vi.fn(), lookupInstrumentAstroCard: vi.fn(),
   previewInstrumentAstroPair: vi.fn(), updateInstrumentAstroCard: vi.fn()
 }));
-const existing: AstroCardLookup = { found: true, count: 1, pair_name: "BTC", status: true, disable_open: false,
+const existing: AstroCardLookup = { found: true, count: 1, pair_name: "BTC", pair_type: "FF", pair_id: "card-17", status: true, disable_open: false,
   open_position: "0.020000", close_position: "0.001000", open_spread_pct: 2, close_spread_pct: 0.1 };
 function fixture() {
   const result = chartFixture();
@@ -171,6 +171,17 @@ describe("PairTemplateCard", () => {
     await waitFor(() => expect(screen.queryByText("正在查找已有卡片…")).toBeNull());
     expect(button("修改卡片").hasAttribute("disabled")).toBe(true);
     expect(button("快捷建卡").hasAttribute("disabled")).toBe(false);
+    if (count > 1) expect(screen.getByText(/找到多条对应卡片（2 张）/)).toBeTruthy();
+  });
+  it("lists matched cards by name and type", async () => {
+    const match = { ...existing, card_id: "card-17", pair_type: "FF", buy_ex: "binance", sell_ex: "bitget",
+      regression_value: null, rate_multiply: null };
+    vi.mocked(lookupInstrumentAstroCard).mockResolvedValue({ ...existing, count: 2, matches: [
+      match, { ...match, card_id: "card-21", pair_name: "BTC-BTC", pair_type: "FR" }
+    ] });
+    render(<PairTemplateCard result={fixture()} onLinesChange={vi.fn()} />);
+    await screen.findByText("找到多条对应卡片（BTC (FF)、BTC-BTC (FR)），请在 Astro 确认路线，暂不支持修改");
+    expect(button("修改卡片").hasAttribute("disabled")).toBe(true);
   });
   it("disables both writes for multipliers and does not query Astro", () => {
     render(<PairTemplateCard result={{ ...fixture(), leg2_multiplier: 10 }} onLinesChange={vi.fn()} />);
@@ -202,6 +213,86 @@ describe("PairTemplateCard", () => {
     fireEvent.click(button("确认创建"));
     await waitFor(() => expect(createInstrumentAstroCard).toHaveBeenCalledWith(route, 0.8, expect.objectContaining(thresholds!)));
   });
+  it("re-previews template thresholds and requires explicit consent to create beside a paused card", async () => {
+    vi.mocked(previewInstrumentAstroPair).mockResolvedValueOnce({
+      can_submit: true, can_use_ff: true, source_open_spread_pct: 0.8, warnings: [], blockers: [],
+      pair: { name: "BTC-BTC", type: "FR", regressionValue: "1", openPosition: "0.974821", closePosition: "1" }
+    } as unknown as AstroPairPlan);
+    vi.mocked(createInstrumentAstroCard).mockResolvedValueOnce({
+      enabled: true, status: "skipped", action: "confirm_paused_ff_override",
+      message: "同路线旧卡 BTC-BTC binance → bitget 已暂停且空仓", pair_name: "BTC", pair_type: "FF"
+    });
+    render(<PairTemplateCard result={fixture()} onLinesChange={vi.fn()} />);
+    fireEvent.click(button("快捷建卡"));
+    await screen.findByText("0.974821（≈ +2.55%）");
+    const [route, , thresholds] = vi.mocked(previewInstrumentAstroPair).mock.calls[0];
+    fireEvent.click(screen.getByRole("radio", { name: "FF" }));
+    await screen.findByText("0.012000");
+    expect(previewInstrumentAstroPair).toHaveBeenLastCalledWith(route, "astro", thresholds, "FF");
+    fireEvent.click(button("确认创建"));
+    const consent = await screen.findByRole("checkbox", { name: /确认在同路线/ });
+    expect(screen.getByText(/同路线旧卡 BTC-BTC binance/)).toBeTruthy();
+    expect(button("确认创建").hasAttribute("disabled")).toBe(true);
+    const first = vi.mocked(createInstrumentAstroCard).mock.calls[0][2];
+    expect(first?.futures_card_type).toBe("FF");
+    expect(first?.confirm_paused_ff_override).toBeUndefined();
+    fireEvent.click(consent);
+    fireEvent.click(button("确认创建"));
+    await waitFor(() => expect(createInstrumentAstroCard).toHaveBeenLastCalledWith(route, 0.8,
+      expect.objectContaining({ ...thresholds, futures_card_type: "FF", confirm_paused_ff_override: true })));
+  });
+
+  it("clears paused-card consent when the underlying market changes", async () => {
+    vi.mocked(createInstrumentAstroCard).mockResolvedValueOnce({ enabled: true, status: "skipped",
+      action: "confirm_paused_ff_override", message: "同路线旧卡 BTC 已暂停且空仓", pair_name: "BTC", pair_type: "FF" });
+    const result = fixture();
+    const { rerender } = render(<PairTemplateCard result={result} onLinesChange={vi.fn()} />);
+    fireEvent.click(button("快捷建卡"));
+    await waitFor(() => expect(button("确认创建").hasAttribute("disabled")).toBe(false));
+    fireEvent.click(button("确认创建"));
+    fireEvent.click(await screen.findByRole("checkbox", { name: /确认在同路线/ }));
+    const next = fixture();
+    next.current!.leg2 = { ...next.current!.leg2, exchange: "hyperliquid", raw_symbol: "xyz:BTC", dex: "xyz" };
+    rerender(<PairTemplateCard result={next} onLinesChange={vi.fn()} />);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(button("快捷建卡"));
+    await waitFor(() => expect(button("确认创建").hasAttribute("disabled")).toBe(false));
+    expect(screen.queryByRole("checkbox", { name: /确认在同路线/ })).toBeNull();
+    fireEvent.click(button("确认创建"));
+    await waitFor(() => expect(createInstrumentAstroCard).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(createInstrumentAstroCard).mock.calls[1][2]?.confirm_paused_ff_override).toBeUndefined();
+  });
+
+  it.each([false, undefined])("locks FF when can_use_ff is %s", async (canUseFf) => {
+    vi.mocked(previewInstrumentAstroPair).mockResolvedValueOnce({
+      can_submit: true, source_open_spread_pct: 0.8, warnings: [], blockers: [], can_use_ff: canUseFf,
+      pair: { name: "BTC-ETH", type: "FR", regressionValue: "2", openPosition: "1.95", closePosition: "2" }
+    } as unknown as AstroPairPlan);
+    render(<PairTemplateCard result={fixture()} onLinesChange={vi.fn()} />);
+    fireEvent.click(button("快捷建卡"));
+    expect((await screen.findByRole("radio", { name: "FF" }) as HTMLInputElement).disabled).toBe(true);
+    if (canUseFf === false) expect(screen.getByText(/两腿基础币或价格倍率不同/)).toBeTruthy();
+  });
+
+  it("lets the user return to FR after a blocked FF preview", async () => {
+    const plan = { can_submit: true, source_open_spread_pct: 0.8, warnings: [], blockers: [], can_use_ff: true,
+      pair: { name: "BTC-BTC", type: "FR", regressionValue: "1", openPosition: "0.974821", closePosition: "1" }
+    } as unknown as AstroPairPlan;
+    vi.mocked(previewInstrumentAstroPair).mockResolvedValueOnce(plan)
+      .mockResolvedValueOnce({ ...plan, can_submit: false, can_use_ff: undefined, pair: null, blockers: ["行情已过期"] })
+      .mockResolvedValueOnce(plan);
+    render(<PairTemplateCard result={fixture()} onLinesChange={vi.fn()} />);
+    fireEvent.click(button("快捷建卡"));
+    const ff = await screen.findByRole<HTMLInputElement>("radio", { name: "FF" });
+    await waitFor(() => expect(ff.disabled).toBe(false));
+    fireEvent.click(ff);
+    await screen.findByText("行情已过期");
+    expect(button("确认创建").hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "FF" }).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: "FR（推荐）" }));
+    await waitFor(() => expect(button("确认创建").hasAttribute("disabled")).toBe(false));
+  });
+
   it("confirms updates with expected positions, only after reviewing the change", async () => {
     vi.mocked(lookupInstrumentAstroCard).mockResolvedValue({ ...existing, open_spread_pct: 2.126, close_spread_pct: -0.126 });
     render(<PairTemplateCard result={fixture()} onLinesChange={vi.fn()} />);
@@ -210,17 +301,28 @@ describe("PairTemplateCard", () => {
     fireEvent.change(screen.getByLabelText("均衡（推荐）平仓"), { target: { value: "-0.124" } });
     expect((screen.getByLabelText("均衡（推荐）开仓") as HTMLInputElement).value).toBe("1.24");
     expect((screen.getByLabelText("均衡（推荐）平仓") as HTMLInputElement).value).toBe("-0.12");
-    expect(screen.getByText("已有卡片 BTC：开 2.13% → 1.24% / 平 -0.13% → -0.12%")).toBeTruthy();
+    expect(screen.getByText("已有卡片 BTC (FF)：开 2.13% → 1.24% / 平 -0.13% → -0.12%")).toBeTruthy();
     fireEvent.click(button("修改卡片"));
     const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("目标卡片 BTC (FF)")).toBeTruthy();
     expect(dialog.getByText("开仓 2.13% → 1.24%")).toBeTruthy();
     expect(dialog.getByText("平仓 -0.13% → -0.12%")).toBeTruthy();
     expect(updateInstrumentAstroCard).not.toHaveBeenCalled();
     fireEvent.click(button("确认修改"));
     await waitFor(() => expect(updateInstrumentAstroCard).toHaveBeenCalledWith(expect.objectContaining({
-      expected_open_position: "0.020000", expected_close_position: "0.001000", open_spread_pct: 1.24, close_spread_pct: -0.12
+      card_id: "card-17", expected_open_position: "0.020000", expected_close_position: "0.001000", open_spread_pct: 1.24, close_spread_pct: -0.12
     })));
   });
+  it.each([undefined, null, "", "  "])("disables modification for an invalid card ID (%j)", async (pairId) => {
+    vi.mocked(lookupInstrumentAstroCard).mockResolvedValue({ ...existing, pair_id: pairId });
+    render(<PairTemplateCard result={fixture()} onLinesChange={vi.fn()} />);
+    await screen.findByText("缺少卡片 ID，无法修改");
+    expect(button("修改卡片").hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button("修改卡片"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(updateInstrumentAstroCard).not.toHaveBeenCalled();
+  });
+
   it("shows warnings alongside the successful update message", async () => {
     const warning = "当前价差已达到开仓线，修改后可能立即开仓";
     vi.mocked(updateInstrumentAstroCard).mockResolvedValue({ enabled: true, status: "updated", action: "update",

@@ -1,8 +1,8 @@
 import { Alert, Button, Card, Form, InputNumber, Modal, Space, Typography } from "antd";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createInstrumentAstroCard, lookupInstrumentAstroCard, previewInstrumentAstroPair, updateInstrumentAstroCard } from "../../api/client";
-import type { AstroActionResult, AstroCardLookup, AstroInstrumentRouteRequest, AstroPairPlan, PairSpreadQueryResult } from "../../api/types";
-import { AstroCardCreateModal, type AstroSizingFormValues, type AstroSpreadDisplay } from "../astroCard/AstroCardCreateModal";
+import type { AstroFuturesCardType, AstroCardLookup, AstroInstrumentRouteRequest, AstroPairPlan, PairSpreadQueryResult } from "../../api/types";
+import { AstroCardCreateModal, previewFuturesType, useAstroSubmitResult, type AstroSizingFormValues, type AstroSpreadDisplay, type FuturesPreviewSelection } from "../astroCard/AstroCardCreateModal";
 import { fundingMetrics } from "../pairSummary/metrics";
 import { backtest, chartLines, recommend, type Backtest, type Direction, type TemplateLines, type Thresholds } from "./recommend";
 import "./pairTemplate.css";
@@ -41,6 +41,14 @@ function BacktestSummary({ label, value }: { label: string; value: Backtest }) {
   </div>;
 }
 
+function lookupCardLabel(card: Pick<AstroCardLookup, "pair_name" | "pair_type">) {
+  return `${card.pair_name ?? "—"}${card.pair_type ? ` (${card.pair_type})` : ""}`;
+}
+
+function validPairId(id: AstroCardLookup["pair_id"]): id is string {
+  return typeof id === "string" && id.trim().length > 0;
+}
+
 type CreateSnapshot = { route: AstroInstrumentRouteRequest; thresholds: Thresholds; display: AstroSpreadDisplay; direction: Direction };
 function TemplateCreateModal({ snapshot, onClose, onCreated }: {
   snapshot: CreateSnapshot; onClose: () => void; onCreated: () => void;
@@ -51,15 +59,26 @@ function TemplateCreateModal({ snapshot, onClose, onCreated }: {
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState("");
-  const [response, setResponse] = useState<AstroActionResult | null>(null);
+  const submission = useAstroSubmitResult();
+  const [previewRequest, setPreviewRequest] = useState<FuturesPreviewSelection>();
+  const changeFuturesCardType = (type: AstroFuturesCardType) => {
+    if (busyRef.current) return;
+    submission.setResult(null);
+    setError("");
+    setLoading(true);
+    setPlan(null);
+    setPreviewRequest({ type, canUseFf: (plan ? plan.can_use_ff : previewRequest?.canUseFf) === true });
+  };
   const variant = Form.useWatch("card_variant", form) ?? plan?.card_variant ?? "both";
   useEffect(() => {
     let active = true;
-    previewInstrumentAstroPair(snapshot.route, "astro", { open_spread_pct: snapshot.thresholds.open, close_spread_pct: snapshot.thresholds.close })
+    previewInstrumentAstroPair(snapshot.route, "astro", {
+      open_spread_pct: snapshot.thresholds.open, close_spread_pct: snapshot.thresholds.close
+    }, previewRequest?.type)
       .then((next) => {
         if (!active) return;
         setPlan(next);
-        if (next.pair) form.setFieldsValue({
+        if (next.pair && !previewRequest) form.setFieldsValue({
           max_trade_usdt: Number(next.pair.maxTradeUSDT ?? 10), leverage: Number(next.pair.leverage ?? 1),
           min_notional: Number(next.pair.minNotional ?? 10), max_notional: Number(next.pair.maxNotional ?? 10),
           open_enabled: next.pair.status === true && next.pair.disableOpen !== true,
@@ -68,22 +87,25 @@ function TemplateCreateModal({ snapshot, onClose, onCreated }: {
       }).catch((e: unknown) => { if (active) setError(String(e)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [snapshot, form]);
+  }, [snapshot, form, previewRequest]);
   const submit = async () => {
-    if (busyRef.current || loading || !plan?.can_submit || plan.source_open_spread_pct == null || response?.status === "created") return;
+    if (busyRef.current || loading || !plan?.can_submit || plan.source_open_spread_pct == null || (submission.required && !submission.confirmed)) return;
     busyRef.current = true; setBusy(true); setError("");
     try {
       const values = await form.validateFields();
       const next = await createInstrumentAstroCard(snapshot.route, plan.source_open_spread_pct,
-        { ...values, target: "astro", open_spread_pct: snapshot.thresholds.open, close_spread_pct: snapshot.thresholds.close });
-      setResponse(next);
+        { ...values, target: "astro", futures_card_type: previewFuturesType(plan, "astro"),
+          ...(submission.confirmed ? { confirm_paused_ff_override: true } : {}),
+          open_spread_pct: snapshot.thresholds.open, close_spread_pct: snapshot.thresholds.close });
+      submission.setResult(next);
       if (next.status === "created" || next.status === "updated") { setPlan({ ...plan, can_submit: false }); onCreated(); }
     } catch (e) { setError(String(e)); }
     finally { busyRef.current = false; setBusy(false); }
   };
   return <AstroCardCreateModal astroOnly templateThresholds={snapshot.thresholds} astroSpread={snapshot.display} astroSymbol={snapshot.route.symbol}
     astroReversed={snapshot.direction === "long2_short1"} astroPlan={plan} astroPreviewLoading={loading}
-    astroPreviewError={error} astroSubmitLoading={busy} astroSubmitResult={response} astroSubmitError=""
+    astroPreviewError={error} futuresPreviewSelection={plan?.can_submit ? null : previewRequest}
+    astroSubmitLoading={busy} submission={submission} changeFuturesCardType={changeFuturesCardType} astroSubmitError=""
     astroSizingForm={form} cardTarget="astro" arbStatus={null} readyPreviewTarget={plan ? "astro" : null}
     selectedCardVariant={variant} closeAstroPreview={() => { if (!busyRef.current) onClose(); }}
     submitAstroCard={() => void submit()} changeCardTarget={() => {}} />;
@@ -121,6 +143,7 @@ export function PairTemplateCard({ result, onLinesChange, onSwitchDex, switchDex
   const [notice, setNotice] = useState("");
   const refresh = useCallback(() => setRevision((n) => n + 1), []);
   const multiplied = result.leg2_multiplier !== 1;
+  useEffect(() => { setCreate(null); }, [route, multiplied]);
   useEffect(() => {
     let active = true;
     setLookup(null); setLookupError("");
@@ -138,11 +161,13 @@ export function PairTemplateCard({ result, onLinesChange, onSwitchDex, switchDex
     return () => onLinesChange(null);
   }, [open, close, valid, recommendation.h, recommendation.direction, onLinesChange]);
   const disabled = multiplied || !route || !valid || busy;
+  const hasCardId = validPairId(lookup?.pair_id);
   const submitUpdate = async () => {
-    if (!update || busyRef.current) return;
+    const cardId = update?.before.pair_id;
+    if (!update || !validPairId(cardId) || busyRef.current) return;
     busyRef.current = true; setBusy(true); setNotice("");
     try {
-      const response = await updateInstrumentAstroCard({ route: update.route, open_spread_pct: update.after.open,
+      const response = await updateInstrumentAstroCard({ route: update.route, card_id: cardId, open_spread_pct: update.after.open,
         close_spread_pct: update.after.close, expected_open_position: update.before.open_position ?? undefined,
         expected_close_position: update.before.close_position ?? undefined });
       setNotice([response.message, ...(response.warnings ?? [])].join("；")); setUpdate(null); refresh();
@@ -178,7 +203,12 @@ export function PairTemplateCard({ result, onLinesChange, onSwitchDex, switchDex
     </div>}
     {multiplied ? <Alert type="warning" message="带倍数的价差暂不支持建卡" /> : !route ? <Alert type="warning" message="缺少两腿原始市场信息，请刷新盘口后建卡" /> : null}
     {!recommendation.insufficient && !valid ? <Alert type="error" message="开仓阈值必须大于平仓阈值，且均在 -50% 至 50% 内" /> : null}
-    <p>{lookupLoading ? "正在查找已有卡片…" : lookup?.count === 1 ? `已有卡片 ${lookup.pair_name}：开 ${pct(lookup.open_spread_pct)} → ${pct(open)} / 平 ${pct(lookup.close_spread_pct)} → ${pct(close)}` : lookup?.count ? "找到多条对应卡片，请在 Astro 确认路线，暂不支持修改" : "未找到对应卡片，修改不可用"}</p>
+    <p>{lookupLoading ? "正在查找已有卡片…" : lookup?.count === 1
+      ? `已有卡片 ${lookupCardLabel(lookup)}：开 ${pct(lookup.open_spread_pct)} → ${pct(open)} / 平 ${pct(lookup.close_spread_pct)} → ${pct(close)}`
+      : lookup && lookup.count > 1
+        ? `找到多条对应卡片（${lookup.matches?.length ? lookup.matches.map(lookupCardLabel).join("、") : `${lookup.count} 张`}），请在 Astro 确认路线，暂不支持修改`
+        : "未找到对应卡片，修改不可用"}</p>
+    {!lookupLoading && lookup?.count === 1 && !hasCardId && <p>缺少卡片 ID，无法修改</p>}
     {route ? lookup?.other_dex_cards?.map((card, index) => {
       const buyDex = ["hl", "gc-hl"].includes(card.buy_ex) ? normalizedDex(card.buy_dex) : null;
       const sellDex = ["hl", "gc-hl"].includes(card.sell_ex) ? normalizedDex(card.sell_dex) : null;
@@ -205,8 +235,8 @@ export function PairTemplateCard({ result, onLinesChange, onSwitchDex, switchDex
         setCreate({ route, thresholds: { ...thresholds }, direction: recommendation.direction,
           display: { ...route, buy_ask: buy.ask_price ?? 0, sell_bid: sell.bid_price ?? 0, opportunity_type: null } });
       }}>快捷建卡</Button>
-      <Button disabled={disabled || lookupLoading || lookup?.count !== 1} onClick={() => {
-        if (route && thresholds && lookup?.count === 1) setUpdate({ route, before: lookup, after: { ...thresholds } });
+      <Button disabled={disabled || lookupLoading || lookup?.count !== 1 || !hasCardId} onClick={() => {
+        if (route && thresholds && lookup?.count === 1 && hasCardId) setUpdate({ route, before: lookup, after: { ...thresholds } });
       }}>修改卡片</Button>
       <Button disabled={!route || multiplied || busy} loading={lookupLoading} onClick={refresh}>刷新卡片</Button>
       <Button onClick={() => setEdits({})}>恢复推荐值</Button>
@@ -215,6 +245,7 @@ export function PairTemplateCard({ result, onLinesChange, onSwitchDex, switchDex
     <Modal open={update !== null} title="确认修改卡片开平阈值" okText="确认修改" cancelText="取消" confirmLoading={busy}
       closable={!busy} maskClosable={!busy} keyboard={!busy} cancelButtonProps={{ disabled: busy }}
       onCancel={() => { if (!busyRef.current) setUpdate(null); }} onOk={() => void submitUpdate()}>
+      {update && <p>目标卡片 {lookupCardLabel(update.before)}</p>}
       <p>开仓 {pct(update?.before.open_spread_pct)} → {pct(update?.after.open)}</p>
       <p>平仓 {pct(update?.before.close_spread_pct)} → {pct(update?.after.close)}</p>
       <p>仅修改 openPosition / closePosition，其他参数保持原样。</p>

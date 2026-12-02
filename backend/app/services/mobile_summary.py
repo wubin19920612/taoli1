@@ -25,6 +25,7 @@ from app.models.instrument import INSTRUMENT_LOOKUP_EXCHANGES
 from app.models.market import MarketSnapshot, MarketType
 from app.models.mobile import MobileCard, MobileSummary
 from app.models.pair_spread import normalize_pair_spread_symbol
+from app.services.astro_thresholds import effective_ratio_scale, is_ratio_pair_type, position_to_pct
 from app.services.symbol_aliases import SymbolAliasResolver
 
 logger = logging.getLogger(__name__)
@@ -64,10 +65,12 @@ def decimal_number(value):
     return parsed if parsed.is_finite() else None
 
 
-def malformed(value):
-    # Astro uses "Infinity" as a "never close" sentinel; only unparsable values or NaN are malformed.
+def malformed(value, *, allow_infinity=True):
+    # Astro uses infinity as an inactive position threshold.
     if value in (None, "") or number(value) is not None:
         return False
+    if not allow_infinity:
+        return True
     try:
         return not (isinstance(value, (str, float, int)) and not isinstance(value, bool)
                     and float(value) in (float("inf"), float("-inf")))
@@ -90,17 +93,19 @@ def spread_pct(left, right):
 
 
 def ratio_mode(pair):
-    return str(pair.get("type") or "").upper().endswith("R")
-
-
-def reference(pair):
-    return positive(pair.get("regressionValue")) or 1.0
+    return is_ratio_pair_type(pair.get("type"))
 
 
 def condition(pair, field):
     value = number(pair.get(field))
     if ratio_mode(pair):
-        return spread_pct(value, reference(pair)) if positive(value) else None
+        try:
+            return position_to_pct(
+                value, pair["type"], regression_value=pair.get("regressionValue"),
+                rate_multiply=pair.get("rateMultiply"),
+            )
+        except (ValueError, ArithmeticError):
+            return None
     return value * 100 if value is not None else None
 
 
@@ -352,21 +357,22 @@ def build_card(pair, legs, lookup, now, stale_after):
         )
     )
     open_now = close_now = profit = None
+    scale_dec = effective_ratio_scale(pair)
     if a and b:
         buy_open, sell_open = executable_price(a, "ask"), executable_price(b, "bid")
         buy_close, sell_close = executable_price(a, "bid"), executable_price(b, "ask")
         if None in (buy_open, sell_open, buy_close, sell_close):
             error = "实时行情缺少有效买卖价"
         else:
-            scale = 1.0
-            if ratio_mode(pair):
-                scale = (
-                    reference(pair)
-                    * (positive(a.symbol_alias_price_multiplier) or 1)
-                    / (positive(b.symbol_alias_price_multiplier) or 1)
-                )
-            open_now = spread_pct(buy_open, sell_open * scale)
-            close_now = spread_pct(buy_close, sell_close * scale)
+            if scale_dec is not None:
+                scale = 1.0
+                if ratio_mode(pair):
+                    scale = (
+                        float(scale_dec) * (positive(a.symbol_alias_price_multiplier) or 1)
+                        / (positive(b.symbol_alias_price_multiplier) or 1)
+                    )
+                open_now = spread_pct(buy_open, sell_open * scale)
+                close_now = spread_pct(buy_close, sell_close * scale)
             if holding and (not qty_a or avg_a is not None) and (not qty_b or avg_b is not None):
                 fee_rate = (0.002, 0.0013, 0.0005)[
                     sum(leg.exchange == "hyperliquid" for leg in legs)
@@ -377,6 +383,8 @@ def build_card(pair, legs, lookup, now, stale_after):
                     - notional * fee_rate
                 )
 
+    if scale_dec is None:
+        error = "卡片倍率配置异常"
     enabled = bool(pair.get("status"))
     disable_open, disable_close = bool(pair.get("disableOpen")), bool(pair.get("disableClose"))
     state = "running"
@@ -476,12 +484,12 @@ async def summary(request, pairs):
             legs = () if malformed_text else legs_for(pair)
             card = build_card(pair, legs, lookup, now, settings.stale_after_seconds)
             malformed_number = legs and any(
-                malformed(pair.get(key))
+                malformed(pair.get(key), allow_infinity=key in CONDITION_FIELDS.values())
                 for key in ("openPosition", "closePosition", "regressionValue",
                             "aExPosition", "bExPosition", "avgOpenAExPrice", "avgOpenBExPrice",
                             "avgCloseAExPrice", "avgCloseBExPrice", "profit", "realizedProfit")
             )
-            if malformed_text or malformed_number:
+            if malformed_text or malformed_number or effective_ratio_scale(pair) is None:
                 card.metric_error = "卡片数据格式异常"
         except Exception:  # noqa: BLE001 - isolate malformed cards from the rest of the summary.
             card = build_card(pair if isinstance(pair, dict) else {}, (), lookup, now,

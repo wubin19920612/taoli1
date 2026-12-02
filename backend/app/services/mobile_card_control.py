@@ -30,6 +30,11 @@ from app.models.mobile import (
     UnlockCode,
 )
 from app.services.astro_client import AstroClientError
+from app.services.astro_thresholds import (
+    canonical_pair_lock_key,
+    parse_positive_decimal,
+    parse_rate_multiply,
+)
 from app.services.mobile_summary import (
     AMOUNT_FIELDS,
     CONDITION_FIELDS,
@@ -39,7 +44,6 @@ from app.services.mobile_summary import (
     condition,
     decimal_number,
     number,
-    positive,
     ratio_mode,
     summary,
 )
@@ -115,10 +119,13 @@ def _encode_param(pair, key, value, max_leverage) -> str:
             raise HTTPException(422, f"{label}必须在 -50% 至 50% 之间")
         pct = Decimal(str(value))
         if ratio_mode(pair):
-            ref = positive(pair.get("regressionValue"))
+            ref = parse_positive_decimal(pair.get("regressionValue"))
             if ref is None:
                 raise HTTPException(422, "比值卡缺少基准，请在网页改")
-            raw = Decimal(str(ref)) * (200 - pct) / (200 + pct)
+            mult = parse_rate_multiply(pair.get("rateMultiply"))
+            if mult is None:
+                raise HTTPException(422, "比值卡倍率无效，请在网页改")
+            raw = ref * (Decimal(200) - pct) / (Decimal(200) + pct) / mult
         else:
             raw = pct / 100
         field = CONDITION_FIELDS[key]
@@ -443,11 +450,13 @@ class MobileCardControl:
             raise HTTPException(503, "Astro 卡片锁未就绪")
         try:
             # The request has only the ID. Discover its lock name, then discard that snapshot.
-            name = (await _latest_pair(client, change.card_id))["name"]
-            async with service.pair_lock(name):
+            initial_pair = await _latest_pair(client, change.card_id)
+            name = initial_pair["name"]
+            lock_key = canonical_pair_lock_key(initial_pair)
+            async with service.pair_lock(lock_key):
                 pair = await _latest_pair(client, change.card_id)
                 method = await self._write_method(session, change)
-                if pair["name"] != name:
+                if canonical_pair_lock_key(pair) != lock_key or pair["name"] != name:
                     raise HTTPException(409, CONFLICT)
                 yield client, pair, method
         except AstroClientError as exc:

@@ -90,6 +90,7 @@ type AstroProfitEstimate = { value: number; feeRate: number };
 type AstroNavigationRoute = {
   legs: [AstroLeg, AstroLeg];
   markets: [MarketSnapshot, MarketSnapshot];
+  leg2Multiplier: number;
 };
 
 async function mapWithConcurrency<T, R>(
@@ -266,10 +267,12 @@ function astroSymbol(base: string): string {
 function astroPairBases(pair: AstroPairStatus): [string, string] | null {
   const name = pair.name?.trim();
   if (!name) return null;
-  if (!pair.type?.toUpperCase().endsWith("R")) return [name, name];
+  if (!pair.type?.trim().toUpperCase().endsWith("R")) return [name, name];
   const separator = name.indexOf("-");
-  if (separator <= 0 || separator >= name.length - 1) return null;
-  return [name.slice(0, separator), name.slice(separator + 1)];
+  if (separator < 0) return [name, name];
+  const left = name.slice(0, separator).trim();
+  const right = name.slice(separator + 1).trim();
+  return left && right ? [left, right] : null;
 }
 
 function astroLegs(pair: AstroPairStatus): [AstroLeg, AstroLeg] | null {
@@ -319,10 +322,14 @@ function astroNavigationRoute(
 ): AstroNavigationRoute | null {
   const legs = astroLegs(pair);
   if (!legs) return null;
-  const markets = legs.map((leg) => astroMarket(leg, states));
-  return markets.every((market): market is MarketSnapshot => market !== null)
-    ? { legs, markets: markets as [MarketSnapshot, MarketSnapshot] }
-    : null;
+  const a = astroMarket(legs[0], states);
+  const b = astroMarket(legs[1], states);
+  if (!a || !b) return null;
+  const markets: [MarketSnapshot, MarketSnapshot] = [a, b];
+  const scale = astroEffectiveRatioReference(pair, markets);
+  // The spread query divides the second leg by its multiplier.
+  const leg2Multiplier = scale === null ? null : positivePrice(1 / scale);
+  return leg2Multiplier === null ? null : { legs, markets, leg2Multiplier };
 }
 
 function positivePrice(value: number | null | undefined): number | null {
@@ -337,17 +344,47 @@ function spreadPct(left: number, right: number): number {
   return (right - left) / ((left + right) / 2) * 100;
 }
 
-function astroRatioReference(pair: AstroPairStatus): number {
-  return positivePrice(finiteNumber(pair.regressionValue)) ?? 1;
+const astroRateUnits = new Map([
+  ["T", 1e12], ["B", 1e9], ["M", 1e6], ["K", 1e3],
+  ["1/K", 1e-3], ["1/M", 1e-6], ["1/B", 1e-9], ["1/T", 1e-12]
+]);
+
+function astroPositiveNumber(value: unknown): number | null {
+  if (typeof value === "string" && !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return null;
+  return positivePrice(finiteNumber(value));
+}
+
+function astroRateMultiply(pair: AstroPairStatus): number | null {
+  const value = pair.rateMultiply;
+  if (value == null || value === "") return 1;
+  if (typeof value === "string") {
+    const unit = astroRateUnits.get(value.trim().toUpperCase());
+    if (unit !== undefined) return unit;
+  }
+  return astroPositiveNumber(value);
+}
+
+function astroRatioReference(pair: AstroPairStatus): number | null {
+  const value = pair.regressionValue;
+  return value == null || value === "" ? 1 : astroPositiveNumber(value);
+}
+
+function astroRatioScale(pair: AstroPairStatus): number | null {
+  const ref = astroRatioReference(pair);
+  const mult = astroRateMultiply(pair);
+  return ref === null || mult === null ? null : positivePrice(ref / mult);
 }
 
 function astroEffectiveRatioReference(
   pair: AstroPairStatus,
   markets: [MarketSnapshot, MarketSnapshot]
-): number {
+): number | null {
+  if (!pair.type?.trim().toUpperCase().endsWith("R")) return 1;
+  const scale = astroRatioScale(pair);
+  if (scale === null) return null;
   const buyAliasMultiplier = positivePrice(markets[0].symbol_alias_price_multiplier) ?? 1;
   const sellAliasMultiplier = positivePrice(markets[1].symbol_alias_price_multiplier) ?? 1;
-  return astroRatioReference(pair) * buyAliasMultiplier / sellAliasMultiplier;
+  return positivePrice(scale * buyAliasMultiplier / sellAliasMultiplier);
 }
 
 function astroMetrics(
@@ -369,6 +406,8 @@ function astroMetrics(
     };
   }
   const completeMarkets = markets as [MarketSnapshot, MarketSnapshot];
+  const ratioReference = astroEffectiveRatioReference(pair, completeMarkets);
+  if (ratioReference === null) return { value: null, error: "卡片倍率配置异常" };
   const buyOpen = executablePrice(completeMarkets[0], "ask");
   const sellOpen = executablePrice(completeMarkets[1], "bid");
   const buyClose = executablePrice(completeMarkets[0], "bid");
@@ -376,18 +415,12 @@ function astroMetrics(
   if ([buyOpen, sellOpen, buyClose, sellClose].some((value) => value === null)) {
     return { value: null, error: "实时行情缺少有效买卖价" };
   }
-  const ratioMode = pair.type?.toUpperCase().endsWith("R") === true;
-  const ratioReference = astroEffectiveRatioReference(pair, completeMarkets);
   return {
     value: {
       legs,
       markets: completeMarkets,
-      openMetric: ratioMode
-        ? spreadPct(buyOpen!, sellOpen! * ratioReference)
-        : spreadPct(buyOpen!, sellOpen!),
-      closeMetric: ratioMode
-        ? spreadPct(buyClose!, sellClose! * ratioReference)
-        : spreadPct(buyClose!, sellClose!),
+      openMetric: spreadPct(buyOpen!, sellOpen! * ratioReference),
+      closeMetric: spreadPct(buyClose!, sellClose! * ratioReference),
       buyClose: buyClose!,
       sellClose: sellClose!
     },
@@ -444,11 +477,13 @@ function astroFundingMetric(market: MarketSnapshot): string {
 function astroThresholdMetric(pair: AstroPairStatus, value: unknown): string {
   const parsed = finiteNumber(value);
   if (parsed === null) return "-";
-  const ratioMode = pair.type?.toUpperCase().endsWith("R") === true;
+  const ratioMode = pair.type?.trim().toUpperCase().endsWith("R") === true;
   if (ratioMode) {
     const ratioThreshold = positivePrice(parsed);
-    if (ratioThreshold === null) return "-";
-    return astroSpreadMetric(spreadPct(ratioThreshold, astroRatioReference(pair)));
+    const ref = astroRatioReference(pair);
+    const mult = astroRateMultiply(pair);
+    if (ratioThreshold === null || ref === null || mult === null) return "-";
+    return astroSpreadMetric(spreadPct(ratioThreshold * mult, ref));
   }
   return astroSpreadMetric(parsed * 100);
 }
@@ -545,17 +580,7 @@ function astroPairSpreadLegRoute(leg: AstroLeg, market: MarketSnapshot): { symbo
   return { symbol: rawSymbol || leg.symbol, dex: "" };
 }
 
-function astroPairSpreadMultiplier(pair: AstroPairStatus, markets: [MarketSnapshot, MarketSnapshot]): number {
-  if (!pair.type?.toUpperCase().endsWith("R")) return 1;
-  const regressionValue = astroRatioReference(pair);
-  const buyAliasMultiplier = positivePrice(markets[0].symbol_alias_price_multiplier) ?? 1;
-  const sellAliasMultiplier = positivePrice(markets[1].symbol_alias_price_multiplier) ?? 1;
-  // Pair spread applies market aliases separately, then expresses Astro's ratio by dividing leg 2.
-  return sellAliasMultiplier / (regressionValue * buyAliasMultiplier);
-}
-
 function openAstroPair(
-  pair: AstroPairStatus,
   route: AstroNavigationRoute,
   standalone: boolean
 ): void {
@@ -584,7 +609,7 @@ function openAstroPair(
     if (marketRoute.dex) url.searchParams.set(`leg${key}_dex`, marketRoute.dex);
     else url.searchParams.delete(`leg${key}_dex`);
   });
-  url.searchParams.set("leg2_multiplier", String(astroPairSpreadMultiplier(pair, route.markets)));
+  url.searchParams.set("leg2_multiplier", String(route.leg2Multiplier));
   url.searchParams.set("hours", "4");
   url.searchParams.set("interval_seconds", "60");
   url.searchParams.delete("interval_minutes");
@@ -1212,7 +1237,7 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
                   : null;
                 const estimatedProfit = astroProfit ?? localProfit?.value ?? null;
                 const profitTone = tone(estimatedProfit);
-                const ratioMode = pair.type?.toUpperCase().endsWith("R") === true;
+                const ratioMode = pair.type?.trim().toUpperCase().endsWith("R") === true;
                 const navigationRoute = astroNavigationRoute(pair, astroInstruments);
                 return (
                   <div className="floating-watch-row floating-watch-astro-row" key={pair.id || `${pair.name || "astro"}-${index}`}>
@@ -1224,7 +1249,7 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
                           aria-label={`打开 Astro 交易对 ${pair.name || "未命名卡片"} 的价差查询`}
                           title={navigationRoute ? "打开价差查询" : "等待双方市场信息后可打开价差查询"}
                           disabled={!navigationRoute}
-                          onClick={() => navigationRoute && openAstroPair(pair, navigationRoute, standalone)}
+                          onClick={() => navigationRoute && openAstroPair(navigationRoute, standalone)}
                         >
                           <span>{pair.name || "未命名卡片"}</span>
                           <LineChartOutlined aria-hidden="true" />

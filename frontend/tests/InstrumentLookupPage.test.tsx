@@ -373,6 +373,154 @@ describe("InstrumentLookupPage", () => {
   });
 
 
+  it("submits the previewed futures type and resets paused-card consent when the type changes", async () => {
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    const cards: Array<{ futures_card_type?: string; confirm_paused_ff_override?: boolean }> = [];
+    const previews: Array<string | undefined> = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/astro/instrument/preview")) {
+        const requested = JSON.parse(String(init?.body)).futures_card_type;
+        previews.push(requested);
+        const type = requested ?? "FR";
+        return Response.json({
+          ...astroPlan,
+          futures_card_type: type, can_use_ff: true, card_variant: "non_gc",
+          pair: { ...astroPlan.pair,
+            name: type === "FR" ? "BTC-BTC" : "BTC", type, regressionValue: type === "FR" ? "1" : null,
+            openPosition: type === "FR" ? "0.974821" : "0.0255", closePosition: type === "FR" ? "1" : "0" }
+        });
+      }
+      if (url.includes("/astro/instrument/card")) {
+        const card = JSON.parse(String(init?.body)).card;
+        cards.push(card);
+        return Response.json(card.confirm_paused_ff_override
+          ? { status: "created", action: "add", message: "已创建暂停卡片" }
+          : { status: "skipped", action: "confirm_paused_ff_override", message: "同路线旧卡 BTC binance → okx 已暂停且空仓" });
+      }
+      if (url.endsWith("/instruments/BTCUSDT")) return Response.json({ ...lookupResult, spreads: [lookupResult.spreads[1]] });
+      return fallback(input, init);
+    });
+    render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    const dialog = within(await screen.findByRole("dialog"));
+    const consent = { name: /确认在同路线/ };
+    expect((await dialog.findByRole("radio", { name: "FR（推荐）" }) as HTMLInputElement).checked).toBe(true);
+    expect(dialog.getByText("0.974821（≈ +2.55%）")).toBeTruthy();
+    expect(dialog.getByText("1（≈ +0.00%）")).toBeTruthy();
+    expect(dialog.getByText(/FR 满足 开仓比率 < 平仓比率/)).toBeTruthy();
+    await userEvent.click(dialog.getByRole("button", { name: "确认创建" }));
+    await userEvent.click(await dialog.findByRole("checkbox", consent));
+    await userEvent.click(dialog.getByRole("radio", { name: "FF" }));
+    await dialog.findByText("0.0255");
+    expect(previews).toEqual([undefined, "FF"]);
+    expect(dialog.queryByRole("checkbox", consent)).toBeNull();
+    expect(dialog.queryByText("回归参考值")).toBeNull();
+    await userEvent.click(dialog.getByRole("button", { name: "确认创建" }));
+    const checkbox = await dialog.findByRole("checkbox", consent) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect((dialog.getByRole("button", { name: "确认创建" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(dialog.getByText(/同路线旧卡 BTC binance/)).toBeTruthy();
+    await userEvent.click(checkbox);
+    await userEvent.click(dialog.getByRole("button", { name: "确认创建" }));
+    await dialog.findByText("已创建暂停卡片");
+    expect(cards.map(card => [card.futures_card_type, card.confirm_paused_ff_override])).toEqual([
+      ["FR", undefined], ["FF", undefined], ["FF", true]
+    ]);
+  }, 20000);
+
+  it.each(["floating watch", "query form"])("closes the preview and clears paused-card consent on a symbol switch from the %s", async (source) => {
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    const cards: Array<{ confirm_paused_ff_override?: boolean }> = [];
+    let resolveLookup!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/instruments/ETHUSDT")) {
+        return new Promise<Response>((resolve) => { resolveLookup = resolve; });
+      }
+      if (url.includes("/astro/instrument/card")) {
+        cards.push(JSON.parse(String(init?.body)).card);
+        return Response.json({
+          status: "skipped", action: "confirm_paused_ff_override", message: "同路线旧卡已暂停且空仓"
+        });
+      }
+      return fallback(input, init);
+    });
+    render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    const consent = { name: /确认在同路线/ };
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(false));
+    await userEvent.click(screen.getByRole("button", { name: "确认创建" }));
+    const checkbox = await screen.findByRole<HTMLInputElement>("checkbox", consent);
+    await userEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+
+    if (source === "floating watch") {
+      act(() => {
+        window.history.pushState({}, "", "/?page=instrument&symbol=ETHUSDT");
+        window.dispatchEvent(new Event("taoli1:navigate"));
+      });
+    } else {
+      const input = screen.getByLabelText("查询标的");
+      fireEvent.change(input, { target: { value: "ETH" } });
+      fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    }
+    await waitFor(() => expect(resolveLookup).toBeTypeOf("function"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(async () => {
+      resolveLookup(Response.json({ ...lookupResult, query: "ETHUSDT", symbol: "ETHUSDT", base: "ETH" }));
+    });
+    await screen.findByText("ETH / USDT");
+    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    expect(screen.queryByRole("checkbox", consent)).toBeNull();
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(false));
+    await userEvent.click(screen.getByRole("button", { name: "确认创建" }));
+    expect((await screen.findByRole<HTMLInputElement>("checkbox", consent)).checked).toBe(false);
+    expect(cards.map((card) => card.confirm_paused_ff_override)).toEqual([undefined, undefined]);
+  }, 15000);
+
+  it("ignores a pending Astro preview after the floating watch switches symbols", async () => {
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    const previews: Array<(response: Response) => void> = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/astro/instrument/preview")) {
+        return new Promise<Response>((resolve) => previews.push(resolve));
+      }
+      if (url.endsWith("/instruments/ETHUSDT")) {
+        return Response.json({ ...lookupResult, query: "ETHUSDT", symbol: "ETHUSDT", base: "ETH" });
+      }
+      return fallback(input, init);
+    });
+    render(<InstrumentLookupPage />);
+    await screen.findByText("跨市场差价");
+    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await waitFor(() => expect(previews).toHaveLength(1));
+    await screen.findByRole("dialog");
+    act(() => {
+      window.history.pushState({}, "", "/?page=instrument&symbol=ETHUSDT");
+      window.dispatchEvent(new Event("taoli1:navigate"));
+    });
+    await screen.findByText("ETH / USDT");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(async () => {
+      previews[0](Response.json({ ...astroPlan, pair: { ...astroPlan.pair, name: "STALE_BTC" } }));
+    });
+    expect(screen.queryByText("STALE_BTC")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    await userEvent.click(screen.getAllByRole("button", { name: /建卡/ })[0]);
+    await waitFor(() => expect(previews).toHaveLength(2));
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(true);
+    await act(async () => {
+      previews[1](Response.json({ ...astroPlan, symbol: "ETHUSDT", pair: { ...astroPlan.pair, name: "FRESH_ETH" } }));
+    });
+    await screen.findByText("FRESH_ETH");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "确认创建" }).disabled).toBe(false);
+  }, 15000);
+
   it("keeps Astro sizing through pending Astro then live then Astro previews", async () => {
     const fallback = vi.mocked(fetch).getMockImplementation()!;
     const originalPlan = astroPlan;
@@ -441,6 +589,7 @@ describe("InstrumentLookupPage", () => {
     await waitFor(() => expect((screen.getByLabelText("最大持仓 (USD)") as HTMLInputElement).value).toBe("150"));
     expect(screen.queryByLabelText("创建后允许开仓")).toBeNull();
     expect(screen.queryByText("建卡路线")).toBeNull();
+    expect(screen.queryByRole("radio", { name: "FR（推荐）" })).toBeNull();
     expect(screen.getByText(/STOPPED、禁止开仓/)).not.toBeNull();
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("target=arb_paper"))).toBe(true);
     await userEvent.click(screen.getByRole("radio", {name: "Astro"}));
@@ -455,6 +604,7 @@ describe("InstrumentLookupPage", () => {
     const createCalls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/astro/instrument/card"));
     expect(JSON.parse(String(createCalls[0][1]?.body)).card.target).toBe("arb_live");
     expect(JSON.parse(String(createCalls[0][1]?.body)).card.open_enabled).toBe(false);
+    expect(JSON.parse(String(createCalls[0][1]?.body)).card.futures_card_type).toBeUndefined();
   }, 20000);
 
   it("arb-mvp unconfigured targets are disabled", async () => {
@@ -1068,6 +1218,8 @@ describe("InstrumentLookupPage", () => {
     );
     expect(JSON.parse(String(createCall?.[1]?.body)).expected_open_spread_pct).toBe(0.08);
     expect(JSON.parse(String(createCall?.[1]?.body)).card.card_variant).toBe("non_gc");
+    expect(JSON.parse(String(createCall?.[1]?.body)).card.futures_card_type).toBeUndefined();
+    expect(screen.queryByRole("radio", { name: "FR（推荐）" })).toBeNull();
     await waitFor(() => {
       expect(screen.getAllByText("已创建暂停卡片 BTC SF binance->binance")).toHaveLength(2);
     });

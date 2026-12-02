@@ -1402,7 +1402,10 @@ export interface PremiumIndexQueryResult {
   warnings: string[];
 }
 
+export type AstroFuturesCardType = "FR" | "FF";
+
 export interface AstroCardSettings {
+  futures_card_type?: AstroFuturesCardType;
   max_trade_usdt: number;
   leverage: number;
   min_notional: number;
@@ -1415,6 +1418,8 @@ export interface AstroCardSettings {
 }
 
 export interface AstroCardCreateRequest {
+  futures_card_type?: AstroFuturesCardType;
+  confirm_paused_ff_override?: boolean;
   open_spread_pct?: number;
   close_spread_pct?: number;
   target?: CardTarget;
@@ -1465,7 +1470,28 @@ export interface AstroOtherDexCard {
   status: boolean | null;
 }
 
+export interface AstroCardLookupMatch {
+  card_id: string | null;
+  pair_name: string | null;
+  pair_type: string | null;
+  buy_ex: string | null;
+  sell_ex: string | null;
+  status: boolean | null;
+  disable_open: boolean | null;
+  open_position: string | null;
+  close_position: string | null;
+  open_spread_pct: number | null;
+  close_spread_pct: number | null;
+  regression_value: string | null;
+  rate_multiply: string | null;
+}
+
 export interface AstroCardLookup {
+  pair_id?: string | null;
+  pair_type?: string | null;
+  regression_value?: string | null;
+  rate_multiply?: string | null;
+  matches?: AstroCardLookupMatch[];
   found: boolean;
   count: number;
   pair_name: string | null;
@@ -1487,6 +1513,8 @@ export interface AstroFieldAssumption {
 }
 
 export interface AstroPairPlan {
+  futures_card_type?: AstroFuturesCardType | null;
+  can_use_ff?: boolean;
   opportunity_id: string;
   symbol: string;
   source_open_spread_pct: number | null;
@@ -1531,6 +1559,7 @@ export interface AstroPairStatus {
   avgCloseBExPrice?: string | number | null;
   positionRate?: string | number | null;
   regressionValue?: string | number | null;
+  rateMultiply?: string | number | null;
   profit?: string | number | null;
   realizedProfit?: string | number | null;
   aHlDex?: string | null;

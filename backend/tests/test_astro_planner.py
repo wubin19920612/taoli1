@@ -1,7 +1,9 @@
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
+from app.models.astro import AstroFuturesCardType, AstroThresholdOverrides
 from app.models.market import MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig
@@ -52,7 +54,7 @@ def opportunity(
     )
 
 
-def test_ff_opportunity_builds_safe_dry_run_pair() -> None:
+def test_ff_opportunity_builds_safe_dry_run_fr_pair_by_default() -> None:
     planner = AstroPairPlanner(AstroPlannerConfig())
 
     plan = planner.plan(opportunity())
@@ -60,8 +62,12 @@ def test_ff_opportunity_builds_safe_dry_run_pair() -> None:
     assert plan.mode == "dry_run"
     assert plan.can_submit is True
     assert plan.pair is not None
-    assert plan.pair["name"] == "BTC"
-    assert plan.pair["type"] == "FF"
+    assert plan.futures_card_type == "FR"
+    assert plan.can_use_ff is True
+    assert plan.pair["name"] == "BTC-BTC"
+    assert plan.pair["type"] == "FR"
+    assert plan.pair["regressionValue"] == "1"
+    assert plan.pair["rateMultiply"] == "1"
     assert plan.pair["buyEx"] == "binance"
     assert plan.pair["sellEx"] == "okx"
     assert plan.pair["status"] is False
@@ -69,16 +75,17 @@ def test_ff_opportunity_builds_safe_dry_run_pair() -> None:
     assert plan.pair["disableClose"] is False
     assert plan.pair["maxTradeUSDT"] == "10"
     assert plan.pair["leverage"] == "1"
-    assert plan.pair["openPosition"] == "0.008000"
-    assert plan.pair["closePosition"] == "0.000000"
+    assert plan.pair["openPosition"] == "0.992032"
+    assert plan.pair["closePosition"] == "1.000000"
+    assert Decimal(plan.pair["openPosition"]) < Decimal(plan.pair["closePosition"])
     assert plan.sdk_payload == {"action": "add", "pair": plan.pair}
-    assert any(item.field == "openPosition" and item.assumed_value == "0.008000" for item in plan.assumptions)
+    assert any(item.field == "openPosition" and item.assumed_value == "0.992032" for item in plan.assumptions)
     assert any(item.field == "closePosition" and "predicted funding is favorable" in item.note for item in plan.assumptions)
     assert any(item.field == "name" and item.needs_verification for item in plan.assumptions)
 
 
 def test_negative_ff_open_requires_explicit_funding_reverse_mode() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig())
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type="FF"))
     reverse_entry = opportunity().model_copy(
         update={"open_spread_pct": -0.9, "close_spread_pct": 0}
     )
@@ -222,8 +229,11 @@ def test_hyperliquid_opportunity_maps_to_astro_hl() -> None:
     assert "aHlDex" not in plan.pair
 
 
-def test_cifr_ff_uses_para_market_on_the_correct_hyperliquid_leg() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig())
+@pytest.mark.parametrize("card_type,expected_name", [("FR", "CIFR-CIFR"), ("FF", "CIFR")])
+def test_cifr_uses_para_market_on_the_correct_hyperliquid_leg(
+    card_type: AstroFuturesCardType, expected_name: str,
+) -> None:
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type=card_type))
     for hl_side, astro_key in (("buy", "aHlDex"), ("sell", "bHlDex")):
         pair = opportunity().model_copy(
             update={
@@ -237,7 +247,8 @@ def test_cifr_ff_uses_para_market_on_the_correct_hyperliquid_leg() -> None:
 
         assert plan.can_submit is True
         assert plan.pair is not None
-        assert plan.pair["type"] == "FF"
+        assert plan.pair["type"] == card_type
+        assert plan.pair["name"] == expected_name
         assert plan.pair[astro_key] == "para"
         assert ("aHlDex" if hl_side == "sell" else "bHlDex") not in plan.pair
 
@@ -257,8 +268,11 @@ def test_auto_card_does_not_guess_hyperliquid_market() -> None:
     assert any("HL 市场未确认" in blocker for blocker in manual_plan.blockers)
 
 
-def test_aliased_future_pair_builds_fr_card_with_ratio_positions() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig())
+@pytest.mark.parametrize("default_futures_card_type", ["FR", "FF"])
+def test_aliased_future_pair_builds_fr_card_with_ratio_positions(
+    default_futures_card_type: AstroFuturesCardType,
+) -> None:
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type=default_futures_card_type))
     aliased = opportunity().model_copy(
         update={
             "symbol": "OPENAIUSDT",
@@ -274,6 +288,8 @@ def test_aliased_future_pair_builds_fr_card_with_ratio_positions() -> None:
     plan = planner.plan(aliased)
 
     assert plan.can_submit is True
+    assert plan.futures_card_type == "FR"
+    assert plan.can_use_ff is False
     assert plan.pair is not None
     assert plan.pair["name"] == "OPENAI-OAI"
     assert plan.pair["type"] == "FR"
@@ -282,11 +298,12 @@ def test_aliased_future_pair_builds_fr_card_with_ratio_positions() -> None:
     assert plan.pair["bHlDex"] == "io"
     assert plan.pair["regressionValue"] == "1"
     assert plan.pair["rateMultiply"] == "1"
-    assert plan.pair["openPosition"] == "1.025829"
+    assert plan.pair["openPosition"] == "0.974821"
     assert plan.pair["closePosition"] == "1.000000"
+    assert Decimal(plan.pair["openPosition"]) < Decimal(plan.pair["closePosition"])
     assert any(
         item.field == "openPosition"
-        and item.assumed_value == "1.025829"
+        and item.assumed_value == "0.974821"
         and "price ratio" in item.note
         for item in plan.assumptions
     )
@@ -310,8 +327,9 @@ def test_fr_zero_close_buffer_still_preserves_strict_astro_order() -> None:
     assert plan.can_submit is True
     assert plan.pair is not None
     assert plan.pair["type"] == "FR"
-    assert plan.pair["openPosition"] == "1.008839"
-    assert plan.pair["closePosition"] == "1.008838"
+    assert plan.pair["openPosition"] == "0.991239"
+    assert plan.pair["closePosition"] == "0.991240"
+    assert Decimal(plan.pair["openPosition"]) < Decimal(plan.pair["closePosition"])
     assert any("precision unit" in warning for warning in plan.warnings)
 
 
@@ -335,12 +353,13 @@ def test_fr_sub_precision_close_buffer_still_preserves_strict_order() -> None:
     assert plan.can_submit is True
     assert plan.pair is not None
     assert plan.pair["type"] == "FR"
-    assert plan.pair["openPosition"] == "1.008839"
-    assert plan.pair["closePosition"] == "1.008838"
+    assert plan.pair["openPosition"] == "0.991239"
+    assert plan.pair["closePosition"] == "0.991240"
+    assert Decimal(plan.pair["openPosition"]) < Decimal(plan.pair["closePosition"])
 
 
-def test_standard_exchange_raw_symbols_stay_an_ff_card() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig())
+def test_explicit_ff_config_builds_an_ff_card_for_the_same_base() -> None:
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type="FF"))
     standard_pair = opportunity().model_copy(
         update={
             "buy_raw_symbol": "BTC-USDT-SWAP",
@@ -351,9 +370,66 @@ def test_standard_exchange_raw_symbols_stay_an_ff_card() -> None:
     plan = planner.plan(standard_pair)
 
     assert plan.can_submit is True
+    assert plan.futures_card_type == "FF"
+    assert plan.can_use_ff is True
     assert plan.pair is not None
     assert plan.pair["name"] == "BTC"
     assert plan.pair["type"] == "FF"
+    assert plan.pair["openPosition"] == "0.008000"
+    assert plan.pair["closePosition"] == "0.000000"
+
+
+@pytest.mark.parametrize(
+    "buy_symbol,sell_raw_symbol,expected_name",
+    [("BTCUSDT", "BTC", "BTC-BTC"), ("OPENAIUSDT", "io:OAI", "OPENAI-OAI")],
+)
+def test_explicit_ff_config_builds_fr_for_mismatched_price_multipliers(
+    buy_symbol: str, sell_raw_symbol: str, expected_name: str,
+) -> None:
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type="FF"))
+    scaled_pair = opportunity().model_copy(
+        update={
+            "symbol": buy_symbol,
+            "buy_exchange": "bitget",
+            "buy_raw_symbol": buy_symbol,
+            "buy_price_multiplier": 1,
+            "sell_exchange": "hyperliquid",
+            "sell_raw_symbol": sell_raw_symbol,
+            "sell_price_multiplier": 10,
+        }
+    )
+
+    plan = planner.plan(scaled_pair)
+
+    assert plan.can_submit is True
+    assert plan.futures_card_type == "FR"
+    assert plan.can_use_ff is False
+    assert plan.pair is not None
+    assert plan.pair["type"] == "FR"
+    assert plan.pair["name"] == expected_name
+    assert plan.pair["regressionValue"] == "10"
+    assert plan.pair["rateMultiply"] == "1"
+    assert plan.pair["openPosition"] == "9.920319"
+    assert plan.pair["closePosition"] == "10.000000"
+
+
+@pytest.mark.parametrize("card_type", ["FR", "FF"])
+def test_manual_thresholds_that_round_to_the_same_position_block_submission(
+    card_type: AstroFuturesCardType,
+) -> None:
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type=card_type))
+    opp = opportunity()
+    thresholds = AstroThresholdOverrides(open_spread_pct=0.5000001, close_spread_pct=0.5000000)
+
+    with pytest.raises(ValueError, match="阈值换算后相等或顺序错误") as exc_info:
+        planner.position_thresholds(opp, thresholds=thresholds)
+
+    plan = planner.plan(opp, allow_manual_override=True, thresholds=thresholds)
+
+    assert plan.can_submit is False
+    assert plan.pair is None
+    assert plan.sdk_payload is None
+    assert plan.blockers == [str(exc_info.value)]
 
 
 def test_closed_bitget_rtoken_opportunity_is_blocked() -> None:
@@ -388,7 +464,7 @@ def test_open_enabled_config_builds_open_enabled_pair() -> None:
 
 
 def test_close_position_is_adjusted_below_open_position_for_astro_submission() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig())
+    planner = AstroPairPlanner(AstroPlannerConfig(default_futures_card_type="FF"))
 
     plan = planner.plan(
         opportunity().model_copy(
@@ -409,7 +485,9 @@ def test_close_position_is_adjusted_below_open_position_for_astro_submission() -
 
 
 def test_close_position_adjustment_uses_configured_buffer() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig(default_close_position_buffer_pct=0.2))
+    planner = AstroPairPlanner(
+        AstroPlannerConfig(default_futures_card_type="FF", default_close_position_buffer_pct=0.2)
+    )
 
     plan = planner.plan(
         opportunity().model_copy(
@@ -427,7 +505,9 @@ def test_close_position_adjustment_uses_configured_buffer() -> None:
 
 
 def test_zero_close_position_buffer_still_preserves_strict_astro_order() -> None:
-    planner = AstroPairPlanner(AstroPlannerConfig(default_close_position_buffer_pct=0))
+    planner = AstroPairPlanner(
+        AstroPlannerConfig(default_futures_card_type="FF", default_close_position_buffer_pct=0)
+    )
 
     plan = planner.plan(
         opportunity().model_copy(
@@ -448,7 +528,7 @@ def test_zero_close_position_buffer_still_preserves_strict_astro_order() -> None
 
 def test_sub_precision_close_position_buffer_still_preserves_strict_order() -> None:
     planner = AstroPairPlanner(
-        AstroPlannerConfig(default_close_position_buffer_pct=0.00001)
+        AstroPlannerConfig(default_futures_card_type="FF", default_close_position_buffer_pct=0.00001)
     )
 
     plan = planner.plan(
@@ -467,7 +547,7 @@ def test_sub_precision_close_position_buffer_still_preserves_strict_order() -> N
     assert plan.pair["closePosition"] == "0.008799"
 
 
-def test_unfavorable_predicted_funding_raises_close_position() -> None:
+def test_unfavorable_predicted_funding_raises_close_spread() -> None:
     planner = AstroPairPlanner(AstroPlannerConfig())
 
     plan = planner.plan(
@@ -482,7 +562,7 @@ def test_unfavorable_predicted_funding_raises_close_position() -> None:
 
     assert plan.can_submit is True
     assert plan.pair is not None
-    assert plan.pair["closePosition"] == "0.000200"
+    assert plan.pair["closePosition"] == "0.999800"
     assert any(
         item.field == "closePosition" and "unfavorable predicted funding" in item.note
         for item in plan.assumptions
@@ -508,7 +588,7 @@ def test_same_next_cycle_rates_are_neutral_even_when_intervals_differ() -> None:
 
     assert plan.can_submit is True
     assert plan.pair is not None
-    assert plan.pair["closePosition"] == "0.000000"
+    assert plan.pair["closePosition"] == "1.000000"
     assert any(
         item.field == "closePosition"
         and "predicted funding is favorable or neutral" in item.note
@@ -542,7 +622,7 @@ def test_current_funding_is_used_when_predicted_funding_is_unavailable() -> None
 
     assert plan.can_submit is True
     assert plan.pair is not None
-    assert plan.pair["closePosition"] == "0.000400"
+    assert plan.pair["closePosition"] == "0.999600"
     assert any(
         item.field == "closePosition" and "current funding" in item.note
         for item in plan.assumptions

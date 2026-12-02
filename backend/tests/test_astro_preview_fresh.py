@@ -109,7 +109,8 @@ def test_astro_preview_fresh_books_replace_reference_prices_and_skew(entry):
     assert plan["can_submit"] is True
     assert plan["blockers"] == []
     assert plan["source_open_spread_pct"] == pytest.approx(200 * 3 / 203)
-    assert plan["pair"]["openPosition"] == "0.029557"
+    pair = plan["pair"]
+    assert (pair["type"], pair["name"], pair["openPosition"]) == ("FR", "JIO-JIO", "0.970874")
     assert plan["pair"]["bHlDex"] == "xyz"
     assert plan["quoted_at"] == opportunity.buy_timestamp.isoformat().replace("+00:00", "Z")
     assert app.state.market_validation.qualify_opportunity.await_args.kwargs["fresh"] is True
@@ -235,7 +236,8 @@ def test_astro_create_fresh_reaches_real_submit_with_reviewed_threshold(entry):
     assert response.status_code == 200
     assert response.json()["status"] == "created"
     external.add_pair.assert_awaited_once()
-    assert external.add_pair.await_args.args[0]["openPosition"] == "0.029557"
+    pair = external.add_pair.await_args.args[0]
+    assert (pair["type"], pair["name"], pair["openPosition"]) == ("FR", "JIO-JIO", "0.970874")
     calls = app.state.market_validation.qualify_opportunity.await_args_list
     assert len(calls) == 1
     assert all(call.kwargs["fresh"] is True for call in calls)

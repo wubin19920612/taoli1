@@ -23,6 +23,26 @@ class Client:
         self.added.append(pair)
 
 
+@pytest.mark.parametrize("name,left,right,expected", [
+    ("BTC-BTC", "BTC", "BTC", "same_asset"),
+    ("SOL", "SOL", "SOL", "same_asset"),
+    ("XAU-CL", "XAU", "CL", "custom_cross_asset"),
+])
+def test_audit_fr_uses_matched_market_symbols(name, left, right, expected):
+    store = SnapshotStore()
+    store.set_all_markets([
+        market(exchange, base + "USDT").model_copy(update={"symbol": base + "USDT", "base": base})
+        for exchange, base in [("bitget", left), ("bybit", right)]
+    ])
+    review = MarketValidationService(None, store)
+    card = {"name": name, "type": "FR", "buyEx": "bitget", "sellEx": "bybit"}
+    valid, invalid = review.audit_cards([card, dict(card, name="BTC-")])
+    assert valid["errors"] == []
+    assert valid["validation"].comparison_kind == expected
+    assert invalid["errors"] == ["卡片标的无法解析"]
+    assert invalid["markets"] == [] and invalid["validation"] is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("entry", ["manual", "alert", "preadd"])
 async def test_all_astro_entries_block_confirmed_wrong_asset_even_in_shadow(entry):

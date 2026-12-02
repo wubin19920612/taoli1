@@ -170,20 +170,23 @@ def instrument_app(
     )
 
 
-def test_instrument_astro_preview_uses_selected_live_market_direction() -> None:
+@pytest.mark.parametrize("preference,kind,opening", [
+    (None, "FR", "0.990099"), ("FF", "FF", "0.009950"), ("FR", "FR", "0.990099"),
+])
+def test_instrument_astro_preview_uses_selected_live_market_direction(preference, kind, opening) -> None:
     app = instrument_app()
 
     with TestClient(app) as client:
         _install_exact_books(app, snapshot_timestamp=True)
-        response = client.post("/api/astro/instrument/preview", json=route())
+        response = client.post("/api/astro/instrument/preview", json={**route(), "futures_card_type": preference})
 
     assert response.status_code == 200
     payload = response.json()
     assert payload["can_submit"] is True
-    assert payload["pair"]["type"] == "FF"
+    assert payload["pair"]["type"] == kind
     assert payload["pair"]["buyEx"] == "okx"
     assert payload["pair"]["sellEx"] == "binance"
-    assert payload["pair"]["openPosition"] == "0.009950"
+    assert payload["pair"]["openPosition"] == opening
     assert "系统当前处于 dry-run 模式" in payload["warnings"][0]
     assert not any("Dry-run only" in warning for warning in payload["warnings"])
 
@@ -407,7 +410,7 @@ def test_rh_lighter_manual_api_reaches_sdk_with_exact_paused_openai_card() -> No
     assert response.json()["status"] == "created"
     assert len(sdk_client.added) == 1
     assert sdk_client.added[0].items() >= {
-        "name": "OPENAI", "type": "FF", "buyEx": "bitget", "sellEx": "rh-lighter",
+        "name": "OPENAI-OPENAI", "type": "FR", "buyEx": "bitget", "sellEx": "rh-lighter",
         "status": False, "disableOpen": True, "maxTradeUSDT": "3000", "leverage": "5",
         "minNotional": "20", "maxNotional": "30",
     }.items()
@@ -447,8 +450,8 @@ def test_instrument_astro_preview_allows_selected_negative_spread_direction() ->
     assert payload["can_submit"] is True
     assert payload["pair"]["buyEx"] == "binance"
     assert payload["pair"]["sellEx"] == "okx"
-    assert payload["pair"]["openPosition"] == "-0.029851"
-    assert payload["pair"]["closePosition"] == "-0.030851"
+    assert payload["pair"]["openPosition"] == "1.030303"
+    assert payload["pair"]["closePosition"] == "1.031334"
     assert any("Open spread must be positive" in warning for warning in payload["warnings"])
 
 

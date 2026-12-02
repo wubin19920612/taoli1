@@ -1,6 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -231,28 +231,28 @@ class FakeAstroAlertService:
         self.card_settings: AstroCardSettings | None = None
         self.calls: list[str] = []
 
-    async def handle_alert(self, opportunity: Opportunity) -> AstroAlertActionResult:
+    async def handle_alert(self, opportunity: Opportunity, *, card_settings_override=None) -> AstroAlertActionResult:
         self.calls.append(opportunity.id)
         return AstroAlertActionResult(
             enabled=True,
             status="created",
             action="add",
-            message="已创建暂停卡片 BTC FF binance->okx，禁开=true",
-            pair_name="BTC",
-            pair_type="FF",
+            message="已创建暂停卡片 BTC-BTC FR binance->okx，禁开=true",
+            pair_name="BTC-BTC",
+            pair_type="FR",
         )
 
 
 class ExistingAstroAlertService(FakeAstroAlertService):
-    async def handle_alert(self, opportunity: Opportunity) -> AstroAlertActionResult:
+    async def handle_alert(self, opportunity: Opportunity, *, card_settings_override=None) -> AstroAlertActionResult:
         self.calls.append(opportunity.id)
         return AstroAlertActionResult(
             enabled=True,
             status="skipped",
             action="existing",
-            message="已跳过，Astro 已存在卡片 BTC FF binance->okx",
-            pair_name="BTC",
-            pair_type="FF",
+            message="已跳过，Astro 已存在卡片 BTC-BTC FR binance->okx",
+            pair_name="BTC-BTC",
+            pair_type="FR",
         )
 
 
@@ -273,12 +273,12 @@ class FakeOrderBookValidator:
 
 
 class FailingAstroAlertService:
-    async def handle_alert(self, opportunity: Opportunity) -> AstroAlertActionResult:
+    async def handle_alert(self, opportunity: Opportunity, *, card_settings_override=None) -> AstroAlertActionResult:
         raise RuntimeError("unexpected astro failure")
 
 
 class BlankExceptionAstroAlertService:
-    async def handle_alert(self, opportunity: Opportunity) -> AstroAlertActionResult:
+    async def handle_alert(self, opportunity: Opportunity, *, card_settings_override=None) -> AstroAlertActionResult:
         raise TimeoutError()
 
 
@@ -361,7 +361,11 @@ async def test_alert_loop_appends_astro_result_and_trade_status_to_feishu_and_ev
     alert_engine = FakeAlertEngine(AlertMatch(rule, opp, []))
     app.state.alert_engine = alert_engine
     app.state.feishu_notifier = feishu
-    app.state.astro_alert_service = FakeAstroAlertService()
+    astro = FakeAstroAlertService()
+    snapshot = AstroCardSettings(futures_card_type="FR", leverage=3)
+    astro.card_settings = snapshot
+    astro.handle_alert = AsyncMock(wraps=astro.handle_alert)
+    app.state.astro_alert_service = astro
     app.state.trade_availability_service = object()
 
     async def report(*args, **kwargs):
@@ -374,12 +378,13 @@ async def test_alert_loop_appends_astro_result_and_trade_status_to_feishu_and_ev
 
     await asyncio.wait_for(_run_alert_loop(app, 60, stop_event), timeout=2)
 
-    assert "Astro: 已创建暂停卡片 BTC FF binance->okx，禁开=true" in event_repo.events[0].message
+    assert astro.handle_alert.await_args.kwargs["card_settings_override"] is snapshot
+    assert "Astro: 已创建暂停卡片 BTC-BTC FR binance->okx，禁开=true" in event_repo.events[0].message
     assert "【交易与充提状态】" in event_repo.events[0].message
     assert "开仓路径：不可用" in event_repo.events[0].message
     assert event_repo.events[0].message.startswith("【需评估】BTCUSDT FF binance→okx")
     assert feishu.sent_texts[0] is not None
-    assert "Astro: 已创建暂停卡片 BTC FF binance->okx，禁开=true" in feishu.sent_texts[0]
+    assert "Astro: 已创建暂停卡片 BTC-BTC FR binance->okx，禁开=true" in feishu.sent_texts[0]
     assert "【交易与充提状态】" in feishu.sent_texts[0]
     assert alert_engine.delivery_statuses == ["sent"]
 
@@ -517,6 +522,57 @@ async def test_alert_loop_refreshes_astro_card_settings_before_auto_create() -> 
 
     assert service.card_settings is not None
     assert service.card_settings.max_trade_usdt == 77
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("big", [False, True])
+async def test_card_settings_snapshot_survives_concurrent_change_during_orderbook(monkeypatch, big):
+    from app.main import _astro_plan_validation_failure
+
+    stop = asyncio.Event()
+    checking_depth = asyncio.Event()
+    settings_changed = asyncio.Event()
+    app = FastAPI()
+    app.state.alert_delivery_store = AsyncMock(spec=AlertDeliveryStore)
+    rule = AlertRule(id="regular", name="FF", types=["FF"], min_open_spread_pct=50 if big else 0.5,
+                     consecutive_hits=1)
+    opp = opportunity().model_copy(update={"open_spread_pct": 4.2, "fee_adjusted_open_pct": 4.0})
+    app.state.snapshot_store = SnapshotStore()
+    app.state.snapshot_store.set_opportunities([opp])
+    app.state.alert_rule_repo = FakeRuleRepo([rule])
+    app.state.alert_event_repo = FakeEventRepo(stop)
+    app.state.alert_engine = AlertEngine()
+    app.state.feishu_notifier = FakeFeishuNotifier()
+    app.state.settings_repo = FakeSettingsRepo(
+        AstroCardSettings(futures_card_type="FF", open_enabled=True),
+        risk_settings=RiskSettings(big_spread_alert_enabled=big, big_spread_alert_hits=1,
+                                   big_spread_alert_pct=3, big_spread_alert_auto_create=True),
+    )
+    service = app.state.astro_alert_service = FakeAstroAlertService()
+    submit = AsyncMock(wraps=service.handle_alert)
+    setattr(service, "handle_big_spread_alert" if big else "handle_alert", submit)
+    plan = Mock(wraps=_astro_plan_validation_failure)
+    monkeypatch.setattr("app.main._astro_plan_validation_failure", plan)
+
+    async def validate_depth(app, opportunity, risk_settings, card_settings):
+        checking_depth.set()
+        await settings_changed.wait()
+
+    depth = AsyncMock(side_effect=validate_depth)
+    monkeypatch.setattr("app.main._order_book_validation_failure", depth)
+
+    async def edit_settings():
+        await checking_depth.wait()
+        service.card_settings = service.card_settings.model_copy(update={"futures_card_type": "FR"})
+        settings_changed.set()
+
+    await asyncio.wait_for(asyncio.gather(_run_alert_loop(app, 60, stop), edit_settings()), timeout=2)
+    submit.assert_awaited_once()
+    snapshot = submit.await_args.kwargs["card_settings_override"]
+    assert snapshot.futures_card_type == "FF" and snapshot.open_enabled is (not big)
+    assert plan.call_count == 2
+    assert all(call.args[1] is snapshot for call in plan.call_args_list)
+    assert depth.await_args.args[3] is snapshot
 
 
 @pytest.mark.asyncio
@@ -1180,9 +1236,10 @@ async def test_big_spread_skips_astro_create_when_muted_or_collapsed_during_slow
     astro_calls: list[str] = []
 
     class BigSpreadAstroStub(FakeAstroAlertService):
-        async def handle_big_spread_alert(self, item: Opportunity) -> AstroAlertActionResult:
+        async def handle_big_spread_alert(self, item: Opportunity, *, card_settings_override=None) -> AstroAlertActionResult:
             astro_calls.append(item.id)
-            return await self.handle_alert(item)
+            assert card_settings_override.open_enabled is False
+            return await self.handle_alert(item, card_settings_override=card_settings_override)
 
     class SlowMutingOrderBookValidator:
         async def validate(self, *args, **kwargs) -> DepthValidationResult:

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -163,6 +163,69 @@ describe("DashboardPage", () => {
     expect(screen.queryByText("链路状态加载中")).toBeNull();
   });
 
+  it("submits the previewed futures type and resets paused-card consent when the type changes", async () => {
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    const cards: Array<{ futures_card_type?: string; confirm_paused_ff_override?: boolean }> = [];
+    const previews: Array<string | undefined> = [];
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/astro/preview/opp-1")) {
+        const requested = new URL(url, "http://localhost").searchParams.get("futures_card_type") ?? undefined;
+        previews.push(requested);
+        if (requested === "FF" && previews.length === 2) throw new Error("FF 预览暂时失败");
+        const type = requested ?? "FR";
+        return Response.json({
+          can_submit: true, source_open_spread_pct: 0.8, warnings: [], blockers: [], assumptions: [],
+          futures_card_type: type, can_use_ff: true, card_variant: "non_gc",
+          pair: { maxTradeUSDT: 10, leverage: 1, minNotional: 10, maxNotional: 10,
+            name: type === "FR" ? "BTC-BTC" : "BTC", type, regressionValue: type === "FR" ? "1" : null,
+            openPosition: type === "FR" ? "0.000974821" : "0.0255", closePosition: type === "FR" ? "0.001" : "0",
+            rateMultiply: type === "FR" ? "k" : null }
+        });
+      }
+      if (url.includes("/astro/opportunities/opp-1/card")) {
+        const card = JSON.parse(String(init?.body));
+        cards.push(card);
+        return Response.json(card.confirm_paused_ff_override
+          ? { status: "created", action: "add", message: "已创建暂停卡片" }
+          : { status: "skipped", action: "confirm_paused_ff_override", message: "同路线旧卡 BTC binance → okx 已暂停且空仓" });
+      }
+      if (url.includes("/opportunities")) return Response.json([baseOpportunity]);
+      return fallback(input, init);
+    });
+    render(<DashboardPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Astro BTCUSDT" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    const consent = { name: /确认在同路线/ };
+    expect((await dialog.findByRole("radio", { name: "FR（推荐）" }) as HTMLInputElement).checked).toBe(true);
+    expect(dialog.getByText("0.000974821（≈ +2.55%）")).toBeTruthy();
+    expect(dialog.getByText("0.001（≈ +0.00%）")).toBeTruthy();
+    expect(dialog.getByText(/FR 满足 开仓比率 < 平仓比率/)).toBeTruthy();
+    await userEvent.click(dialog.getByRole("button", { name: "创建卡片" }));
+    await userEvent.click(await dialog.findByRole("checkbox", consent));
+    await userEvent.click(dialog.getByRole("radio", { name: "FF" }));
+    await dialog.findByText(/FF 预览暂时失败/);
+    expect(dialog.getByRole<HTMLInputElement>("radio", { name: "FR（推荐）" }).disabled).toBe(false);
+    expect(dialog.getByRole<HTMLInputElement>("radio", { name: "FF" }).checked).toBe(true);
+    expect(dialog.getByRole<HTMLButtonElement>("button", { name: "创建卡片" }).disabled).toBe(true);
+    await userEvent.click(dialog.getByRole("button", { name: "重试预览" }));
+    await dialog.findByText("0.0255");
+    expect(previews).toEqual([undefined, "FF", "FF"]);
+    expect(dialog.queryByRole("checkbox", consent)).toBeNull();
+    expect(dialog.queryByText("回归参考值")).toBeNull();
+    await userEvent.click(dialog.getByRole("button", { name: "创建卡片" }));
+    const checkbox = await dialog.findByRole("checkbox", consent) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    expect((dialog.getByRole("button", { name: "确认创建" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(dialog.getByText(/同路线旧卡 BTC binance/)).toBeTruthy();
+    await userEvent.click(checkbox);
+    await userEvent.click(dialog.getByRole("button", { name: "确认创建" }));
+    await dialog.findByText("已创建暂停卡片");
+    expect(cards.map(card => [card.futures_card_type, card.confirm_paused_ff_override])).toEqual([
+      ["FR", undefined], ["FF", undefined], ["FF", true]
+    ]);
+  }, 20000);
+
   it("keeps Astro sizing through pending Astro then live then Astro previews", async () => {
     const fallback = vi.mocked(fetch).getMockImplementation()!;
     const originalPlan = { opportunity_id: "opp-1", symbol: "BTCUSDT", source_open_spread_pct: 0.8, can_submit: true,
@@ -235,6 +298,7 @@ describe("DashboardPage", () => {
     await waitFor(() => expect((screen.getByLabelText("最大持仓 (USD)") as HTMLInputElement).value).toBe("150"));
     expect(screen.queryByLabelText("创建后允许开仓")).toBeNull();
     expect(screen.queryByText("建卡路线")).toBeNull();
+    expect(screen.queryByRole("radio", { name: "FR（推荐）" })).toBeNull();
     expect(screen.getByText(/STOPPED、禁止开仓/)).not.toBeNull();
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("target=arb_paper"))).toBe(true);
     await userEvent.click(screen.getByRole("radio", {name: "Astro"}));
@@ -249,6 +313,7 @@ describe("DashboardPage", () => {
     const createCalls = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/astro/opportunities/opp-1/card"));
     expect(JSON.parse(String(createCalls[0][1]?.body)).target).toBe("arb_live");
     expect(JSON.parse(String(createCalls[0][1]?.body)).open_enabled).toBe(false);
+    expect(JSON.parse(String(createCalls[0][1]?.body)).futures_card_type).toBeUndefined();
   }, 20000);
 
   it("arb-mvp unconfigured targets are disabled", async () => {
@@ -1001,10 +1066,8 @@ describe("DashboardPage", () => {
     const positionInput = await screen.findByLabelText("单笔金额 USDT");
     expect((positionInput as HTMLInputElement).value).toBe("25");
     await userEvent.click(screen.getByText("技术细节"));
-    expect(screen.getByText("Generated openPosition")).toBeTruthy();
-    expect(screen.getByText("0.007800")).toBeTruthy();
-    expect(screen.getByText("Generated closePosition")).toBeTruthy();
-    expect(screen.getByText("0.000000")).toBeTruthy();
+    expect(screen.getByText("Generated openPosition").closest("th")?.nextElementSibling?.textContent).toBe("0.007800");
+    expect(screen.getByText("Generated closePosition").closest("th")?.nextElementSibling?.textContent).toBe("0.000000");
 
     await userEvent.clear(positionInput);
     await userEvent.type(positionInput, "80");

@@ -1,7 +1,9 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Protocol
 
 import httpx
@@ -12,7 +14,8 @@ from app.models.opportunity import Opportunity
 from app.models.settings import AstroCardSettings, RiskSettings
 from app.services.astro_card_attempts import AstroCardAttemptRepository, route_key
 from app.services.astro_client import AstroClientError
-from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig
+from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _future_pair_bases
+from app.services.astro_thresholds import astro_pair_bases, canonical_pair_lock_key, parse_finite_decimal
 from app.services.data_filters import symbol_is_excluded
 from app.services.gate_crossex_hyperliquid import GateCrossExHyperliquidCatalog
 from app.services.market_labels import astro_pair_route_variants
@@ -46,8 +49,10 @@ class AstroPairClient(Protocol):
 
 
 def _same_route(existing: dict, planned: dict) -> bool:
-    if not _same_exchange_route(existing, planned):
-        return False
+    return _same_exchange_route(existing, planned) and _same_hl_markets(existing, planned)
+
+
+def _same_hl_markets(existing: dict, planned: dict) -> bool:
     for exchange_key, dex_key, effective_key in (
         ("buyEx", "aHlDex", "aEffectiveHlDex"),
         ("sellEx", "bHlDex", "bEffectiveHlDex"),
@@ -66,6 +71,75 @@ def _same_exchange_route(existing: dict, planned: dict) -> bool:
         and existing.get("type") == planned.get("type")
         and existing.get("buyEx") == planned.get("buyEx")
         and existing.get("sellEx") == planned.get("sellEx")
+    )
+
+
+def _is_futures_pair(pair: dict) -> bool:
+    return str(pair.get("type") or "").strip().upper() in {"FF", "FR"}
+
+
+def _canonical_pair_bases(pair: dict) -> tuple[str, str] | None:
+    bases = astro_pair_bases(pair)
+    return (bases[0].upper(), bases[1].upper()) if bases else None
+
+
+_EquivalentBases = frozenset[tuple[str, str]]
+
+
+def _same_futures_bases(existing: dict, planned: dict, equivalent_bases: _EquivalentBases = frozenset()) -> bool:
+    if not (_is_futures_pair(existing) and _is_futures_pair(planned)):
+        return False
+    bases = _canonical_pair_bases(planned)
+    existing_bases = _canonical_pair_bases(existing)
+    return bases is not None and (
+        bases == existing_bases or (bases in equivalent_bases and existing_bases in equivalent_bases)
+    )
+
+
+def _same_logical_pair_identity(existing: dict, planned: dict, equivalent_bases: _EquivalentBases = frozenset()) -> bool:
+    return existing.get("name") == planned.get("name") or _same_futures_bases(existing, planned, equivalent_bases)
+
+
+def _same_logical_exchange_route(existing: dict, planned: dict, equivalent_bases: _EquivalentBases = frozenset()) -> bool:
+    return _same_exchange_route(existing, planned) or (
+        _same_futures_bases(existing, planned, equivalent_bases)
+        and existing.get("buyEx") == planned.get("buyEx")
+        and existing.get("sellEx") == planned.get("sellEx")
+    )
+
+
+def _same_logical_route(existing: dict, planned: dict, equivalent_bases: _EquivalentBases = frozenset()) -> bool:
+    return _same_logical_exchange_route(existing, planned, equivalent_bases) and _same_hl_markets(existing, planned)
+
+
+def _same_type_logical_route(existing: dict, planned: dict, equivalent_bases: _EquivalentBases = frozenset()) -> bool:
+    return (
+        str(existing.get("type") or "").strip().upper() == str(planned.get("type") or "").strip().upper()
+        and _same_logical_route(existing, planned, equivalent_bases)
+    )
+
+
+def _attempt_routes(planned: dict, canonical_base: str, raw_bases: tuple[str, str] | None):
+    yield planned
+    if not _is_futures_pair(planned):
+        return
+    if raw_bases is None:
+        # Without a same-asset mapping, retain only the original equal-name counterpart.
+        raw_bases = _canonical_pair_bases(planned)
+        if raw_bases is None or raw_bases[0] != raw_bases[1]:
+            return
+        canonical_base = raw_bases[0]
+    if planned["type"] == "FR":
+        yield dict(planned, name=canonical_base, type="FF")
+    else:
+        yield dict(planned, name="-".join(raw_bases), type="FR")
+
+
+def _is_verified_paused_empty(card: dict) -> bool:
+    return (
+        card.get("status") is False and card.get("disableOpen") is True
+        and all(parse_finite_decimal(card.get(field)) == Decimal("0")
+                for field in ("aExPosition", "bExPosition"))
     )
 
 
@@ -125,7 +199,7 @@ def _existing_open_state(pairs: list[dict]) -> str:
     return next(iter(states)) if len(states) == 1 else "未知"
 
 
-def _settings_with_create_overrides(
+def settings_with_create_overrides(
     settings: AstroCardSettings,
     card_request: AstroCardCreateRequest | None,
 ) -> AstroCardSettings:
@@ -134,6 +208,7 @@ def _settings_with_create_overrides(
     updates = {
         key: value
         for key, value in {
+            "futures_card_type": card_request.futures_card_type,
             "max_trade_usdt": card_request.max_trade_usdt,
             "leverage": card_request.leverage,
             "min_notional": card_request.min_notional,
@@ -146,6 +221,9 @@ def _settings_with_create_overrides(
     if not updates:
         return settings
     return settings.model_copy(update=updates)
+
+
+_settings_with_create_overrides = settings_with_create_overrides
 
 
 class AstroAlertService:
@@ -177,26 +255,31 @@ class AstroAlertService:
         # lifetime so waiting callers always share the same lock.
         self._pair_locks: dict[str, asyncio.Lock] = {}
 
-    async def handle_alert(self, opportunity: Opportunity) -> AstroAlertActionResult:
+    async def handle_alert(
+        self, opportunity: Opportunity, *, card_settings_override: AstroCardSettings | None = None,
+    ) -> AstroAlertActionResult:
         return await self._handle(
             opportunity,
             enabled=self.alert_auto_create_enabled,
             disabled_message="自动创建卡片未开启",
+            card_settings_override=card_settings_override,
         )
 
-    async def handle_big_spread_alert(self, opportunity: Opportunity) -> AstroAlertActionResult:
+    async def handle_big_spread_alert(
+        self, opportunity: Opportunity, *, card_settings_override: AstroCardSettings | None = None,
+    ) -> AstroAlertActionResult:
         return await self._handle(
             opportunity,
             enabled=self.alert_auto_create_enabled,
             disabled_message="自动创建卡片未开启",
-            card_settings_override=self.card_settings.model_copy(update={"open_enabled": False}),
+            card_settings_override=(card_settings_override or self.card_settings).model_copy(update={"open_enabled": False}),
             source="alert",
             describe_existing=True,
         )
 
 
     def pair_lock(self, pair_name: str) -> asyncio.Lock:
-        return self._pair_locks.setdefault(pair_name, asyncio.Lock())
+        return self._pair_locks.setdefault(canonical_pair_lock_key(pair_name), asyncio.Lock())
 
     async def handle_manual_create(
         self,
@@ -360,7 +443,7 @@ class AstroAlertService:
             if card_settings_override is not None
             else self.card_settings
         )
-        effective_card_settings = _settings_with_create_overrides(base_card_settings, card_request)
+        effective_card_settings = settings_with_create_overrides(base_card_settings, card_request)
         planner = self.planner or AstroPairPlanner(
             AstroPlannerConfig.from_card_settings(effective_card_settings)
         )
@@ -415,7 +498,16 @@ class AstroAlertService:
         pair_name = str(pair.get("name", ""))
         pair_type = str(pair.get("type", ""))
 
-        async with self.pair_lock(pair_name):
+        canonical_base = _base_name(opportunity.symbol)
+        raw_bases = _future_pair_bases(opportunity) if opportunity.comparison_kind != "custom_cross_asset" else None
+        equivalent_bases = frozenset({raw_bases, (canonical_base, canonical_base)}) if raw_bases else frozenset()
+        lock_keys = {canonical_pair_lock_key(pair_name)}
+        if raw_bases:
+            lock_keys.update((canonical_pair_lock_key(canonical_base), canonical_pair_lock_key("-".join(raw_bases))))
+
+        async with AsyncExitStack() as locks:
+            for key in sorted(lock_keys):
+                await locks.enter_async_context(self.pair_lock(key))
             if self.attempts is None:
                 return AstroAlertActionResult(
                     enabled=True, status="failed", action="add",
@@ -455,32 +547,33 @@ class AstroAlertService:
                     )
                 )
 
-            same_name_pairs = [item for item in existing_pairs if item.get("name") == pair_name]
+            related_pairs = [item for item in existing_pairs if _same_logical_pair_identity(item, pair, equivalent_bases)]
             attempt_messages: list[str] = []
             blocked_attempt: dict | None = None
             try:
                 for planned in pair_variants:
-                    attempt = await self.attempts.get(route_key(planned))
-                    if not attempt or attempt["state"] not in {"pending", "unknown"}:
-                        continue
-                    if any(_same_route(existing, planned) for existing in same_name_pairs):
-                        await self.attempts.mark(route_key(planned), "reconciled", "远端已看到该路线")
-                        continue
-                    if manual_override:
-                        manual_warnings.append("上次提交结果未知，可能产生重复卡")
-                        continue
-                    # Only unknown expires after 24h. Pending may represent an
-                    # interrupted process and must never expire automatically.
-                    if attempt["state"] == "unknown" and (
-                        datetime.now(UTC) - datetime.fromisoformat(attempt["updated_at"])
-                        > timedelta(hours=24)
-                    ):
-                        attempt_messages.append(
-                            f"{_route(planned)} 上次提交结果未知（{attempt['updated_at']}），"
-                            "已超过 24 小时，按过期规则重新创建"
-                        )
-                        continue
-                    blocked_attempt = attempt
+                    for attempt_route in _attempt_routes(planned, canonical_base, raw_bases):
+                        attempt = await self.attempts.get(route_key(attempt_route))
+                        if not attempt or attempt["state"] not in {"pending", "unknown"}:
+                            continue
+                        if any(_same_route(existing, attempt_route) for existing in related_pairs):
+                            await self.attempts.mark(route_key(attempt_route), "reconciled", "远端已看到该路线")
+                            continue
+                        if manual_override and attempt_route is planned:
+                            manual_warnings.append("上次提交结果未知，可能产生重复卡")
+                            continue
+                        # Only unknown expires after 24h. Pending may represent an
+                        # interrupted process and must never expire automatically.
+                        if attempt["state"] == "unknown" and (
+                            datetime.now(UTC) - datetime.fromisoformat(attempt["updated_at"])
+                            > timedelta(hours=24)
+                        ):
+                            attempt_messages.append(
+                                f"{_route(planned)} 上次提交结果未知（{attempt['updated_at']}），"
+                                "已超过 24 小时，按过期规则重新创建"
+                            )
+                            continue
+                        blocked_attempt = attempt
                 # Reconcile every visible sibling before returning a retry barrier.
                 if blocked_attempt is not None:
                     return with_manual_warnings(AstroAlertActionResult(
@@ -507,9 +600,9 @@ class AstroAlertService:
                     legacy_aster_variants.append(legacy)
             hl_market_conflicts = [
                 existing
-                for existing in same_name_pairs
+                for existing in related_pairs
                 if any(
-                    _same_exchange_route(existing, planned) and not _same_route(existing, planned)
+                    _same_logical_exchange_route(existing, planned, equivalent_bases) and not _same_hl_markets(existing, planned)
                     for planned in pair_variants + legacy_aster_variants
                 )
             ]
@@ -528,8 +621,8 @@ class AstroAlertService:
                 )
             conflicting_pairs = [
                 existing
-                for existing in same_name_pairs
-                if not any(_same_route(existing, planned)
+                for existing in related_pairs
+                if not any(_same_logical_route(existing, planned, equivalent_bases)
                            for planned in all_pair_variants + legacy_aster_variants)
             ]
             if (
@@ -554,23 +647,50 @@ class AstroAlertService:
                     f"{_routes(conflicting_pairs)}；本次为人工建卡，仅作风险提示，未拦截创建"
                 )
 
-            existing_variants = [
-                planned
-                for planned in pair_variants
-                if any(_same_route(existing, planned) for existing in same_name_pairs)
-            ]
-            missing_variants = [
-                planned
-                for planned in pair_variants
-                if not any(_same_route(existing, planned) for existing in same_name_pairs)
-            ]
+            existing_variants = []
+            missing_variants = []
+            replacement_cards = []
+            occupied_cards = []
+            for planned in pair_variants:
+                exact_matches = [card for card in related_pairs if _same_type_logical_route(card, planned, equivalent_bases)]
+                if exact_matches:
+                    existing_variants.extend(exact_matches)
+                    continue
+                # Same-type logical matches already took the branch above.
+                cross_type_matches = [card for card in related_pairs if _same_logical_route(card, planned, equivalent_bases)]
+                if cross_type_matches and not manual_override:
+                    occupied_cards.extend(cross_type_matches)
+                    existing_variants.extend(cross_type_matches)
+                    continue
+                replacement_cards.extend(cross_type_matches)
+                missing_variants.append(planned)
+
+            if replacement_cards:
+                old_routes = "、".join(f"{c['name']}（{c['type']}）{_route(c)}" for c in replacement_cards)
+                if not all(_is_verified_paused_empty(card) for card in replacement_cards):
+                    return with_manual_warnings(AstroAlertActionResult(
+                        enabled=True, status="skipped", action="conflict", pair_name=pair_name, pair_type=pair_type,
+                        message=f"同路线旧卡 {old_routes} 中存在活跃、持仓或状态未明的卡片，请先在 Astro 处理旧卡后再新建",
+                    ))
+                if not (card_request and card_request.confirm_paused_ff_override):
+                    return with_manual_warnings(AstroAlertActionResult(
+                        enabled=True, status="skipped", action="confirm_paused_ff_override",
+                        pair_name=pair_name, pair_type=pair_type,
+                        message=f"同路线旧卡 {old_routes} 已暂停且空仓，请勾选确认替代后创建暂停禁开的新卡",
+                    ))
+                pair_enabled = False
+                missing_variants = [_with_card_enabled(planned, False) for planned in missing_variants]
+                manual_warnings.append(f"新卡已强制暂停禁开，启用前请先在 Astro 核查并删除旧卡 {old_routes}，以防双倍敞口")
+
             existing_summary = None
             if describe_existing and existing_variants:
-                remote_pairs = [
-                    existing for existing in same_name_pairs
-                    if any(_same_route(existing, planned) for planned in pair_variants)
-                ]
-                existing_summary = f"已有卡片 {pair_name}，当前开仓：{_existing_open_state(remote_pairs)}"
+                remote_cards = [card for card in related_pairs
+                                if any(_same_logical_route(card, planned, equivalent_bases) for planned in pair_variants)]
+                names = "、".join(dict.fromkeys(f"{c['name']}（{c['type']}）" for c in remote_cards))
+                existing_summary = f"已有卡片 {names}，当前开仓：{_existing_open_state(remote_cards)}"
+            elif occupied_cards:
+                names = "、".join(f"{c['type']} 卡片 {c['name']} {_route(c)}" for c in occupied_cards)
+                existing_summary = f"已跳过，Astro 已存在同路线 {names}（未重复创建 {pair_type} 卡片）"
             if not missing_variants:
                 existing_message = existing_summary or (
                     f"已跳过，Astro 已存在卡片 {pair_name} {pair_type} "

@@ -30,6 +30,9 @@ class AstroPreaddSettings(BaseModel):
 
 class AstroPreaddLegSnapshot(BaseModel):
     exchange: str
+    raw_symbol: str | None = None
+    dex: str | None = None
+    price_multiplier: float = 1.0
     premium_index_pct: float | None = None
     funding_rate_pct: float | None = None
     funding_interval_hours: int | None = None

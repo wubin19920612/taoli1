@@ -100,6 +100,40 @@ async def test_ratio_matches_floating_panel(alias_multiplier):
     assert (card.funding_interval_h_a, card.funding_interval_h_b) == (8, 4)
 
 
+@pytest.mark.parametrize("unit,scale", [("K", 0.01), ("1/K", 10_000)])
+async def test_single_name_fr_scales_live_spreads_and_thresholds(unit, scale):
+    pair = dict(RATIO, name="SOL", rateMultiply=unit,
+                openPosition=0.98 * scale, closePosition=1.02 * scale)
+    rows = [market("bitget", 199, 201, base="SOL"),
+            market("okx", 199 / scale, 201 / scale, base="SOL")]
+    (card,) = (await summary(request_for(rows), [pair])).cards
+    assert (card.symbol_a, card.symbol_b, card.metric_error) == ("SOLUSDT", "SOLUSDT", "")
+    assert (card.open_spread_now, card.close_spread_now) == pytest.approx((-1, 1))
+    assert (card.open_condition, card.close_condition) == pytest.approx((4 / 1.98, -4 / 2.02))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("rateMultiply", "bogus"), ("rateMultiply", 0), ("regressionValue", -1),
+    ("regressionValue", "Infinity"), ("regressionValue", "invalid"),
+])
+async def test_invalid_ratio_configuration_has_no_spreads_or_conditions(field, value):
+    rows = [market("bitget", 199, 201), market("okx", 19.9, 20.1)]
+    (card,) = (await summary(request_for(rows), [dict(RATIO, **{field: value})])).cards
+    assert card.metric_error == "卡片数据格式异常"
+    assert card.open_spread_now is card.close_spread_now is None
+    assert card.open_condition is card.close_condition is None
+
+
+@pytest.mark.parametrize("ref", [None, ""])
+async def test_empty_ratio_reference_displays_as_one(ref):
+    pair = dict(RATIO, regressionValue=ref, rateMultiply="K", openPosition="0.001", closePosition="Infinity")
+    rows = [market("bitget", 199, 201), market("okx", 199000, 201000)]
+    (card,) = (await summary(request_for(rows), [pair])).cards
+    assert card.metric_error == ""
+    assert card.open_condition == 0 and card.close_condition is None
+    assert card.open_spread_now == pytest.approx(-1)
+
+
 async def test_ff_order_gaps_stale_and_incomplete_positions():
     rows = [market("binance", 99, 100, base="OPENAI"), market("gate", 101, 102, base="OPENAI")]
     pairs = [
@@ -223,7 +257,7 @@ async def test_staleness_uses_older_leg_and_astro_cache_and_frontend_errors():
     assert not (await summary(request_for(rows), [FF])).stale
     assert (await summary(request_for([], age=31), [])).stale
     (invalid,) = (
-        await summary(request_for([]), [dict(RATIO, name="bad", openPosition="Infinity")])
+        await summary(request_for([]), [dict(RATIO, name="SOL-", openPosition="Infinity")])
     ).cards
     assert invalid.metric_error == "无法从卡片名称识别两腿标的" and invalid.open_condition is None
 

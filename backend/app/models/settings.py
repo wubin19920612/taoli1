@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.models.account_position import AccountPositionIdentity
-from app.models.astro import AstroCardVariant
+from app.models.astro import AstroCardVariant, AstroFuturesCardType
 from app.models.market import MarketType
 
 DEFAULT_HIDDEN_RISK_LABELS = [
@@ -293,6 +293,7 @@ class AlertMessageTemplateSettings(BaseModel):
 
 
 class AstroCardSettings(BaseModel):
+    futures_card_type: AstroFuturesCardType = "FR"
     max_trade_usdt: float = Field(default=10, gt=0)
     leverage: int = Field(default=1, ge=1)
     min_notional: float = Field(default=10, ge=0)

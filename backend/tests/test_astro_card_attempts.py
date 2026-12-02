@@ -106,7 +106,7 @@ async def test_different_names_make_progress_while_other_add_waits(repository):
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def pause(planned):
-        if planned["name"] == "BTC":
+        if planned["name"] == "BTC-BTC":
             entered.set()
             await release.wait()
 

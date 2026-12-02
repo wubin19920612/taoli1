@@ -36,6 +36,7 @@ import {
 import type {
   AdlRiskLevel,
   AstroCardVariant,
+  AstroFuturesCardType,
   AstroPreaddCandidate,
   AstroPreaddLegSnapshot,
   AstroPreaddPreview,
@@ -181,6 +182,24 @@ function compactMoney(value: number | null | undefined): string {
     return `${(value / 1_000).toFixed(1)}K`;
   }
   return value.toFixed(0);
+}
+
+type PreaddRouteLeg = AstroPreaddLegSnapshot & { raw_symbol?: string | null; price_multiplier?: number };
+
+function preaddBase(symbol: string) {
+  return symbol.trim().toUpperCase()
+    .replace(/^[^:]*:/, "")
+    .replace(/(?:[-_/](?:SWAP|PERP)|_UMCBL)$/, "")
+    .replace(/[-_/]/g, "")
+    .replace(/^(.+?)(?:USDT|USDC|USD)$/, "$1");
+}
+
+function preaddRequiresFr(symbol: string, buy: PreaddRouteLeg, sell: PreaddRouteLeg) {
+  const buyBase = preaddBase(buy.raw_symbol ?? "") || preaddBase(symbol);
+  const sellBase = preaddBase(sell.raw_symbol ?? "") || preaddBase(symbol);
+  const buyMultiplier = buy.price_multiplier ?? 1;
+  const sellMultiplier = sell.price_multiplier ?? 1;
+  return buyBase !== sellBase || buyMultiplier !== sellMultiplier || !Number.isFinite(buyMultiplier) || buyMultiplier <= 0;
 }
 
 function preaddLegCell(snapshot: AstroPreaddLegSnapshot, side: "buy" | "sell") {
@@ -437,6 +456,7 @@ export function FundingArbitragePage() {
   const [error, setError] = useState("");
   const [preaddSettings, setPreaddSettings] = useState(defaultPreaddSettings);
   const [preaddCardVariant, setPreaddCardVariant] = useState<AstroCardVariant>("both");
+  const [futuresCardType, setFuturesCardType] = useState<AstroFuturesCardType>("FR");
   const [preaddExchanges, setPreaddExchanges] = useState<string[]>([]);
   const [preaddPreview, setPreaddPreview] = useState<AstroPreaddPreview | null>(null);
   const [preaddResult, setPreaddResult] = useState<AstroPreaddRunResult | null>(null);
@@ -475,6 +495,7 @@ export function FundingArbitragePage() {
       setPreaddExchanges(exchanges);
       setPreaddPreview(nextPreview);
       setPreaddCardVariant(cardSettings.card_variant ?? "both");
+      setFuturesCardType(cardSettings.futures_card_type ?? "FR");
       preaddForm.setFieldsValue(nextSettings);
     } catch (exc) {
       setPreaddError(exc instanceof Error ? exc.message : String(exc));
@@ -511,11 +532,17 @@ export function FundingArbitragePage() {
 
   const confirmPreadd = (candidate?: AstroPreaddCandidate) => {
     let selectedVariant = preaddCardVariant;
+    const candidates = candidate ? [candidate] : (preaddPreview?.items ?? []).slice(0, preaddSettings.max_routes_per_run);
+    const cardTypes = new Set(candidates.map(({ symbol, buy_leg, sell_leg }) =>
+      preaddRequiresFr(symbol, buy_leg, sell_leg) ? "FR" : futuresCardType
+    ));
     Modal.confirm({
       title: candidate ? `预建 ${candidate.symbol} 卡片` : "预建当前候选卡片",
       content: (
         <Space direction="vertical" size={8} style={{ width: "100%" }}>
           <Typography.Text>卡片将以暂停、禁开状态创建；不会开启仓位。</Typography.Text>
+          <Typography.Text>本次合约卡型：{[...cardTypes].join(" / ") || futuresCardType}（按当前候选）</Typography.Text>
+          <Typography.Text>两腿基础币或价格倍率不同时自动锁定 FR。</Typography.Text>
           <Typography.Text>本次建卡路线</Typography.Text>
           <AstroCardVariantSelector
             defaultValue={selectedVariant}
@@ -767,6 +794,7 @@ export function FundingArbitragePage() {
               description={
                 <ul className="funding-preadd-notes">
                   {preaddPreview?.warnings.map((warning, index) => <li key={index}>{warning}</li>)}
+                  <li>当前全局默认合约卡型：{futuresCardType}</li>
                   <li>资金费和溢价是“或”关系，任意一边达到任一阈值即可进入候选；资金费按单次结算原值比较，不按周期换算。</li>
                   <li>Bybit 自身达到资金费阈值时只按收资金费方向，忽略相反的溢价收敛信号，并使用负价差阈值反向开仓；其他情况的信号方向冲突时不会预建。</li>
                   <li>修改参数后需要先保存才会生效。</li>

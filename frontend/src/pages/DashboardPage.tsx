@@ -36,8 +36,7 @@ import {
 import type {
   ArbMvpStatus,
   CardTarget,
-  AstroActionResult,
-  AstroCardCreateRequest,
+  AstroFuturesCardType,
   AstroCardVariant,
   AstroFieldAssumption,
   AstroPairPlan,
@@ -52,6 +51,10 @@ import type {
   RiskSettings
 } from "../api/types";
 import { OpportunityTable } from "../components/OpportunityTable";
+import {
+  formatAstroThreshold, FuturesCardSelector, PausedCardConfirmation, previewFuturesType,
+  useAstroSubmitResult, type AstroSizingFormValues, type FuturesPreviewSelection
+} from "../components/astroCard/AstroCardCreateModal";
 import { AstroCardVariantSelector, selectedAstroRoutes, supportsAstroCardVariant } from "../components/AstroCardVariantSelector";
 import { TopFilters } from "../components/TopFilters";
 import { defaultHiddenRiskLabels } from "../constants/riskLabels";
@@ -121,10 +124,6 @@ const astroAssumptionColumns: ColumnsType<AstroFieldAssumption> = [
 
 type ExchangeStateRow = ExchangePollState & {
   exchange: string;
-};
-
-type AstroSizingFormValues = Required<Omit<AstroCardCreateRequest, "save_as_default" | "target" | "open_spread_pct" | "close_spread_pct">> & {
-  save_as_default: boolean;
 };
 
 const dashboardFilterStorageKey = "taoli1.dashboard.filters.v1";
@@ -552,6 +551,7 @@ export function DashboardPage() {
   const arbSizingRef = useRef<Partial<Pick<AstroSizingFormValues, "max_trade_usdt" | "leverage" | "min_notional" | "max_notional">>>({});
   const [readyPreviewTarget, setReadyPreviewTarget] = useState<CardTarget | null>(null);
   const astroPreviewRequestIdRef = useRef(0);
+  const [futuresPreviewSelection, setFuturesPreviewSelection] = useState<FuturesPreviewSelection | null>(null);
 
   const [filters, setFilters] = useState<OpportunityFilters>(() => initialDashboardFilters());
   const [riskSettings, setRiskSettings] = useState<RiskSettings | null>(null);
@@ -572,7 +572,8 @@ export function DashboardPage() {
   const [astroPreviewLoading, setAstroPreviewLoading] = useState(false);
   const [astroPreviewError, setAstroPreviewError] = useState<string | null>(null);
   const [astroSubmitLoading, setAstroSubmitLoading] = useState(false);
-  const [astroSubmitResult, setAstroSubmitResult] = useState<AstroActionResult | null>(null);
+  const submission = useAstroSubmitResult();
+  const { result: astroSubmitResult, setResult: setAstroSubmitResult } = submission;
   const [astroSubmitError, setAstroSubmitError] = useState<string | null>(null);
   const [historyOpportunity, setHistoryOpportunity] = useState<Opportunity | null>(null);
   const [historyStats, setHistoryStats] = useState<OpportunityHistoryStats | null>(null);
@@ -696,11 +697,19 @@ export function DashboardPage() {
     }
   };
 
+  useEffect(() => {
+    if (!astroPreviewOpportunity) return;
+    let active = true;
+    void getArbMvpStatus().then(status => { if (active) setArbStatus(status); }).catch(() => {});
+    return () => { active = false; };
+  }, [astroPreviewOpportunity]);
+
   const closeAstroPreview = () => {
     if (astroSubmitLoading) return;
     astroPreviewRequestIdRef.current += 1;
     setAstroPreviewOpportunity(null);
     setAstroPreviewPlan(null);
+    setFuturesPreviewSelection(null);
     setReadyPreviewTarget(null);
     setAstroPreviewError(null);
     setAstroPreviewLoading(false);
@@ -718,10 +727,8 @@ export function DashboardPage() {
     setArbStatus(null);
     astroSizingRef.current = {};
     arbSizingRef.current = {};
-    void getArbMvpStatus().then((status) => {
-      if (requestId === astroPreviewRequestIdRef.current) setArbStatus(status);
-    }).catch(() => {});
     setAstroPreviewPlan(null);
+    setFuturesPreviewSelection(null);
     setReadyPreviewTarget(null);
     setAstroPreviewError(null);
     setAstroSubmitResult(null);
@@ -745,8 +752,9 @@ export function DashboardPage() {
     }
   };
 
-  const changeCardTarget = async (target: CardTarget) => {
-    if (astroSubmitLoading || target === cardTarget || !astroPreviewOpportunity) return;
+  const changeCardTarget = async (target: CardTarget, futuresCardType?: AstroFuturesCardType) => {
+    if (astroSubmitLoading || (!futuresCardType && target === cardTarget) || !astroPreviewOpportunity) return;
+    const currentSizing = futuresCardType ? astroSizingForm.getFieldsValue(true) : undefined;
     if (!astroPreviewLoading && readyPreviewTarget === cardTarget && astroPreviewPlan?.pair) {
       const sizing = astroSizingForm.getFieldsValue(["max_trade_usdt", "leverage", "min_notional", "max_notional"]);
       if (cardTarget === "astro") astroSizingRef.current = sizing;
@@ -754,6 +762,10 @@ export function DashboardPage() {
     }
     const requestId = ++astroPreviewRequestIdRef.current;
     setCardTarget(target);
+    setFuturesPreviewSelection(futuresCardType ? {
+      type: futuresCardType,
+      canUseFf: (astroPreviewPlan ? astroPreviewPlan.can_use_ff : futuresPreviewSelection?.canUseFf) === true
+    } : null);
     setAstroPreviewPlan(null);
     setReadyPreviewTarget(null);
     setAstroPreviewLoading(true);
@@ -761,14 +773,15 @@ export function DashboardPage() {
     setAstroSubmitError(null);
     setAstroSubmitResult(null);
     try {
-      const plan = await previewAstroPair(astroPreviewOpportunity.id, target);
+      const plan = await previewAstroPair(astroPreviewOpportunity.id, target, futuresCardType);
       if (requestId !== astroPreviewRequestIdRef.current) return;
       setAstroPreviewPlan(plan);
+      if (plan.can_submit) setFuturesPreviewSelection(null);
       if (plan.pair) {
         setReadyPreviewTarget(target);
         if (target === "astro") {
           astroSizingForm.setFieldsValue(sizingFromPlan(plan));
-          astroSizingForm.setFieldsValue(astroSizingRef.current);
+          astroSizingForm.setFieldsValue(currentSizing ?? astroSizingRef.current);
         } else {
           astroSizingForm.setFieldsValue({
             max_trade_usdt: Number(plan.pair.maxPositionUsd ?? arbStatus?.default_max_position_usd ?? 100),
@@ -787,13 +800,12 @@ export function DashboardPage() {
   };
 
   const submitAstroCard = async () => {
-    if (astroSubmitLoading || astroPreviewLoading || readyPreviewTarget !== cardTarget) return;
+    if (astroSubmitLoading || astroPreviewLoading || readyPreviewTarget !== cardTarget || (submission.required && !submission.confirmed)) return;
     const previewRequestId = astroPreviewRequestIdRef.current;
     if (!astroPreviewOpportunity || !astroPreviewPlan?.pair || !astroPreviewPlan.can_submit) {
       return;
     }
     setAstroSubmitLoading(true);
-    setAstroSubmitResult(null);
     setAstroSubmitError(null);
     try {
       const sizing = await astroSizingForm.validateFields();
@@ -805,7 +817,11 @@ export function DashboardPage() {
         });
         if (!confirmed) return;
       }
-      const payload = { ...sizing, target: cardTarget, ...(cardTarget !== "astro" ? {open_enabled: false} : {}) };
+      const payload = {
+        ...sizing, target: cardTarget, futures_card_type: previewFuturesType(astroPreviewPlan, cardTarget),
+        ...(submission.confirmed ? { confirm_paused_ff_override: true } : {}),
+        ...(cardTarget !== "astro" ? { open_enabled: false } : {})
+      };
 
       const result = await createAstroCard(astroPreviewOpportunity.id, payload);
       setAstroSubmitResult(result);
@@ -1105,11 +1121,11 @@ export function DashboardPage() {
           <Button
             key="submit"
             type="primary"
-            disabled={astroSubmitDisabled}
+            disabled={astroSubmitDisabled || (submission.required && !submission.confirmed)}
             loading={astroSubmitLoading}
             onClick={() => void submitAstroCard()}
           >
-            创建卡片
+            {submission.required ? "确认创建" : "创建卡片"}
           </Button>
         ]}
         destroyOnHidden
@@ -1126,6 +1142,9 @@ export function DashboardPage() {
             </div>
             {cardTarget !== "astro" ? <Alert type="info" showIcon message="arb-mvp 卡片建好后是 STOPPED、禁止开仓，需要在 arb-mvp 界面手动开始交易" /> : null}
 
+            <FuturesCardSelector plan={astroPreviewPlan} target={cardTarget} pendingSelection={futuresPreviewSelection}
+              disabled={astroPreviewLoading || astroSubmitLoading}
+              onChange={type => void changeCardTarget("astro", type)} />
             {astroPreviewLoading ? <Alert type="info" showIcon message="正在生成预览" /> : null}
             {astroPreviewError ? <Alert type="error" showIcon message={astroPreviewError} /> : null}
             {astroSubmitError ? <Alert type="error" showIcon message={astroSubmitError} /> : null}
@@ -1142,6 +1161,7 @@ export function DashboardPage() {
                 message={astroSubmitResult.message}
               />
             ) : null}
+            <PausedCardConfirmation submission={submission} disabled={astroSubmitLoading} />
             {astroSubmitResult?.warnings?.length ? (
               <Alert
                 type="warning"
@@ -1167,6 +1187,14 @@ export function DashboardPage() {
             <Descriptions bordered size="small" column={2}>
               <Descriptions.Item label="标的">{astroPreviewOpportunity.symbol}</Descriptions.Item>
               <Descriptions.Item label="机会 ID">{astroPreviewOpportunity.id}</Descriptions.Item>
+              {cardTarget === "astro" && astroPreviewPlan?.pair && <Descriptions.Item label="卡片名称与类型" span={2}>
+                {pairString(astroPreviewPlan.pair, "name")} · {pairString(astroPreviewPlan.pair, "type")}
+              </Descriptions.Item>}
+              {cardTarget === "astro" && astroPreviewPlan?.pair?.type === "FR" && <Descriptions.Item label="回归参考值" span={2}>
+                {pairString(astroPreviewPlan.pair, "regressionValue")}（FR 满足 开仓比率 &lt; 平仓比率）
+              </Descriptions.Item>}
+              {cardTarget === "astro" && astroPreviewPlan?.pair && <Descriptions.Item label="Astro 开仓阈值">{formatAstroThreshold(astroPreviewPlan.pair, "openPosition")}</Descriptions.Item>}
+              {cardTarget === "astro" && astroPreviewPlan?.pair && <Descriptions.Item label="Astro 平仓阈值">{formatAstroThreshold(astroPreviewPlan.pair, "closePosition")}</Descriptions.Item>}
               <Descriptions.Item label="模式">
                 <Tag color="blue">{astroPreviewPlan?.mode ?? "dry_run"}</Tag>
               </Descriptions.Item>
@@ -1180,7 +1208,8 @@ export function DashboardPage() {
               <>
                 <div className="astro-preview-section">
                   {astroPreviewPlan.pair ? (
-                    <Form form={astroSizingForm} layout="vertical" className="astro-sizing-form">
+                    <Form form={astroSizingForm} layout="vertical" disabled={astroSubmitLoading} className="astro-sizing-form"
+                      onValuesChange={changed => { if (changed.card_variant && submission.required) submission.setResult(null); }}>
                       <div className="form-grid">
                         <Form.Item label={cardTarget === "astro" ? "单笔金额 USDT" : "最大持仓 (USD)"} name="max_trade_usdt" rules={[{ required: true }]}>
                           <InputNumber min={0.01} step={1} className="wide-input" />

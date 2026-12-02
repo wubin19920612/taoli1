@@ -225,7 +225,7 @@ async def test_preadd_creates_only_paused_bgbn_cards_and_never_updates_existing(
         ("binance", "bitget"), ("gc-binance", "bitget")
     ]
     assert all(pair["status"] is False and pair["disableOpen"] is True for pair in client.added)
-    assert all(pair["openPosition"] == "0.009000" for pair in client.added)
+    assert all(pair["type"] == "FR" and pair["openPosition"] == "0.991040" for pair in client.added)
     assert len(messages) == 1
     assert "[Astro 预建] 已创建暂停卡片" in messages[0]
     assert "方向：做多 binance → 做空 bitget" in messages[0]
@@ -264,8 +264,8 @@ async def test_preadd_creates_bybit_funding_card_with_negative_open_threshold():
     assert [(pair["buyEx"], pair["sellEx"]) for pair in client.added] == [
         ("binance", "bybit"), ("gc-binance", "gc-bybit")
     ]
-    assert all(pair["openPosition"] == "-0.009000" for pair in client.added)
-    assert all(pair["closePosition"] == "-0.010000" for pair in client.added)
+    assert all(pair["type"] == "FR" and pair["openPosition"] == "1.009041" for pair in client.added)
+    assert all(pair["closePosition"] == "1.010050" for pair in client.added)
     assert all(pair["status"] is False and pair["disableOpen"] is True for pair in client.added)
     assert len(messages) == 1
     assert "策略：Bybit 资金费优先，反向开仓（不做价差收敛）" in messages[0]
@@ -335,7 +335,7 @@ async def test_preadd_uses_fresh_entry_mode_when_signal_changes_before_creation(
     result = await preparer.run()
 
     assert result.created == 1 and result.failed == 0
-    assert all(pair["openPosition"] == "0.009000" for pair in client.added)
+    assert all(pair["type"] == "FR" and pair["openPosition"] == "0.991040" for pair in client.added)
 
 
 @pytest.mark.asyncio
@@ -407,3 +407,110 @@ def test_preadd_api_saves_rule_with_auth_and_previews_without_writing_astro():
 
 
 pytestmark = [*([pytestmark] if "pytestmark" in globals() and not isinstance(pytestmark, list) else globals().get("pytestmark", [])), pytest.mark.usefixtures("legacy_auth_sessions")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hl_buy", [True, False])
+async def test_preadd_selects_exact_hl_dex_raw_market_and_multipliers(hl_buy):
+    from hashlib import sha1
+    from unittest.mock import AsyncMock
+
+    store = SnapshotStore()
+    hl = market("hyperliquid", funding=-0.8 if hl_buy else 0.8)
+    target = hl.model_copy(update={"dex": "xyz", "raw_symbol": "xyz:ETH", "symbol_alias_price_multiplier": 2})
+    newer = hl.model_copy(update={"dex": "abc", "raw_symbol": "abc:ETH", "symbol_alias_price_multiplier": 3,
+                                  "timestamp": hl.timestamp + timedelta(milliseconds=1)})
+    peer = market("binance").model_copy(update={"symbol_alias_price_multiplier": 5})
+    store.set_all_markets([target, newer, peer])
+    repo = FakeRepo(AstroPreaddSettings(exchanges=["hyperliquid", "binance"]))
+    service = AstroAlertService(FakeClient(), Settings(astro_dry_run_only=False), add_restart_delay_seconds=0)
+    service.hl_gc_catalog.supports_opportunity = AsyncMock(return_value=False)
+    service.handle_preadd = AsyncMock(wraps=service.handle_preadd)
+    preadd = AstroPreaddService(store, repo, service)
+    preview = await preadd.preview()
+    assert len(preview.items) == len({item.id for item in preview.items}) == 2
+    side = "buy" if hl_buy else "sell"
+    chosen = next(item for item in preview.items if getattr(item, f"{side}_leg").dex == "xyz")
+    leg = getattr(chosen, f"{side}_leg")
+    assert (leg.raw_symbol, leg.price_multiplier) == ("xyz:ETH", 2)
+    result = await preadd.run([chosen.id])
+    assert result.created == 1
+    submitted = service.handle_preadd.await_args.args[0]
+    for prefix, expected in [(side, ("xyz:ETH", "xyz", 2)), ("sell" if hl_buy else "buy", ("ETHUSDT", None, 5))]:
+        assert tuple(getattr(submitted, f"{prefix}_{field}") for field in ("raw_symbol", "dex", "price_multiplier")) == expected
+    [card] = service.client.added
+    assert card["aHlDex" if hl_buy else "bHlDex"] == "xyz"
+    assert card["regressionValue"] == ("2.5" if hl_buy else "0.4")
+
+    store.set_all_markets([hl, market("binance")])
+    [plain] = (await preadd.preview()).items
+    assert plain.id == sha1(f"ETHUSDT:{plain.buy_exchange}->{plain.sell_exchange}".encode()).hexdigest()[:16]
+
+
+def test_ambiguous_legacy_candidate_id_cannot_select_a_different_raw_market():
+    first = market("bitget", funding=0.8)
+    second = first.model_copy(update={"raw_symbol": "ETH-USDT"})
+    preview = find_preadd_candidates([first, second, market("binance")], AstroPreaddSettings())
+    assert preview.items == []
+    assert any("多个同 ID 原始市场" in warning for warning in preview.warnings)
+
+
+def test_non_hl_candidate_keeps_legacy_id_only_for_unaliased_unit_multiplier():
+    from hashlib import sha1
+
+    plain = market("bitget", funding=-0.8)
+    peer = market("binance")
+
+    def preview_id(buy):
+        [item] = find_preadd_candidates([buy, peer], AstroPreaddSettings()).items
+        return item.id
+
+    legacy_id = sha1(b"ETHUSDT:bitget->binance").hexdigest()[:16]
+    assert preview_id(plain) == legacy_id
+    alias_id = preview_id(plain.model_copy(update={"raw_symbol": "WETHUSDT"}))
+    scaled_id = preview_id(plain.model_copy(update={"symbol_alias_price_multiplier": 2.0}))
+    assert len({legacy_id, alias_id, scaled_id}) == 3
+
+
+@pytest.mark.asyncio
+async def test_preadd_prefix_identifies_dex_and_rejects_multiplier_drift(monkeypatch):
+    from unittest.mock import Mock
+
+    hl = market("hyperliquid", symbol="BTCUSDT", funding=-0.8)
+    xyz = hl.model_copy(update={"raw_symbol": "xyz:BTC"})
+    abc = hl.model_copy(update={"raw_symbol": "abc:BTC"})
+    peer = market("binance", symbol="BTCUSDT")
+    store = SnapshotStore()
+    rows = [xyz, abc, peer]
+    store.set_all_markets(rows)
+    repo = FakeRepo(AstroPreaddSettings(exchanges=["hyperliquid", "binance"]))
+    service = AstroAlertService(FakeClient(), Settings(astro_dry_run_only=False), add_restart_delay_seconds=0)
+    preadd = AstroPreaddService(store, repo, service)
+    ids = {item.buy_leg.dex: item.id for item in (await preadd.preview()).items}
+    assert set(ids) == {"xyz", "abc"} and ids["xyz"] != ids["abc"]
+
+    changed = [xyz, abc, peer.model_copy(update={"symbol_alias_price_multiplier": 2.0})]
+    store.set_all_markets(changed)
+    assert set(ids.values()).isdisjoint(item.id for item in (await preadd.preview()).items)
+    assert (await preadd.run([ids["xyz"]])).attempted == 0
+
+    # Both previews agree, then the peer's multiplier changes on the final read.
+    monkeypatch.setattr(store, "get_all_markets", Mock(side_effect=[rows, rows, changed]))
+    result = await preadd.run([ids["xyz"]])
+    assert (result.attempted, result.skipped) == (0, 1)
+    assert not service.client.added
+
+
+@pytest.mark.asyncio
+async def test_preadd_treats_naive_quote_times_as_utc_in_preview_and_run():
+    now = datetime.now(UTC)
+    latest = market("bitget", funding=0.8, timestamp=now.replace(tzinfo=None))
+    older = market("bitget", timestamp=now - timedelta(seconds=1))
+    peer = market("binance", timestamp=now)
+    store = SnapshotStore()
+    store.set_all_markets([older, latest, peer])
+    service = AstroAlertService(FakeClient(), Settings(astro_dry_run_only=False), add_restart_delay_seconds=0)
+    preadd = AstroPreaddService(store, FakeRepo(), service)
+    [item] = (await preadd.preview()).items
+    assert item.observed_at == now
+    assert (await preadd.run([item.id])).created == 1
