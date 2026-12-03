@@ -109,11 +109,11 @@ async def test_same_symbol_waits_for_first_match_while_other_symbol_completes(mo
 
     original_handle = app.state.astro_alert_service.handle_alert
 
-    async def handle_first(item):
+    async def handle_first(item, **kwargs):
         if item.id == "opp-0":
             entered.set()
             await release.wait()
-        return await original_handle(item)
+        return await original_handle(item, **kwargs)
 
     monkeypatch.setattr(main, "_process_alert_match", process)
     app.state.astro_alert_service.handle_alert = handle_first
