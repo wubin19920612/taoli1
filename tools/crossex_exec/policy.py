@@ -125,6 +125,16 @@ def limit_price(deepest, side, tick, bps=3):
     return format(price,'f')
 
 
+def reduction_limit_price(deepest, side, tick, bps):
+    try:
+        return limit_price(deepest, side, tick, bps)
+    except ValueError as error:
+        if (str(error) == 'invalid_price' and side == 'sell' and dec(deepest) >= dec(tick) > 0
+                and 0 <= dec(bps) < 10000):
+            return tick
+        raise
+
+
 def funding_cost_bps(funding):
     if len(funding)!=2:
         raise ValueError('funding_unknown_or_near')

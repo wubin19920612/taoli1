@@ -10,7 +10,7 @@ from test_exec import setUpModule, tearDownModule
 from test_phase1_wp2 import active, enqueue, price, settings, sim
 from test_phase2_wp2 import inputs
 from tools.crossex_exec import engine, maker
-from tools.crossex_exec.accounts import Accounts, FeeSnapshot
+from tools.crossex_exec.accounts import Accounts, BitgetLeverageSkipped, FeeSnapshot
 from tools.crossex_exec.adapters import Bitget, CrossEx
 from tools.crossex_exec.sizing import size_plan
 from tools.fill_sim.core import Book, dec
@@ -306,22 +306,122 @@ def test_depth_band_excludes_levels_beyond_unrounded_boundary():
     assert dec(plan['quantity']) == dec('.996')
 
 
-def test_buy_maker_steps_down_to_own_exit_depth():
+def test_release_reuses_exposure_before_final_clock(sim):
+    runtime = sim.engine
+    epoch_check = runtime._check_watch_epoch
+    final_sql = []
+
+    def finish_prechecks(pair):
+        epoch_check(pair)
+        sim.store.db.set_trace_callback(final_sql.append)
+
+    def release(orders):
+        try:
+            with (patch.object(runtime, '_check_watch_epoch', side_effect=finish_prechecks) as epoch,
+                  patch.object(engine, '_call_size_plan', wraps=engine._call_size_plan) as sizing):
+                runtime.check_release(orders)
+        finally:
+            sim.store.db.set_trace_callback(None)
+        epoch.assert_called_once()
+        early, final = sizing.call_args_list
+        assert early.args[4] == final.args[4] > 0
+
+    with patch.object(runtime.executor, 'check_release', side_effect=release) as gate:
+        pair = runtime.ingest(sim.trigger('release-io'))
+    gate.assert_called_once()
+    assert pair['state'] == 'OPEN' and final_sql == []
+
+
+@pytest.mark.parametrize('stage,final', [('send', False), ('release', False), ('release', True)])
+def test_watch_rejects_routed_leg_omitted_by_sizing(sim, stage, final):
+    runtime = sim.engine
+    settings(sim, watch_window_seconds=12)
+    trigger = enqueue(sim)
+    sim.now[0] += 1
+    price(sim, 52)
+    check_size = runtime.check_send_size
+
+    def expire_one_leg(pair, orders, instruments, **kwargs):
+        if kwargs.get('stage', 'send') == stage and (stage == 'send' or ('now' in kwargs) == final):
+            pair['open_interests'][1]['at'] = sim.now[0] - 301
+        return check_size(pair, orders, instruments, **kwargs)
+
+    with patch.object(runtime, 'check_send_size', side_effect=expire_one_leg):
+        assert runtime.step_watch()
+    pair, = sim.store.pairs()
+    market = pair['instruments'][1]['market']
+    assert sim.skips() == [dict(id=trigger['id'], reason='oi_missing', stage=stage, pair_id=pair['id'],
+                                oi_failures=[dict(leg=1, exchange=market['exchange'], raw_symbol=market['raw_symbol'],
+                                                  stage=stage, kind='not_used_by_sizing')])]
+    assert [order['state'] for order in sim.store.all_orders()] == ['UNSENT', 'UNSENT']
+    assert not any(event[0] == 'place' for event in sim.trace)
+
+
+@pytest.mark.parametrize('leg', [0, 1])
+def test_maker_steps_down_to_own_exit_depth(leg):
     args = inputs()
-    args['maker_fees'] = {args['instruments'][0].market.key: '0'}
-    args['books'][0].bids = [['100', '.060'], ['99.99', '.0405']]
+    args['maker_fees'] = {args['instruments'][leg].market.key: '0'}
+    if leg == 0:
+        args['books'][0].bids = [['100', '.060'], ['99.99', '.0405']]
+    else:
+        args['books'][1].asks = [['101.01', '.060'], ['150', '.0405']]
     quote = maker.quote_maker(**args)
     assert dec(quote['quantity']) == dec('.100') < dec(quote['sizing']['stepped_down_from'])
+    if leg == 1:
+        assert dec(quote['min_reduce_qty']) == dec('.050')
 
 
-def test_bitget_deadline_read_with_instance_settings_preserves_cache():
+def test_buy_maker_requires_min_notional_at_third_round_exit_price():
+    args = inputs()
+    buy = args['instruments'][0]
+    args['maker_fees'] = {buy.market.key: '0'}
+    args['books'][0].bids = [['100', '.001'], ['99.80', '10']]
+    buy.spec = replace(buy.spec, min_notional='14.74')
+    # 0.148 at the deepest bid passes with 3 bp (99.77) but fails with 30 bp (99.50).
+    with pytest.raises(ValueError, match='^review_rejected$'):
+        maker.quote_maker(**args)
+    buy.spec = replace(buy.spec, min_notional='14.72')
+    quote = maker.quote_maker(**args)
+    assert dec(quote['min_reduce_qty']) == dec(quote['quantity']) == dec('.148')
+
+
+def test_buy_maker_one_tick_exit_remains_reducible():
+    args = inputs()
+    buy = args['instruments'][0]
+    args['maker_fees'] = {buy.market.key: '0'}
+    buy.tick = '100'
+    args['books'][0].asks = [['200', '10']]
+    quote = maker.quote_maker(**args)
+    assert dec(quote['min_reduce_qty']) == dec('.050')
+
+
+@pytest.mark.parametrize('class_override', [False, True])
+def test_bitget_settings_override_bypasses_and_preserves_cache(class_override):
     http = LeverageHTTP()
     accounts = Accounts(CrossEx(http), Bitget(http), risk_confirmed=True)
     original = accounts._bitget_leverage(BITGET)
     data = dict(http.responses[BG_SETTINGS], symbolConfigList=[
         dict(row, leverage='9') for row in http.responses[BG_SETTINGS]['symbolConfigList']])
-    with patch.object(accounts.bitget, 'settings', return_value=data) as read:
+    target = Bitget if class_override else accounts.bitget
+    with patch.object(target, 'settings', return_value=data) as read:
+        assert accounts._bitget_leverage(BITGET, use_cached_settings=True) == 9
+        read.assert_called_once_with()
+        read.reset_mock()
         assert accounts._bitget_leverage(BITGET, deadline=lambda: 42) == 9
     read.assert_called_once_with(deadline=42)
     assert original != 9
     assert accounts._bitget_leverage(BITGET, use_cached_settings=True, cache_only=True) == original
+
+
+def test_missing_bitget_leverage_invalidates_previous_settings():
+    http = LeverageHTTP()
+    accounts = Accounts(CrossEx(http), Bitget(http), risk_confirmed=True)
+    assert accounts._bitget_leverage(BITGET) is not None
+    rows = http.responses[BG_SETTINGS]['symbolConfigList']
+    http.responses[BG_SETTINGS]['symbolConfigList'] = []
+    assert accounts._bitget_leverage(BITGET, allow_missing=True) is None
+    with pytest.raises(BitgetLeverageSkipped) as skipped:
+        accounts._bitget_leverage(BITGET, use_cached_settings=True, cache_only=True)
+    assert skipped.value.cause == 'settings_cache_miss'
+    http.responses[BG_SETTINGS]['symbolConfigList'] = [dict(row, leverage='7') for row in rows]
+    assert accounts._bitget_leverage(BITGET, use_cached_settings=True) == 7

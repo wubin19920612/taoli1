@@ -11,6 +11,10 @@ from .history import error_details
 from .policy import MIN_OPENING_LEVERAGE, TARGET_LEVERAGE, Instrument, _crossex_leverage_target
 
 
+# Keep the real adapter method identifiable even when Bitget.settings itself is replaced.
+_BITGET_SETTINGS = Bitget.settings
+
+
 def gate_margin(data,mode):
     if data['position_mode']!=mode or data['account_mode']!='CROSS_EXCHANGE' or data.get('exchange_type','CROSSEX')!='CROSSEX':
         raise ValueError('crossex_account_mode_mismatch')
@@ -615,7 +619,9 @@ class Accounts:
     def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False, cache_only=False):
         self.bitget_symbol_configs.pop(symbol, None)
         cached = None
-        if use_cached_settings and deadline is None and 'settings' not in getattr(self.bitget, '__dict__', {}):
+        can_cache = (getattr(type(self.bitget), 'settings', None) is _BITGET_SETTINGS
+                     and 'settings' not in getattr(self.bitget, '__dict__', {}))
+        if use_cached_settings and deadline is None and can_cache:
             with self._bitget_settings_lock:
                 entry = self._bitget_settings_cache
                 if entry is not None and 0 <= self.clock() - entry[0] < 60:
@@ -635,9 +641,9 @@ class Accounts:
             leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
             if deadline is not None:
                 deadline()
-            if cached is None and 'settings' not in getattr(self.bitget, '__dict__', {}):
+            if cached is None and can_cache:
                 with self._bitget_settings_lock:
-                    self._bitget_settings_cache = (self.clock(), deepcopy(data))
+                    self._bitget_settings_cache = (self.clock(), deepcopy(data)) if leverage is not None else None
         except Exception:
             with self._bitget_settings_lock:
                 self._bitget_settings_cache = None

@@ -10,7 +10,7 @@ from .adapters import validate_intent
 from .external_accounting import history_index
 from .external import route_symbol
 from .inventory import leg_inventory, replay_pair_cashflows
-from .policy import Instrument, _convergence_fraction, _review_funding_cost, limit_price
+from .policy import Instrument, _convergence_fraction, _review_funding_cost, reduction_limit_price
 from .position_values import key_currency, usd_value
 from .ownership import journal_positions, program_contracts
 from .program_accounting import funding_view, program_floating
@@ -18,6 +18,9 @@ from .program_funding import allocate_funding
 from .program_risk import journal_fingerprint, require_program_proof
 from .settings import risk_settings
 from .sizing import size_plan
+
+
+REDUCTION_BPS = (5, 15, 30)
 
 
 class MakerReservation(TypedDict):
@@ -128,6 +131,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     levels = [(dec(p), dec(q)) for p, q in levels]
     ref = levels[0][0]
     buffer = dec(values.get('maker_hedge_buffer_bps', 3))
+    exit_levels = books[0].bids if m == 0 else books[1].asks
+    exit_bps = max(buffer, dec(max(REDUCTION_BPS)))
     depth_mult = dec(values.get('maker_min_hedge_depth_mult', 3))
     cap = min(dec(values['order_usd_max']), dec(leg_cap), dec(150))
     maker_cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
@@ -166,8 +171,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         if depth < depth_mult * q * ref:
             return None
         # 买入减空取最优卖价作名义额下界，卖出减多取吃满数量后的保护卖价。
-        exit_price = ask if m else dec(limit_price(walk(books[m].bids, quantity=q)['deepest'],
-                                                   'sell', common[m].tick, buffer))
+        deepest = walk(exit_levels, quantity=q)['deepest']
+        exit_price = ask if m else dec(reduction_limit_price(deepest, 'sell', common[m].tick, exit_bps))
         def min_quantity(leg, at_price, increment):
             spec = common[leg].spec
             return ceil_step(max(dec(spec.min_qty), dec(spec.min_notional) / at_price), increment)
@@ -213,7 +218,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     plan = size_plan(sizing_instruments, books, interests, config, available, now,
                      hard_leg_usd=leg_cap, edge_check=edge_check,
                      depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
-                     extra_step_levels=(books[0].bids,) if m == 0 else ())
+                     extra_step_levels=(exit_levels,))
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:

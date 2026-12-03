@@ -14,7 +14,7 @@ from pathlib import Path
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
                        record_leverage_outcome)
-from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, limit_price, send_review, _review_funding_cost
+from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
 from .execution import Executor, NONTERMINAL
 from . import maker
 from .inventory import leg_inventory, replay_pair_cashflows
@@ -104,6 +104,8 @@ def oi_missing_error(instruments, legs, stage, kind, failures=(), *, unmatched=(
             else:
                 record_oi_failure(rows,n,instruments[n].market,stage,kind,cause)
         error.details={'oi_failures':rows}
+        if stage in ('send', 'release'):
+            error.gate_oi_details = {'oi_failures': bounded_oi_failures(rows)}
     except Exception:
         pass  # Diagnostics never change the rejection.
     return error
@@ -374,8 +376,9 @@ class Engine:
                     options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
                     pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
                     continue
-                self.store.skip(pair.get('trigger_id','pair:'+pair['id']),error.reason,
-                                stage='send',pair_id=pair['id'])
+                if error.reason != 'oi_missing':  # check_pair journals both kinds of OI rejection with leg details.
+                    self.store.skip(pair.get('trigger_id','pair:'+pair['id']),error.reason,
+                                    stage='send',pair_id=pair['id'])
                 raise
 
     def check_release(self,intents):
@@ -388,7 +391,7 @@ class Engine:
                 instruments=[Instrument.load(i) for i in pair['instruments']]
                 self.check_send_config(pair,instruments)
                 ordered = sorted(intents, key=lambda o: o['leg'])
-                self.check_send_size(pair, ordered, instruments, stage='release')
+                available = self.check_send_size(pair, ordered, instruments, stage='release')
                 if not self.can_open(ignore_cids={i['cid'] for i in intents}):
                     raise ValueError('open_gate_changed')
                 config=pair.get('config_at_open')
@@ -405,7 +408,8 @@ class Engine:
                 limits.books(pair['last_books'],now,send=True)
                 if config:
                     fees = self.fees_for(instruments, now)
-                    self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now)
+                    self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
+                                         available=available)
                     send_review(pair, ordered, fees, now)
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
@@ -413,6 +417,8 @@ class Engine:
                     # Both orders still carry the write-ahead SENT state. Keep
                     # the gate decision until the executor journals both UNSENTs.
                     pair['release_rejection'] = reason
+                    if getattr(error, 'gate_oi_details', None):
+                        pair['release_oi_details'] = error.gate_oi_details
                     self.store.pair(pair)
                 if reason in SKIP_REASONS:
                     self.store.skip(pair.get('trigger_id','pair:'+pair['id']),reason,
@@ -432,7 +438,7 @@ class Engine:
             if [i.dump() for i in current]!=[i.dump() for i in instruments]:
                 raise ValueError('send_catalog_changed')
 
-    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None):
+    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None):
         config=pair.get('config_at_open')
         if not config:
             return
@@ -440,9 +446,10 @@ class Engine:
         # Journal books use common units; ratio validation expects native prices.
         check_mapping_ratio(instruments,[Book([[str(dec(b.bids[0][0])*i.multiplier),'1']],
             [[str(dec(b.asks[0][0])*i.multiplier),'1']],b.received_at,b.exchange_at) for i,b in zip(instruments,common_books)])
-        own=sum(dec(o['quantity'])*dec(o['price']) for o in orders)
-        available=max(dec(0),min(self.limits.total,dec(config['values']['max_total_open_usd']))-
-                      self.limits.exposure(self.account_cache.read())+own)
+        if available is None:
+            own = sum(dec(o['quantity']) * dec(o['price']) for o in orders)
+            available = max(dec(0), min(self.limits.total, dec(config['values']['max_total_open_usd']))
+                            - self.limits.exposure(self.account_cache.read()) + own)
         common=[i.common() for i in instruments]
         interests=pair['open_interests']
         if now is None:
@@ -460,8 +467,12 @@ class Engine:
             band = min(band, current_band)
         plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
                                depth_band_bps=band)
+        missing = [n for n, i in enumerate(instruments) if oi_urls(i.market) and n not in plan['oi_legs_used']]
+        if missing:
+            raise oi_missing_error(instruments, missing, stage, 'not_used_by_sizing')
         if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
             raise ValueError('send_size_changed')
+        return available
 
     def fetch_opening_books(self,instruments,*,timings=None,timeout_seconds=None):
         # Both legs are refreshed together under the shared public limiter.
@@ -1906,7 +1917,8 @@ class Engine:
         pair=self.store.get_pair(pair['id'])
         if item is not None and len(results) == 2 and all(o['state'] == 'UNSENT' for o in results):
             self.store.skip(identity, pair.get('release_rejection', 'open_gate_changed'),
-                            stage='release' if 'release_rejection' in pair else 'send', pair_id=pair['id'])
+                            stage='release' if 'release_rejection' in pair else 'send', pair_id=pair['id'],
+                            **pair.get('release_oi_details', {}))
             pair=self.store.get_pair(pair['id'])
         if not self.live and pair['state'] != 'SKIPPED':
             pair['state']='SHADOW'
@@ -2307,12 +2319,12 @@ class Engine:
         if local_gap:
             pair['maker_phase'] = 'REDUCING'
             attempt = pair.get('maker_reductions', 0)
-            if attempt < 3:
+            if attempt < len(maker.REDUCTION_BPS):
                 pair['maker_reductions'] = attempt + 1
                 self.store.pair(pair)
                 try:
                     row = self.reduce(pair, int(local_gap < 0), min(abs(local_gap), abs(remote_gap)),
-                                      (5,15,30)[attempt], defer_confirm=True)
+                                      maker.REDUCTION_BPS[attempt], defer_confirm=True)
                     if row['state'] in NONTERMINAL:
                         pair.update(pending_reduce_cid=row['cid'],
                                     pending_reduce_deadline=self.clock()+self.executor.confirm_timeout)
@@ -2321,7 +2333,8 @@ class Engine:
                 except Exception as error:
                     self.store.event('MAKER_REDUCTION_FAILED', dict(pair_id=pair['id'], attempt=attempt+1,
                                                                     **review_failure_details(error)))
-                    if attempt < 2 and not (str(error).startswith('reduction_below_min') or str(error) == 'invalid_price'):
+                    if attempt + 1 < len(maker.REDUCTION_BPS) and not (
+                            str(error).startswith('reduction_below_min') or str(error) == 'invalid_price'):
                         return
             pair.update(repair_stopped=True, maker_phase='DONE', next_close=self.clock()+2)
             self.store.pair(pair)
@@ -2510,13 +2523,7 @@ class Engine:
             deepest,estimate=priced['deepest'],priced['vwap']
         except ValueError:
             deepest=levels[-1][0]
-        try:
-            price=limit_price(deepest,side,i.tick,bps)
-        except ValueError as error:
-            if not (str(error) == 'invalid_price' and side == 'sell' and dec(deepest) >= dec(i.tick) > 0
-                    and 0 <= dec(bps) < 10000):
-                raise
-            price = i.tick
+        price = reduction_limit_price(deepest, side, i.tick, bps)
         if quantity*dec(price)<dec(i.spec.min_notional):
             raise ValueError('reduction_below_min_notional')
         skew=book_skew_ms(pair['last_books'])
