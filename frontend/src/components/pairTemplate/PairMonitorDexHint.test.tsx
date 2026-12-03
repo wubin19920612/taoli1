@@ -49,7 +49,8 @@ describe("PairMonitor other DEX query", () => {
         lookups.push(route);
         const buyHl = route.buy_exchange === "hyperliquid";
         const matched = (buyHl ? route.buy_dex : route.sell_dex) === target;
-        return Response.json({ found: matched, count: matched ? 1 : 0, pair_name: matched ? "BTC" : null,
+        return Response.json({ found: matched, count: matched ? 1 : 0, pair_id: matched ? "pair-btc" : null,
+          pair_name: matched ? "BTC" : null, card_type: matched ? "FF" : null,
           status: true, disable_open: false, open_position: "0.012000", close_position: "0.003000",
           open_spread_pct: 1.2, close_spread_pct: 0.3,
           other_dex_cards: matched ? [] : [{ pair_name: "BTC", buy_ex: buyHl ? "hl" : route.buy_exchange,
