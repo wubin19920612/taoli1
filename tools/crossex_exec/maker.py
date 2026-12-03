@@ -214,11 +214,20 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     maker_spec = common[m].spec
     max_qty = min(dec(maker_spec.max_qty), floor_step(maker_cap / price, step))
     sizing_instruments[m] = replace(common[m], spec=replace(maker_spec, max_qty=str(max_qty)))
+    extra_q = []
+    hedge_cum = dec(0)
+    for p_lvl, q_lvl in levels:
+        hedge_cum += p_lvl * q_lvl
+        extra_q.append(floor_step(hedge_cum / (depth_mult * ref), step))
+    for ex_p, _ in exit_levels:
+        ex_price = ask if m else dec(reduction_limit_price(ex_p, 'sell', common[m].tick, exit_bps))
+        min_red = ceil_step(max(dec(maker_spec.min_qty), dec(maker_spec.min_notional) / ex_price), steps[m])
+        extra_q.append(ceil_step(min_red, step))
     config = dict(values, order_usd_max=maker_cap)
     plan = size_plan(sizing_instruments, books, interests, config, available, now,
                      hard_leg_usd=leg_cap, edge_check=edge_check,
                      depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
-                     extra_step_levels=(exit_levels,))
+                     extra_step_levels=(exit_levels,), extra_quantities=extra_q)
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:

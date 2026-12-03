@@ -410,18 +410,30 @@ def test_bitget_settings_override_bypasses_and_preserves_cache(class_override):
         assert accounts._bitget_leverage(BITGET, deadline=lambda: 42) == 9
     read.assert_called_once_with(deadline=42)
     assert original != 9
+    with patch.object(target, 'settings', side_effect=TimeoutError):
+        with pytest.raises(BitgetLeverageSkipped):
+            accounts._bitget_leverage(BITGET, deadline=lambda: 42)
     assert accounts._bitget_leverage(BITGET, use_cached_settings=True, cache_only=True) == original
 
 
-def test_missing_bitget_leverage_invalidates_previous_settings():
+def test_missing_bitget_leverage_replaces_stale_cached_symbol_entry():
     http = LeverageHTTP()
     accounts = Accounts(CrossEx(http), Bitget(http), risk_confirmed=True)
     assert accounts._bitget_leverage(BITGET) is not None
-    rows = http.responses[BG_SETTINGS]['symbolConfigList']
     http.responses[BG_SETTINGS]['symbolConfigList'] = []
     assert accounts._bitget_leverage(BITGET, allow_missing=True) is None
-    with pytest.raises(BitgetLeverageSkipped) as skipped:
+    assert accounts._bitget_leverage(BITGET, allow_missing=True, use_cached_settings=True, cache_only=True) is None
+    with pytest.raises(BitgetLeverageSkipped):
         accounts._bitget_leverage(BITGET, use_cached_settings=True, cache_only=True)
-    assert skipped.value.cause == 'settings_cache_miss'
-    http.responses[BG_SETTINGS]['symbolConfigList'] = [dict(row, leverage='7') for row in rows]
-    assert accounts._bitget_leverage(BITGET, use_cached_settings=True) == 7
+
+
+def test_maker_steps_down_to_hedge_depth_multiple_ceiling():
+    args = inputs()
+    buy = args['instruments'][0]
+    args['maker_fees'] = {buy.market.key: '0'}
+    args['values'].update(depth_fraction=.5, maker_min_hedge_depth_mult=3)
+    args['books'][1].bids = [['101', '.36']]
+    buy.spec = replace(buy.spec, min_qty='.051')
+    quote = maker.quote_maker(**args)
+    assert dec(quote['quantity']) == dec('.120') < dec(quote['sizing']['stepped_down_from'])
+    assert dec(quote['hedge_depth_mult']) == 3

@@ -10,7 +10,8 @@
 | `engine.py` 的 `_check_pair`、`check_release`、`check_send_size` | 发送复核与最终放行各自固定费率和时间。最终放行保留前置定仓，并在收益复核前再次定仓。费率跳升后，两腿仍有足够收益，但深度不足；盯盘订单记录 `release_rejection=size_too_small`、放行阶段的 `SKIP` 和两条 `UNSENT`。 |
 | `sizing.py` 的 `size_plan` | 以原始带宽边界筛选深度，再用保护限价折算数量。首档价格 100、带宽 25 bp 时，买入上界为 100.25，卖出下界为 99.75。 |
 | `maker.py` 的 `_candidate` 和 `sizing.py` 的 `_smaller_plan` | 买 Maker 降档时检查自身买盘的累计退出量。0.1005 的可退出量按 0.001 步长命中 0.100。 |
-| `accounts.py` 的 `_bitget_leverage` | 实例覆盖的 `settings` 读回值只用于当次检查。随后按缓存查询仍得到原适配器确认的杠杆。 |
+| `accounts.py` 的 `_bitget_leverage` | 原始适配器校验统一守护缓存读写与异常失效；未定制合约读取仍保留整份有效账户设置缓存（兼容跨合约缓存复用），而未确认的远程写失败主动清空缓存。 |
+| `maker.py` 的 `_candidate` 与 `engine.py` 的 `authorize` / `check_release` | 对冲深度倍数上界与退出最小数量纳入降档候选；Maker 发送前及双 Taker 放行屏障前复核最新时点与全部路由腿 OI 新鲜度。 |
 
 上述文件均在 `tools/crossex_exec/`。五条回归位于 `tests/test_phase2_hotfix.py`。旧夹具的对冲深度从约 60 U 调到约 80 U，使默认 20% 深度预算能继续验证接近 15 U 的挂单。
 

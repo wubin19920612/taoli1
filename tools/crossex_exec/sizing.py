@@ -22,7 +22,7 @@ def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
 
 
 def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, edge_check,
-                  active_depth_legs=(0, 1), *, extra_step_levels=()):
+                  active_depth_legs=(0, 1), *, extra_step_levels=(), extra_quantities=()):
     boundaries = {dec(0), quantity}
     active_levels = [books[0].asks if leg == 0 else books[1].bids for leg in active_depth_legs]
     for levels in (*active_levels, *extra_step_levels):
@@ -32,6 +32,10 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
             if cumulative >= quantity:
                 break
             boundaries.add((cumulative // step) * step)
+    for candidate in extra_quantities:
+        q_cand = (dec(candidate) // step) * step
+        if 0 < q_cand < quantity:
+            boundaries.add(q_cand)
 
     # 相邻边界之间两腿限价都恒定，可直接计算该段满足交易所下限的首个步长。
     ordered = sorted(boundaries, reverse=True)
@@ -60,7 +64,8 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
 
 
 def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150,
-              edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1), extra_step_levels=()):
+              edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1), extra_step_levels=(),
+              extra_quantities=()):
     if len(instruments) != 2 or len(books) != 2 or len(interests) != 2:
         raise ValueError('two_legs_required')
     if active_depth_legs not in ((0,), (1,), (0, 1)) or any(type(leg) is not int for leg in active_depth_legs):
@@ -143,7 +148,8 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
         raise ValueError('size_too_small')
     if below_minimum or (edge_check is not None and not edge_check(quantity, fills, limits)):
         smaller = _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd,
-                                edge_check or (lambda *_: True), active_depth_legs, extra_step_levels=extra_step_levels)
+                                edge_check or (lambda *_: True), active_depth_legs,
+                                extra_step_levels=extra_step_levels, extra_quantities=extra_quantities)
         if smaller is not None:
             q, limits = smaller
             plan.update(quantity=str(q), limits=limits, stepped_down_from=str(quantity))

@@ -634,8 +634,9 @@ class Accounts:
             else:
                 data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
         except Exception:
-            with self._bitget_settings_lock:
-                self._bitget_settings_cache = None
+            if can_cache:
+                with self._bitget_settings_lock:
+                    self._bitget_settings_cache = None
             raise BitgetLeverageSkipped(symbol, 'settings_read_failed') from None
         try:
             leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
@@ -643,10 +644,11 @@ class Accounts:
                 deadline()
             if cached is None and can_cache:
                 with self._bitget_settings_lock:
-                    self._bitget_settings_cache = (self.clock(), deepcopy(data)) if leverage is not None else None
+                    self._bitget_settings_cache = (self.clock(), deepcopy(data))
         except Exception:
-            with self._bitget_settings_lock:
-                self._bitget_settings_cache = None
+            if can_cache:
+                with self._bitget_settings_lock:
+                    self._bitget_settings_cache = None
             raise
         if leverage is not None:
             self.bitget_symbol_configs[symbol] = dict(marginMode='crossed', leverage=str(leverage))
@@ -720,6 +722,11 @@ class Accounts:
                 attempt = _LeverageAttempt(exchange, symbol, venue, store, can_open, self.clock, deadline, before, target)
                 try:
                     attempt.set_and_confirm(self._read_leverage)
+                except Exception:
+                    if exchange == 'bitget' and attempt.sent:
+                        with self._bitget_settings_lock:
+                            self._bitget_settings_cache = None
+                    raise
                 finally:
                     any_sent = any_sent or attempt.sent
             current.update(exchange=None, symbol=None, step='finish')

@@ -402,14 +402,22 @@ class Engine:
                 limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
                 # 在前置检查结束后取时，让最终定仓和收益复核共用同一时点和费率。
                 self._check_watch_epoch(pair)
-                now=self.clock()
-                if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
-                    raise ValueError('open_gate_changed')
-                limits.books(pair['last_books'],now,send=True)
+                now = self.clock()
                 if config:
                     fees = self.fees_for(instruments, now)
                     self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
                                          available=available)
+                now = self.clock()
+                if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
+                    raise ValueError('open_gate_changed')
+                limits.books(pair['last_books'], now, send=True)
+                if config:
+                    fees = self.fees_for(instruments, now)
+                    check_gate_send_oi(instruments, pair['open_interests'], now, 'release', bounded_oi_failures)
+                    routed = [n for n, inst in enumerate(instruments) if oi_urls(inst.market)]
+                    stale = [n for n in routed if not 0 <= dec(now) - dec(pair['open_interests'][n]['at']) <= 300]
+                    if stale:
+                        raise oi_missing_error(instruments, stale, 'release', 'not_used_by_sizing')
                     send_review(pair, ordered, fees, now)
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
@@ -2034,7 +2042,13 @@ class Engine:
             if effective > dec(pair['baseline_at_open']):
                 raise ValueError('baseline_changed')
             limits.funding(funding)
-            check_gate_send_oi(instruments, pair['open_interests'], self.clock(), 'send', bounded_oi_failures)
+            now_oi = self.clock()
+            check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
+            stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if oi_urls(inst.market)}
+                        | set(pair['sizing']['oi_legs_used'])
+                        if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
+            if stale_oi:
+                raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
             rates = self.maker_fees_for(instruments)
             limits.outlier(tuple(i.market.exchange for i in instruments), books, self.reference_snapshot(instruments),
                            quote['excess_bps'], self.clock())
