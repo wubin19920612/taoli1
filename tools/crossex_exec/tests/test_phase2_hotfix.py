@@ -505,12 +505,13 @@ def test_consume_triggers_prioritizes_higher_spread_candidates():
 
         source = Mock()
         source.poll.side_effect = [[
+            {'id': 'huge', 'open_spread_pct': 10 ** 309},
             {'id': 'low', 'open_spread_pct': 0.21},
             {'id': 'high', 'open_spread_pct': 0.72},
             {'id': 'mid', 'open_spread_pct': 0.38},
-        ], None, None]
+        ], None, None, None]
         pending = deque()
         stub = Stub()
-        for _ in range(3):
+        for _ in range(4):
             cli.consume_triggers(stub, store, source, pending)
-        assert seen == ['high', 'mid', 'low']
+        assert seen == ['high', 'mid', 'low', 'huge']

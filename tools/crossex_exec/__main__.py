@@ -185,8 +185,11 @@ def _trigger_priority(row):
     spread = row.get('open_spread_pct')
     if isinstance(spread, (int, float)) and not isinstance(spread, bool):
         import math
-        if math.isfinite(spread):
-            return float(spread)
+        try:
+            if math.isfinite(spread):
+                return float(spread)
+        except OverflowError:
+            return 0.0
     return 0.0
 
 

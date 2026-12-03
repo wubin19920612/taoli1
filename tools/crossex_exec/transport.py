@@ -117,7 +117,7 @@ class Transport:
             code = str(data.get('label' if self.venue=='gate' else 'code','')) if isinstance(data,dict) else ''
             if response.status == 429 or code in ('429','429000','TOO_MANY_REQUESTS'):
                 with self.lock:
-                    if group == 'fee':
+                    if group == 'fee' and self.venue == 'bitget':
                         self.fee_paused = time.monotonic() + 60
                     else:
                         self.paused = time.monotonic() + 60

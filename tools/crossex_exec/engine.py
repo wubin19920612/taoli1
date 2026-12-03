@@ -1049,7 +1049,8 @@ class Engine:
                         times={k:v.captured_at for k,v in versions.items()}))
                     if keys-set(rates):
                         self.store.event('FEES_UNAVAILABLE',{'markets':sorted(keys-set(rates))})
-            self.next_fees=now+(30 if keys-set(rates) else 3600)
+            oldest = min((v.captured_at for k, v in self.accounts.fee_snapshots.items() if k in keys), default=now)
+            self.next_fees = now + 30 if keys - set(rates) else min(now + 3600, max(now + 30, oldest + 3300))
             self.fee_keys=keys
 
     def refresh_baselines(self):
