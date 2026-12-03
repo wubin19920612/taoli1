@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 MAX_WATCH_CANDIDATES = 8
 WATCH_OFFSETS = (1.0, 3.0, 6.0, 10.0)
-RECOVERABLE = {'review_rejected', 'book_skew', 'book_stale', 'not_single_venue_outlier'}
+RECOVERABLE = {'review_rejected', 'size_too_small', 'book_skew', 'book_stale', 'not_single_venue_outlier'}
 
 
 @dataclass

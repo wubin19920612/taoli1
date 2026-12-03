@@ -635,7 +635,7 @@ class Accounts:
             leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
             if deadline is not None:
                 deadline()
-            elif cached is None:
+            if cached is None:
                 with self._bitget_settings_lock:
                     self._bitget_settings_cache = (self.clock(), deepcopy(data))
         except Exception:
