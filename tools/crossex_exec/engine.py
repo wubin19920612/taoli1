@@ -348,10 +348,11 @@ class Engine:
                     if effective > dec(pair['baseline_at_open']):
                         pair['baseline_at_open'] = str(effective)
                 limits.flat(dict(state,baseline_bps=pair['baseline_at_open']))
-                fees=self.fees_for(instruments)
+                now = self.clock()
+                fees = self.fees_for(instruments, now)
                 limits.funding(pair['funding'])
-                self.check_send_size(pair,orders,instruments)
-                pricing=send_review(pair,orders,fees,self.clock())
+                self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                pricing = send_review(pair, orders, fees, now)
                 evidence=limits.outlier(venues,pair['last_books'],self.reference_snapshot(instruments),
                                                       pricing['excess_bps'],self.clock())
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
@@ -386,7 +387,8 @@ class Engine:
             try:
                 instruments=[Instrument.load(i) for i in pair['instruments']]
                 self.check_send_config(pair,instruments)
-                self.check_send_size(pair,sorted(intents,key=lambda o:o['leg']),instruments,stage='release')
+                ordered = sorted(intents, key=lambda o: o['leg'])
+                self.check_send_size(pair, ordered, instruments, stage='release')
                 if not self.can_open(ignore_cids={i['cid'] for i in intents}):
                     raise ValueError('open_gate_changed')
                 config=pair.get('config_at_open')
@@ -395,17 +397,16 @@ class Engine:
                 for intent in intents:
                     self.check_order(intent)
                 limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
-                # Last check: all preceding reads/commits consume this budget.
-                # Success performs no further I/O before releasing BOTH senders.
+                # 在前置检查结束后取时，让最终定仓和收益复核共用同一时点和费率。
                 self._check_watch_epoch(pair)
                 now=self.clock()
                 if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
                     raise ValueError('open_gate_changed')
                 limits.books(pair['last_books'],now,send=True)
                 if config:
-                    check_gate_send_oi(instruments,pair['open_interests'],now,'release',bounded_oi_failures)
-                    send_review(pair, sorted(intents, key=lambda order: order['leg']),
-                                self.fees_for(instruments, now), now)
+                    fees = self.fees_for(instruments, now)
+                    self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now)
+                    send_review(pair, ordered, fees, now)
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
                 if 'watch_pause_epoch' in pair:
@@ -431,7 +432,7 @@ class Engine:
             if [i.dump() for i in current]!=[i.dump() for i in instruments]:
                 raise ValueError('send_catalog_changed')
 
-    def check_send_size(self,pair,orders,instruments,*,stage='send'):
+    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None):
         config=pair.get('config_at_open')
         if not config:
             return
@@ -444,14 +445,17 @@ class Engine:
                       self.limits.exposure(self.account_cache.read())+own)
         common=[i.common() for i in instruments]
         interests=pair['open_interests']
-        now=self.clock()
+        if now is None:
+            now = self.clock()
         check_gate_send_oi(instruments,interests,now,stage,bounded_oi_failures)
         # 旧计划使用原有的 3 bp。新计划在发送和放行时按当前成本及盘口复算，且不得扩大原预算带宽。
         band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
         if band > 3:
             prices = _taker_top_prices(common_books)
             excess = (prices[1] / prices[0] - 1) * 10000 - dec(pair['baseline_at_open'])
-            fee_bps = 2 * sum(map(dec, self.fees_for(instruments, now))) * 10000
+            if fees is None:
+                fees = self.fees_for(instruments, now)
+            fee_bps = 2 * sum(map(dec, fees)) * 10000
             current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now)
             band = min(band, current_band)
         plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,

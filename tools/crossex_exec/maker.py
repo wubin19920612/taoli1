@@ -209,11 +209,11 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     maker_spec = common[m].spec
     max_qty = min(dec(maker_spec.max_qty), floor_step(maker_cap / price, step))
     sizing_instruments[m] = replace(common[m], spec=replace(maker_spec, max_qty=str(max_qty)))
-    config = dict(values, order_usd_max=maker_cap,
-                  depth_fraction=max(dec(values['depth_fraction']), dec(1) / depth_mult))
+    config = dict(values, order_usd_max=maker_cap)
     plan = size_plan(sizing_instruments, books, interests, config, available, now,
                      hard_leg_usd=leg_cap, edge_check=edge_check,
-                     depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,))
+                     depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
+                     extra_step_levels=(books[0].bids,) if m == 0 else ())
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:

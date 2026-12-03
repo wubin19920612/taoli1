@@ -21,10 +21,11 @@ def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
     return fills, limits
 
 
-def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, edge_check, active_depth_legs=(0, 1)):
+def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, edge_check,
+                  active_depth_legs=(0, 1), *, extra_step_levels=()):
     boundaries = {dec(0), quantity}
-    for leg in active_depth_legs:
-        levels = books[0].asks if leg == 0 else books[1].bids
+    active_levels = [books[0].asks if leg == 0 else books[1].bids for leg in active_depth_legs]
+    for levels in (*active_levels, *extra_step_levels):
         cumulative = dec(0)
         for _, volume in levels:
             cumulative += dec(volume)
@@ -59,7 +60,7 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
 
 
 def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150,
-              edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1)):
+              edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1), extra_step_levels=()):
     if len(instruments) != 2 or len(books) != 2 or len(interests) != 2:
         raise ValueError('two_legs_required')
     if active_depth_legs not in ((0,), (1,), (0, 1)) or any(type(leg) is not int for leg in active_depth_legs):
@@ -96,13 +97,17 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
         if any(p <= 0 or q < 0 for p, q in levels):
             raise ValueError('invalid_depth')
         available_quantities.append(sum((q for _, q in levels), dec(0)))
-        band = dec(limit_price(levels[0][0], side, i.tick, bps=depth_band_bps))
-        eligible = [(p, q) for p, q in levels if (p <= band if side == 'buy' else p >= band)]
+        top = levels[0][0]
+        offset = top * depth_band_bps / 10000
+        raw_band = top + offset if side == 'buy' else top - offset
+        eligible = [(p, q) for p, q in levels if (p <= raw_band if side == 'buy' else p >= raw_band)]
         depths.append(sum((p*q for p, q in eligible), dec(0)))
         # 先把限价向外取整计入预算，再把数量向下取整。
-        deepest = max((p for p, q in eligible), default=band) if side == 'buy' else min((p for p, q in eligible), default=band)
-        top_sell = max(dec(levels[0][0]), dec(limit_price(levels[0][0], side, i.tick)))
-        prices.append(dec(limit_price(deepest, side, i.tick)) if side == 'buy' else top_sell)
+        if side == 'buy':
+            deepest = max(p for p, _ in eligible)
+            prices.append(dec(limit_price(deepest, side, i.tick)))
+        else:
+            prices.append(max(top, dec(limit_price(top, side, i.tick))))
     remaining = max(dec(0), dec(remaining_total))
     cap_usd = min(dec(config['order_usd_max']), dec(hard_leg_usd), dec(150))
     constraints = dict(order_usd_max=cap_usd,
@@ -138,7 +143,7 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
         raise ValueError('size_too_small')
     if below_minimum or (edge_check is not None and not edge_check(quantity, fills, limits)):
         smaller = _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd,
-                                edge_check or (lambda *_: True), active_depth_legs)
+                                edge_check or (lambda *_: True), active_depth_legs, extra_step_levels=extra_step_levels)
         if smaller is not None:
             q, limits = smaller
             plan.update(quantity=str(q), limits=limits, stepped_down_from=str(quantity))

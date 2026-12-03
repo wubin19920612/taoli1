@@ -7,9 +7,9 @@ import pytest
 from round15_simulator import ProgramWorld
 from test_auto_leverage import BG_LEVERAGE, BG_SETTINGS, BITGET, GATE, LeverageHTTP, events
 from test_exec import setUpModule, tearDownModule
-from test_phase1_wp2 import active, price, settings, sim
+from test_phase1_wp2 import active, enqueue, price, settings, sim
 from test_phase2_wp2 import inputs
-from tools.crossex_exec import maker
+from tools.crossex_exec import engine, maker
 from tools.crossex_exec.accounts import Accounts, FeeSnapshot
 from tools.crossex_exec.adapters import Bitget, CrossEx
 from tools.crossex_exec.sizing import size_plan
@@ -61,8 +61,8 @@ def world():
 
 
 def shallow_maker_books(world, maker_leg):
-    bid_qty = ['.30', '.60'] if maker_leg == 0 else ['1', '.02']
-    ask_qty = ['.02', '1'] if maker_leg == 0 else ['.60', '.30']
+    bid_qty = ['.30', '.80'] if maker_leg == 0 else ['1', '.02']
+    ask_qty = ['.02', '1'] if maker_leg == 0 else ['.80', '.30']
     return [Book([[str(p), bid_qty[n]]], [[str(p + dec('.01')), ask_qty[n]]], world.now, world.now)
             for n, p in enumerate(world.prices)]
 
@@ -117,7 +117,7 @@ def test_maker_requires_all_routed_oi_before_reserving(world):
 def test_maker_counts_hedge_depth_inside_configured_buffer(world):
     prepare_maker(world, 0)
     books = shallow_maker_books(world, 0)
-    books[1].bids = [['100.50', '.10'], ['100.42', '.50']]
+    books[1].bids = [['100.50', '.10'], ['100.42', '.70']]
     world.market.books = lambda _: books
     world.engine.settings.update(dict(maker_hedge_buffer_bps=12), source='admin_api')
     world.open()
@@ -241,3 +241,87 @@ def test_active_book_qty_cap_never_rounds_up():
     args['instruments'][0].spec = replace(args['instruments'][0].spec, min_qty='.089')
     with pytest.raises(ValueError, match='^size_too_small$'):
         sizing(args, active_depth_legs=(1,), depth_band_bps=15)
+
+
+def test_maker_respects_configured_depth_fraction():
+    args = inputs()
+    args['maker_fees'] = {args['instruments'][0].market.key: '0'}
+    args['values']['depth_fraction'] = '.01'
+    quote = maker.quote_maker(**args)
+    assert dec(quote['sizing']['constraints']['depth']) == dec('10.10')
+    assert dec(quote['quantity']) == dec('.100')
+    assert dec(quote['hedge_depth_mult']) >= 3
+
+
+def test_watch_release_fee_jump_rejects_both_legs(sim):
+    settings(sim, watch_window_seconds=12)
+    for inst in sim.market.mapping.values():
+        inst.spec = replace(inst.spec, min_notional='25')
+    enqueue(sim)
+    sim.now[0] += 1
+    sim.market.books = lambda _: [Book([['99.99', '10']], [['100', '.1'], ['100.08', '5']], sim.now[0]),
+                                  Book([['100.48', '5']], [['100.49', '10']], sim.now[0])]
+    runtime = sim.engine
+    low, high = ['.0002'] * 2, ['.0003875'] * 2
+    send_review = engine.send_review
+
+    def release(orders):
+        with patch.object(runtime, 'fees_for', side_effect=[low, high]) as fees:
+            with pytest.raises(ValueError, match='^size_too_small$') as rejected:
+                runtime.check_release(list(reversed(orders)))
+        assert fees.call_count == 2
+        raise rejected.value
+
+    with patch.object(runtime.executor, 'check_release', side_effect=release) as gate, \
+            patch.object(runtime, 'check_send_size', wraps=runtime.check_send_size) as size, \
+            patch.object(engine, 'send_review', wraps=engine.send_review) as review:
+        assert runtime.step_watch()
+    gate.assert_called_once()
+    review.assert_called_once()
+    send, early_release, final_release = size.call_args_list
+    assert send.kwargs['fees'] is review.call_args.args[2]
+    assert send.kwargs['now'] == review.call_args.args[3]
+    assert early_release.kwargs == dict(stage='release')
+    assert final_release.kwargs['fees'] is high and final_release.kwargs['now'] == sim.now[0]
+    pair, = sim.store.pairs()
+    assert pair['release_rejection'] == 'size_too_small'
+    # 新费率下收益仍合格，拒单来自带宽收窄后第二档不能计入深度预算。
+    assert dec(send_review(pair, send.args[1], high, sim.now[0])['target_net_bps']) >= 5
+    skip, = sim.skips()
+    assert (skip['stage'], skip['reason']) == ('release', 'size_too_small')
+    assert [o['state'] for o in sim.store.all_orders()] == ['UNSENT', 'UNSENT']
+    assert not any(event[0] == 'place' for event in sim.trace)
+
+
+def test_depth_band_excludes_levels_beyond_unrounded_boundary():
+    args = inputs()
+    for inst in args['instruments']:
+        inst.tick = '.1'
+    args['values'].update(order_usd_max=150, depth_fraction='.5')
+    args['books'][0].asks = [['100', '1'], ['100.2', '1'], ['100.3', '10']]
+    args['books'][1].bids = [['100', '1'], ['99.8', '1'], ['99.7', '10']]
+    plan = sizing(args, depth_band_bps=25)
+    assert list(map(dec, plan['depth_usd'])) == [dec('200.2'), dec('199.8')]
+    # 深度预算为 99.9 U，买腿按带内最深价 100.2 的保护限价 100.3 折算数量。
+    assert dec(plan['quantity']) == dec('.996')
+
+
+def test_buy_maker_steps_down_to_own_exit_depth():
+    args = inputs()
+    args['maker_fees'] = {args['instruments'][0].market.key: '0'}
+    args['books'][0].bids = [['100', '.060'], ['99.99', '.0405']]
+    quote = maker.quote_maker(**args)
+    assert dec(quote['quantity']) == dec('.100') < dec(quote['sizing']['stepped_down_from'])
+
+
+def test_bitget_deadline_read_with_instance_settings_preserves_cache():
+    http = LeverageHTTP()
+    accounts = Accounts(CrossEx(http), Bitget(http), risk_confirmed=True)
+    original = accounts._bitget_leverage(BITGET)
+    data = dict(http.responses[BG_SETTINGS], symbolConfigList=[
+        dict(row, leverage='9') for row in http.responses[BG_SETTINGS]['symbolConfigList']])
+    with patch.object(accounts.bitget, 'settings', return_value=data) as read:
+        assert accounts._bitget_leverage(BITGET, deadline=lambda: 42) == 9
+    read.assert_called_once_with(deadline=42)
+    assert original != 9
+    assert accounts._bitget_leverage(BITGET, use_cached_settings=True, cache_only=True) == original
