@@ -437,3 +437,29 @@ def test_maker_steps_down_to_hedge_depth_multiple_ceiling():
     quote = maker.quote_maker(**args)
     assert dec(quote['quantity']) == dec('.120') < dec(quote['sizing']['stepped_down_from'])
     assert dec(quote['hedge_depth_mult']) == 3
+
+
+def test_static_infeasible_min_notional_skips_immediately_without_watching():
+    from round15_simulator import ProgramWorld
+    world = ProgramWorld(path=':memory:')
+    try:
+        world.engine.settings.update(dict(watch_window_seconds=12), source='admin_api')
+        world.instruments[0].spec = replace(world.instruments[0].spec, min_notional='51')
+        world.prices = world.entry_prices = [dec('100'), dec('100.52')]
+        world.advance()
+        world.open()
+        assert not world.engine._watch
+    finally:
+        world.close()
+
+
+def test_sell_maker_off_grid_ask_uses_tick_aligned_maker_price():
+    args = inputs()
+    sell = args['instruments'][1]
+    sell.tick = '.1'
+    sell.spec = replace(sell.spec, min_notional='14.96')
+    args['maker_fees'] = {sell.market.key: '0'}
+    args['books'][1].asks = [['101.01', '10']]
+    quote = maker.quote_maker(**args)
+    assert dec(quote['maker_price']) == dec('101.1')
+    assert dec(quote['quantity']) * dec(quote['maker_price']) >= dec('14.96')

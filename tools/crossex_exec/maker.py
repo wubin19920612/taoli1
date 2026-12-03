@@ -170,9 +170,9 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         depth = sum((p * qty for p, qty in levels if (p >= hedge if h else p <= hedge)), dec(0))
         if depth < depth_mult * q * ref:
             return None
-        # 买入减空取最优卖价作名义额下界，卖出减多取吃满数量后的保护卖价。
+        # 买入减空取对齐 tick 后的卖挂限价作名义额下界，卖出减多取吃满数量后的保护卖价。
         deepest = walk(exit_levels, quantity=q)['deepest']
-        exit_price = ask if m else dec(reduction_limit_price(deepest, 'sell', common[m].tick, exit_bps))
+        exit_price = price if m else dec(reduction_limit_price(deepest, 'sell', common[m].tick, exit_bps))
         def min_quantity(leg, at_price, increment):
             spec = common[leg].spec
             return ceil_step(max(dec(spec.min_qty), dec(spec.min_notional) / at_price), increment)
@@ -220,7 +220,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         hedge_cum += p_lvl * q_lvl
         extra_q.append(floor_step(hedge_cum / (depth_mult * ref), step))
     for ex_p, _ in exit_levels:
-        ex_price = ask if m else dec(reduction_limit_price(ex_p, 'sell', common[m].tick, exit_bps))
+        ex_price = price if m else dec(reduction_limit_price(ex_p, 'sell', common[m].tick, exit_bps))
         min_red = ceil_step(max(dec(maker_spec.min_qty), dec(maker_spec.min_notional) / ex_price), steps[m])
         extra_q.append(ceil_step(min_red, step))
     config = dict(values, order_usd_max=maker_cap)

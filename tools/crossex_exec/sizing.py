@@ -1,8 +1,19 @@
 """按两腿共同的基础币单位定仓，数量始终向下取整。"""
-from decimal import ROUND_CEILING, ROUND_FLOOR
+from decimal import ROUND_CEILING, ROUND_FLOOR, localcontext
 
 from tools.fill_sim.core import common_step, dec, walk
 from .policy import limit_price
+
+
+def _passive_price(book, side, tick):
+    raw, tick = dec((book.bids if side == 'buy' else book.asks)[0][0]), dec(tick)
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(raw.as_tuple().digits), len(tick.as_tuple().digits),
+                       raw.adjusted() - tick.as_tuple().exponent + 2)
+        units, rem = divmod(raw, tick)
+        if side == 'sell' and rem:
+            units += 1
+        return units * tick
 
 
 def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
@@ -12,8 +23,8 @@ def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
             fill = walk(book.asks if side == 'buy' else book.bids, quantity=quantity)
             limit = limit_price(fill['deepest'], side, i.tick)
         else:
-            price = dec((book.bids if side == 'buy' else book.asks)[0][0])
-            limit = str(price)
+            price = _passive_price(book, side, i.tick)
+            limit = format(price, 'f')
             fill = dict(qty=str(quantity), notional=str(quantity * price), vwap=limit,
                         deepest=limit, levels=1, slippage_bps='0')
         fills.append(fill)
@@ -89,8 +100,11 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
             resting = book.bids if side == 'buy' else book.asks
             if not resting:
                 raise ValueError('size_too_small')
-            price, volume = map(dec, resting[0])
-            if price <= 0 or volume <= 0:
+            raw_price, volume = map(dec, resting[0])
+            if raw_price <= 0 or volume <= 0:
+                raise ValueError('invalid_depth')
+            price = _passive_price(book, side, i.tick)
+            if price <= 0:
                 raise ValueError('invalid_depth')
             depths.append(None)
             prices.append(price)

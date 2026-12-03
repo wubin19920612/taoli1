@@ -176,6 +176,49 @@ def _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now):
     return min(dec(25), max(dec(3), -gap)), gap
 
 
+def _spec_feasible(instruments, books, values, hard_leg_usd, maker_rates=()):
+    """判断静态合约最小单量/最小名义额是否在当前价格下至少存在一条合法上限内的开仓路径。"""
+    from tools.fill_sim.core import common_step
+    common = [i.common() for i in instruments]
+    step = common_step(*(c.spec.qty_step for c in common))
+    max_cap_qty = min(dec(c.spec.max_qty) for c in common)
+    cap = min(dec(values['order_usd_max']), dec(hard_leg_usd), dec(150))
+    try:
+        ask, bid = _taker_top_prices(books)
+        t_prices = [dec(maker.ceil_tick(ask * dec('1.0003'), common[0].tick)),
+                    max(bid, dec(maker.floor_tick(bid * dec('0.9997'), common[1].tick)))]
+        q_taker = max(maker.ceil_step(max(dec(c.spec.min_qty), dec(c.spec.min_notional) / p), step)
+                      for c, p in zip(common, t_prices))
+        if q_taker <= max_cap_qty and all(q_taker * p <= cap for p in t_prices):
+            return True
+    except Exception:
+        pass
+    if values.get('maker_enabled') == 1:
+        maker_cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
+        buffer = dec(values.get('maker_hedge_buffer_bps', 3))
+        steps = [c.spec.qty_step for c in common]
+        for m_leg, inst in enumerate(instruments):
+            if inst.market.key not in maker_rates:
+                continue
+            try:
+                h_leg = 1 - m_leg
+                p_m = (maker.ceil_tick(books[1].asks[0][0], common[1].tick) if m_leg
+                       else maker.floor_tick(books[0].bids[0][0], common[0].tick))
+                ref_h = dec(books[h_leg].bids[0][0] if h_leg else books[h_leg].asks[0][0])
+                p_h = (maker.floor_tick(ref_h * (1 - buffer / 10000), common[h_leg].tick) if h_leg
+                       else maker.ceil_tick(ref_h * (1 + buffer / 10000), common[h_leg].tick))
+                if p_m <= 0 or p_h <= 0:
+                    continue
+                min_m = maker.ceil_step(max(dec(common[m_leg].spec.min_qty), dec(common[m_leg].spec.min_notional) / p_m), steps[m_leg])
+                min_h = maker.ceil_step(max(dec(common[h_leg].spec.min_qty), dec(common[h_leg].spec.min_notional) / p_h), step)
+                q_m = maker.ceil_step(max(min_m, min_h), step)
+                if q_m <= max_cap_qty and q_m * p_m <= maker_cap and q_m * p_h <= cap:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def _refresh_account_fees(accounts, instruments):
     target = accounts.fees.side_effect if callable(getattr(accounts.fees, 'side_effect', None)) else accounts.fees
     try:
@@ -402,23 +445,28 @@ class Engine:
                 limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
                 # 在前置检查结束后取时，让最终定仓和收益复核共用同一时点和费率。
                 self._check_watch_epoch(pair)
-                now = self.clock()
-                if config:
-                    fees = self.fees_for(instruments, now)
-                    self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
-                                         available=available)
-                now = self.clock()
-                if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
-                    raise ValueError('open_gate_changed')
-                limits.books(pair['last_books'], now, send=True)
-                if config:
-                    fees = self.fees_for(instruments, now)
-                    check_gate_send_oi(instruments, pair['open_interests'], now, 'release', bounded_oi_failures)
-                    routed = [n for n, inst in enumerate(instruments) if oi_urls(inst.market)]
-                    stale = [n for n in routed if not 0 <= dec(now) - dec(pair['open_interests'][n]['at']) <= 300]
-                    if stale:
-                        raise oi_missing_error(instruments, stale, 'release', 'not_used_by_sizing')
-                    send_review(pair, ordered, fees, now)
+                for _ in range(3):
+                    now = self.clock()
+                    if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
+                        raise ValueError('open_gate_changed')
+                    limits.books(pair['last_books'], now, send=True)
+                    if config:
+                        fees = self.fees_for(instruments, now)
+                        self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
+                                             available=available)
+                        send_review(pair, ordered, fees, now)
+                    if self.clock() == now:
+                        break
+                else:
+                    now = self.clock()
+                    if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
+                        raise ValueError('open_gate_changed')
+                    limits.books(pair['last_books'], now, send=True)
+                    if config:
+                        fees = self.fees_for(instruments, now)
+                        self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
+                                             available=available)
+                        send_review(pair, ordered, fees, now)
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
                 if 'watch_pause_epoch' in pair:
@@ -797,6 +845,9 @@ class Engine:
                         error.maker_context = books, effective, interests, available
                     if values.get('watch_window_seconds', 0) > 0:
                         error.top_gap_bps = top_gap
+                        if plain_reason == 'size_too_small':
+                            error.spec_feasible = _spec_feasible(
+                                instruments, books, values, self.limits.leg, self.maker_fees_for(instruments))
                 raise
 
     def reference_snapshot(self,instruments):
@@ -1893,7 +1944,9 @@ class Engine:
                 self._finish_watch(item, reason if reason in RECOVERABLE else item.last_reason, 'watch_expired')
                 return
             max_gap = dec(config['values'].get('watch_max_gap_bps', 10)) if watch_eligible else dec(10)
-            if watch_eligible and reason in RECOVERABLE and (item is not None or getattr(error, 'top_gap_bps', 0) <= max_gap):
+            if (watch_eligible and reason in RECOVERABLE
+                    and (item is not None or (getattr(error, 'top_gap_bps', 0) <= max_gap
+                                              and (reason != 'size_too_small' or getattr(error, 'spec_feasible', False))))):
                 self._watch_rejection(payload, key, claimed_at, config, reason, item, pause_epoch)
                 return
             diagnostics={}
@@ -2052,7 +2105,7 @@ class Engine:
             rates = self.maker_fees_for(instruments)
             limits.outlier(tuple(i.market.exchange for i in instruments), books, self.reference_snapshot(instruments),
                            quote['excess_bps'], self.clock())
-            if (not self._can_open(reserved_pair=pair['id']) or self.fees_for(instruments) != fees
+            if (not self._can_open({order['cid']}, reserved_pair=pair['id']) or self.fees_for(instruments) != fees
                     or instruments[leg].market.key not in rates
                     or max(dec(0), dec(rates[instruments[leg].market.key])) != dec(reservation['maker_fee_rate'])
                     or self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at
