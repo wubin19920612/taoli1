@@ -179,6 +179,17 @@ def emit_engine_alert(store,reason):
     emit('alert',reason=reason,**details)
 
 
+def _trigger_priority(row):
+    if not isinstance(row, dict):
+        return 0.0
+    spread = row.get('open_spread_pct')
+    if isinstance(spread, (int, float)) and not isinstance(spread, bool):
+        import math
+        if math.isfinite(spread):
+            return float(spread)
+    return 0.0
+
+
 def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0):
     """单线程页内快扫：纯本地跳过在预算内连续推进，进入重度阶段立即让权回 tick。"""
     if not engine.can_open():
@@ -187,9 +198,10 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
     if polled:
         seen_ids = {r.get('id') for r in polled if isinstance(r, dict) and r.get('id') is not None}
         tail = [r for r in pending_rows if not (isinstance(r, dict) and r.get('id') in seen_ids)]
+        merged = list(polled) + tail[:max(0, 600 - len(polled))]
+        merged.sort(key=_trigger_priority, reverse=True)
         pending_rows.clear()
-        pending_rows.extend(polled)
-        pending_rows.extend(tail[:max(0, 600 - len(pending_rows))])
+        pending_rows.extend(merged)
     if not pending_rows:
         return
     mono = monotonic or getattr(time, 'monotonic', time.time)

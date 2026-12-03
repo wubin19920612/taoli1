@@ -47,24 +47,25 @@ class Transport:
                                          and not parsed.path and not parsed.username and not parsed.query):
             raise ValueError('private_origin_not_allowed')
         self.parsed, self.timeout = parsed, timeout
-        self.lock, self.history, self.paused = threading.Lock(), defaultdict(deque), 0
+        self.lock, self.history, self.paused, self.fee_paused = threading.Lock(), defaultdict(deque), 0, 0
         self.inflight=defaultdict(int)
 
     def admit(self, group='query', budget_deadline=None):
         limit = (20 if self.venue == 'gate' else 10) if group == 'query' else (10 if group == 'write' else 5)
         if self.venue == 'bitget' and group == 'fee':
-            limit = 3
+            limit = 2
         deadline = min(time.monotonic()+2,budget_deadline) if budget_deadline is not None else time.monotonic()+2
         while True:
             with self.lock:
                 now = time.monotonic()
+                paused = max(self.paused, self.fee_paused) if group == 'fee' else self.paused
                 history = self.history[group]
                 while history and history[0] <= now-1.05:
                     history.popleft()
-                if now<deadline and now >= self.paused and len(history)+self.inflight[group] < limit:
+                if now<deadline and now >= paused and len(history)+self.inflight[group] < limit:
                     self.inflight[group]+=1
                     return
-                if now >= deadline or self.paused > deadline:
+                if now >= deadline or paused > deadline:
                     raise APIError('rate_limited')
             time.sleep(.01)
 
@@ -116,7 +117,10 @@ class Transport:
             code = str(data.get('label' if self.venue=='gate' else 'code','')) if isinstance(data,dict) else ''
             if response.status == 429 or code in ('429','429000','TOO_MANY_REQUESTS'):
                 with self.lock:
-                    self.paused = time.monotonic()+60
+                    if group == 'fee':
+                        self.fee_paused = time.monotonic() + 60
+                    else:
+                        self.paused = time.monotonic() + 60
                 raise APIError('rate_limited')
             if response.status >= 500 or 300 <= response.status < 400:
                 raise APIError('unknown')

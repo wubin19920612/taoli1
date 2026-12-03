@@ -219,15 +219,11 @@ def _spec_feasible(instruments, books, values, hard_leg_usd, maker_rates=()):
     return False
 
 
-def _refresh_account_fees(accounts, instruments):
-    target = accounts.fees.side_effect if callable(getattr(accounts.fees, 'side_effect', None)) else accounts.fees
-    try:
-        params = inspect.signature(target).parameters
-        accepts_prune = ('prune' in params
-                         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()))
-    except (TypeError, ValueError):
-        accepts_prune = False
-    return accounts.fees(instruments, prune=True) if accepts_prune else accounts.fees(instruments)
+def _refresh_account_fees(accounts, instruments, *, max_age_seconds=None):
+    options = {'prune': True}
+    if max_age_seconds is not None:
+        options['max_age_seconds'] = max_age_seconds
+    return accounts.fees(instruments, **_supported_options(accounts.fees, **options))
 
 
 class Engine:
@@ -1035,9 +1031,10 @@ class Engine:
         instruments=tuple(i for i in self.market.mapping.values() if i.spec.base in (self.bases or ()) or i.market.key in self.requested_markets)
         keys={i.market.key for i in instruments}
         if now>=self.next_fees or keys!=self.fee_keys:
+            incremental = None if now >= self.next_fees else 2700
             try:
                 if instruments:
-                    rates=_refresh_account_fees(self.accounts,instruments)
+                    rates=_refresh_account_fees(self.accounts,instruments,max_age_seconds=incremental)
                 else:
                     rates={}
                     self.accounts.fee_snapshots={}

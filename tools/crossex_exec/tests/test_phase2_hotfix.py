@@ -463,3 +463,54 @@ def test_sell_maker_off_grid_ask_uses_tick_aligned_maker_price():
     quote = maker.quote_maker(**args)
     assert dec(quote['maker_price']) == dec('101.1')
     assert dec(quote['quantity']) * dec(quote['maker_price']) >= dec('14.96')
+
+
+def test_incremental_fee_refresh_skips_fresh_bitget_symbols():
+    from test_exec import instrument
+    http = LeverageHTTP()
+    now = [1000.0]
+    accounts = Accounts(CrossEx(http), Bitget(http), clock=lambda: now[0], risk_confirmed=True)
+    bg1 = instrument('bitget')
+    bg2 = replace(instrument('bitget'), symbol='ETHUSDT')
+    bg2.market = replace(bg2.market, raw_symbol='ETHUSDT')
+    calls = []
+    with patch.object(accounts.bitget, 'fee_rates', side_effect=lambda sym: (calls.append(sym) or ('.0006', '.0002'))):
+        accounts.fees([bg1], prune=True)
+        assert calls == ['BTCUSDT']
+        calls.clear()
+        now[0] += 60
+        rates = accounts.fees([bg1, bg2], prune=True, max_age_seconds=2700)
+        assert calls == ['ETHUSDT']
+        assert set(rates) == {bg1.market.key, bg2.market.key}
+        calls.clear()
+        now[0] += 2800
+        accounts.fees([bg1, bg2], prune=True, max_age_seconds=2700)
+        assert calls == ['BTCUSDT', 'ETHUSDT']
+
+
+def test_consume_triggers_prioritizes_higher_spread_candidates():
+    from collections import deque
+    from unittest.mock import Mock
+    from tools.crossex_exec import __main__ as cli
+    from tools.crossex_exec.storage import Store
+    with Store(':memory:') as store:
+        seen = []
+
+        class Stub:
+            last_ingest_yielded = True
+            def can_open(self): return True
+            def ingest(self, row):
+                seen.append(row['id'])
+                store.claim(row['id'], {'received_at': 1.0})
+
+        source = Mock()
+        source.poll.side_effect = [[
+            {'id': 'low', 'open_spread_pct': 0.21},
+            {'id': 'high', 'open_spread_pct': 0.72},
+            {'id': 'mid', 'open_spread_pct': 0.38},
+        ], None, None]
+        pending = deque()
+        stub = Stub()
+        for _ in range(3):
+            cli.consume_triggers(stub, store, source, pending)
+        assert seen == ['high', 'mid', 'low']

@@ -433,7 +433,7 @@ class Accounts:
         with self._fee_lock:
             return {k: v.captured_at for k, v in self.maker_fee_snapshots.items()}
 
-    def fees(self, instruments, *, prune=False):
+    def fees(self, instruments, *, prune=False, max_age_seconds=None):
         # A failed refresh must revoke stale rates, even if the caller catches it.
         instruments = tuple(instruments)
         allowed = {i.market.key for i in instruments}
@@ -451,6 +451,16 @@ class Accounts:
             cross=[]
         mapped={}
         for i in instruments:
+            key = i.market.key
+            if i.market.exchange == 'bitget' and max_age_seconds is not None:
+                now_ts = self.clock()
+                with self._fee_lock:
+                    snap = self.fee_snapshots.get(key)
+                    msnap = self.maker_fee_snapshots.get(key)
+                    if (snap is not None and 0 <= now_ts - snap.captured_at < max_age_seconds
+                            and (msnap is not None or not hasattr(self.bitget, 'fee_rates'))):
+                        mapped[key] = snap.rate
+                        continue
             captured_at=self.clock() if i.market.exchange=='bitget' else cross_at
             rate = maker = None
             try:
