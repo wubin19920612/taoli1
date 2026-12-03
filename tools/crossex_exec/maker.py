@@ -204,13 +204,16 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             accepted[q] = result
         return result is not None
 
-    # 卖挂价可能高于估量器使用的买一价，预先限制最大合法数量，避免直接退到最小单。
+    # 先按挂单价限制最大合法数量，再由对冲盘口和逐档收益决定最终数量。
     sizing_instruments = list(common)
     maker_spec = common[m].spec
     max_qty = min(dec(maker_spec.max_qty), floor_step(maker_cap / price, step))
     sizing_instruments[m] = replace(common[m], spec=replace(maker_spec, max_qty=str(max_qty)))
-    plan = size_plan(sizing_instruments, books, interests, dict(values, order_usd_max=maker_cap), available, now,
-                     hard_leg_usd=leg_cap, edge_check=edge_check)
+    config = dict(values, order_usd_max=maker_cap,
+                  depth_fraction=max(dec(values['depth_fraction']), dec(1) / depth_mult))
+    plan = size_plan(sizing_instruments, books, interests, config, available, now,
+                     hard_leg_usd=leg_cap, edge_check=edge_check,
+                     depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,))
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:

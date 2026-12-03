@@ -1,0 +1,243 @@
+"""用离线账户、盘口和交易所复现实盘开仓卡点。"""
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+
+from round15_simulator import ProgramWorld
+from test_auto_leverage import BG_LEVERAGE, BG_SETTINGS, BITGET, GATE, LeverageHTTP, events
+from test_exec import setUpModule, tearDownModule
+from test_phase1_wp2 import active, price, settings, sim
+from test_phase2_wp2 import inputs
+from tools.crossex_exec import maker
+from tools.crossex_exec.accounts import Accounts, FeeSnapshot
+from tools.crossex_exec.adapters import Bitget, CrossEx
+from tools.crossex_exec.sizing import size_plan
+from tools.fill_sim.core import Book, dec
+
+
+def test_watch_uses_confirmed_bitget_leverage(sim):
+    http = LeverageHTTP()
+    http.responses[BG_SETTINGS]['symbolConfigList'][0]['leverage'] = '5'
+    accounts = Accounts(CrossEx(http), Bitget(http), risk_confirmed=True, clock=sim.engine.clock)
+    accounts.leverages[GATE] = '3'
+    accounts.fee_snapshots = sim.accounts.fee_snapshots
+    accounts.position_snapshot = sim.snapshot
+    sim.engine.accounts = accounts
+    assert sim.engine.live and sim.engine.executor.live
+    settings(sim, watch_window_seconds=12)
+    price(sim, 22)
+    sim.engine.ingest(sim.trigger('leverage-watch'))
+    assert active(sim) == 1 and not sim.store.all_orders()
+    assert http.writes == [(BG_LEVERAGE, dict(symbol=BITGET, category='USDT-FUTURES',
+                                             marginMode='crossed', leverage='3'))]
+    change, = events(sim.engine, 'LEVERAGE_SET')
+    assert change['before']['leverage'] == '5' and change['result'] == 'success'
+
+    sim.now[0] += 1
+    price(sim, 52)
+    http.calls.clear()
+    with patch.object(accounts, 'check_instruments', wraps=accounts.check_instruments) as check:
+        assert sim.engine.step_watch()
+        assert check.call_args_list[0].kwargs == dict(use_cached_settings=True, cache_only=True)
+    assert not http.calls and len(http.writes) == 1
+    assert active(sim) == 0 and sim.skips() == []
+    assert sim.store.pairs()[0]['state'] == 'OPEN'
+    assert all(venue.quantity > 0 for venue in sim.venues)
+
+
+@pytest.fixture
+def world():
+    desk = ProgramWorld(path=':memory:')
+    try:
+        for inst in desk.instruments:
+            inst.spec = replace(inst.spec, min_notional='5')
+        desk.prices = desk.entry_prices = [dec(100), dec('100.5')]
+        desk.engine.settings.update(dict(maker_enabled=1), source='admin_api')
+        desk.advance()
+        yield desk
+    finally:
+        desk.close()
+
+
+def shallow_maker_books(world, maker_leg):
+    bid_qty = ['.30', '.60'] if maker_leg == 0 else ['1', '.02']
+    ask_qty = ['.02', '1'] if maker_leg == 0 else ['.60', '.30']
+    return [Book([[str(p), bid_qty[n]]], [[str(p + dec('.01')), ask_qty[n]]], world.now, world.now)
+            for n, p in enumerate(world.prices)]
+
+
+def prepare_maker(world, leg):
+    world.market.books = lambda _: shallow_maker_books(world, leg)
+    world.accounts.maker_fee_snapshots = {world.instruments[leg].market.key: FeeSnapshot('0', world.now)}
+
+
+@pytest.mark.parametrize('leg', [0, 1])
+def test_passive_leg_shallow_opposite_book_places_post_only(world, leg):
+    prepare_maker(world, leg)
+    orders = []
+
+    def accept(order, before_send):
+        before_send()
+        before_send.on_send()
+        orders.append(order.copy())
+        return order['cid']
+
+    world.venues[leg].place = accept
+    with pytest.raises(ValueError, match='^size_too_small$') as rejected:
+        world.engine.opening_review(world.instruments, ['.0002'] * 2, world.funding(world.instruments),
+                                    [10000000] * 2, dict(baseline_bps='5'))
+    assert hasattr(rejected.value, 'maker_context')
+    world.open()
+    pair, = world.store.pairs()
+    order, = orders
+    assert pair['maker_phase'] == 'RESTING'
+    assert (order['leg'], order['side'], order['time_in_force']) == (leg, ('buy', 'sell')[leg], 'POC')
+    assert dec('14.8') <= dec(order['price']) * dec(order['quantity']) <= 15
+    assert pair['sizing']['depth_usd'][leg] == '0'
+    assert dec(pair['fill']['hedge_depth_mult']) >= 3
+
+
+def test_maker_requires_all_routed_oi_before_reserving(world):
+    prepare_maker(world, 0)
+    real_size_plan = maker.size_plan
+
+    def size_without_hedge_oi(*args, **kwargs):
+        return dict(real_size_plan(*args, **kwargs), oi_legs_used=[0])
+
+    with patch.object(maker, 'size_plan', side_effect=size_without_hedge_oi):
+        world.open()
+    skip, = events(world.engine, 'SKIP')
+    failure, = skip['oi_failures']
+    assert skip['reason'] == 'oi_missing'
+    assert (failure['leg'], failure['stage'], failure['kind']) == (1, 'sizing', 'not_used_by_sizing')
+    assert not world.store.pairs() and not world.store.all_orders()
+
+
+def test_maker_counts_hedge_depth_inside_configured_buffer(world):
+    prepare_maker(world, 0)
+    books = shallow_maker_books(world, 0)
+    books[1].bids = [['100.50', '.10'], ['100.42', '.50']]
+    world.market.books = lambda _: books
+    world.engine.settings.update(dict(maker_hedge_buffer_bps=12), source='admin_api')
+    world.open()
+    pair, = world.store.pairs()
+    assert pair['maker_phase'] == 'RESTING' and dec(pair['fill']['quantity']) > dec('.14')
+    assert dec(pair['fill']['hedge_limit_price']) < dec('100.42')
+    assert dec(pair['fill']['hedge_depth_mult']) >= 3
+
+
+@pytest.mark.parametrize('recovers', [True, False])
+def test_watch_retries_shallow_books_until_fill_or_expiry(sim, recovers):
+    settings(sim, watch_window_seconds=12, maker_enabled=1)
+    sim.accounts.maker_fee_snapshots = {key: FeeSnapshot('0', sim.now[0]) for key in sim.market.mapping}
+    sim.market.books = lambda _: [Book([[p, '.02']], [[str(dec(p) + dec('.01')), '.02']], sim.now[0])
+                                  for p in ('100', '100.5')]
+    sim.engine.ingest(sim.trigger('depth-watch'))
+    item, = sim.engine._watch.values()
+    assert item.last_reason == 'size_too_small'
+    assert active(sim) == 1 and sim.skips() == []
+    sim.now[0] += 1
+    if recovers:
+        price(sim, 50)
+    assert sim.engine.step_watch()
+    if recovers:
+        assert active(sim) == 0 and sim.store.pairs()[0]['state'] == 'OPEN'
+        assert len(sim.store.all_orders()) == 2 and sim.skips() == []
+    else:
+        assert item.last_reason == 'size_too_small' and item.attempts == 2
+        assert active(sim) == 1 and sim.skips() == []
+        sim.now[0] += 11
+        sim.engine.step_watch()
+        assert active(sim) == 0 and not sim.store.all_orders()
+        assert sim.skips() == [dict(id='depth-watch', reason='size_too_small', stage='watch_expired', watch_attempts=2)]
+
+
+def test_watch_merges_gaps_but_keeps_maker_spread_rejection(sim):
+    settings(sim, watch_window_seconds=12, watch_max_gap_bps=0, maker_enabled=1, maker_hedge_buffer_bps=15)
+    key = next(iter(sim.market.mapping))
+    sim.accounts.maker_fee_snapshots = {key: FeeSnapshot('0', sim.now[0])}
+    sim.market.books = lambda _: [Book([['99.99', '.02']], [['100', '.02']], sim.now[0]),
+                                  Book([['100.28', '.02']], [['100.29', '.02']], sim.now[0])]
+    sim.engine.ingest(sim.trigger('spread-watch'))
+    item, = sim.engine._watch.values()
+    assert item.last_reason == 'review_rejected' and sim.skips() == []
+
+
+def test_missing_maker_fees_preserves_size_reason_and_far_gap(sim):
+    settings(sim, watch_window_seconds=12, maker_enabled=1)
+    sim.accounts.maker_fee_snapshots = {}
+    sim.market.books = lambda _: [Book([['100', '.02']], [['100.01', '.02']], sim.now[0]) for _ in range(2)]
+    sim.engine.ingest(sim.trigger('far-gap'))
+    assert active(sim) == 0 and not sim.store.all_orders()
+    assert sim.skips() == [dict(id='far-gap', reason='size_too_small', stage='review')]
+
+
+@pytest.mark.parametrize('second,erode_sell,reason', [
+    ('100.08', False, None), ('101', False, 'size_too_small'), ('100.20', True, 'review_rejected'),
+])
+def test_dynamic_taker_band_and_actual_vwap(sim, second, erode_sell, reason):
+    trigger = sim.trigger()
+    legs = list(sim.market.mapping.values())
+    for inst in legs:
+        inst.spec = replace(inst.spec, min_notional='25')
+    asks = [['100', '.1'], [second, '5']]
+    bids = [['100.48', '.001'], ['100.28', '5']] if erode_sell else [['100.48', '5']]
+    sim.market.books = lambda _: [Book([['99.99', '10']], asks, sim.now[0]),
+                                  Book(bids, [['100.49', '10']], sim.now[0])]
+    args = (legs, ['.0002'] * 2, sim.market.funding(legs), [5000000] * 2, dict(baseline_bps='0'))
+    if reason:
+        with pytest.raises(ValueError, match=f'^{reason}$'):
+            sim.engine.opening_review(*args)
+    else:
+        _, fill, _ = sim.engine.opening_review(*args)
+        assert fill['buy']['levels'] == 2 and dec(fill['buy']['notional']) >= 25
+        assert dec(fill['buy']['vwap']) > 100 and fill['limits'][0] == '100.12'
+        assert dec(fill['net_bps']) >= 15 and dec(fill['target_net_bps']) >= 5
+        pair = sim.engine.ingest(trigger)
+        assert pair['state'] == 'OPEN' and sim.skips() == []
+        assert all(venue.quantity == dec(fill['quantity']) for venue in sim.venues)
+        # 即使初审允许吃第二档，发送时价差收窄也必须按新带宽重新定仓。
+        pair['last_books'][1]['bids'] = [['100.32', '5']]
+        with pytest.raises(ValueError, match='^size_too_small$'):
+            sim.engine.check_send_size(pair, sim.store.all_orders(), legs, stage='release')
+
+
+def test_large_top_excess_still_caps_depth_at_25_bps(sim):
+    sim.trigger()
+    legs = list(sim.market.mapping.values())
+    sim.market.books = lambda _: [Book([['100', '10']], [['100', '.02'], ['100.26', '5']], sim.now[0]),
+                                  Book([['102', '5']], [['102', '10']], sim.now[0])]
+    with pytest.raises(ValueError, match='^size_too_small$'):
+        sim.engine.opening_review(legs, ['.0002'] * 2, sim.market.funding(legs), [5000000] * 2, dict(baseline_bps='0'))
+
+
+def sizing(args, **options):
+    return size_plan(args['instruments'], args['books'], args['open_interests'], args['values'],
+                     args['available_usd'], args['now'], **options)
+
+
+@pytest.mark.parametrize('active_legs', [(), (0, 0), (2,), (1, 0), (False,)])
+def test_invalid_active_legs(active_legs):
+    with pytest.raises(ValueError, match='^invalid_active_legs$'):
+        sizing(inputs(), active_depth_legs=active_legs)
+
+
+def test_invalid_band_and_out_of_band_depth():
+    args = inputs()
+    with pytest.raises(ValueError, match='^invalid_depth_band_bps$'):
+        sizing(args, depth_band_bps=-1)
+    args['books'][0].asks.append(['102', '-1'])
+    with pytest.raises(ValueError, match='^invalid_depth$'):
+        sizing(args, depth_band_bps=0)
+
+
+def test_active_book_qty_cap_never_rounds_up():
+    args = inputs()
+    args['books'][1].bids = [['101', '.0885']]
+    args['values']['depth_fraction'] = 2
+    plan = sizing(args, active_depth_legs=(1,), depth_band_bps=15)
+    assert dec(plan['quantity']) == dec('.088')
+    args['instruments'][0].spec = replace(args['instruments'][0].spec, min_qty='.089')
+    with pytest.raises(ValueError, match='^size_too_small$'):
+        sizing(args, active_depth_legs=(1,), depth_band_bps=15)

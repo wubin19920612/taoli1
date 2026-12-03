@@ -1,19 +1,30 @@
-"""Opening sizing in common base units, with no rounding up to meet minimums."""
+"""按两腿共同的基础币单位定仓，数量始终向下取整。"""
 from decimal import ROUND_CEILING, ROUND_FLOOR
 
 from tools.fill_sim.core import common_step, dec, walk
 from .policy import limit_price
 
 
-def _quote(instruments, books, quantity):
-    fills = [walk(books[0].asks, quantity=quantity), walk(books[1].bids, quantity=quantity)]
-    limits = [limit_price(f['deepest'], side, i.tick) for f, side, i in zip(fills, ('buy', 'sell'), instruments)]
+def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
+    fills, limits = [], []
+    for leg, (i, book, side) in enumerate(zip(instruments, books, ('buy', 'sell'))):
+        if leg in active_depth_legs:
+            fill = walk(book.asks if side == 'buy' else book.bids, quantity=quantity)
+            limit = limit_price(fill['deepest'], side, i.tick)
+        else:
+            price = dec((book.bids if side == 'buy' else book.asks)[0][0])
+            limit = str(price)
+            fill = dict(qty=str(quantity), notional=str(quantity * price), vwap=limit,
+                        deepest=limit, levels=1, slippage_bps='0')
+        fills.append(fill)
+        limits.append(limit)
     return fills, limits
 
 
-def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, edge_check):
+def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, edge_check, active_depth_legs=(0, 1)):
     boundaries = {dec(0), quantity}
-    for levels in (books[0].asks, books[1].bids):
+    for leg in active_depth_legs:
+        levels = books[0].asks if leg == 0 else books[1].bids
         cumulative = dec(0)
         for _, volume in levels:
             cumulative += dec(volume)
@@ -26,7 +37,7 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
     minimum = None
     for high, low in zip(ordered, ordered[1:]):
         if high != quantity:
-            fills, limits = _quote(instruments, books, high)
+            fills, limits = _quote(instruments, books, high, active_depth_legs)
         lower = low + step
         upper = high
         for instrument, price in zip(instruments, map(dec, limits)):
@@ -41,15 +52,21 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
         # 档位边界已检查过，兜底只需要再检查严格位于段内的最小合规数量。
         minimum = first if first < high else None
     if minimum is not None:
-        fills, limits = _quote(instruments, books, minimum)
+        fills, limits = _quote(instruments, books, minimum, active_depth_legs)
         if edge_check(minimum, fills, limits):
             return minimum, limits
     return None
 
 
-def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150, edge_check=None):
+def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150,
+              edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1)):
     if len(instruments) != 2 or len(books) != 2 or len(interests) != 2:
         raise ValueError('two_legs_required')
+    if active_depth_legs not in ((0,), (1,), (0, 1)) or any(type(leg) is not int for leg in active_depth_legs):
+        raise ValueError('invalid_active_legs')
+    depth_band_bps = dec(depth_band_bps)
+    if depth_band_bps < 0:
+        raise ValueError('invalid_depth_band_bps')
     valid = []
     for leg, (i, oi) in enumerate(zip(instruments, interests)):
         try:
@@ -60,25 +77,36 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
             pass
     if not valid:
         raise ValueError('oi_missing')
-    depths, prices = [], []
-    for i, book, side in zip(instruments, books, ('buy', 'sell')):
+    depths, prices, available_quantities = [], [], []
+    for leg, (i, book, side) in enumerate(zip(instruments, books, ('buy', 'sell'))):
+        if leg not in active_depth_legs:
+            resting = book.bids if side == 'buy' else book.asks
+            if not resting:
+                raise ValueError('size_too_small')
+            price, volume = map(dec, resting[0])
+            if price <= 0 or volume <= 0:
+                raise ValueError('invalid_depth')
+            depths.append(None)
+            prices.append(price)
+            continue
         levels = book.asks if side == 'buy' else book.bids
         if not levels:
             raise ValueError('size_too_small')
-        band = dec(limit_price(levels[0][0], side, i.tick))
-        eligible = [(dec(p), dec(q)) for p, q in levels
-                    if (dec(p) <= band if side == 'buy' else dec(p) >= band)]
-        if any(p <= 0 or q < 0 for p, q in eligible):
+        levels = [(dec(p), dec(q)) for p, q in levels]
+        if any(p <= 0 or q < 0 for p, q in levels):
             raise ValueError('invalid_depth')
+        available_quantities.append(sum((q for _, q in levels), dec(0)))
+        band = dec(limit_price(levels[0][0], side, i.tick, bps=depth_band_bps))
+        eligible = [(p, q) for p, q in levels if (p <= band if side == 'buy' else p >= band)]
         depths.append(sum((p*q for p, q in eligible), dec(0)))
-        # Include outward tick rounding in the budget before flooring quantity.
+        # 先把限价向外取整计入预算，再把数量向下取整。
         deepest = max((p for p, q in eligible), default=band) if side == 'buy' else min((p for p, q in eligible), default=band)
         top_sell = max(dec(levels[0][0]), dec(limit_price(levels[0][0], side, i.tick)))
         prices.append(dec(limit_price(deepest, side, i.tick)) if side == 'buy' else top_sell)
     remaining = max(dec(0), dec(remaining_total))
     cap_usd = min(dec(config['order_usd_max']), dec(hard_leg_usd), dec(150))
     constraints = dict(order_usd_max=cap_usd,
-                       depth=min(depths)*dec(config['depth_fraction']),
+                       depth=min(depths[leg] for leg in active_depth_legs)*dec(config['depth_fraction']),
                        oi=min(v for _, v in valid)*dec(config['oi_fraction']),
                        remaining_total=remaining*max(prices)/sum(prices))
     max_qty_cap = min(dec(i.spec.max_qty) for i in instruments)
@@ -86,27 +114,31 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
     limiting = min(constraints, key=constraints.get)
     budget = constraints[limiting]
     step = common_step(*(i.spec.qty_step for i in instruments))
-    raw_qty = min(budget/max(prices), max_qty_cap)
+    book_qty_cap = min(available_quantities)
+    budget_qty = min(budget/max(prices), max_qty_cap)
+    raw_qty = min(budget_qty, book_qty_cap)
     quantity = (raw_qty/step).to_integral_value(rounding=ROUND_FLOOR)*step
     if quantity <= 0:
         raise ValueError('size_too_small')
-    fills, limits = _quote(instruments, books, quantity)
+    fills, limits = _quote(instruments, books, quantity, active_depth_legs)
     if any(quantity * dec(p) > cap_usd for p in limits):
-        quantity = (min(cap_usd / max(map(dec, limits)), max_qty_cap) / step).to_integral_value(rounding=ROUND_FLOOR) * step
+        quantity = (min(cap_usd / max(map(dec, limits)), quantity) / step).to_integral_value(rounding=ROUND_FLOOR) * step
         if quantity <= 0:
             raise ValueError('size_too_small')
-        fills, limits = _quote(instruments, books, quantity)
+        fills, limits = _quote(instruments, books, quantity, active_depth_legs)
     if any(quantity > dec(i.spec.max_qty) for i in instruments):
         raise ValueError('final_size_above_max')
-    plan = dict(quantity=str(quantity), limits=limits, depth_usd=list(map(str, depths)),
+    plan = dict(quantity=str(quantity), limits=limits, depth_usd=[str(d) if d is not None else '0' for d in depths],
                 oi_usd=[str(next((v for leg, v in valid if leg == n), '')) or None for n in (0, 1)],
                 oi_legs_used=[leg for leg, _ in valid], constraints={k: str(v) for k, v in constraints.items()},
                 remaining_total_usd=str(remaining), budget_usd=str(budget), limiting=limiting)
     below_minimum = any(quantity < dec(i.spec.min_qty) or quantity*dec(p) < dec(i.spec.min_notional)
                         for i, p in zip(instruments, limits))
+    if below_minimum and book_qty_cap < budget_qty:
+        raise ValueError('size_too_small')
     if below_minimum or (edge_check is not None and not edge_check(quantity, fills, limits)):
         smaller = _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd,
-                                edge_check or (lambda *_: True))
+                                edge_check or (lambda *_: True), active_depth_legs)
         if smaller is not None:
             q, limits = smaller
             plan.update(quantity=str(q), limits=limits, stepped_down_from=str(quantity))

@@ -148,11 +148,30 @@ def _supported_options(func, **options):
     return {k: v for k, v in options.items() if k in params and params[k].kind != inspect.Parameter.POSITIONAL_ONLY}
 
 
-def _call_size_plan(common, books, interests, values, available, now, hard_leg_usd, *, edge_check=None):
-    options = {'hard_leg_usd': hard_leg_usd}
+def _call_size_plan(common, books, interests, values, available, now, hard_leg_usd, *, edge_check=None,
+                    depth_band_bps=3):
+    options = {'hard_leg_usd': hard_leg_usd, 'depth_band_bps': depth_band_bps}
     if edge_check is not None:
         options['edge_check'] = edge_check
     return size_plan(common, books, interests, values, available, now, **_supported_options(size_plan, **options))
+
+
+def _taker_top_prices(books):
+    ask = min((dec(p) for p, q in books[0].asks if dec(q) > 0), default=None)
+    bid = max((dec(p) for p, q in books[1].bids if dec(q) > 0), default=None)
+    if ask is None or bid is None or ask <= 0:
+        raise AdmissionError('review_rejected')
+    return ask, bid
+
+
+def _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now):
+    """扣除首档手续费和资金费，按剩余价差确定允许计入预算的深度。"""
+    cost = fee_bps + _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1),
+                                          [dict(notional=p) for p in top_prices])
+    required = max(dec(values['min_excess_bps']) + cost,
+                   (dec(values.get('min_target_net_bps', 5)) + cost) / dec(values.get('convergence_fraction', .5)))
+    gap = required - top_excess
+    return min(dec(25), max(dec(3), -gap)), gap
 
 
 def _refresh_account_fees(accounts, instruments):
@@ -427,7 +446,16 @@ class Engine:
         interests=pair['open_interests']
         now=self.clock()
         check_gate_send_oi(instruments,interests,now,stage,bounded_oi_failures)
-        plan=_call_size_plan(common,common_books,interests,config['values'],available,now,self.limits.leg)
+        # 旧计划使用原有的 3 bp。新计划在发送和放行时按当前成本及盘口复算，且不得扩大原预算带宽。
+        band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
+        if band > 3:
+            prices = _taker_top_prices(common_books)
+            excess = (prices[1] / prices[0] - 1) * 10000 - dec(pair['baseline_at_open'])
+            fee_bps = 2 * sum(map(dec, self.fees_for(instruments, now))) * 10000
+            current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now)
+            band = min(band, current_band)
+        plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
+                               depth_band_bps=band)
         if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
             raise ValueError('send_size_changed')
 
@@ -591,13 +619,7 @@ class Engine:
 
     def _top_pricing(self, instruments, books, baseline, values, limits, now):
         # 开仓通道已将两腿归一到共同单位。最优档给出任意可成交数量的毛价差上界。
-        asks = [dec(p) for p, q in books[0].asks if dec(q) > 0]
-        bids = [dec(p) for p, q in books[1].bids if dec(q) > 0]
-        if not asks or not bids:
-            raise AdmissionError('review_rejected')
-        min_ask, max_bid = min(asks), max(bids)
-        if min_ask <= 0:
-            raise AdmissionError('review_rejected')
+        min_ask, max_bid = _taker_top_prices(books)
         gross = (max_bid / min_ask - 1) * 10000
         assessment = self.baseline.short_window_assessment(
             instruments[0].base, *(i.market.exchange for i in instruments), gross, now,
@@ -672,7 +694,7 @@ class Engine:
         min_target = dec(values.get('min_target_net_bps', 5))
         retries = BOOK_RETRIES if timeout_seconds is None else 0
         for attempt in range(retries+1):
-            top_prices = None
+            top_gap = None
             if attempt == 0 and prefetched_book_attempt is not None:
                 books, timings, started, fetched = prefetched_book_attempt
             else:
@@ -697,6 +719,7 @@ class Engine:
                               self.limits.exposure(self.account_cache.read()))
                 now = self.clock()
                 effective, top_excess, top_prices = self._top_pricing(instruments, books, baseline, values, limits, now)
+                depth_band_bps, top_gap = _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now)
 
                 def edge_check(q, fills_q, limits_q):
                     excess = (dec(fills_q[1]['vwap']) / dec(fills_q[0]['vwap']) - 1) * 10000 - effective
@@ -704,7 +727,8 @@ class Engine:
                     return excess - fee_bps - funding_cost >= min_net and excess * frac - fee_bps - funding_cost >= min_target
 
                 try:
-                    sizing=_call_size_plan(common,books,interests,values,available,now,self.limits.leg,edge_check=edge_check)
+                    sizing = _call_size_plan(common, books, interests, values, available, now, self.limits.leg,
+                                             edge_check=edge_check, depth_band_bps=depth_band_bps)
                 except ValueError as error:
                     # With no usable legs size_plan raises before it can return oi_legs_used.
                     try:
@@ -716,6 +740,8 @@ class Engine:
                 if any(n not in sizing['oi_legs_used'] for n in routed_legs):
                     missing=(n for n in routed_legs if n not in sizing['oi_legs_used'])
                     raise oi_missing_error(instruments,missing,'sizing','not_used_by_sizing')
+                if depth_band_bps > 3:
+                    sizing['depth_band_bps'] = str(depth_band_bps)
                 fill=review(common,books,fees,funding,turnovers,now,baseline_bps=effective,
                             quantity=sizing['quantity'],min_turnover=values['min_quote_volume_usd'],
                             min_excess_bps=min_net,min_target_net_bps=min_target,
@@ -742,12 +768,12 @@ class Engine:
                 if error.reason not in ('book_skew','book_stale') or attempt==retries:
                     raise
             except ValueError as error:
-                if values.get('maker_enabled') == 1 and str(error) == 'review_rejected' and top_prices:
-                    error.maker_context = books, effective, interests, available
-                if (values.get('watch_window_seconds', 0) > 0 and top_prices and len(error.args) == 1
-                        and type(error.args[0]) is str and error.args[0] == 'review_rejected'):
-                    cost = fee_bps + _review_funding_cost(funding, now, stress, [dict(notional=p) for p in top_prices])
-                    error.top_gap_bps = max(min_net + cost, (min_target + cost) / frac) - top_excess
+                plain_reason = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
+                if top_gap is not None and plain_reason in ('review_rejected', 'size_too_small'):
+                    if values.get('maker_enabled') == 1:
+                        error.maker_context = books, effective, interests, available
+                    if values.get('watch_window_seconds', 0) > 0:
+                        error.top_gap_bps = top_gap
                 raise
 
     def reference_snapshot(self,instruments):
@@ -1783,7 +1809,9 @@ class Engine:
             try:
                 books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
             except ValueError as taker_error:
-                if (values.get('maker_enabled') != 1 or str(taker_error) != 'review_rejected'
+                plain_taker_reason = (taker_error.args[0] if len(taker_error.args) == 1
+                                      and type(taker_error.args[0]) is str else None)
+                if (values.get('maker_enabled') != 1 or plain_taker_reason not in ('review_rejected', 'size_too_small')
                         or not hasattr(taker_error, 'maker_context')):
                     raise
                 rates = self.maker_fees_for(instruments)
@@ -1795,8 +1823,16 @@ class Engine:
                                               values, available, self.limits.leg, interests, self.clock())
                 except ValueError as error:
                     if str(error) == 'review_rejected':
-                        error.top_gap_bps = min(error.top_gap_bps, getattr(taker_error, 'top_gap_bps', dec('1e20')))
+                        maker_gap = error.top_gap_bps
+                        error.top_gap_bps = min(maker_gap, getattr(taker_error, 'top_gap_bps', dec('1e20')))
+                        if plain_taker_reason == 'size_too_small' and maker_gap <= 0:
+                            taker_error.top_gap_bps = error.top_gap_bps
+                            raise taker_error from error
                     raise
+                routed_legs = [n for n, inst in enumerate(instruments) if oi_urls(inst.market)]
+                if any(n not in quote['sizing']['oi_legs_used'] for n in routed_legs):
+                    missing = (n for n in routed_legs if n not in quote['sizing']['oi_legs_used'])
+                    raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
                 evidence = opening_limits.outlier(tuple(i.market.exchange for i in instruments), books,
                          self.reference_snapshot(instruments), quote['excess_bps'], self.clock())
                 quote.update(taker_fees=fees)
