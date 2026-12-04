@@ -106,7 +106,7 @@ class CrossEx:
             raise ValueError('invalid_position_mode')
         self.http, self.mode = http, mode
 
-    def place(self, i, before_send=None):
+    def place(self, i, before_send=None, lease=None):
         validate_intent(i)
         tif = i.get('time_in_force', 'IOC')
         if (tif not in ('IOC', 'POC') or i['reduce_only'] and tif != 'IOC'
@@ -117,7 +117,7 @@ class CrossEx:
             time_in_force=tif, qty=i['quantity'], price=i['price'],
             reduce_only='true' if i['reduce_only'] else 'false',
             position_side='NONE' if self.mode=='SINGLE' else i['position_side'].upper()),
-            before_send=before_send, group='write')
+            before_send=before_send, group='write', **({'lease': lease} if lease is not None else {}))
         if data.get('text') != i['cid']:
             raise APIError('invalid_response')
         return identifier(data['order_id'])
@@ -246,7 +246,7 @@ class Bitget:
             raise ValueError('invalid_position_mode')
         self.http, self.mode = http, mode
 
-    def place(self, i, before_send=None):
+    def place(self, i, before_send=None, lease=None):
         validate_intent(i)
         raw_tif = i.get('time_in_force', 'ioc')
         if raw_tif in ('IOC', 'ioc'):
@@ -271,7 +271,8 @@ class Bitget:
             data['posSide']=i['position_side']
         else:
             data['reduceOnly']='yes' if i['reduce_only'] else 'no'
-        response = self.http.request('POST','/api/v3/trade/place-order',body=data,before_send=before_send,group='write')
+        response = self.http.request('POST','/api/v3/trade/place-order',body=data,before_send=before_send,group='write',
+                                     **({'lease': lease} if lease is not None else {}))
         if response.get('clientOid') != i['cid']:
             raise APIError('invalid_response')
         return identifier(response['orderId']) if response.get('orderId') else None

@@ -1,0 +1,890 @@
+"""五所公有永续盘口。一个 selector 拥有全部行情连接，一个限时拨号工人隔离阻塞握手。"""
+from collections import defaultdict, deque
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from fractions import Fraction
+import json
+import math
+import queue
+import selectors
+import socket
+import threading
+import time
+
+from tools.fill_sim.core import Book, dec
+from .policy import Instrument
+from .trigger_bus import CandidateBus, fresh_book
+from . import ws_wire
+
+
+URLS = {
+    "binance": "wss://fstream.binance.com/public/stream",
+    "okx": "wss://ws.okx.com/ws/v5/public",
+    "bitget": "wss://ws.bitget.com/v2/ws/public",
+    "gate": "wss://fx-ws.gateio.ws/v4/ws/usdt",
+    "bybit": "wss://stream.bybit.com/v5/public/linear",
+}
+READ, WRITE = selectors.EVENT_READ, selectors.EVENT_WRITE
+FRAME_BUDGET = 32
+PONG_TIMEOUT = 5.0
+DATA_ERRORS = (KeyError, IndexError, TypeError, ValueError, ArithmeticError, AttributeError)
+FEED_ERRORS = (OSError, EOFError, RecursionError) + DATA_ERRORS
+ID_BARRIER_EXCHANGES = ("binance", "bybit", "gate")
+
+
+def _json(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def _topic(ex, raw):
+    if ex == "binance":
+        return raw.lower() + "@depth5@100ms"
+    if ex == "gate":
+        return "ob." + raw + ".50"
+    if ex == "bybit":
+        return "orderbook.50." + raw
+    arg = {"channel": "books5", "instId": raw}
+    if ex == "bitget":
+        arg["instType"] = "USDT-FUTURES"
+    return arg
+
+
+def _command(ex, op, raws, rid):
+    args = [_topic(ex, raw) for raw in raws]
+    if ex == "binance":
+        return {"method": op.upper(), "params": args, "id": rid}
+    if ex == "gate":
+        return {"time": int(time.time()), "id": rid, "channel": "futures.obu",
+                "event": op, "payload": args}
+    result = {"op": op, "args": args}
+    if ex == "bybit":
+        result["req_id"] = str(rid)
+    if ex == "okx":
+        result["id"] = str(rid)
+    return result
+
+
+def _groups(ex, raws, op="subscribe"):
+    batch = []
+    for raw in raws:
+        if ex == "gate" and batch:
+            yield batch
+            batch = []
+        if ex == "bitget" and len(_json(_command(ex, op, batch + [raw], 0)).encode()) > 4096:
+            if batch:
+                yield batch
+            batch = []
+            if len(_json(_command(ex, op, [raw], 0)).encode()) > 4096:
+                raise ValueError("bitget_topic_too_large")
+        batch.append(raw)
+    if batch:
+        yield batch
+
+
+@dataclass(frozen=True, slots=True)
+class BookView:
+    bids: tuple
+    asks: tuple
+    received_at: float
+    exchange_at: float
+    shard_epoch: int
+    slot_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
+class BookToken:
+    epochs: tuple  # 按读入顺序的 (market_key, shard_epoch, slot_epoch)
+    received_at: tuple
+    revisions: tuple  # 同一 recv 中相邻的两次更新也能区分。
+
+
+@dataclass(slots=True)
+class _Slot:
+    inst: Instrument
+    epoch: int = 0
+    enabled: bool = True
+
+
+@dataclass(eq=False, slots=True)
+class _Shard:
+    exchange: str
+    index: int
+    slots: dict
+    keys: dict
+    epoch: int = 1
+    active: object = None
+    warming: object = None
+    retry: float = 0
+    failures: int = 0
+    dialing: bool = False
+
+
+@dataclass(slots=True)
+class _State:
+    epoch: int
+    inst: Instrument
+    ack: bool = False
+    view: BookView = None
+    bids: dict = None
+    asks: dict = None
+    last_u: int = -1
+    last_seq: int = -1
+    stamp: int = 0
+    request: int = 0
+    unsub_pending: bool = False
+    ack_deadline: float = 0
+    revision: int = 0
+
+
+def _integer(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("invalid_integer")
+    number = int(value)
+    if number < 0:
+        raise ValueError("negative_integer")
+    return number
+
+
+def _apply(table, rows, factor, delta):
+    if not isinstance(rows, list) or len(rows) > 100:
+        raise ValueError("invalid_depth")
+    for row in rows:
+        if isinstance(row, dict):
+            p, q = row["p"], row["s"]
+        elif isinstance(row, list) and len(row) >= 2:
+            p, q = row[:2]
+        else:
+            raise ValueError("invalid_level_shape")
+        p, q = dec(p), dec(q) * factor
+        if p <= 0 or q < 0:
+            raise ValueError("invalid_level")
+        if q:
+            table[p] = q
+        elif delta:
+            table.pop(p, None)
+
+
+def _top(table, reverse):
+    prices = sorted(table, reverse=reverse)
+    for price in prices[50:]:
+        del table[price]
+    return tuple((p, table[p]) for p in prices[:5])
+
+
+def _exchange_stamp(ex, row, envelope):
+    if ex == "bybit":
+        return _integer(envelope["cts"])
+    return _integer(row[{"gate": "t", "binance": "T"}.get(ex, "ts")])
+
+
+def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
+    """先校验序列并应用整个消息，确认双边完整后才发布不可变投影。"""
+    is_depth = ex in ("gate", "bybit")
+    u = seq = -1
+    delta = False
+    if ex == "binance":
+        u = _integer(row["u"])
+        if u == state.last_u:
+            return None
+        if u < state.last_u:
+            raise ValueError("update_regression")
+    elif is_depth:
+        u = _integer(row["u"])
+        if ex == "gate":
+            delta = row.get("full") is not True
+            if delta and (state.view is None or _integer(row["U"]) != state.last_u + 1
+                          or u < state.last_u + 1):
+                raise ValueError("gate_gap")
+        else:
+            seq = _integer(row["seq"])
+            kind = envelope["type"]
+            if kind not in ("snapshot", "delta"):
+                raise ValueError("bybit_type")
+            if state.view is not None and (u < state.last_u or seq < state.last_seq):
+                raise ValueError("bybit_regression")
+            delta = kind != "snapshot" and u != 1
+            if delta and (kind != "delta" or state.view is None
+                          or u <= state.last_u or seq < state.last_seq):
+                raise ValueError("bybit_gap")
+    if not stamp:
+        raise ValueError("missing_exchange_time")
+    if ex in ("bitget", "okx") and stamp < state.stamp:
+        return None
+    bids, asks = (state.bids, state.asks) if delta else ({}, {})
+    b, a = ("bids", "asks") if ex in ("okx", "bitget") else ("b", "a")
+    factor = dec(state.inst.spec.contract_size) if ex in ("okx", "gate") else 1
+    for table, field_name in ((bids, b), (asks, a)):
+        levels = row.get(field_name, []) if delta else row[field_name]
+        _apply(table, levels if is_depth else levels[:5], factor, delta)
+    top_bids, top_asks = _top(bids, True), _top(asks, False)
+    if not top_bids or not top_asks or top_bids[0][0] >= top_asks[0][0]:
+        raise ValueError("empty_or_crossed_book")
+    old = state.view
+    if old and not delta and u == state.last_u and seq == state.last_seq:
+        if is_depth and state.bids == bids and state.asks == asks:
+            return None
+        if not is_depth and stamp == state.stamp and old.bids == top_bids and old.asks == top_asks:
+            return None
+    if old and ex == "bybit" and u == state.last_u:
+        raise ValueError("bybit_conflicting_update")
+    if is_depth:
+        state.bids, state.asks = bids, asks
+    state.last_u, state.last_seq, state.stamp = u, seq, stamp
+    return BookView(top_bids, top_asks, received_at, stamp / 1000, shard_epoch, state.epoch)
+
+
+class _Feed:
+    def __init__(self, engine, shard, wire, epoch):
+        self.engine, self.shard, self.wire, self.epoch = engine, shard, wire, epoch
+        self.ex = shard.exchange
+        self.states = {}
+        self.ids = {}
+        self.pending_topics = defaultdict(deque)
+        self.next_id = 0
+        self.started = self.last_rx = self.last_ping = time.monotonic()
+        self.ping_due = None
+        self.ping_sent_at = None
+        self.ping_sent_rx = None
+        self.pong_backlog = False
+        self.ping_send_due = None
+        self.more = True
+        self.topics = {str(_topic(self.ex, raw)): raw for raw in shard.slots
+                       if self.ex not in ("okx", "bitget")}
+
+    def _send(self, op, raws):
+        for batch in _groups(self.ex, raws, op):
+            self.next_id += 1
+            rid = self.next_id
+            self.wire.queue(1, _json(_command(self.ex, op, batch, rid)))
+            if self.ex in ("okx", "bitget"):
+                for raw in batch:
+                    pending = self.pending_topics[raw]
+                    if len(pending) >= 8:
+                        raise ws_wire.ProtocolError("ack_backlog")
+                    pending.append((op, rid))
+            if self.ex in ID_BARRIER_EXCHANGES:
+                if len(self.ids) >= 2 * len(self.shard.slots) + 2:
+                    raise ws_wire.ProtocolError("ack_backlog")
+                self.ids[str(rid)] = op, tuple((raw, self.states[raw].epoch) for raw in batch)
+            if op == "subscribe" or self.ex in ID_BARRIER_EXCHANGES:
+                for raw in batch:
+                    state = self.states[raw]
+                    state.request = rid
+                    state.ack_deadline = time.monotonic() + 25
+
+    def sync(self, raws=None):
+        sub, unsub = [], []
+        with self.engine._lock:
+            for raw in self.shard.slots if raws is None else raws:
+                slot = self.shard.slots[raw]
+                state = self.states.get(raw)
+                if state is not None and (state.epoch == slot.epoch or state.unsub_pending):
+                    continue
+                if state is not None:
+                    unsub.append(raw)
+                    if self.ex in ID_BARRIER_EXCHANGES:
+                        self.states[raw] = _State(slot.epoch, slot.inst, unsub_pending=True)
+                        continue
+                if slot.enabled:
+                    self.states[raw] = _State(slot.epoch, slot.inst)
+                    sub.append(raw)
+                else:
+                    self.states.pop(raw, None)
+        self._send("unsubscribe", unsub)
+        self._send("subscribe", sub)
+
+    def _arg(self, msg):
+        arg = msg.get("arg", {})
+        raw = arg.get("instId")
+        if raw in self.shard.slots and all(arg.get(k) == v for k, v in _topic(self.ex, raw).items()):
+            return raw
+        return None
+
+    def _complete_request(self, rid, event=None, payload=None):
+        rid = str(rid)
+        request = self.ids.get(rid)
+        if request is None:
+            return
+        op, targets = request
+        if event is not None and event != op:
+            return
+        if self.ex == "gate":
+            raw = targets[0][0]  # Gate sends one topic per request.
+            if payload is not None and payload != [_topic("gate", raw)]:
+                return
+        del self.ids[rid]
+        subscribe = []
+        with self.engine._lock:
+            for raw, epoch in targets:
+                state = self.states.get(raw)
+                if state is None or state.epoch != epoch or str(state.request) != rid:
+                    continue
+                slot = self.shard.slots[raw]
+                if op == "unsubscribe":
+                    # Configuration may have changed again while this barrier was pending.
+                    if slot.enabled:
+                        self.states[raw] = _State(slot.epoch, slot.inst)
+                        subscribe.append(raw)
+                    else:
+                        del self.states[raw]
+                elif slot.enabled and slot.epoch == epoch:
+                    state.ack = True
+        self._send("subscribe", subscribe)
+
+    def _gate_ack(self, msg):
+        event, rid = msg.get("event"), msg.get("id")
+        result = msg.get("result", {})
+        if event not in ("subscribe", "unsubscribe") and (rid is None or "status" not in result):
+            return False
+        if msg.get("channel", "futures.obu") != "futures.obu" or result.get("status") != "success":
+            raise ws_wire.ProtocolError("gate_ack")
+        if type(rid) is int:
+            self._complete_request(rid, event, msg.get("payload"))
+        return True
+
+    def _ack(self, msg):
+        ex = self.ex
+        if (msg.get("error") or msg.get("event") == "error" or msg.get("success") is False
+                or ("code" in msg and ex == "binance")):
+            raise ws_wire.ProtocolError("subscription_rejected")
+        if ex == "gate":
+            return self._gate_ack(msg)
+        if ex == "binance":
+            if "id" not in msg:
+                return False
+            if "result" in msg and msg["result"] is None:
+                self._complete_request(msg["id"])
+            return True
+        if ex == "bybit":
+            if msg.get("op") not in ("subscribe", "unsubscribe"):
+                return False
+            if msg.get("success") is True:
+                self._complete_request(msg.get("req_id"), msg["op"])
+            return True
+        event = msg.get("event")
+        if event not in ("subscribe", "unsubscribe"):
+            return False
+        raw = self._arg(msg)
+        pending = self.pending_topics.get(raw)
+        if pending:
+            # Bitget has no request ID. Per-topic ACK order fences the new subscription.
+            op, rid = pending[0]
+            if op == event and ("id" not in msg or str(msg["id"]) == str(rid)):
+                pending.popleft()
+                if not pending:
+                    del self.pending_topics[raw]
+                state = self.states.get(raw)
+                if state and op == "subscribe" and state.request == rid:
+                    state.ack = True
+        return True
+
+    def _route(self, msg):
+        if self.ex == "binance":
+            raw, row = self.topics.get(msg.get("stream")), msg.get("data", {})
+        elif self.ex == "bybit":
+            raw, row = self.topics.get(msg.get("topic")), msg.get("data", {})
+        elif self.ex == "gate":
+            row = msg.get("result", {})
+            raw = self.topics.get(row.get("s")) if msg.get("channel") == "futures.obu" else None
+        else:
+            raw = self._arg(msg)
+            row = msg["data"][0] if raw else None
+        return raw, row
+
+    def _pong(self, frame):
+        if self.ping_sent_at is None:
+            return
+        if frame.rx_seq > 0 and self.ping_sent_rx is not None:
+            ok = (frame.rx_seq > self.ping_sent_rx
+                  and (self.ping_due is None or frame.mono_at <= self.ping_due))
+        else:
+            ok = self.ping_sent_at <= frame.received_at <= self.ping_sent_at + PONG_TIMEOUT
+        if ok:
+            self.ping_due = self.ping_sent_at = self.ping_sent_rx = None
+
+    def handle(self, frame):
+        if frame.opcode == 8:
+            raise EOFError("peer_close")
+        if frame.opcode >= 8 or frame.data is None:
+            if frame.opcode == 10 and self.ex == "binance" and frame.data == b"books":
+                self._pong(frame)
+            return
+        if frame.data == "pong" and self.ex in ("okx", "bitget"):
+            self._pong(frame)
+            return
+        msg = json.loads(frame.data, parse_float=Decimal)
+        if ((self.ex == "gate" and msg.get("channel") == "futures.pong")
+                or (self.ex == "bybit" and (msg.get("op") == "pong" or
+                    (msg.get("op") == "ping" and msg.get("ret_msg") == "pong" and msg.get("success") is True)))):
+            self._pong(frame)
+            return
+        if self._ack(msg):
+            return
+        raw, row = self._route(msg)
+        state = self.states.get(raw)
+        if state is None or not state.ack:
+            return
+        if self.ex in ("binance", "bybit") and row.get("s") != raw:
+            raise ws_wire.ProtocolError("topic_symbol_mismatch")
+        try:
+            stamp = _exchange_stamp(self.ex, row, msg)
+            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp)
+        except DATA_ERRORS:
+            self.engine._gap(self, raw, state)
+            return
+        if view is not None:
+            self.engine._publish(self, raw, state, view)
+        elif state.view and self.engine.bus.hedge_timestamp_fault(state.inst.market.key, stamp / 1000):
+            # 即使交易所序列重复，异常交易所时间也使在用的对冲盘口失效。
+            self.engine._gap(self, raw, state)
+
+    def heartbeat(self, now):
+        self.wire.check_send_timeout(now)
+        idle = self.ping_send_due is None and self.ping_due is None and now - self.last_rx > 25
+        if (idle or (self.ping_send_due is not None and now > self.ping_send_due)
+                or (self.ping_due is not None and now > self.ping_due and not self.pong_backlog)
+                or any(not s.ack and now > s.ack_deadline for s in self.states.values())):
+            raise TimeoutError("heartbeat_or_ack_timeout")
+        base = self.last_rx if self.ex in ("okx", "binance") else self.last_ping
+        if self.ping_send_due is not None or self.ping_due is not None or now - base < 20:
+            return
+        self.last_ping, self.ping_send_due = now, now + ws_wire.SEND_TIMEOUT
+
+        def sent():
+            self.ping_send_due = None
+            self.ping_sent_at = time.time()
+            self.ping_sent_rx = getattr(self.wire, "rx_seq", None)
+            self.ping_due = time.monotonic() + PONG_TIMEOUT
+
+        if self.ex == "binance":
+            opcode, payload = 9, b"books"
+        elif self.ex == "gate":
+            opcode, payload = 1, _json({"time": int(time.time()), "channel": "futures.ping"})
+        elif self.ex == "bybit":
+            opcode, payload = 1, '{"op":"ping"}'
+        else:
+            opcode, payload = 1, "ping"
+        self.wire.queue(opcode, payload, priority=True, on_sent=sent)
+
+    def service(self, mask):
+        wire = self.wire
+        wire.check_send_timeout(time.monotonic())
+        retry_read = wire.want_recv is not None and mask & wire.want_recv
+        retry_write = wire.want_send is not None
+        write_ready = wire.out_size and mask & (wire.want_send or WRITE)
+        if write_ready and retry_write:
+            wire.flush()
+        can_read = wire.want_send is None and (mask & (wire.want_recv or READ) or wire.buffered_read_ready())
+        self.more = False
+        self.pong_backlog = False
+        for _ in range(FRAME_BUDGET):
+            frame = wire.next_frame()
+            if frame is None and can_read:
+                wire.receive()
+                can_read = False
+                frame = wire.next_frame()
+            if frame is None:
+                break
+            self.handle(frame)
+        else:
+            self.more = True
+            if can_read:
+                # 生产快于每轮帧预算时显式累计未解析字节，超过上限即重连。
+                wire.receive()
+            # FIFO: 严格按单调时钟判定尚未解析的队列中是否仍有按时收到的 Pong。
+            self.pong_backlog = (bool(wire.buffer) and self.ping_due is not None
+                                 and wire.last_rx_at is not None and wire.last_rx_at <= self.ping_due)
+        if wire.last_rx_at is not None:
+            self.last_rx = max(self.last_rx, wire.last_rx_at)
+        if wire.buffered_read_ready():
+            self.more = True
+        # Finish required TLS retries first. For a new write, timestamp any
+        # already-readable Pong before the Ping's on_sent callback runs.
+        if write_ready and not retry_write and not retry_read:
+            wire.flush()
+
+
+class WsBooks:
+    """用 start/stop 管理守护线程。调用方持有独立的只读 Instrument 快照。"""
+
+    def __init__(self, instruments, *, bus=None, shard_size=80, urls=None, ssl_context=None):
+        budgets = dict.fromkeys(URLS, 80)
+        if isinstance(shard_size, dict):
+            budgets.update(shard_size)
+        else:
+            budgets = dict.fromkeys(URLS, shard_size)
+        if budgets.keys() != URLS.keys() or any(type(n) is not int or not 1 <= n <= 80 for n in budgets.values()):
+            raise ValueError("invalid_shard_size")
+        self.bus = bus or CandidateBus()
+        self._urls = dict(URLS, **(urls or {}))
+        self._context = ssl_context
+        self._lock = threading.Lock()
+        self._lifecycle = threading.Lock()
+        self._shards = []
+        self._index = {}
+        self._dirty = set()
+        self._stop = threading.Event()
+        self._thread = None
+        self._signal = None
+        by_exchange = defaultdict(list)
+        for inst in instruments:
+            self._validate(inst)
+            by_exchange[inst.market.exchange].append(replace(inst))
+        for ex, members in by_exchange.items():
+            limit = min(budgets[ex], 48 if ex == "bitget" else 80)
+            for offset in range(0, len(members), limit):
+                slots = {}
+                keys = {}
+                shard = _Shard(ex, len(self._shards), slots, keys)
+                for inst in members[offset:offset + limit]:
+                    key = inst.market.key
+                    if key in self._index:
+                        raise ValueError("duplicate_market")
+                    slot = _Slot(inst)
+                    slots[inst.market.raw_symbol] = keys[key] = slot
+                    self._index[key] = (shard, slot)
+                self._shards.append(shard)
+        self._compile()
+
+    @staticmethod
+    def _validate(inst):
+        if inst.market.exchange not in URLS or inst.market.market_type != "future":
+            raise ValueError("unsupported_ws_market")
+        inst.spec.validate(inst.market)
+        if dec(inst.common().tick) <= 0:
+            raise ValueError("invalid_tick")
+        if inst.market.exchange == "bitget":
+            list(_groups("bitget", [inst.market.raw_symbol], "unsubscribe"))
+
+    def _compile(self):
+        with self._lock:
+            enabled = [slot.inst for _, slot in self._index.values() if slot.enabled]
+        self.bus.compile(enabled, self.read_books, hedge_view=self._hedge_view)
+
+    def _hedge_view(self, key):
+        with self._lock:
+            entry = self._index.get(key)
+            if entry:
+                shard, slot = entry
+                state = shard.active.states.get(slot.inst.market.raw_symbol) if shard.active else None
+                if slot.enabled and state and state.ack and state.epoch == slot.epoch:
+                    return state.view
+        return None
+
+    def read_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
+        return self._read_books(instruments, now, max_age, max_skew_ms, None)
+
+    def _read_books(self, instruments, now, max_age, max_skew_ms, top_cache):
+        instruments = tuple(instruments)
+        if not (math.isfinite(max_age) and max_age > 0 and math.isfinite(max_skew_ms) and max_skew_ms > 0):
+            return None, "invalid_book_limits"
+        if not instruments:
+            return None, "missing_book"
+        views, epochs, specs, revisions = [], [], [], []
+        with self._lock:
+            for inst in instruments:
+                key = inst.market.key
+                entry = self._index.get(key)
+                if entry is None:
+                    return None, "unknown_market"
+                shard, slot = entry
+                if not slot.enabled or slot.inst != inst or shard.active is None:
+                    return None, "inactive_book"
+                state = shard.active.states.get(inst.market.raw_symbol)
+                view = state.view if state and state.ack else None
+                if view is None or (view.shard_epoch, view.slot_epoch) != (shard.epoch, slot.epoch):
+                    return None, "book_epoch"
+                if not fresh_book(view, now, max_age):
+                    return None, "book_stale"
+                views.append(view)
+                epochs.append((key, shard.epoch, slot.epoch))
+                specs.append(slot.inst)
+                revisions.append(state.revision)
+        if len(views) >= 2:
+            # 交易所协议提供整数毫秒，直接使用已校验的毫秒值避免边界浮点误差。
+            stamps = [round(v.exchange_at * 1000) for v in views]
+            if max(stamps) - min(stamps) > max_skew_ms:
+                return None, "book_skew"
+        books = []
+        for inst, view in zip(specs, views):
+            if top_cache is None:
+                books.append(inst.common_book(Book(view.bids, view.asks, view.received_at, view.exchange_at)))
+            else:
+                # 同一次行情推送的所有有向边共享顶档换算；缓存生命周期限于本帧。
+                key = id(view)
+                if key not in top_cache:
+                    # Preserve exact ratios before tick rounding, including mapped markets.
+                    m = Fraction(inst.multiplier)
+                    sides = [((Fraction(p) / m, Fraction(q) * m),)
+                             for p, q in (view.bids[0], view.asks[0])]
+                    top_cache[key] = Book(*sides, view.received_at, view.exchange_at)
+                books.append(top_cache[key])
+        return books, BookToken(tuple(epochs), tuple(v.received_at for v in views), tuple(revisions))
+
+    def unsubscribe(self, market_key):
+        self._configure(market_key, None)
+
+    def replace_instrument(self, inst):
+        """替换已有市场的规格或恢复订阅；旧代在调用返回前失效。"""
+        self._validate(inst)
+        self._configure(inst.market.key, replace(inst))
+
+    def _configure(self, key, inst):
+        with self._lock:
+            shard, slot = self._index[key]
+            slot.epoch += 1
+            slot.enabled = inst is not None
+            if slot.enabled:
+                slot.inst = inst
+            self._dirty.add(shard)
+        self.bus.invalidate((key,))
+        self._wake()
+
+    def _wake(self):
+        writer = self._signal
+        if writer is not None:
+            try:
+                writer.send(b"x")
+            except OSError:
+                pass  # 缓冲已满时 selector 已有唤醒，关闭期间不再需要唤醒。
+
+    def _gap(self, feed, raw, state):
+        shard = feed.shard
+        with self._lock:
+            slot = shard.slots[raw]
+            if feed is shard.warming:
+                raise ws_wire.ProtocolError("warming_book_gap")
+            if shard.active is not feed or slot.epoch != state.epoch:
+                return
+            slot.epoch += 1
+            if shard.warming is not None:
+                self._dirty.add(shard)
+        self.bus.invalidate((state.inst.market.key,))
+        feed.sync((raw,))
+
+    def _publish(self, feed, raw, state, view):
+        shard = feed.shard
+        with self._lock:
+            if shard.slots[raw].epoch != state.epoch or not shard.slots[raw].enabled:
+                return
+            if feed is shard.warming:
+                state.view = view
+                state.revision += 1
+                return
+            if feed is not shard.active or shard.epoch != feed.epoch:
+                return
+            now = time.time()
+            old, state.view = state.view, view
+            state.revision += 1
+        shard.failures = 0
+        key = state.inst.market.key
+        self.bus.check_top(key, old, view, now)
+        changed = old is None or (old.bids, old.asks) != (view.bids, view.asks)
+        depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
+                                     or old.asks[1:] != view.asks[1:]
+                                     or old.bids[0][1] != view.bids[0][1]
+                                     or old.asks[0][1] != view.asks[0][1])
+        self._update_candidates(key, view, now, depth_changed=depth_changed, changed=changed)
+
+    def _update_candidates(self, key, view, now, **changes):
+        cache = {}
+
+        def read_top(legs, now, *, max_skew_ms):
+            return self._read_books(legs, now, 1.0, max_skew_ms, cache)
+
+        self.bus.update(key, view.received_at, read_top, now, **changes)
+
+    def _detach(self, feed):
+        shard = feed.shard
+        with self._lock:
+            active = feed is shard.active
+            if active:
+                shard.epoch += 1
+                shard.active = None
+            elif feed is shard.warming:
+                shard.warming = None
+        if active:
+            self.bus.invalidate(shard.keys)
+
+    def _rotate(self, shard, now=None):
+        """正常轮换等待全部快照追平。旧连接先断时，备用连接逐合约恢复。"""
+        feed = shard.warming
+        if feed is None:
+            return None
+        with self._lock:
+            if now is None:
+                now = time.time()
+            ready = []
+            for raw, slot in shard.slots.items():
+                if not slot.enabled:
+                    continue
+                state = feed.states.get(raw)
+                if not state or not state.ack or state.epoch != slot.epoch or state.view is None:
+                    if shard.active is None:
+                        continue
+                    return None
+                v = state.view
+                if not fresh_book(v, now, 1.0):
+                    if shard.active is None:
+                        continue
+                    return None
+                prior = shard.active.states.get(raw) if shard.active else None
+                if prior and prior.view and (prior.last_u > state.last_u or prior.stamp > state.stamp):
+                    return None
+                ready.append((slot.inst.market.key, prior.view if prior else None, v))
+            old = shard.active
+            shard.epoch, shard.active, shard.warming = feed.epoch, feed, None
+        for key, prior, view in ready:
+            self.bus.check_top(key, prior, view, now)
+            self._update_candidates(key, view, now)
+        return old
+
+    def start(self):
+        with self._lifecycle:
+            if self._thread is not None:
+                raise RuntimeError("engine_already_started")
+            self._stop.clear()
+            reader, self._signal = socket.socketpair()
+            reader.setblocking(False)
+            self._signal.setblocking(False)
+            self._thread = threading.Thread(target=self._run, args=(reader,), name="exec-ws-books", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self):
+        with self._lifecycle:
+            if self._thread is None:
+                return
+            self._stop.set()
+            self._wake()
+            self._thread.join()
+            self._thread = None
+
+    def _dial(self, jobs, results):
+        while not self._stop.is_set():
+            shard = jobs.get()
+            if shard is None or self._stop.is_set():
+                return
+            headers = {"X-Gate-Size-Decimal": "1"} if shard.exchange == "gate" else {}
+            try:
+                wire = ws_wire.connect(self._urls[shard.exchange], headers=headers, ssl_context=self._context)
+            except (OSError, ValueError, EOFError):
+                wire = None
+            results.put((shard, wire))
+            self._wake()
+
+    @staticmethod
+    def _backoff(shard):
+        shard.failures = min(shard.failures + 1, 6)
+        shard.retry = time.monotonic() + min(30, 0.5 * 2 ** shard.failures)
+
+    def _run(self, reader):
+        jobs, results = queue.Queue(), queue.SimpleQueue()
+        dialer = threading.Thread(target=self._dial, args=(jobs, results), name="exec-ws-dial", daemon=True)
+        dialer.start()
+        feeds, closing = set(), {}
+        selector = selectors.DefaultSelector()
+        selector.register(reader, READ)
+
+        def drop(feed):
+            self._detach(feed)
+            feeds.remove(feed)
+            wire = feed.wire
+            selector.unregister(wire.sock)
+            if wire.closing and not wire.closed and wire.out_size and not self._stop.is_set():
+                closing[wire] = time.monotonic() + 1
+                selector.register(wire.sock, wire.want_send or WRITE, wire)
+            else:
+                wire.close()
+
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                with self._lock:
+                    dirty, self._dirty = self._dirty, set()
+                if dirty:
+                    self._compile()
+                while not results.empty():
+                    shard, wire = results.get()
+                    shard.dialing = False
+                    if wire is None:
+                        self._backoff(shard)
+                        continue
+                    epoch = shard.epoch + int(shard.active is not None)
+                    feed = _Feed(self, shard, wire, epoch)
+                    with self._lock:
+                        if shard.active is None:
+                            shard.active = feed
+                        else:
+                            shard.warming = feed
+                    feeds.add(feed)
+                    selector.register(wire.sock, wire.events, feed)
+                    dirty.add(shard)
+                for shard in self._shards:
+                    active = shard.active
+                    age = now - active.started if active else 0
+                    rotate = shard.exchange == "binance" and age >= 22 * 3600 + shard.index * 137 % 2400
+                    if rotate and age >= 23 * 3600 - 1:
+                        drop(active)
+                        active = None
+                    if (active is None or rotate) and not shard.dialing and not shard.warming and now >= shard.retry:
+                        shard.dialing = True
+                        jobs.put(shard)
+                immediate = any(f.more for f in feeds)
+                events = {k.data: mask for k, mask in selector.select(0 if immediate or dirty else 0.2)}
+                self.bus.check_hedge(time.time())
+                if None in events:
+                    reader.recv(65536)
+                for wire, deadline in list(closing.items()):
+                    try:
+                        if wire in events:
+                            if wire.want_recv == WRITE:
+                                wire.receive()
+                            if not wire.closed:
+                                wire.flush()
+                                selector.modify(wire.sock, wire.want_send or WRITE, wire)
+                        if not wire.closed and wire.out_size and time.monotonic() < deadline:
+                            continue
+                    except Exception:
+                        pass
+                    del closing[wire]
+                    with suppress(KeyError, ValueError, OSError):
+                        selector.unregister(wire.sock)
+                    with suppress(OSError):
+                        wire.close()
+                for feed in tuple(feeds):
+                    if feed not in feeds:
+                        continue
+                    try:
+                        if feed.shard in dirty:
+                            feed.sync()
+                        feed.service(events.get(feed, 0))
+                        feed.heartbeat(time.monotonic())
+                        selector.modify(feed.wire.sock, feed.wire.events, feed)
+                    except FEED_ERRORS:
+                        drop(feed)
+                        self._backoff(feed.shard)
+                        continue
+                    if feed.shard.warming is feed:
+                        old = self._rotate(feed.shard)
+                        if old:
+                            drop(old)
+        finally:
+            self._stop.set()
+            for feed in tuple(feeds):
+                drop(feed)
+            for wire in closing:
+                wire.close()
+            selector.close()
+            jobs.put(None)
+            dialer.join()
+            while not results.empty():
+                _, wire = results.get()
+                if wire:
+                    wire.close()
+            for shard in self._shards:
+                shard.dialing = False
+            reader.close()
+            self._signal.close()
+            self._signal = None

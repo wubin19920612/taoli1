@@ -3,11 +3,11 @@ import threading
 import time
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from itertools import chain
 from tools.fill_sim.core import dec
 from .adapters import validate_intent
-from .transport import APIError
+from .transport import APIError, Transport, try_reserve_batch
 from .stops import StopLocks
 from .storage import matches_order
 from .external import ExternalRegistry
@@ -145,7 +145,17 @@ class Executor:
                     approved.set()
             gate=threading.Barrier(len(intents),action=authorize,timeout=max(3,self.confirm_timeout))
             gate.approved=approved
-        with ThreadPoolExecutor(max_workers=2,thread_name_prefix='ioc') as pool:
+        with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=2,thread_name_prefix='ioc') as pool:
+            if gate and len(intents) == 2 and all(self.order(i['cid'])['state'] == 'INTENT' for i in intents):
+                routes = [(getattr(self.adapter(i), 'http', None), 'write') for i in intents]
+                if all(issubclass(type(http), Transport) for http, _ in routes):
+                    try:
+                        leases = try_reserve_batch(routes, cleanup=cleanup)
+                    except APIError:
+                        # 各腿仍由原有的 CID 锁和状态机处理，预留失败不能进入发单路径。
+                        gate.abort()
+                    else:
+                        gate.leases = {i['cid']: lease for i, lease in zip(intents, leases)}
             jobs=[pool.submit(self.execute,i,send_gate=gate,defer_confirm=True) for i in intents]
             dispatched=[f.result() for f in jobs]
             # Both admitted sends finish before a confirmation failure can latch
@@ -240,7 +250,10 @@ class Executor:
             try:
                 if self.check_order and not send_gate and authorize_send is None:
                     self.check_order(i)  # known breaches never reach adapter.place
-                oid=adapter.place(i,before_send=sent)
+                if send_gate and send_gate.broken:
+                    raise APIError('unknown')
+                lease = getattr(send_gate, 'leases', {}).get(i['cid'])
+                oid=adapter.place(i,before_send=sent, **({'lease': lease} if lease is not None else {}))
                 i.update(oid=oid,state='ACK',ack_ms=self.clock()*1000)
                 self.save(i,'ACK')
             except Exception as error:
