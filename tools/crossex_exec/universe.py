@@ -101,19 +101,34 @@ class Universe:
         self._inheritance_cache = None
 
     def catalog(self):
+        if hasattr(self.store, 'mapping_snapshot'):
+            _, instruments, _ = self.store.mapping_snapshot()
+            return dict(instruments)
         return {k: Instrument.load(v) for k, v in (self.store.meta('mapping', {}) or {}).get('instruments', {}).items()}
 
-    def _inheritance_catalog(self):
-        """Read-only decoded catalog; decisions and incoming legs stay uncached."""
+    def _inheritance_snapshot(self):
+        """Read-only decoded catalog and base index; decisions and incoming legs stay uncached."""
         # The mapping blob is ~2MB (~43ms to read on prod); reading it only to compare
         # `at` costs as much as a rebuild. Refreshes are hourly, so a pure 5s TTL bounds staleness.
         now = self.clock()
         cached = self._inheritance_cache
         if cached is None or not 0 <= now-cached[1] < 5:
-            mapping = self.store.meta('mapping', {}) or {}
-            catalog = MappingProxyType({k: Instrument.load(v) for k, v in mapping.get('instruments', {}).items()})
-            cached = self._inheritance_cache = (mapping.get('at'), now, catalog)
-        return cached[2]
+            if hasattr(self.store, 'mapping_snapshot'):
+                stamp, catalog, by_base = self.store.mapping_snapshot()
+            else:
+                mapping = self.store.meta('mapping', {}) or {}
+                stamp = mapping.get('at')
+                loaded = {k: Instrument.load(v) for k, v in mapping.get('instruments', {}).items()}
+                groups = {}
+                for inst in loaded.values():
+                    groups.setdefault(inst.spec.base, []).append(inst)
+                catalog = MappingProxyType(loaded)
+                by_base = MappingProxyType({base: tuple(group) for base, group in groups.items()})
+            cached = self._inheritance_cache = (stamp, now, catalog, by_base)
+        return cached[2], cached[3]
+
+    def _inheritance_catalog(self):
+        return self._inheritance_snapshot()[0]
 
     def _decisions(self):
         return self.store.meta('universe_decisions', {})
@@ -197,8 +212,11 @@ class Universe:
         # 解禁后恢复精确同名继承；手动分类和市场选择仍优先。
         if (i.category == 'unconfirmed' and 'category' not in choice
                 and not choice.get('excluded') and not choice.get('markets')):
-            catalog = self._inheritance_catalog() if catalog is None else catalog
-            same_base = [other for other in catalog.values() if other.spec.base == i.spec.base]
+            if catalog is None:
+                _, by_base = self._inheritance_snapshot()
+                same_base = by_base.get(i.spec.base, ())
+            else:
+                same_base = [other for other in catalog.values() if other.spec.base == i.spec.base]
             if not any(other.category in ('listed_equity', *FORBIDDEN) for other in same_base):
                 sources = sorted({other.market.exchange for other in same_base
                                   if other.market.exchange in ('okx', 'bitget', 'binance') and other.market.market_type == 'future'
@@ -268,14 +286,18 @@ class Universe:
             self.store.event('MAPPING_PENDING', dict(id=identity))
         self.store.set_meta('symbol_mappings', current)
 
+    @staticmethod
+    def _mapping_leg_allowed(key, catalog, decisions):
+        inst = catalog.get(key)
+        return (inst is not None and inst.category not in FORBIDDEN and not inst.trading_blocked
+                and decisions.get(inst.spec.base, {}).get('category') not in FORBIDDEN)
+
     def mappings(self):
-        catalog = self.catalog()
-        decisions=self._decisions()
-        return [r for r in self.store.meta('symbol_mappings', {}).values()
+        catalog = self.store.mapping_snapshot()[1] if hasattr(self.store, 'mapping_snapshot') else self.catalog()
+        decisions = self._decisions()
+        return [r for r in (self.store.meta('symbol_mappings', {}) or {}).values()
                 if r.get('available', True) and r['base'] not in PRE_IPO_BASES
-                and all(k['market_key'] in catalog and catalog[k['market_key']].category not in FORBIDDEN
-                        and not catalog[k['market_key']].trading_blocked
-                        and decisions.get(catalog[k['market_key']].spec.base,{}).get('category') not in FORBIDDEN for k in r['legs'])]
+                and all(self._mapping_leg_allowed(k['market_key'], catalog, decisions) for k in r['legs'])]
 
     def decide_mapping(self, identity, status):
         if status not in ('confirmed', 'rejected'):
@@ -310,11 +332,16 @@ class Universe:
 
     def volume_venues(self, instruments, values):
         """Count only compatible, confirmed identities in the selected market."""
-        quotes=self.store.meta('market_tickers',{})
-        venues=set()
-        for candidate in self.compatible_markets(instruments):
+        candidates = self.compatible_markets(instruments)
+        if not candidates:
+            return set()
+        lookup = getattr(self.store, 'market_tickers', None)
+        quotes = (lookup([c.market.key for c in candidates]) if lookup is not None
+                  else (self.store.meta('market_tickers', {}) or {}))
+        venues = set()
+        for candidate in candidates:
             try:
-                row=quotes[candidate.market.key]
+                row = quotes[candidate.market.key]
                 if 0<=self.clock()-row['at']<=300 and dec(row['volume'])>=dec(values['min_quote_volume_usd']):
                     venues.add(candidate.market.exchange)
             except (ValueError,KeyError,TypeError):
@@ -322,9 +349,35 @@ class Universe:
         return venues
 
     def compatible_markets(self, instruments):
-        anchor=instruments[0]
-        result=[]
-        for candidate in self.catalog().values():
+        anchor = instruments[0]
+        if hasattr(self.store, 'mapping_snapshot'):
+            _, catalog_map, by_base = self.store.mapping_snapshot()
+            candidates = []
+            seen = set()
+            for inst in by_base.get(anchor.spec.base, ()):
+                seen.add(inst.market.key)
+                candidates.append(inst)
+            if anchor.market.key not in seen:
+                anchor_inst = catalog_map.get(anchor.market.key)
+                if anchor_inst is not None:
+                    seen.add(anchor_inst.market.key)
+                    candidates.append(anchor_inst)
+            for row in self.mappings():
+                if row.get('status') != 'confirmed':
+                    continue
+                leg_keys = [leg['market_key'] for leg in row['legs']]
+                if anchor.market.key not in leg_keys:
+                    continue
+                for other_key in leg_keys:
+                    if other_key not in seen:
+                        other_inst = catalog_map.get(other_key)
+                        if other_inst is not None:
+                            seen.add(other_key)
+                            candidates.append(other_inst)
+        else:
+            candidates = self.catalog().values()
+        result = []
+        for candidate in candidates:
             try:
                 if candidate.market.key==anchor.market.key:
                     self.eligibility(candidate)

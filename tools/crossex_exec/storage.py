@@ -3,13 +3,17 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Mapping
+from copy import deepcopy
 from itertools import islice
 from pathlib import Path
+from types import MappingProxyType
 from weakref import WeakValueDictionary
 from contextlib import contextmanager
 from .security import REDACTOR
 from .baseline import cooldown_for, RETENTION_SECONDS, SAMPLE_SECONDS, active_transaction
 from .public_store import PublicStore, PUBLIC_KEYS
+from .policy import Instrument
 
 
 _PATH_LOCKS = WeakValueDictionary()
@@ -42,12 +46,60 @@ def matches_order(order, *, pair_id=None, states=None, exclude_states=(), sent_s
             and (reduce_only is None or bool(order.get('reduce_only')) == reduce_only))
 
 
+class _IsolatedIndex(Mapping):
+    '''Decode once, but expose only detached values for the requested key.'''
+
+    def __init__(self, values):
+        self._values = values
+
+    def __getitem__(self, key):
+        return deepcopy(self._values[key])
+
+    def __contains__(self, key):
+        return key in self._values
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def copy(self):
+        return dict(self.items())
+
+
+def _mapping_indexes(obj):
+    instruments = {key: Instrument.load(row) for key, row in obj.get('instruments', {}).items()}
+    groups = {}
+    for inst in instruments.values():
+        groups.setdefault(inst.spec.base, []).append(inst)
+    by_base = {base: tuple(group) for base, group in groups.items()}
+    return obj.get('at'), MappingProxyType(_IsolatedIndex(instruments)), MappingProxyType(_IsolatedIndex(by_base))
+
+
+def _catalog_index(obj):
+    rules = obj.get('rules', [])
+    if not isinstance(rules, list):
+        return obj.get('at', 0), None
+    groups = {}
+    for row in rules:
+        if not isinstance(row, dict):
+            return obj.get('at', 0), None
+        symbol = row.get('symbol')
+        if isinstance(symbol, str):
+            groups.setdefault(symbol, []).append(row)
+    by_symbol = {symbol: tuple(group) for symbol, group in groups.items()}
+    return obj.get('at', 0), MappingProxyType(_IsolatedIndex(by_symbol))
+
+
 class Store(PublicStore):
     _baseline_snapshot = False
 
     def __init__(self, path):
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
+        self._ro_cache = {}
+        self._ro_epoch = 0
         self.closed = False
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -113,17 +165,54 @@ class Store(PublicStore):
         with self.lock:
             # Nested journal writes participate in the outer atomic batch. The
             # RLock prevents another thread from borrowing this transaction.
-            if self.db.in_transaction:
-                yield
-                return
-            self.db.execute('BEGIN IMMEDIATE')
+            owns_transaction = not self.db.in_transaction
+            if owns_transaction:
+                self.db.execute('BEGIN IMMEDIATE')
             try:
                 yield
-                self.db.execute('COMMIT')
+                if owns_transaction:
+                    self.db.execute('COMMIT')
             except BaseException:
-                if self.db.in_transaction:
+                if owns_transaction and self.db.in_transaction:
                     self.db.execute('ROLLBACK')
                 raise
+            finally:
+                self._invalidate_ro_cache()
+
+    def _invalidate_ro_cache(self):
+        self._ro_epoch += 1
+        self._ro_cache.clear()
+
+    def _read_projection(self, key, project):
+        with self.lock:
+            version = None
+            if not self.db.in_transaction:
+                dv = self.db.execute('PRAGMA data_version').fetchone()[0]
+                version = (dv, self._ro_epoch)
+                cached = self._ro_cache.get((key, project))
+                if cached is not None and cached[0] == version:
+                    return cached[1]
+            row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+            obj = json.loads(row[0]) if row else None
+            result = project(obj if isinstance(obj, dict) else {})
+            if version is not None:
+                self._ro_cache[key, project] = (version, result)
+            return result
+
+    @staticmethod
+    def _at_field(obj):
+        return obj.get('at')
+
+    def meta_at(self, key):
+        return deepcopy(self._read_projection(key, self._at_field))
+
+    def mapping_snapshot(self):
+        stamp, instruments, by_base = self._read_projection('mapping', _mapping_indexes)
+        return deepcopy(stamp), instruments, by_base
+
+    def external_catalog_index(self):
+        stamp, by_symbol = self._read_projection('external_catalog', _catalog_index)
+        return deepcopy(stamp), by_symbol
 
     def meta(self, key, default=None):
         if key in PUBLIC_KEYS:
@@ -133,14 +222,16 @@ class Store(PublicStore):
             return json.loads(row[0]) if row else default
 
     def set_meta(self, key, value):
-        if key in PUBLIC_KEYS:
-            with self.lock:
-                if self.db.in_transaction:
-                    return self.write_public(key,value)
-                with self.transaction():
-                    return self.write_public(key,value)
         with self.lock:
-            self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+            if key in PUBLIC_KEYS:
+                if self.db.in_transaction:
+                    self.write_public(key,value)
+                else:
+                    with self.transaction():
+                        self.write_public(key,value)
+            else:
+                self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+            self._invalidate_ro_cache()
 
     def assert_startable(self):
         if self.meta('state') == 'HALTED':

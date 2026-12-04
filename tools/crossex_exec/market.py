@@ -529,8 +529,14 @@ class MarketData:
     def current_funding(self,instruments):
         return self._fetch_funding(instruments, include_history=False, priority=0)
 
+    def _ticker_rows(self, instruments):
+        lookup = getattr(self.store, 'market_tickers', None)
+        if lookup is not None:
+            return lookup([i.market.key for i in instruments])
+        return self.store.meta('market_tickers', {}) or {}
+
     def turnovers(self,instruments):
-        rows=self.store.meta('market_tickers',{})
+        rows=self._ticker_rows(instruments)
         if any(i.market.key not in rows or not 0<=self.clock()-rows[i.market.key]['at']<=300 for i in instruments):
             try:
                 rows=self.refresh_tickers()
@@ -540,7 +546,7 @@ class MarketData:
 
     def cached_turnovers(self,instruments):
         """Final release may only inspect already-published public observations."""
-        rows=self.store.meta('market_tickers',{})
+        rows=self._ticker_rows(instruments)
         try:
             if any(not 0<=self.clock()-rows[i.market.key]['at']<=300 for i in instruments):
                 raise ValueError('volume_unknown')

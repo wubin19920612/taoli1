@@ -18,6 +18,11 @@ def state_row(row):
     return result
 
 
+def ticker_row(row):
+    return dict(market_key=row[0], mid=row[1], volume=row[2], at=row[3], received_at=row[4],
+                volume_basis=row[5], quote='USDT')
+
+
 def public_read(conn, key, default=None, budget=None):
     def rows(sql):
         for row in conn.execute(sql):
@@ -38,8 +43,7 @@ def public_read(conn, key, default=None, budget=None):
             mids.setdefault(ex,{})[base] = mid
         return dict(at=stamp[0],mids=mids)
     if key == 'market_tickers':
-        return {r[0]:dict(market_key=r[0],mid=r[1],volume=r[2],at=r[3],received_at=r[4],
-                         volume_basis=r[5],quote='USDT') for r in rows('SELECT * FROM market_tickers')}
+        return {row[0]: ticker_row(row) for row in rows('SELECT * FROM market_tickers')}
     raise ValueError('unknown_public_table')
 
 
@@ -71,6 +75,24 @@ class PublicStore:
     def read_public(self, key, default=None):
         with self.lock:
             return public_read(self.db,key,default)
+
+    def market_tickers(self, keys):
+        with self.lock:
+            keys = list(dict.fromkeys(keys))
+            result = {}
+            own_snapshot = len(keys) > 500 and not self.db.in_transaction
+            if own_snapshot:
+                self.db.execute('BEGIN')
+            try:
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start+500]
+                    params = ','.join('?' for _ in batch)
+                    rows = self.db.execute(f'SELECT * FROM market_tickers WHERE market_key IN ({params})', batch)
+                    result.update((row[0], ticker_row(row)) for row in rows)
+                return result
+            finally:
+                if own_snapshot and self.db.in_transaction:
+                    self.db.execute('ROLLBACK')
 
     def write_public(self, key, value):
         # Caller holds transaction/lock. All persisted fields are allowlisted and

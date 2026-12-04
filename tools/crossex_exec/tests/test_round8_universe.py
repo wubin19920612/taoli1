@@ -146,6 +146,26 @@ class UniverseTests(unittest.TestCase):
         self.assertEqual(row['legs'][0]['market_key'],rows[1].market.key)
         self.assertEqual(dec(row['ratio']),1000)
 
+    def test_volume_venues_and_compatible_markets_use_indexed_point_reads(self):
+        from unittest.mock import patch
+        from tools.crossex_exec.settings import Settings
+        settings = Settings(self.store).read()['values']
+        rows = [native('binance', '1000PEPE'), native('bitget', 'PEPE'), native('bybit', 'PEPE'),
+                native('okx', 'OTHER')]
+        self.publish(rows, [1000, 1, 1, 50])
+        for row in self.universe.mappings():
+            self.universe.decide_mapping(row['id'], 'confirmed')
+        resolved = self.universe.resolve(rows[:2])
+        with (patch.object(self.store, 'meta', wraps=self.store.meta) as meta_calls,
+              patch.object(self.store, 'market_tickers', wraps=self.store.market_tickers) as ticker_calls):
+            venues = self.universe.volume_venues(resolved, settings)
+        self.assertEqual(venues, {'binance', 'bitget', 'bybit'})
+        called_meta_keys = [call.args[0] for call in meta_calls.call_args_list]
+        self.assertNotIn('mapping', called_meta_keys)
+        self.assertNotIn('market_tickers', called_meta_keys)
+        self.assertEqual(ticker_calls.call_count, 1)
+        self.assertEqual(set(ticker_calls.call_args.args[0]), {r.market.key for r in rows[:3]})
+
 
 class ClassificationTests(unittest.TestCase):
     def test_unknown_and_noncrypto_metadata_fail_closed(self):

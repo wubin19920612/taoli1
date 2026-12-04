@@ -121,10 +121,19 @@ class ExternalRegistry:
             raise ValueError('external_contract_forbidden')
 
     def rule(self,identity):
-        catalog=self.store.meta('external_catalog',{})
-        if not 0<=self.clock()-catalog.get('at',0)<=21600:
-            raise ExternalUnverifiable('external_catalog_unavailable')
-        rows=[r for r in catalog.get('rules',[]) if r.get('symbol')==identity['symbol']]
+        if hasattr(self.store, 'external_catalog_index'):
+            at, by_symbol = self.store.external_catalog_index()
+            if type(at) not in (int, float) or not 0<=self.clock()-at<=21600:
+                raise ExternalUnverifiable('external_catalog_unavailable')
+            if by_symbol is None:
+                raise ExternalUnverifiable('external_catalog_unavailable')
+            rows=by_symbol.get(identity['symbol'], ())
+        else:
+            catalog=self.store.meta('external_catalog',{})
+            at=catalog.get('at',0)
+            if type(at) not in (int, float) or not 0<=self.clock()-at<=21600:
+                raise ExternalUnverifiable('external_catalog_unavailable')
+            rows=[r for r in catalog.get('rules',[]) if r.get('symbol')==identity['symbol']]
         if len(rows)!=1:
             raise ExternalUnverifiable('external_identity_unverifiable')
         row=rows[0]

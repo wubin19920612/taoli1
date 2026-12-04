@@ -274,7 +274,7 @@ class Baseline:
                 base, a, b = key.split('|')
                 self.status(base, a, b, now, active=active, preserve_newer=True)
 
-    def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None):
+    def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False):
         since = now-WINDOW_SECONDS
         entry = self._cache.get(key)
         source = reader or self.store
@@ -286,11 +286,13 @@ class Baseline:
             else:
                 revision, incremental = None, False
                 added = source.baseline_samples(key, since, now)
-        unchanged = (incremental and not added and entry.context == arithmetic_context()
+        context = arithmetic_context()
+        unchanged = (incremental and not added and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since))
         rows = None
         if unchanged:
             stats = dict(entry.stats)
+            payload = entry.payload
         else:
             rows = ([r for r in entry.rows() if since <= r[0] <= now]+added) if incremental else added
             values = [dec(value) for _, value in rows]
@@ -300,15 +302,20 @@ class Baseline:
             stats = dict(baseline_bps=str(center) if center is not None else None,
                          mad_bps=str(mad) if mad is not None else None, count=len(rows),
                          first_at=rows[0][0] if rows else None, latest_at=rows[-1][0] if rows else None)
-            if revision is not None:
-                self._cache.put(key, since, now, revision, rows, stats)
+            payload = (self._cache.put(key, since, now, revision, rows, stats, evict=evict)
+                       if revision is not None else None)
         reversed_stats = None
         if reverse and stats['count']:
-            if rows is None:
-                rows = entry.rows()
-            values = [(1/(1+dec(v)/10000)-1)*10000 for _, v in rows]
-            center = median(values)
-            reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in values)))
+            if unchanged and entry.reversed_stats is not None:
+                reversed_stats = dict(entry.reversed_stats)
+            else:
+                if rows is None:
+                    rows = entry.rows()
+                values = [(1/(1+dec(v)/10000)-1)*10000 for _, v in rows]
+                center = median(values)
+                reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in values)))
+                if payload is not None:
+                    self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
         return stats, revision, reversed_stats
 
     @staticmethod
@@ -345,14 +352,30 @@ class Baseline:
         return dict(active=True, effective_baseline_bps=str(effective), b10m_bps=str(b10m),
                     persistent=gross > b0 and sum(v >= cut for v in values) >= 16, sample_count=len(rows))
 
-    def status(self, base, buy, sell, now=None, *, active=lambda: True, preserve_newer=False):
+    def status(self, base, buy, sell, now=None, *, active=lambda: True, preserve_newer=False,
+               persist_unchanged=True):
         now = self.clock() if now is None else now
         key = pair_key(base, buy, sell)
         for _ in range(3):
-            result = self._calculate(key, now, buy > sell, active)
+            result = self._calculate(key, now, buy > sell, active, evict=True)
             if result is None:
                 return None
             stats, revision, reversed_stats = result
+            if not persist_unchanged and revision is not None:
+                with self.store.lock:
+                    if not active():
+                        return None
+                    if self.store.baseline_revision(key) != revision:
+                        continue
+                    previous = self.store.baseline_state(key)
+                    if previous and type(previous.get('at')) in (int, float) and now >= previous['at']:
+                        state = self._state(key, stats, previous, now)
+                        if all(name in previous and state[name] == previous[name]
+                               and (name not in ('ready', 'blocked') or type(previous[name]) is bool)
+                               for name in (
+                                'baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
+                                'ready', 'blocked', 'checked_at')):
+                            return dict(state, **reversed_stats) if reversed_stats else state
             with active_transaction(self.store, active, revision is not None) as accepted:
                 if not accepted:
                     return None
@@ -366,12 +389,12 @@ class Baseline:
             return dict(state, **reversed_stats) if reversed_stats else state
         raise ValueError('baseline_changed')
 
-    def require(self, base, buy, sell):
+    def require(self, base, buy, sell, *, persist_unchanged=True):
         now = self.clock()
         key = pair_key(base, buy, sell)
         if self.store.meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
-        state = self.status(base, buy, sell, now)
+        state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged)
         if not state['ready']:
             raise ValueError('baseline_warming')
         if state['blocked']:

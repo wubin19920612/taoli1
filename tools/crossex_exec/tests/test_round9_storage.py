@@ -1,11 +1,36 @@
 """Public observations are incrementally persisted without losing invalidations."""
+import json
+import sqlite3
 import unittest
+from contextlib import closing
+from copy import deepcopy
+from unittest.mock import patch
+
+import pytest
 from tools.crossex_exec.storage import Store
 from tools.crossex_exec.baseline import Baseline
-from test_exec import setUpModule, tearDownModule
+from test_exec import instrument, setUpModule, tearDownModule
 
 
 class IncrementalTests(unittest.TestCase):
+    def test_market_ticker_point_reads_match_full_projection(self):
+        with Store(':memory:') as store:
+            tickers = {f'binance|future|{base}USDT': dict(at=10, received_at=11, mid='2', volume='3',
+                       volume_basis='base_times_low24h_lower_bound') for base in ('BTC', 'ETH')}
+            store.set_meta('market_tickers', tickers)
+            full = store.meta('market_tickers')
+            first, second = full
+            queries = []
+            store.db.set_trace_callback(queries.append)
+            self.assertEqual(store.market_tickers(set()), {})
+            self.assertEqual(queries, [])
+            for keys in ([first, first, 'absent'], [second, first], ['absent']):
+                queries.clear()
+                self.assertEqual(store.market_tickers(iter(keys)), {key: full[key] for key in keys if key in full})
+                self.assertEqual(len(queries), 1)
+                self.assertIn('WHERE market_key IN (', queries[0])
+                self.assertEqual(queries[0].count(first), int(first in keys))
+
     def test_crash_before_wire_observation_keeps_recent_risk_window(self):
         from test_exec import intent
         from tools.crossex_exec.storage import matches_order
@@ -64,3 +89,154 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(store.db.total_changes,changes)
             store.save_baseline_state(dict(state,ready=False,at=12091))
             self.assertFalse(store.baseline_state(state['key'])['ready'])
+
+
+def test_ticker_batches_share_one_read_snapshot(tmp_path):
+    path = tmp_path / 'tickers.db'
+    with Store(path) as store, closing(sqlite3.connect(path)) as writer:
+        last = 'binance|future|BTCUSDT'
+        store.set_meta('market_tickers', {last: dict(at=10, mid='2', volume='3')})
+        batches = []
+
+        def between_batches(sql):
+            if 'WHERE market_key IN (' in sql:
+                batches.append(sql)
+                if len(batches) == 2:
+                    with writer:
+                        writer.execute('UPDATE market_tickers SET mid=? WHERE market_key=?', ('4', last))
+
+        store.db.set_trace_callback(between_batches)
+        missing = [str(number) for number in range(500)]
+        assert store.market_tickers(missing + missing + [last])[last]['mid'] == '2'
+        assert [batch.count(',') + 1 for batch in batches] == [500, 1]
+        assert not store.db.in_transaction
+        assert store.market_tickers([last])[last]['mid'] == '4'
+
+
+def projection_inputs(stamp):
+    instruments = {key: dict(instrument(exchange).dump(), tick=str(stamp), canonical_base='other')
+                   for key, exchange in [('second', 'binance'), ('first', 'bitget')]}
+    rules = [dict(symbol=symbol, details=[dict(value=stamp, rank=rank)])
+             for rank, symbol in enumerate(('BTC', 'ETH', 'BTC'))]
+    return {'mapping': dict(at=stamp, instruments=instruments), 'external_catalog': dict(at=stamp, rules=rules)}
+
+
+def assert_projections(store, stamp):
+    assert store.meta_at('mapping') == stamp
+    mapping_at, instruments, by_base = store.mapping_snapshot()
+    assert mapping_at == stamp
+    assert list(instruments) == ['second', 'first']
+    assert [inst.tick for inst in instruments.values()] == [str(stamp)] * 2
+    assert by_base['BTC'] == tuple(instruments.values())
+    catalog_at, by_symbol = store.external_catalog_index()
+    assert catalog_at == stamp
+    assert [row['details'][0] for row in by_symbol['BTC']] == [dict(value=stamp, rank=rank) for rank in (0, 2)]
+
+
+def test_projection_versions_and_transaction_isolation(tmp_path):
+    path = tmp_path / 'projection.db'
+    with Store(path) as store, closing(sqlite3.connect(path)) as writer:
+        def set_local(stamp):
+            for key, value in projection_inputs(stamp).items():
+                store.set_meta(key, value)
+
+        def update_sql(connection, stamp):
+            connection.executemany('UPDATE meta SET value=? WHERE key=?',
+                                   [(json.dumps(value), key) for key, value in projection_inputs(stamp).items()])
+
+        set_local(1)
+        assert_projections(store, 1)
+        with patch('tools.crossex_exec.storage.json.loads', side_effect=AssertionError('cache miss')), \
+             patch('tools.crossex_exec.storage.Instrument.load', side_effect=AssertionError('instrument rebuilt')):
+            assert_projections(store, 1)
+        set_local(2)
+        assert_projections(store, 2)
+        with pytest.raises(RuntimeError):
+            with store.transaction():
+                set_local(3)
+                assert_projections(store, 3)
+                raise RuntimeError('rollback')
+        assert not store._ro_cache
+        assert_projections(store, 2)
+
+        with writer:
+            update_sql(writer, 4)
+            assert_projections(store, 2)
+        assert_projections(store, 4)
+
+        store.db.execute('BEGIN')
+        try:
+            update_sql(store.db, 5)
+            assert_projections(store, 5)
+            update_sql(store.db, 6)
+            assert_projections(store, 6)
+        finally:
+            store.db.rollback()
+        with patch('tools.crossex_exec.storage.json.loads', side_effect=AssertionError('cache polluted')):
+            assert_projections(store, 4)
+
+        with store.transaction():
+            update_sql(store.db, 7)
+            assert_projections(store, 7)
+        assert not store._ro_cache
+        assert_projections(store, 7)
+
+        store.db.execute('BEGIN')
+        try:
+            assert_projections(store, 7)
+            with writer:
+                for key, value in projection_inputs(8).items():
+                    writer.execute('UPDATE meta SET value=? WHERE key=?', (json.dumps(dict(value, at=7)), key))
+            assert_projections(store, 7)
+        finally:
+            store.db.rollback()
+        assert store.meta_at('mapping') == 7
+        mapping_at, instruments, by_base = store.mapping_snapshot()
+        assert mapping_at == 7 and instruments['second'].tick == by_base['BTC'][0].tick == '8'
+        catalog_at, by_symbol = store.external_catalog_index()
+        assert catalog_at == 7 and by_symbol['BTC'][0]['details'][0]['value'] == 8
+
+
+def test_projection_defaults_and_mutation_isolation():
+    with Store(':memory:') as store:
+        for non_dict in (False, True):
+            if non_dict:
+                store.set_meta('mapping', ['not a dict'])
+                store.set_meta('external_catalog', 'invalid')
+            assert store.meta_at('mapping') is None
+            assert store.mapping_snapshot() == (None, {}, {})
+            assert store.external_catalog_index() == (0, {})
+        for key, value in projection_inputs(1).items():
+            store.set_meta(key, dict(value, at={'nested': [1]}))
+        stamp, instruments, by_base = store.mapping_snapshot()
+        catalog_at, by_symbol = store.external_catalog_index()
+        for mutable_stamp in (stamp, catalog_at, store.meta_at('mapping')):
+            mutable_stamp['nested'].clear()
+        for index in (instruments, by_base, by_symbol):
+            with pytest.raises(TypeError):
+                index['new'] = None
+        instruments['second'].tick = 'bad'
+        by_base['BTC'][0].symbol = 'bad'
+        by_symbol['BTC'][0]['details'].clear()
+        row = deepcopy(by_symbol['BTC'][0])
+        row['details'][0]['value'] = 'bad'
+        assert instruments['second'].tick == '1'
+        assert by_base['BTC'][0].symbol != 'bad'
+        assert by_symbol['BTC'][0]['details'] == [dict(value=1, rank=0)]
+        assert store.meta_at('mapping') == store.mapping_snapshot()[0] == store.external_catalog_index()[0] == {'nested': [1]}
+
+
+def test_external_catalog_index_handles_malformed_rules_and_fast_contains():
+    with Store(':memory:') as store:
+        store.set_meta('external_catalog', dict(at=100, rules=[
+            dict(symbol=['unhashable'], tag='x'),
+            dict(symbol={'nested': 1}, tag='y'),
+            dict(symbol='OK', tag='dex1'),
+        ]))
+        at, by_symbol = store.external_catalog_index()
+        assert at == 100 and 'OK' in by_symbol and len(by_symbol['OK']) == 1
+        with patch('tools.crossex_exec.storage.deepcopy', side_effect=AssertionError('unexpected deepcopy')):
+            assert 'OK' in by_symbol and 'MISSING' not in by_symbol
+        for bad_rules in (None, 'not-a-list', ['not-a-dict']):
+            store.set_meta('external_catalog', dict(at=200, rules=bad_rules))
+            assert store.external_catalog_index() == (200, None)

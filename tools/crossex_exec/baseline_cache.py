@@ -1,7 +1,7 @@
 """Disposable, byte-budgeted exact windows. SQLite remains the source of truth."""
 from collections import OrderedDict
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import getcontext
 import threading
 
@@ -26,6 +26,7 @@ class Window:
     stats: dict
     context: tuple
     charge: int
+    reversed_stats: dict | None = None
 
     def rows(self):
         count = int.from_bytes(self.payload[:2], 'little')
@@ -48,7 +49,8 @@ class WindowCache:
             value = self.entries.get(key)
             if value is not None:
                 self.entries.move_to_end(key)
-            return value
+                return replace(value, stats=dict(value.stats), reversed_stats=(
+                    dict(value.reversed_stats) if value.reversed_stats is not None else None))
 
     def retain(self, bases):
         bases = set(bases)
@@ -58,7 +60,7 @@ class WindowCache:
                     self.bytes -= self.entries.pop(key).charge
                     self.admit_new = True
 
-    def put(self, key, since, until, revision, rows, stats):
+    def put(self, key, since, until, revision, rows, stats, *, evict=False):
         # SQLite REAL timestamps are already doubles. Bps retain their exact
         # Decimal text/scale; only one window is ever decoded into Python rows.
         if not rows:
@@ -71,7 +73,7 @@ class WindowCache:
                     self.admit_new = True
             return
         with self.lock:
-            if key not in self.entries and not self.admit_new:
+            if not evict and key not in self.entries and not self.admit_new:
                 return
         if 2+9*len(rows)+sum(len(r[1]) for r in rows) > MAX_WINDOW_BYTES:
             return
@@ -93,7 +95,7 @@ class WindowCache:
             # each round. Keep the admitted working set; misses use exact DB
             # windows. Removed/empty windows reopen admission. Existing entries
             # may evict an older one only when their own payload grows.
-            if key not in self.entries and (not self.admit_new or self.bytes+charge > self.budget
+            if not evict and key not in self.entries and (not self.admit_new or self.bytes+charge > self.budget
                                            or len(self.entries) >= CACHE_ENTRIES):
                 self.admit_new = False
                 return
@@ -105,3 +107,21 @@ class WindowCache:
                 self.bytes -= old.charge
             self.entries[key] = entry
             self.bytes += charge
+            return payload
+
+    def put_reversed(self, key, revision, context, reversed_stats, *, payload):
+        """Publish only to the exact window used, even if its revision spans multiple windows."""
+        with self.lock:
+            entry = self.entries.get(key)
+            if (entry is None or entry.payload is not payload or entry.revision != revision
+                    or entry.context != context or entry.reversed_stats is not None):
+                return
+            extra = sum(4*len(value) for value in reversed_stats.values())
+            if entry.charge+extra > self.budget:
+                return
+            self.entries.move_to_end(key)
+            while self.bytes+extra > self.budget:
+                _, old = self.entries.popitem(last=False)
+                self.bytes -= old.charge
+            self.entries[key] = replace(entry, charge=entry.charge+extra, reversed_stats=dict(reversed_stats))
+            self.bytes += extra

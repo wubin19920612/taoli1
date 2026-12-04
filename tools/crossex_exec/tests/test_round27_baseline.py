@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from tools.crossex_exec import baseline as module
 from tools.crossex_exec.baseline import Baseline, BATCH_URLS, pair_key
-from tools.crossex_exec.baseline_cache import WindowCache
+from tools.crossex_exec.baseline_cache import Window, WindowCache
 from tools.crossex_exec.engine import Engine
 from tools.crossex_exec.storage import Store, BaselineReader
 from tools.fill_sim.core import dec
@@ -210,6 +210,86 @@ class BaselineTests(unittest.TestCase):
         self.assertLessEqual(self.baseline._cache.bytes, 32*1024)
         self.assertLess(len(self.baseline._cache.entries), 30)
         self.compare(('BTC', 'ETH'))
+
+    def test_on_demand_eviction_preserves_lru_and_both_limits(self):
+        rows = [(NOW, '1')]
+        for budget, limit in ((3*4200, 8), (100000, 3)):
+            with self.subTest(budget=budget, limit=limit), patch('tools.crossex_exec.baseline_cache.CACHE_ENTRIES', limit):
+                cache = WindowCache(budget)
+                for key in ('A', 'B', 'C', 'D'):
+                    cache.put(key, NOW, NOW, (1,), rows, {})
+                self.assertFalse(cache.admit_new)
+                self.assertEqual(list(cache.entries), ['A', 'B', 'C'])
+                cache.get('A')
+                cache.put('Z', NOW, NOW, (1,), [(NOW, '1'*5000)], {}, evict=True)
+                self.assertEqual(list(cache.entries), ['Z'] if limit == 8 else ['C', 'A', 'Z'])
+                self.assertLessEqual(cache.bytes, budget)
+                self.assertLessEqual(len(cache.entries), limit)
+                self.assertEqual(cache.bytes, sum(entry.charge for entry in cache.entries.values()))
+                cache.put('D', NOW, NOW, (1,), rows, {})
+                self.assertIsNone(cache.get('D'))
+
+    def test_reversed_cache_matches_cold_after_sample_or_context_change(self):
+        key = pair_key('BTC', 'binance', 'bitget')
+        args = ('BTC', 'bitget', 'binance')
+        self.seed(('BTC',), 720)
+        with localcontext() as context:
+            for precision, append in ((28, False), (28, True), (12, False)):
+                context.prec = precision
+                if append:
+                    self.now += 30
+                    for store in (self.store, self.old):
+                        store.add_baseline_samples([(key, int(self.now//30), self.now, '3.14159')], self.now)
+                self.baseline.status('BTC', 'binance', 'bitget')
+                self.assertIsNone(self.baseline._cache.get(key).reversed_stats)
+                expected = self.legacy.status(*args)
+                with patch.object(module, 'median', wraps=median) as calculate:
+                    self.assertEqual(self.baseline.status(*args), expected)
+                    self.assertEqual(calculate.call_count, 2)
+                self.baseline._cache.get(key).reversed_stats['mad_bps'] = 'mutated'
+                with patch.object(Window, 'rows', side_effect=AssertionError('decoded')), \
+                     patch.object(module, 'median', side_effect=AssertionError('recalculated')):
+                    self.assertEqual(self.baseline.status(*args), expected)
+
+    def test_late_reversed_result_cannot_attach_to_another_window_of_same_revision(self):
+        args = ('BTC', 'bitget', 'binance')
+        self.seed(('BTC',), 3)
+        publish = self.baseline._cache.put_reversed
+
+        def delayed(*args, **kwargs):
+            self.baseline.status('BTC', 'binance', 'bitget', NOW)
+            publish(*args, **kwargs)
+
+        with patch.object(self.baseline._cache, 'put_reversed', side_effect=delayed):
+            self.assertEqual(self.baseline.status(*args, NOW-30), self.legacy.status(*args, NOW-30))
+        self.assertEqual(self.baseline.status(*args), self.legacy.status(*args))
+
+    def test_require_skips_only_unchanged_writes(self):
+        args = ('BTC', 'bitget', 'binance')
+        key = pair_key(*args)
+        rows = [(key, int(NOW//30)-n, NOW-30*n, '7.00') for n in range(361)]
+        self.store.add_baseline_samples(rows, NOW)
+        with patch.object(self.store, 'transaction', wraps=self.store.transaction) as transaction, \
+             patch.object(self.store, 'save_baseline_state', wraps=self.store.save_baseline_state) as save:
+            def check(offset, writes, **options):
+                self.now = NOW+offset
+                transaction.reset_mock()
+                save.reset_mock()
+                state = self.baseline.require(*args, **options)
+                self.assertEqual((transaction.call_count, save.call_count), (writes, writes))
+                self.assertEqual(state['at'], self.now)
+                return state
+
+            first = check(0, 1, persist_unchanged=False)
+            self.assertEqual(check(1, 0, persist_unchanged=False), dict(first, at=NOW+1))
+            self.assertEqual(self.store.baseline_state(key)['at'], NOW)
+            check(2, 1)
+            self.store.add_baseline_samples([(key, int((NOW+570)//30), NOW+570, '11')], NOW+570)
+            changed = check(570, 1, persist_unchanged=False)
+            self.assertEqual((changed['count'], changed['latest_at'], changed['checked_at']), (362, NOW+570, NOW))
+            check(599, 0, persist_unchanged=False)
+            self.assertEqual(check(600, 1, persist_unchanged=False)['checked_at'], NOW+600)
+            self.assertEqual(self.store.baseline_state(key)['checked_at'], NOW+600)
 
     def test_rolled_back_observation_cannot_poison_reused_database_revision(self):
         key = pair_key('BTC', 'binance', 'bitget')

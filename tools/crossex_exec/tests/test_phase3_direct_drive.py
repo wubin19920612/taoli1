@@ -1286,3 +1286,26 @@ def test_shadow_funding_rolls_window_without_refetching_history(sim):
             assert len(calls) == 5 and sum('fundingRate?' in url for url in calls) == 1
     finally:
         market.close()
+
+
+def test_ws_hot_review_avoids_mapping_blob_and_unchanged_baseline_write(sim):
+    sim.trigger()
+    engine = sim.engine
+    legs = list(sim.market.mapping.values())
+    engine.baseline.require('BTC', legs[0].market.exchange, legs[1].market.exchange)
+    books = sim.market.books(legs)
+    books[0].asks, books[1].bids, books[1].asks = [['101', '10']], [['100.01', '10']], [['100.02', '10']]
+    with patch('time.time', side_effect=engine.clock):
+        ws = feed(engine, books, mode=3)
+        candidate = ws.bus.pop()
+        assert candidate is not None
+        with (patch.object(sim.store, 'meta', wraps=sim.store.meta) as meta_calls,
+              patch.object(sim.store, 'save_baseline_state', wraps=sim.store.save_baseline_state) as save_calls):
+            result = engine.ingest_ws(candidate)
+    assert result is None
+    assert engine.ws_counts['received'] == 1
+    assert engine.ws_counts['review_rejected'] >= 1
+    called_keys = [call.args[0] for call in meta_calls.call_args_list]
+    assert 'mapping' not in called_keys
+    assert 'market_tickers' not in called_keys
+    assert save_calls.call_count == 0

@@ -2241,9 +2241,12 @@ class Engine:
             active=self.store.pairs(active=True)
             if len(active)>=min(3,values['max_open_pairs']) or any(p['base']==base for p in active):
                 raise ValueError('position_limit')
-            if now-self.store.meta('mapping')['at']>21600:
+            mapping_at = (self.store.meta_at('mapping') if hasattr(self.store, 'meta_at')
+                          else self.store.meta('mapping')['at'])
+            if isinstance(mapping_at, bool) or now-mapping_at>21600:
                 raise ValueError('reference_data_stale')
-            baseline=self.baseline.require(base,*(i.market.exchange for i in instruments))
+            baseline=(self.baseline.require(base,*(i.market.exchange for i in instruments),persist_unchanged=False)
+                      if candidate is not None else self.baseline.require(base,*(i.market.exchange for i in instruments)))
             opening_limits.flat(baseline)
             ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
             if ws_legs:
