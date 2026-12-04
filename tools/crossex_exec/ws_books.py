@@ -4,6 +4,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
+from functools import partial
 import json
 import math
 import queue
@@ -126,15 +127,23 @@ class _State:
     inst: Instrument
     ack: bool = False
     view: BookView = None
+    staged: BookView = None
     bids: dict = None
     asks: dict = None
     last_u: int = -1
     last_seq: int = -1
     stamp: int = 0
     request: int = 0
+    sub_sent: bool = False
+    sub_after_rx: int = None
     unsub_pending: bool = False
     ack_deadline: float = 0
     revision: int = 0
+
+    def discard_staged(self):
+        self.staged = self.bids = self.asks = None
+        self.last_u = self.last_seq = -1
+        self.stamp = 0
 
 
 def _integer(value):
@@ -190,10 +199,11 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
         if u < state.last_u:
             raise ValueError("update_regression")
     elif is_depth:
+        built = state.bids is not None
         u = _integer(row["u"])
         if ex == "gate":
             delta = row.get("full") is not True
-            if delta and (state.view is None or _integer(row["U"]) != state.last_u + 1
+            if delta and (not built or _integer(row["U"]) != state.last_u + 1
                           or u < state.last_u + 1):
                 raise ValueError("gate_gap")
         else:
@@ -201,10 +211,10 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
             kind = envelope["type"]
             if kind not in ("snapshot", "delta"):
                 raise ValueError("bybit_type")
-            if state.view is not None and (u < state.last_u or seq < state.last_seq):
+            if built and (u < state.last_u or seq < state.last_seq):
                 raise ValueError("bybit_regression")
             delta = kind != "snapshot" and u != 1
-            if delta and (kind != "delta" or state.view is None
+            if delta and (kind != "delta" or not built
                           or u <= state.last_u or seq < state.last_seq):
                 raise ValueError("bybit_gap")
     if not stamp:
@@ -221,12 +231,12 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     if not top_bids or not top_asks or top_bids[0][0] >= top_asks[0][0]:
         raise ValueError("empty_or_crossed_book")
     old = state.view
-    if old and not delta and u == state.last_u and seq == state.last_seq:
+    if not delta and u == state.last_u and seq == state.last_seq:
         if is_depth and state.bids == bids and state.asks == asks:
             return None
-        if not is_depth and stamp == state.stamp and old.bids == top_bids and old.asks == top_asks:
+        if old and not is_depth and stamp == state.stamp and old.bids == top_bids and old.asks == top_asks:
             return None
-    if old and ex == "bybit" and u == state.last_u:
+    if ex == "bybit" and u == state.last_u:
         raise ValueError("bybit_conflicting_update")
     if is_depth:
         state.bids, state.asks = bids, asks
@@ -252,11 +262,17 @@ class _Feed:
         self.topics = {str(_topic(self.ex, raw)): raw for raw in shard.slots
                        if self.ex not in ("okx", "bitget")}
 
+    def _subscribe_sent(self, rid, targets):
+        with self.engine._lock:
+            for raw, state, epoch in targets:
+                if self.states.get(raw) is state and state.epoch == epoch and state.request == rid:
+                    state.sub_sent = True
+                    state.sub_after_rx = getattr(self.wire, "rx_seq", None)
+
     def _send(self, op, raws):
         for batch in _groups(self.ex, raws, op):
             self.next_id += 1
             rid = self.next_id
-            self.wire.queue(1, _json(_command(self.ex, op, batch, rid)))
             if self.ex in ("okx", "bitget"):
                 for raw in batch:
                     pending = self.pending_topics[raw]
@@ -272,6 +288,11 @@ class _Feed:
                     state = self.states[raw]
                     state.request = rid
                     state.ack_deadline = time.monotonic() + 25
+            on_sent = None
+            if op == "subscribe":
+                targets = tuple((raw, self.states[raw], self.states[raw].epoch) for raw in batch)
+                on_sent = partial(self._subscribe_sent, rid, targets)
+            self.wire.queue(1, _json(_command(self.ex, op, batch, rid)), on_sent=on_sent)
 
     def sync(self, raws=None):
         sub, unsub = [], []
@@ -315,6 +336,7 @@ class _Feed:
                 return
         del self.ids[rid]
         subscribe = []
+        staged_books = []
         with self.engine._lock:
             for raw, epoch in targets:
                 state = self.states.get(raw)
@@ -330,6 +352,19 @@ class _Feed:
                         del self.states[raw]
                 elif slot.enabled and slot.epoch == epoch:
                     state.ack = True
+                    if state.staged is not None:
+                        staged_books.append((raw, state, state.staged))
+                        state.staged = None
+        for raw, state, staged in staged_books:
+            if fresh_book(staged, time.time(), 1.0):
+                self.engine._publish(self, raw, state, staged)
+            else:
+                with self.engine._lock:
+                    slot = self.shard.slots.get(raw)
+                    if self.states.get(raw) is not state or slot is None or state.epoch != slot.epoch:
+                        continue
+                    state.discard_staged()
+                self.engine._gap(self, raw, state, notify=False)
         self._send("subscribe", subscribe)
 
     def _gate_ack(self, msg):
@@ -423,17 +458,32 @@ class _Feed:
             return
         raw, row = self._route(msg)
         state = self.states.get(raw)
-        if state is None or not state.ack:
+        if state is None or state.unsub_pending or not state.request:
             return
+        if not state.ack:
+            slot = self.shard.slots.get(raw)
+            frame_rx = frame.rx_seq if frame.start_rx_seq is None else frame.start_rx_seq
+            if (self.ex not in ("gate", "bybit") or slot is None or state.epoch != slot.epoch
+                    or not state.sub_sent or (state.sub_after_rx is not None and frame_rx <= state.sub_after_rx)):
+                return
+            if state.staged is None:
+                snapshot = row.get("full") is True if self.ex == "gate" else msg.get("type") == "snapshot"
+                if not snapshot:
+                    return
         if self.ex in ("binance", "bybit") and row.get("s") != raw:
             raise ws_wire.ProtocolError("topic_symbol_mismatch")
         try:
             stamp = _exchange_stamp(self.ex, row, msg)
             view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp)
         except DATA_ERRORS:
-            self.engine._gap(self, raw, state)
+            if not state.ack:
+                state.discard_staged()
+            self.engine._gap(self, raw, state, notify=state.ack)
             return
-        if view is not None:
+        if not state.ack:
+            if view is not None:
+                state.staged = view
+        elif view is not None:
             self.engine._publish(self, raw, state, view)
         elif state.view and self.engine.bus.hedge_timestamp_fault(state.inst.market.key, stamp / 1000):
             # 即使交易所序列重复，异常交易所时间也使在用的对冲盘口失效。
@@ -649,7 +699,7 @@ class WsBooks:
             except OSError:
                 pass  # 缓冲已满时 selector 已有唤醒，关闭期间不再需要唤醒。
 
-    def _gap(self, feed, raw, state):
+    def _gap(self, feed, raw, state, notify=True):
         shard = feed.shard
         with self._lock:
             slot = shard.slots[raw]
@@ -660,7 +710,8 @@ class WsBooks:
             slot.epoch += 1
             if shard.warming is not None:
                 self._dirty.add(shard)
-        self.bus.invalidate((state.inst.market.key,))
+        if notify:
+            self.bus.invalidate((state.inst.market.key,))
         feed.sync((raw,))
 
     def _publish(self, feed, raw, state, view):

@@ -109,6 +109,7 @@ class Frame:
     received_at: float
     mono_at: float = 0.0
     rx_seq: int = 0
+    start_rx_seq: int = None
 
 
 @dataclass(slots=True)
@@ -151,6 +152,7 @@ class Wire:
         self._frame_at = received_at
         self._frame_mono = self.last_rx_at or 0.0
         self._frame_rx = self.rx_seq
+        self._message_start_rx = self.rx_seq
         self.outbox = deque()
         self.controls = deque()
         self.sending = None
@@ -309,10 +311,12 @@ class Wire:
                 raise ProtocolError("invalid_frame_length")
         if opcode < 8 and len(self.message) + size > MESSAGE_LIMIT:
             raise ProtocolError("message_overflow")
+        first_rx = self._timestamps[0][3] if self._timestamps else self.rx_seq
         self._consume(offset)
         self.header, self.remaining = (fin, opcode), size
         if opcode in (1, 2):
             self.fragment = opcode
+            self._message_start_rx = first_rx
         return True
 
     def next_frame(self):
@@ -326,6 +330,7 @@ class Wire:
         if self.header is None and not self._start_frame():
             return None
         fin, opcode = self.header
+        start_rx = self._frame_rx
         if opcode >= 8:
             if len(self.buffer) < self.remaining:
                 return None
@@ -354,8 +359,9 @@ class Wire:
             payload = None
             if fin:
                 opcode = self.fragment
+                start_rx = self._message_start_rx
                 data = _inflate(self.message) if opcode == 2 else self.message
                 payload = data.decode("utf-8")
-                self.fragment, self.message = None, bytearray()
+                self.fragment, self.message, self._message_start_rx = None, bytearray(), 0
         self.header = None
-        return Frame(opcode, payload, self._frame_at, self._frame_mono, self._frame_rx)
+        return Frame(opcode, payload, self._frame_at, self._frame_mono, self._frame_rx, start_rx)

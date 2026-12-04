@@ -553,7 +553,10 @@ class BookTests(unittest.TestCase):
         deliver(feed, {**ack(feed, first), "payload": second["payload"]})
         self.assertFalse(feed.states[btc.market.raw_symbol].ack)
         self.assertTrue(feed.states[eth.market.raw_symbol].ack)
+        stamp = int(time.time() * 1000)
         engine.replace_instrument(btc)
+        deliver(feed, snapshot(btc, stamp))
+        self.assertIsNone(feed.states[btc.market.raw_symbol].staged)
         feed.sync()
         unsub = feed.wire.commands()[-1]
         deliver(feed, {"id": first["id"], "result": success})
@@ -561,23 +564,25 @@ class BookTests(unittest.TestCase):
         self.assertEqual(feed.wire.commands()[-1], unsub)
         deliver(feed, {"event": "unsubscribe", "payload": unsub["payload"], "result": success})
         self.assertEqual(feed.wire.commands()[-1], unsub)
+        deliver(feed, snapshot(btc, stamp))
+        self.assertIsNone(feed.states[btc.market.raw_symbol].staged)
         deliver(feed, ack(feed, unsub))
         sub = feed.wire.commands()[-1]
         self.assertEqual(sub["event"], "subscribe")
+        deliver(feed, snapshot(btc, stamp, bids=[["90", "1"]], u=100))
         deliver(feed, {"id": unsub["id"], "result": success})
         self.assertFalse(feed.states[btc.market.raw_symbol].ack)
         late = ack(feed, first)
         del late["id"]
         deliver(feed, late)
-        stamp = int(time.time() * 1000)
-        deliver(feed, snapshot(btc, stamp, bids=[["90", "1"]], u=100))
         self.assertFalse(feed.states[btc.market.raw_symbol].ack)
-        self.assertIsNone(engine.read_books([btc], time.time())[0])
+        self.assertEqual(engine.read_books([btc], time.time()), (None, "book_epoch"))
         deliver(feed, {"id": sub["id"], "result": success})
         self.assertTrue(feed.states[btc.market.raw_symbol].ack)
-        self.assertIsNone(engine.read_books([btc], time.time())[0])
-        deliver(feed, snapshot(btc, stamp, u=1))
-        self.assertEqual(engine.read_books([btc], time.time())[0][0].bids[0][0], "99")
+        self.assertEqual(engine.read_books([btc], time.time())[0][0].bids[0], ["90", "0.01"])
+        deliver(feed, {"channel": "futures.obu", "result": {
+            "s": sub["payload"][0], "t": stamp, "U": 101, "u": 103, "b": [["91", "2"]]}})
+        self.assertEqual(engine.read_books([btc], time.time())[0][0].bids, [["91", "0.02"], ["90", "0.01"]])
         self.assertFalse(feed.ids or feed.pending_topics)
 
     def test_same_connection_unsubscribe_fences_data_and_tracks_latest_configuration(self):
@@ -601,19 +606,241 @@ class BookTests(unittest.TestCase):
                 deliver(feed, old)
                 self.assertEqual(len(feed.wire.commands()), 2)
                 self.assertTrue(feed.states[inst.market.raw_symbol].unsub_pending)
+                self.assertIsNone(feed.states[inst.market.raw_symbol].staged)
                 self.assertIsNone(feed.states[inst.market.raw_symbol].view)
                 deliver(feed, ack(feed, unsub))
                 sub = feed.wire.commands()[-1]
                 self.assertEqual(len(feed.wire.commands()), 3)
                 deliver(feed, ack(feed, unsub))
-                deliver(feed, old)
+                deliver(feed, snapshot(inst, stamp, bids=[["96", "2"]], u=1))
                 self.assertIsNone(feed.states[inst.market.raw_symbol].view)
+                self.assertEqual(engine.read_books([replacement], time.time()), (None, "book_epoch"))
                 deliver(feed, ack(feed, sub))
-                self.assertIsNone(engine.read_books([replacement], time.time())[0])
-                deliver(feed, snapshot(inst, stamp, u=1))
+                if ex == "binance":
+                    self.assertEqual(engine.read_books([replacement], time.time()), (None, "book_epoch"))
+                else:
+                    self.assertEqual(engine.read_books([replacement], time.time())[0][0].bids, [["96", "2"]])
+                deliver(feed, snapshot(inst, stamp, u=2))
                 books, token = engine.read_books([replacement], time.time())
                 self.assertEqual(books[0].bids[0], ["99", "1.5"])
                 self.assertEqual(token.epochs[0][-1], 2)
+
+    def test_bybit_applies_two_deltas_before_subscribe_ack(self):
+        inst = instrument("bybit")
+        engine = ws.WsBooks([inst])
+        feed = feed_for(engine, inst)
+        sub, = feed.wire.commands()
+        state = feed.states[inst.market.raw_symbol]
+        stamp = int(time.time() * 1000)
+        first = snapshot(inst, stamp)
+        with patch.object(engine, "_publish", wraps=engine._publish) as publish:
+            deliver(feed, {**first, "type": "delta"})
+            self.assertIsNone(state.staged)
+            deliver(feed, first)
+            for u, bids, asks in ((11, [["99", "0"]], []), (12, [], [["101", "4"]])):
+                delta = snapshot(inst, stamp, bids, asks, u=u)
+                deliver(feed, {**delta, "type": "delta"})
+            for rid in (None, "999"):
+                reply = {"op": "subscribe", "success": True}
+                if rid is not None:
+                    reply["req_id"] = rid
+                deliver(feed, reply)
+                self.assertFalse(state.ack)
+                self.assertIsNone(state.view)
+                self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+            publish.assert_not_called()
+            deliver(feed, ack(feed, sub))
+            publish.assert_called_once()
+        books, token = engine.read_books([inst], time.time())
+        self.assertEqual(books[0].bids, [["98", "2"]])
+        self.assertEqual(books[0].asks, [["101", "4"], ["102", "3"]])
+        self.assertEqual((state.last_u, state.last_seq), (12, 22))
+        self.assertEqual(token.revisions, (1,))
+        self.assertIsNone(state.staged)
+
+    def test_gate_gap_before_ack_discards_staged_depth(self):
+        inst = instrument("gate")
+        engine = ws.WsBooks([inst])
+        feed = feed_for(engine, inst)
+        sub, = feed.wire.commands()
+        state = feed.states[inst.market.raw_symbol]
+        stamp = int(time.time() * 1000)
+        delta = {"channel": "futures.obu", "result": {
+            "s": sub["payload"][0], "t": stamp, "U": 13, "u": 14, "b": [["99", "2"]]}}
+        deliver(feed, delta)
+        self.assertEqual(feed.wire.commands(), [sub])
+        deliver(feed, snapshot(inst, stamp))
+        self.assertIsNotNone(state.staged)
+        deliver(feed, delta)
+        self.assertEqual((state.staged, state.bids, state.asks), (None, None, None))
+        self.assertTrue(feed.states[inst.market.raw_symbol].unsub_pending)
+        deliver(feed, ack(feed, sub))
+        self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+
+    def test_pre_ack_snapshots_must_arrive_after_subscribe_is_sent(self):
+        for ex in ("gate", "bybit"):
+            with self.subTest(ex=ex):
+                inst = instrument(ex)
+                raw = inst.market.raw_symbol
+                engine = ws.WsBooks([inst])
+                shard, _ = engine._index[inst.market.key]
+                sock = Mock()
+                sock.send.side_effect = len
+                conn = wire.Wire(sock)
+                feed = shard.active = ws._Feed(engine, shard, conn, shard.epoch)
+                feed.sync()
+                state = feed.states[raw]
+                sub = ws._command(ex, "subscribe", [raw], state.request)
+                packet = _frame(1, snapshot(inst, int(time.time() * 1000)))
+                sock.recv.return_value = packet * 2
+                conn.receive()
+                feed.handle(conn.next_frame())  # Subscribe is still queued.
+                self.assertIsNone(state.staged)
+                sock.recv.return_value = packet
+                conn.receive()
+                conn.flush()
+                for rx in (conn.rx_seq - 1, conn.rx_seq):
+                    frame = conn.next_frame()
+                    self.assertEqual(frame.rx_seq, rx)
+                    feed.handle(frame)
+                    self.assertIsNone(state.staged)
+                deliver(feed, ack(feed, sub))
+                self.assertTrue(state.ack)
+                self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+
+    def test_pre_ack_split_snapshot_starting_before_subscribe_sent_is_rejected(self):
+        for ex in ("gate", "bybit"):
+            with self.subTest(ex=ex):
+                inst = instrument(ex)
+                raw = inst.market.raw_symbol
+                engine = ws.WsBooks([inst])
+                shard, _ = engine._index[inst.market.key]
+                sock = Mock()
+                sock.send.side_effect = len
+                conn = wire.Wire(sock)
+                feed = shard.active = ws._Feed(engine, shard, conn, shard.epoch)
+                feed.sync()
+                state = feed.states[raw]
+                sub = ws._command(ex, "subscribe", [raw], state.request)
+                raw_json = json.dumps(snapshot(inst, int(time.time() * 1000))).encode()
+                split = len(raw_json) // 2
+                head, tail = _frame(1, raw_json[:split], fin=False), _frame(0, raw_json[split:], fin=True)
+                sock.recv.return_value = head
+                conn.receive()
+                self.assertIsNone(conn.next_frame().data)
+                conn.flush()
+                sock.recv.return_value = tail
+                conn.receive()
+                frame = conn.next_frame()
+                self.assertGreater(frame.rx_seq, state.sub_after_rx)
+                self.assertLessEqual(frame.start_rx_seq, state.sub_after_rx)
+                feed.handle(frame)
+                self.assertIsNone(state.staged)
+                deliver(feed, ack(feed, sub))
+                self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+
+    def test_pre_ack_gap_on_registered_hedge_resubscribes_without_wake(self):
+        for ex in ("gate", "bybit"):
+            with self.subTest(ex=ex):
+                inst = instrument(ex)
+                raw = inst.market.raw_symbol
+                engine = ws.WsBooks([inst])
+                bus = engine.bus
+                bus.register_hedge(inst.market.key)
+                seq = bus.hub.wake_seq
+                feed = feed_for(engine, inst)
+                state = feed.states[raw]
+                stamp = int(time.time() * 1000)
+                deliver(feed, snapshot(inst, stamp))
+                self.assertIsNotNone(state.staged)
+                if ex == "gate":
+                    delta = snapshot(inst, stamp, u=12)
+                    delta["result"].update(full=False, U=12)  # Missing update 11.
+                else:
+                    delta = {**snapshot(inst, stamp, u=10), "type": "delta"}  # Non-increasing u.
+                deliver(feed, delta)
+                self.assertEqual((state.view, state.staged, state.bids, state.asks), (None,) * 4)
+                self.assertEqual((state.last_u, state.last_seq, state.stamp), (-1, -1, 0))
+                self.assertTrue(feed.states[raw].unsub_pending)
+                self.assertFalse(bus.maker_urgent)
+                self.assertEqual(bus.hub.wait_next(seq, 0), (seq, set()))
+
+    def test_gate_reconnect_isolates_late_ack_for_staged_snapshot(self):
+        inst = instrument("gate")
+        raw = inst.market.raw_symbol
+        engine = ws.WsBooks([inst])
+        old = feed_for(engine, inst)
+        stamp = int(time.time() * 1000)
+        deliver(old, snapshot(inst, stamp, u=100))
+        self.assertIsNotNone(old.states[raw].staged)
+        self.assertFalse(old.states[raw].ack)
+        engine._detach(old)
+        new = feed_for(engine, inst)
+        state = new.states[raw]
+        self.assertEqual(new.epoch, old.epoch + 1)
+        self.assertIsNone(state.staged)
+        self.assertIsNone(state.bids)
+        deliver(new, snapshot(inst, stamp, bids=[["95", "1"]], u=1))
+        self.assertIsNotNone(state.staged)
+        deliver(old, ack(old, old.wire.commands()[0]))
+        self.assertFalse(state.ack)
+        self.assertIsNone(state.view)
+        self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+        deliver(new, ack(new, new.wire.commands()[0]))
+        books, token = engine.read_books([inst], time.time())
+        self.assertEqual(books[0].bids, [["95", "0.01"]])
+        self.assertEqual(token.epochs, ((inst.market.key, new.epoch, state.epoch),))
+        self.assertEqual(token.revisions, (1,))
+
+    def test_stale_bybit_snapshot_at_ack_requires_resubscribe(self):
+        inst = instrument("bybit")
+        engine = ws.WsBooks([inst])
+        feed = feed_for(engine, inst)
+        state = feed.states[inst.market.raw_symbol]
+        bus = engine.bus
+        bus.register_hedge(inst.market.key)
+        seq = bus.hub.wake_seq
+        stamp = int(time.time() * 1000)
+        deliver(feed, snapshot(inst, stamp - 2000))
+        self.assertIsNotNone(state.staged)
+        deliver(feed, ack(feed, feed.wire.commands()[0]))
+        self.assertTrue(state.ack)
+        self.assertIsNone(state.staged)
+        self.assertEqual((state.bids, state.asks, state.last_u, state.last_seq, state.stamp),
+                         (None, None, -1, -1, 0))
+        self.assertEqual(state.revision, 0)
+        unsub = feed.wire.commands()[-1]
+        self.assertEqual(unsub["op"], "unsubscribe")
+        self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+        delta = {**snapshot(inst, stamp, [], [["101", "0"]], u=11), "type": "delta"}
+        deliver(feed, delta)
+        self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+        deliver(feed, ack(feed, unsub))
+        sub = feed.wire.commands()[-1]
+        self.assertEqual(sub["op"], "subscribe")
+        deliver(feed, delta)
+        self.assertEqual(engine.read_books([inst], time.time()), (None, "book_epoch"))
+        self.assertFalse(bus.maker_urgent)
+        self.assertEqual(bus.hub.wait_next(seq, 0), (seq, set()))
+        deliver(feed, snapshot(inst, stamp, asks=[["105", "1"]], u=1))
+        deliver(feed, ack(feed, sub))
+        self.assertEqual(engine.read_books([inst], time.time())[0][0].asks, [["105", "1"]])
+
+    def test_warming_bybit_batch_ack_releases_staged_books_for_rotation(self):
+        legs = [instrument("bybit"), instrument("bybit", "ETH")]
+        engine = ws.WsBooks(legs)
+        active = feed_for(engine, legs[0])
+        warming = feed_for(engine, legs[0], warming=True)
+        stamp = int(time.time() * 1000)
+        for leg in legs:
+            deliver(warming, snapshot(leg, stamp))
+        self.assertIsNone(engine._rotate(active.shard))
+        deliver(warming, ack(warming, warming.wire.commands()[0]))
+        self.assertEqual(engine.read_books(legs, time.time()), (None, "book_epoch"))
+        self.assertIs(engine._rotate(active.shard), active)
+        books, token = engine.read_books(legs, time.time())
+        self.assertEqual(len(books), 2)
+        self.assertEqual(token.revisions, (1, 1))
 
     def test_bybit_rejects_regressive_snapshot_and_unknown_type(self):
         for kind, u, seq in (("snapshot", 9, 21), ("snapshot", 11, 19), ("snapshot", 1, 21),
@@ -797,6 +1024,8 @@ class BookTests(unittest.TestCase):
             deliver(feed, msg, now)
             assert engine.read_books([inst], now)[0] is None
             deliver(feed, ack(feed, cmd), now)
+            if ex in ("binance", "bitget", "okx"):
+                assert engine.read_books([inst], now) == (None, "book_epoch")
             deliver(feed, msg, now)
             books, token = engine.read_books([inst], now)
             assert token.epochs[0] == (inst.market.key, 1, 0)
@@ -861,8 +1090,6 @@ class BookTests(unittest.TestCase):
         deliver(feed, snapshot(inst, stamp))
         assert engine.read_books([inst], time.time())[0] is None
         deliver(feed, ack(feed, sub))
-        assert engine.read_books([inst], time.time())[0] is None
-        deliver(feed, snapshot(inst, stamp))
         assert engine.read_books([inst], time.time())[1].epochs[0][-1] == 1
 
 
