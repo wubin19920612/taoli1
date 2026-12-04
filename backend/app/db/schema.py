@@ -829,6 +829,47 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
           ON ah_close_anchor_events(pair_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_ah_close_anchor_events_delivery
           ON ah_close_anchor_events(delivery_status, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS bn_offhours_funding_state (
+          pair_id TEXT PRIMARY KEY,
+          armed INTEGER NOT NULL DEFAULT 1,
+          last_direction TEXT,
+          last_session_start_utc TEXT,
+          last_bn_funding_next_time TEXT,
+          last_alert_gross_edge_8h_bps REAL,
+          last_alert_net_edge_bps REAL,
+          last_alert_at TEXT,
+          cooldown_until TEXT,
+          escalation_tier INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bn_offhours_funding_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_key TEXT NOT NULL UNIQUE,
+          pair_id TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          direction TEXT,
+          gross_edge_8h_bps REAL,
+          hold_funding_bps REAL,
+          net_edge_maker_bps REAL,
+          net_edge_taker_bps REAL,
+          rt_slippage_3k_bps REAL,
+          session_start_utc TEXT,
+          next_reopen_utc TEXT,
+          bn_funding_next_time TEXT,
+          payload_json TEXT NOT NULL,
+          notify_required INTEGER NOT NULL DEFAULT 0,
+          delivery_status TEXT NOT NULL DEFAULT 'skipped',
+          delivery_attempts INTEGER NOT NULL DEFAULT 0,
+          delivery_error TEXT,
+          created_at TEXT NOT NULL,
+          delivered_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_bn_offhours_funding_events_pair_time
+          ON bn_offhours_funding_events(pair_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_bn_offhours_funding_events_type_time
+          ON bn_offhours_funding_events(event_type, created_at DESC);
         """
     )
     await _ensure_opportunity_history_columns(db)
