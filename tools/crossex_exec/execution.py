@@ -3,7 +3,7 @@ import threading
 import time
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from tools.fill_sim.core import dec
 from .adapters import validate_intent
@@ -28,6 +28,10 @@ class Executor:
         self.check_release=check_release
         self.alert=alert or StopLocks(store).add
         self.locks,self.lock= {},threading.RLock()
+        self.checked_pair_gate = self.checked_release_gate = self.checked_order_gate = None
+        self.batch_sent = lambda: False
+        self.pair_risk_journal = None
+        self.pair_pool = None
         self.pending_writes={}
         self.owned={}
 
@@ -96,11 +100,13 @@ class Executor:
                 validate_intent(i)
                 if self.order(i['cid']) is None:
                     fresh.append(dict(i,state='INTENT',filled='0',oid=None,accounting_pending=True))
-            self.store.save_orders(fresh,'INTENT')
+            if fresh:
+                self.store.save_orders(fresh,'INTENT')
         if self.live and self.check_order and all(self.order(i['cid'])['state']=='INTENT' for i in intents):
             try:
-                for i in intents:
-                    self.check_order(i)
+                with self.lock, self.pair_risk_journal() if self.pair_risk_journal else nullcontext():
+                    for i in intents:
+                        self.check_order(i)
             except Exception:
                 results=[]
                 for i in intents:
@@ -120,32 +126,51 @@ class Executor:
                 # Management writers cannot split this batch between versions.
                 # Match save/flush/recover: executor lock precedes journal lock.
                 with self.lock, self.store.lock:
-                    for i in intents:
-                        self.external.check_order(i)
-                    if self.check_order:
-                        for i in intents:
-                            self.check_order(i)
-                    if self.check_pair:
-                        self.check_pair(intents)
-                    if not self.can_open():
-                        raise APIError('rejected')
-                    sent_rows=[dict(self.order(i['cid']),state='SENT',sent_persisted_ms=self.clock()*1000) for i in intents]
-                    self.store.save_orders(sent_rows,'SENT')
+                    failure = None
+                    with self.store.transaction() if self.batch_sent() else nullcontext():
+                        try:
+                            for i in intents:
+                                self.external.check_order(i)
+                            if self.check_order and (self.checked_order_gate != self.check_order
+                                    or self.checked_pair_gate is None or self.check_pair != self.checked_pair_gate):
+                                for i in intents:
+                                    self.check_order(i)
+                            if self.check_pair:
+                                self.check_pair(intents)
+                            if not self.can_open():
+                                raise APIError('rejected')
+                        except Exception as error:
+                            # Commit preflight stop locks. A failed SENT insert always rolls back both legs.
+                            failure = error
+                        if failure is None:
+                            sent_at = self.clock() * 1000
+                            sent_rows = [dict(self.order(i['cid']), state='SENT', sent_persisted_ms=sent_at)
+                                         for i in intents]
+                            self.store.save_orders(sent_rows, 'SENT')
+                    if failure is not None:
+                        raise failure
+                    committed_ms = self.clock() * 1000
                     # FULL commits may take longer than the entire book-age budget.
                     # No sender is released until BOTH durable writes and the final
                     # shared hard-risk/age checks succeed. No retry after this point.
-                    if self.check_order:
+                    if self.check_order and (self.checked_order_gate != self.check_order
+                            or self.checked_release_gate is None or self.check_release != self.checked_release_gate):
                         for i in intents:
                             self.check_order(i)
                     if self.check_release:
                         self.check_release(intents)
                     elif not self.can_open():
                         raise APIError('rejected')
-                    gate.sent_rows={row['cid']:row for row in sent_rows}
+                    released_ms = self.clock() * 1000
+                    gate.sent_rows = {row['cid']: dict(row, sent_committed_ms=committed_ms, released_ms=released_ms)
+                                      for row in sent_rows}
                     approved.set()
             gate=threading.Barrier(len(intents),action=authorize,timeout=max(3,self.confirm_timeout))
             gate.approved=approved
-        with ExitStack() as cleanup, ThreadPoolExecutor(max_workers=2,thread_name_prefix='ioc') as pool:
+        with ExitStack() as cleanup:
+            pool = self.pair_pool if gate else None
+            if pool is None:
+                pool = cleanup.enter_context(ThreadPoolExecutor(max_workers=2, thread_name_prefix='ioc'))
             if gate and len(intents) == 2 and all(self.order(i['cid'])['state'] == 'INTENT' for i in intents):
                 routes = [(getattr(self.adapter(i), 'http', None), 'write') for i in intents]
                 if all(issubclass(type(http), Transport) for http, _ in routes):
@@ -156,7 +181,9 @@ class Executor:
                         gate.abort()
                     else:
                         gate.leases = {i['cid']: lease for i, lease in zip(intents, leases)}
-            jobs=[pool.submit(self.execute,i,send_gate=gate,defer_confirm=True) for i in intents]
+            # Keep both peers adjacent on the reusable two-worker pool.
+            with self.lock:
+                jobs=[pool.submit(self.execute,i,send_gate=gate,defer_confirm=True) for i in intents]
             dispatched=[f.result() for f in jobs]
             # Both admitted sends finish before a confirmation failure can latch
             # unknown_order. A slow dispatch must not race its peer's recovery.
@@ -217,9 +244,11 @@ class Executor:
                 if authorize_send is not None:
                     with self.lock, self.store.lock:
                         self.external.check_order(i)
-                        authorize_send(i)
+                        release = authorize_send(i)
                         row = dict(i, state='SENT', sent_persisted_ms=self.clock()*1000)
                         self.store.save_order(row, 'SENT')
+                        if release is not None:
+                            release()
                         i.update(row)
                     return
                 if send_gate:

@@ -451,7 +451,7 @@ class Accounts:
         with self._fee_lock:
             return {k: v.captured_at for k, v in self.maker_fee_snapshots.items()}
 
-    def fees(self, instruments, *, prune=False, max_age_seconds=None):
+    def fees(self, instruments, *, prune=False, max_age_seconds=None, bulk_bitget=False, refresh_leverage=True):
         # A failed refresh must revoke stale rates, even if the caller catches it.
         instruments = tuple(instruments)
         allowed = {i.market.key for i in instruments}
@@ -464,13 +464,24 @@ class Accounts:
             return {}
         cross_at=self.clock()
         try:
-            cross=self.cross.fees()
+            cross=self.cross.fees() if any(i.market.exchange != 'bitget' for i in instruments) else []
         except Exception:
             cross=[]
+        batch = {}
+        if bulk_bitget and any(i.market.exchange == 'bitget' for i in instruments):
+            batch_at = self.clock()
+            try:
+                rows = self.bitget.http.request('GET', '/api/v3/account/all-fee-rate',
+                                               {'category': 'USDT-FUTURES'}, group='fee')
+                for row in rows:
+                    symbol = row['symbol']
+                    batch[symbol] = None if symbol in batch else row
+            except Exception:
+                batch.clear()
         mapped={}
         for i in instruments:
             key = i.market.key
-            if i.market.exchange == 'bitget' and max_age_seconds is not None:
+            if i.market.exchange == 'bitget' and max_age_seconds is not None and not bulk_bitget:
                 now_ts = self.clock()
                 with self._fee_lock:
                     snap = self.fee_snapshots.get(key)
@@ -479,11 +490,14 @@ class Accounts:
                             and (msnap is not None or not hasattr(self.bitget, 'fee_rates'))):
                         mapped[key] = snap.rate
                         continue
-            captured_at=self.clock() if i.market.exchange=='bitget' else cross_at
+            captured_at = (batch_at if bulk_bitget else self.clock()) if i.market.exchange == 'bitget' else cross_at
             rate = maker = None
             try:
                 if i.market.exchange=='bitget':
-                    if (getattr(type(self.bitget), 'fee', None) is Bitget.fee
+                    if bulk_bitget:
+                        row = batch[i.symbol]
+                        rate, maker = row['takerFeeRate'], row.get('makerFeeRate')
+                    elif (getattr(type(self.bitget), 'fee', None) is Bitget.fee
                             and 'fee' not in getattr(self.bitget, '__dict__', {})
                             and hasattr(self.bitget, 'fee_rates')):
                         rate, maker = self.bitget.fee_rates(i.symbol)
@@ -516,6 +530,11 @@ class Accounts:
                 self.fee_snapshots = self._updated_fee(self.fee_snapshots, key, taker, captured_at)
                 maker = self._fee_snapshot(maker, dec('-.005'), captured_at)
                 self.maker_fee_snapshots = self._updated_fee(self.maker_fee_snapshots, key, maker, captured_at)
+        if refresh_leverage:
+            self.refresh_cross_leverage(prune=prune)
+        return mapped
+
+    def refresh_cross_leverage(self, *, prune=False):
         with self._leverage_lock:
             try:
                 data = self.cross.leverage([])
@@ -526,7 +545,6 @@ class Accounts:
             except Exception:
                 if prune:
                     self.leverages = {}
-        return mapped
 
     @staticmethod
     def _fee_snapshot(rate, minimum, captured_at):
@@ -644,15 +662,19 @@ class Accounts:
                 raise failure from None
         return dict(result,complete=True)
 
-    def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False, cache_only=False):
+    def prewarm_bitget_settings(self, symbol):
+        return self._bitget_leverage(symbol, allow_missing=True, publish=True)
+
+    def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False,
+                         cache_only=False, publish=False):
         cached = None
-        can_cache = (getattr(type(self.bitget), 'settings', None) is _BITGET_SETTINGS
+        can_cache = publish or (getattr(type(self.bitget), 'settings', None) is _BITGET_SETTINGS
                      and 'settings' not in getattr(self.bitget, '__dict__', {}))
         with self._bitget_settings_lock:
             self.bitget_symbol_configs.pop(symbol, None)
             read_epoch = self._bitget_settings_epoch
             entry = self._bitget_settings_cache
-            if (use_cached_settings and deadline is None and can_cache
+            if (use_cached_settings and deadline is None and (can_cache or cache_only)
                     and entry is not None and 0 <= self.clock() - entry[0] < 60):
                 cached = entry
                 req_seq = self._bitget_settings_cache_seq
@@ -675,7 +697,7 @@ class Accounts:
         except Exception:
             if cached is None and can_cache:
                 with self._bitget_settings_lock:
-                    if self._bitget_settings_cache_seq <= req_seq:
+                    if self._bitget_settings_epoch == read_epoch and self._bitget_settings_cache_seq <= req_seq:
                         self._invalidate_bitget_settings_locked()
             raise
         confirmed = deadline is not None and not allow_missing and _opening_leverage_allowed(leverage)

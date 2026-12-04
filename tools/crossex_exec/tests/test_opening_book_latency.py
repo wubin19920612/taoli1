@@ -29,8 +29,10 @@ def depth(exchange, at, bid='100', ask='100.02'):
 
 class OpeningQueueTests(unittest.TestCase):
     def setUp(self):
-        temp=self.enterContext(tempfile.TemporaryDirectory())
-        self.store=self.enterContext(Store(Path(temp)/'db'))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = Store(Path(temp.name) / 'db')
+        self.addCleanup(self.store.close)
         self.legs=[instrument(),instrument('bitget')]
 
     def market(self,limiter,transport):

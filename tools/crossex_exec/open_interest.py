@@ -12,6 +12,33 @@ class OIStaleError(ValueError):
         self.age_s = age_s
 
 
+BATCH_OI_URLS = {
+    'gate': 'https://api.gateio.ws/api/v4/futures/usdt/tickers',
+    'bybit': 'https://api.bybit.com/v5/market/tickers?category=linear',
+    'okx': 'https://www.okx.com/api/v5/public/open-interest?instType=SWAP',
+}
+
+
+def split_public_batch(ex, data, field, symbols):
+    """限于订阅集合，重复身份整项丢弃，保留交易所状态和原始时钟。"""
+    check_response(ex, data)
+    rows = (data if isinstance(data, list) else data['result']['list'] if ex == 'bybit' else data['data'])
+    selected = {}
+    for row in rows:
+        raw = row[field]
+        if raw in symbols:
+            selected[raw] = None if raw in selected else row
+    for raw, row in selected.items():
+        if row is None:
+            continue
+        if ex == 'bybit':
+            yield raw, dict(data, result=dict(data['result'], list=[row]))
+        elif ex in ('okx', 'bitget'):
+            yield raw, dict(data, data=[row])
+        else:
+            yield raw, row
+
+
 def record_oi_failure(failures, leg, market, stage, kind, error=None):
     """Append diagnostics without letting formatting or a collector affect admission."""
     if failures is None:

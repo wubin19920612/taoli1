@@ -6,6 +6,9 @@ import sys
 import time
 import threading
 import uuid
+from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import lru_cache
 from itertools import chain
@@ -26,7 +29,7 @@ from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_m
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import Settings, risk_settings
 from .sizing import size_plan
-from .market import MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
+from .market import LIVE_FUNDING_TTL, REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
 from .open_interest import check_gate_send_oi, oi_urls, record_oi_failure
 from .universe import Universe, check_mapping_ratio, validate_resolved_market
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
@@ -39,6 +42,8 @@ from .external_fx import NATIVE_USD, require_fresh_fx
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
 from .program_risk import require_program_proof, program_notionals
 from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
+from .trigger_bus import Candidate
+from .management import phase3_runtime
 
 
 ACCOUNT_RECOVERY_SNAPSHOTS = 3
@@ -231,8 +236,17 @@ class Engine:
         self.store,self.market,self.accounts,self.live,self.clock=store,market,accounts,live,clock
         self.stop_file=Path(stop_file)
         self.risk='STOP'
+        self.shutdown_requested = False
         self.last_reconcile=0
         self.last_ingest_yielded=False
+        self.phase3_mode = self.phase3_version = 0
+        self.phase3_env = (config or {}).get('CROSSEX_PHASE3_MODE')
+        self.ws_books = self.prewarmer = None
+        self.ws_session = None
+        self.ws_markets = {}
+        self.ws_counts = Counter()
+        self.ws_latency = {key: deque(maxlen=256) for key in ('local_receipt_to_review', 'local_receipt_to_write')}
+        self._ws_recent = {}
         self._watch = {}
         self._watch_recent_until: dict[tuple[str, str], float] = {}
         self._stop_epoch = 0
@@ -277,9 +291,17 @@ class Engine:
         if self.limits.program_scope:
             self.external=ProgramOwnership(store,clock)
             self.external_accounting=ProgramAccounting(store,self.external,clock)
+        self._ioc_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ioc')
         self.executor=Executor(store,{'crossex':accounts.cross,'bitget':accounts.bitget},live=live,
                                can_open=self.can_open,check_order=self.check_order,check_pair=self.check_pair,
                                check_release=self.check_release,alert=self.alert,clock=clock)
+
+        self.executor.batch_sent = lambda: self.phase3_mode >= 2
+        self.executor.checked_order_gate = self.check_order
+        self.executor.checked_pair_gate = self.check_pair
+        self.executor.checked_release_gate = self.check_release
+        self.executor.pair_pool = self._ioc_pool
+        self.executor.pair_risk_journal = lambda: self._risk_journal(self.phase3_mode >= 2)
 
     def alert(self,reason,*,details=None,event_kind=None):
         with self._alert_lock:
@@ -336,18 +358,112 @@ class Engine:
         return {i.market.key: snap.rate for i in instruments if (snap := snapshots.get(i.market.key))
                 and 0 <= now-snap.captured_at <= 3600}
 
+    @contextmanager
+    def _risk_journal(self, batch):
+        """同一门内合并权益、债务和告警写入。拒单产生的停止锁也必须提交。"""
+        if not batch:
+            with self.store.lock:
+                yield
+            return
+        refusal = None
+        with self.store.transaction():
+            try:
+                yield
+            except Exception as error:
+                refusal = error
+        if refusal is not None:
+            raise refusal
+
     def check_order(self,intent):
-        with self.store.lock:
+        with self._risk_journal(self.phase3_mode >= 2 and not intent['reduce_only']):
             self.external.check_order(intent)
             if not intent['reduce_only'] and self.limits.program_scope:
                 self.require_external_income()
                 self.external.split(self.account_cache.read())
             self.limits.check_order(intent)
 
+    def _runtime_current(self):
+        row = phase3_runtime(self.store, self.phase3_env)
+        return (row.get('source') != 'invalid' and row['version'] == self.phase3_version
+                and row['mode'] == self.phase3_mode)
+
+    def _ws_legs(self, instruments):
+        return [i for i in instruments if i.market.key in self.ws_markets]
+
+    def ws_covered(self, instruments):
+        return (self.ws_books is not None and all(self.ws_markets.get(i.market.key) == i for i in instruments)
+                and self.ws_books.bus.compatible(*instruments))
+
+    def _ws_snapshot(self, instruments, limits, epochs=None):
+        if self.ws_books is None:
+            raise AdmissionError('book_epoch')
+        books, token = self.ws_books.read_books(instruments, self.clock(), max_age=float(limits.book_age_seconds),
+                                                max_skew_ms=float(limits.book_skew_ms))
+        if books is None:
+            raise AdmissionError(token if token in ('book_epoch', 'book_skew') else 'book_stale')
+        if epochs is not None and tuple(map(tuple, epochs)) != token.epochs:
+            raise AdmissionError('book_epoch')
+        return books, token
+
+    def _ws_pair_books(self, pair, instruments, limits):
+        if not self._runtime_current():
+            raise AdmissionError('open_gate_changed')
+        epochs = pair.get('ws_epochs')
+        legs = self._ws_legs(instruments)
+        hedge_epoch = pair.get('hedge_ws_epoch')
+        if hedge_epoch is not None and pair.get('hedge_ws_session') != self.ws_session:
+            raise AdmissionError('book_epoch')
+        if hedge_epoch is None and epochs is None and not (self.phase3_mode >= 2 and legs):
+            return None
+        if epochs is not None and (pair.get('ws_session') != self.ws_session
+                or pair.get('phase3_version') != self.phase3_version):
+            raise AdmissionError('book_epoch')
+        funding = self._release_funding(pair, instruments, limits)
+        fresh, token = self._ws_snapshot(legs, limits, epochs)
+        pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding)
+        if hedge_epoch is not None and tuple(hedge_epoch) not in token.epochs:
+            raise AdmissionError('book_epoch')
+        by_key = {i.market.key: book for i, book in zip(legs, fresh)}
+        books = [by_key[i.market.key] if i.market.key in by_key else Book(**old)
+                 for i, old in zip(instruments, pair['last_books'])]
+        pair.update(last_books=[b.to_dict() for b in books], ws_epochs=token.epochs,
+                    phase3_version=self.phase3_version, ws_session=self.ws_session)
+        return books
+
+    def _release_funding(self, pair, instruments, limits, *, expected=None):
+        try:
+            if self.phase3_mode >= 2:
+                rows = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
+            elif isinstance(self.market, MarketData):
+                rows = self.market.phase3_funding(instruments, self.clock(), cache_only=True,
+                                                  current_ttl=self._funding_ttl)
+            else:
+                rows = pair['funding']
+        except ValueError as error:
+            if str(error) == 'funding_unavailable':
+                raise AdmissionError('funding_unknown_or_near') from None
+            raise
+        limits.funding(rows)
+        now = self.clock()
+        try:
+            valid = all(0 <= now - row['captured_at'] < self._funding_ttl and row['next'] - now >= 1800
+                        for row in rows)
+        except (KeyError, TypeError, ArithmeticError):
+            valid = False
+        if not valid:
+            raise AdmissionError('funding_unknown_or_near')
+        if any(not row['history_ok'] or dec(row['max_abs_24h']) > dec('.005') for row in rows):
+            raise AdmissionError('funding_blacklist')
+        # Both cache owners stamp current and settlement publications, including
+        # replacement with an identical value. Reject a change during pricing.
+        if expected is not None and rows != expected:
+            raise AdmissionError('funding_unavailable')
+        return rows
+
     def check_pair(self,intents):
         # The API writer shares this path-scoped lock. One version/decision set
         # is observed at the shared admission linearization point for BOTH legs.
-        with self.store.lock:
+        with self.executor.lock, self._risk_journal(self.phase3_mode >= 2):
             try:
                 return self._check_pair(intents)
             except ValueError as error:
@@ -355,7 +471,11 @@ class Engine:
                 if reason == 'opening_pair_missing':
                     raise
                 pair=self.store.get_pair(intents[0]['pair_id']) or {}
-                if reason in SKIP_REASONS or 'watch_pause_epoch' in pair:
+                if 'ws_epochs' in pair:
+                    reason = self._ws_gate_reason(reason)
+                    pair['send_rejection'] = reason
+                    self.store.pair(pair)
+                if reason in SKIP_REASONS or 'watch_pause_epoch' in pair or 'ws_epochs' in pair:
                     self.store.skip(pair.get('trigger_id','pair:'+str(pair.get('id'))),reason,
                                     stage='send',pair_id=pair.get('id'),**getattr(error,'gate_oi_details',{}))
                 raise
@@ -373,7 +493,7 @@ class Engine:
         self.check_send_config(pair,instruments)
         self._check_watch_epoch(pair)
         if config:
-            if 'watch_pause_epoch' in pair:
+            if 'watch_pause_epoch' in pair or 'ws_epochs' in pair:
                 self.check_cached_volumes(instruments,config['values'])
             else:
                 self.check_volumes(instruments,config['values'])
@@ -382,6 +502,9 @@ class Engine:
             try:
                 state=self.baseline.require(pair['base'],*venues)
                 limits.flat(state)
+                if self.phase3_mode >= 2 and not self._ws_legs(instruments):
+                    pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
+                self._ws_pair_books(pair, instruments, limits)
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
                 if config:
                     books = [Book(**book) for book in pair['last_books']]
@@ -411,7 +534,8 @@ class Engine:
                 self._check_watch_epoch(pair)
                 return
             except AdmissionError as error:
-                if error.reason in ('book_skew','book_stale') and attempt<BOOK_RETRIES:
+                if ('ws_epochs' not in pair and not (self.phase3_mode >= 2 and self._ws_legs(instruments))
+                        and error.reason in ('book_skew','book_stale') and attempt<BOOK_RETRIES):
                     options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
                     pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
                     continue
@@ -422,7 +546,7 @@ class Engine:
 
     def check_release(self,intents):
         """Final shared decision AFTER durable SENT; never fetch/refresh here."""
-        with self.store.lock:
+        with self.executor.lock, self.store.lock:
             pair=self.store.get_pair(intents[0]['pair_id'])
             if pair is None or pair['state'] in ('CLOSED','SHADOW','SKIPPED'):
                 raise ValueError('opening_pair_missing')
@@ -430,17 +554,38 @@ class Engine:
                 instruments=[Instrument.load(i) for i in pair['instruments']]
                 self.check_send_config(pair,instruments)
                 ordered = sorted(intents, key=lambda o: o['leg'])
-                available = self.check_send_size(pair, ordered, instruments, stage='release')
+                config = pair.get('config_at_open')
+                limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
+                hot = 'ws_epochs' in pair or self.phase3_mode >= 2 and self._ws_legs(instruments)
+                available = None if hot else self.check_send_size(pair, ordered, instruments, stage='release')
                 if not self.can_open(ignore_cids={i['cid'] for i in intents}):
                     raise ValueError('open_gate_changed')
-                config=pair.get('config_at_open')
                 if config:
                     self.check_cached_volumes(instruments,config['values'])
-                for intent in intents:
-                    self.check_order(intent)
-                limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
+                with self._risk_journal(self.phase3_mode >= 2):
+                    for intent in intents:
+                        self.check_order(intent)
                 # 在前置检查结束后取时，让最终定仓和收益复核共用同一时点和费率。
                 self._check_watch_epoch(pair)
+                if hot:
+                    if config:
+                        available = self._send_room(config, ordered)
+                    references = self.reference_snapshot(instruments)
+                    self._ws_pair_books(pair, instruments, limits)
+                    now = self.clock()
+                    if now >= pair.get('watch_expires_at', math.inf):
+                        raise ValueError('open_gate_changed')
+                    fees = self.fees_for(instruments, now)
+                    self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
+                                         available=available)
+                    pricing = send_review(pair, ordered, fees, now)
+                    limits.outlier(tuple(i.market.exchange for i in instruments), pair['last_books'],
+                                   references, pricing['excess_bps'], self.clock())
+                    limits.books(pair['last_books'], self.clock(), send=True)
+                    self._release_funding(pair, instruments, limits, expected=pair['funding'])
+                    return
+                if self.phase3_mode >= 1:
+                    pair['funding'] = self._release_funding(pair, instruments, limits)
                 for _ in range(3):
                     now = self.clock()
                     if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
@@ -463,9 +608,13 @@ class Engine:
                         self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
                                              available=available)
                         send_review(pair, ordered, fees, now)
+                if self.phase3_mode >= 1:
+                    self._release_funding(pair, instruments, limits, expected=pair['funding'])
             except ValueError as error:
                 reason=error.reason if isinstance(error,AdmissionError) else str(error)
-                if 'watch_pause_epoch' in pair:
+                if 'ws_epochs' in pair:
+                    reason = self._ws_gate_reason(reason)
+                if 'watch_pause_epoch' in pair or 'ws_epochs' in pair:
                     # Both orders still carry the write-ahead SENT state. Keep
                     # the gate decision until the executor journals both UNSENTs.
                     pair['release_rejection'] = reason
@@ -477,7 +626,15 @@ class Engine:
                                     stage='release',pair_id=pair['id'],**getattr(error,'gate_oi_details',{}))
                 raise
 
+    @staticmethod
+    def _ws_gate_reason(reason):
+        if reason in ('send_size_changed', 'send_spread_or_limit_changed', 'too_thin', 'size_too_small'):
+            return 'review_rejected'
+        return reason
+
     def check_send_config(self,pair,instruments):
+        if not self._runtime_current():
+            raise ValueError('open_gate_changed')
         for i in instruments:
             self.external.check_order(dict(instrument=i.dump()))
         config=pair.get('config_at_open')
@@ -490,6 +647,11 @@ class Engine:
             if [i.dump() for i in current]!=[i.dump() for i in instruments]:
                 raise ValueError('send_catalog_changed')
 
+    def _send_room(self, config, orders):
+        own = sum(dec(o['quantity']) * dec(o['price']) for o in orders)
+        cap = min(self.limits.total, dec(config['values']['max_total_open_usd']))
+        return max(dec(0), cap - self.limits.exposure(self.account_cache.read()) + own)
+
     def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None):
         config=pair.get('config_at_open')
         if not config:
@@ -499,9 +661,7 @@ class Engine:
         check_mapping_ratio(instruments,[Book([[str(dec(b.bids[0][0])*i.multiplier),'1']],
             [[str(dec(b.asks[0][0])*i.multiplier),'1']],b.received_at,b.exchange_at) for i,b in zip(instruments,common_books)])
         if available is None:
-            own = sum(dec(o['quantity']) * dec(o['price']) for o in orders)
-            available = max(dec(0), min(self.limits.total, dec(config['values']['max_total_open_usd']))
-                            - self.limits.exposure(self.account_cache.read()) + own)
+            available = self._send_room(config, orders)
         common=[i.common() for i in instruments]
         interests=pair['open_interests']
         if now is None:
@@ -545,14 +705,33 @@ class Engine:
         methods = {'funding', 'open_interest_payloads', 'opening_books', 'books', 'batch', 'turnovers', 'cached_turnovers'}
         return isinstance(self.market, MarketData) and methods.isdisjoint(vars(self.market))
 
-    @staticmethod
-    def _funding_cacheable(row, now):
+    @property
+    def _funding_ttl(self):
+        return LIVE_FUNDING_TTL if self.phase3_mode >= 1 else REST_FUNDING_TTL
+
+    def _funding_cacheable(self, row, now):
         try:
             return (isinstance(row, dict) and row.get('history_ok') is True
-                    and row.get('captured_at') is not None and 0 <= now - float(row['captured_at']) < 180
+                    and row.get('captured_at') is not None and 0 <= now - float(row['captured_at']) < self._funding_ttl
                     and row.get('next') is not None and dec(row['next']) - dec(now) >= 1860)
         except (ValueError, TypeError, ArithmeticError):
             return False
+
+    def _phase3_funding(self, instruments, *, cache_only, fallback=None):
+        rates = []
+        if len(self._ws_legs(instruments)) == len(instruments):
+            return self.prewarmer.funding(instruments, self.clock())
+        for n, inst in enumerate(instruments):
+            if inst.market.key in self.ws_markets:
+                row, = self.prewarmer.funding([inst], self.clock())
+            elif hasattr(self.market, 'phase3_funding'):
+                row, = self.market.phase3_funding([inst], self.clock(), cache_only=cache_only)
+            elif fallback is not None:
+                row = fallback[n]
+            else:
+                row, = self._cached_or_fetch_funding([inst], cache_only=cache_only)
+            rates.append(row)
+        return rates
 
     def _cached_or_fetch_funding(self, instruments, *, watch_enabled=False, cache_only=False):
         if not (watch_enabled or cache_only or self._review_cache_enabled()):
@@ -736,7 +915,7 @@ class Engine:
         return attempt
 
     def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None,
-                       timeout_seconds=None):
+                       timeout_seconds=None, ws_epochs=None):
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -744,9 +923,10 @@ class Engine:
         routed_legs=[n for n,i in enumerate(instruments) if oi_urls(i.market)]
         failures=[]
         try:
-            payloads=self._cached_or_fetch_oi_payloads(instruments, failures=failures,
+            payloads=(self.prewarmer.interests(instruments, self.clock()) if ws_epochs is not None and self.ws_covered(instruments) else
+                      self._cached_or_fetch_oi_payloads(instruments, failures=failures,
                             watch_enabled=values.get('watch_window_seconds', 0) > 0,
-                            cache_only=timeout_seconds is not None)
+                            cache_only=timeout_seconds is not None))
         except Exception:
             raise oi_missing_error(instruments,routed_legs,'payload','request_failed',failures) from None
         payload_count=len(payloads or ())
@@ -759,7 +939,7 @@ class Engine:
         stress = values.get('funding_stress_seconds', -1)
         min_net = dec(values['min_excess_bps'])
         min_target = dec(values.get('min_target_net_bps', 5))
-        retries = BOOK_RETRIES if timeout_seconds is None else 0
+        retries = BOOK_RETRIES if timeout_seconds is None and ws_epochs is None else 0
         for attempt in range(retries+1):
             top_gap = None
             if attempt == 0 and prefetched_book_attempt is not None:
@@ -768,7 +948,15 @@ class Engine:
                 started=self.clock()
                 timings=[]
                 options = {} if timeout_seconds is None else {'timeout_seconds': timeout_seconds}
-                books=self.fetch_opening_books(instruments,timings=timings,**options)
+                if ws_epochs is None:
+                    books = self.fetch_opening_books(instruments, timings=timings, **options)
+                else:
+                    legs = self._ws_legs(instruments)
+                    other = [i for i in instruments if i not in legs]
+                    fallback = self.fetch_opening_books(other, timings=timings, **options) if other else []
+                    fresh, _ = self._ws_snapshot(legs, limits, ws_epochs)
+                    by_key = {i.market.key: b for i, b in zip(other + legs, fallback + fresh)}
+                    books = [by_key[i.market.key] for i in instruments]
                 fetched=self.clock()
             checkpoint='after_fetch'
             try:
@@ -875,7 +1063,10 @@ class Engine:
                         # A certificate belongs to one account observation. The
                         # coordinator must recompute PnL before this new cache
                         # can admit either leg, even within the 10-second TTL.
-                        self.risk='STOP'
+                        # A healthy refresh invalidates new entry, but the reserved
+                        # hedge has its own checks against the new observation.
+                        if self.risk == 'RUN':
+                            self.risk = 'REFRESH_PENDING'
                         self.last_reconcile=0
                         self.store.set_meta('external_income',dict(verified=False,reason='external_refresh_pending',at=started))
                         self.store.set_meta('account_risk_snapshot',plain(dict(snapshot,captured_at=started)))
@@ -1028,12 +1219,19 @@ class Engine:
                     if not self._closed:
                         self.store.event('CATALOG_REFRESH_FAILED')
         # Empty whitelist means no opening reference reads, never every contract.
-        instruments=tuple(i for i in self.market.mapping.values() if i.spec.base in (self.bases or ()) or i.market.key in self.requested_markets)
+        warm_keys = self.ws_markets
+        instruments=tuple(i for i in self.market.mapping.values() if i.spec.base in (self.bases or ())
+                          or i.market.key in self.requested_markets or i.market.key in warm_keys)
         keys={i.market.key for i in instruments}
         if now>=self.next_fees or keys!=self.fee_keys:
             incremental = None if now >= self.next_fees else 2700
             try:
-                if instruments:
+                if warm_keys:
+                    cold = [i for i in instruments if i.market.key not in warm_keys]
+                    if cold:
+                        self.accounts.fees(cold, max_age_seconds=incremental, bulk_bitget=True)
+                    rates = self.accounts.fees_by_market
+                elif instruments:
                     rates=_refresh_account_fees(self.accounts,instruments,max_age_seconds=incremental)
                 else:
                     rates={}
@@ -1086,6 +1284,7 @@ class Engine:
             self._closed=True
             if self._watch and not self.store.closed:
                 self._abandon_watches()
+        self._ioc_pool.shutdown(wait=True)
         for worker in self.workers:
             worker.close()
 
@@ -1117,8 +1316,13 @@ class Engine:
         return self._can_open(ignore_cids)
 
     def _can_open(self, ignore_cids=(), *, reserved_pair=None):
-        active = self.active_maker_pair()
-        if active and active['id'] != reserved_pair:
+        if self.shutdown_requested or not self._runtime_current():
+            return False
+        if self.executor.pending_writes:
+            return False
+        active = self.store.pairs(active=True)
+        if any(p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') not in (None, 'DONE')
+               and p['id'] != reserved_pair for p in active):
             return False
         if self._observe_stop_file():
             return False
@@ -1130,13 +1334,17 @@ class Engine:
         except (ValueError,TypeError,KeyError):
             return False
         exposed=any(p.get('remote_pending') or len(set(map(dec,p.get(field,['0','0']))))>1
-                    for p in self.store.pairs(active=True) if p['state'] not in ('SHADOW','SKIPPED')
+                    for p in active
                     for field in ('remaining','remote_remaining'))
-        recent=rejected=0
-        for o in self.executor.iter_orders(sent_since=self.clock()*1000-3600000):
-            if o['cid'] not in ignore_cids and o.get('post_only_cancelled') is not True:
-                recent+=1
-                rejected+=o['state']=='REJECTED' or o.get('rejected',False)
+        since = self.clock() * 1000 - 3600000
+        if hasattr(self.store, 'recent_rejections'):
+            recent, rejected = self.store.recent_rejections(since, ignore_cids)
+        else:
+            recent = rejected = 0
+            for order in self.executor.iter_orders(sent_since=since):
+                if order['cid'] not in ignore_cids and order.get('post_only_cancelled') is not True:
+                    recent += 1
+                    rejected += order['state'] == 'REJECTED' or order.get('rejected', False)
         local_ok=(self.store.meta('single_failures',0)<3 and (not recent or dec(rejected)/recent<=dec('.3')))
         return (local_ok and not exposed and self.risk=='RUN' and not self._equity_admin_active and not self.stops
                 and not self.executor.pending_writes and not any(o['cid'] not in ignore_cids
@@ -1757,7 +1965,9 @@ class Engine:
     def check_new_risk(self,values):
         # A tighter NEW version can deny entry without liquidating older positions.
         snapshot=self.account_cache.read()
-        if self.limits.check_equity(snapshot):
+        with self._risk_journal(self.phase3_mode >= 2):
+            breached = self.limits.check_equity(snapshot)
+        if breached:
             self.flatten_all('account_equity_drop')
             raise ValueError('account_equity_halt')
         if self.limits.liabilities(snapshot)['blocking']:
@@ -1808,6 +2018,42 @@ class Engine:
     def ingest(self,payload):
         with self._coordinator_lock:
             return self._ingest(payload)
+
+    def ingest_ws(self, candidate: Candidate, now=None):
+        with self._coordinator_lock:
+            self.last_ingest_yielded = False
+            if not isinstance(candidate, Candidate) or self.phase3_mode not in (1, 3):
+                return
+            now = self.clock() if now is None else now
+            self.ws_counts['received'] += 1
+            legs = [self.ws_markets.get(k) for k in (candidate.buy_key, candidate.sell_key)]
+            if None in legs or not self.ws_covered(legs):
+                return
+            self.prewarmer.prioritize(legs)
+            try:
+                self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs)
+            except AdmissionError:
+                return
+            self.ws_counts['valid'] += 1
+            if not 0 <= now - candidate.received_at <= 1:
+                return
+            if self.phase3_mode == 3 and self.limits.program_scope and self._refresh_pending():
+                if not self._certify_refresh_pending_locally():
+                    return
+                now = self.clock()
+                try:
+                    self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs)
+                except AdmissionError:
+                    return
+            if not (0 <= now - candidate.received_at <= 1 and self.can_open()):
+                return
+            key = (candidate.buy_key, candidate.sell_key)
+            revision = (candidate.token.epochs, candidate.token.revisions)
+            if self._ws_recent.get(key) == revision:
+                return
+            self._ws_recent[key] = revision
+            self.ws_latency['local_receipt_to_review'].append((now - candidate.received_at) * 1000)
+            return self._review_claimed(None, now, candidate=candidate)
 
     def _finish_watch(self, item, reason, stage, **details):
         self.store.skip(item.trigger_id, reason, stage=stage, watch_attempts=item.attempts, **details)
@@ -1868,9 +2114,9 @@ class Engine:
         identity=payload.get('id')
         if not isinstance(identity,str) or not identity or len(identity)>128:
             return
-        if not self.store.claim(identity,{'received_at':now}):
+        if not self.store.claim(identity,{'received_at':now, 'source':'shadow'}):
             return
-        self.store.event('TRIGGER',{'id':identity})
+        self.store.event('TRIGGER',{'id':identity, 'source':'shadow'})
         reason=exec_trigger_reason(payload,now)
         if reason is None and not self.can_open():
             self._certify_refresh_pending_locally()
@@ -1916,8 +2162,12 @@ class Engine:
             quote.update(taker_fees=fees)
             return books, quote, evidence, True
 
-    def _review_claimed(self, payload, claimed_at, *, item=None):
-        identity = payload['id']
+    def _review_claimed(self, payload, claimed_at, *, item=None, candidate=None):
+        identity = payload['id'] if candidate is None else 'ws-' + uuid.uuid4().hex
+        observed = candidate is not None and self.phase3_mode == 1
+        claimed = False
+        context = dict(source='shadow' if candidate is None else 'ws')
+        hot = False
         now = self.clock()
         watch_eligible = False
         post_write_review = False
@@ -1926,13 +2176,17 @@ class Engine:
             self._observe_stop_file()
             initial_stop_epoch = self._stop_epoch
         try:
-            markets=[Market.from_payload(payload[k]) for k in ('buy_market_key','sell_market_key')]
+            markets=([Market.from_payload(payload[k]) for k in ('buy_market_key','sell_market_key')]
+                     if candidate is None else [self.ws_markets[k].market for k in (candidate.buy_key, candidate.sell_key)])
             key = tuple(m.key for m in markets)
             if item is None:
                 # A queued trigger remains admissible for 120s after opened_at.
                 self._watch_recent_until = {k: end for k, end in self._watch_recent_until.items()
                                             if end + 120 > now}
-                if key in self._watch or timestamp(payload['opened_at']) < self._watch_recent_until.get(key, 0.0):
+                opened = timestamp(payload['opened_at']) if candidate is None else candidate.first_seen_at
+                if key in self._watch or opened < self._watch_recent_until.get(key, 0.0):
+                    if candidate is not None:
+                        return
                     self.store.skip(identity, 'filter_or_open_gate', stage='watch_duplicate')
                     return
             mapping=self.market.mapping
@@ -1954,8 +2208,19 @@ class Engine:
             if values.get('watch_window_seconds', 0) > 0:
                 pause_epoch = item.pause_epoch if item is not None else self._current_pause_epoch()
             opening_limits=self.opening_limits.restricted(values)
-            self._check_review_risk(values)
+            if not observed:
+                self._check_review_risk(values)
             instruments=self.universe.resolve(instruments)
+            covered = self.phase3_mode > 0 and self.ws_covered(instruments)
+            if candidate is None and covered and self.phase3_mode == 3:
+                if item:
+                    self._finish_watch(item, 'filter_or_open_gate', 'watch_duplicate')
+                else:
+                    self.store.skip(identity, 'ws_covered', stage='review')
+                return
+            hot = covered and (candidate is not None or self.phase3_mode >= 2)
+            if candidate is not None and not hot:
+                raise AdmissionError('book_epoch')
             for m,i in zip(markets,instruments):
                 validate_resolved_market(m,i,store=self.store)
             base=instruments[0].base
@@ -1965,7 +2230,7 @@ class Engine:
             allowed_symbols=({base,base+instruments[0].spec.quote}
                              |{i.spec.base for i in instruments}
                              |{i.spec.base+i.spec.quote for i in instruments})
-            if payload['symbol'] not in allowed_symbols:
+            if candidate is None and payload['symbol'] not in allowed_symbols:
                 raise ValueError('trigger_base_mismatch')
             active=self.store.pairs(active=True)
             if len(active)>=min(3,values['max_open_pairs']) or any(p['base']==base for p in active):
@@ -1974,6 +2239,13 @@ class Engine:
                 raise ValueError('reference_data_stale')
             baseline=self.baseline.require(base,*(i.market.exchange for i in instruments))
             opening_limits.flat(baseline)
+            ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
+            if ws_legs:
+                self.prewarmer.prioritize(ws_legs)
+                _, token = self._ws_snapshot(ws_legs, opening_limits, candidate.token.epochs if candidate else None)
+                context.update(ws_epochs=token.epochs, phase3_version=self.phase3_version, ws_session=self.ws_session)
+            if candidate is not None:
+                context.update(first_seen_at=candidate.first_seen_at, received_at=candidate.received_at)
             cached_turnovers=getattr(self.market,'cached_turnovers',None)
             if cached_turnovers is not None:
                 try:
@@ -1987,13 +2259,13 @@ class Engine:
             try:
                 fees=self.fees_for(instruments)
             except ValueError:
-                if item is not None:
+                if item is not None or hot:
                     raise AdmissionError('actual_fee_missing_or_stale') from None
                 self.accounts.fees(instruments)
                 fees=self.fees_for(instruments)
             pending_leverage = None
             try:
-                if item is not None and isinstance(self.accounts, Accounts):
+                if (item is not None or hot) and isinstance(self.accounts, Accounts):
                     self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
                 elif (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
                         and 'check_instruments' not in vars(self.accounts)):
@@ -2008,24 +2280,27 @@ class Engine:
                                         step='check_instruments', outcome=outcome)
                 raise AdmissionError(outcome) from None
             review_options = {}
-            if item is not None:
-                if self._has_cold_review_dependency(instruments):
+            if ws_legs:
+                review_options['ws_epochs'] = context['ws_epochs']
+            if item is not None and not hot:
+                if not ws_legs and self.phase3_mode < 2 and self._has_cold_review_dependency(instruments):
                     self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
                     return
                 review_options['timeout_seconds'] = 0.75
-            elif self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
+            elif not ws_legs and self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
                 review_options['prefetched_book_attempt'] = self._prefetch_review_books(
                     instruments, fees, baseline, values, opening_limits)
             try:
-                funding=self._cached_or_fetch_funding(instruments, watch_enabled=values.get('watch_window_seconds', 0) > 0,
-                                                       cache_only=item is not None)
+                funding=(self._phase3_funding(instruments, cache_only=item is not None) if self.phase3_mode >= 2 or hot else
+                         self._cached_or_fetch_funding(instruments, watch_enabled=values.get('watch_window_seconds', 0) > 0,
+                                                       cache_only=item is not None))
                 if (not isinstance(funding,(list,tuple)) or len(funding)!=2
                         or any(not isinstance(row,dict) or not row for row in funding)):
                     raise ValueError('funding_unavailable')
             except Exception:
                 raise AdmissionError('funding_unavailable') from None
             opening_limits.funding(funding)
-            turnovers=(self.check_cached_volumes(instruments,values) if item is not None
+            turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot
                        else self.check_volumes(instruments,values))
             if values.get('watch_window_seconds', 0) > 0:
                 # 过期/临近结算的资费与无效费率都不能被瞬时盘口失败掩盖。
@@ -2037,9 +2312,15 @@ class Engine:
                     raise AdmissionError('funding_blacklist')
                 if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
                     raise AdmissionError('fee_or_market_invalid')
-                watch_eligible = True
+                watch_eligible = candidate is None
             review_args = instruments, fees, funding, turnovers, baseline, config
             books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
+            if observed:
+                self.ws_counts['qualified'] += 1
+                return
+            if candidate is not None and (maker_entry or pending_leverage is not None):
+                self._claim_ws(identity, context)
+                claimed = True
             if pending_leverage is not None and (self.live or self.executor.live):
                 def watch_current():
                     return item is None or (self._current_pause_epoch() == item.pause_epoch
@@ -2055,11 +2336,19 @@ class Engine:
                         leverage_can_open.last_error = block
                         return False
                     try:
+                        if ws_legs:
+                            fresh_funding = self._phase3_funding(instruments, cache_only=True, fallback=funding)
+                            opening_limits.funding(fresh_funding)
+                            self._review_entry(instruments, self.fees_for(instruments), fresh_funding,
+                                               self.check_cached_volumes(instruments, values), baseline, config,
+                                               ws_epochs=context['ws_epochs'])
                         for attempt_idx in range(2):
                             snapshot = self._check_review_risk(values)
                             outer_version = snapshot.get('snapshot_version') if isinstance(snapshot, dict) else None
                             retry_refresh = False
                             with self.executor.lock, self.store.lock:
+                                if not self._runtime_current():
+                                    raise AdmissionError('open_gate_changed')
                                 if (outer_version is not None
                                         and self.store.meta('account_snapshot_version') != outer_version):
                                     if attempt_idx == 0:
@@ -2112,16 +2401,21 @@ class Engine:
                     raise AdmissionError('open_gate_changed')
                 self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=(item is not None))
                 review_options.pop('prefetched_book_attempt', None)
+                if self.phase3_mode >= 2 or hot:
+                    funding = self._phase3_funding(instruments, cache_only=True, fallback=funding)
+                    opening_limits.funding(funding)
+                    review_args = instruments, self.fees_for(instruments), funding, turnovers, baseline, config
                 books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
             if maker_entry:
                 if self.clock()-now > 120:
                     raise AdmissionError('open_gate_changed')
                 return self._open_maker_pair(identity, base, instruments, books, fill, funding, turnovers,
-                                             evidence, config, item=item)
-            if not self.can_open():
-                if self._certify_refresh_pending_locally() and self.can_open():
-                    self._check_review_risk(values)
-            if self.clock()-now>120 or not self.can_open():
+                                             evidence, config, item=item, context=context)
+            allowed = self.can_open()
+            if not allowed and self._certify_refresh_pending_locally() and self.can_open():
+                self._check_review_risk(values)
+                allowed = self.can_open()
+            if self.clock()-now>120 or not allowed:
                 raise ValueError('open_gate_changed')
             pair=dict(id=uuid.uuid4().hex,trigger_id=identity,base=base,state='OPENING',opened_at=self.clock(),
                       baseline_at_open=fill['baseline_bps'],excess_at_open=fill['excess_bps'],
@@ -2129,7 +2423,7 @@ class Engine:
                       instruments=[i.dump() for i in instruments],fill=fill,funding=funding,turnovers=turnovers,
                       config_at_open=config,sizing=fill['sizing'],open_interests=fill['open_interests'],
                       remaining=['0','0'],last_books=[b.to_dict() for b in books],last_good=[b.received_at for b in books],
-                      next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0)
+                      next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0, **context)
             if item is not None:
                 pair['watch_expires_at'] = item.expires_at
                 pair['watch_pause_epoch'] = item.pause_epoch
@@ -2138,6 +2432,10 @@ class Engine:
             reason=(error.reason if isinstance(error,AdmissionError) else str(error)
                     if isinstance(error,ValueError) and str(error) in REVIEW_SKIP_REASONS + (
                         'review_rejected', 'size_too_small', 'config_unreadable') else 'review_failed_closed')
+            if candidate is not None:
+                self.ws_counts[reason] += 1
+                if not claimed:
+                    return
             pause_changed = watch_eligible and (
                 self._current_pause_epoch() != pause_epoch or self._last_stop_mtime_ns is not None
                 or self.store.meta('state') in ('HALTING', 'HALTED'))
@@ -2205,20 +2503,35 @@ class Engine:
             if item is not None:
                 self._watch.pop(item.key)
             return
-        if item is None:
-            self.store.pair(pair)
-        else:
-            self._watch.pop(item.key)
-        self.store.event('REVIEW',{'pair_id':pair['id'],'fill_sim_estimate':fill,'funding':funding,'turnovers':turnovers})
         intents=[self.new_intent(pair,n,fill['quantity'],fill['limits'][n],False) for n in (0,1)]
+        audit = dict(pair_id=pair['id'], fill_sim_estimate=fill, funding=funding, turnovers=turnovers)
+        if candidate is not None:
+            # 触发、审核、配对和两个 INTENT 同时提交。SENT 仍由原有屏障单独落盘。
+            with self.executor.lock, self.store.transaction():
+                if not claimed:
+                    self._claim_ws(identity, context)
+                self.store.pair(pair)
+                self.store.event('REVIEW', audit)
+                for order in intents:
+                    self.executor.prepare(order)
+        else:
+            if item is None:
+                self.store.pair(pair)
+            else:
+                self._watch.pop(item.key)
+            self.store.event('REVIEW', audit)
         results=self.executor.execute_pair(intents)
+        self._record_ws_write(pair, results)
         # The shared gate may have refreshed and committed the opening snapshot.
         pair=self.store.get_pair(pair['id'])
-        if item is not None and len(results) == 2 and all(o['state'] == 'UNSENT' for o in results):
-            self.store.skip(identity, pair.get('release_rejection', 'open_gate_changed'),
+        if (item is not None or ws_legs) and len(results) == 2 and all(o['state'] == 'UNSENT' for o in results):
+            self.store.skip(identity, pair.get('release_rejection', pair.get('send_rejection', 'open_gate_changed')),
                             stage='release' if 'release_rejection' in pair else 'send', pair_id=pair['id'],
                             **pair.get('release_oi_details', {}))
             pair=self.store.get_pair(pair['id'])
+            if ws_legs and pair['state'] == 'OPENING':
+                pair['state'] = 'SKIPPED'
+                self.store.pair(pair)
         if not self.live and pair['state'] != 'SKIPPED':
             pair['state']='SHADOW'
             self.store.pair(pair)
@@ -2283,7 +2596,20 @@ class Engine:
                     reduce_only=reduce,created_at=self.clock(),estimate=(str(dec(estimate)*i.multiplier) if estimate is not None else None)
                     if reduce else str(dec(pair['fill']['buy' if leg==0 else 'sell']['vwap'])*i.multiplier))
 
-    def _open_maker_pair(self, identity, base, instruments, books, quote, funding, turnovers, evidence, config, *, item=None):
+    def _record_ws_write(self, pair, orders):
+        if pair.get('source') == 'ws':
+            stamps = [o['sent_ms'] for o in orders if o.get('sent_ms') is not None]
+            if stamps:
+                self.ws_latency['local_receipt_to_write'].append(max(stamps) - pair['received_at'] * 1000)
+
+    def _claim_ws(self, identity, context):
+        with self.store.transaction():
+            if not self.store.claim(identity, context):
+                raise AdmissionError('duplicate_trigger')
+            self.store.event('TRIGGER', dict(id=identity, **context))
+
+    def _open_maker_pair(self, identity, base, instruments, books, quote, funding, turnovers, evidence, config, *,
+                         item=None, context=None):
         values, reservation = config['values'], quote['reservation']
         leg = reservation['maker_leg']
         fees = quote['taker_fees']
@@ -2307,7 +2633,8 @@ class Engine:
                         instruments=[i.dump() for i in instruments], fill=fill, funding=funding, turnovers=turnovers,
                         config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
                         remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
-                        next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0)
+                        next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
+                        **(context or {}))
             intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
                           role='maker_open', time_in_force='POC')
             pair['maker_cid'] = intent['cid']
@@ -2326,13 +2653,6 @@ class Engine:
             self.check_send_config(pair, instruments)
             self.check_cached_volumes(instruments, values)
             self.check_order(order)
-            limits = self.opening_limits.restricted(values)
-            baseline = self.baseline.require(base, *(i.market.exchange for i in instruments))
-            limits.flat(baseline)
-            effective, _, _ = self._top_pricing(instruments, books, baseline, values, limits, self.clock())
-            if effective > dec(pair['baseline_at_open']):
-                raise ValueError('baseline_changed')
-            limits.funding(funding)
             now_oi = self.clock()
             check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
             stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if oi_urls(inst.market)}
@@ -2340,20 +2660,20 @@ class Engine:
                         if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
             if stale_oi:
                 raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
-            rates = self.maker_fees_for(instruments)
-            limits.outlier(tuple(i.market.exchange for i in instruments), books, self.reference_snapshot(instruments),
-                           quote['excess_bps'], self.clock())
-            if (not self._can_open({order['cid']}, reserved_pair=pair['id']) or self.fees_for(instruments) != fees
-                    or instruments[leg].market.key not in rates
-                    or max(dec(0), dec(rates[instruments[leg].market.key])) != dec(reservation['maker_fee_rate'])
-                    or self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at
-                    or any(s['next']-self.clock() < 1800 or self.clock()-s['captured_at'] > 300 for s in funding)):
+            if not self._can_open({order['cid']}, reserved_pair=pair['id']):
                 raise ValueError('open_gate_changed')
-            limits.books(books, self.clock(), send=True)
-            self._check_watch_epoch(pair)
+            def release():
+                self.check_order(order)
+                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                    raise ValueError('open_gate_changed')
+                self._maker_release(pair, order, instruments, books)
+                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                    raise ValueError('open_gate_changed')
+            return release
         pair['maker_phase'] = 'POST_SENT'
         self.store.pair(pair)
         order = self.executor.execute_maker_open(intent, authorize_send=authorize)
+        self._record_ws_write(pair, [order])
         if order['state'] in ('UNSENT','REJECTED','SHADOW'):
             pair.update(maker_phase='DONE', state={'UNSENT':'SKIPPED','REJECTED':'CLOSED','SHADOW':'SHADOW'}[order['state']])
             if order['state'] == 'REJECTED':
@@ -2361,6 +2681,7 @@ class Engine:
                             closed_at=self.clock())
         elif order['state'] == 'ACK':
             pair.update(maker_phase='RESTING', last_hedge_book_at=self.clock())
+            self._register_resting(pair)
         else:
             pair['maker_phase'] = 'RECOVERY'
             self.alert('unknown_order')
@@ -2369,8 +2690,51 @@ class Engine:
             self._reconcile_maker_done(pair)
         return pair
 
+    def _maker_release(self, pair, order, instruments, books):
+        if self._maker_stopped(pair):
+            raise ValueError('open_gate_changed')
+        reservation = pair['maker_reservation']
+        posting = order['role'] == 'maker_open'
+        values = pair['config_at_open']['values']
+        limits = self.opening_limits.restricted(values)
+        baseline = dec(pair['baseline_at_open'])
+        if posting or self.phase3_mode >= 2:
+            state = self.baseline.require(pair['base'], *(i.market.exchange for i in instruments))
+            limits.flat(state)
+        latest = self._ws_pair_books(pair, instruments, limits)
+        if latest is not None:
+            books = latest
+        else:
+            pair['funding'] = self._release_funding(pair, instruments, limits)
+        now = self.clock()
+        if posting or self.phase3_mode >= 2:
+            effective, _, _ = self._top_pricing(instruments, books, state, values, limits, now)
+            if effective > baseline:
+                raise ValueError('baseline_changed')
+        m = reservation['maker_leg']
+        fees = self.fees_for(instruments, now)
+        rates = self.maker_fees_for(instruments, now)
+        if instruments[m].market.key not in rates:
+            raise ValueError('send_fees_missing')
+        rate = max(dec(0), dec(rates[instruments[m].market.key]))
+        if (posting and (fees != pair['fill']['taker_fees'] or rate != dec(reservation['maker_fee_rate']))
+                or not posting and dec(fees[1-m]) > dec(reservation['hedge_fee_rate'])):
+            raise ValueError('open_gate_changed')
+        excess = maker.release_edge(reservation, books, order, instruments, fees, rate, pair['funding'],
+                                    baseline, values, limits, now)
+        if posting or self.phase3_mode >= 2:
+            limits.outlier(tuple(i.market.exchange for i in instruments), books, self.reference_snapshot(instruments),
+                           excess, self.clock())
+            limits.books(books, self.clock(), send=True)
+        if self._maker_stopped(pair):
+            raise ValueError('open_gate_changed')
+        self._release_funding(pair, instruments, limits, expected=pair['funding'])
+        if self.shutdown_requested or self.risk not in ('RUN', 'REFRESH_PENDING') or (posting and self.risk != 'RUN'):
+            raise ValueError('open_gate_changed')
+
     def _maker_stopped(self, pair):
-        return (self._observe_stop_file() or self.store.meta('state') in ('HALTING','HALTED')
+        return (self.risk not in ('RUN', 'REFRESH_PENDING') or self.shutdown_requested or not self._runtime_current()
+                or self._observe_stop_file() or self.store.meta('state') in ('HALTING','HALTED')
                 or self.store.meta('flatten_requested') or self._current_pause_epoch() != tuple(pair['watch_pause_epoch']))
 
     def _maker_risk_breached(self, pair):
@@ -2396,7 +2760,32 @@ class Engine:
         except Exception:
             self.store.event('CANCEL_UNKNOWN', cid=row['cid'])
 
-    def step_maker(self):
+    def _register_resting(self, pair):
+        if self.ws_books is not None and self.phase3_mode >= 2:
+            leg = pair['maker_reservation']['hedge_leg']
+            key = Instrument.load(pair['instruments'][leg]).market.key
+            if key in self.ws_markets:
+                limits = self.opening_limits.restricted(pair['config_at_open']['values'])
+                if limits.book_age_seconds > 0:
+                    reservation = pair['maker_reservation']
+                    remaining = dec(reservation['quantity']) - dec(pair.get('M_seen', 0))
+                    self.ws_books.bus.register_hedge(key, ('buy', 'sell')[leg], max_age=float(limits.book_age_seconds),
+                                                     limit_price=reservation['hedge_limit_price'], remaining_qty=remaining)
+                    try:
+                        expected = next((e for e in pair.get('ws_epochs', ()) if e[0] == key), None)
+                        books, token = self._ws_snapshot([Instrument.load(pair['instruments'][leg])], limits,
+                                                         [expected] if expected else None)
+                        if 'hedge_ws_epoch' in pair and (tuple(pair['hedge_ws_epoch']) != token.epochs[0]
+                                or pair.get('hedge_ws_session') != self.ws_session):
+                            raise AdmissionError('book_epoch')
+                        pair.update(hedge_ws_epoch=token.epochs[0], hedge_ws_session=self.ws_session)
+                        maker.require_reserved_book(pair['maker_reservation'], books[0],
+                                                    remaining, self.clock(),
+                                                    limits.book_age_seconds)
+                    except ValueError:
+                        self.ws_books.bus.invalidate((key,))
+
+    def step_maker(self, *, urgent=False):
         if not self._maker_step_lock.acquire(blocking=False):
             return False
         try:
@@ -2405,7 +2794,9 @@ class Engine:
                 if pair is None:
                     return False
                 previous = pair.copy()
-                work = self._step_maker(pair)
+                work = self._step_maker(pair, urgent=True) if urgent else self._step_maker(pair)
+                if previous['maker_phase'] == 'RESTING' and pair['maker_phase'] != 'RESTING' and self.ws_books:
+                    self.ws_books.bus.register_hedge(None)
                 if pair != previous:
                     self.store.pair(pair)
                 if pair['maker_phase'] == 'DONE' and not (pair.get('repair_stopped') or pair.get('maker_position_wait')):
@@ -2491,13 +2882,28 @@ class Engine:
                     self.alert('unknown_order')
             self.store.pair(current)
 
-    def _step_maker(self, pair):
+    def _step_maker(self, pair, *, urgent=False):
         phase, now = pair['maker_phase'], self.clock()
         reservation = pair['maker_reservation']
         maker_leg, hedge_leg = reservation['maker_leg'], reservation['hedge_leg']
         instruments = [Instrument.load(raw) for raw in pair['instruments']]
         minimum = dec(pair['fill']['min_hedgeable_qty'])
         def fetch_book():
+            key = instruments[hedge_leg].market.key
+            epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
+            if (key in epochs or 'hedge_ws_epoch' in pair or
+                    self.phase3_mode >= 2 and key in self.ws_markets):
+                try:
+                    if 'hedge_ws_epoch' in pair and self.ws_session != pair.get('hedge_ws_session'):
+                        return None
+                    if epochs and (self.ws_session != pair.get('ws_session')
+                            or phase3_runtime(self.store, self.phase3_env)['version'] != pair.get('phase3_version')):
+                        return None
+                    limits = self.opening_limits.restricted(pair['config_at_open']['values'])
+                    expected = epochs.get(key, pair.get('hedge_ws_epoch'))
+                    return self._ws_snapshot([instruments[hedge_leg]], limits, [expected] if expected else None)[0][0]
+                except AdmissionError:
+                    return None
             return self.fetch_opening_books([instruments[hedge_leg]], timeout_seconds=.6)[0]
 
         def hedge_book(book, quantity):
@@ -2506,6 +2912,15 @@ class Engine:
         if phase in ('RESTING','CANCEL_PENDING'):
             row = self.executor.order(pair['maker_cid'])
             if phase == 'RESTING':
+                fault = self.ws_books and self.ws_books.bus.hedge_fault(instruments[hedge_leg].market.key)
+                if urgent or fault:
+                    seen = dec(row['filled']) * instruments[maker_leg].multiplier
+                    ok, reason = hedge_book(fetch_book(), dec(reservation['quantity']) - seen)
+                    if ok and fault:
+                        ok, reason = False, 'maker_adverse_book'
+                    if not ok:
+                        self._cancel_maker(pair, row, reason)
+                        return
                 reason = ('maker_risk_gate' if self._maker_risk_breached(pair) else
                           'maker_stopped' if self._maker_stopped(pair) else 'maker_ttl' if now >= pair['expires_at'] else
                           'funding_near' if any(s['next']-now < 1800 for s in pair['funding']) else None)
@@ -2526,6 +2941,9 @@ class Engine:
                 self.alert('unknown_order')
                 return
             seen = dec(row['filled']) * instruments[maker_leg].multiplier
+            if phase == 'RESTING' and seen != dec(pair.get('M_seen', 0)) and seen < dec(reservation['quantity']):
+                pair['M_seen'] = str(seen)
+                self._register_resting(pair)
             pair['M_seen'] = str(seen)
             if row['state'] == 'TERMINAL':
                 if not seen and not pair.get('cancel_reason') and (row.get('post_only_cancelled') or row.get('rejected')):
@@ -2557,10 +2975,20 @@ class Engine:
             quantity = maker.floor_step(gap, instruments[hedge_leg].common().spec.qty_step) if gap > 0 else dec(0)
             if gap <= 0:
                 pair['maker_phase'] = 'SETTLING'
-            elif (self._maker_stopped(pair) or quantity < minimum or pair['hedge_attempts'] >= 2
-                  or not hedge_book(book := fetch_book(), quantity)[0]):
+            elif self._maker_stopped(pair) or quantity < minimum or pair['hedge_attempts'] >= 2:
                 pair['maker_phase'] = 'REDUCING'
             else:
+                release_books = [Book(**b) for b in pair['last_books']]
+                if self.phase3_mode >= 2:
+                    other = [n for n, i in enumerate(instruments) if i not in self._ws_legs(instruments)]
+                    if other:
+                        fallback = self.fetch_opening_books([instruments[n] for n in other], timeout_seconds=.6)
+                        for n, book in zip(other, fallback):
+                            release_books[n] = book
+                            if book is not None:
+                                pair['last_books'][n] = book.to_dict()
+                else:
+                    release_books[hedge_leg] = fetch_book()
                 intent = dict(self.new_intent(pair,hedge_leg,quantity,reservation['hedge_limit_price'],False),
                               role='hedge_open', time_in_force='IOC', reserved_hedge_authorized=True)
                 def authorize(order):
@@ -2568,9 +2996,16 @@ class Engine:
                         raise ValueError('reserved_hedge_stopped')
                     self.external.check_order(order)
                     self.limits.check_order(order)
-                    ok, reason = hedge_book(book, quantity)
-                    if not ok or self._maker_stopped(pair):
-                        raise ValueError(reason or 'reserved_hedge_stopped')
+                    def release():
+                        if any(b is None for b in release_books):
+                            raise ValueError('maker_hedge_book_stale')
+                        self._maker_release(pair, order, instruments, release_books)
+                        # The SENT commit and release checks can exhaust the
+                        # ten seconds certified by authorize_reserved_hedge.
+                        self.account_cache.read()
+                        if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                            raise ValueError('reserved_hedge_stopped')
+                    return release
                 try:
                     row = self.executor.execute_reserved_hedge(intent, authorize_send=authorize)
                 except Exception:
@@ -2806,6 +3241,24 @@ class Engine:
         self.stops.discard('unknown_exposure_unavailable')
         return True
 
+    def _reduction_books(self, pair, instruments):
+        books = [None] * len(instruments)
+        if self.ws_books:
+            config = pair.get('config_at_open')
+            limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
+            now = self.clock()
+            for n, inst in enumerate(instruments):
+                fresh, _ = self.ws_books.read_books([inst], now, max_age=float(limits.book_age_seconds),
+                                                    max_skew_ms=float(limits.book_skew_ms))
+                if fresh:
+                    books[n], = fresh
+        missing = [n for n, book in enumerate(books) if book is None]
+        if missing:
+            native = self.market.books([instruments[n] for n in missing])
+            for n, book in zip(missing, native):
+                books[n] = instruments[n].common_book(book)
+        return books
+
     def reduction_intent(self,pair,leg,quantity,bps,book=None):
         native=Instrument.load(pair['instruments'][leg])
         i=native.common()
@@ -2814,7 +3267,7 @@ class Engine:
         if quantity<=0 or quantity<dec(i.spec.min_qty):
             raise ValueError('reduction_below_min')
         if book is None:
-            book=native.common_book(self.market.books([native])[0])
+            book, = self._reduction_books(pair, [native])
         if book:
             pair['last_books'][leg]=book.to_dict()
             pair['last_good'][leg]=book.received_at
@@ -2980,7 +3433,7 @@ class Engine:
                 intents=self.repair_intents(pair,bps)
             else:
                 instruments=[Instrument.load(pair['instruments'][n]) for n in indices]
-                books=[i.common_book(b) for i,b in zip(instruments,self.market.books(instruments))]
+                books=self._reduction_books(pair, instruments)
                 intents=[]
                 for n,i,b in zip(indices,instruments,books):
                     try:
@@ -3047,7 +3500,10 @@ class Engine:
         except (ValueError, KeyError, TypeError):
             return True
 
-    def track(self,pair):
+    def track(self,pair, *, cache_only=None):
+        if cache_only is None:
+            managed = self.active_maker_pair()
+            cache_only = managed and managed['maker_phase'] in ('RESTING', 'HEDGE_PENDING')
         self.roll_daily_upnl({},self.clock())
         self.refresh_pair(pair)
         if pair['state']=='UNKNOWN':
@@ -3055,7 +3511,18 @@ class Engine:
             return
         now=self.clock()
         instruments=[Instrument.load(i) for i in pair['instruments']]
-        books=[i.common_book(b) for i,b in zip(instruments,self.market.books(instruments))]
+        if cache_only:
+            config = pair.get('config_at_open')
+            limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
+            books = None
+            if self.ws_books:
+                books, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
+                                                     max_skew_ms=float(limits.book_skew_ms))
+                if self.ws_books.bus.maker_urgent:
+                    return
+            books = books or [None] * len(instruments)
+        else:
+            books=[i.common_book(b) for i,b in zip(instruments,self.market.books(instruments))]
         self.save_tracking_upnl(pair,books,now)
         for n,b in enumerate(books):
             if b:
@@ -3077,18 +3544,23 @@ class Engine:
             return
         if now-pair.get('funding_checked_at',pair['opened_at'])>=300:
             try:
-                fresh=self.market.current_funding(instruments)
+                fresh = (self._phase3_funding(instruments, cache_only=True) if cache_only
+                         else self.market.current_funding(instruments))
                 # Never roll an already-due settlement forward to hide an overrun.
-                for old,new in zip(pair['funding'],fresh):
-                    old['next']=min(old['next'],new['next'])
+                settlements = [min(old['next'], new['next']) for old, new in zip(pair['funding'], fresh, strict=True)]
+                for row, settlement in zip(pair['funding'], settlements):
+                    row['next'] = settlement
                 pair['funding_checked_at']=now
                 self.store.pair(pair)
-                if min(s['next']-self.clock() for s in pair['funding'])<300:
-                    self.close_pair(pair,'funding_exit')
+            except Exception as error:
+                if not (cache_only and isinstance(error, ValueError) and str(error) == 'funding_unavailable'):
+                    self.alert('funding_refresh_failed')
+                    self.close_pair(pair,'funding_unknown')
                     return
-            except Exception:
-                self.alert('funding_refresh_failed')
-                self.close_pair(pair,'funding_unknown')
+                # A resting maker cannot wait for HTTP. Keep the check due for the next cycle.
+            next_funding = min(row['next'] - self.clock() for row in pair['funding'])
+            if next_funding < 300:
+                self.close_pair(pair,'funding_exit')
                 return
         if not all(books):
             return
@@ -3276,7 +3748,10 @@ class Engine:
                 if self.store.meta('state') in ('HALTING','HALTED'):
                     return
             if self.clock()>=p.get('next_track',0):
-                self.track(p)
+                cache_only = bool(managed and managed['maker_phase'] in ('RESTING', 'HEDGE_PENDING'))
+                self.track(p, cache_only=cache_only)
+                if cache_only and self.ws_books and self.ws_books.bus.maker_urgent:
+                    return
         if self.clock()-self.last_accounting_retry>=60:
             pending_pairs=set()
             for o in self.store.iter_orders(states=('TERMINAL',),accounting_pending=True):

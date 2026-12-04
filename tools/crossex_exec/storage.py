@@ -88,6 +88,8 @@ class Store(PublicStore):
             CREATE INDEX IF NOT EXISTS orders_state ON orders(json_extract(value,'$.state'));
             CREATE INDEX IF NOT EXISTS orders_sent ON orders(coalesce(json_extract(value,'$.sent_ms'),0));
             CREATE INDEX IF NOT EXISTS orders_send_activity ON orders(coalesce(json_extract(value,'$.sent_ms'),json_extract(value,'$.sent_persisted_ms'),0));
+            CREATE INDEX IF NOT EXISTS pairs_open ON pairs(id)
+                WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED');
             CREATE INDEX IF NOT EXISTS pairs_state ON pairs(json_extract(value,'$.state'));
             CREATE INDEX IF NOT EXISTS triggers_watching ON triggers(id) WHERE json_extract(value,'$.watching')=1;
             CREATE INDEX IF NOT EXISTS opening_transitions ON events(id) WHERE kind IN ('OPENING_PAUSED','OPENING_RESUMED');
@@ -146,7 +148,8 @@ class Store(PublicStore):
 
     def event(self, kind, value=None, cid=None):
         with self.lock:
-            self.db.execute('INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',(time.time(),cid,kind,encode(value or {})))
+            self.db.execute('INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
+                            (time.time(), cid, kind, encode(value or {})))
 
     def events(self):
         with self.lock:
@@ -163,9 +166,11 @@ class Store(PublicStore):
 
     def save_order(self, order, kind=None):
         with self.transaction():
-            self.db.execute('INSERT INTO orders VALUES (?,?) ON CONFLICT(cid) DO UPDATE SET value=excluded.value',(order['cid'],encode(order)))
+            encoded = encode(order)
+            self.db.execute('INSERT INTO orders VALUES (?,?) ON CONFLICT(cid) DO UPDATE SET value=excluded.value',
+                            (order['cid'], encoded))
             if kind:
-                self.event(kind,order,order['cid'])
+                self.event(kind, order, order['cid'])
 
     def save_orders(self, orders, kind=None):
         """Both records and their audit events commit or roll back together."""
@@ -173,15 +178,22 @@ class Store(PublicStore):
             for order in orders:
                 self.save_order(order, kind)
 
-    def _pages(self, table, where, params, page_size):
+    def exposure_rows(self, decode):
+        return self._pages('orders', "coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')",
+                           (), 128, decode)
+
+    def _pages(self, table, where, params, page_size, decode=None, *, active_pairs=False):
+        if decode is None:
+            decode = json.loads
         if table not in ('orders', 'pairs') or not 1 <= page_size <= 512:
             raise ValueError('invalid_journal_page')
         after = 0
         with self.lock:
             ceiling = self.db.execute('SELECT coalesce(max(rowid),0) FROM '+table).fetchone()[0]
+        source = table + (' INDEXED BY pairs_open' if active_pairs else '')
         while after < ceiling:
             with self.lock:
-                rows = self.db.execute('SELECT rowid,value FROM '+table+
+                rows = self.db.execute('SELECT rowid,value FROM '+source+
                     ' WHERE rowid > ? AND rowid <= ? AND '+where+' ORDER BY rowid LIMIT ?',
                     [after, ceiling, *params, page_size]).fetchall()
             if not rows:
@@ -190,7 +202,7 @@ class Store(PublicStore):
             # Decode one record at a time, outside the writer lock. A changing
             # filter cannot shift an OFFSET and silently skip recovery records.
             for row in rows:
-                yield json.loads(row[1])
+                yield decode(row[1])
 
     def iter_orders(self, *, pair_id=None, states=None, exclude_states=(), sent_since=None,
                     accounting_pending=None, reduce_only=None, page_size=128):
@@ -212,6 +224,21 @@ class Store(PublicStore):
                 terms.append("coalesce(json_extract(value,'$."+field+"'),0)=?")
                 params.append(int(value))
         yield from self._pages('orders', ' AND '.join(terms) or '1', params, page_size)
+
+    def recent_rejections(self, since, ignore_cids):
+        sql = """SELECT count(*), count(CASE WHEN json_extract(value,'$.state')='REJECTED'
+                                  OR coalesce(json_type(value,'$.state'),'') != 'text'
+                                  OR json_extract(value,'$.rejected')
+                                  OR coalesce(json_type(value,'$.rejected'),'false') NOT IN
+                                     ('false','true','integer','real') THEN 1 END)
+                 FROM orders WHERE coalesce(json_extract(value,'$.sent_ms'),json_extract(value,'$.sent_persisted_ms'),0)>=?
+                 AND coalesce(json_type(value,'$.post_only_cancelled'),'') != 'true'"""
+        args = [since]
+        if ignore_cids:
+            sql += ' AND cid NOT IN (' + ','.join('?' for _ in ignore_cids) + ')'
+            args.extend(ignore_cids)
+        with self.lock:
+            return tuple(self.db.execute(sql, args).fetchone())
 
     def all_orders(self, **filters):
         """Explicit materialized export; runtime consumers use iter_orders."""
@@ -312,6 +339,10 @@ class Store(PublicStore):
             return json.loads(row[0]) if row else None
 
     def iter_pairs(self, active=False, *, exclude_states=(), page_size=64):
+        if active and not exclude_states:
+            yield from self._pages('pairs', "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED')",
+                                   (), page_size, active_pairs=True)
+            return
         excluded = tuple(set(exclude_states) | ({'CLOSED','SHADOW','SKIPPED'} if active else set()))
         where = "coalesce(json_extract(value,'$.state'),'') NOT IN ("+','.join('?' for _ in excluded)+')' if excluded else '1'
         yield from self._pages('pairs', where, excluded, page_size)

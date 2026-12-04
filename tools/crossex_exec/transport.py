@@ -394,6 +394,15 @@ class Transport:
                 owner.slot = None
                 self._pool_cond.notify_all()
 
+    def close_idle(self):
+        with self._pool_cond:
+            slots = [slot for lane in self._idle.values() for slot in lane]
+            for lane in self._idle.values():
+                lane.clear()
+            self._pool_cond.notify_all()
+        for slot in slots:
+            slot.conn.close()
+
     def pool_stats(self):
         with self._pool_lock:
             return dict(hits=self._hits, misses=self._misses, evictions=self._evictions,
@@ -421,6 +430,8 @@ class Transport:
                 slot = None
                 try:
                     with self._pool_lock:
+                        if not self.keepalive:
+                            break
                         now = time.monotonic()
                         idle = self._idle[lane]
                         old = next((s for s in idle if _expired(s, now)
@@ -438,7 +449,10 @@ class Transport:
                 finally:
                     with self._pool_cond:
                         if slot is not None:
-                            idle.append(slot)
+                            if self.keepalive:
+                                idle.append(slot)
+                            else:
+                                slot.conn.close()
                         self._pending[lane].discard(claim)
                         self._pool_cond.notify_all()
 

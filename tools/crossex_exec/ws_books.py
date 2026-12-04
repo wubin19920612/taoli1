@@ -752,6 +752,10 @@ class WsBooks:
             self._thread.start()
         return self
 
+    def request_stop(self):
+        self._stop.set()
+        self._wake()
+
     def stop(self):
         with self._lifecycle:
             if self._thread is None:

@@ -338,6 +338,47 @@ class OIReviewDiagnosticsTests(unittest.TestCase):
     oi_market = latency.OpeningReviewTests.oi_market
     review_with_market = latency.OpeningReviewTests.review_with_market
 
+    def limit_sqlite_row_length(self):
+        db = self.store.db
+        if hasattr(db, 'setlimit'):
+            previous = db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
+            self.addCleanup(db.setlimit, sqlite3.SQLITE_LIMIT_LENGTH, previous)
+        else:
+            # Python 3.10 lacks Connection.setlimit. Apply the same native limit
+            # at connection initialization using SQLite's public extension API.
+            import ctypes
+            from ctypes.util import find_library
+            import threading
+
+            import _sqlite3
+            from pathlib import Path
+            library = (str(Path(_sqlite3.__file__).with_name('sqlite3.dll')) if sys.platform == 'win32'
+                       else find_library('sqlite3'))
+            sqlite = ctypes.CDLL(library)
+            sqlite.sqlite3_limit.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            callback = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+            owner = threading.get_ident()
+
+            @callback
+            def set_length(handle, _error, _api):
+                if threading.get_ident() == owner:
+                    sqlite.sqlite3_limit(handle, 0, 8192)  # SQLITE_LIMIT_LENGTH
+                return 0
+
+            sqlite.sqlite3_auto_extension.argtypes = [callback]
+            sqlite.sqlite3_cancel_auto_extension.argtypes = [callback]
+            self.assertEqual(sqlite.sqlite3_auto_extension(set_length), 0)
+            try:
+                limited = sqlite3.connect(self.store._baseline_path, isolation_level=None, check_same_thread=False)
+            finally:
+                sqlite.sqlite3_cancel_auto_extension(set_length)
+            self.addCleanup(limited.close)
+            limited.row_factory = db.row_factory
+            self.addCleanup(setattr, self.store, 'db', db)
+            self.store.db = limited
+        with self.assertRaises(sqlite3.DataError):
+            self.store.db.execute('SELECT zeroblob(8193)').fetchone()
+
     def assert_oi_skip(self,identity):
         self.assertIsNone(self.engine.ingest(self.trigger(identity)))
         skips=[json.loads(e['value']) for e in self.store.events() if e['kind']=='SKIP']
@@ -600,8 +641,7 @@ class OIReviewDiagnosticsTests(unittest.TestCase):
 
     def test_skip_projects_four_bounded_rows_before_the_single_sqlite_write(self):
         trigger = self.trigger('oi-bounded')
-        limit = self.store.db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
-        self.addCleanup(self.store.db.setlimit, sqlite3.SQLITE_LIMIT_LENGTH, limit)
+        self.limit_sqlite_row_length()
         error = AdmissionError('oi_missing')
         long = 'x' * 16384
         row = dict(leg=0, exchange=long, raw_symbol=long, stage=long, kind=long, extra=long)
@@ -635,8 +675,7 @@ class OIReviewDiagnosticsTests(unittest.TestCase):
         self.assertEqual(self.store.meta('opening_skip_counts')['oi_missing'], len(expected))
 
     def test_emoji_and_json_escapes_keep_the_single_skip_under_the_8k_sqlite_limit(self):
-        limit = self.store.db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8192)
-        self.addCleanup(self.store.db.setlimit, sqlite3.SQLITE_LIMIT_LENGTH, limit)
+        self.limit_sqlite_row_length()
         for identity, glyph in (('oi-emoji', '\U0001f600'), ('oi-control', '\x00')):
             text = glyph * 16384
             error = AdmissionError('oi_missing')

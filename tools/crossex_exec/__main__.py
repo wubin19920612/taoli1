@@ -1,6 +1,7 @@
 """python -m tools.crossex_exec run --env-file /private/path (shadow by default)."""
 import argparse
 from collections import deque
+from dataclasses import replace
 from contextlib import contextmanager
 import http.client
 import json
@@ -8,7 +9,9 @@ import os
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
+import uuid
 from .security import Credentials, REDACTOR, load_env
 from .storage import Store
 from .transport import Transport
@@ -22,6 +25,10 @@ from .reporting import report
 from .api import start_api
 from .equity import EquityAdmin
 from tools.fill_sim.network import ShadowAPI
+from .management import phase3_runtime
+from .prewarm import Prewarmer, PublicBudget
+from .trigger_bus import CandidateBus, WakeHub
+from .ws_books import WsBooks, URLS
 
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
@@ -221,6 +228,242 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
             break
 
 
+class ShadowPoller:
+    """后台拉取最新开放页，合并尚未被协调器取走的记录。"""
+    def __init__(self, source, hub):
+        self.source, self.hub = source, hub
+        self.lock = threading.Lock()
+        self.rows = {}
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._run, name='exec-shadow-poll', daemon=True)
+
+    def _run(self):
+        while not self.done.is_set():
+            try:
+                rows = self.source.poll()
+                if rows:
+                    with self.lock:
+                        for row in rows:
+                            identity = row.get('id')
+                            if isinstance(identity, str):
+                                self.rows.pop(identity, None)
+                                self.rows[identity] = row
+                        while len(self.rows) > 600:
+                            del self.rows[next(iter(self.rows))]
+                    self.hub.notify('shadow')
+            except Exception:
+                if self.done.wait(1):
+                    return
+            self.done.wait(.25)
+
+    def poll(self):
+        with self.lock:
+            rows, self.rows = self.rows, {}
+        return list(rows.values())
+
+    def stop(self):
+        self.done.set()
+        if self.thread.ident is not None:
+            self.thread.join()
+
+
+class Phase3Coordinator:
+    def __init__(self, engine, store, config, transports):
+        self.engine, self.store, self.config = engine, store, config
+        self.transports = transports
+        self.hub = WakeHub()
+        self.budget = PublicBudget()
+        self.ws = self.warmer = None
+        self.retired = []
+        self.version = -1
+        self.next_catalog = 0
+        self.markets = {}
+        self.eligible_count = 0
+
+    def _select(self):
+        engine = self.engine
+        catalog = engine.market.mapping
+        families, groups, mappings = {}, {}, {}
+        for key, inst in catalog.items():
+            families.setdefault(inst.spec.base, {})[key] = inst
+        for row in self.store.meta('symbol_mappings', {}).values():
+            if row.get('available', True) and row.get('status') == 'confirmed':
+                for leg in row['legs']:
+                    key = leg['market_key']
+                    # 同一订阅只能有一套共同单位。多重映射仍交给 Shadow 逐对解析。
+                    mappings[key] = None if key in mappings else (row['id'], row['base'], leg['quantity_multiplier'])
+        decisions = self.store.meta('universe_decisions', {})
+        for key, inst in catalog.items():
+            if inst.market.exchange not in URLS or inst.market.market_type != 'future':
+                continue
+            if key in mappings:
+                if mappings[key] is None:
+                    continue
+                identity, base, multiplier = mappings[key]
+                inst = replace(inst, mapping_id=identity, canonical_base=base, quantity_multiplier=multiplier)
+            if engine.bases and inst.base not in engine.bases:
+                continue
+            try:
+                kind = engine.universe.eligibility_details(inst, catalog=families[inst.spec.base], decisions=decisions)
+            except ValueError:
+                continue
+            group = inst.base, inst.spec.quote, kind['category'], kind['underlying_market'], inst.mapping_id
+            groups.setdefault(group, []).append(inst)
+        quotes = self.store.meta('market_tickers', {})
+        self.eligible_count = sum(len(group) for group in groups.values() if len(group) >= 2)
+        def priority(group):
+            return (all(i.market.key in self.markets for i in group),
+                    max((float(quotes.get(i.market.key, {}).get('volume') or 0) for i in group), default=0))
+        # 以完整币组计入驻留上限。未订阅的币组仍可走 Shadow。
+        markets = {}
+        classes = {}
+        for identity, group in sorted(groups.items(), key=lambda item: priority(item[1]), reverse=True):
+            if len(group) >= 2 and len(markets) + len(group) <= 192:
+                markets.update((i.market.key, i) for i in group)
+                classes.update((i.market.key, identity) for i in group)
+        return markets, classes
+
+    def refresh(self):
+        row = phase3_runtime(self.store, self.config.get('CROSSEX_PHASE3_MODE'))
+        invalid = row.get('source') == 'invalid'
+        if invalid and not getattr(self, 'invalid', False):
+            self.store.event('ALERT', dict(reason='invalid_phase3_runtime'))
+            if self.engine.alert_sink:
+                self.engine.alert_sink('invalid_phase3_runtime')
+        recovered = getattr(self, 'invalid', False) != invalid
+        self.invalid = invalid
+        mode = row['mode']
+        now = getattr(time, 'monotonic', time.time)()
+        if not recovered and row['version'] == self.version and (not mode or now < self.next_catalog):
+            return
+        markets, classes = self._select() if mode else ({}, {})
+        changed = markets != self.markets or classes != getattr(self, 'classes', {})
+        if changed or not mode:
+            self._retire()
+        enabled = mode > 0 and os.environ.get('CROSSEX_KEEPALIVE_ENABLED', '1') != '0'
+        for transport in self.transports:
+            transport.keepalive = enabled
+            if not enabled and hasattr(transport, 'close_idle'):
+                transport.close_idle()
+        if mode and self.ws is None:
+            def compatible(buy, sell):
+                return buy.market.exchange != sell.market.exchange and classes[buy.market.key] == classes[sell.market.key]
+            self.ws = WsBooks(markets.values(), bus=CandidateBus(hub=self.hub, compatible=compatible))
+            self.warmer = Prewarmer(self.engine.market, self.engine.accounts, markets.values(), budget=self.budget)
+            self.ws.start()
+            self.warmer.start()
+            self.engine.ws_session = uuid.uuid4().hex
+        self.engine.ws_books, self.engine.prewarmer = self.ws, self.warmer
+        self.engine.ws_markets = self.markets = markets
+        self.classes = classes
+        self.engine.phase3_mode = mode
+        self.engine.phase3_version = self.version = row['version']
+        self.next_catalog = now + (30 if markets else 1)
+        if mode >= 2:
+            pair = self.engine.active_maker_pair()
+            if pair and pair['maker_phase'] == 'RESTING':
+                previous = pair.copy()
+                self.engine._register_resting(pair)
+                if previous != pair:
+                    self.store.pair(pair)
+
+    def urgent(self):
+        if self.ws and self.ws.bus.take_maker_urgent():
+            self.engine.step_maker(urgent=True)
+            return True
+        return False
+
+    def dispatch(self):
+        if self.ws:
+            candidate = self.ws.bus.pop()
+            if candidate:
+                if self.engine.phase3_mode in (1, 3):
+                    self.engine.ingest_ws(candidate)
+                # 同一轮可能合并多个通知；下一轮继续取，给定时风控让权。
+                return True
+        return False
+
+    def run(self, poller, live, stopped):
+        engine, store = self.engine, self.store
+        last_status=0
+        pending_rows=deque()
+        mono = getattr(time, 'monotonic', time.time)
+        seq = next_tick = 0
+        while not stopped() and store.meta('state')!='HALTED':
+            try:
+                self.urgent()
+                self.refresh()
+                tick_due = mono() >= next_tick
+                if tick_due:
+                    engine.tick()
+                    self.urgent()
+                    next_tick = mono() + .1
+                maker_busy = tick_due and engine.step_maker() is True
+                if tick_due and not maker_busy:
+                    engine.reconcile_if_refresh_pending()
+                now=time.time()
+                watched=tick_due and not maker_busy and engine.step_watch()
+                more = self.dispatch()
+                if not maker_busy and not watched and self.ws:
+                    consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001)
+                elif not maker_busy and not watched:
+                    consume_triggers(engine,store,poller,pending_rows)
+                if now-last_status>=300:
+                    emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
+                         phase3=self.metrics(),
+                         stop_reason=store.meta('stop_reason'),active_pairs=len(store.pairs(active=True)),
+                         liabilities=store.meta('liabilities',[]),
+                         equity_baseline=store.meta('account_equity_baseline'),
+                         equity_current=store.meta('account_equity_current'))
+                    last_status=now
+            except Exception:
+                engine.alert('cycle_failed_closed')
+                more = False
+                next_tick = mono() + .2
+            if self.ws is None:
+                time.sleep(.1)
+            else:
+                seq, _ = self.hub.wait_next(seq, 0 if more else max(0, next_tick-mono()))
+
+    def metrics(self):
+        if not self.ws:
+            return {}
+        now = time.time()
+        valid = sum(self.ws.read_books([inst], now)[0] is not None for inst in self.markets.values())
+        result = dict(mode=self.engine.phase3_mode, eligible=self.eligible_count, subscribed=len(self.markets),
+                      valid_books=valid, candidates=dict(self.engine.ws_counts))
+        for name, samples in self.engine.ws_latency.items():
+            values = sorted(samples)
+            if values:
+                result[name] = dict(count=len(values), p50_ms=values[(len(values)-1)//2],
+                                    p95_ms=values[(95*len(values)+99)//100-1])
+        return result
+
+    def _retire(self):
+        resources = [r for r in (self.ws, self.warmer) if r is not None]
+        for resource in resources:
+            resource.request_stop()
+        self.retired = [worker for worker in self.retired if worker.is_alive()]
+        if resources:
+            def join_workers():
+                for resource in resources:
+                    resource.stop()
+            worker = threading.Thread(target=join_workers, name='exec-phase3-retire', daemon=True)
+            worker.start()
+            self.retired.append(worker)
+        self.ws = self.warmer = None
+        self.engine.ws_books = self.engine.prewarmer = None
+        self.engine.ws_session = None
+        self.engine.ws_markets = self.markets = {}
+        self.engine._ws_recent = {}
+
+    def stop(self):
+        self._retire()
+        for worker in self.retired:
+            worker.join()
+        self.retired.clear()
+
+
 def main(argv=None):
     parser=argparse.ArgumentParser(description='CrossEx/Bitget execution; no keys in CLI or process environment')
     sub=parser.add_subparsers(dest='command',required=True)
@@ -285,56 +528,41 @@ def main(argv=None):
             if hasattr(store, 'recover_watches'):
                 store.recover_watches()
             store.assert_startable()
-            cross=CrossEx(Transport('gate',Credentials(config.get('CROSSEX_API_KEY',''),config.get('CROSSEX_API_SECRET','')),live=live),
+            cross=CrossEx(Transport('gate',Credentials(config.get('CROSSEX_API_KEY',''),config.get('CROSSEX_API_SECRET','')),live=live,keepalive=False),
                           config.get('CROSSEX_POSITION_MODE','DUAL'))
             bitget=Bitget(Transport('bitget',Credentials(config.get('BITGET_API_KEY',''),config.get('BITGET_API_SECRET',''),
-                                                       config.get('BITGET_API_PASSPHRASE','')),live=live),
+                                                       config.get('BITGET_API_PASSPHRASE','')),live=live,keepalive=False),
                           config.get('BITGET_POSITION_MODE','hedge_mode'))
             market=MarketData(store)
             accounts=Accounts(cross,bitget,risk_confirmed=risk_confirmed)
             engine=Engine(store,market,accounts,live=live,stop_file=config.get('CROSSEX_STOP_FILE',DEFAULT_VAR+'/STOP'),
                           alert_sink=lambda reason:emit_engine_alert(store,reason),config=config)
             shutdown=False
+            coordinator = Phase3Coordinator(engine, store, config, (cross.http, bitget.http))
             def stop(signum,frame):
                 nonlocal shutdown
                 shutdown=True
+                engine.shutdown_requested = True
                 engine.risk='STOP'
+                coordinator.hub.notify('shutdown')
             signal.signal(signal.SIGTERM,stop)
             signal.signal(signal.SIGINT,stop)
             source=ShadowAPI(config.get('TAOLI_BASE_URL','http://127.0.0.1:8000'),
                              config.get('TAOLI_API_TOKEN',''),limit=200,status='open',poll_interval=0.25)
             api_service=None
+            poller = ShadowPoller(source, coordinator.hub)
             try:
                 engine.startup(tuple(filter(None,config.get('CROSSEX_BASES','').split(','))))
-                api_service=start_api(config,path,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin)
-                last_status=0
-                pending_rows=deque()
-                while not shutdown and store.meta('state')!='HALTED':
-                    try:
-                        engine.tick()
-                        maker_busy=getattr(engine, 'step_maker', lambda: False)() is True
-                        if not maker_busy:
-                            engine.reconcile_if_refresh_pending()
-                        now=time.time()
-                        watched=not maker_busy and engine.step_watch()
-                        if not maker_busy and not watched:
-                            consume_triggers(engine,store,source,pending_rows)
-                        if now-last_status>=300:
-                            emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
-                                 stop_reason=store.meta('stop_reason'),active_pairs=len(store.pairs(active=True)),
-                                 liabilities=store.meta('liabilities',[]),
-                                 equity_baseline=store.meta('account_equity_baseline'),
-                                 equity_current=store.meta('account_equity_current'))
-                            last_status=now
-                    except Exception:
-                        engine.alert('cycle_failed_closed')
-                        time.sleep(.2)
-                        continue
-                    time.sleep(.1)
+                api_service=start_api(config,path,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin,
+                                      wake_hub=coordinator.hub)
+                poller.thread.start()
+                coordinator.run(poller, live, lambda: shutdown)
                 if shutdown:
                     return finish_shutdown(engine)
                 return 0
             finally:
+                poller.stop()
+                coordinator.stop()
                 if api_service is not None:
                     api_service.close()
                 engine.close()

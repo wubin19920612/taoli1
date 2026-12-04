@@ -16,6 +16,8 @@ from .open_interest import OIStaleError, bybit_ticker_oi_url, oi_urls, parse_oi,
 from .external_fx import NATIVE_USD, spot_urls, parse_spot_quote, quote_band
 
 OPENING_OI_TIMEOUT = 3
+LIVE_FUNDING_TTL = 60
+REST_FUNDING_TTL = 180
 OI_DATA_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError)
 
 
@@ -139,7 +141,7 @@ def history_url(m,now):
     return 'https://api.bitget.com/api/v2/mix/market/history-fund-rate?'+urlencode(dict(symbol=raw,productType='USDT-FUTURES',pageSize=100,pageNo=1))
 
 
-def parse_history(m,data,snapshot,now):
+def settled_history(m, data, now):
     ex=m.exchange
     if ex not in ('gate','binance','aster'):
         check_response(ex,data)
@@ -160,15 +162,26 @@ def parse_history(m,data,snapshot,now):
         if ts>dec(now)+5 or (ts in entries and entries[ts]!=rate):
             raise ValueError('history_invalid')
         entries[ts]=rate
-    times=sorted(entries)
+    return tuple(sorted(entries.items()))
+
+
+def funding_window(series, snapshot, now, captured):
+    at = dec(now)
+    times = [t for t, _ in series if t <= at]
     interval=dec(snapshot['interval'])
     # Need an anchor BEFORE the 24h window; no empty history / truncated-page pass.
-    covered=bool(times and times[0]<=dec(now)-86400 and dec(now)-times[-1]<=interval+90)
-    relevant=[t for t in times if t>=dec(now)-86400-interval]
+    covered=bool(times and times[0]<=at-86400 and at-times[-1]<=interval+90)
+    # 包含窗口左端之前最后一次结算，可检测左边界处的缺口。
+    anchors = [t for t in times if t <= at-86400]
+    relevant = [t for t in times if not anchors or t >= anchors[-1]]
     if any(b-a>interval+90 for a,b in zip(relevant,relevant[1:])):
         covered=False
-    maximum=max([abs(v) for t,v in entries.items() if dec(now)-86400<=t<=dec(now)]+[abs(dec(snapshot['rate']))])
-    return dict(snapshot,history_ok=covered,max_abs_24h=str(maximum),history_captured_at=now)
+    maximum=max([abs(v) for t,v in series if at-86400<=t<=at]+[abs(dec(snapshot['rate']))])
+    return dict(snapshot,history_ok=covered,max_abs_24h=str(maximum),history_captured_at=captured)
+
+
+def parse_history(m,data,snapshot,now):
+    return funding_window(settled_history(m, data, now), snapshot, now, now)
 
 
 def ticker_url(m):
@@ -221,6 +234,9 @@ class MarketData:
         self._fx_cache={}
         self._funding_lock=threading.Lock()
         self._funding_info_cache={}
+        self._current_rates = {}
+        self._settlements = {}
+        self._funding_versions = {}
         self.closed=False
 
     def close(self):
@@ -451,12 +467,61 @@ class MarketData:
             if m.exchange == 'binance' and info_slot is not None and not stored_binance_info:
                 self._store_binance_funding_info(info_data, info_at)
                 stored_binance_info = True
+            with self._funding_lock:
+                if primary_at >= self._current_rates.get(m.key, {}).get('captured_at', 0):
+                    self._current_rates[m.key] = snapshot
+                    self._funding_versions[m.key] = self._funding_versions.get(m.key, 0) + 1
             if include_history:
                 hist_data, hist_at = _unpack_stamped(responses[hist_slot], self.clock())
-                results.append(parse_history(m, hist_data, snapshot, hist_at))
+                series = settled_history(m, hist_data, hist_at)
+                self._publish_settlements(m.key, hist_at, snapshot['next'], series)
+                results.append(funding_window(series, snapshot, hist_at, hist_at))
             else:
                 results.append(snapshot)
         return results
+
+    def _publish_settlements(self, key, at, next_funding, series):
+        with self._funding_lock:
+            if at >= self._settlements.get(key, (0,))[0]:
+                self._settlements[key] = at, min(at + 1800, next_funding - 5), series
+                self._funding_versions[key] = self._funding_versions.get(key, 0) + 1
+
+    def phase3_funding(self, instruments, now, *, cache_only=False, current_ttl=LIVE_FUNDING_TTL):
+        """Keep raw settlements independent of the shorter-lived current quote."""
+        with self._funding_lock:
+            current = dict(self._current_rates)
+            history = dict(self._settlements)
+        missing = [i for i in instruments if i.market.key not in current or
+                   not 0 <= now - current[i.market.key]['captured_at'] < current_ttl or
+                   current[i.market.key]['next'] <= now + 5]
+        if missing and not cache_only:
+            self.current_funding(missing)
+            with self._funding_lock:
+                current = dict(self._current_rates)
+        for inst in instruments:
+            key = inst.market.key
+            entry = history.get(key)
+            if entry and entry[0] <= now < entry[1]:
+                continue
+            if cache_only or key not in current:
+                raise ValueError('funding_unavailable')
+            data = self.fetch(inst.market.exchange, history_url(inst.market, now))
+            at = self.clock()
+            self._publish_settlements(key, at, current[key]['next'], settled_history(inst.market, data, at))
+        if not cache_only:
+            now = self.clock()
+        with self._funding_lock:
+            rows = []
+            for inst in instruments:
+                key = inst.market.key
+                snap = self._current_rates.get(key)
+                entry = self._settlements.get(key)
+                if (not snap or not entry or not 0 <= now - snap['captured_at'] < current_ttl
+                        or not entry[0] <= now < min(entry[1], snap['next'] - 5)):
+                    raise ValueError('funding_unavailable')
+                rows.append(dict(funding_window(entry[2], snap, now, entry[0]),
+                                 funding_generation=self._funding_versions[key]))
+            return rows
 
     def funding(self,instruments):
         return self._fetch_funding(instruments, include_history=True, priority=1)

@@ -1,6 +1,8 @@
 """Non-overridable ceilings and a single admission check for every opening send."""
 from decimal import localcontext, MAX_EMAX, MIN_EMIN
 from itertools import chain
+from functools import lru_cache
+import json
 import time
 from tools.fill_sim.core import dec
 from .stops import StopLocks
@@ -9,6 +11,23 @@ from .position_values import notional_values, key_currency, usd_value
 from .program_risk import require_program_proof, program_notionals, debt_attribution
 from .external import route_symbol
 from .ownership import MAKER_RESERVED_PHASES
+
+
+def _exposure_fields(order):
+    venue = 'bitget' if order['instrument']['market']['exchange'] == 'bitget' else 'crossex'
+    key = '|'.join((venue, order['instrument']['symbol'], order['position_side']))
+    filled = dec(order.get('filled', '0'))
+    opening = not order['reduce_only']
+    pending = opening and order['state'] in ('INTENT', 'SENT', 'ACK', 'UNKNOWN')
+    limit = dec(order['price']) if opening else dec(0)
+    upper = max(limit, dec(order.get('vwap') or 0)) if opening else dec(0)
+    planned = dec(order['quantity']) if pending else filled
+    return key, filled if opening else -filled, upper, pending, planned, filled, limit, order.get('pair_id'), order.get('leg'), opening
+
+
+@lru_cache(maxsize=512)
+def _journal_exposure(raw):
+    return _exposure_fields(json.loads(raw))
 
 
 MAX_LEG_USD = dec('150')
@@ -187,9 +206,10 @@ class HardLimits:
             return self._exposure(snapshot, intent)
 
     def _exposure(self,snapshot,intent):
-        orders=self.store.iter_orders(exclude_states=('SHADOW','UNSENT'))
+        orders = (self.store.exposure_rows(_journal_exposure) if hasattr(self.store, 'exposure_rows')
+                  else map(_exposure_fields, self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))))
         if intent is not None and self.store.order(intent['cid']) is None:
-            orders=chain(orders,[dict(intent,state='INTENT',filled='0')])
+            orders = chain(orders, [_exposure_fields(dict(intent, state='INTENT', filled='0'))])
         positions,pending={},dec(0)
         reservations = {p['id']: p for p in self.store.iter_pairs(active=True)
                         if p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') in MAKER_RESERVED_PHASES
@@ -198,23 +218,15 @@ class HardLimits:
         now=self.clock()
         def converted(key,amount):
             return usd_value(amount,key_currency(key),snapshot.get('external_fx',{}),now,upper=True)
-        for o in orders:
-            if o['state'] in ('SHADOW','UNSENT'):
-                continue
-            venue='bitget' if o['instrument']['market']['exchange']=='bitget' else 'crossex'
-            key='|'.join((venue,o['instrument']['symbol'],o['position_side']))
-            filled=dec(o.get('filled','0'))
-            qty,price=positions.get(key,(dec(0),dec(0)))
-            qty+=filled*(-1 if o['reduce_only'] else 1)
-            if not o['reduce_only']:
-                price=max(price,dec(o['price']),dec(o.get('vwap') or 0))
-                if o.get('pair_id') in reservations:
-                    allocation = (o['pair_id'], o['leg'])
-                    planned = dec(o['quantity']) if o['state'] in ('INTENT','SENT','ACK','UNKNOWN') else filled
-                    covered[allocation] = covered.get(allocation, dec(0)) + planned
-                if o['state'] in ('INTENT','SENT','ACK','UNKNOWN'):
-                    pending+=converted(key,max(dec(0),dec(o['quantity'])-filled)*dec(o['price']))
-            positions[key]=(qty,price)
+        zero = dec(0)
+        for key, delta, upper, is_pending, planned, filled, limit, pair_id, leg, opening in orders:
+            qty, price = positions.get(key, (zero, zero))
+            positions[key] = (qty + delta, max(price, upper))
+            if opening and pair_id in reservations:
+                allocation = (pair_id, leg)
+                covered[allocation] = covered.get(allocation, zero) + planned
+            if is_pending:
+                pending += converted(key, max(zero, planned-filled) * limit)
         for pair_id, pair in reservations.items():
             reservation = pair['maker_reservation']
             for leg, side in enumerate(('long', 'short')):

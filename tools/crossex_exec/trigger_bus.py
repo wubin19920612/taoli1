@@ -93,10 +93,12 @@ class CandidateBus:
         self._edges = {}
         self._instruments = {}
         self._reader = None
+        self._hedge_limit = self._hedge_quantity = None
         self._hedge_key = None
         self._hedge_side = None
         self._hedge_view = None
         self._hedge_valid = False
+        self._hedge_fault = False
         self._hedge_max_age = 1.0
         self._urgent = False
 
@@ -126,22 +128,47 @@ class CandidateBus:
                 for pair in table.keys() - pairs:
                     del table[pair]
 
-    def register_hedge(self, market_key, side=None, *, max_age=1.0):
+    def register_hedge(self, market_key, side=None, *, max_age=1.0, limit_price=None, remaining_qty=None):
         """side 为对冲方向；省略时买卖两侧均受监控。传 None 注销。"""
         if side not in (None, "buy", "sell"):
             raise ValueError("invalid_hedge_side")
         if not (math.isfinite(max_age) and max_age > 0):
             raise ValueError("invalid_hedge_age")
         with self._lock:
+            if market_key != self._hedge_key:
+                self._hedge_fault = False
             self._hedge_key, self._hedge_side = market_key, side
+            if limit_price is None and remaining_qty is None:
+                self._hedge_limit = self._hedge_quantity = None
+            else:
+                multiplier = Fraction(self._instruments[market_key].multiplier)
+                self._hedge_limit = Fraction(limit_price) * multiplier
+                self._hedge_quantity = Fraction(remaining_qty) / multiplier
             self._hedge_max_age = max_age
             view = self._hedge_view(market_key) if market_key is not None and self._hedge_view else None
-            self._hedge_valid = fresh_book(view, time.time(), max_age)
+            self._hedge_valid = self._hedge_available(view, time.time())
+            invalid = market_key is not None and self._hedge_limit is not None and not self._hedge_valid
+            if invalid:
+                self._hedge_fault = self._urgent = True
+        if invalid:
+            self.hub.notify("maker_urgent")
+
+    def _hedge_available(self, view, now):
+        if not fresh_book(view, now, self._hedge_max_age):
+            return False
+        if self._hedge_limit is None:
+            return True
+        buy = self._hedge_side == 'buy'
+        levels = view.asks if buy else view.bids
+        return sum(q for p, q in levels[:5] if (p <= self._hedge_limit if buy else p >= self._hedge_limit)) >= self._hedge_quantity
 
     def _lost_freshness(self, view, now):
         previous = self._hedge_valid
-        self._hedge_valid = fresh_book(view, now, self._hedge_max_age)
-        return previous and not self._hedge_valid
+        self._hedge_valid = self._hedge_available(view, now)
+        lost = previous and not self._hedge_valid
+        if lost:
+            self._hedge_fault = True
+        return lost
 
     def hedge_timestamp_fault(self, key, exchange_at):
         with self._lock:
@@ -161,6 +188,10 @@ class CandidateBus:
         with self._lock:
             return self._urgent
 
+    def hedge_fault(self, key):
+        with self._lock:
+            return self._hedge_key == key and self._hedge_fault
+
     def take_maker_urgent(self):
         with self._lock:
             urgent, self._urgent = self._urgent, False
@@ -172,7 +203,7 @@ class CandidateBus:
             if self._hedge_key is None or self._hedge_key not in keys:
                 return
             self._hedge_valid = False
-            self._urgent = True
+            self._hedge_fault = self._urgent = True
         self.hub.notify("maker_urgent")
 
     def check_top(self, key, old, new, now):
@@ -182,6 +213,8 @@ class CandidateBus:
             # The previous view was in use until publication, even when both
             # updates have the same top and no periodic check ran in between.
             lost = self._hedge_valid and not fresh_book(old, now, self._hedge_max_age)
+            if lost:
+                self._hedge_fault = True
             lost |= self._lost_freshness(new, now)
             if old is not None:
                 old_bid, old_ask = old.bids[0], old.asks[0]

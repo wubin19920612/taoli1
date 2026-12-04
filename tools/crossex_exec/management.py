@@ -1,5 +1,6 @@
 """Bounded read projections and separately authenticated local administration."""
 import json
+import sys
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,28 @@ from .universe import Universe
 from .public_store import PUBLIC_KEYS, public_read
 
 
-READS = {'config', 'config/audit', 'universe', 'mappings', 'external-positions', 'external-liabilities'}
+READS = {'config', 'config/audit', 'phase3-runtime', 'universe', 'mappings', 'external-positions', 'external-liabilities'}
+
+
+def phase3_runtime(store, env_mode=None):
+    """显式管理写入优先，其次为启动配置，最后使用模式零。"""
+    missing = ...
+    try:
+        row = store.meta('phase3_runtime', missing)
+    except (ValueError, TypeError, RecursionError):
+        row = None
+    if row is not missing:
+        if (not isinstance(row, dict) or set(row) != {'mode', 'version', 'source', 'updated_at'}
+                or type(row['mode']) is not int or row['mode'] not in range(4)
+                or type(row['version']) is not int or row['version'] < 1 or row['source'] != 'admin_api'
+                or type(row['updated_at']) not in (int, float) or not 0 <= row['updated_at'] <= sys.float_info.max):
+            version = row.get('version') if isinstance(row, dict) else None
+            return dict(version=version if type(version) is int and version > 0 else 0,
+                        mode=0, updated_at=None, source='invalid', corrupted=True)
+        return row
+    value = os.environ.get('CROSSEX_PHASE3_MODE') if env_mode is None else env_mode
+    valid = value in ('0', '1', '2', '3')
+    return dict(version=0, mode=int(value) if valid else 0, updated_at=None, source='env' if valid else 'default')
 
 
 class WriteConflict(ValueError):
@@ -71,6 +93,8 @@ def equity_view(row):
 
 
 def write_route(method, path):
+    if method == 'PUT' and path == '/api/v1/phase3-runtime':
+        return ('phase3-runtime',)
     if method == 'PUT' and path == '/api/v1/config':
         return ('config',)
     if method == 'POST':
@@ -110,7 +134,8 @@ class ReadStore:
 
 
 class Management:
-    def __init__(self, path, equity_admin=None, external_admin=None, *, stop_file=None):
+    def __init__(self, path, equity_admin=None, external_admin=None, *, stop_file=None, env_mode=None, wake_hub=None):
+        self.env_mode, self.wake_hub = env_mode, wake_hub
         self.path = Path(path)
         self.stop_file = Path(stop_file) if stop_file is not None else None
         self.equity_admin=equity_admin
@@ -121,6 +146,8 @@ class Management:
         with readonly(self.path, budget) as conn:
             conn.execute('BEGIN')
             store = ReadStore(conn, budget)
+            if endpoint == 'phase3-runtime':
+                return phase3_runtime(store, self.env_mode)
             if endpoint in ('external-positions', 'external-liabilities'):
                 from .external_liabilities import ExternalLiabilityAllowances
                 allowances = ExternalLiabilityAllowances(store).describe()
@@ -179,6 +206,8 @@ class Management:
                     conflict = error
             if conflict is not None:
                 raise conflict
+            if route == ('phase3-runtime',) and self.wake_hub is not None:
+                self.wake_hub.notify('phase3_runtime')
             if route == ('opening', 'resume'):
                 # Only a successfully committed audit may release the STOP gate.
                 try:
@@ -259,6 +288,20 @@ class Management:
         return value
 
     def _update(self, store, route, body):
+        if route == ('phase3-runtime',):
+            if (set(body) != {'mode', 'expected_version'} or type(body['mode']) is not int
+                    or body['mode'] not in range(4) or type(body['expected_version']) is not int
+                    or body['expected_version'] < 0):
+                raise ValueError('invalid_phase3_runtime')
+            current = phase3_runtime(store, self.env_mode)
+            if current['version'] != body['expected_version']:
+                raise WriteConflict('PHASE3_RUNTIME_CONFLICT',
+                                    dict(error='PHASE3_RUNTIME_CONFLICT', current_version=current['version']),
+                                    dict(expected_version=body['expected_version']))
+            record = dict(version=current['version'] + 1, mode=body['mode'], updated_at=time.time(), source='admin_api')
+            store.set_meta('phase3_runtime', record)
+            store.event('PHASE3_RUNTIME_CHANGED', record)
+            return record
         if route[0] == 'external-liabilities':
             return self._liability_allowance(store, route[1], body)
         if route[0] == 'opening':

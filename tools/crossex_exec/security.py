@@ -16,6 +16,7 @@ def sensitive_key(key):
 
 class Redactor:
     def __init__(self):
+        self._groups = None
         self.values = set()
         self.signatures = deque(maxlen=2048)
         self.lock = threading.RLock()
@@ -23,20 +24,25 @@ class Redactor:
     def register(self, *values):
         with self.lock:
             self.values.update(v for v in values if v)
+            self._groups = None
 
     def signature(self, value):
         with self.lock:
             self.signatures.append(value)
+            self._groups = None
 
     def clean(self, value):
         # Snapshot once per document, not once for every scalar. At steady state
         # the signature ring contains 2048 entries; sorting it for every symbol,
         # amount and history hash dominated account publication CPU.
         with self.lock:
-            ordered = sorted(self.values | set(self.signatures), key=len, reverse=True)
-        groups = {}
-        for index, token in enumerate(ordered):
-            groups.setdefault(len(token), {})[token] = index
+            groups = self._groups
+            if groups is None:
+                ordered = sorted(self.values | set(self.signatures), key=len, reverse=True)
+                groups = {}
+                for index, token in enumerate(ordered):
+                    groups.setdefault(len(token), {})[token] = index
+                self._groups = groups
         return self._clean(value, groups)
 
     def _clean(self, value, groups):

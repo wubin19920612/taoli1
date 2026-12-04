@@ -118,6 +118,50 @@ def _levels(rows, *, bids):
     return levels
 
 
+def _reserved_edge(m, price, hedge, fees, maker_rate, funding, baseline, values, now):
+    h = 1 - m
+    fees = tuple(map(dec, fees))
+    minimum = dec(values['min_excess_bps'])
+    target = dec(values.get('min_target_net_bps', 5))
+    frac = _convergence_fraction(values.get('convergence_fraction', .5))
+    buy, sell = (hedge, price) if m else (price, hedge)
+    fee = ((price * maker_rate + hedge * fees[h] + buy * fees[0] + sell * fees[1]) * 10000 / buy)
+    carry = _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1),
+                                 [dict(notional=buy), dict(notional=sell)])
+    cost = fee + carry
+    excess = (sell / buy - 1) * 10000 - baseline
+    required = max(minimum + cost, (target + cost) / frac)
+    return fee, carry, excess, required
+
+
+def release_edge(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now):
+    m, h = reservation['maker_leg'], reservation['hedge_leg']
+    price, hedge = dec(reservation['maker_price']), dec(reservation['hedge_limit_price'])
+    leg = order['leg']
+    quantity = dec(order['quantity']) * instruments[leg].multiplier
+    posting = order['role'] == 'maker_open'
+    if (leg != (m if posting else h) or dec(order['price']) / instruments[leg].multiplier != (price if posting else hedge)
+            or not 0 < quantity <= dec(reservation['quantity']) or posting and quantity != dec(reservation['quantity'])):
+        raise ValueError('maker_reservation_changed')
+    require_reserved_book(reservation, books[h], quantity, now, limits.book_age_seconds)
+    if posting:
+        if (price <= dec(books[m].bids[0][0]) if m else price >= dec(books[m].asks[0][0])):
+            raise ValueError('maker_would_cross')
+        levels = _levels(books[h].bids if h else books[h].asks, bids=bool(h))
+        depth = sum(p * q for p, q in levels if (p >= hedge if h else p <= hedge))
+        if depth < dec(values.get('maker_min_hedge_depth_mult', 3)) * quantity * levels[0][0]:
+            raise ValueError('maker_adverse_book')
+    if (any(not 0 <= dec(f) < dec('.02') for f in fees) or not 0 <= maker_rate < dec('.02')
+            or any(not row['history_ok'] or not 0 <= now-row['captured_at'] <= 300 or row['next']-now < 1800
+                   or max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding)):
+        raise ValueError('open_gate_changed')
+    limits.funding(funding)
+    _, _, excess, required = _reserved_edge(m, price, hedge, fees, maker_rate, funding, baseline, values, now)
+    if excess < required:
+        raise ValueError('review_rejected')
+    return excess
+
+
 def _candidate(m, instruments, common, books, fees, maker_rate, funding, baseline,
                values, available, leg_cap, interests, now, gaps):
     h = 1 - m
@@ -146,14 +190,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                  ceil_tick(deepest * (1 + buffer / 10000), common[h].tick))
         if hedge <= 0:
             raise ValueError('invalid_price')
-        buy, sell = (hedge, price) if m else (price, hedge)
-        # 各项均除以相同数量，避免数量舍入改变单位成本。
-        fee = ((price * maker_rate + hedge * fees[h] + buy * fees[0] + sell * fees[1]) * 10000 / buy)
-        carry = _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1),
-                                     [dict(notional=buy), dict(notional=sell)])
-        cost = fee + carry
-        excess = (sell / buy - 1) * 10000 - baseline
-        required = max(minimum + cost, (target + cost) / frac)
+        fee, carry, excess, required = _reserved_edge(m, price, hedge, fees, maker_rate, funding, baseline, values, now)
         rho = 1 + (baseline + required) / 10000
         bound = ceil_tick(hedge * rho, common[m].tick) if m else floor_tick(hedge / rho, common[m].tick)
         return hedge, fee, carry, excess, required - excess, bound
@@ -304,6 +341,12 @@ def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, m
     except (IndexError, KeyError, TypeError, ValueError):
         return False, 'maker_adverse_book'
     return True, None
+
+
+def require_reserved_book(reservation, book, quantity, now, age):
+    ok, reason = check_resting_hedge_book(reservation, book, quantity, now, age)
+    if not ok:
+        raise ValueError(reason)
 
 
 def _terminal_entries(store, pair, intent, reservation):
