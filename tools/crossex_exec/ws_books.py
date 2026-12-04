@@ -259,6 +259,7 @@ class _Feed:
         self.pong_backlog = False
         self.ping_send_due = None
         self.more = True
+        self._ack_pending = True
         self.topics = {str(_topic(self.ex, raw)): raw for raw in shard.slots
                        if self.ex not in ("okx", "bitget")}
 
@@ -284,6 +285,7 @@ class _Feed:
                     raise ws_wire.ProtocolError("ack_backlog")
                 self.ids[str(rid)] = op, tuple((raw, self.states[raw].epoch) for raw in batch)
             if op == "subscribe" or self.ex in ID_BARRIER_EXCHANGES:
+                self._ack_pending = True
                 for raw in batch:
                     state = self.states[raw]
                     state.request = rid
@@ -306,9 +308,11 @@ class _Feed:
                     unsub.append(raw)
                     if self.ex in ID_BARRIER_EXCHANGES:
                         self.states[raw] = _State(slot.epoch, slot.inst, unsub_pending=True)
+                        self._ack_pending = True
                         continue
                 if slot.enabled:
                     self.states[raw] = _State(slot.epoch, slot.inst)
+                    self._ack_pending = True
                     sub.append(raw)
                 else:
                     self.states.pop(raw, None)
@@ -347,6 +351,7 @@ class _Feed:
                     # Configuration may have changed again while this barrier was pending.
                     if slot.enabled:
                         self.states[raw] = _State(slot.epoch, slot.inst)
+                        self._ack_pending = True
                         subscribe.append(raw)
                     else:
                         del self.states[raw]
@@ -493,9 +498,16 @@ class _Feed:
         self.wire.check_send_timeout(now)
         idle = self.ping_send_due is None and self.ping_due is None and now - self.last_rx > 25
         if (idle or (self.ping_send_due is not None and now > self.ping_send_due)
-                or (self.ping_due is not None and now > self.ping_due and not self.pong_backlog)
-                or any(not s.ack and now > s.ack_deadline for s in self.states.values())):
+                or (self.ping_due is not None and now > self.ping_due and not self.pong_backlog)):
             raise TimeoutError("heartbeat_or_ack_timeout")
+        if self._ack_pending:
+            pending = False
+            for s in self.states.values():
+                if not s.ack:
+                    pending = True
+                    if now > s.ack_deadline:
+                        raise TimeoutError("heartbeat_or_ack_timeout")
+            self._ack_pending = pending
         base = self.last_rx if self.ex in ("okx", "binance") else self.last_ping
         if self.ping_send_due is not None or self.ping_due is not None or now - base < 20:
             return
@@ -838,13 +850,14 @@ class WsBooks:
         jobs, results = queue.Queue(), queue.SimpleQueue()
         dialer = threading.Thread(target=self._dial, args=(jobs, results), name="exec-ws-dial", daemon=True)
         dialer.start()
-        feeds, closing = set(), {}
+        feeds, closing, sel_events = set(), {}, {}
         selector = selectors.DefaultSelector()
         selector.register(reader, READ)
 
         def drop(feed):
             self._detach(feed)
             feeds.remove(feed)
+            sel_events.pop(feed, None)
             wire = feed.wire
             selector.unregister(wire.sock)
             if wire.closing and not wire.closed and wire.out_size and not self._stop.is_set():
@@ -874,7 +887,9 @@ class WsBooks:
                         else:
                             shard.warming = feed
                     feeds.add(feed)
-                    selector.register(wire.sock, wire.events, feed)
+                    ev = wire.events
+                    sel_events[feed] = ev
+                    selector.register(wire.sock, ev, feed)
                     dirty.add(shard)
                 for shard in self._shards:
                     active = shard.active
@@ -916,7 +931,10 @@ class WsBooks:
                             feed.sync()
                         feed.service(events.get(feed, 0))
                         feed.heartbeat(time.monotonic())
-                        selector.modify(feed.wire.sock, feed.wire.events, feed)
+                        ev = feed.wire.events
+                        if ev != sel_events.get(feed):
+                            selector.modify(feed.wire.sock, ev, feed)
+                            sel_events[feed] = ev
                     except FEED_ERRORS:
                         drop(feed)
                         self._backoff(feed.shard)

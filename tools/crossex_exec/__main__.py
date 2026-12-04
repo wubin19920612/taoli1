@@ -389,11 +389,13 @@ class Phase3Coordinator:
         pending_rows=deque()
         mono = getattr(time, 'monotonic', time.time)
         seq = next_tick = 0
+        more = shadow_due = False
         while not stopped() and store.meta('state')!='HALTED':
             try:
                 self.urgent()
                 self.refresh()
                 tick_due = mono() >= next_tick
+                shadow_due |= tick_due
                 if tick_due:
                     engine.tick()
                     self.urgent()
@@ -404,10 +406,12 @@ class Phase3Coordinator:
                 now=time.time()
                 watched=tick_due and not maker_busy and engine.step_watch()
                 more = self.dispatch()
-                if not maker_busy and not watched and self.ws:
+                if (not more or shadow_due) and not maker_busy and not watched and self.ws:
                     consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001)
-                elif not maker_busy and not watched:
+                    shadow_due = False
+                elif not maker_busy and not watched and not self.ws:
                     consume_triggers(engine,store,poller,pending_rows)
+                    shadow_due = False
                 if now-last_status>=300:
                     emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
                          phase3=self.metrics(),
