@@ -90,6 +90,7 @@ class FundingArbitrageCandidate(BaseModel):
     primary_opportunity_type: FundingOpportunityType = "PURE_FUNDING_SPREAD"
     opportunity_types: list[FundingOpportunityType] = Field(default_factory=list)
     opportunity_reasons: list[str] = Field(default_factory=list)
+    signal_tags: list[str] = Field(default_factory=list)
     volume_24h_usdt: float | None = None
     depth_usdt: float | None = None
     uses_gate: bool = False

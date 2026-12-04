@@ -1697,6 +1697,7 @@ export interface FundingArbitrageSettings {
 }
 
 export interface FundingArbitrageCandidate {
+  signal_tags?: string[];
   id: string;
   symbol: string;
   type: "SF" | "FF";

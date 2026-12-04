@@ -13,6 +13,10 @@ from app.models.funding_arbitrage import (
     FundingSource,
 )
 from app.models.market import MarketSnapshot, MarketType
+from app.services.binance_tradfi_schedule import (
+    BinanceTradingScheduleSnapshot,
+    resolve_binance_tradfi_regime,
+)
 from app.services.funding_formula_families import exchange_formula_family
 from app.services.pair_validation import same_asset_eligible, validate_pair
 
@@ -21,6 +25,7 @@ GATE_EXCHANGE = "gate"
 DEFAULT_OPEN_COST_PCT = 0.02
 DEFAULT_CLOSE_COST_PCT = 0.02
 POOR_REWARD_RISK_LABEL = "POOR_REWARD_RISK"
+OFFHOURS_HALF_PREMIUM_TAG = "OFFHOURS_HALF_PREMIUM"
 
 
 def _candidate_id(kind: str, symbol: str, long_leg: MarketSnapshot, short_leg: MarketSnapshot) -> str:
@@ -322,6 +327,7 @@ def _build_candidate(
     short_leg: MarketSnapshot,
     settings: FundingArbitrageSettings,
     now: datetime,
+    trading_schedule: BinanceTradingScheduleSnapshot | None,
 ) -> FundingArbitrageCandidate:
     long_next, long_source = _side_next_funding_pct(long_leg)
     short_next, short_source = _side_next_funding_pct(short_leg)
@@ -454,6 +460,13 @@ def _build_candidate(
         decision = "EXIT_SOON"
         reasons.append("expected next-cycle PnL is deteriorating")
 
+    signal_tags: list[str] = []
+    if trading_schedule is not None and any(
+        resolve_binance_tradfi_regime(leg, trading_schedule, now).is_offhours_half_premium
+        for leg in (long_leg, short_leg)
+    ):
+        signal_tags.append(OFFHOURS_HALF_PREMIUM_TAG)
+
     return FundingArbitrageCandidate(
         id=_candidate_id(kind, symbol, long_leg, short_leg),
         symbol=symbol,
@@ -498,6 +511,7 @@ def _build_candidate(
         primary_opportunity_type=primary_type,  # type: ignore[arg-type]
         opportunity_types=opportunity_types,  # type: ignore[arg-type]
         opportunity_reasons=opportunity_reasons,
+        signal_tags=signal_tags,
         volume_24h_usdt=volume,
         depth_usdt=depth,
         uses_gate=_uses_gate(long_leg, short_leg),
@@ -518,6 +532,7 @@ def _build_candidates_for_symbol(
     markets: list[MarketSnapshot],
     settings: FundingArbitrageSettings,
     now: datetime,
+    trading_schedule: BinanceTradingScheduleSnapshot | None,
 ) -> list[FundingArbitrageCandidate]:
     candidates: list[FundingArbitrageCandidate] = []
     spots = [item for item in markets if item.market_type == MarketType.SPOT]
@@ -529,7 +544,7 @@ def _build_candidates_for_symbol(
                 continue
             if (spot.identity_enforced or future.identity_enforced) and not validate_pair(spot, future, now=now).capabilities.same_asset_opportunity:
                 continue
-            candidates.append(_build_candidate("SF", symbol, spot, future, settings, now))
+            candidates.append(_build_candidate("SF", symbol, spot, future, settings, now, trading_schedule))
 
     for first, second in combinations(futures, 2):
         if not same_asset_eligible(first, second):
@@ -548,7 +563,7 @@ def _build_candidates_for_symbol(
             long_leg, short_leg = second, first
         else:
             long_leg, short_leg = first, second
-        candidates.append(_build_candidate("FF", symbol, long_leg, short_leg, settings, now))
+        candidates.append(_build_candidate("FF", symbol, long_leg, short_leg, settings, now, trading_schedule))
 
     return candidates
 
@@ -557,6 +572,7 @@ def build_funding_arbitrage_preview(
     markets: list[MarketSnapshot],
     settings: FundingArbitrageSettings | None = None,
     now: datetime | None = None,
+    trading_schedule: BinanceTradingScheduleSnapshot | None = None,
 ) -> FundingArbitragePreview:
     resolved_settings = settings or FundingArbitrageSettings()
     current = now or datetime.now(UTC)
@@ -567,7 +583,9 @@ def build_funding_arbitrage_preview(
     candidates: list[FundingArbitrageCandidate] = []
     total_pairs = 0
     for symbol, symbol_markets in by_symbol.items():
-        symbol_candidates = _build_candidates_for_symbol(symbol, symbol_markets, resolved_settings, current)
+        symbol_candidates = _build_candidates_for_symbol(
+            symbol, symbol_markets, resolved_settings, current, trading_schedule
+        )
         total_pairs += len(symbol_candidates)
         candidates.extend(symbol_candidates)
 

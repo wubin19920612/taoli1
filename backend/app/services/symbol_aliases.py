@@ -23,6 +23,22 @@ from app.runtime.cooperative import YieldBudget
 KNOWN_SYMBOL_ALIASES: tuple[SymbolAlias, ...] = (
     SymbolAlias(
         exchange="hyperliquid",
+        dex="xyz",
+        symbol="SKHX",
+        canonical_symbol="SKHYNIX",
+        market_type=MarketType.FUTURE,
+        price_multiplier=1,
+    ),
+    SymbolAlias(
+        exchange="hyperliquid",
+        dex="xyz",
+        symbol="SMSN",
+        canonical_symbol="SAMSUNG",
+        market_type=MarketType.FUTURE,
+        price_multiplier=1,
+    ),
+    SymbolAlias(
+        exchange="hyperliquid",
         dex="io",
         symbol="ANTH",
         canonical_symbol="ANTHROPIC",
@@ -126,8 +142,13 @@ class SymbolAliasResolver:
         market_type = market.market_type.value
         symbol = market.symbol.upper()
         dex = None
-        if exchange == "hyperliquid" and ":" in market.raw_symbol:
-            dex = market.raw_symbol.split(":", 1)[0].strip().lower() or None
+        if exchange == "hyperliquid":
+            if ":" in market.raw_symbol:
+                dex = market.raw_symbol.split(":", 1)[0].strip().lower() or None
+            elif isinstance(market.dex, str) and market.dex.strip():
+                dex = market.dex.strip().lower()
+            elif market.market_type == MarketType.FUTURE:
+                dex = HYPERLIQUID_MAIN_DEX
         return self._direct_alias(
             exchange=exchange,
             symbol=symbol,

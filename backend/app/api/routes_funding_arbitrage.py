@@ -49,4 +49,8 @@ async def get_funding_arbitrage_preview(request: Request) -> FundingArbitragePre
         request.app.state.snapshot_store.get_markets(),
         risk_settings,
     )
+    schedule_cache = getattr(request.app.state, "binance_trading_schedule_cache", None)
+    trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
+    if trading_schedule is not None:
+        return build_funding_arbitrage_preview(markets, settings, trading_schedule=trading_schedule)
     return build_funding_arbitrage_preview(markets, settings)

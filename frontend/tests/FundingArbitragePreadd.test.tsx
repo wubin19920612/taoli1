@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,8 +16,11 @@ const preaddSettings = {
   stale_after_seconds: 30
 };
 
-describe("Astro preadd controls", () => {
+describe("FundingArbitragePage", () => {
+  let candidates: Record<string, unknown>[];
+
   beforeEach(() => {
+    candidates = [];
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/astro/preadd/exchanges")) {
@@ -60,13 +63,34 @@ describe("Astro preadd controls", () => {
         return Response.json({ enabled: false });
       }
       if (url.includes("/funding-arbitrage/preview")) {
-        return Response.json({ candidates: [], total_pairs_evaluated: 0, displayed_candidates: 0 });
+        return Response.json({ candidates, total_pairs_evaluated: candidates.length, displayed_candidates: candidates.length });
       }
       return Response.json({});
     }));
   });
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it("shows the off-hours badge only in a tagged symbol cell", async () => {
+    const candidate = {
+      type: "FF", decision: "HOLD", primary_opportunity_type: "PURE_FUNDING_SPREAD",
+      long_exchange: "hyperliquid", short_exchange: "binance",
+      long_market_type: "future", short_market_type: "future",
+      expected_cycle_pnl_pct: 0.02, adl_risk_level: "LOW", adl_risk_score: 5
+    };
+    candidates = [
+      { ...candidate, id: "tagged", symbol: "SKHYNIXUSDT", signal_tags: ["OFFHOURS_HALF_PREMIUM"] },
+      { ...candidate, id: "empty", symbol: "ETHUSDT", signal_tags: [] },
+      { ...candidate, id: "omitted", symbol: "BTCUSDT" }
+    ];
+    render(<FundingArbitragePage />);
+    const badge = "休市 Premium ×0.5";
+    const tagged = await screen.findByText("SKHYNIXUSDT");
+    expect(within(tagged.closest("td")!).getByText(badge)).toBeTruthy();
+    for (const symbol of ["ETHUSDT", "BTCUSDT"]) {
+      expect(within(screen.getByText(symbol).closest("td")!).queryByText(badge)).toBeNull();
+    }
+  });
 
   it("saves thresholds and only submits after explicit confirmation", async () => {
     const user = userEvent.setup();

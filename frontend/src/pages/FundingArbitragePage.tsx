@@ -285,6 +285,7 @@ function buildColumns(
           <Typography.Text strong>{value}</Typography.Text>
           <Tag>{row.type}</Tag>
           <Tag color="purple">{opportunityTypeText[row.primary_opportunity_type]}</Tag>
+          {row.signal_tags?.includes("OFFHOURS_HALF_PREMIUM") && <Tag color="blue">休市 Premium ×0.5</Tag>}
           {row.uses_gate ? <Tag color="geekblue">Gate</Tag> : null}
           {row.uses_hyperliquid ? <Tag color="cyan">Hyper</Tag> : null}
         </Space>

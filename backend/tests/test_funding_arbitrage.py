@@ -1,7 +1,10 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
+from app.services.binance_tradfi_schedule import BinanceTradingScheduleSnapshot, TradfiSessionInterval
 from app.services.funding_arbitrage import build_funding_arbitrage_preview
 
 
@@ -42,6 +45,33 @@ def market(
         timestamp=datetime(2026, 5, 26, 8, 0, tzinfo=UTC),
         raw_symbol="BTCUSDT",
     )
+
+
+@pytest.mark.parametrize(("session", "age_seconds", "underlying", "binance_rate", "expected_tags"), [
+    ("NO_TRADING", 0, "KR_EQUITY", -0.3, ["OFFHOURS_HALF_PREMIUM"]),  # Binance long
+    ("NO_TRADING", 0, "KR_EQUITY", 0.3, ["OFFHOURS_HALF_PREMIUM"]),   # Binance short
+    ("REGULAR", 0, "KR_EQUITY", 0.3, []),
+    ("OVERNIGHT", 0, "KR_EQUITY", 0.3, []),
+    ("NO_TRADING", 3601, "KR_EQUITY", 0.3, []),
+    ("NO_TRADING", 0, None, 0.3, []),
+])
+def test_offhours_signal_only_changes_signal_tags(session, age_seconds, underlying, binance_rate, expected_tags):
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    schedule = BinanceTradingScheduleSnapshot(
+        fetched_at_utc=now - timedelta(seconds=age_seconds),
+        update_time_utc=None,
+        schedules_by_market={"KR_EQUITY": (TradfiSessionInterval(now, now + timedelta(hours=1), session),)},
+    )
+    markets = [
+        market("binance", MarketType.FUTURE, bid=100, ask=100.1, funding_next_rate_pct=binance_rate,
+               next_time=now + timedelta(minutes=30)).model_copy(update={"tradfi_underlying_type": underlying}),
+        market("okx", MarketType.FUTURE, bid=100, ask=100.1, funding_next_rate_pct=0.1),
+    ]
+    [baseline] = build_funding_arbitrage_preview(markets, now=now, trading_schedule=None).candidates
+    [candidate] = build_funding_arbitrage_preview(markets, now=now, trading_schedule=schedule).candidates
+    assert baseline.signal_tags == []
+    assert candidate.signal_tags == expected_tags
+    assert candidate.model_dump(exclude={"signal_tags"}) == baseline.model_dump(exclude={"signal_tags"})
 
 
 def test_sf_positive_funding_can_enter_when_basis_and_adl_are_low() -> None:

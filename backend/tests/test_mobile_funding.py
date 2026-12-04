@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from test_binance_tradfi_schedule import T, payload, session
 from test_funding_arbitrage import market
 from test_mobile_api import mobile_app  # noqa: F401 - shared production-auth fixture
 from test_mobile_pins import login
@@ -24,6 +25,7 @@ from app.db.auth import session_hash
 from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.market import MarketType
 from app.models.settings import RiskSettings
+from app.services import binance_tradfi_schedule
 from app.services.funding_arbitrage import build_funding_arbitrage_preview
 
 MOBILE_BASE = "/api/mobile/funding-arbitrage"
@@ -150,6 +152,37 @@ async def test_mobile_funding_matches_web_preview_and_filters(phone, web_client)
             ],
         }
         clock.now += 3
+
+
+async def test_offhours_signal_is_web_only_and_preserves_mobile_contract(phone, web_client, monkeypatch):
+    app, client, _, _ = phone
+    monkeypatch.setattr(binance_tradfi_schedule, "utc_now", lambda: T)
+    monkeypatch.setattr(routes_mobile_funding, "utc_now", lambda: T)
+    monkeypatch.setattr(
+        routes_funding_arbitrage, "build_funding_arbitrage_preview",
+        partial(build_funding_arbitrage_preview, now=T),
+    )
+    cache = binance_tradfi_schedule.BinanceTradingScheduleCache()
+    await cache.ensure_fresh(AsyncMock(return_value=payload(session(-60, 60, "NO_TRADING"))))
+    app.state.binance_trading_schedule_cache = cache
+    spot, future = markets_for("SKHYNIX")
+    app.state.snapshot_store.set_markets([
+        spot.model_copy(update={"exchange": "bitget"}),
+        future.model_copy(update={
+            "exchange": "binance", "raw_symbol": "SKHYNIXUSDT", "tradfi_underlying_type": "KR_EQUITY",
+            "funding_next_time": T + timedelta(minutes=30),
+        }),
+    ])
+
+    web = await web_client.get(f"{WEB_BASE}/preview")
+    mobile = await client.get(PREVIEW)
+    assert web.status_code == mobile.status_code == 200
+    [web_row] = web.json()["candidates"]
+    [mobile_row] = mobile.json()["candidates"]
+    assert web_row["signal_tags"] == ["OFFHOURS_HALF_PREMIUM"]
+    assert "signal_tags" not in mobile_row
+    assert len(mobile_row) == 38
+    assert mobile_row == fields(web_row, CANDIDATE_FIELDS)
 
 
 async def test_mobile_funding_default_and_maximum_limit(phone, web_client):
