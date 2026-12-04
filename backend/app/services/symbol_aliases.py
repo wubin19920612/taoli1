@@ -143,10 +143,18 @@ class SymbolAliasResolver:
         symbol = market.symbol.upper()
         dex = None
         if exchange == "hyperliquid":
+            explicit_dex = (
+                market.dex.strip().lower()
+                if isinstance(market.dex, str) and market.dex.strip()
+                else None
+            )
             if ":" in market.raw_symbol:
-                dex = market.raw_symbol.split(":", 1)[0].strip().lower() or None
-            elif isinstance(market.dex, str) and market.dex.strip():
-                dex = market.dex.strip().lower()
+                raw_dex = market.raw_symbol.split(":", 1)[0].strip().lower() or None
+                if explicit_dex is not None and raw_dex is not None and explicit_dex != raw_dex:
+                    return None
+                dex = raw_dex
+            elif explicit_dex is not None:
+                dex = explicit_dex
             elif market.market_type == MarketType.FUTURE:
                 dex = HYPERLIQUID_MAIN_DEX
         return self._direct_alias(

@@ -424,3 +424,15 @@ def test_alias_enables_cross_exchange_opportunity_with_raw_leg_symbols() -> None
     assert opportunities[0].buy_raw_symbol == "EDGEX_USDT"
     assert opportunities[0].sell_exchange == "binance"
     assert opportunities[0].sell_raw_symbol == "EDGEUSDT"
+
+
+def test_hyperliquid_alias_rejects_conflicting_raw_symbol_and_dex() -> None:
+    conflicting = snapshot(
+        "hyperliquid",
+        "SKHXUSDT",
+        MarketType.FUTURE,
+        raw_symbol="xyz:SKHX",
+    ).model_copy(update={"dex": "main"})
+    [result] = apply_symbol_aliases([conflicting], [])
+    assert result.symbol == "SKHXUSDT"
+    assert result.symbol_alias_original_symbol is None

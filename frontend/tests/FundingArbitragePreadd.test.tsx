@@ -80,14 +80,14 @@ describe("FundingArbitragePage", () => {
     };
     candidates = [
       { ...candidate, id: "tagged", symbol: "SKHYNIXUSDT", signal_tags: ["OFFHOURS_HALF_PREMIUM"] },
-      { ...candidate, id: "empty", symbol: "ETHUSDT", signal_tags: [] },
+      { ...candidate, id: "empty", symbol: "SAMSUNGUSDT", signal_tags: [] },
       { ...candidate, id: "omitted", symbol: "BTCUSDT" }
     ];
     render(<FundingArbitragePage />);
     const badge = "休市 Premium ×0.5";
     const tagged = await screen.findByText("SKHYNIXUSDT");
     expect(within(tagged.closest("td")!).getByText(badge)).toBeTruthy();
-    for (const symbol of ["ETHUSDT", "BTCUSDT"]) {
+    for (const symbol of ["SAMSUNGUSDT", "BTCUSDT"]) {
       expect(within(screen.getByText(symbol).closest("td")!).queryByText(badge)).toBeNull();
     }
   });
