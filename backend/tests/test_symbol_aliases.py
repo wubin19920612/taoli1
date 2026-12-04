@@ -282,7 +282,7 @@ def test_xyz_korean_stock_aliases(ticker, canonical):
 
 @pytest.mark.parametrize(("exchange", "raw", "dex", "market_type"), [
     ("hyperliquid", "SKHX", "main", MarketType.FUTURE),
-    ("hyperliquid", "SKHX", None, MarketType.FUTURE),
+    ("hyperliquid", "SMSN", "main", MarketType.FUTURE),
     ("hyperliquid", "flx:SKHX", "flx", MarketType.FUTURE),
     ("hyperliquid", "xyz:SKHY", "xyz", MarketType.FUTURE),
     ("hyperliquid", "xyz:SKHX", "xyz", MarketType.SPOT),
@@ -294,8 +294,6 @@ def test_xyz_korean_stock_aliases_do_not_cross_markets(exchange, raw, dex, marke
     ticker = raw.split(":")[-1]
     market = snapshot(exchange, ticker + "USDT", market_type, raw).model_copy(update={"dex": dex})
     assert apply_symbol_aliases([market], []) == [market]
-    if exchange == "hyperliquid" and dex is None:
-        return  # Only snapshots imply main. A query without a DEX still infers xyz.
     resolved = resolve_symbol_alias([], exchange=exchange, symbol=raw, market_type=market_type, dex=dex)
     assert (resolved.raw_symbol, resolved.canonical_symbol, resolved.dex) == (market.symbol, market.symbol, dex)
 

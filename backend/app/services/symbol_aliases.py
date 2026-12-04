@@ -155,8 +155,6 @@ class SymbolAliasResolver:
                 dex = raw_dex
             elif explicit_dex is not None:
                 dex = explicit_dex
-            elif market.market_type == MarketType.FUTURE:
-                dex = HYPERLIQUID_MAIN_DEX
         return self._direct_alias(
             exchange=exchange,
             symbol=symbol,
