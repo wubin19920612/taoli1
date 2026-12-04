@@ -78,6 +78,7 @@ from app.exchanges.gate import GateAdapter
 from app.services.gate_bbo_runtime import GateBboRuntime
 from app.services.astro_card_attempts import AstroCardAttemptRepository
 from app.db.ah_close_anchor_repo import AhCloseAnchorRepository
+from app.db.bn_offhours_funding_repo import BnOffhoursFundingRepository
 from app.db.market_identity_repository import MarketIdentityRepository
 from app.services.market_validation_review import AlertFilterChanged, MarketValidationService
 from app.services.market_identity_catalog import OfficialMarketIdentityCatalog
@@ -156,6 +157,8 @@ from app.services.pair_spread_query import PAIR_SPREAD_TIMEOUT, PairSpreadQueryS
 from app.services.phone_price_alerts import PhonePriceAlertEngine, build_phone_price_alert_message
 from app.services.premium_index_query import PremiumIndexQueryService
 from app.services.ah_close_anchor import AhCloseAnchorMonitor
+from app.services.binance_tradfi_schedule import BinanceTradingScheduleCache
+from app.services.bn_offhours_funding import BnOffhoursFundingMonitor
 from app.services.market_sessions import parse_date_csv
 from app.services.multi_exchange_premium import MultiExchangePremiumMonitor
 from app.services.risk_labels import effective_open_edge_pct, known_volume_24h_usdt
@@ -1198,6 +1201,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
+        bn_offhours_db = None
         query_http_client = httpx.AsyncClient(
             timeout=PAIR_SPREAD_TIMEOUT,
             headers=DEFAULT_HEADERS,
@@ -1334,19 +1338,23 @@ def create_app(
         await _restore_alert_delivery_state(app)
         app.state.hyperliquid_trade_status_watch_repo = HyperliquidTradeStatusWatchRepository(db)
         app.state.trade_availability_watch_repo = TradeAvailabilityWatchRepository(db)
-        shared_exchange_adapters = (
+        exchange_adapters = (
             default_exchange_adapters()
-            if (app.state.trade_availability_service is None or start_collector)
+            if (
+                app.state.trade_availability_service is None
+                or start_collector
+                or (start_background_workers and app_settings.bn_offhours_funding_enabled)
+            )
             else []
         )
         if start_collector:
-            for adapter in shared_exchange_adapters:
+            for adapter in exchange_adapters:
                 if isinstance(adapter, GateAdapter):
                     adapter.bbo_runtime = app.state.gate_bbo_runtime
                     adapter.batch_quotes_executable = app_settings.gate_batch_quotes_executable
             if start_background_workers and app_settings.hl_bbo_enabled:
                 hyperliquid_adapter = next(
-                    (adapter for adapter in shared_exchange_adapters if isinstance(adapter, HyperliquidAdapter)),
+                    (adapter for adapter in exchange_adapters if isinstance(adapter, HyperliquidAdapter)),
                     None,
                 )
                 if hyperliquid_adapter is not None:
@@ -1359,7 +1367,7 @@ def create_app(
         if app.state.trade_availability_service is None:
             app.state.trade_availability_service = TradeAvailabilityService(
                 store,
-                shared_exchange_adapters,
+                exchange_adapters,
                 app.state.hyperliquid_trade_status_service,
             )
         app.state.settings_repo = SettingsRepository(db)
@@ -1447,6 +1455,59 @@ def create_app(
                 "loop-stall-watchdog", loop_stall_watchdog.run, restart=False, critical=False,
             )
         if start_background_workers:
+            binance_adapter = next((a for a in exchange_adapters if a.name == "binance"), None)
+            schedule_fetcher = getattr(binance_adapter, "fetch_trading_schedule", None)
+            if schedule_fetcher is not None and (
+                start_collector or app_settings.bn_offhours_funding_enabled
+            ):
+                async def refresh_trading_schedule():
+                    while not stop_event.is_set():
+                        ok = False
+                        try:
+                            snapshot = await app.state.binance_trading_schedule_cache.ensure_fresh(schedule_fetcher)
+                            ok = snapshot is not None
+                            if not ok:
+                                logger.warning("No usable Binance TradFi trading schedule")
+                        except Exception:
+                            logger.warning("Failed to refresh Binance TradFi trading schedule", exc_info=True)
+                        beat("bn-tradfi-schedule", ok)
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=1800.0)
+                        except TimeoutError:
+                            pass
+
+                _start_background_task(supervisor, refresh_trading_schedule, name="bn-tradfi-schedule")
+            if app_settings.bn_offhours_funding_enabled:
+                try:
+                    bn_offhours_db = await connect_database(business_path, cache_size_kib=512, uri=in_memory)
+                    app.state.bn_offhours_funding_monitor = BnOffhoursFundingMonitor(
+                        BnOffhoursFundingRepository(bn_offhours_db),
+                        store,
+                        {adapter.name: adapter for adapter in exchange_adapters},
+                        app.state.binance_trading_schedule_cache,
+                        config=app_settings.bn_offhours_funding_config,
+                        notifier=app.state.feishu_notifier,
+                        settings_repo=app.state.settings_repo,
+                        notify_enabled=app_settings.bn_offhours_funding_notify_enabled,
+                        feishu_live_send_enabled=app_settings.feishu_live_send_enabled,
+                        schedule_fetcher=schedule_fetcher,
+                    )
+                    _start_background_task(
+                        supervisor, lambda: app.state.bn_offhours_funding_monitor.run(stop_event),
+                        name="bn-offhours-funding",
+                    )
+                except Exception:
+                    logger.exception("Failed to initialize bn-offhours-funding monitor; continuing without it")
+                    app.state.bn_offhours_funding_monitor = None
+                    if bn_offhours_db is not None and bn_offhours_db is not db:
+                        try:
+                            await bn_offhours_db.close()
+                        except Exception:
+                            logger.warning(
+                                "Failed to close bn-offhours-funding database after init failure",
+                                exc_info=True,
+                            )
+                    bn_offhours_db = None
             _start_background_task(supervisor, daily_alert_retention, name="mobile-alert-retention")
             eqn_news = EqnNewsMonitor(app.state.settings_repo, app.state.feishu_notifier)
             _start_background_task(supervisor, lambda: eqn_news.run(stop_event), name="eqn-news")
@@ -1481,7 +1542,6 @@ def create_app(
                 ),
                 name="market-identity-catalog",
             )
-            exchange_adapters = shared_exchange_adapters
             if start_background_workers:
                 await app.state.gate_bbo_runtime.start()
             if app.state.hyperliquid_bbo_stream is not None:
@@ -1719,7 +1779,7 @@ def create_app(
                     "feishu_notifier",
                     "fcm",
                 )
-                for adapter in shared_exchange_adapters:
+                for adapter in exchange_adapters:
                     client = getattr(adapter, "client", None)
                     if client is not None and getattr(client, "is_closed", True) is False:
                         await client.aclose()
@@ -1741,6 +1801,11 @@ def create_app(
                     await attempts_db.close()
                 if ah_anchor_db is not None and ah_anchor_db is not db:
                     await ah_anchor_db.close()
+                if bn_offhours_db is not None and bn_offhours_db is not db:
+                    try:
+                        await bn_offhours_db.close()
+                    except Exception:
+                        logger.warning("Failed to close bn-offhours-funding database on shutdown", exc_info=True)
                 await price_watch_db.close()
                 if mobile_db is not db:
                     await mobile_db.close()
@@ -1770,6 +1835,8 @@ def create_app(
     app.state.trade_availability_monitor = None
     app.state.trade_availability_service = None
     app.state.ah_close_anchor_monitor = None
+    app.state.binance_trading_schedule_cache = BinanceTradingScheduleCache()
+    app.state.bn_offhours_funding_monitor = None
     app.state.account_position_service = None
     app.state.account_connection_service = None
     app.state.alert_engine = AlertEngine()

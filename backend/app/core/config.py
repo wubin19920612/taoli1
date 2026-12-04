@@ -3,11 +3,14 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from dotenv import find_dotenv, load_dotenv
 
 from app.models.settings import AstroAutomationSettings, AstroCardSettings, HistorySettings
+
+if TYPE_CHECKING:
+    from app.services.bn_offhours_funding import BnOffhoursFundingConfig
 
 OPTIONAL_FEATURES = frozenset({"gate_twap"})
 
@@ -129,6 +132,19 @@ class Settings:
     ah_close_anchor_sse_extra_holidays: str = ""
     ah_close_anchor_hkex_extra_holidays: str = ""
     ah_close_anchor_hkex_extra_half_days: str = ""
+    bn_offhours_funding_enabled: bool = False
+    bn_offhours_funding_notify_enabled: bool = False
+    bn_offhours_funding_poll_seconds: float = 30.0
+    bn_offhours_funding_symbols: str = "SKHYNIX,SAMSUNG,ZHIPU,MINIMAX,ZHONGJI"
+    bn_offhours_funding_muted_symbols: str = ""
+    bn_offhours_funding_peer_exchanges: str = "okx,bybit,bitget,hyperliquid"
+    bn_offhours_funding_min_gross_edge_8h_bps: float = 20.0
+    bn_offhours_funding_min_net_edge_bps: float = 8.0
+    bn_offhours_funding_maker_hybrid_fee_rt_bps: float = 8.0
+    bn_offhours_funding_taker_fee_rt_bps: float = 18.0
+    bn_offhours_funding_max_rt_slippage_bps: float = 15.0
+    bn_offhours_funding_min_volume_24h_usdt: float = 1_000_000.0
+    bn_offhours_funding_confirm_hits: int = 2
 
     dashboard_totp_secret: str = ""
     dashboard_api_token: str = ""
@@ -209,6 +225,56 @@ class Settings:
             raise ValueError("collector_risk_settings_timeout_seconds must be finite and positive")
         if not math.isfinite(self.ah_close_anchor_poll_seconds) or self.ah_close_anchor_poll_seconds < 5.0:
             raise ValueError("ah_close_anchor_poll_seconds must be finite and >= 5.0")
+
+        poll = self.bn_offhours_funding_poll_seconds
+        if isinstance(poll, bool) or not isinstance(poll, (int, float)) or not math.isfinite(poll) or poll < 5:
+            raise ValueError("bn_offhours_funding_poll_seconds must be finite and >= 5.0")
+        for name in (
+            "bn_offhours_funding_min_gross_edge_8h_bps",
+            "bn_offhours_funding_min_net_edge_bps",
+            "bn_offhours_funding_maker_hybrid_fee_rt_bps",
+            "bn_offhours_funding_taker_fee_rt_bps",
+            "bn_offhours_funding_max_rt_slippage_bps",
+            "bn_offhours_funding_min_volume_24h_usdt",
+        ):
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, (float, int))
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError(f"{name} must be finite and nonnegative")
+        hits = self.bn_offhours_funding_confirm_hits
+        if type(hits) is not int or not 1 <= hits <= 10:
+            raise ValueError("bn_offhours_funding_confirm_hits must be an integer between 1 and 10")
+
+    @property
+    def bn_offhours_funding_config(self) -> "BnOffhoursFundingConfig":
+        from app.services.bn_offhours_funding import BnOffhoursFundingConfig
+
+        def bases(csv: str) -> tuple[str, ...]:
+            normalized = (
+                item.strip().upper().replace("/", "").removesuffix("USDT").strip()
+                for item in csv.split(",")
+            )
+            return tuple(dict.fromkeys(base for base in normalized if base))
+
+        return BnOffhoursFundingConfig(
+            symbols=bases(self.bn_offhours_funding_symbols),
+            muted_symbols=bases(self.bn_offhours_funding_muted_symbols),
+            peer_exchanges=tuple(
+                dict.fromkeys(
+                    item.strip().lower()
+                    for item in self.bn_offhours_funding_peer_exchanges.split(",")
+                    if item.strip()
+                )
+            ),
+            poll_interval_seconds=self.bn_offhours_funding_poll_seconds,
+            min_gross_edge_8h_bps=self.bn_offhours_funding_min_gross_edge_8h_bps,
+            min_net_edge_bps=self.bn_offhours_funding_min_net_edge_bps,
+            maker_hybrid_fee_rt_bps=self.bn_offhours_funding_maker_hybrid_fee_rt_bps,
+            taker_fee_rt_bps=self.bn_offhours_funding_taker_fee_rt_bps,
+            max_rt_slippage_bps=self.bn_offhours_funding_max_rt_slippage_bps,
+            min_volume_24h_usdt=self.bn_offhours_funding_min_volume_24h_usdt,
+            confirm_hits=self.bn_offhours_funding_confirm_hits,
+        )
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -425,4 +491,60 @@ def get_settings() -> Settings:
         ah_close_anchor_sse_extra_holidays=os.getenv("AH_CLOSE_ANCHOR_SSE_EXTRA_HOLIDAYS", "").strip(),
         ah_close_anchor_hkex_extra_holidays=os.getenv("AH_CLOSE_ANCHOR_HKEX_EXTRA_HOLIDAYS", "").strip(),
         ah_close_anchor_hkex_extra_half_days=os.getenv("AH_CLOSE_ANCHOR_HKEX_EXTRA_HALF_DAYS", "").strip(),
+        bn_offhours_funding_enabled=bool_env("BN_OFFHOURS_FUNDING_ENABLED", False),
+        bn_offhours_funding_notify_enabled=bool_env("BN_OFFHOURS_FUNDING_NOTIFY_ENABLED", False),
+        bn_offhours_funding_poll_seconds=float(
+            os.getenv("BN_OFFHOURS_FUNDING_POLL_SECONDS", str(Settings.bn_offhours_funding_poll_seconds))
+        ),
+        bn_offhours_funding_symbols=os.getenv(
+            "BN_OFFHOURS_FUNDING_SYMBOLS", Settings.bn_offhours_funding_symbols,
+        ),
+        bn_offhours_funding_muted_symbols=os.getenv(
+            "BN_OFFHOURS_FUNDING_MUTED_SYMBOLS", Settings.bn_offhours_funding_muted_symbols,
+        ),
+        bn_offhours_funding_peer_exchanges=os.getenv(
+            "BN_OFFHOURS_FUNDING_PEER_EXCHANGES", Settings.bn_offhours_funding_peer_exchanges,
+        ),
+        bn_offhours_funding_min_gross_edge_8h_bps=float(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_MIN_GROSS_EDGE_8H_BPS",
+                str(Settings.bn_offhours_funding_min_gross_edge_8h_bps),
+            )
+        ),
+        bn_offhours_funding_min_net_edge_bps=float(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_MIN_NET_EDGE_BPS",
+                str(Settings.bn_offhours_funding_min_net_edge_bps),
+            )
+        ),
+        bn_offhours_funding_maker_hybrid_fee_rt_bps=float(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_MAKER_HYBRID_FEE_RT_BPS",
+                str(Settings.bn_offhours_funding_maker_hybrid_fee_rt_bps),
+            )
+        ),
+        bn_offhours_funding_taker_fee_rt_bps=float(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_TAKER_FEE_RT_BPS",
+                str(Settings.bn_offhours_funding_taker_fee_rt_bps),
+            )
+        ),
+        bn_offhours_funding_max_rt_slippage_bps=float(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_MAX_RT_SLIPPAGE_BPS",
+                str(Settings.bn_offhours_funding_max_rt_slippage_bps),
+            )
+        ),
+        bn_offhours_funding_min_volume_24h_usdt=float(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_MIN_VOLUME_24H_USDT",
+                str(Settings.bn_offhours_funding_min_volume_24h_usdt),
+            )
+        ),
+        bn_offhours_funding_confirm_hits=int(
+            os.getenv(
+                "BN_OFFHOURS_FUNDING_CONFIRM_HITS",
+                str(Settings.bn_offhours_funding_confirm_hits),
+            )
+        ),
     )
