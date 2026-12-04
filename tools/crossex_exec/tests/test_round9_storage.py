@@ -178,8 +178,9 @@ def test_projection_versions_and_transaction_isolation(tmp_path):
         with store.transaction():
             update_sql(store.db, 7)
             assert_projections(store, 7)
-        assert not store._ro_cache
         assert_projections(store, 7)
+        with patch('tools.crossex_exec.storage.json.loads', side_effect=AssertionError('cache miss')):
+            assert_projections(store, 7)
 
         store.db.execute('BEGIN')
         try:
@@ -240,3 +241,30 @@ def test_external_catalog_index_handles_malformed_rules_and_fast_contains():
         for bad_rules in (None, 'not-a-list', ['not-a-dict']):
             store.set_meta('external_catalog', dict(at=200, rules=bad_rules))
             assert store.external_catalog_index() == (200, None)
+
+
+def test_unrelated_writes_keep_meta_projection_cache_warm_while_target_updates_invalidate(tmp_path):
+    db = tmp_path / 'exec.db'
+    with Store(db) as store, sqlite3.connect(str(db), isolation_level=None) as other:
+        for key, value in projection_inputs(10).items():
+            store.set_meta(key, value)
+        assert store.meta_at('mapping') == 10
+        assert store.mapping_snapshot()[0] == 10
+        assert store.external_catalog_index()[0] == 10
+        with patch('tools.crossex_exec.storage.json.loads', wraps=json.loads) as loads:
+            with store.transaction():
+                store.event('RECONCILE', {'ok': True})
+                store.set_meta('account_snapshot', {'at': 11})
+                store.set_meta('market_tickers', {'binance|future|BTCUSDT': {'mid': '1', 'volume': '1', 'at': 11}})
+            other.execute("INSERT INTO events(at, cid, kind, value) VALUES (11, NULL, 'RECONCILE', '{}')")
+            other.execute("INSERT INTO meta VALUES ('other_key', '1') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            assert store.meta_at('mapping') == 10
+            assert store.mapping_snapshot()[0] == 10
+            assert store.external_catalog_index()[0] == 10
+            assert loads.call_count == 0
+        other.execute("UPDATE meta SET value=? WHERE key='mapping'", (json.dumps(projection_inputs(20)['mapping']),))
+        assert store.meta_at('mapping') == 20
+        assert store.mapping_snapshot()[0] == 20
+        other.execute("DELETE FROM meta WHERE key='mapping'")
+        assert store.meta_at('mapping') is None
+        assert store.mapping_snapshot() == (None, {}, {})

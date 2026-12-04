@@ -313,13 +313,33 @@ class Universe:
             self.store.event('MAPPING_CHANGED', dict(id=identity, status=status, at=self.clock(), source='admin_api'))
         return row
 
+    def _confirmed_mappings_for(self, required_keys, catalog, *, exact=False):
+        raw = self.store.meta('symbol_mappings', {}) or {}
+        decisions = None
+        matches = []
+        for row in raw.values():
+            if not row.get('available', True) or row.get('status') != 'confirmed' or row['base'] in PRE_IPO_BASES:
+                continue
+            leg_keys = {leg['market_key'] for leg in row['legs']}
+            if exact:
+                if leg_keys != required_keys:
+                    continue
+            elif not required_keys <= leg_keys:
+                continue
+            if decisions is None:
+                decisions = self._decisions()
+            if all(self._mapping_leg_allowed(key, catalog, decisions) for key in leg_keys):
+                matches.append(row)
+        return matches
+
     def resolve(self, instruments):
         instruments = list(instruments)
         if len(instruments) != 2 or instruments[0].market.exchange == instruments[1].market.exchange:
             raise ValueError('identity_mismatch')
         if instruments[0].spec.base != instruments[1].spec.base:
             keys = {i.market.key for i in instruments}
-            matches = [r for r in self.mappings() if {leg['market_key'] for leg in r['legs']} == keys and r['status'] == 'confirmed']
+            catalog = self.store.mapping_snapshot()[1] if hasattr(self.store, 'mapping_snapshot') else self.catalog()
+            matches = self._confirmed_mappings_for(keys, catalog, exact=True)
             if len(matches) != 1:
                 raise ValueError('mapping_unconfirmed')
             row = matches[0]
@@ -362,13 +382,9 @@ class Universe:
                 if anchor_inst is not None:
                     seen.add(anchor_inst.market.key)
                     candidates.append(anchor_inst)
-            for row in self.mappings():
-                if row.get('status') != 'confirmed':
-                    continue
-                leg_keys = [leg['market_key'] for leg in row['legs']]
-                if anchor.market.key not in leg_keys:
-                    continue
-                for other_key in leg_keys:
+            for row in self._confirmed_mappings_for({anchor.market.key}, catalog_map):
+                for leg in row['legs']:
+                    other_key = leg['market_key']
                     if other_key not in seen:
                         other_inst = catalog_map.get(other_key)
                         if other_inst is not None:

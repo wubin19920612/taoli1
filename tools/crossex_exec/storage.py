@@ -99,7 +99,6 @@ class Store(PublicStore):
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
         self._ro_cache = {}
-        self._ro_epoch = 0
         self.closed = False
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -108,6 +107,21 @@ class Store(PublicStore):
             PRAGMA synchronous=FULL;
             PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS meta_revision (key TEXT PRIMARY KEY, rev INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS meta_insert AFTER INSERT ON meta BEGIN
+                INSERT INTO meta_revision(key,rev) VALUES (NEW.key,1)
+                ON CONFLICT(key) DO UPDATE SET rev=rev+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS meta_delete AFTER DELETE ON meta BEGIN
+                INSERT INTO meta_revision(key,rev) VALUES (OLD.key,1)
+                ON CONFLICT(key) DO UPDATE SET rev=rev+1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS meta_update AFTER UPDATE ON meta BEGIN
+                INSERT INTO meta_revision(key,rev) VALUES (OLD.key,1)
+                ON CONFLICT(key) DO UPDATE SET rev=rev+1;
+                INSERT INTO meta_revision(key,rev) VALUES (NEW.key,1)
+                ON CONFLICT(key) DO UPDATE SET rev=rev+1;
+            END;
             CREATE TABLE IF NOT EXISTS orders (cid TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pairs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS triggers (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -157,6 +171,7 @@ class Store(PublicStore):
 
     def close(self):
         with self.lock:
+            self._ro_cache.clear()
             self.db.close()
             self.closed = True
 
@@ -165,39 +180,40 @@ class Store(PublicStore):
         with self.lock:
             # Nested journal writes participate in the outer atomic batch. The
             # RLock prevents another thread from borrowing this transaction.
-            owns_transaction = not self.db.in_transaction
-            if owns_transaction:
-                self.db.execute('BEGIN IMMEDIATE')
+            if self.db.in_transaction:
+                yield
+                return
+            self.db.execute('BEGIN IMMEDIATE')
             try:
                 yield
-                if owns_transaction:
-                    self.db.execute('COMMIT')
+                self.db.execute('COMMIT')
             except BaseException:
-                if owns_transaction and self.db.in_transaction:
+                self._ro_cache.clear()
+                if self.db.in_transaction:
                     self.db.execute('ROLLBACK')
                 raise
-            finally:
-                self._invalidate_ro_cache()
-
-    def _invalidate_ro_cache(self):
-        self._ro_epoch += 1
-        self._ro_cache.clear()
 
     def _read_projection(self, key, project):
         with self.lock:
-            version = None
             if not self.db.in_transaction:
-                dv = self.db.execute('PRAGMA data_version').fetchone()[0]
-                version = (dv, self._ro_epoch)
+                rev_row = self.db.execute('SELECT rev FROM meta_revision WHERE key=?', (key,)).fetchone()
+                version = rev_row[0] if rev_row else 0
                 cached = self._ro_cache.get((key, project))
                 if cached is not None and cached[0] == version:
                     return cached[1]
+                row = self.db.execute(
+                    'SELECT (SELECT value FROM meta WHERE key=?),'
+                    ' coalesce((SELECT rev FROM meta_revision WHERE key=?), 0)',
+                    (key, key),
+                ).fetchone()
+                raw, version = row[0], row[1]
+                obj = json.loads(raw) if raw is not None else None
+                result = project(obj if isinstance(obj, dict) else {})
+                self._ro_cache[key, project] = (version, result)
+                return result
             row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
             obj = json.loads(row[0]) if row else None
-            result = project(obj if isinstance(obj, dict) else {})
-            if version is not None:
-                self._ro_cache[key, project] = (version, result)
-            return result
+            return project(obj if isinstance(obj, dict) else {})
 
     @staticmethod
     def _at_field(obj):
@@ -222,16 +238,16 @@ class Store(PublicStore):
             return json.loads(row[0]) if row else default
 
     def set_meta(self, key, value):
-        with self.lock:
-            if key in PUBLIC_KEYS:
+        if key in PUBLIC_KEYS:
+            with self.lock:
                 if self.db.in_transaction:
-                    self.write_public(key,value)
-                else:
-                    with self.transaction():
-                        self.write_public(key,value)
-            else:
-                self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
-            self._invalidate_ro_cache()
+                    return self.write_public(key,value)
+                with self.transaction():
+                    return self.write_public(key,value)
+        with self.lock:
+            self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+            for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
+                del self._ro_cache[cache_key]
 
     def assert_startable(self):
         if self.meta('state') == 'HALTED':
