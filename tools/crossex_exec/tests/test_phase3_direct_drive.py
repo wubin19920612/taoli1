@@ -1309,3 +1309,20 @@ def test_ws_hot_review_avoids_mapping_blob_and_unchanged_baseline_write(sim):
     assert 'mapping' not in called_keys
     assert 'market_tickers' not in called_keys
     assert save_calls.call_count == 0
+
+
+def test_phase3_select_skips_unsupported_non_ascii_bases(sim):
+    engine = sim.engine
+    legs = list(sim.market.mapping.values())
+    bad_base = '\u725b\u6765'
+    for inst in legs:
+        bad_market = replace(inst.market, raw_symbol=bad_base + 'USDT')
+        bad_spec = replace(inst.spec, base=bad_base)
+        bad_inst = replace(inst, market=bad_market, spec=bad_spec, symbol=bad_base + 'USDT')
+        sim.market.mapping[bad_market.key] = bad_inst
+    coordinator = Phase3Coordinator(engine, sim.store, {}, ())
+    markets, classes = coordinator._select()
+    assert markets
+    assert all(inst.base == 'BTC' for inst in markets.values())
+    assert all(bad_base not in key for key in markets)
+    assert set(classes) == set(markets)

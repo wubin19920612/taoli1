@@ -365,7 +365,7 @@ class Store(PublicStore):
     def add_baseline_samples(self, rows, now, active=lambda: True):
         rows = iter(rows)
         while True:
-            batch = list(islice(rows, 64))
+            batch = list(islice(rows, 512))
             if not batch:
                 break
             with active_transaction(self, active) as accepted:
@@ -389,6 +389,26 @@ class Store(PublicStore):
             row = self.db.execute('SELECT inserted,edited,edited_at FROM baseline_revision WHERE pair_key=?',
                                   (key,)).fetchone()
             return tuple(row) if row else (0, 0, None)
+
+    def baseline_revisions(self, keys):
+        with self.lock:
+            keys = list(dict.fromkeys(keys))
+            result = {}
+            own_snapshot = len(keys) > 500 and not self.db.in_transaction
+            if own_snapshot:
+                self.db.execute('BEGIN')
+            try:
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start+500]
+                    params = ','.join('?' for _ in batch)
+                    for row in self.db.execute(
+                        f'SELECT pair_key,inserted,edited,edited_at FROM baseline_revision WHERE pair_key IN ({params})',
+                        batch):
+                        result[row[0]] = (row[1], row[2], row[3])
+                return {key: result.get(key, (0, 0, None)) for key in keys}
+            finally:
+                if own_snapshot and self.db.in_transaction:
+                    self.db.execute('ROLLBACK')
 
     def baseline_window(self, key, since, until, previous=None):
         """At most 721 rows copied while locked, usually just the new bucket.
@@ -428,7 +448,7 @@ class Store(PublicStore):
                                isolation_level=None, timeout=.05)
         try:
             conn.execute('PRAGMA query_only=ON')
-            conn.execute('PRAGMA cache_size=-512')
+            conn.execute('PRAGMA cache_size=-4096')
             yield BaselineReader(conn)
         finally:
             conn.close()

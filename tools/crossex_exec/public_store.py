@@ -138,6 +138,24 @@ class PublicStore:
             row = self.db.execute('SELECT * FROM baseline_state WHERE key=?',(key,)).fetchone()
             return state_row(row) if row else {}
 
+    def baseline_states(self, keys):
+        with self.lock:
+            keys = list(dict.fromkeys(keys))
+            result = {}
+            own_snapshot = len(keys) > 500 and not self.db.in_transaction
+            if own_snapshot:
+                self.db.execute('BEGIN')
+            try:
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start+500]
+                    params = ','.join('?' for _ in batch)
+                    for row in self.db.execute(f'SELECT * FROM baseline_state WHERE key IN ({params})', batch):
+                        result[row[0]] = state_row(row)
+                return result
+            finally:
+                if own_snapshot and self.db.in_transaction:
+                    self.db.execute('ROLLBACK')
+
     def replace_public_rows(self, table, columns, key_count, rows):
         """Diff a complete round: unchanged rows stay put, absent rows are revoked."""
         if table not in ('baseline_quotes','market_tickers'):
@@ -151,7 +169,8 @@ class PublicStore:
             ','.join(k+'=excluded.'+k for k in columns[key_count:]),
             (row for key,row in new.items() if old.get(key)!=row))
 
-    def save_baseline_state(self, state):
+    @staticmethod
+    def _baseline_state_row(state):
         base,a,b = state['key'].split('|')
         if pair_key(base,a,b) != state['key']:
             raise ValueError('baseline_identity_invalid')
@@ -166,24 +185,44 @@ class PublicStore:
                 number = dec(value)
                 value = str(number) if name in ('baseline_bps','mad_bps') else float(number)
             row.append(value)
+        return row
+
+    def save_baseline_state(self, state):
+        row = self._baseline_state_row(state)
         with self.lock:
             fields=STATE_COLUMNS[1:]
             self.db.execute('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?) '
                 'ON CONFLICT(key) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in fields)+
                 ' WHERE '+' OR '.join('baseline_state.'+k+' IS NOT excluded.'+k for k in fields),row)
 
+    def save_baseline_states(self, states):
+        rows = [self._baseline_state_row(state) for state in states]
+        if not rows:
+            return
+        with self.lock:
+            fields=STATE_COLUMNS[1:]
+            self.db.executemany('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?) '
+                'ON CONFLICT(key) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in fields)+
+                ' WHERE '+' OR '.join('baseline_state.'+k+' IS NOT excluded.'+k for k in fields),rows)
+
     def prune_baseline_states(self, bases, active=lambda: True):
         bases = set(bases)
         after = ''
         while True:
-            with active_transaction(self, active) as accepted:
-                if not accepted:
+            with self.lock:
+                if not active():
                     return
                 keys = [r[0] for r in self.db.execute(
-                    'SELECT key FROM baseline_state WHERE key>? ORDER BY key LIMIT 64', (after,))]
-                self.db.executemany('DELETE FROM baseline_state WHERE key=?',
-                    ((key,) for key in keys if key.split('|')[0] not in bases))
-            if len(keys) < 64:
+                    'SELECT key FROM baseline_state WHERE key>? ORDER BY key LIMIT 512', (after,))]
+            if not keys:
+                return
+            stale = [(key,) for key in keys if key.split('|')[0] not in bases]
+            if stale:
+                with active_transaction(self, active) as accepted:
+                    if not accepted:
+                        return
+                    self.db.executemany('DELETE FROM baseline_state WHERE key=?', stale)
+            if len(keys) < 512:
                 return
             after = keys[-1]
 

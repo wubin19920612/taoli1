@@ -4,11 +4,13 @@ from array import array
 from dataclasses import dataclass, replace
 from decimal import getcontext
 import threading
+import zlib
 
 
-CACHE_BYTES = 48*1024*1024
-CACHE_ENTRIES = 8192
+CACHE_BYTES = 160*1024*1024
+CACHE_ENTRIES = 16384
 MAX_WINDOW_BYTES = 128*1024
+COMPRESS_MIN_ROWS = 16
 
 
 def arithmetic_context():
@@ -27,12 +29,14 @@ class Window:
     context: tuple
     charge: int
     reversed_stats: dict | None = None
+    compressed: bool = False
 
     def rows(self):
-        count = int.from_bytes(self.payload[:2], 'little')
+        raw = zlib.decompress(self.payload) if self.compressed else self.payload
+        count = int.from_bytes(raw[:2], 'little')
         stamps = array('d')
-        stamps.frombytes(self.payload[2:2+count*8])
-        values = self.payload[2+count*8:].decode('ascii').split('\n') if count else ()
+        stamps.frombytes(raw[2:2+count*8])
+        values = raw[2+count*8:].decode('ascii').split('\n') if count else ()
         return list(zip(stamps, values))
 
 
@@ -82,14 +86,21 @@ class WindowCache:
             return  # Noncanonical imported data still uses the exact DB path.
         stamps = array('d', (r[0] for r in rows)).tobytes()
         values = '\n'.join(r[1] for r in rows).encode('ascii')
-        payload = len(rows).to_bytes(2, 'little')+stamps+values
+        raw = len(rows).to_bytes(2, 'little')+stamps+values
+        compressed = False
+        payload = raw
+        if len(rows) >= COMPRESS_MIN_ROWS:
+            comp = zlib.compress(raw, 1)
+            if len(comp) < len(raw):
+                payload, compressed = comp, True
         # Conservatively charge key, entry, OrderedDict node, statistics, and
         # allocator overhead as well as the payload. The entry limit is separate.
         # Legacy Decimal result strings can be large even for a one-row window.
         charge = len(payload)+4096+4*len(key)+sum(4*len(v) for v in stats.values() if isinstance(v, str))
         if charge > self.budget:
             return
-        entry = Window(since, until, revision, payload, dict(stats), arithmetic_context(), charge)
+        entry = Window(since, until, revision, payload, dict(stats), arithmetic_context(), charge,
+                       compressed=compressed)
         with self.lock:
             # A scan larger than the budget must not evict every useful entry on
             # each round. Keep the admitted working set; misses use exact DB

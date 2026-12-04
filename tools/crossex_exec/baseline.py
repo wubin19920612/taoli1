@@ -244,7 +244,7 @@ class Baseline:
             if quotes_valid is not None and not revoked and not quotes_valid():
                 self._clear_quotes(now, active)
                 revoked = True
-            batch = list(islice(keys, 64))
+            batch = list(islice(keys, 256))
             if not batch:
                 return
             computed = []
@@ -260,16 +260,30 @@ class Baseline:
             with active_transaction(self.store, active) as accepted:
                 if not accepted:
                     return
+                rev_keys = [key for key, _, rev, _ in computed if rev is not None]
+                revisions = (self.store.baseline_revisions(rev_keys)
+                             if rev_keys and hasattr(self.store, 'baseline_revisions') else None)
+                previous_map = (self.store.baseline_states([key for key, _, _, _ in computed])
+                                if hasattr(self.store, 'baseline_states') else None)
+                to_save = []
                 for key, stats, revision, _ in computed:
-                    if revision is not None and self.store.baseline_revision(key) != revision:
+                    current_rev = (revisions[key] if revisions is not None
+                                   else self.store.baseline_revision(key)) if revision is not None else None
+                    if revision is not None and current_rev != revision:
                         retry.append(key)
                         continue
-                    previous = self.store.baseline_state(key)
+                    previous = previous_map.get(key, {}) if previous_map is not None else self.store.baseline_state(key)
                     # An on-demand check may have already published a newer
                     # window. Do not roll its latch back with this slow round.
                     if previous.get('at', now) > now and self.clock() >= previous['at']:
                         continue
-                    self.store.save_baseline_state(self._state(key, stats, previous, now))
+                    to_save.append(self._state(key, stats, previous, now))
+                if to_save:
+                    if hasattr(self.store, 'save_baseline_states'):
+                        self.store.save_baseline_states(to_save)
+                    else:
+                        for state in to_save:
+                            self.store.save_baseline_state(state)
             for key in retry:
                 base, a, b = key.split('|')
                 self.status(base, a, b, now, active=active, preserve_newer=True)

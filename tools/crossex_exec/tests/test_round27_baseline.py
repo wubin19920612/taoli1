@@ -550,6 +550,50 @@ class BaselineTests(unittest.TestCase):
                          self.legacy.status('BTC', 'binance', 'bitget'))
         self.assertTrue(self.baseline._cache.get(key) is None, 'over_budget_window_cached')
 
+    def test_compressed_window_preserves_exact_rows_and_reversed_cache_identity(self):
+        key = pair_key('BTC', 'binance', 'bitget')
+        rows = [(NOW - (60 - i) * 30, f'{(i - 30) / 7:.18f}') for i in range(60)]
+        for store in (self.store, self.old):
+            store.add_baseline_samples([(key, int(at // 30), at, bps) for at, bps in rows], NOW)
+        expected_fwd = self.legacy.status('BTC', 'binance', 'bitget')
+        expected_rev = self.legacy.status('BTC', 'bitget', 'binance')
+        self.assertEqual(self.baseline.status('BTC', 'binance', 'bitget'), expected_fwd)
+        entry = self.baseline._cache.get(key)
+        self.assertIsNotNone(entry)
+        self.assertTrue(entry.compressed)
+        self.assertEqual(entry.rows(), rows)
+        self.assertEqual(self.baseline.status('BTC', 'bitget', 'binance'), expected_rev)
+        entry_after = self.baseline._cache.get(key)
+        self.assertIsNotNone(entry_after.reversed_stats)
+        with patch.object(Window, 'rows', side_effect=AssertionError('decoded')):
+            self.assertEqual(self.baseline.status('BTC', 'bitget', 'binance'), expected_rev)
+
+    def test_prune_baseline_states_skips_write_txn_when_clean_and_deletes_across_pages(self):
+        bases = tuple(f'C{n}' for n in range(40))  # 600 keys > 512 page size
+        self.baseline.record({}, bases, at=NOW)
+        self.assertEqual(len(self.store.meta('baseline_status')), 600)
+        with patch.object(self.store, 'transaction', wraps=self.store.transaction) as txn:
+            self.store.prune_baseline_states(bases)
+            self.assertEqual(txn.call_count, 0)
+        keep = bases[:2]  # 30 keys survive; 570 stale keys span both 512-key pages
+        self.store.prune_baseline_states(keep)
+        remaining = self.store.meta('baseline_status')
+        self.assertEqual(len(remaining), 30)
+        self.assertTrue(all(k.split('|')[0] in keep for k in remaining))
+
+    def test_batched_record_states_across_256_boundary_matches_legacy(self):
+        bases = tuple(f'B{n}' for n in range(20))  # 300 keys > 256 batch size
+        self.seed(bases[:3], 25)
+        for offset, mids in (
+            (0, {'binance': {'B0': '100', 'B1': '200'}, 'bitget': {'B0': '100.5', 'B1': '201'}}),
+            (30, {'binance': {'B0': '100.1', 'B1': '199.9'}, 'bitget': {'B0': '100.4', 'B1': '200.5'}}),
+        ):
+            self.now = NOW + offset
+            for impl in (self.baseline, self.legacy):
+                impl.record(mids, bases)
+            for key in ('baseline_status', 'baseline_quotes'):
+                self.assertEqual(self.store.meta(key), self.old.meta(key))
+
 
 if __name__ == '__main__':
     unittest.main()

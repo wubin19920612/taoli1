@@ -18,6 +18,7 @@ from .transport import Transport
 from .adapters import CrossEx, Bitget
 from .accounts import Accounts
 from .market import MarketData
+from .baseline import supported_base
 from .engine import Engine
 from .background import exception_details
 from .limits import DEFAULT_VAR, DEFAULT_ENV
@@ -364,6 +365,8 @@ class Phase3Coordinator:
                     continue
                 identity, base, multiplier = mappings[key]
                 inst = replace(inst, mapping_id=identity, canonical_base=base, quantity_multiplier=multiplier)
+            if not supported_base(inst.base):
+                continue
             if engine.bases and inst.base not in engine.bases:
                 continue
             try:
