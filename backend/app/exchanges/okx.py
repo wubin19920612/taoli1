@@ -51,19 +51,27 @@ class OKXAdapter(ExchangeAdapter):
         for row in tickers:
             item = funding_by_symbol.get(row.raw_symbol, {})
             funding = parse_float(item.get("fundingRate"))
+            next_funding = parse_float(item.get("nextFundingRate"))
             funding_time = parse_datetime_ms(item.get("fundingTime"))
-            next_time = parse_datetime_ms(item.get("nextFundingTime")) or funding_time
-            interval_hours = _funding_interval_hours(funding_time, next_time) or 8
-            next_time = next_time or next_aligned_funding_time(utc_now(), interval_hours)
+            next_funding_time = parse_datetime_ms(item.get("nextFundingTime"))
+            interval_hours = _funding_interval_hours(funding_time, next_funding_time) or 8
+            if next_funding is not None:
+                resolved_next_time = next_funding_time or funding_time
+            elif funding is not None:
+                resolved_next_time = funding_time
+            else:
+                resolved_next_time = (
+                    funding_time
+                    or next_funding_time
+                    or next_aligned_funding_time(utc_now(), interval_hours)
+                )
             enriched.append(
                 row.model_copy(
                     update={
                         "funding_rate_pct": funding * 100 if funding is not None else None,
-                        "funding_next_rate_pct": parse_float(item.get("nextFundingRate")) * 100
-                        if parse_float(item.get("nextFundingRate")) is not None
-                        else None,
+                        "funding_next_rate_pct": next_funding * 100 if next_funding is not None else None,
                         "funding_interval_hours": interval_hours,
-                        "funding_next_time": next_time,
+                        "funding_next_time": resolved_next_time,
                         "contract_size_multiplier": contract_multipliers.get(
                             row.raw_symbol
                         ),

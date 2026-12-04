@@ -163,14 +163,24 @@ class BitgetAdapter(ExchangeAdapter):
                 f"?symbol={raw}&productType=USDT-FUTURES&limit={limit}"
             )
         payload = await self.get_json(url)
-        data = payload.get("data", {}) if isinstance(payload, dict) else {}
+        payload = payload if isinstance(payload, dict) else {}
+        data = payload.get("data")
+        data = data if isinstance(data, dict) else {}
+        timestamp = None
+        candidate = data.get("ts")
+        if not isinstance(candidate, bool):
+            try:
+                timestamp = parse_datetime_ms(candidate)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
         return order_book_snapshot(
             exchange=self.name,
             market_type=market_type,
             symbol=symbol,
             raw_symbol=raw,
-            bids=data.get("bids", []) if isinstance(data, dict) else [],
-            asks=data.get("asks", []) if isinstance(data, dict) else [],
+            bids=data.get("bids", []),
+            asks=data.get("asks", []),
+            timestamp=timestamp,
         )
 
     async def _fetch_funding_rates(self) -> dict[str, dict]:

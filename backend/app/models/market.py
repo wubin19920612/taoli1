@@ -30,6 +30,7 @@ class MarketSnapshot(BaseModel):
     raw_symbol: str
     dex: str | None = None
     contract_size_multiplier: float | None = Field(default=None, gt=0)
+    tradfi_underlying_type: str | None = Field(default=None, exclude=True)
     data_source: str | None = None
     upstream_timestamp: datetime | None = None
     is_estimated: bool = False

@@ -12,6 +12,15 @@ from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
 
 
+class _ContractMultipliers(dict[str, float]):
+    """Keep the legacy mapping interface and carry metadata from the same response."""
+
+    def __init__(self):
+        super().__init__()
+        self.tradfi_underlying_types: dict[str, str] = {}
+        self.inactive_tradfi_symbols: set[str] = set()
+
+
 class BinanceAdapter(ExchangeAdapter):
     name = "binance"
     spot_base_url = "https://data-api.binance.vision"
@@ -27,11 +36,15 @@ class BinanceAdapter(ExchangeAdapter):
         interval_by_symbol = await self._fetch_funding_intervals()
         volume_by_symbol = await self._fetch_future_24h_volumes()
         contract_multipliers = await self._fetch_contract_multipliers()
+        tradfi_underlying_types = getattr(contract_multipliers, "tradfi_underlying_types", {})
+        inactive_tradfi_symbols = getattr(contract_multipliers, "inactive_tradfi_symbols", set())
         premium_by_symbol = {item["symbol"]: item for item in premium if item.get("symbol")}
         snapshots = self._parse_book_tickers(book, MarketType.FUTURE)
         now = utc_now()
         enriched = []
         for snapshot in snapshots:
+            if snapshot.raw_symbol in inactive_tradfi_symbols:
+                continue
             item = premium_by_symbol.get(snapshot.raw_symbol, {})
             funding = parse_float(item.get("lastFundingRate"))
             interval_hours = interval_by_symbol.get(snapshot.raw_symbol, 8)
@@ -49,6 +62,7 @@ class BinanceAdapter(ExchangeAdapter):
                         "mark_price": parse_float(item.get("markPrice")),
                         "index_price": parse_float(item.get("indexPrice")),
                         "volume_24h_usdt": volume_by_symbol.get(snapshot.raw_symbol),
+                        "tradfi_underlying_type": tradfi_underlying_types.get(snapshot.raw_symbol),
                         "contract_size_multiplier": contract_multipliers.get(
                             snapshot.raw_symbol
                         ),
@@ -67,14 +81,26 @@ class BinanceAdapter(ExchangeAdapter):
         except Exception:  # noqa: BLE001 - metadata failure must not hide a usable book.
             return {}
         rows = payload.get("symbols", []) if isinstance(payload, dict) else []
-        return {
-            str(item["symbol"]): 1.0
-            for item in rows
-            if isinstance(item, dict)
-            and item.get("symbol")
-            and item.get("contractType")
-            and item.get("status") == "TRADING"
-        }
+        multipliers = _ContractMultipliers()
+        for item in rows if isinstance(rows, list) else []:
+            if not isinstance(item, dict) or not item.get("symbol"):
+                continue
+            contract_type = item.get("contractType")
+            if not contract_type:
+                continue
+            symbol = str(item["symbol"])
+            if item.get("status") != "TRADING":
+                if contract_type == "TRADIFI_PERPETUAL":
+                    multipliers.inactive_tradfi_symbols.add(symbol)
+                continue
+            multipliers[symbol] = 1.0
+            underlying = item.get("underlyingType")
+            if contract_type == "TRADIFI_PERPETUAL" and isinstance(underlying, str) and underlying.strip():
+                multipliers.tradfi_underlying_types[symbol] = underlying.strip().upper()
+        return multipliers
+
+    async def fetch_trading_schedule(self) -> dict:
+        return await self.get_json(f"{self.futures_base_url}/fapi/v1/tradingSchedule")
 
     async def _fetch_future_24h_volumes(self) -> dict[str, float]:
         try:

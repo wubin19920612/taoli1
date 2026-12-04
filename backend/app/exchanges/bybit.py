@@ -34,14 +34,27 @@ class BybitAdapter(ExchangeAdapter):
         payload = await self.get_json(
             f"https://api.bybit.com/v5/market/orderbook?category={category}&symbol={raw}&limit={limit}"
         )
-        result = payload.get("result", {}) if isinstance(payload, dict) else {}
+        payload = payload if isinstance(payload, dict) else {}
+        result = payload.get("result")
+        result = result if isinstance(result, dict) else {}
+        timestamp = None
+        for candidate in (result.get("cts"), result.get("ts")):
+            if isinstance(candidate, bool):
+                continue
+            try:
+                timestamp = parse_datetime_ms(candidate)
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+            if timestamp is not None:
+                break
         return order_book_snapshot(
             exchange=self.name,
             market_type=market_type,
             symbol=symbol,
             raw_symbol=raw,
-            bids=result.get("b", []) if isinstance(result, dict) else [],
-            asks=result.get("a", []) if isinstance(result, dict) else [],
+            bids=result.get("b", []),
+            asks=result.get("a", []),
+            timestamp=timestamp,
         )
 
     def _parse(self, data: list[dict], market_type: MarketType) -> list[MarketSnapshot]:

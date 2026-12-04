@@ -25,6 +25,7 @@ def full_market(index=0):
         funding_next_time=NOW + timedelta(hours=8), mark_price=100.5 + index,
         index_price=100.4 + index, timestamp=NOW, raw_symbol=f"io:ASSET{index}",
         dex="io", contract_size_multiplier=1000.0, data_source="offline fixture",
+        tradfi_underlying_type="KR_EQUITY",
         upstream_timestamp=NOW, is_estimated=True, estimated_fields=["bid", "ask"],
         symbol_alias_original_symbol=f"OLD{index}USDT", symbol_alias_price_multiplier=10.0,
         asset_id=f"asset-{index}", asset_name=f"Asset {index}", asset_kind="crypto",
@@ -51,14 +52,19 @@ def minimal_market(**updates):
 def test_round_trip_preserves_all_fields_types_and_explicit_defaults(monkeypatch, force_fallback):
     if force_fallback:
         monkeypatch.setattr(compact_markets, "_FAST", False)
+    else:
+        assert compact_markets._FAST is True
     full = full_market()
     assert full.model_fields_set == set(MarketSnapshot.model_fields)
     rows = [full, minimal_market(), minimal_market(dex=None, estimated_fields=[], quote="USDT")]
     compact = pack(rows)
     assert isinstance(compact, CompactMarkets)
+    assert "tradfi_underlying_type" not in compact.mutable_fields
     assert len(compact) == len(rows)
     for original, restored in zip(rows, compact.unpack(), strict=True):
         assert restored is not original
+        assert restored.tradfi_underlying_type == original.tradfi_underlying_type
+        assert "tradfi_underlying_type" not in restored.model_dump()
         assert restored.model_dump() == original.model_dump()
         assert restored.model_dump(exclude_unset=True) == original.model_dump(exclude_unset=True)
         assert restored.model_fields_set == original.model_fields_set
