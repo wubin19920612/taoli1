@@ -5,7 +5,8 @@ from unittest.mock import patch
 import pytest
 
 from round15_simulator import ProgramWorld
-from test_auto_leverage import BG_LEVERAGE, BG_SETTINGS, BITGET, GATE, LeverageHTTP, events
+from test_auto_leverage import (BG_LEVERAGE, BG_ORDERS, BG_POSITIONS, BG_SETTINGS, BG_STRATEGIES,
+                                BITGET, GATE, LeverageHTTP, events)
 from test_exec import setUpModule, tearDownModule
 from test_phase1_wp2 import active, enqueue, price, settings, sim
 from test_phase2_wp2 import inputs
@@ -29,18 +30,50 @@ def test_watch_uses_confirmed_bitget_leverage(sim):
     price(sim, 22)
     sim.engine.ingest(sim.trigger('leverage-watch'))
     assert active(sim) == 1 and not sim.store.all_orders()
-    assert http.writes == [(BG_LEVERAGE, dict(symbol=BITGET, category='USDT-FUTURES',
-                                             marginMode='crossed', leverage='3'))]
-    change, = events(sim.engine, 'LEVERAGE_SET')
-    assert change['before']['leverage'] == '5' and change['result'] == 'success'
+    assert not http.writes and not sim.store.meta('leverage_set_window', [])
 
     sim.now[0] += 1
     price(sim, 52)
     http.calls.clear()
-    with patch.object(accounts, 'check_instruments', wraps=accounts.check_instruments) as check:
+    timeline = []
+    orig_request = http.request
+
+    def tracked_request(method, path, *args, **kwargs):
+        if method == 'GET':
+            timeline.append((method, path))
+        else:
+            timeline.append((method, path)) if kwargs.get('before_send') is None else None
+            orig_bs = kwargs.get('before_send')
+            if orig_bs is not None:
+                def wrapped_bs():
+                    return orig_bs()
+                def wrapped_on_send():
+                    timeline.append((method, path))
+                    return orig_bs.on_send()
+                wrapped_bs.on_send = wrapped_on_send
+                kwargs['before_send'] = wrapped_bs
+        return orig_request(method, path, *args, **kwargs)
+
+    # Only the controlled write (prechecks, POST, confirmation) uses private HTTP in one exact timeline.
+    with patch.object(http, 'request', side_effect=tracked_request), \
+            patch.object(accounts, 'check_instruments', wraps=accounts.check_instruments) as check:
         assert sim.engine.step_watch()
         assert check.call_args_list[0].kwargs == dict(use_cached_settings=True, cache_only=True)
-    assert not http.calls and len(http.writes) == 1
+        assert check.call_args_list[1].kwargs == dict(use_cached_settings=True, cache_only=True)
+    assert timeline == [
+        ('GET', BG_SETTINGS),
+        ('GET', BG_STRATEGIES),
+        ('GET', BG_ORDERS),
+        ('GET', BG_POSITIONS),
+        ('GET', BG_STRATEGIES),
+        ('GET', BG_ORDERS),
+        ('POST', BG_LEVERAGE),
+        ('GET', BG_SETTINGS),
+    ]
+    assert http.writes == [(BG_LEVERAGE, dict(symbol=BITGET, category='USDT-FUTURES',
+                                             marginMode='crossed', leverage='3'))]
+    change, = events(sim.engine, 'LEVERAGE_SET')
+    assert change['before']['leverage'] == '5' and change['result'] == 'success'
     assert active(sim) == 0 and sim.skips() == []
     assert sim.store.pairs()[0]['state'] == 'OPEN'
     assert all(venue.quantity > 0 for venue in sim.venues)

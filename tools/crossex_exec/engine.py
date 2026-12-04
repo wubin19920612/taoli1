@@ -1375,6 +1375,11 @@ class Engine:
                 # Missing program observations stop openings, never recovery.
                 self.alert('program_income_unverifiable')
 
+    def _latest_fill_observation(self):
+        return max((max(float(o.get('fill_observed_at',0)),float(o.get('fill_ms') or 0)/1000,
+                        float(o.get('terminal_ms') or 0)/1000)
+                    for o in self.executor.iter_orders() if dec(o.get('filled',0))>0),default=0)
+
     def reconcile_positions(self,snapshot):
         if self.limits.program_scope or self.external.records():
             snapshot=self.external.split(snapshot,pnl=False)
@@ -1383,10 +1388,7 @@ class Engine:
                 or next(self.executor.iter_orders(accounting_pending=True),None) is not None):
             self.store.set_meta('position_match_streak',0)
             return None
-        latest=max((max(float(o.get('fill_observed_at',0)),float(o.get('fill_ms') or 0)/1000,
-                        float(o.get('terminal_ms') or 0)/1000)
-                    for o in self.executor.iter_orders() if dec(o.get('filled',0))>0),default=0)
-        if captured<=latest:
+        if captured<=self._latest_fill_observation():
             # The snapshot may have started before an IOC completed. It says
             # nothing about the new position; wait for a later background read.
             return None
@@ -1461,12 +1463,127 @@ class Engine:
         with self._coordinator_lock:
             return self._reconcile_if_refresh_pending()
 
+    def _refresh_pending(self):
+        return (self.store.meta('external_income') or {}).get('reason') == 'external_refresh_pending'
+
+    def _refresh_pending_error(self, error):
+        return (str(error) == 'external_income_unverifiable' and getattr(error, 'refresh_pending', True)
+                and self._refresh_pending())
+
+    def _certify_refresh_pending_locally(self):
+        """Admission only. Caller owns the coordinator lock; publication and journal reads are atomic."""
+        try:
+            snapshot = self.account_cache.read()
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            return False
+        with self.executor.lock, self.store.lock:
+            today = day(self.clock())
+            if (not self.limits.program_scope or not self._refresh_pending() or self.active_maker_pair()
+                    or self._equity_admin_active or self.stops or self._observe_stop_file()
+                    or self.store.meta('state') in ('HALTING', 'HALTED') or self.store.meta('flatten_requested')
+                    or self.store.meta('position_mismatch') or self.store.meta('daily_loss_day') == today
+                    or not self._account_cache_fresh() or self.executor.pending_writes
+                    or next(self.executor.iter_orders(states=NONTERMINAL), None) is not None
+                    or next(self.executor.iter_orders(accounting_pending=True), None) is not None):
+                return False
+            self.risk = 'STOP'
+            self.last_reconcile = 0
+            try:
+                if (snapshot.get('snapshot_version') != self.store.meta('account_snapshot_version')
+                        or day(snapshot['captured_at']) != today
+                        or day(snapshot.get('accounting_at', snapshot['captured_at'])) != today
+                        or (self.store.meta('program_daily_upnl') or {}).get('day') != today
+                        or snapshot['captured_at'] <= self._latest_fill_observation()
+                        or snapshot.get('program_contracts') != [list(k) for k in sorted(program_contracts(self.store))]
+                        or len(snapshot['margins']) != 2 or any(m is None or dec(m) < 3 for m in snapshot['margins'])
+                        or self.limits.liabilities(snapshot)['blocking']):
+                    return False
+                projection = self.external.split(snapshot)
+                positions = projection['positions']
+                expected = journal_positions(self.store)
+                pairs = [p for p in self.store.iter_pairs(active=True) if p['state'] != 'SHADOW']
+                if (any(v['margin_mode'] == 'ISOLATED' and k in positions for k,v in position_attributes(snapshot).items())
+                        or any(dec(positions.get(k, 0)) < q for k,q in expected.items())
+                        or local_positions(pairs) != expected or any(self.needs_recovery(p) for p in pairs)):
+                    return False
+                # Publish the proof only together with a valid risk decision. A failed
+                # check leaves the pending snapshot for the regular reconciliation loop.
+                with self.store.transaction():
+                    proof = self._evaluate_program_snapshot(snapshot, projection)
+                    daily, total = dec(proof['program_daily']), dec(proof['program_total'])
+                    settings = self.risk_settings()
+                    if (self._reconciled_risk(snapshot, daily, total, True, settings) != 'RUN'
+                            or total <= -min(self.limits.drop, dec(settings['max_equity_drop_usd']))):
+                        raise ValueError('open_gate_changed')
+                    self._record_account_loss(snapshot, daily, total)
+                    require_program_proof(self.store, snapshot, self.clock())
+                self.snapshot = snapshot
+                self.last_reconcile = self.clock()
+                self.risk = 'RUN'
+                return True
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                # The coordinator's next full reconcile owns diagnostics, recovery and hard exits.
+                return False
+
+    def _check_review_risk(self, values):
+        try:
+            return self.check_new_risk(values)
+        except ValueError as error:
+            if not self._refresh_pending_error(error) or not self._certify_refresh_pending_locally():
+                raise
+            try:
+                snapshot = self.check_new_risk(values)
+            except ValueError as retry:
+                if self._refresh_pending_error(retry):
+                    raise AdmissionError('open_gate_changed') from retry
+                raise
+            if not self.can_open():
+                raise AdmissionError('open_gate_changed')
+            return snapshot
+
+    def _open_gate_block_reason(self, watch_current, now, *, check_can_open=True, initial_stop_epoch=None):
+        def stop_seen():
+            return (self._observe_stop_file()
+                    or (initial_stop_epoch is not None and self._stop_epoch != initial_stop_epoch))
+
+        with self.store.lock:
+            if stop_seen():
+                return 'stop_file'
+            if self.store.meta('state') in ('HALTING', 'HALTED') or not self.live:
+                return 'open_gate_changed'
+            if not watch_current():
+                return 'stop_file' if stop_seen() else 'open_gate_changed'
+            if stop_seen():
+                return 'stop_file'
+            if self.clock()-now > 120:
+                return 'open_gate_changed'
+            if not check_can_open:
+                return None
+            opened = self.can_open()
+            if stop_seen():
+                return 'stop_file'
+            if self.store.meta('state') in ('HALTING', 'HALTED') or not self.live or not watch_current() or self.clock()-now > 120:
+                return 'stop_file' if stop_seen() else 'open_gate_changed'
+            if stop_seen():
+                return 'stop_file'
+            if opened:
+                return None
+            if self.store.meta('flatten_requested'):
+                return 'flatten_requested'
+            if self.store.meta('position_mismatch'):
+                return 'position_mismatch'
+            if self.store.meta('daily_loss_day') == day(self.clock()):
+                return 'daily_loss'
+            if self.stops:
+                return next(iter(sorted(self.stops.reasons)), 'open_gate_changed')
+            return 'open_gate_changed'
+
     def _reconcile_if_refresh_pending(self):
-        """当 5s 账户刷新使 program_scope 证明进入 external_refresh_pending 时，零网络重认已发布快照。"""
+        """Main-loop reconciliation may also recover observed stops or enforce hard exits."""
         if (not self.limits.program_scope or self.active_maker_pair()
                 or self._equity_admin_active
                 or self.store.meta('state') in ('HALTING', 'HALTED')
-                or (self.store.meta('external_income') or {}).get('reason') != 'external_refresh_pending'
+                or not self._refresh_pending()
                 or not self._account_cache_fresh()
                 or self.executor.pending_writes
                 or next(self.executor.iter_orders(states=NONTERMINAL), None) is not None
@@ -1510,10 +1627,8 @@ class Engine:
             income=None
             if self.limits.program_scope:
                 projection=self.external.split(self.snapshot)
-                income=self.external_accounting.evaluate(self.snapshot,projection)
+                income=self._evaluate_program_snapshot(self.snapshot,projection)
                 equity_halt=self.limits.check_equity(self.snapshot)
-                self.store.set_meta('program_projection',plain({k:projection[k] for k in
-                    ('positions','upnl','upnl_by_position','external_positions','captured_at')}))
                 self.stops.recovered('external_identity_unverifiable','EXTERNAL_IDENTITY_RECOVERED',
                     dict(captured_at=self.snapshot['captured_at']))
                 self.stops.recovered('external_income_unverifiable','EXTERNAL_INCOME_RECOVERED',
@@ -1549,19 +1664,9 @@ class Engine:
                 if not self.limits.program_scope:
                     total=min(total,dec(equity)-dec(baseline))
                     daily=min(daily,dec(equity)-dec(daily_base['equity']))
-            recent=rejected=0
-            for o in self.store.iter_orders(sent_since=self.clock()*1000-3600000):
-                if o.get('post_only_cancelled') is True:
-                    continue
-                recent+=1
-                rejected+=o['state']=='REJECTED' or o.get('rejected',False)
             settings=self.risk_settings()
-            self.store.set_meta('account_loss_current',dict(daily=str(daily),total=str(total),at=self.clock(),
-                scope='program' if self.limits.program_scope else 'dedicated_account',
-                snapshot_version=self.snapshot['snapshot_version']))
-            self.risk=risk_decision(daily=daily,total=total,margins=self.snapshot['margins'],
-                single_failures=self.store.meta('single_failures',0),rejected=rejected,attempted=recent,reconciled=same,
-                daily_limit=settings['daily_loss_stop_usd'],total_limit=settings['total_loss_stop_usd'])
+            self._record_account_loss(self.snapshot,daily,total)
+            self.risk=self._reconciled_risk(self.snapshot,daily,total,same,settings)
             if daily<=-dec(settings['daily_loss_stop_usd']):
                 self.store.set_meta('daily_loss_day',current_day)
                 self.alert('daily_loss')
@@ -1628,6 +1733,27 @@ class Engine:
     def risk_settings(self):
         return risk_settings(self.store)
 
+    def _reconciled_risk(self, snapshot, daily, total, same, settings):
+        recent=rejected=0
+        for order in self.store.iter_orders(sent_since=self.clock()*1000-3600000):
+            if order.get('post_only_cancelled') is not True:
+                recent+=1
+                rejected+=order['state']=='REJECTED' or order.get('rejected',False)
+        return risk_decision(daily=daily,total=total,margins=snapshot['margins'],
+            single_failures=self.store.meta('single_failures',0),rejected=rejected,attempted=recent,reconciled=same,
+            daily_limit=settings['daily_loss_stop_usd'],total_limit=settings['total_loss_stop_usd'])
+
+    def _evaluate_program_snapshot(self, snapshot, projection):
+        proof = self.external_accounting.evaluate(snapshot, projection)
+        self.store.set_meta('program_projection', plain({k: projection[k] for k in
+            ('positions', 'upnl', 'upnl_by_position', 'external_positions', 'captured_at')}))
+        return proof
+
+    def _record_account_loss(self, snapshot, daily, total):
+        self.store.set_meta('account_loss_current', dict(daily=str(daily), total=str(total), at=self.clock(),
+            scope='program' if self.limits.program_scope else 'dedicated_account',
+            snapshot_version=snapshot['snapshot_version']))
+
     def check_new_risk(self,values):
         # A tighter NEW version can deny entry without liquidating older positions.
         snapshot=self.account_cache.read()
@@ -1637,13 +1763,19 @@ class Engine:
         if self.limits.liabilities(snapshot)['blocking']:
             raise ValueError('account_liability')
         if self.limits.program_scope:
-            loss=require_program_proof(self.store,snapshot,self.clock())
+            # A later publication must not reclassify a bad journal as a refresh race.
+            with self.store.lock:
+                try:
+                    loss=require_program_proof(self.store,snapshot,self.clock())
+                except ValueError as error:
+                    error.refresh_pending = self._refresh_pending()
+                    raise
             if (dec(loss['program_daily'])<=-dec(values['daily_loss_stop_usd'])
                     or dec(loss['program_total'])<=-dec(values['total_loss_stop_usd'])):
                 raise ValueError('runtime_loss_limit')
             if dec(loss['program_total'])<=-min(self.limits.drop,dec(values['max_equity_drop_usd'])):
                 raise ValueError('runtime_equity_limit')
-            return
+            return snapshot
         loss=self.store.meta('account_loss_current',{})
         if (dec(loss.get('daily',0))<=-dec(values['daily_loss_stop_usd'])
                 or dec(loss.get('total',0))<=-dec(values['total_loss_stop_usd'])):
@@ -1652,6 +1784,7 @@ class Engine:
         if any(dec(baseline[v])-dec(q)>=min(self.limits.drop,dec(values['max_equity_drop_usd']))
                for v,q in self.limits.equities(snapshot).items()):
             raise ValueError('runtime_equity_limit')
+        return snapshot
 
     def check_volumes(self,instruments,values):
         return self.validate_volumes(instruments,values,self.market.turnovers(instruments))
@@ -1676,8 +1809,8 @@ class Engine:
         with self._coordinator_lock:
             return self._ingest(payload)
 
-    def _finish_watch(self, item, reason, stage):
-        self.store.skip(item.trigger_id, reason, stage=stage, watch_attempts=item.attempts)
+    def _finish_watch(self, item, reason, stage, **details):
+        self.store.skip(item.trigger_id, reason, stage=stage, watch_attempts=item.attempts, **details)
         self._watch.pop(item.key)
 
     def _abandon_watches(self):
@@ -1740,16 +1873,58 @@ class Engine:
         self.store.event('TRIGGER',{'id':identity})
         reason=exec_trigger_reason(payload,now)
         if reason is None and not self.can_open():
-            self._reconcile_if_refresh_pending()
+            self._certify_refresh_pending_locally()
         if reason is not None or not self.can_open():
             self.store.skip(identity,'filter_or_open_gate')
             return
         return self._review_claimed(payload, now)
 
+    def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, **review_options):
+        values = config['values']
+        try:
+            books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
+            return books, fill, evidence, False
+        except ValueError as taker_error:
+            plain_taker_reason = (taker_error.args[0] if len(taker_error.args) == 1
+                                  and type(taker_error.args[0]) is str else None)
+            if (values.get('maker_enabled') != 1 or plain_taker_reason not in ('review_rejected', 'size_too_small')
+                    or not hasattr(taker_error, 'maker_context')):
+                raise
+            rates = self.maker_fees_for(instruments)
+            if not rates:
+                raise
+            books, effective, interests, available = taker_error.maker_context
+            try:
+                quote = maker.quote_maker(instruments, books, fees, rates, funding, turnovers, effective,
+                                          values, available, self.limits.leg, interests, self.clock())
+            except ValueError as error:
+                if str(error) == 'review_rejected':
+                    maker_gap = error.top_gap_bps
+                    error.top_gap_bps = min(maker_gap, getattr(taker_error, 'top_gap_bps', dec('1e20')))
+                    if plain_taker_reason == 'size_too_small' and maker_gap <= 0:
+                        taker_error.top_gap_bps = error.top_gap_bps
+                        raise taker_error from error
+                raise
+            routed_legs = [n for n, inst in enumerate(instruments) if oi_urls(inst.market)]
+            if any(n not in quote['sizing']['oi_legs_used'] for n in routed_legs):
+                missing = (n for n in routed_legs if n not in quote['sizing']['oi_legs_used'])
+                raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
+            limits = self.opening_limits.restricted(values)
+            evidence = limits.outlier(tuple(i.market.exchange for i in instruments), books,
+                                      self.reference_snapshot(instruments), quote['excess_bps'], self.clock())
+            limits.books(books, self.clock())
+            quote.update(taker_fees=fees)
+            return books, quote, evidence, True
+
     def _review_claimed(self, payload, claimed_at, *, item=None):
         identity = payload['id']
         now = self.clock()
         watch_eligible = False
+        post_write_review = False
+        leverage_wrote = False
+        with self.store.lock:
+            self._observe_stop_file()
+            initial_stop_epoch = self._stop_epoch
         try:
             markets=[Market.from_payload(payload[k]) for k in ('buy_market_key','sell_market_key')]
             key = tuple(m.key for m in markets)
@@ -1779,7 +1954,7 @@ class Engine:
             if values.get('watch_window_seconds', 0) > 0:
                 pause_epoch = item.pause_epoch if item is not None else self._current_pause_epoch()
             opening_limits=self.opening_limits.restricted(values)
-            self.check_new_risk(values)
+            self._check_review_risk(values)
             instruments=self.universe.resolve(instruments)
             for m,i in zip(markets,instruments):
                 validate_resolved_market(m,i,store=self.store)
@@ -1816,6 +1991,7 @@ class Engine:
                     raise AdmissionError('actual_fee_missing_or_stale') from None
                 self.accounts.fees(instruments)
                 fees=self.fees_for(instruments)
+            pending_leverage = None
             try:
                 if item is not None and isinstance(self.accounts, Accounts):
                     self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
@@ -1825,23 +2001,7 @@ class Engine:
                 else:
                     self.accounts.check_instruments(instruments)
             except LeverageMismatch as mismatch:
-                if item is not None:
-                    raise AdmissionError('leverage_set_skipped') from mismatch
-                # 纯影子模式（engine 与 executor 均非实盘）不向交易所发改杠杆写请求，保留真实费率与全仓模式校验继续影子复核
-                if self.live or self.executor.live:
-                    def leverage_can_open():
-                        if not self.live:
-                            return False
-                        try:
-                            if not self.can_open():
-                                if not (self._reconcile_if_refresh_pending() and self.can_open()):
-                                    return False
-                            self.check_new_risk(values)
-                            return bool(self.live and self.can_open())
-                        except Exception:
-                            return False
-                    self.accounts.ensure_opening_leverage(
-                        mismatch.contracts, self.store, leverage_can_open, instruments=instruments)
+                pending_leverage = mismatch
             except BitgetLeverageSkipped as error:
                 outcome = 'leverage_set_skipped'
                 record_leverage_outcome(self.store, error, exchange='bitget', symbol=error.symbol,
@@ -1878,43 +2038,89 @@ class Engine:
                 if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
                     raise AdmissionError('fee_or_market_invalid')
                 watch_eligible = True
-            try:
-                books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
-            except ValueError as taker_error:
-                plain_taker_reason = (taker_error.args[0] if len(taker_error.args) == 1
-                                      and type(taker_error.args[0]) is str else None)
-                if (values.get('maker_enabled') != 1 or plain_taker_reason not in ('review_rejected', 'size_too_small')
-                        or not hasattr(taker_error, 'maker_context')):
-                    raise
-                rates = self.maker_fees_for(instruments)
-                if not rates:
-                    raise
-                books, effective, interests, available = taker_error.maker_context
+            review_args = instruments, fees, funding, turnovers, baseline, config
+            books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
+            if pending_leverage is not None and (self.live or self.executor.live):
+                def watch_current():
+                    return item is None or (self._current_pause_epoch() == item.pause_epoch
+                                            and self.clock() < item.expires_at)
+
+                def leverage_can_open():
+                    leverage_can_open.last_error = None
+                    pre_block = self._open_gate_block_reason(
+                        watch_current, now, check_can_open=False, initial_stop_epoch=initial_stop_epoch)
+                    if pre_block is not None:
+                        block = ValueError(pre_block)
+                        block.gate_audit_only = True
+                        leverage_can_open.last_error = block
+                        return False
+                    try:
+                        for attempt_idx in range(2):
+                            snapshot = self._check_review_risk(values)
+                            outer_version = snapshot.get('snapshot_version') if isinstance(snapshot, dict) else None
+                            retry_refresh = False
+                            with self.executor.lock, self.store.lock:
+                                if (outer_version is not None
+                                        and self.store.meta('account_snapshot_version') != outer_version):
+                                    if attempt_idx == 0:
+                                        retry_refresh = True
+                                    else:
+                                        raise AdmissionError('open_gate_changed')
+                                if not retry_refresh:
+                                    if self.limits.program_scope:
+                                        require_program_proof(self.store, snapshot, self.clock())
+                                    for inst in instruments:
+                                        self.external.check_order(dict(instrument=inst.dump()))
+                                    if self.settings.read() != config:
+                                        raise ValueError('config_version_changed')
+                                    block_reason = self._open_gate_block_reason(
+                                        watch_current, now, initial_stop_epoch=initial_stop_epoch)
+                                    if block_reason is not None:
+                                        block = ValueError(block_reason)
+                                        block.gate_audit_only = True
+                                        leverage_can_open.last_error = block
+                                        return False
+                                    return True
+                        raise AdmissionError('open_gate_changed')
+                    except Exception as exc:
+                        leverage_can_open.last_error = exc
+                        return False
+
+                leverage_can_open.last_error = None
                 try:
-                    quote = maker.quote_maker(instruments, books, fees, rates, funding, turnovers, effective,
-                                              values, available, self.limits.leg, interests, self.clock())
-                except ValueError as error:
-                    if str(error) == 'review_rejected':
-                        maker_gap = error.top_gap_bps
-                        error.top_gap_bps = min(maker_gap, getattr(taker_error, 'top_gap_bps', dec('1e20')))
-                        if plain_taker_reason == 'size_too_small' and maker_gap <= 0:
-                            taker_error.top_gap_bps = error.top_gap_bps
-                            raise taker_error from error
+                    self.accounts.ensure_opening_leverage(
+                        pending_leverage.contracts, self.store, leverage_can_open, instruments=instruments)
+                except ValueError as exc:
+                    last_err = getattr(leverage_can_open, 'last_error', None)
+                    if last_err is not None:
+                        if str(exc) == 'leverage_set_skipped' and not getattr(last_err, 'gate_audit_only', False):
+                            raise last_err from exc
+                        details = review_failure_details(last_err)
+                        if isinstance(last_err, AdmissionError) and 'cause' not in details:
+                            details['cause'] = last_err.reason
+                        if 'cause' in details:
+                            details['gate_cause'] = details['cause']
+                        exc.leverage_gate_details = details
                     raise
-                routed_legs = [n for n, inst in enumerate(instruments) if oi_urls(inst.market)]
-                if any(n not in quote['sizing']['oi_legs_used'] for n in routed_legs):
-                    missing = (n for n in routed_legs if n not in quote['sizing']['oi_legs_used'])
-                    raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
-                evidence = opening_limits.outlier(tuple(i.market.exchange for i in instruments), books,
-                         self.reference_snapshot(instruments), quote['excess_bps'], self.clock())
-                quote.update(taker_fees=fees)
+                finally:
+                    leverage_wrote = leverage_wrote or bool(getattr(self.accounts, 'last_ensure_wrote', False))
+                post_write_review = leverage_wrote
+                if not watch_current() or self.clock()-now > 120:
+                    raise AdmissionError('open_gate_changed')
+                self._check_review_risk(values)
+                if not self.can_open():
+                    raise AdmissionError('open_gate_changed')
+                self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=(item is not None))
+                review_options.pop('prefetched_book_attempt', None)
+                books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
+            if maker_entry:
                 if self.clock()-now > 120:
-                    raise ValueError('open_gate_changed')
-                return self._open_maker_pair(identity, base, instruments, books, quote, funding, turnovers,
+                    raise AdmissionError('open_gate_changed')
+                return self._open_maker_pair(identity, base, instruments, books, fill, funding, turnovers,
                                              evidence, config, item=item)
             if not self.can_open():
-                if self._reconcile_if_refresh_pending() and self.can_open():
-                    self.check_new_risk(values)
+                if self._certify_refresh_pending_locally() and self.can_open():
+                    self._check_review_risk(values)
             if self.clock()-now>120 or not self.can_open():
                 raise ValueError('open_gate_changed')
             pair=dict(id=uuid.uuid4().hex,trigger_id=identity,base=base,state='OPENING',opened_at=self.clock(),
@@ -1932,8 +2138,38 @@ class Engine:
             reason=(error.reason if isinstance(error,AdmissionError) else str(error)
                     if isinstance(error,ValueError) and str(error) in REVIEW_SKIP_REASONS + (
                         'review_rejected', 'size_too_small', 'config_unreadable') else 'review_failed_closed')
-            if watch_eligible and (self._current_pause_epoch() != pause_epoch or self._last_stop_mtime_ns is not None
-                                   or self.store.meta('state') in ('HALTING', 'HALTED')):
+            pause_changed = watch_eligible and (
+                self._current_pause_epoch() != pause_epoch or self._last_stop_mtime_ns is not None
+                or self.store.meta('state') in ('HALTING', 'HALTED'))
+            if item is not None and leverage_wrote and self.clock() >= item.expires_at:
+                extra = dict(post_write_reason=reason, post_write_stage='post_write_review',
+                             **getattr(error, 'leverage_gate_details', {}))
+                if isinstance(error, BitgetLeverageSkipped):
+                    extra['cause'] = error.cause
+                elif reason == 'review_failed_closed':
+                    extra.update(review_failure_details(error))
+                self._finish_watch(item, reason if reason in RECOVERABLE else item.last_reason, 'watch_expired', **extra)
+                if pause_changed:
+                    self._abandon_watches()
+                return
+            if reason == 'leverage_set_failed':
+                extra = dict(getattr(error, 'leverage_gate_details', {}))
+                if item is not None and post_write_review:
+                    extra.setdefault('post_write_stage', 'post_write_review')
+                    extra.setdefault('post_write_reason', reason)
+                if item is not None:
+                    self._finish_watch(item, reason, 'watch_abandoned', **extra)
+                else:
+                    self.store.skip(identity, reason, stage='review', **extra)
+                if pause_changed:
+                    self._abandon_watches()
+                return
+            if item is not None and not post_write_review and reason == 'leverage_set_skipped':
+                self._finish_watch(item, reason, 'watch_abandoned', **getattr(error, 'leverage_gate_details', {}))
+                if pause_changed:
+                    self._abandon_watches()
+                return
+            if pause_changed:
                 self._abandon_watches()
                 if item is None:
                     self.store.skip(identity, 'open_gate_changed', stage='watch_abandoned')
@@ -1948,6 +2184,10 @@ class Engine:
                 self._watch_rejection(payload, key, claimed_at, config, reason, item, pause_epoch)
                 return
             diagnostics={}
+            if isinstance(error, BitgetLeverageSkipped):
+                diagnostics['cause'] = error.cause
+            if hasattr(error, 'leverage_gate_details'):
+                diagnostics.update(error.leverage_gate_details)
             try:
                 details=getattr(error,'details',None) if isinstance(error,AdmissionError) or reason=='oi_missing' else None
                 if isinstance(details,dict):

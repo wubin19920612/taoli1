@@ -129,7 +129,7 @@ def history_url(m,now):
     raw,ex=m.raw_symbol,m.exchange
     if ex in ('binance','aster'):
         root='https://fapi.binance.com/fapi/v1/' if ex=='binance' else 'https://fapi.asterdex.com/fapi/v3/'
-        return root+'fundingRate?'+urlencode(dict(symbol=raw,startTime=int((now-172800)*1000),endTime=int(now*1000),limit=1000))
+        return root+'fundingRate?'+urlencode(dict(symbol=raw,startTime=int((now-172800)*1000),endTime=int(now*1000),limit=100 if ex=='binance' else 1000))
     if ex=='gate':
         return 'https://api.gateio.ws/api/v4/futures/usdt/funding_rate?'+urlencode(dict(contract=raw,limit=1000,**{'from':int(now-172800),'to':int(now)}))
     if ex=='bybit':

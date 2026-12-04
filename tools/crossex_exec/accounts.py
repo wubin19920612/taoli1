@@ -191,7 +191,7 @@ class BitgetLeverageSkipped(ValueError):
                                        'duplicate_rows', 'invalid_leverage') else 'settings_invalid'
 
 
-def record_leverage_outcome(store, error, *, exchange, symbol, step, outcome, stage=None):
+def record_leverage_outcome(store, error, *, exchange, symbol, step, outcome, stage=None, gate_error=None):
     try:
         details = exception_details(error)
         if isinstance(error, BitgetLeverageSkipped):
@@ -199,6 +199,19 @@ def record_leverage_outcome(store, error, *, exchange, symbol, step, outcome, st
         elif (type(error) is ValueError and len(error.args) == 1 and type(error.args[0]) is str
               and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', error.args[0])):
             details['cause'] = error.args[0]
+        if gate_error is not None:
+            gate = exception_details(gate_error)
+            details['gate_error_type'] = gate['error_type']
+            details['gate_location'] = gate['location']
+            gate_cause = getattr(gate_error, 'reason', None)
+            if (gate_cause is None and isinstance(gate_error, ValueError)
+                    and len(gate_error.args) == 1 and type(gate_error.args[0]) is str
+                    and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', gate_error.args[0])):
+                gate_cause = gate_error.args[0]
+            if gate_cause:
+                details['gate_cause'] = gate_cause
+                if details.get('cause') in (None, 'leverage_set_skipped'):
+                    details['cause'] = gate_cause
         store.event('LEVERAGE_OUTCOME', dict(exchange=exchange, symbol=symbol, step=step, outcome=outcome,
                                              stage=stage if isinstance(stage, str) else None, **details))
     except Exception:
@@ -346,6 +359,7 @@ class _LeverageAttempt:
 
     def on_send(self):
         self.deadline()  # Includes the durable audit commit and request signing.
+        self.require_open()
         self.stage = 'write'
         self.sent = True
 
@@ -410,6 +424,10 @@ class Accounts:
         self.bitget_symbol_configs = {}
         self._bitget_settings_lock = threading.Lock()
         self._bitget_settings_cache = None
+        self._bitget_settings_epoch = 0
+        self._bitget_settings_seq = 0
+        self._bitget_settings_cache_seq = 0
+        self.last_ensure_wrote = False
 
     @property
     def fees_by_market(self):
@@ -627,42 +645,56 @@ class Accounts:
         return dict(result,complete=True)
 
     def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False, cache_only=False):
-        self.bitget_symbol_configs.pop(symbol, None)
         cached = None
         can_cache = (getattr(type(self.bitget), 'settings', None) is _BITGET_SETTINGS
                      and 'settings' not in getattr(self.bitget, '__dict__', {}))
-        if use_cached_settings and deadline is None and can_cache:
-            with self._bitget_settings_lock:
-                entry = self._bitget_settings_cache
-                if entry is not None and 0 <= self.clock() - entry[0] < 60:
-                    cached = entry
+        with self._bitget_settings_lock:
+            self.bitget_symbol_configs.pop(symbol, None)
+            read_epoch = self._bitget_settings_epoch
+            entry = self._bitget_settings_cache
+            if (use_cached_settings and deadline is None and can_cache
+                    and entry is not None and 0 <= self.clock() - entry[0] < 60):
+                cached = entry
+                req_seq = self._bitget_settings_cache_seq
+            else:
+                self._bitget_settings_seq += 1
+                req_seq = self._bitget_settings_seq
         if cache_only and cached is None:
             raise BitgetLeverageSkipped(symbol, 'settings_cache_miss')
         try:
-            if cached is not None:
-                data = deepcopy(cached[1])
-            else:
-                data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
-        except Exception:
-            if can_cache:
-                with self._bitget_settings_lock:
-                    self._bitget_settings_cache = None
-            raise BitgetLeverageSkipped(symbol, 'settings_read_failed') from None
-        try:
+            try:
+                if cached is not None:
+                    data = deepcopy(cached[1])
+                else:
+                    data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
+            except Exception:
+                raise BitgetLeverageSkipped(symbol, 'settings_read_failed') from None
             leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
             if deadline is not None:
                 deadline()
+        except Exception:
             if cached is None and can_cache:
                 with self._bitget_settings_lock:
-                    self._bitget_settings_cache = (self.clock(), deepcopy(data))
-        except Exception:
-            if can_cache:
-                with self._bitget_settings_lock:
-                    self._bitget_settings_cache = None
+                    if self._bitget_settings_cache_seq <= req_seq:
+                        self._invalidate_bitget_settings_locked()
             raise
-        if leverage is not None:
-            self.bitget_symbol_configs[symbol] = dict(marginMode='crossed', leverage=str(leverage))
+        confirmed = deadline is not None and not allow_missing and _opening_leverage_allowed(leverage)
+        with self._bitget_settings_lock:
+            if self._bitget_settings_epoch != read_epoch or self._bitget_settings_cache_seq > req_seq:
+                raise BitgetLeverageSkipped(symbol, 'settings_cache_miss' if cache_only else 'settings_read_failed')
+            if cached is None and can_cache:
+                if confirmed:
+                    self._bitget_settings_epoch += 1
+                self._bitget_settings_cache = (self.clock(), deepcopy(data))
+                self._bitget_settings_cache_seq = req_seq
+            if leverage is not None:
+                self.bitget_symbol_configs[symbol] = dict(marginMode='crossed', leverage=str(leverage))
         return leverage
+
+    def _invalidate_bitget_settings_locked(self):
+        self._bitget_settings_epoch += 1
+        self._bitget_settings_cache = None
+        self._bitget_settings_cache_seq = self._bitget_settings_seq
 
     def _read_leverage(self, exchange, symbol, deadline, *, allow_missing=False):
         if exchange == 'bitget':
@@ -707,11 +739,16 @@ class Accounts:
             if not _opening_leverage_allowed(leverage):
                 mismatches.append((exchange, i.symbol))
         if mismatches:
+            if cache_only and any(ex == 'crossex' and symbol not in self.leverages for ex,symbol in mismatches):
+                # A watch retry needs an observed value to diagnose a mismatch.
+                raise ValueError('leverage_set_skipped')
             raise LeverageMismatch(mismatches)
 
     def ensure_opening_leverage(self, contracts, store, can_open, *, instruments=()):
         any_sent = False
+        self.last_ensure_wrote = False
         current = dict(exchange=None, symbol=None, step='start')
+        attempt = None
         try:
             deadline = _LeverageDeadline(self.clock)
             targets = {('crossex', i.symbol): _crossex_leverage_target(i.default_leverage)
@@ -731,11 +768,14 @@ class Accounts:
                 target = targets.get((exchange, symbol), TARGET_LEVERAGE)
                 attempt = _LeverageAttempt(exchange, symbol, venue, store, can_open, self.clock, deadline, before, target)
                 try:
+                    if exchange == 'bitget':
+                        with self._bitget_settings_lock:
+                            self._invalidate_bitget_settings_locked()
                     attempt.set_and_confirm(self._read_leverage)
                 except Exception:
                     if exchange == 'bitget' and attempt.sent:
                         with self._bitget_settings_lock:
-                            self._bitget_settings_cache = None
+                            self._invalidate_bitget_settings_locked()
                     raise
                 finally:
                     any_sent = any_sent or attempt.sent
@@ -744,8 +784,11 @@ class Accounts:
         except Exception as error:
             outcome = 'leverage_set_failed' if any_sent else 'leverage_set_skipped'
             stage = getattr(attempt, 'stage', None) if current['step'] == 'set_and_confirm' else None
-            record_leverage_outcome(store, error, **current, outcome=outcome, stage=stage)
+            record_leverage_outcome(store, error, **current, outcome=outcome, stage=stage,
+                                    gate_error=getattr(can_open, 'last_error', None))
             raise ValueError(outcome) from None
+        finally:
+            self.last_ensure_wrote = any_sent
 
     def program_activity(self,contracts,start_ms,end_ms):
         """Only funding and independent counters for exact program symbols.
