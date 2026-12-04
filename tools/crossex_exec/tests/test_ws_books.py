@@ -2,6 +2,8 @@
 import base64
 from contextlib import contextmanager
 from dataclasses import replace
+from decimal import Decimal, Inexact, localcontext
+from fractions import Fraction
 import gzip
 import hashlib
 import json
@@ -22,7 +24,7 @@ import zlib
 from tools.fill_sim.core import Market, Spec, dec
 from tools.crossex_exec.market import parse_execution_book
 from tools.crossex_exec.policy import Instrument
-from tools.crossex_exec.trigger_bus import CandidateBus, WakeHub
+from tools.crossex_exec.trigger_bus import CandidateBus, WakeHub, _align_tick
 from tools.crossex_exec import ws_books as ws
 from tools.crossex_exec import ws_wire as wire
 
@@ -543,6 +545,92 @@ def snapshot(inst, stamp, bids=None, asks=None, u=10):
 
 
 class BookTests(unittest.TestCase):
+    def test_align_tick_matches_fraction_divmod(self):
+        prices = [Decimal(s) for s in (
+            "0", "-0E+999", "2.5000", "-2.5001", "1.24999999999999999999999999999",
+            "1.25000000000000000000000000001", "-1E-1000", "123456789E+1000",
+        )] + [Fraction(5, 2), Fraction(-13, 7), Fraction(1, 10**1000), 3]
+        for price in prices:
+            for tick in (Fraction(1, 4), Fraction(3, 7), Fraction(7, 10**1001)):
+                for upward in (False, True):
+                    with self.subTest(price=price, tick=tick, upward=upward):
+                        count, rem = divmod(Fraction(price), tick)
+                        expected = (count + int(upward and bool(rem))) * tick
+                        actual = _align_tick(price, tick, upward=upward)
+                        self.assertIs(type(actual), Fraction)
+                        self.assertEqual(actual.as_integer_ratio(), expected.as_integer_ratio())
+
+        for special in ("NaN", "sNaN", "Infinity", "-Infinity"):
+            price, tick = Decimal(special), Fraction(1, 4)
+            with self.subTest(special=special):
+                with self.assertRaises((ValueError, OverflowError)) as original:
+                    divmod(Fraction(price), tick)
+                with self.assertRaises(type(original.exception)):
+                    _align_tick(price, tick, upward=True)
+
+    def test_apply_preserves_quantity_precision_and_zero_levels(self):
+        with localcontext() as ctx:
+            ctx.prec = 6
+            for factor in (1, Decimal("1"), Decimal("1.00"), Decimal("0.01")):
+                for raw in ("1.2300", "1234567.89", 12, 0.1, Decimal("2E+3")):
+                    with self.subTest(factor=factor, raw=raw):
+                        table = {}
+                        ws._apply(table, [{"p": "99", "s": raw}], factor, False)
+                        expected = dec(raw) * factor
+                        self.assertEqual(table[Decimal(99)].as_tuple(), expected.as_tuple())
+                        ws._apply(table, [["99", "-0"]], factor, False)
+                        self.assertEqual(table[Decimal(99)].as_tuple(), expected.as_tuple())
+                        ws._apply(table, [["99", "0"], ["99", "0"]], factor, True)
+                        self.assertEqual(table, {})
+            ctx.traps[Inexact] = True
+            with self.assertRaises(Inexact):
+                ws._apply({}, [["99", "1.234567"]], 1, False)
+
+    def test_apply_rejects_invalid_price_and_quantity(self):
+        for raw in (True, False, None, [], "invalid", "NaN", Decimal("sNaN"), "Inf", float("-inf")):
+            for row in ([raw, "0"], ["99", raw]):
+                with self.subTest(row=row):
+                    with self.assertRaises(ValueError) as original:
+                        dec(raw)
+                    with self.assertRaisesRegex(ValueError, str(original.exception)):
+                        ws._apply({}, [row], 1, True)
+        for row in (["0", "0"], ["-1", "0"], ["99", "-0.001"]):
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "invalid_level"):
+                ws._apply({}, [row], Decimal("0.01"), True)
+
+    def test_top_projects_five_and_retains_best_fifty(self):
+        for size in (0, 4, 5, 49, 50, 51, 100):
+            for reverse in (False, True):
+                with self.subTest(size=size, reverse=reverse):
+                    # Interleave the two halves so insertion order differs from price order.
+                    keys = [Decimal(i) for i in (*range(0, size, 2), *range(1, size, 2))]
+                    table = {p: p + 1 for p in keys}
+                    ordered = sorted(table.items(), reverse=reverse)
+                    self.assertEqual(ws._top(table, reverse), tuple(ordered[:5]))
+                    self.assertEqual(table, dict(ordered[:50]))
+
+    def test_book_skew_uses_exact_exchange_ms_and_legacy_fallback(self):
+        legs = [instrument("binance"), instrument("okx")]
+        engine = ws.WsBooks(legs)
+        # These adjacent millisecond stamps collapse to the same float seconds.
+        base = 2**53
+        now = (base + 1) / 1000
+        for leg, stamp in zip(legs, (base, base + 1)):
+            feed = feed_for(engine, leg)
+            deliver(feed, ack(feed, feed.wire.commands()[0]))
+            deliver(feed, snapshot(leg, stamp), now)
+            state = feed.states[leg.market.raw_symbol]
+            view = state.view
+            self.assertIs(type(view.exchange_ms), int)
+            self.assertEqual(view.exchange_ms, stamp)
+            self.assertEqual(view.exchange_at, now)
+        self.assertEqual(engine.read_books(legs, now, max_skew_ms=0.5)[1], "book_skew")
+        self.assertIsNotNone(engine.read_books(legs, now, max_skew_ms=1)[0])
+        state.view = ws.BookView(view.bids, view.asks, view.received_at, view.exchange_at,
+                                 view.shard_epoch, view.slot_epoch)
+        self.assertEqual(state.view.exchange_ms, 0)
+        self.assertIsNotNone(engine.read_books(legs, now, max_skew_ms=0.5)[0])
+
     def test_gate_ack_must_match_request_operation_topic_and_epoch(self):
         btc, eth = instrument("gate"), instrument("gate", "ETH")
         engine = ws.WsBooks([btc, eth])

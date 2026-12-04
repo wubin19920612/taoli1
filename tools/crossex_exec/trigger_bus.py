@@ -1,6 +1,7 @@
 """候选只是协调器复核的提示。挂单对冲腿告警独立于候选队列。"""
 from collections import defaultdict, OrderedDict
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 import math
 import threading
@@ -35,6 +36,7 @@ class Candidate:
     enqueued_at: float
     bounds: tuple  # 顺序为双 Taker、买 Maker、卖 Maker，单位是比率。
     token: object
+    updated_at: float = 0.0
 
 
 @dataclass(slots=True)
@@ -55,16 +57,32 @@ def _compatible(buy, sell):
 
 def _upper(numerator, denominator):
     # 向外包围两次转换和除法的舍入误差；阈值边界留给 Decimal 精审。
-    high = math.nextafter(float(numerator), math.inf)
-    low = math.nextafter(float(denominator), 0.0)
+    num_f, den_f = float(numerator), float(denominator)
+    if not (math.isfinite(num_f) and math.isfinite(den_f)):
+        raise OverflowError("float_overflow")
+    high = math.nextafter(num_f, math.inf)
+    low = math.nextafter(den_f, 0.0)
     if low <= 0:
         return math.inf
     return math.nextafter(high / low, math.inf) - 1.0
 
 
 def _align_tick(price, tick, *, upward):
-    # Fraction.divmod uses integer numerator/denominator arithmetic throughout.
-    count, remainder = divmod(Fraction(price), tick)
+    if isinstance(price, Decimal) and price.is_finite():
+        sign, digits, exponent = price.as_tuple()
+        p_num, p_den = 0, 1
+        for digit in digits:
+            p_num = p_num * 10 + digit
+        if sign:
+            p_num = -p_num
+        if p_num:
+            if exponent < 0:
+                p_den = 10 ** -exponent
+            else:
+                p_num *= 10 ** exponent
+        count, remainder = divmod(p_num * tick.denominator, p_den * tick.numerator)
+    else:
+        count, remainder = divmod(Fraction(price), tick)
     if upward and remainder:
         count += 1
     return count * tick
@@ -266,8 +284,9 @@ class CandidateBus:
                         continue
                 first = previous.first_seen_at if previous else max(buy.received_at, sell.received_at)
                 queued = self._pending.get(pair)
-                enqueued_at = queued.enqueued_at if queued else time.time()
-                candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token)
+                pushed_at = time.time()
+                enqueued_at = queued.enqueued_at if queued else pushed_at
+                candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at)
                 self._crossings[pair] = _Crossing(token.epochs, first, bounds)
                 if pair not in self._pending and len(self._pending) == self.capacity:
                     self._pending.popitem(last=False)

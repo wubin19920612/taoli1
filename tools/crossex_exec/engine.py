@@ -245,7 +245,8 @@ class Engine:
         self.ws_session = None
         self.ws_markets = {}
         self.ws_counts = Counter()
-        self.ws_latency = {key: deque(maxlen=256) for key in ('local_receipt_to_review', 'local_receipt_to_write')}
+        self.ws_latency = {key: deque(maxlen=256) for key in (
+            'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review')}
         self._ws_recent = {}
         self._watch = {}
         self._watch_recent_until: dict[tuple[str, str], float] = {}
@@ -2052,7 +2053,12 @@ class Engine:
             if self._ws_recent.get(key) == revision:
                 return
             self._ws_recent[key] = revision
-            self.ws_latency['local_receipt_to_review'].append((now - candidate.received_at) * 1000)
+            total_ms = (now - candidate.received_at) * 1000
+            pushed_at = candidate.updated_at or candidate.enqueued_at
+            rx_ms = min(total_ms, max(0.0, (pushed_at - candidate.received_at) * 1000))
+            self.ws_latency['local_receipt_to_review'].append(total_ms)
+            self.ws_latency['rx_to_enqueue'].append(rx_ms)
+            self.ws_latency['enqueue_to_review'].append(total_ms - rx_ms)
             return self._review_claimed(None, now, candidate=candidate)
 
     def _finish_watch(self, item, reason, stage, **details):

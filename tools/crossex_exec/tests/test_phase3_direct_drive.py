@@ -1,4 +1,5 @@
 """WP4 离线验收。使用真实 SQLite、WS 帧、写前屏障及回环私有 HTTP。"""
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import replace
 import http.client
@@ -10,14 +11,14 @@ import statistics
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 import pytest
 
 from tools.crossex_exec import api, maker, transport
 from tools.crossex_exec.admission import AdmissionError
-from tools.crossex_exec.__main__ import Phase3Coordinator, ShadowPoller
+from tools.crossex_exec.__main__ import Phase3Coordinator, ShadowPoller, _SeenTriggers, consume_triggers
 from tools.crossex_exec.accounts import Accounts, LeverageMismatch
 from tools.crossex_exec.adapters import CrossEx, Bitget
 from tools.crossex_exec.engine import Engine
@@ -164,6 +165,117 @@ def test_background_poll_does_not_hold_coordinator():
     finally:
         finish.set()
         poller.stop()
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_shadow_old_rows_yield_at_budget(sim, cached):
+    rows = [{'id': f'old-{n}'} for n in range(200)]
+    seen = _SeenTriggers()
+    with sim.store.transaction():
+        for row in rows:
+            assert sim.store.claim(row['id'], {})
+            if cached:
+                seen.add(row['id'])
+    engine = Mock()
+    engine.can_open.return_value = True
+    pending = deque(rows)
+    mono = Mock(side_effect=[0.0, 0.0005, 0.001])
+    queries = []
+    sim.store.db.set_trace_callback(queries.append)
+    try:
+        consume_triggers(engine, sim.store, SimpleNamespace(poll=lambda: []), pending,
+                         seen_ids=seen, monotonic=mono, budget_seconds=.001)
+    finally:
+        sim.store.db.set_trace_callback(None)
+    engine.can_open.assert_called_once_with()
+    engine.ingest.assert_not_called()
+    assert list(pending) == rows[2:]
+    assert len(queries) == (0 if cached else 2)
+    assert all(seen.contains(row['id']) for row in rows[:2])
+
+
+def test_shadow_poller_keeps_seen_page_quiet(sim):
+    old = {'id': 'old'}
+    new = {'id': 'new'}
+    assert sim.store.claim(old['id'], {})
+    seen = _SeenTriggers()
+    seen.add(old['id'])
+    source = Mock()
+    source.poll.side_effect = [[old], [old, new]]
+    hub = WakeHub()
+    poller = ShadowPoller(source, hub, is_seen=seen.contains, interval_fn=Mock(side_effect=[1.0, 0.01]))
+    for delay, expected_seq, expected_rows in [(1.0, 0, []), (0.05, 1, [new])]:
+        poller.done.clear()
+        with patch.object(poller.done, 'wait', side_effect=lambda _: poller.done.set()) as wait:
+            poller._run()
+        wait.assert_called_once_with(delay)
+        assert hub.wake_seq == expected_seq
+        assert poller.poll() == expected_rows
+
+
+def test_shadow_gate_retains_unclaimed_row_for_recovery(sim):
+    first, blocked = {'id': 'first'}, {'id': 'blocked'}
+    seen, pending = _SeenTriggers(), deque()
+    source, engine = Mock(), Mock()
+    source.poll.side_effect = [[first, blocked], [], []]
+    engine.can_open.side_effect = [False, True, False, True, True, False, True, True]
+    engine.last_ingest_yielded = False
+    engine.ingest.side_effect = lambda row: sim.store.claim(row['id'], {})
+
+    consume_triggers(engine, sim.store, source, pending, seen_ids=seen)
+    source.poll.assert_not_called()
+    # Gate closes while poll() is running: neither row is ingested and both stay pending.
+    consume_triggers(engine, sim.store, source, pending, seen_ids=seen, monotonic=lambda: 0)
+    engine.ingest.assert_not_called()
+    assert list(pending) == [first, blocked] and not seen.contains('first')
+    consume_triggers(engine, sim.store, source, pending, seen_ids=seen, monotonic=lambda: 0)
+    engine.ingest.assert_called_once_with(first)
+    assert list(pending) == [blocked] and not seen.contains('blocked')
+    consume_triggers(engine, sim.store, source, pending, seen_ids=seen)
+    engine.ingest.assert_called_with(blocked)
+    assert not pending and sim.store.db.execute("SELECT 1 FROM triggers WHERE id='blocked'").fetchone()
+
+
+def test_shadow_ingest_failure_before_claim_can_retry(sim):
+    row = {'id': 'retry'}
+    source = SimpleNamespace(poll=Mock(side_effect=[[row], []]))
+    seen, pending = _SeenTriggers(), deque()
+    engine = Mock()
+    engine.can_open.return_value = True
+    engine.ingest.side_effect = RuntimeError('before claim')
+    with pytest.raises(RuntimeError, match='before claim'):
+        consume_triggers(engine, sim.store, source, pending, seen_ids=seen)
+    assert not seen.contains(row['id']) and list(pending) == [row]
+    engine.ingest.side_effect = lambda r: sim.store.claim(r['id'], {})
+    consume_triggers(engine, sim.store, source, pending, seen_ids=seen)
+    assert engine.ingest.call_count == 2 and not pending
+    assert sim.store.db.execute("SELECT 1 FROM triggers WHERE id='retry'").fetchone()
+
+
+@pytest.mark.parametrize('enqueued_offset,updated_offset,rx_ms,queue_ms', [
+    (-.375, -.375, 125., 375.),
+    (-.625, -.125, 375., 125.),
+    (-.625, -.625, 0., 500.),
+    (.125, .125, 500., 0.),
+])
+def test_ws_review_latency_segments(sim, enqueued_offset, updated_offset, rx_ms, queue_ms):
+    sim.trigger()
+    engine = sim.engine
+    books = sim.market.books(list(sim.market.mapping.values()))
+    for book in books:
+        book.asks = [[str(dec(book.bids[0][0]) + dec('.01')), '10']]
+    with patch('time.time', side_effect=engine.clock):
+        ws = feed(engine, books, mode=1)
+        now = engine.clock()
+        candidate = ws.bus.pop()
+        assert candidate is not None
+        candidate = replace(candidate, received_at=now - .5, enqueued_at=now + enqueued_offset,
+                            updated_at=now + updated_offset)
+        engine.ingest_ws(candidate, now=now)
+    assert list(engine.ws_latency['local_receipt_to_review']) == [500.]
+    assert list(engine.ws_latency['rx_to_enqueue']) == [rx_ms]
+    assert list(engine.ws_latency['enqueue_to_review']) == [queue_ms]
+    assert rx_ms + queue_ms == 500.
 
 
 @pytest.mark.parametrize('mode', [0, 1, 2, 3])

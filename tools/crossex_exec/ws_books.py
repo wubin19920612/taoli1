@@ -2,9 +2,10 @@
 from collections import defaultdict, deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, MIN_ETINY
 from fractions import Fraction
 from functools import partial
+import heapq
 import json
 import math
 import queue
@@ -91,6 +92,7 @@ class BookView:
     exchange_at: float
     shard_epoch: int
     slot_epoch: int
+    exchange_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +160,8 @@ def _integer(value):
 def _apply(table, rows, factor, delta):
     if not isinstance(rows, list) or len(rows) > 100:
         raise ValueError("invalid_depth")
+    unit = factor == 1
+    unit_exp = factor.as_tuple().exponent if unit and isinstance(factor, Decimal) else 0
     for row in rows:
         if isinstance(row, dict):
             p, q = row["p"], row["s"]
@@ -165,7 +169,23 @@ def _apply(table, rows, factor, delta):
             p, q = row[:2]
         else:
             raise ValueError("invalid_level_shape")
-        p, q = dec(p), dec(q) * factor
+        try:
+            p = Decimal(p) if type(p) is str else dec(p)
+            if not p.is_finite():
+                raise ValueError("nonfinite_number")
+            q = Decimal(q) if type(q) is str else dec(q)
+            if not q.is_finite():
+                raise ValueError("nonfinite_number")
+        except InvalidOperation:
+            raise ValueError("invalid_number") from None
+        if not unit:
+            q *= factor
+        elif unit_exp:
+            # Adding zero at the product's exponent preserves trailing zeros for factors like 1.00.
+            exponent = max(MIN_ETINY, q.as_tuple().exponent + unit_exp)
+            q += Decimal((0, (0,), exponent))
+        else:
+            q = +q  # Multiplication by 1 also rounds to the active Decimal context.
         if p <= 0 or q < 0:
             raise ValueError("invalid_level")
         if q:
@@ -175,10 +195,14 @@ def _apply(table, rows, factor, delta):
 
 
 def _top(table, reverse):
-    prices = sorted(table, reverse=reverse)
-    for price in prices[50:]:
-        del table[price]
-    return tuple((p, table[p]) for p in prices[:5])
+    if len(table) <= 50:
+        prices = heapq.nlargest(5, table) if reverse else heapq.nsmallest(5, table)
+    else:
+        prices = sorted(table, reverse=reverse)
+        for price in prices[50:]:
+            del table[price]
+        prices = prices[:5]
+    return tuple((p, table[p]) for p in prices)
 
 
 def _exchange_stamp(ex, row, envelope):
@@ -241,7 +265,7 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     if is_depth:
         state.bids, state.asks = bids, asks
     state.last_u, state.last_seq, state.stamp = u, seq, stamp
-    return BookView(top_bids, top_asks, received_at, stamp / 1000, shard_epoch, state.epoch)
+    return BookView(top_bids, top_asks, received_at, stamp / 1000, shard_epoch, state.epoch, exchange_ms=stamp)
 
 
 class _Feed:
@@ -665,7 +689,7 @@ class WsBooks:
                 revisions.append(state.revision)
         if len(views) >= 2:
             # 交易所协议提供整数毫秒，直接使用已校验的毫秒值避免边界浮点误差。
-            stamps = [round(v.exchange_at * 1000) for v in views]
+            stamps = [v.exchange_ms or round(v.exchange_at * 1000) for v in views]
             if max(stamps) - min(stamps) > max_skew_ms:
                 return None, "book_skew"
         books = []
@@ -676,11 +700,14 @@ class WsBooks:
                 # 同一次行情推送的所有有向边共享顶档换算；缓存生命周期限于本帧。
                 key = id(view)
                 if key not in top_cache:
-                    # Preserve exact ratios before tick rounding, including mapped markets.
-                    m = Fraction(inst.multiplier)
-                    sides = [((Fraction(p) / m, Fraction(q) * m),)
-                             for p, q in (view.bids[0], view.asks[0])]
-                    top_cache[key] = Book(*sides, view.received_at, view.exchange_at)
+                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
+                        top_cache[key] = Book((view.bids[0],), (view.asks[0],), view.received_at, view.exchange_at)
+                    else:
+                        # Preserve exact ratios before tick rounding, including mapped markets.
+                        m = Fraction(inst.multiplier)
+                        sides = [((Fraction(p) / m, Fraction(q) * m),)
+                                 for p, q in (view.bids[0], view.asks[0])]
+                        top_cache[key] = Book(*sides, view.received_at, view.exchange_at)
                 books.append(top_cache[key])
         return books, BookToken(tuple(epochs), tuple(v.received_at for v in views), tuple(revisions))
 

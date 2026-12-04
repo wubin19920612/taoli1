@@ -1,8 +1,8 @@
 """python -m tools.crossex_exec run --env-file /private/path (shadow by default)."""
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import replace
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import http.client
 import json
 import os
@@ -200,14 +200,46 @@ def _trigger_priority(row):
     return 0.0
 
 
-def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0):
+class _SeenTriggers:
+    """Share DB-confirmed trigger IDs between the coordinator and shadow poller."""
+    def __init__(self, limit=4096):
+        self._limit = limit
+        self._ids = OrderedDict()
+        self._lock = threading.Lock()
+
+    def contains(self, key):
+        with self._lock:
+            if key not in self._ids:
+                return False
+            self._ids.move_to_end(key)
+            return True
+
+    def add(self, key):
+        with self._lock:
+            self._ids[key] = None
+            self._ids.move_to_end(key)
+            if len(self._ids) > self._limit:
+                self._ids.popitem(last=False)
+
+
+def _trigger_exists(store, row_id):
+    with getattr(store, 'lock', nullcontext()):
+        exists = bool(store.db.execute('SELECT 1 FROM triggers WHERE id=?', (row_id,)).fetchone())
+        committed = exists and not getattr(store.db, 'in_transaction', False)
+    return exists, committed
+
+
+def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0, seen_ids=None):
     """单线程页内快扫：纯本地跳过在预算内连续推进，进入重度阶段立即让权回 tick。"""
     if not engine.can_open():
         return
     polled = source.poll()
+    can_open_ok = False
+    if polled and seen_ids is not None:
+        polled = [r for r in polled if not (isinstance(r, dict) and seen_ids.contains(r.get('id')))]
     if polled:
-        seen_ids = {r.get('id') for r in polled if isinstance(r, dict) and r.get('id') is not None}
-        tail = [r for r in pending_rows if not (isinstance(r, dict) and r.get('id') in seen_ids)]
+        polled_ids = {r.get('id') for r in polled if isinstance(r, dict) and r.get('id') is not None}
+        tail = [r for r in pending_rows if not (isinstance(r, dict) and r.get('id') in polled_ids)]
         merged = list(polled) + tail[:max(0, 600 - len(polled))]
         merged.sort(key=_trigger_priority, reverse=True)
         pending_rows.clear()
@@ -216,22 +248,50 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
         return
     mono = monotonic or getattr(time, 'monotonic', time.time)
     batch_started = mono()
+    checked = False
     while pending_rows:
-        if not engine.can_open():
+        if checked and mono() - batch_started >= budget_seconds:
             break
         row = pending_rows.popleft()
+        checked = True
         row_id = row.get('id') if isinstance(row, dict) else None
-        if row_id is not None and store.db.execute('SELECT 1 FROM triggers WHERE id=?', (row_id,)).fetchone():
+        if seen_ids is not None and seen_ids.contains(row_id):
             continue
-        engine.ingest(row)
+        if row_id is not None:
+            exists, committed = _trigger_exists(store, row_id)
+            if exists:
+                if seen_ids is not None and committed:
+                    seen_ids.add(row_id)
+                continue
+        if not can_open_ok:
+            try:
+                can_open_ok = bool(engine.can_open())
+            except Exception:
+                pending_rows.appendleft(row)
+                raise
+            if not can_open_ok:
+                pending_rows.appendleft(row)
+                break
+        try:
+            engine.ingest(row)
+        except Exception:
+            try:
+                claimed = row_id is not None and _trigger_exists(store, row_id)[0]
+            except Exception:
+                claimed = False
+            if not claimed:
+                pending_rows.appendleft(row)
+            raise
+        can_open_ok = False
         if bool(getattr(engine, 'last_ingest_yielded', True)) or mono() - batch_started >= budget_seconds:
             break
 
 
 class ShadowPoller:
     """后台拉取最新开放页，合并尚未被协调器取走的记录。"""
-    def __init__(self, source, hub):
+    def __init__(self, source, hub, *, is_seen=None, interval_fn=None):
         self.source, self.hub = source, hub
+        self.is_seen, self.interval_fn = is_seen, interval_fn
         self.lock = threading.Lock()
         self.rows = {}
         self.done = threading.Event()
@@ -240,21 +300,23 @@ class ShadowPoller:
     def _run(self):
         while not self.done.is_set():
             try:
-                rows = self.source.poll()
+                rows = []
+                for row in self.source.poll() or ():
+                    identity = row.get('id')
+                    if isinstance(identity, str) and (self.is_seen is None or not self.is_seen(identity)):
+                        rows.append((identity, row))
                 if rows:
                     with self.lock:
-                        for row in rows:
-                            identity = row.get('id')
-                            if isinstance(identity, str):
-                                self.rows.pop(identity, None)
-                                self.rows[identity] = row
+                        for identity, row in rows:
+                            self.rows.pop(identity, None)
+                            self.rows[identity] = row
                         while len(self.rows) > 600:
                             del self.rows[next(iter(self.rows))]
                     self.hub.notify('shadow')
+                delay = max(0.05, float(self.interval_fn())) if self.interval_fn else 0.25
             except Exception:
-                if self.done.wait(1):
-                    return
-            self.done.wait(.25)
+                delay = 1.25
+            self.done.wait(delay)
 
     def poll(self):
         with self.lock:
@@ -272,6 +334,7 @@ class Phase3Coordinator:
         self.engine, self.store, self.config = engine, store, config
         self.transports = transports
         self.hub = WakeHub()
+        self.seen_triggers = _SeenTriggers(4096)
         self.budget = PublicBudget()
         self.ws = self.warmer = None
         self.retired = []
@@ -407,10 +470,10 @@ class Phase3Coordinator:
                 watched=tick_due and not maker_busy and engine.step_watch()
                 more = self.dispatch()
                 if (not more or shadow_due) and not maker_busy and not watched and self.ws:
-                    consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001)
+                    consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001,seen_ids=self.seen_triggers)
                     shadow_due = False
                 elif not maker_busy and not watched and not self.ws:
-                    consume_triggers(engine,store,poller,pending_rows)
+                    consume_triggers(engine,store,poller,pending_rows,seen_ids=self.seen_triggers)
                     shadow_due = False
                 if now-last_status>=300:
                     emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
@@ -554,7 +617,8 @@ def main(argv=None):
             source=ShadowAPI(config.get('TAOLI_BASE_URL','http://127.0.0.1:8000'),
                              config.get('TAOLI_API_TOKEN',''),limit=200,status='open',poll_interval=0.25)
             api_service=None
-            poller = ShadowPoller(source, coordinator.hub)
+            poller = ShadowPoller(source, coordinator.hub, is_seen=coordinator.seen_triggers.contains,
+                                  interval_fn=lambda: 1.0 if engine.phase3_mode > 0 else 0.25)
             try:
                 engine.startup(tuple(filter(None,config.get('CROSSEX_BASES','').split(','))))
                 api_service=start_api(config,path,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin,
