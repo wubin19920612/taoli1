@@ -483,7 +483,7 @@ class _Feed:
         if ok:
             self.ping_due = self.ping_sent_at = self.ping_sent_rx = None
 
-    def handle(self, frame):
+    def handle(self, frame, *, batch_updates=None):
         if frame.opcode == 8:
             raise EOFError("peer_close")
         if frame.opcode >= 8 or frame.data is None:
@@ -523,15 +523,19 @@ class _Feed:
         except DATA_ERRORS:
             if not state.ack:
                 state.discard_staged()
+            if batch_updates is not None:
+                batch_updates.pop(state.inst.market.key, None)
             self.engine._gap(self, raw, state, notify=state.ack)
             return
         if not state.ack:
             if view is not None:
                 state.staged = view
         elif view is not None:
-            self.engine._publish(self, raw, state, view)
+            self.engine._publish(self, raw, state, view, batch_updates=batch_updates)
         elif state.view and self.engine.bus.hedge_timestamp_fault(state.inst.market.key, stamp / 1000):
             # 即使交易所序列重复，异常交易所时间也使在用的对冲盘口失效。
+            if batch_updates is not None:
+                batch_updates.pop(state.inst.market.key, None)
             self.engine._gap(self, raw, state)
 
     def heartbeat(self, now):
@@ -580,6 +584,7 @@ class _Feed:
         can_read = wire.want_send is None and (mask & (wire.want_recv or READ) or wire.buffered_read_ready())
         self.more = False
         self.pong_backlog = False
+        batch_updates = {}
         for _ in range(FRAME_BUDGET):
             frame = wire.next_frame()
             if frame is None and can_read:
@@ -588,7 +593,7 @@ class _Feed:
                 frame = wire.next_frame()
             if frame is None:
                 break
-            self.handle(frame)
+            self.handle(frame, batch_updates=batch_updates)
         else:
             self.more = True
             if can_read:
@@ -597,6 +602,9 @@ class _Feed:
             # FIFO: 严格按单调时钟判定尚未解析的队列中是否仍有按时收到的 Pong。
             self.pong_backlog = (bool(wire.buffer) and self.ping_due is not None
                                  and wire.last_rx_at is not None and wire.last_rx_at <= self.ping_due)
+        if batch_updates:
+            for key, (view, changed, depth_changed, published_at) in batch_updates.items():
+                self.engine._update_candidates(key, view, published_at, depth_changed=depth_changed, changed=changed)
         if wire.last_rx_at is not None:
             self.last_rx = max(self.last_rx, wire.last_rx_at)
         if wire.buffered_read_ready():
@@ -691,7 +699,7 @@ class WsBooks:
                 if entry is None:
                     return None, "unknown_market"
                 shard, slot = entry
-                if not slot.enabled or slot.inst != inst or shard.active is None:
+                if not slot.enabled or (slot.inst is not inst and slot.inst != inst) or shard.active is None:
                     return None, "inactive_book"
                 state = shard.active.states.get(inst.market.raw_symbol)
                 view = state.view if state and state.ack else None
@@ -769,7 +777,7 @@ class WsBooks:
             self.bus.invalidate((state.inst.market.key,))
         feed.sync((raw,))
 
-    def _publish(self, feed, raw, state, view):
+    def _publish(self, feed, raw, state, view, *, batch_updates=None):
         shard = feed.shard
         with self._lock:
             if shard.slots[raw].epoch != state.epoch or not shard.slots[raw].enabled:
@@ -791,13 +799,72 @@ class WsBooks:
                                      or old.asks[1:] != view.asks[1:]
                                      or old.bids[0][1] != view.bids[0][1]
                                      or old.asks[0][1] != view.asks[0][1])
+        if batch_updates is not None:
+            prev = batch_updates.get(key)
+            if prev is None:
+                batch_updates[key] = (view, changed, depth_changed, now)
+            else:
+                batch_updates[key] = (view, prev[1] or changed, prev[2] or depth_changed, now)
+            return
         self._update_candidates(key, view, now, depth_changed=depth_changed, changed=changed)
 
     def _update_candidates(self, key, view, now, **changes):
+        if not fresh_book(view, now, 1.0):
+            self.bus.clear_key(key)
+            return
+        peers = self.bus.peer_keys(key)
+        if not peers:
+            return
+        snap = {}
+        with self._lock:
+            for mk in peers:
+                entry = self._index.get(mk)
+                if entry is None:
+                    continue
+                shard, slot = entry
+                if not slot.enabled or shard.active is None:
+                    continue
+                state = shard.active.states.get(slot.inst.market.raw_symbol)
+                v = state.view if state and state.ack else None
+                if v is None or (v.shard_epoch, v.slot_epoch) != (shard.epoch, slot.epoch):
+                    continue
+                if not fresh_book(v, now, 1.0):
+                    continue
+                snap[mk] = (slot.inst, v, (mk, shard.epoch, slot.epoch), state.revision,
+                            v.exchange_ms or round(v.exchange_at * 1000))
+        if key not in snap:
+            self.bus.clear_key(key)
+            return
         cache = {}
 
-        def read_top(legs, now, *, max_skew_ms):
-            return self._read_books(legs, now, 1.0, max_skew_ms, cache)
+        def read_top(legs, _now, *, max_skew_ms):
+            if not (math.isfinite(max_skew_ms) and max_skew_ms > 0):
+                return None, "invalid_book_limits"
+            a_inst, b_inst = legs
+            sa = snap.get(a_inst.market.key)
+            sb = snap.get(b_inst.market.key)
+            if sa is None or sb is None:
+                return None, "book_stale"
+            if ((sa[0] is not a_inst and sa[0] != a_inst)
+                    or (sb[0] is not b_inst and sb[0] != b_inst)):
+                return None, "inactive_book"
+            if abs(sa[4] - sb[4]) > max_skew_ms:
+                return None, "book_skew"
+            books = []
+            for inst, v in ((sa[0], sa[1]), (sb[0], sb[1])):
+                vid = id(v)
+                book = cache.get(vid)
+                if book is None:
+                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
+                        book = Book((v.bids[0],), (v.asks[0],), v.received_at, v.exchange_at)
+                    else:
+                        m = Fraction(inst.multiplier)
+                        book = Book(((Fraction(v.bids[0][0]) / m, Fraction(v.bids[0][1]) * m),),
+                                    ((Fraction(v.asks[0][0]) / m, Fraction(v.asks[0][1]) * m),),
+                                    v.received_at, v.exchange_at)
+                    cache[vid] = book
+                books.append(book)
+            return books, BookToken((sa[2], sb[2]), (sa[1].received_at, sb[1].received_at), (sa[3], sb[3]))
 
         self.bus.update(key, view.received_at, read_top, now, **changes)
 

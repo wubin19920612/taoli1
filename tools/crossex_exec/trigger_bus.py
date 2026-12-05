@@ -99,6 +99,8 @@ class CandidateBus:
         self._pending = OrderedDict()
         self._crossings = {}
         self._edges = {}
+        self._peers = {}
+        self._align_cache = {}
         self._instruments = {}
         self._reader = None
         self._hedge_limit = self._hedge_quantity = None
@@ -126,8 +128,12 @@ class CandidateBus:
                         pairs.add((bk, sk))
                         edges[bk].append(edge)
                         edges[sk].append(edge)
+        peers = {k: frozenset({k, *(p[0] if p[1] == k else p[1] for p, _, _, _ in adj)})
+                 for k, adj in edges.items()}
         with self._lock:
             self._edges = edges
+            self._peers = peers
+            self._align_cache = {}
             self._instruments = {i.market.key: i for group in groups.values() for i in group}
             self._reader = read_books
             self._hedge_view = hedge_view
@@ -135,6 +141,17 @@ class CandidateBus:
             for table in (self._crossings, self._pending):
                 for pair in table.keys() - pairs:
                     del table[pair]
+
+    def peer_keys(self, key):
+        return self._peers.get(key, ())
+
+    def clear_key(self, key):
+        with self._lock:
+            if not self._pending and not self._crossings:
+                return
+            for pair, _, _, _ in self._edges.get(key, ()):
+                self._pending.pop(pair, None)
+                self._crossings.pop(pair, None)
 
     def register_hedge(self, market_key, side=None, *, max_age=1.0, limit_price=None, remaining_qty=None):
         """side 为对冲方向；省略时买卖两侧均受监控。传 None 注销。"""
@@ -215,6 +232,8 @@ class CandidateBus:
         self.hub.notify("maker_urgent")
 
     def check_top(self, key, old, new, now):
+        if self._hedge_key is None:
+            return
         with self._lock:
             if key != self._hedge_key:
                 return
@@ -239,37 +258,48 @@ class CandidateBus:
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
         with self._lock:
             graph = self._edges
-        aligned = {}
-        for pair, legs, buy_tick, sell_tick in graph.get(key, ()):
+            align_cache = self._align_cache
+        adj = graph.get(key, ())
+        if not adj:
+            return
+        outcomes = []
+        for pair, legs, buy_tick, sell_tick in adj:
             books, token = read_books(legs, now, max_skew_ms=self.max_skew_ms)
             if books is None:
-                with self._lock:
-                    if graph is not self._edges:
-                        return
-                    self._pending.pop(pair, None)
-                    self._crossings.pop(pair, None)
+                outcomes.append((pair, None, None, None))
                 continue
             buy, sell = books
             buy_bid_px = buy.bids[0][0]
-            bk_key = (pair[0], False, buy_bid_px)
-            maker_bid = aligned.get(bk_key)
-            if maker_bid is None:
+            bk_key = (pair[0], False)
+            cached = align_cache.get(bk_key)
+            if cached is not None and cached[0] == buy_bid_px and cached[1] is buy_tick:
+                maker_bid = cached[2]
+            else:
                 maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
-                aligned[bk_key] = maker_bid
+                align_cache[bk_key] = (buy_bid_px, buy_tick, maker_bid)
             sell_ask_px = sell.asks[0][0]
-            sk_key = (pair[1], True, sell_ask_px)
-            maker_ask = aligned.get(sk_key)
-            if maker_ask is None:
+            sk_key = (pair[1], True)
+            cached = align_cache.get(sk_key)
+            if cached is not None and cached[0] == sell_ask_px and cached[1] is sell_tick:
+                maker_ask = cached[2]
+            else:
                 maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
-                aligned[sk_key] = maker_ask
+                align_cache[sk_key] = (sell_ask_px, sell_tick, maker_ask)
             sell_bid, buy_ask = sell.bids[0][0], buy.asks[0][0]
             bounds = (_upper(sell_bid, buy_ask),
                       _upper(sell_bid, maker_bid) if maker_bid > 0 else -math.inf,
                       _upper(maker_ask, buy_ask))
-            best = max(bounds)
-            with self._lock:
-                if graph is not self._edges:
-                    return
+            outcomes.append((pair, bounds, token, max(buy.received_at, sell.received_at)))
+        notified = False
+        with self._lock:
+            if graph is not self._edges:
+                return
+            for pair, bounds, token, pair_first in outcomes:
+                if bounds is None:
+                    self._pending.pop(pair, None)
+                    self._crossings.pop(pair, None)
+                    continue
+                best = max(bounds)
                 previous = self._crossings.get(pair)
                 if previous and (previous.epochs != token.epochs or best < self.exit):
                     self._crossings.pop(pair)
@@ -283,7 +313,7 @@ class CandidateBus:
                 if previous and pair not in self._pending and not depth_changed:
                     if max(abs(x - y) for x, y in zip(previous.bounds, bounds)) < self.debounce:
                         continue
-                first = previous.first_seen_at if previous else max(buy.received_at, sell.received_at)
+                first = previous.first_seen_at if previous else pair_first
                 queued = self._pending.get(pair)
                 pushed_at = time.time()
                 enqueued_at = queued.enqueued_at if queued else pushed_at
@@ -292,6 +322,8 @@ class CandidateBus:
                 if pair not in self._pending and len(self._pending) == self.capacity:
                     self._pending.popitem(last=False)
                 self._pending[pair] = candidate
+                notified = True
+        if notified:
             self.hub.notify("candidate")
 
     def pop(self, now=None):

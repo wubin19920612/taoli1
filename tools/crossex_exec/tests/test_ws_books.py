@@ -645,6 +645,52 @@ class BookTests(unittest.TestCase):
         self.assertEqual(v3.bids[4][0], Decimal("95"))
         self.assertEqual(v3.asks, v2.asks)
 
+    def test_service_coalesces_same_key_updates_and_preserves_immediate_check_top(self):
+        legs = [instrument("binance"), instrument("okx")]
+        bus = CandidateBus(enter_bps=1)
+        engine = ws.WsBooks(legs, bus=bus)
+        feeds = [feed_for(engine, leg) for leg in legs]
+        now = time.time()
+        stamp = int(now * 1000)
+        for leg, feed in zip(legs, feeds):
+            deliver(feed, ack(feed, feed.wire.commands()[0]))
+            deliver(feed, snapshot(leg, stamp, bids=[["100", "2"]], asks=[["100.1", "2"]]), at=now)
+        # Register hedge on binance leg so check_top must still observe intermediate worse top!
+        bus.register_hedge(legs[0].market.key, side="sell")
+        sock = Mock()
+        sock.pending.return_value = 0
+        # Two updates for binance in one recv: first drops bid to 99 (worse!), second recovers to 100.5.
+        f1 = _frame(1, json.dumps(snapshot(legs[0], stamp - 20, bids=[["99", "2"]], asks=[["100.1", "2"]], u=11)).encode())
+        f2 = _frame(1, json.dumps(snapshot(legs[0], stamp - 10, bids=[["100.5", "2"]], asks=[["100.6", "2"]], u=12)).encode())
+        sock.recv.return_value = f1 + f2
+        feeds[0].wire = wire.Wire(sock)
+        with patch.object(engine, "_update_candidates", wraps=engine._update_candidates) as upd:
+            feeds[0].service(selectors.EVENT_READ)
+            self.assertEqual(upd.call_count, 1)
+        # Intermediate dip to 99 MUST have triggered maker_urgent via immediate check_top!
+        self.assertTrue(bus.maker_urgent)
+        # Final view (100.5) must have produced the candidate for okx->binance!
+        cand = bus.pop()
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand.sell_key, legs[0].market.key)
+
+    def test_stale_view_short_circuits_and_clears_pending_candidate(self):
+        legs = [instrument("binance"), instrument("okx")]
+        bus = CandidateBus(enter_bps=1)
+        engine = ws.WsBooks(legs, bus=bus)
+        feeds = [feed_for(engine, leg) for leg in legs]
+        now = time.time()
+        stamp = int(now * 1000)
+        for leg, feed, bid, ask in zip(legs, feeds, ("100", "105"), ("100.1", "105.1")):
+            deliver(feed, ack(feed, feed.wire.commands()[0]))
+            deliver(feed, snapshot(leg, stamp, bids=[[bid, "2"]], asks=[[ask, "2"]]), at=now)
+        self.assertTrue(bus._pending)
+        # Deliver a 5s-stale binance update -> must clear pending without calling bus.update()!
+        with patch.object(bus, "update", side_effect=AssertionError("stale_called_update")):
+            deliver(feeds[0], snapshot(legs[0], stamp - 5000, bids=[["100", "2"]], asks=[["100.1", "2"]], u=11), at=now)
+        self.assertFalse(bus._pending)
+        self.assertFalse(bus._crossings)
+
     def test_book_skew_uses_exact_exchange_ms_and_legacy_fallback(self):
         legs = [instrument("binance"), instrument("okx")]
         engine = ws.WsBooks(legs)
