@@ -137,6 +137,172 @@ class FundingScopeTests(unittest.TestCase):
         observe_funding_ownership(w.store, flat_snapshot, flat_at, list(w.store.iter_orders()))
         self.assertEqual(w.store.meta(OWNERSHIP_KEY), state)
 
+    def test_clean_refresh_defers_ownership_until_publish_without_blackout(self):
+        w = self.world()
+        w.engine.close_pair(w.store.pairs(active=True)[0], 'ordinary_close')
+        w.advance(3)
+        w.advance(3)
+        before_rev = w.store.meta(OWNERSHIP_KEY)['revision']
+        before_income = w.store.meta('external_income')
+        self.assertEqual(before_income['funding_ownership_revision'], before_rev)
+        self.assertTrue(w.engine.can_open())
+
+        observed_mid_refresh = {}
+        orig_activity = w.accounts.program_activity
+
+        def hooked_activity(contracts, start, end):
+            observed_mid_refresh['rev'] = w.store.meta(OWNERSHIP_KEY)['revision']
+            observed_mid_refresh['can_open'] = w.engine.can_open()
+            w.now += 1
+            return orig_activity(contracts, start, end)
+
+        w.accounts.program_activity = hooked_activity
+        w.now += 2
+        w.engine.refresh_accounts()
+        # During program_activity HTTP call, clean flat observation must NOT prematurely bump revision!
+        self.assertEqual(observed_mid_refresh['rev'], before_rev)
+        self.assertTrue(observed_mid_refresh['can_open'])
+        # After atomic publish, revision advanced together with external_refresh_pending.
+        after_publish_rev = w.store.meta(OWNERSHIP_KEY)['revision']
+        self.assertGreater(after_publish_rev, before_rev)
+        self.assertEqual(w.store.meta('external_income')['reason'], 'external_refresh_pending')
+        self.assertTrue(w.engine._certify_refresh_pending_locally())
+        self.assertTrue(w.engine.can_open())
+        self.assertEqual(w.store.meta('external_income')['funding_ownership_revision'], after_publish_rev)
+
+    def test_mixed_observation_during_refresh_persists_immediately_fail_closed(self):
+        w = self.world()
+        w.advance(2)
+        before_rev = w.store.meta(OWNERSHIP_KEY)['revision']
+        w.venues[0].quantity += dec('.4')  # external mixing on open program contract
+        observed_mid_refresh = {}
+        orig_activity = w.accounts.program_activity
+
+        def hooked_activity(contracts, start, end):
+            observed_mid_refresh['rev'] = w.store.meta(OWNERSHIP_KEY)['revision']
+            observed_mid_refresh['can_open'] = w.engine.can_open()
+            return orig_activity(contracts, start, end)
+
+        w.accounts.program_activity = hooked_activity
+        w.now += 2
+        w.engine.refresh_accounts()
+        self.assertGreater(observed_mid_refresh['rev'], before_rev)
+        self.assertFalse(observed_mid_refresh['can_open'])
+
+    def test_clean_first_then_mixed_second_anchors_interval_at_first_cutoff(self):
+        w = self.world()
+        w.advance(2)
+        orig_activity = w.accounts.program_activity
+        first_cutoff = {}
+
+        def hooked_activity(contracts, start, end):
+            first_cutoff['ms'] = int(w.now * 1000)
+            w.venues[0].quantity += dec('.4')  # mixed appears BEFORE second snapshot
+            w.now += 2
+            return orig_activity(contracts, start, end)
+
+        w.accounts.program_activity = hooked_activity
+        w.now += 2
+        w.engine.refresh_accounts()
+        name = 'crossex|' + w.instruments[0].symbol
+        intervals = w.store.meta(OWNERSHIP_KEY)['contracts'][name]['intervals']
+        self.assertEqual(len(intervals), 1)
+        self.assertEqual(intervals[0]['from_ms'], first_cutoff['ms'])
+        self.assertIsNone(intervals[0]['to_ms'])
+
+    def test_failed_activity_still_flushes_deferred_clean_first_observation(self):
+        w = self.world()
+        w.engine.close_pair(w.store.pairs(active=True)[0], 'ordinary_close')
+        w.advance(3)
+        w.advance(3)
+        before_rev = w.store.meta(OWNERSHIP_KEY)['revision']
+        w.now += 2
+        expected_ms = int(w.now * 1000)
+
+        def failing_activity(contracts, start, end):
+            raise RuntimeError('activity_unavailable')
+
+        w.accounts.program_activity = failing_activity
+        w.engine.refresh_accounts()
+        after = w.store.meta(OWNERSHIP_KEY)
+        self.assertGreater(after['revision'], before_rev)
+        for rec in after['contracts'].values():
+            self.assertEqual(rec['last_ms'], expected_ms)
+
+    def test_new_order_while_first_deferred_never_extends_flat_period(self):
+        w = self.world()
+        w.engine.close_pair(w.store.pairs(active=True)[0], 'ordinary_close')
+        w.advance(3)
+        w.advance(3)
+        orig_last_flat = {k: v['flat_periods'][-1]['last_flat_ms']
+                          for k, v in w.store.meta(OWNERSHIP_KEY)['contracts'].items()}
+        orig_activity = w.accounts.program_activity
+
+        def hooked_activity(contracts, start, end):
+            # New entry arrives while clean first sample is deferred.
+            w.open()
+            w.now += 1
+            return orig_activity(contracts, start, end)
+
+        w.accounts.program_activity = hooked_activity
+        w.now += 2
+        w.engine.refresh_accounts()
+        after = w.store.meta(OWNERSHIP_KEY)['contracts']
+        for k, v in after.items():
+            self.assertEqual(v['flat_periods'][-1]['last_flat_ms'], orig_last_flat[k])
+
+    def test_normal_close_during_refresh_never_creates_false_mixed_interval(self):
+        w = self.world()
+        w.advance(2)
+        orig_activity = w.accounts.program_activity
+
+        def hooked_activity(contracts, start, end):
+            # Normal partial reduction while clean first sample is deferred.
+            pair = w.store.pairs(active=True)[0]
+            w.engine.reduce(pair, 0, dec('.245'), 3)
+            w.now += 1
+            return orig_activity(contracts, start, end)
+
+        w.accounts.program_activity = hooked_activity
+        w.now += 2
+        w.engine.refresh_accounts()
+        contracts = w.store.meta(OWNERSHIP_KEY)['contracts']
+        for name, rec in contracts.items():
+            self.assertEqual(rec['intervals'], [], f'unexpected false mixed interval on {name}: {rec}')
+
+    def test_publish_rollback_preserves_pending_and_flushes_in_finally(self):
+        w = self.world()
+        w.engine.close_pair(w.store.pairs(active=True)[0], 'ordinary_close')
+        w.advance(3)
+        w.advance(3)
+        before_rev = w.store.meta(OWNERSHIP_KEY)['revision']
+        before_cache_version = w.engine.account_cache.version
+        w.now += 2
+        expected_ms = int(w.now * 1000)
+
+        orig_set_meta = w.store.set_meta
+        failed_once = []
+
+        def flaky_set_meta(key, value):
+            if key == 'account_snapshot' and not failed_once:
+                failed_once.append(True)
+                raise RuntimeError('simulated_sqlite_failure')
+            return orig_set_meta(key, value)
+
+        w.store.set_meta = flaky_set_meta
+        try:
+            w.engine.refresh_accounts()
+        finally:
+            w.store.set_meta = orig_set_meta
+        self.assertTrue(failed_once)
+        # Failed publish must NOT leak uncommitted cache version, AND finally must still flush pending!
+        self.assertIsNone(w.engine.account_cache.value)
+        self.assertEqual(w.engine.account_cache.version, before_cache_version)
+        after = w.store.meta(OWNERSHIP_KEY)
+        self.assertGreater(after['revision'], before_rev)
+        for rec in after['contracts'].values():
+            self.assertEqual(rec['last_ms'], expected_ms)
+
 
 if __name__ == '__main__':
     unittest.main()

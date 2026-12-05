@@ -11,6 +11,7 @@ from .cash_identity import cash_identity, program_contract_identity
 from .position_values import key_currency, usd_value, position_identity
 from .external_fx import NATIVE_USD, quote_band
 from .program_funding import (ADVERSE_POLICY, OWNERSHIP_KEY, observe_funding_ownership,
+                              flush_funding_ownership, record_funding_ownership,
                               allocate_funding)
 
 
@@ -46,7 +47,7 @@ def _program_state(snapshot,contracts):
     return settlement_state(dict(raw_positions=raw,raw_accounts={}))['positions']
 
 
-def read_program_snapshot(accounts,store,clock):
+def read_program_snapshot(accounts,store,clock,*,pending_ownership=None):
     with store.lock:
         contracts=program_contracts(store)
         orders=list(store.iter_orders(exclude_states=('SHADOW','UNSENT')))
@@ -58,7 +59,7 @@ def read_program_snapshot(accounts,store,clock):
     cutoff=clock()
     ownership_failure=None
     try:
-        observe_funding_ownership(store,first,cutoff,orders)
+        record_funding_ownership(store,first,cutoff,orders,pending_ownership)
     except (ValueError,KeyError,TypeError,ArithmeticError):
         # Keep the raw account/FX observation available for diagnostics and
         # physical protection; invalid ownership cannot certify program income.
@@ -70,10 +71,15 @@ def read_program_snapshot(accounts,store,clock):
         try:
             activity=accounts.program_activity(contracts,int(start*1000),int(cutoff*1000))
             snapshot=accounts.snapshot()
-            observe_funding_ownership(store,snapshot,clock(),orders)
+            record_funding_ownership(store,snapshot,clock(),orders,pending_ownership)
             if _program_state(first,contracts)!=_program_state(snapshot,contracts):
                 activity=dict(activity,complete=False,failure=dict(condition='program_settlement_changed_during_read'))
         except Exception as error:
+            if pending_ownership:
+                try:
+                    flush_funding_ownership(store,pending_ownership)
+                except (ValueError,KeyError,TypeError,ArithmeticError):
+                    ownership_failure=dict(condition='program_ownership_observation_failed')
             from .history import HistoryError, error_details
             diagnostic=error.diagnostic if isinstance(error,HistoryError) else dict(
                 condition='program_funding_read_failed',**error_details(error))

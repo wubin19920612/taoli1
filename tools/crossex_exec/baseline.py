@@ -13,7 +13,8 @@ import time
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
-from .baseline_cache import WindowCache, arithmetic_context
+from .baseline_cache import (WindowCache, LazySortedValues, advance_window,
+                             arithmetic_context)
 
 
 BATCH_URLS = {
@@ -155,7 +156,8 @@ def deviation_rank(ordered, center, rank):
 
 
 def median_deviation(values, ordered, center):
-    ranks = ((len(values)-1)//2, len(values)//2)
+    n = len(ordered)
+    ranks = ((n-1)//2, n//2)
     lower, lo_unique = _deviation_rank_unique(ordered, center, ranks[0])
     if ranks[0] == ranks[1]:
         if lo_unique:
@@ -168,6 +170,8 @@ def median_deviation(values, ordered, center):
     # Decimal equality can hide different scales. The old stable sort selected
     # tied deviations in original bucket order, so recover those exact operands
     # before the even-count average. No float conversion or quantization.
+    if callable(values):
+        values = values()
     less = 0
     ties = []
     first_upper = None
@@ -180,7 +184,7 @@ def median_deviation(values, ordered, center):
         elif first_upper is None and deviation == upper:
             first_upper = deviation
     first = ties[ranks[0]-less]
-    if len(values) % 2:
+    if n % 2:
         return first
     second = ties[ranks[1]-less] if lower == upper else first_upper
     return median((first, second))
@@ -267,7 +271,7 @@ class Baseline:
             if quotes_valid is not None and not revoked and not quotes_valid():
                 self._clear_quotes(now, active)
                 revoked = True
-            batch = list(islice(keys, 256))
+            batch = list(islice(keys, 512))
             if not batch:
                 return
             computed = []
@@ -327,28 +331,47 @@ class Baseline:
         unchanged = (incremental and not added and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since))
         values = None
+        lazy = None
         if unchanged:
             stats = dict(entry.stats)
             payload = entry.payload
         elif incremental:
-            old_stamps, old_values = entry.columns()
-            lo = bisect_left(old_stamps, since)
-            hi = bisect_right(old_stamps, now)
-            stamps = old_stamps[lo:hi]
-            val_strs = old_values[lo:hi]
-            values = list(map(Decimal, val_strs))
-            for at_val, bps_val in added:
-                values.append(dec(bps_val))
-                stamps.append(at_val)
-                val_strs.append(bps_val)
-            ordered = sorted(values)
-            center = median(ordered[(len(values)-1)//2:len(values)//2+1]) if values else None
-            mad = median_deviation(values, ordered, center) if values else None
-            stats = dict(baseline_bps=str(center) if center is not None else None,
-                         mad_bps=str(mad) if mad is not None else None, count=len(val_strs),
-                         first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
-            payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats, evict=evict)
-                       if revision is not None else None)
+            advanced = advance_window(entry, since, now, added)
+            if advanced is not None:
+                stamps, vb, off, ord_, base_off, base_seq, dec_cache = advanced
+                n = len(ord_)
+                if n:
+                    lazy = LazySortedValues(vb, off, ord_, base_seq, base_off, dec_cache)
+                    center = median((lazy[n//2],)) if n % 2 else median((lazy[n//2 - 1], lazy[n//2]))
+                    mad = median_deviation(lazy.all_values, lazy, center)
+                else:
+                    center = mad = None
+                stats = dict(baseline_bps=str(center) if center is not None else None,
+                             mad_bps=str(mad) if mad is not None else None, count=n,
+                             first_at=stamps[0] if n else None, latest_at=stamps[-1] if n else None)
+                payload = (self._cache.put_indexed(key, since, now, revision, stamps, vb, off, ord_,
+                                                   base_off, base_seq, stats, evict=evict)
+                           if revision is not None else None)
+            else:
+                old_stamps, old_values = entry.columns()
+                lo = bisect_left(old_stamps, since)
+                hi = bisect_right(old_stamps, now)
+                stamps = old_stamps[lo:hi]
+                val_strs = old_values[lo:hi]
+                values = list(map(Decimal, val_strs))
+                for at_val, bps_val in added:
+                    values.append(dec(bps_val))
+                    stamps.append(at_val)
+                    val_strs.append(bps_val)
+                ordered = sorted(values)
+                center = median(ordered[(len(values)-1)//2:len(values)//2+1]) if values else None
+                mad = median_deviation(values, ordered, center) if values else None
+                stats = dict(baseline_bps=str(center) if center is not None else None,
+                             mad_bps=str(mad) if mad is not None else None, count=len(val_strs),
+                             first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
+                payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats,
+                                                   evict=evict, values_dec=values)
+                           if revision is not None else None)
         else:
             rows = added
             values = [dec(value) for _, value in rows]
@@ -358,7 +381,9 @@ class Baseline:
             stats = dict(baseline_bps=str(center) if center is not None else None,
                          mad_bps=str(mad) if mad is not None else None, count=len(rows),
                          first_at=rows[0][0] if rows else None, latest_at=rows[-1][0] if rows else None)
-            payload = (self._cache.put(key, since, now, revision, rows, stats, evict=evict)
+            payload = (self._cache.put_columns(key, since, now, revision,
+                                               [r[0] for r in rows], [r[1] for r in rows], stats,
+                                               evict=evict, values_dec=values)
                        if revision is not None else None)
         reversed_stats = None
         if reverse and stats['count']:
@@ -366,7 +391,7 @@ class Baseline:
                 reversed_stats = dict(entry.reversed_stats)
             else:
                 if values is None:
-                    values = [dec(v) for _, v in entry.rows()]
+                    values = lazy.all_values() if lazy is not None else [dec(v) for _, v in entry.rows()]
                 rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
                 center = median(rev_values)
                 reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))

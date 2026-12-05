@@ -586,8 +586,8 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(len(remaining), 30)
         self.assertTrue(all(k.split('|')[0] in keep for k in remaining))
 
-    def test_batched_record_states_across_256_boundary_matches_legacy(self):
-        bases = tuple(f'B{n}' for n in range(20))  # 300 keys > 256 batch size
+    def test_batched_record_states_across_512_boundary_matches_legacy(self):
+        bases = tuple(f'B{n}' for n in range(40))  # 600 keys > 512 batch size
         self.seed(bases[:3], 25)
         for offset, mids in (
             (0, {'binance': {'B0': '100', 'B1': '200'}, 'bitget': {'B0': '100.5', 'B1': '201'}}),
@@ -598,6 +598,77 @@ class BaselineTests(unittest.TestCase):
                 impl.record(mids, bases)
             for key in ('baseline_status', 'baseline_quotes'):
                 self.assertEqual(self.store.meta(key), self.old.meta(key))
+
+    def test_incremental_indexed_window_matches_legacy_over_820_sliding_rounds(self):
+        rng = random.Random(2709)
+        key = pair_key('BTC', 'binance', 'bitget')
+        pool = ('40', '40.00', '40.000', '-40', '-40.00', '0', '0.000', '12.3456789',
+                '-12.345678900', '79.99999999999999999999999999', '-0.000000000000000000000000001')
+        # Grow 1 -> 721 and slide 100 more rounds with expirations and scale ties.
+        check_steps = {0, 1, 2, 10, 299, 300, 719, 720, 721, 722, 750, 819}
+        for step in range(820):
+            self.now = NOW + step * 30
+            val = rng.choice(pool) if step % 3 == 0 else f'{rng.randrange(-95000, 95000) / 1000:.6f}'
+            for store in (self.store, self.old):
+                store.add_baseline_samples([(key, int(self.now // 30), self.now, val)], self.now)
+            got = self.baseline.status('BTC', 'binance', 'bitget')
+            if step in check_steps or step % 40 == 0:
+                exp = self.legacy.status('BTC', 'binance', 'bitget')
+                for field in ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at', 'ready', 'blocked', 'at'):
+                    self.assertEqual(got[field], exp[field], f'step={step} field={field}')
+                rev_got = self.baseline.status('BTC', 'bitget', 'binance')
+                rev_exp = self.legacy.status('BTC', 'bitget', 'binance')
+                for field in ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at', 'ready', 'blocked', 'at'):
+                    self.assertEqual(rev_got[field], rev_exp[field], f'rev step={step} field={field}')
+        # Context/rounding changes, bulk jump rebase, and noncanonical '\n' fallback.
+        for prec, rounding in ((2, 'ROUND_FLOOR'), (12, 'ROUND_CEILING'), (28, 'ROUND_HALF_EVEN'), (38, 'ROUND_HALF_EVEN')):
+            with localcontext() as ctx:
+                ctx.prec = prec
+                ctx.rounding = rounding
+                got = self.baseline.status('BTC', 'binance', 'bitget')
+                exp = self.legacy.status('BTC', 'binance', 'bitget')
+                for field in ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at', 'ready', 'blocked'):
+                    self.assertEqual(got[field], exp[field], f'ctx prec={prec} field={field}')
+        self.now += 30 * 300  # bulk expiration > count//4 triggers rebase
+        for store in (self.store, self.old):
+            store.add_baseline_samples([(key, int(self.now // 30), self.now, '5.50')], self.now)
+        got = self.baseline.status('BTC', 'binance', 'bitget')
+        exp = self.legacy.status('BTC', 'binance', 'bitget')
+        for field in ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at', 'ready', 'blocked'):
+            self.assertEqual(got[field], exp[field])
+        self.now += 30
+        for store in (self.store, self.old):
+            store.add_baseline_samples([(key, int(self.now // 30), self.now, '6.5\n')], self.now)
+        got = self.baseline.status('BTC', 'binance', 'bitget')
+        exp = self.legacy.status('BTC', 'binance', 'bitget')
+        for field in ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at', 'ready', 'blocked'):
+            self.assertEqual(got[field], exp[field])
+
+    def test_incremental_hot_path_parses_o_log_n_decimals_on_720_window(self):
+        from decimal import Decimal as RealDecimal
+        import tools.crossex_exec.baseline_cache as bc
+        rng = random.Random(2710)
+        key = pair_key('BTC', 'binance', 'bitget')
+        # Realistic non-symmetric spread series so MAD deviations are strictly unique.
+        rows = [(key, int((NOW - (720 - i) * 30) // 30), NOW - (720 - i) * 30,
+                 f'{rng.uniform(-30.0, 30.0):.8f}') for i in range(720)]
+        for store in (self.store, self.old):
+            store.add_baseline_samples(rows, NOW)
+        self.assertEqual(self.baseline.status('BTC', 'binance', 'bitget'),
+                         self.legacy.status('BTC', 'binance', 'bitget'))
+        self.now = NOW + 30
+        for store in (self.store, self.old):
+            store.add_baseline_samples([(key, int(self.now // 30), self.now, '3.14159265')], self.now)
+        calls = 0
+        def counting_decimal(v):
+            nonlocal calls
+            calls += 1
+            return RealDecimal(v)
+        with patch.object(bc, 'Decimal', side_effect=counting_decimal), \
+             patch.object(Window, 'rows', side_effect=AssertionError('decoded')):
+            actual = self.baseline.status('BTC', 'binance', 'bitget')
+        self.assertEqual(actual, self.legacy.status('BTC', 'binance', 'bitget'))
+        self.assertLessEqual(calls, 64, f'expected O(log N) Decimal parses, got {calls}')
 
 
 if __name__ == '__main__':

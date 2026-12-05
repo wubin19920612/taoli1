@@ -56,7 +56,7 @@ class SnapshotCache:
         self.at=None
         self.version=0
 
-    def publish(self, value, at=None):
+    def publish(self, value, at=None, *, on_publish=None):
         with self.lock:
             candidate=copy.deepcopy(value)
             at=self.clock() if at is None else at
@@ -65,6 +65,8 @@ class SnapshotCache:
                 # Publication, version allocation and revocation share the same
                 # Store lock/SQLite transaction as income certificate CAS.
                 with self.store.transaction():
+                    if on_publish is not None:
+                        on_publish()
                     version=self.store.meta('account_snapshot_version',0)+1
                     candidate.update(captured_at=at,snapshot_version=version)
                     self.store.set_meta('account_snapshot_version',version)
@@ -73,6 +75,8 @@ class SnapshotCache:
                     self.store.set_meta('external_income',dict(verified=False,
                         reason='external_refresh_pending',snapshot_version=version,at=at))
             else:
+                if on_publish is not None:
+                    on_publish()
                 version=self.version+1
                 candidate.update(captured_at=at,snapshot_version=version)
             # Never make a failed durable publication visible to senders.

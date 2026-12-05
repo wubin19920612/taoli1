@@ -1,8 +1,9 @@
 """Disposable, byte-budgeted exact windows. SQLite remains the source of truth."""
-from collections import OrderedDict
 from array import array
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass, replace
-from decimal import getcontext
+from decimal import Decimal, InvalidOperation, getcontext
 import math
 import threading
 
@@ -10,12 +11,201 @@ import threading
 CACHE_BYTES = 240*1024*1024
 CACHE_ENTRIES = 16384
 MAX_WINDOW_BYTES = 128*1024
+_UINT32_REBASE = 0xFFFF_0000
 
 
 def arithmetic_context():
     context = getcontext()
     return (context.prec, context.rounding, context.Emin, context.Emax, context.capitals,
             context.clamp, tuple(k for k, v in context.traps.items() if v))
+
+
+def _parse_decimal(text):
+    try:
+        value = Decimal(text)
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return value if value.is_finite() else None
+
+
+class LazySortedValues:
+    """Lazy O(log N) exact Decimal view over a compact byte window + stable sorted index."""
+    __slots__ = ('vbytes', 'offsets', 'order', 'base_seq', 'base_off', 'cache', '_all')
+
+    def __init__(self, vbytes, offsets, order, base_seq, base_off, cache=None):
+        self.vbytes = vbytes
+        self.offsets = offsets
+        self.order = order
+        self.base_seq = base_seq
+        self.base_off = base_off
+        self.cache = {} if cache is None else cache
+        self._all = None
+
+    def __len__(self):
+        return len(self.order)
+
+    def __getitem__(self, i):
+        s = self.order[i]
+        d = self.cache.get(s)
+        if d is None:
+            idx = s - self.base_seq
+            start = self.offsets[idx] - self.base_off
+            end = self.offsets[idx + 1] - self.base_off - 1
+            d = Decimal(self.vbytes[start:end].decode('ascii'))
+            self.cache[s] = d
+        return d
+
+    def all_values(self):
+        if self._all is None:
+            self._all = [Decimal(v) for v in self.vbytes.decode('ascii').split('\n')] if self.order else []
+        return self._all
+
+
+def _build_offsets(parts):
+    offsets = array('I', (0,))
+    pos = 0
+    for part in parts:
+        pos += len(part) + 1
+        offsets.append(pos)
+    return offsets
+
+
+def build_indexed_window(stamps, val_strs, values_dec=None):
+    """Build exact compact byte buffers + stable Decimal sort index, or None if noncanonical."""
+    count = len(val_strs)
+    if len(stamps) != count:
+        return None
+    if not count:
+        return array('d'), b'', array('I', (0,)), array('I'), 0, 0, {}
+    if any(not isinstance(v, str) or not v.isascii() or '\n' in v for v in val_strs):
+        return None
+    if 2 + 9 * count + sum(len(v) for v in val_strs) > MAX_WINDOW_BYTES:
+        return None
+    stamps_arr = stamps if isinstance(stamps, array) and stamps.typecode == 'd' else array('d', stamps)
+    if (not math.isfinite(stamps_arr[0])
+            or any(not (a < b) or not math.isfinite(b) for a, b in zip(stamps_arr, stamps_arr[1:]))):
+        return None
+    if values_dec is None:
+        values_dec = []
+        for s in val_strs:
+            d = _parse_decimal(s)
+            if d is None:
+                return None
+            values_dec.append(d)
+    parts = [s.encode('ascii') for s in val_strs]
+    vbytes = b'\n'.join(parts)
+    offsets = _build_offsets(parts)
+    order = array('I', sorted(range(count), key=values_dec.__getitem__))
+    return stamps_arr, vbytes, offsets, order, 0, 0, {}
+
+
+def advance_window(entry, since, now, added):
+    """Incrementally advance a cached Window in O(log N) exact Decimal order, or None on fallback."""
+    stamps = entry.stamps_array()
+    cnt = entry.count
+    lo = bisect_left(stamps, since)
+    hi = bisect_right(stamps, now)
+    kept = hi - lo
+    if added:
+        prev_at = stamps[hi - 1] if kept else None
+        added_parts = []
+        added_decs = []
+        for at_val, bps_val in added:
+            if isinstance(at_val, bool) or not isinstance(at_val, (int, float)):
+                return None
+            at_f = float(at_val)
+            if not math.isfinite(at_f) or (prev_at is not None and not (prev_at < at_f)):
+                return None
+            if not isinstance(bps_val, str) or not bps_val.isascii() or '\n' in bps_val:
+                return None
+            d = _parse_decimal(bps_val)
+            if d is None:
+                return None
+            prev_at = at_f
+            added_parts.append(bps_val.encode('ascii'))
+            added_decs.append(d)
+    else:
+        added_parts = []
+        added_decs = []
+    new_count = kept + len(added)
+    if not new_count:
+        return array('d'), b'', array('I', (0,)), array('I'), 0, 0, {}
+    off = entry.offsets_array()
+    base_off = entry.base_off
+    base_seq = entry.base_seq
+    vb = entry.payload
+    k_start = (off[lo] - base_off) if kept else 0
+    k_end = (off[hi] - base_off - 1) if kept else 0
+    kept_vb_len = (k_end - k_start) if kept else 0
+    added_text_len = sum(len(p) for p in added_parts)
+    if 2 + 9 * new_count + kept_vb_len + added_text_len > MAX_WINDOW_BYTES:
+        return None
+    added_offset_span = added_text_len + len(added_parts)
+    dropped = lo + (cnt - hi)
+    # Rebase cleanly on empty kept slice, bulk jump, or uint32 safety boundary.
+    if (kept == 0 or dropped + len(added) > max(16, cnt // 4)
+            or base_seq + cnt + len(added) >= _UINT32_REBASE
+            or off[-1] + added_offset_span >= _UINT32_REBASE):
+        stamps_new = stamps[lo:hi]
+        for at_val, _ in added:
+            stamps_new.append(at_val)
+        kept_strs = vb[k_start:k_end].decode('ascii').split('\n') if kept else []
+        all_strs = kept_strs + [b for _, b in added]
+        all_decs = [Decimal(s) for s in kept_strs] + added_decs
+        return build_indexed_window(stamps_new, all_strs, values_dec=all_decs)
+    ord_ = entry.order_array()
+    cache = {}
+    if dropped:
+        def _get_old(s):
+            d = cache.get(s)
+            if d is None:
+                idx = s - base_seq
+                d = Decimal(vb[off[idx] - base_off : off[idx + 1] - base_off - 1].decode('ascii'))
+                cache[s] = d
+            return d
+        for idx in (*range(lo), *range(hi, cnt)):
+            exp_seq = base_seq + idx
+            exp_val = _get_old(exp_seq)
+            left, right = 0, len(ord_)
+            while left < right:
+                mid = (left + right) // 2
+                if _get_old(ord_[mid]) < exp_val:
+                    left = mid + 1
+                else:
+                    right = mid
+            while left < len(ord_) and ord_[left] != exp_seq:
+                left += 1
+            del ord_[left]
+            cache.pop(exp_seq, None)
+        new_base_off = off[lo]
+        vb = vb[k_start:k_end]
+        stamps = stamps[lo:hi]
+        off = off[lo:hi + 1]
+        base_off = new_base_off
+        base_seq += lo
+    if added:
+        vb = (vb + b'\n' + b'\n'.join(added_parts)) if vb else b'\n'.join(added_parts)
+        for (at_val, _), part, nv in zip(added, added_parts, added_decs):
+            new_seq = base_seq + len(stamps)
+            cache[new_seq] = nv
+            stamps.append(at_val)
+            off.append(off[-1] + len(part) + 1)
+            # Upper-bound binary search (d <= nv) preserves stable sort order for equal Decimals.
+            left, right = 0, len(ord_)
+            while left < right:
+                mid = (left + right) // 2
+                s = ord_[mid]
+                d = cache.get(s)
+                if d is None:
+                    idx = s - base_seq
+                    d = Decimal(vb[off[idx] - base_off : off[idx + 1] - base_off - 1].decode('ascii'))
+                    cache[s] = d
+                if d <= nv:
+                    left = mid + 1
+                else:
+                    right = mid
+            ord_.insert(left, new_seq)
+    return stamps, vb, off, ord_, base_off, base_seq, cache
 
 
 @dataclass(frozen=True)
@@ -28,12 +218,34 @@ class Window:
     context: tuple
     charge: int
     reversed_stats: dict | None = None
+    stamps_bytes: bytes = b''
+    offsets_bytes: bytes = b''
+    order_bytes: bytes = b''
+    base_off: int = 0
+    base_seq: int = 0
+    count: int = 0
+
+    def stamps_array(self):
+        stamps = array('d')
+        if self.stamps_bytes:
+            stamps.frombytes(self.stamps_bytes)
+        return stamps
+
+    def offsets_array(self):
+        off = array('I')
+        if self.offsets_bytes:
+            off.frombytes(self.offsets_bytes)
+        return off
+
+    def order_array(self):
+        ord_ = array('I')
+        if self.order_bytes:
+            ord_.frombytes(self.order_bytes)
+        return ord_
 
     def columns(self):
-        count = int.from_bytes(self.payload[:2], 'little')
-        stamps = array('d')
-        stamps.frombytes(self.payload[2:2+count*8])
-        values = self.payload[2+count*8:].decode('ascii').split('\n') if count else []
+        stamps = self.stamps_array()
+        values = self.payload.decode('ascii').split('\n') if self.count else []
         return stamps, values
 
     def rows(self):
@@ -77,7 +289,7 @@ class WindowCache:
         values = [r[1] for r in rows]
         return self.put_columns(key, since, until, revision, stamps, values, stats, evict=evict)
 
-    def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False):
+    def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False, values_dec=None):
         # SQLite REAL timestamps are already doubles. Bps retain their exact
         # Decimal text/scale; only one window is ever decoded into Python rows.
         count = len(val_strs)
@@ -95,23 +307,38 @@ class WindowCache:
         with self.lock:
             if not evict and key not in self.entries and not self.admit_new:
                 return
-        if 2+9*count+sum(len(v) for v in val_strs) > MAX_WINDOW_BYTES:
+        built = build_indexed_window(stamps, val_strs, values_dec=values_dec)
+        if built is None:
             return
-        if any(not v.isascii() or '\n' in v for v in val_strs):
-            return  # Noncanonical imported data still uses the exact DB path.
-        stamps_arr = stamps if isinstance(stamps, array) and stamps.typecode == 'd' else array('d', stamps)
-        if (not math.isfinite(stamps_arr[0])
-                or any(not (a < b) or not math.isfinite(b) for a, b in zip(stamps_arr, stamps_arr[1:]))):
-            return  # Noncanonical or nonfinite timestamps still use the exact DB path.
-        values = '\n'.join(val_strs).encode('ascii')
-        payload = count.to_bytes(2, 'little')+stamps_arr.tobytes()+values
+        stamps_arr, vbytes, offsets, order, base_off, base_seq, _ = built
+        return self.put_indexed(key, since, until, revision, stamps_arr, vbytes, offsets, order,
+                                base_off, base_seq, stats, evict=evict)
+
+    def put_indexed(self, key, since, until, revision, stamps_arr, vbytes, offsets, order,
+                    base_off, base_seq, stats, *, evict=False):
+        count = len(stamps_arr)
+        if not count:
+            with self.lock:
+                old = self.entries.pop(key, None)
+                if old is not None:
+                    self.bytes -= old.charge
+                    self.admit_new = True
+            return
+        with self.lock:
+            if not evict and key not in self.entries and not self.admit_new:
+                return
+        stamps_bytes = stamps_arr.tobytes()
+        offsets_bytes = offsets.tobytes()
+        order_bytes = order.tobytes()
         # Conservatively charge key, entry, OrderedDict node, statistics, and
-        # allocator overhead as well as the payload. The entry limit is separate.
+        # allocator overhead as well as all binary buffers. The entry limit is separate.
         # Legacy Decimal result strings can be large even for a one-row window.
-        charge = len(payload)+4096+4*len(key)+sum(4*len(v) for v in stats.values() if isinstance(v, str))
+        data_bytes = len(vbytes) + len(stamps_bytes) + len(offsets_bytes) + len(order_bytes)
+        charge = data_bytes + 4096 + 4*len(key) + sum(4*len(v) for v in stats.values() if isinstance(v, str))
         if charge > self.budget:
             return
-        entry = Window(since, until, revision, payload, dict(stats), arithmetic_context(), charge)
+        entry = Window(since, until, revision, vbytes, dict(stats), arithmetic_context(), charge,
+                       None, stamps_bytes, offsets_bytes, order_bytes, base_off, base_seq, count)
         with self.lock:
             # A scan larger than the budget must not evict every useful entry on
             # each round. Keep the admitted working set; misses use exact DB
@@ -129,7 +356,7 @@ class WindowCache:
                 self.bytes -= old.charge
             self.entries[key] = entry
             self.bytes += charge
-            return payload
+            return vbytes
 
     def put_reversed(self, key, revision, context, reversed_stats, *, payload):
         """Publish only to the exact window used, even if its revision spans multiple windows."""

@@ -37,6 +37,7 @@ from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
                         journal_positions, program_contracts, require_program_observation)
 from .program_accounting import ProgramAccounting, read_program_snapshot
+from .program_funding import flush_funding_ownership
 from .flatness import flat_projection, FINAL_FLAT_LOCKS
 from .external_fx import NATIVE_USD, require_fresh_fx
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
@@ -269,6 +270,7 @@ class Engine:
         self._account_fresh_streak=self._liability_clear_streak=0
         self._account_fresh_at=None
         self._account_refresh_seq=self._account_published_seq=0
+        self._pending_ownership=threading.local()
         self._equity_admin_active=False
         self._closed=False
         self._startup_order_lists = set()
@@ -499,9 +501,11 @@ class Engine:
             else:
                 self.check_volumes(instruments,config['values'])
         venues=tuple(i.market.exchange for i in instruments)
+        hot_pair = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs(instruments)))
         for attempt in range(BOOK_RETRIES+1):
             try:
-                state=self.baseline.require(pair['base'],*venues)
+                state=(self.baseline.require(pair['base'],*venues,persist_unchanged=False)
+                       if hot_pair else self.baseline.require(pair['base'],*venues))
                 limits.flat(state)
                 if self.phase3_mode >= 2 and not self._ws_legs(instruments):
                     pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
@@ -1050,6 +1054,9 @@ class Engine:
             seq = self._account_refresh_seq
         started=self.clock()
         revision=self.store.meta('equity_baseline_revision',0)
+        pending=[]
+        prev_pending=getattr(self._pending_ownership,'items',None)
+        self._pending_ownership.items=pending
         try:
             snapshot=self.read_account_snapshot()
             with self._lifecycle_lock:
@@ -1060,6 +1067,11 @@ class Engine:
                         self.store.event('ACCOUNT_REFRESH_SUPERSEDED',dict(started_at=started,revision=revision))
                         return
                     self._account_published_seq = seq
+                    def on_publish():
+                        if pending:
+                            flush_funding_ownership(self.store, pending, clear=False)
+                        if self.limits.program_scope:
+                            self.store.set_meta('account_risk_snapshot',plain(dict(snapshot,captured_at=started)))
                     if self.limits.program_scope:
                         # A certificate belongs to one account observation. The
                         # coordinator must recompute PnL before this new cache
@@ -1069,9 +1081,12 @@ class Engine:
                         if self.risk == 'RUN':
                             self.risk = 'REFRESH_PENDING'
                         self.last_reconcile=0
-                        self.store.set_meta('external_income',dict(verified=False,reason='external_refresh_pending',at=started))
-                        self.store.set_meta('account_risk_snapshot',plain(dict(snapshot,captured_at=started)))
-                    self.account_cache.publish(snapshot,started)
+                    # SnapshotCache.publish owns the outermost SQLite transaction so
+                    # in-memory cache values are never exposed before COMMIT succeeds.
+                    self.account_cache.publish(
+                        snapshot, started,
+                        on_publish=on_publish if (pending or self.limits.program_scope) else None)
+                    pending.clear()
                     self.limits.check_equity(snapshot)
                     self.roll_daily_upnl(snapshot,started)
                     self.observe_account_snapshot(snapshot,started)
@@ -1089,6 +1104,15 @@ class Engine:
                     diagnostic=account_failure_details(error)
                     self.store.event('ACCOUNT_REFRESH_FAILED',diagnostic)
                     self.alert('account_snapshot_unavailable',details=dict(account_failure=diagnostic))
+        finally:
+            self._pending_ownership.items=prev_pending
+            if pending:
+                with self._lifecycle_lock:
+                    if not self._closed and not getattr(self.store,'closed',False):
+                        try:
+                            flush_funding_ownership(self.store,pending)
+                        except (ValueError,KeyError,TypeError,ArithmeticError):
+                            pass
 
     def preserve_account_failure(self,error):
         evidence=getattr(error,'account_snapshot',None)
@@ -1161,8 +1185,9 @@ class Engine:
             self.store.set_meta('external_income',dict(verified=False,reason=reason,at=self.clock()))
 
     def read_account_snapshot(self):
-        snapshot=(read_program_snapshot(self.accounts,self.store,self.clock) if self.limits.program_scope
-                  else self.accounts.snapshot())
+        pending=getattr(self._pending_ownership,'items',None)
+        snapshot=(read_program_snapshot(self.accounts,self.store,self.clock,pending_ownership=pending)
+                  if self.limits.program_scope else self.accounts.snapshot())
         currencies={r['identity']['quote'] for r in self.external.records().values()}-NATIVE_USD
         if self.limits.program_scope:
             from .external import route_symbol
