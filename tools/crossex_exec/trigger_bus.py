@@ -212,27 +212,37 @@ class CandidateBus:
                 self._hedge_quantity = Fraction(remaining_qty) / multiplier
             self._hedge_max_age = max_age
             view = self._hedge_view(market_key) if market_key is not None and self._hedge_view else None
-            self._hedge_valid = self._hedge_available(view, time.time())
+            now_at = time.time()
+            fresh = fresh_book(view, now_at, self._hedge_max_age)
+            adverse = fresh and not self._hedge_depth_ok(view)
+            self._hedge_valid = fresh and not adverse
             invalid = market_key is not None and self._hedge_limit is not None and not self._hedge_valid
             if invalid:
-                self._hedge_fault = self._urgent = True
+                self._urgent = True
+                if adverse:
+                    self._hedge_fault = True
         if invalid:
             self.hub.notify("maker_urgent")
 
-    def _hedge_available(self, view, now):
-        if not fresh_book(view, now, self._hedge_max_age):
-            return False
+    def _hedge_depth_ok(self, view):
         if self._hedge_limit is None:
             return True
         buy = self._hedge_side == 'buy'
         levels = view.asks if buy else view.bids
-        return sum(q for p, q in levels[:5] if (p <= self._hedge_limit if buy else p >= self._hedge_limit)) >= self._hedge_quantity
+        return sum(q for p, q in levels if (p <= self._hedge_limit if buy else p >= self._hedge_limit)) >= self._hedge_quantity
+
+    def _hedge_available(self, view, now):
+        if not fresh_book(view, now, self._hedge_max_age):
+            return False
+        return self._hedge_depth_ok(view)
 
     def _lost_freshness(self, view, now):
         previous = self._hedge_valid
-        self._hedge_valid = self._hedge_available(view, now)
-        lost = previous and not self._hedge_valid
-        if lost:
+        fresh = fresh_book(view, now, self._hedge_max_age)
+        adverse = fresh and not self._hedge_depth_ok(view)
+        self._hedge_valid = fresh and not adverse
+        lost = (previous and not self._hedge_valid) or adverse
+        if adverse:
             self._hedge_fault = True
         return lost
 
@@ -282,9 +292,8 @@ class CandidateBus:
                 return
             # The previous view was in use until publication, even when both
             # updates have the same top and no periodic check ran in between.
+            # 仅陈旧间隔触发 urgent 唤醒复核，不锁死 adverse fault；真实价格/深度击穿由 _lost_freshness 锁死。
             lost = self._hedge_valid and not fresh_book(old, now, self._hedge_max_age)
-            if lost:
-                self._hedge_fault = True
             lost |= self._lost_freshness(new, now)
             if old is not None:
                 old_bid, old_ask = old.bids[0], old.asks[0]

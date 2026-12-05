@@ -106,20 +106,20 @@ class Prewarmer:
                        if k not in self.oi_at or 0 <= now - self.oi_at[k] < 240}
         for ex, members in self.groups.items():
             if ex == 'binance':
-                yield (ex, 'info', ''), -1
-            yield (ex, 'funding', ''), 0
+                yield (ex, 'info', ''), -2
+            yield (ex, 'funding', ''), -1
             if ex in BATCH_OI_URLS and ex != 'bybit':
                 yield (ex, 'oi', ''), 0
             for raw, inst in members.items():
                 key = inst.market.key
                 is_hot = now - hot.get(key, -1e20) < 120
                 if key in current_keys:
-                    # 缺失资金费历史优先于周期性 OI 刷新，避免刚出现信号的币种长时间卡在 funding_unavailable。
+                    # 缺失资金费历史优先于周期性 OI 刷新（热点缺失 1 / 冷门缺失 2 / 热点刷新 3 / 冷门刷新 4）。
                     hist_rank = (1 if is_hot else 2) if key not in history_keys else (3 if is_hot else 4)
                     yield (ex, 'history', raw), hist_rank
                 if ex in ('binance', 'bitget'):
-                    # 热点币缺失或临期 OI 提升至 rank=1，避免排在百余冷门币种历史资金费后面导致 oi_missing。
-                    oi_rank = (1 if is_hot else 3) if key not in oi_keys else (3 if is_hot else 4)
+                    # 热点缺失或临期 OI 保持 rank=1（高于冷门历史 2）；冷门常规 OI 降至 rank=5，为资金费历史腾出预算。
+                    oi_rank = (1 if is_hot else 3) if key not in oi_keys else (3 if is_hot else 5)
                     yield (ex, 'oi', raw), oi_rank
 
     def _fetch(self, job):
@@ -157,7 +157,9 @@ class Prewarmer:
             with self.lock:
                 self.oi[inst.market.key] = raw
                 self.oi_at[inst.market.key] = oi_stamp
-            return 90
+                is_hot = at - self.hot.get(inst.market.key, -1e20) < 120
+            # OI 有效 TTL 为 300s，冷门合约拉长至 180s（热点 120s），为资金费历史腾出公有预算。
+            return 120 if is_hot else 180
         field = {'gate': 'contract' if kind == 'oi' else 'name', 'okx':'instId'}.get(ex, 'symbol')
         info = self.market._cached_binance_funding_info(at) if ex == 'binance' else None
         current, interests, interest_stamps, marks = {}, {}, {}, {}

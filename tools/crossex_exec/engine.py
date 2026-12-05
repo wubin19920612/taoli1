@@ -271,6 +271,8 @@ class Engine:
         self._account_fresh_at=None
         self._account_refresh_seq=self._account_published_seq=0
         self._account_read_durations=deque(maxlen=16)
+        self._ws_fail_diag_count=0
+        self._ws_fail_diag_at=0.0
         self._pending_ownership=threading.local()
         self._equity_admin_active=False
         self._closed=False
@@ -2144,7 +2146,11 @@ class Engine:
                     self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs, build_books=False)
                 except AdmissionError:
                     return
-            if not (0 <= now - candidate.received_at <= 1 and self.can_open()):
+            if not 0 <= now - candidate.received_at <= 1:
+                return
+            if not self.can_open():
+                if self.active_maker_pair() is not None:
+                    self.ws_counts['maker_exclusive_dropped'] += 1
                 return
             key = (candidate.buy_key, candidate.sell_key)
             revision = (candidate.token.epochs, candidate.token.revisions)
@@ -2542,6 +2548,8 @@ class Engine:
                         'review_rejected', 'size_too_small', 'config_unreadable') else 'review_failed_closed')
             if candidate is not None:
                 self.ws_counts[reason] += 1
+                if reason == 'review_failed_closed':
+                    self._record_ws_review_failure(candidate, error)
                 if not claimed:
                     return
             pause_changed = watch_eligible and (
@@ -3426,17 +3434,39 @@ class Engine:
         self.stops.discard('unknown_exposure_unavailable')
         return True
 
+    def _record_ws_review_failure(self, candidate, error):
+        """有界限频记录 WS review_failed_closed 脱敏诊断，避免刷爆 SQLite WAL。"""
+        try:
+            self._ws_fail_diag_count += 1
+            now = time.monotonic()
+            if self._ws_fail_diag_count > 5 and now - self._ws_fail_diag_at < 10.0:
+                return
+            self._ws_fail_diag_at = now
+            details = review_failure_details(error)
+            self.store.event('WS_REVIEW_FAILED_CLOSED', dict(
+                buy_key=candidate.buy_key, sell_key=candidate.sell_key,
+                sample_count=self._ws_fail_diag_count, **details))
+        except Exception:
+            pass
+
     def _reduction_books(self, pair, instruments):
         books = [None] * len(instruments)
         if self.ws_books:
             config = pair.get('config_at_open')
             limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
             now = self.clock()
-            for n, inst in enumerate(instruments):
-                fresh, _ = self.ws_books.read_books([inst], now, max_age=float(limits.book_age_seconds),
+            if len(instruments) > 1:
+                fresh, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
                                                     max_skew_ms=float(limits.book_skew_ms))
                 if fresh:
-                    books[n], = fresh
+                    books = list(fresh)
+            if any(b is None for b in books):
+                for n, inst in enumerate(instruments):
+                    if books[n] is None:
+                        fresh, _ = self.ws_books.read_books([inst], now, max_age=float(limits.book_age_seconds),
+                                                            max_skew_ms=float(limits.book_skew_ms))
+                        if fresh:
+                            books[n], = fresh
         missing = [n for n, book in enumerate(books) if book is None]
         if missing:
             native = self.market.books([instruments[n] for n in missing])
@@ -3579,14 +3609,36 @@ class Engine:
             self.executor.recover(startup=False,pair_id=pair['id'],retry_accounting=False)
             self.refresh_pair(pair)
             return
-        pair.update(exit_reason=pair.get('exit_reason',reason),close_attempts=pair.get('close_attempts',0)+1)
-        self.store.pair(pair)
+        was_open = pair['state'] == 'OPEN' and not pair.get('exit_reason')
+        prev_attempts = pair.get('close_attempts', 0)
+        voluntary = reason == 'converged' and was_open and not pair.get('close_repair')
+        if not voluntary:
+            pair.update(exit_reason=pair.get('exit_reason',reason),close_attempts=prev_attempts+1)
+            self.store.pair(pair)
+        aborted = False
+        caught_error = None
         try:
-            self._close_pair(pair,reason)
+            aborted = self._close_pair(pair,reason,voluntary_open=voluntary) is False
+        except Exception as error:
+            caught_error = error
+            raise
         finally:
-            # Even unavailable snapshots, journal failures and UNKNOWN results
-            # retain a durable exit obligation. Delay starts AFTER this round.
-            if pair['state']!='CLOSED':
+            if aborted:
+                pass
+            elif voluntary and pair['state'] == 'OPEN' and not pair.get('exit_reason'):
+                # 自愿 converged 预检阶段抛错（如 REST 读盘口失败）时不得升级为 CLOSING/写入 exit_reason，
+                # 避免下轮跳过执行盘口复核退回假收敛；仅设短退避并记录脱敏中止事件。
+                pair.pop('fill_sim_close', None)
+                pair['next_close'] = self.clock() + 3
+                self.store.pair(pair)
+                err_reason = type(caught_error).__name__ if caught_error is not None else 'voluntary_precheck_failed'
+                self.store.event('CONVERGED_CLOSE_ABORTED', dict(
+                    pair_id=pair['id'], reason=err_reason,
+                    decision_spread_bps=pair.get('exit_decision_spread_bps')))
+            elif pair['state']!='CLOSED':
+                pair.setdefault('exit_reason', reason)
+                if pair.get('close_attempts', 0) <= prev_attempts:
+                    pair['close_attempts'] = prev_attempts + 1
                 pair['next_close']=self.clock()+min(60,2**min(pair['close_attempts'],6))
                 if pair.get('maker_position_wait') and self.clock() < pair.get('maker_position_deadline', 0):
                     pair['next_close'] = 0
@@ -3599,12 +3651,95 @@ class Engine:
                 pair['next_close']=0
                 self.store.pair(pair)
 
-    def _close_pair(self,pair,reason):
+    def _converged_books_valid(self, pair, books, now):
+        """自愿 converged 平仓要求双腿盘口满足年龄与跨腿 skew 约束；强制退出不经过此守卫。"""
+        if not books or len(books) != 2 or any(b is None for b in books):
+            return False
+        config = pair.get('config_at_open')
+        limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
+        try:
+            limits.books(books, now)
+        except AdmissionError:
+            return False
+        return True
+
+    def _verify_converged_close(self, pair, instruments, books, quantity):
+        """在发出自愿 converged 平仓 IOC 前，基于实际执行盘口复核新鲜度、收敛条件与扣费净正收益。
+        若执行盘口已命中强制退出原因（loss_limit/adverse_spread/max_age/funding_exit/stale_exit），
+        返回 (True, None, spread, forced_reason) 立即以该强制原因平仓，绝不推迟止损。
+        """
+        now = self.clock()
+        age = now - pair['opened_at']
+        next_funding = min(s['next'] - now for s in pair['funding'])
+        stale = max(now - t for t in pair['last_good'])
+        if stale >= 60:
+            return True, None, None, 'stale_exit'
+        if age >= 7200:
+            return True, None, None, 'max_age'
+        if next_funding < 300:
+            return True, None, None, 'funding_exit'
+        if not books or len(books) != 2 or any(b is None for b in books):
+            return False, 'close_book_stale_or_skew', None, None
+        books_fresh = self._converged_books_valid(pair, books, now)
+        try:
+            sell = walk(books[0].bids, quantity=quantity)
+            buy = walk(books[1].asks, quantity=quantity)
+            spread = (dec(buy['vwap']) / dec(sell['vwap']) - 1) * 10000
+            rows = self.executor.orders(pair_id=pair['id'], exclude_states=('SHADOW', 'UNSENT'))
+            entry = self._entry_prices(pair, rows, fallback=True)
+            if not all(entry):
+                return False, 'entry_accounting_unknown', spread, None
+            opens = [o for o in rows if not o['reduce_only'] and dec(o.get('filled', 0))]
+            entry_spread = (entry[1] / entry[0] - 1) * 10000
+            notional = quantity * entry[0]
+            pnl = quantity * (dec(sell['vwap']) - entry[0] + entry[1] - dec(buy['vwap']))
+            recheck = exit_reason(
+                age=age, spread=spread, entry_spread=entry_spread, pnl=pnl,
+                notional=notional, next_funding=next_funding, stale_age=stale,
+                baseline_at_open=pair.get('baseline_at_open'), excess_at_open=pair.get('excess_at_open'),
+                convergence_fraction=(pair.get('config_at_open') or {}).get('values', {}).get(
+                    'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')))
+            if recheck and recheck != 'converged':
+                return True, None, spread, recheck
+            if not books_fresh:
+                return False, 'close_book_stale_or_skew', spread, None
+            if recheck != 'converged':
+                return False, 'spread_diverged', spread, None
+            if not self._converged_net_positive(pair, opens, instruments, books, quantity, now):
+                return False, 'net_non_positive', spread, None
+            return True, None, spread, None
+        except (AttributeError, ValueError, KeyError, TypeError, ArithmeticError):
+            return False, ('close_book_stale_or_skew' if not books_fresh else 'exit_pricing_unavailable'), None, None
+
+    def _close_pair(self,pair,reason,*,voluntary_open=False):
         if not self.resolve_exposure(pair):
-            return
+            return False if voluntary_open else None
         if pair['state']=='CLOSED':
             return
-        pair.update(state='CLOSING',exit_reason=reason)
+        prefetched = None
+        if voluntary_open and reason == 'converged' and not pair.get('close_repair'):
+            quantities = self.quantities(pair)
+            if quantities[0] == quantities[1] > 0:
+                instruments = [Instrument.load(raw) for raw in pair['instruments']]
+                prefetched = self._reduction_books(pair, instruments)
+                ok, abort_reason, exec_spread, forced_reason = self._verify_converged_close(
+                    pair, instruments, prefetched, quantities[0])
+                if not ok:
+                    pair.pop('fill_sim_close', None)
+                    self.store.pair(pair)
+                    skew = book_skew_ms(prefetched) if all(prefetched) else None
+                    self.store.event('CONVERGED_CLOSE_ABORTED', dict(
+                        pair_id=pair['id'], reason=abort_reason,
+                        decision_spread_bps=pair.get('exit_decision_spread_bps'),
+                        exec_spread_bps=str(exec_spread) if exec_spread is not None else None,
+                        close_book_skew_ms=float(skew) if skew is not None else None))
+                    return False
+                if forced_reason:
+                    reason = forced_reason
+                    pair['exit_reason'] = forced_reason
+        pair.update(state='CLOSING',exit_reason=pair.get('exit_reason',reason))
+        if voluntary_open:
+            pair['close_attempts'] = pair.get('close_attempts', 0) + 1
         self.store.pair(pair)
         # The first two-leg close may create transient exposure. Subsequent
         # reductions repair that imbalance before another two-leg dispatch.
@@ -3618,7 +3753,11 @@ class Engine:
                 intents=self.repair_intents(pair,bps)
             else:
                 instruments=[Instrument.load(pair['instruments'][n]) for n in indices]
-                books=self._reduction_books(pair, instruments)
+                if attempt == 0 and prefetched is not None and indices == [0, 1]:
+                    books = prefetched
+                    prefetched = None
+                else:
+                    books=self._reduction_books(pair, instruments)
                 intents=[]
                 for n,i,b in zip(indices,instruments,books):
                     try:
@@ -3696,9 +3835,9 @@ class Engine:
             return
         now=self.clock()
         instruments=[Instrument.load(i) for i in pair['instruments']]
+        config = pair.get('config_at_open')
+        limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
         if cache_only:
-            config = pair.get('config_at_open')
-            limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
             books = None
             if self.ws_books:
                 books, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
@@ -3707,7 +3846,12 @@ class Engine:
                     return
             books = books or [None] * len(instruments)
         else:
-            books=[i.common_book(b) for i,b in zip(instruments,self.market.books(instruments))]
+            books = None
+            if self.ws_books:
+                books, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
+                                                     max_skew_ms=float(limits.book_skew_ms))
+            if not books or any(b is None for b in books):
+                books=[i.common_book(b) for i,b in zip(instruments,self.market.books(instruments))]
         self.save_tracking_upnl(pair,books,now)
         for n,b in enumerate(books):
             if b:
@@ -3773,9 +3917,14 @@ class Engine:
                                baseline_at_open=pair.get('baseline_at_open'),excess_at_open=pair.get('excess_at_open'),
                                convergence_fraction=(pair.get('config_at_open') or {}).get('values', {}).get(
                                    'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')))
-            if reason=='converged' and not self._converged_net_positive(pair,opens,instruments,books,a,now):
+            if reason=='converged' and (not self._converged_books_valid(pair,books,now)
+                                        or not self._converged_net_positive(pair,opens,instruments,books,a,now)):
                 return
             if reason:
+                pair['exit_decision_books']=[
+                    dict(d, bids=d['bids'][:5], asks=d['asks'][:5]) for d in (b.to_dict() for b in books)]
+                pair['exit_decision_at']=now
+                pair['exit_decision_spread_bps']=str(spread)
                 # Retain fill-sim's estimate, never mislabel it realized accounting.
                 try:
                     pair['fill_sim_close']=closing(pair,*books,now,stale=reason=='stale_exit')
