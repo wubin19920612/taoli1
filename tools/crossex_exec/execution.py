@@ -17,6 +17,15 @@ from .rejection import zero_rejection, legacy_rejection
 NONTERMINAL = frozenset(('SENT', 'ACK', 'UNKNOWN'))
 
 
+def _safe_order_reason(error, default='unknown'):
+    text = getattr(error, 'reason', None)
+    if text is None and isinstance(error, ValueError) and len(error.args) == 1 and type(error.args[0]) is str:
+        text = error.args[0]
+    if isinstance(text, str) and 1 <= len(text) <= 64 and text.isascii() and all(c.isalnum() or c == '_' for c in text):
+        return text
+    return default
+
+
 class Executor:
     def __init__(self, store, adapters, *, live=False, poll_interval=.2, confirm_timeout=10, can_open=lambda: True, check_order=None, check_pair=None, check_release=None, alert=None, clock=time.time):
         self.store,self.adapters,self.live=store,adapters,live
@@ -34,6 +43,7 @@ class Executor:
         self.pair_pool = None
         self.pending_writes={}
         self.owned={}
+        self.last_pair_timing = None
 
     def order(self,cid):
         with self.lock:
@@ -92,6 +102,8 @@ class Executor:
             return self._execute_pair(intents)
 
     def _execute_pair(self, intents):
+        t0 = time.monotonic()
+        timing = {}
         # Validation and BOTH intent records/events are one atomic preparation.
         with self.lock:
             fresh=[]
@@ -115,6 +127,7 @@ class Executor:
                     self.save(row,'UNSENT')
                     results.append(row)
                 return results
+        timing['precheck_ms'] = round((time.monotonic() - t0) * 1000, 2)
         gate=None
         if self.live and intents and all(not i['reduce_only'] for i in intents):
             approved=threading.Event()
@@ -125,7 +138,11 @@ class Executor:
                 # One configuration decision spans review, durable SENT and release.
                 # Management writers cannot split this batch between versions.
                 # Match save/flush/recover: executor lock precedes journal lock.
+                t_auth_enter = time.monotonic()
+                timing['authorize_enter_ms'] = round((t_auth_enter - t0) * 1000, 2)
                 with self.lock, self.store.lock:
+                    t_auth_lock = time.monotonic()
+                    timing['lock_wait_ms'] = round((t_auth_lock - t_auth_enter) * 1000, 2)
                     failure = None
                     with self.store.transaction() if self.batch_sent() else nullcontext():
                         try:
@@ -142,14 +159,17 @@ class Executor:
                         except Exception as error:
                             # Commit preflight stop locks. A failed SENT insert always rolls back both legs.
                             failure = error
+                        timing['check_pair_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
                         if failure is None:
                             sent_at = self.clock() * 1000
                             sent_rows = [dict(self.order(i['cid']), state='SENT', sent_persisted_ms=sent_at)
                                          for i in intents]
                             self.store.save_orders(sent_rows, 'SENT')
+                    timing['sent_commit_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
                     if failure is not None:
                         raise failure
                     committed_ms = self.clock() * 1000
+                    t_rel_start = time.monotonic()
                     # FULL commits may take longer than the entire book-age budget.
                     # No sender is released until BOTH durable writes and the final
                     # shared hard-risk/age checks succeed. No retry after this point.
@@ -161,6 +181,7 @@ class Executor:
                         self.check_release(intents)
                     elif not self.can_open():
                         raise APIError('rejected')
+                    timing['release_ms'] = round((time.monotonic() - t_rel_start) * 1000, 2)
                     released_ms = self.clock() * 1000
                     gate.sent_rows = {row['cid']: dict(row, sent_committed_ms=committed_ms, released_ms=released_ms)
                                       for row in sent_rows}
@@ -181,14 +202,26 @@ class Executor:
                         gate.abort()
                     else:
                         gate.leases = {i['cid']: lease for i, lease in zip(intents, leases)}
+                        timing['leases_reused'] = [bool(getattr(l, 'reused', False)) for l in leases]
+            if gate:
+                timing['leases_ms'] = round((time.monotonic() - t0) * 1000, 2)
             # Keep both peers adjacent on the reusable two-worker pool.
             with self.lock:
                 jobs=[pool.submit(self.execute,i,send_gate=gate,defer_confirm=True) for i in intents]
             dispatched=[f.result() for f in jobs]
+            if gate:
+                timing['dispatch_ms'] = round((time.monotonic() - t0) * 1000, 2)
+                self.last_pair_timing = dict(pair_id=intents[0]['pair_id'], **timing)
             # Both admitted sends finish before a confirmation failure can latch
             # unknown_order. A slow dispatch must not race its peer's recovery.
             jobs=[pool.submit(self.confirm,i) if i['state'] in NONTERMINAL else None for i in dispatched]
-            return [job.result() if job else i for i,job in zip(dispatched,jobs)]
+            final = [job.result() if job else i for i,job in zip(dispatched,jobs)]
+            if gate:
+                try:
+                    self.store.event('PAIR_SEND_TIMING', self.last_pair_timing)
+                except Exception:
+                    pass
+            return final
 
     def prepare(self,i):
         with self.lock:
@@ -290,7 +323,9 @@ class Executor:
                     send_gate.abort()
                 kind=error.kind if isinstance(error,APIError) else 'unknown'
                 if i['state']=='INTENT':
-                    i.update(state='UNSENT',accounting_pending=False,reason=kind)
+                    reason = kind if isinstance(error, APIError) else (
+                        _safe_order_reason(error, kind) if authorize_send is not None else kind)
+                    i.update(state='UNSENT',accounting_pending=False,reason=reason)
                     self.save(i,'UNSENT')
                     return i
                 if kind=='rejected':

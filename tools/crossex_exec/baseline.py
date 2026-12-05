@@ -499,9 +499,11 @@ class Baseline:
                 else:
                     revision, incremental = None, False
                     added = source.baseline_samples(key, since, now)
+        source = reader or self.store
+        in_txn = bool(getattr(getattr(source, 'db', None), 'in_transaction', False)) and not getattr(source, '_baseline_snapshot', False)
         context = arithmetic_context()
         round_at = None if allow_cache_write else self._inflight_round_at()
-        defer_cache = round_at is not None and now >= round_at
+        defer_cache = in_txn or (round_at is not None and now >= round_at)
         unchanged = (incremental and not added and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since)
                      and (entry.stats['latest_at'] is None or entry.stats['latest_at'] <= now))
@@ -585,7 +587,7 @@ class Baseline:
                     rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
                     center = median(rev_values)
                     reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
-                if payload is not None:
+                if payload is not None and not defer_cache:
                     self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
         return stats, revision, reversed_stats
 

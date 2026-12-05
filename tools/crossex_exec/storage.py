@@ -139,6 +139,9 @@ class Store(PublicStore):
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
         self._ro_cache = {}
+        self._txn_baseline_dirty = False
+        self._txn_meta_dirty = set()
+        self._txn_start_changes = 0
         self.closed = False
         self.db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
@@ -224,6 +227,9 @@ class Store(PublicStore):
             if self.db.in_transaction:
                 yield
                 return
+            self._txn_baseline_dirty = False
+            self._txn_meta_dirty = set()
+            self._txn_start_changes = self.db.total_changes
             self.db.execute('BEGIN IMMEDIATE')
             try:
                 yield
@@ -233,15 +239,20 @@ class Store(PublicStore):
                 if self.db.in_transaction:
                     self.db.execute('ROLLBACK')
                 raise
+            finally:
+                self._txn_baseline_dirty = False
+                self._txn_meta_dirty = set()
 
     def _read_projection(self, key, project):
         with self.lock:
-            if not self.db.in_transaction:
+            in_txn = self.db.in_transaction
+            if not in_txn or key not in self._txn_meta_dirty:
                 rev_row = self.db.execute('SELECT rev FROM meta_revision WHERE key=?', (key,)).fetchone()
                 version = rev_row[0] if rev_row else 0
                 cached = self._ro_cache.get((key, project))
                 if cached is not None and cached[0] == version:
                     return cached[1]
+            if not in_txn:
                 row = self.db.execute(
                     'SELECT (SELECT value FROM meta WHERE key=?),'
                     ' coalesce((SELECT rev FROM meta_revision WHERE key=?), 0)',
@@ -292,6 +303,8 @@ class Store(PublicStore):
                 with self.transaction():
                     return self.write_public(key,value)
         with self.lock:
+            if self.db.in_transaction:
+                self._txn_meta_dirty.add(key)
             self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
             for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
                 del self._ro_cache[cache_key]
@@ -418,6 +431,7 @@ class Store(PublicStore):
             with active_transaction(self, active) as accepted:
                 if not accepted:
                     return False
+                self._txn_baseline_dirty = True
                 self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
         # A restart can leave millions of expired rows. Never delete them in a
         # single account-blocking transaction. Tombstone revisions prevent ABA.
@@ -425,6 +439,7 @@ class Store(PublicStore):
             with active_transaction(self, active) as accepted:
                 if not accepted:
                     return False
+                self._txn_baseline_dirty = True
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
                     '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT 128)',
                     (now-RETENTION_SECONDS,)).rowcount
@@ -467,6 +482,23 @@ class Store(PublicStore):
         with self.lock:
             own = not self.db.in_transaction
             if not own and not self._baseline_snapshot:
+                # 事务内严禁写缓存；仅当本事务未修改 baseline_samples 且触发器 revision 证明无未提交变动时只读复用已提交缓存。
+                if not self._txn_baseline_dirty and previous is not None:
+                    revision = self.baseline_revision(key)
+                    unhooked = (type(self).baseline_samples is Store.baseline_samples
+                                and 'baseline_samples' not in vars(self))
+                    edit_clean = (revision[1] == previous.revision[1]
+                                  or (revision[2] is not None and revision[2] < previous.since))
+                    # Case A：触发器证明该 key 无任何新增（inserted 相等）且历史窗口内无编辑，即使 until 超过 previous.until 也不存在新样本。
+                    if (unhooked and edit_clean and previous.since <= since <= until
+                            and revision[0] == previous.revision[0]):
+                        return revision, True, []
+                    if (edit_clean and self.db.total_changes == self._txn_start_changes
+                            and previous.since <= since <= previous.until <= until
+                            and revision[0] >= previous.revision[0]):
+                        rows = [r for r in self.baseline_samples(key, previous.until, until) if r[0] > previous.until]
+                        if len(rows) == revision[0] - previous.revision[0]:
+                            return revision, True, rows
                 # Never cache uncommitted data: rollback can reuse the same
                 # revision number with different rows (including in send gates).
                 return None, False, self.baseline_samples(key, since, until)

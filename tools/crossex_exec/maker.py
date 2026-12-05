@@ -23,13 +23,14 @@ from .sizing import size_plan
 REDUCTION_BPS = (5, 15, 30)
 
 
-class MakerReservation(TypedDict):
+class MakerReservation(TypedDict, total=False):
     """价格及数量默认使用共同单位，两组带原生语义的逐腿数组用于敞口核算。"""
     maker_leg: int
     hedge_leg: int
     quantity: str
     maker_price: str
     hedge_limit_price: str
+    hedge_emergency_limit_price: str
     hedge_max_usd: str
     maker_fee_rate: str
     hedge_fee_rate: str
@@ -134,16 +135,98 @@ def _reserved_edge(m, price, hedge, fees, maker_rate, funding, baseline, values,
     return fee, carry, excess, required
 
 
+def _hedge_price_allowed(reservation, order_price_common) -> bool:
+    h = reservation['hedge_leg']
+    limit = dec(reservation['hedge_limit_price'])
+    if 'hedge_emergency_limit_price' not in reservation:
+        return order_price_common == limit
+    emerg = dec(reservation['hedge_emergency_limit_price'])
+    if h == 0:
+        return limit <= order_price_common <= emerg
+    return emerg <= order_price_common <= limit
+
+
+def select_hedge_price(reservation, pair, hedge_book, maker_book, quantity, instruments, fees, now,
+                       max_book_age_seconds, *, maker_fill_price=None) -> tuple[Decimal | None, str | None]:
+    """Maker 成交后选择对冲限价：原限价内优先直走原限价；越过原限价时在预留紧急带内比较对冲与强平成本。"""
+    h = reservation['hedge_leg']
+    m = reservation['maker_leg']
+    limit = dec(reservation['hedge_limit_price'])
+    qty = dec(quantity)
+    try:
+        book = book_dict(hedge_book)
+        if not all(0 <= dec(now) - t <= dec(max_book_age_seconds)
+                   for t in (dec(book['received_at']), book_time(book))):
+            return None, 'maker_hedge_book_stale'
+        levels = _levels(book['bids' if h else 'asks'], bids=bool(h))
+        fill = walk(levels, quantity=qty)
+        if dec(fill['qty']) != qty:
+            return None, 'maker_adverse_book'
+        deepest = dec(fill['deepest'])
+        vwap_h = dec(fill['vwap'])
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None, 'maker_adverse_book'
+    if (deepest >= limit if h else deepest <= limit):
+        return limit, None
+    if 'hedge_emergency_limit_price' not in reservation:
+        return None, 'maker_adverse_book'
+    emerg = dec(reservation['hedge_emergency_limit_price'])
+    if (deepest < emerg if h else deepest > emerg):
+        return None, 'maker_adverse_book'
+    common_h = instruments[h].common()
+    tick_h = common_h.tick
+    cushion = dec(2) / 10000
+    if h == 0:
+        target_px = min(emerg, max(limit, ceil_tick(deepest * (1 + cushion), tick_h)))
+    else:
+        target_px = max(emerg, min(limit, floor_tick(deepest * (1 - cushion), tick_h)))
+    if target_px <= 0:
+        return None, 'maker_adverse_book'
+    native_qty = qty / instruments[h].multiplier
+    native_px = target_px * instruments[h].multiplier
+    if not (dec(instruments[h].spec.min_notional) <= native_qty * native_px <= dec(reservation['hedge_max_usd'])):
+        return None, 'maker_adverse_book'
+    p_m = dec(maker_fill_price) if maker_fill_price is not None and dec(maker_fill_price) > 0 else dec(reservation['maker_price'])
+    baseline = dec(pair.get('baseline_at_open', 0))
+    f_h = dec(fees[h]) * 10000
+    f_close = (dec(fees[0]) + dec(fees[1])) * 10000
+    f_m = dec(fees[m]) * 10000
+    s_h = (p_m / vwap_h - 1) * 10000 if m == 1 else (vwap_h / p_m - 1) * 10000
+    loss_hedge = max(dec(0), baseline + f_h + f_close - s_h)
+    loss_reduce = None
+    if maker_book is not None:
+        try:
+            m_book = book_dict(maker_book)
+            if all(0 <= dec(now) - t <= dec(max_book_age_seconds)
+                   for t in (dec(m_book['received_at']), book_time(m_book))):
+                m_levels = _levels(m_book['asks' if m == 1 else 'bids'], bids=(m == 0))
+                m_fill = walk(m_levels, quantity=qty)
+                if dec(m_fill['qty']) == qty:
+                    v_r = dec(m_fill['vwap'])
+                    slip = ((v_r / p_m - 1) * 10000 if m == 1 else (1 - v_r / p_m) * 10000)
+                    loss_reduce = max(dec(0), slip) + dec(REDUCTION_BPS[0]) + f_m
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            loss_reduce = None
+    if loss_reduce is None:
+        loss_reduce = dec(max(REDUCTION_BPS)) + f_m
+    if loss_hedge < loss_reduce:
+        return target_px, 'emergency_hedge'
+    return None, 'hedge_worse_than_reduce'
+
+
 def release_edge(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now):
     m, h = reservation['maker_leg'], reservation['hedge_leg']
     price, hedge = dec(reservation['maker_price']), dec(reservation['hedge_limit_price'])
     leg = order['leg']
     quantity = dec(order['quantity']) * instruments[leg].multiplier
     posting = order['role'] == 'maker_open'
-    if (leg != (m if posting else h) or dec(order['price']) / instruments[leg].multiplier != (price if posting else hedge)
+    order_price_common = dec(order['price']) / instruments[leg].multiplier
+    price_ok = (order_price_common == price) if posting else _hedge_price_allowed(reservation, order_price_common)
+    if (leg != (m if posting else h) or not price_ok
             or not 0 < quantity <= dec(reservation['quantity']) or posting and quantity != dec(reservation['quantity'])):
         raise ValueError('maker_reservation_changed')
-    require_reserved_book(reservation, books[h], quantity, now, limits.book_age_seconds)
+    book_reservation = reservation if posting else dict(reservation, hedge_limit_price=str(order_price_common))
+    require_reserved_book(book_reservation, books[h], quantity, now, limits.book_age_seconds)
     if posting:
         if (price <= dec(books[m].bids[0][0]) if m else price >= dec(books[m].asks[0][0])):
             raise ValueError('maker_would_cross')
@@ -245,15 +328,30 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             spec = common[leg].spec
             return ceil_step(max(dec(spec.min_qty), dec(spec.min_notional) / at_price), increment)
 
-        min_hedge = min_quantity(h, hedge, step)
+        emerg_bps = dec(max(REDUCTION_BPS))
+        tick_h = dec(common[h].tick)
+        if h == 0:
+            emerg_hedge = max(ceil_tick(hedge * (1 + emerg_bps / 10000), tick_h), hedge + tick_h)
+            hedge_upper = emerg_hedge
+            min_hedge = min_quantity(h, hedge, step)
+        else:
+            raw_emerg = floor_tick(hedge * (1 - emerg_bps / 10000), tick_h)
+            stepped = hedge - tick_h
+            emerg_hedge = min(raw_emerg, stepped) if stepped > 0 else raw_emerg
+            if emerg_hedge <= 0:
+                emerg_hedge = hedge
+            hedge_upper = hedge
+            min_hedge = min_quantity(h, emerg_hedge, step)
         min_reduce = min_quantity(m, exit_price, steps[m])
         buy_limit, sell_limit = (hedge, price) if m else (price, hedge)
-        upper = [buy_limit, max(sell_limit, dec(books[1].asks[0][0]))]
+        buy_upper = hedge_upper if m else buy_limit
+        upper = [buy_upper, max(sell_limit, dec(books[1].asks[0][0]))]
         if (q < max(min_hedge, min_reduce, min_quantity(m, price, steps[m]))
-                or q * price > maker_cap or q * hedge > cap or q * sum(upper) > available):
+                or q * price > maker_cap or q * hedge_upper > cap or q * sum(upper) > available):
             return None
         reservation = dict(maker_leg=m, hedge_leg=h, quantity=str(q), maker_price=str(price),
-                           hedge_limit_price=str(hedge), hedge_max_usd=str(q * hedge),
+                           hedge_limit_price=str(hedge), hedge_emergency_limit_price=str(emerg_hedge),
+                           hedge_max_usd=str(q * hedge_upper),
                            maker_fee_rate=str(maker_rate), hedge_fee_rate=str(fees[h]),
                            reserved_leg_native_qty=[str(q / i.multiplier) for i in instruments],
                            reserved_upper_price=[str(p * i.multiplier) for p, i in zip(upper, instruments)])
@@ -433,8 +531,8 @@ def _hedge_terms(store, pair, intent, snapshot, now):
     instruments = [Instrument.load(i) for i in pair['instruments']]
     inst = instruments[h]
     qty, price = dec(intent['quantity']), dec(intent['price'])
-    limit = dec(reservation['hedge_limit_price'])
-    if (price != limit * inst.multiplier or floor_tick(price, inst.tick) != price
+    effective_limit = price / inst.multiplier
+    if (not _hedge_price_allowed(reservation, effective_limit) or floor_tick(price, inst.tick) != price
             or floor_step(qty, inst.spec.qty_step) != qty or not dec(inst.spec.min_qty) <= qty <= dec(inst.spec.max_qty)
             or not dec(inst.spec.min_notional) <= qty * price <= dec(reservation['hedge_max_usd'])):
         raise ValueError('reserved_hedge_limit')
@@ -448,7 +546,7 @@ def _hedge_terms(store, pair, intent, snapshot, now):
     if qty * inst.multiplier > gap or qty + hedged > dec(reservation['reserved_leg_native_qty'][h]):
         raise ValueError('reserved_hedge_gap')
     entry = maker['avg_entry_native'] / instruments[1-h].multiplier
-    spread = (limit - entry) * (1 if h else -1)
+    spread = (effective_limit - entry) * (1 if h else -1)
     rate = dec(reservation['hedge_fee_rate'])
     if not 0 <= rate < dec('.02'):
         raise ValueError('invalid_open_fee')
@@ -476,7 +574,7 @@ def _hedge_terms(store, pair, intent, snapshot, now):
         if seen_pnl > seen * blended_pnl:
             unseen = (maker['native_qty'] - seen) * multiplier
             unseen_mark = (maker['native_qty'] * blended_pnl - seen_pnl) / unseen
-            price_drop = (limit - mark / multiplier) * direction
+            price_drop = (effective_limit - mark / multiplier) * direction
             loss = min(loss, (gap - seen_gap) * min(dec(0), unseen_mark) + locked * min(dec(0), price_drop))
     fx = snapshot.get('external_fx', {})
     worst = usd_value(loss, key_currency(key), fx, now, upper=False)
