@@ -163,24 +163,33 @@ def _integer(value):
     return number
 
 
+_ZERO = Decimal(0)
+
+
 def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
-    if not isinstance(rows, list) or len(rows) > 100:
+    if type(rows) is not list and not isinstance(rows, list) or len(rows) > 100:
         raise ValueError("invalid_depth")
     unit = factor == 1
     unit_exp = factor.as_tuple().exponent if unit and isinstance(factor, Decimal) else 0
     touched_top = top_limit is None
+    _Decimal = Decimal
+    zero = _ZERO
     for row in rows:
-        if isinstance(row, dict):
+        if type(row) is list:
+            if len(row) < 2:
+                raise ValueError("invalid_level_shape")
+            p, q = row[0], row[1]
+        elif isinstance(row, dict):
             p, q = row["p"], row["s"]
         elif isinstance(row, list) and len(row) >= 2:
-            p, q = row[:2]
+            p, q = row[0], row[1]
         else:
             raise ValueError("invalid_level_shape")
         try:
-            p = Decimal(p) if type(p) is str else dec(p)
+            p = _Decimal(p) if type(p) is str else dec(p)
             if not p.is_finite():
                 raise ValueError("nonfinite_number")
-            q = Decimal(q) if type(q) is str else dec(q)
+            q = _Decimal(q) if type(q) is str else dec(q)
             if not q.is_finite():
                 raise ValueError("nonfinite_number")
         except InvalidOperation:
@@ -190,10 +199,10 @@ def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
         elif unit_exp:
             # Adding zero at the product's exponent preserves trailing zeros for factors like 1.00.
             exponent = max(MIN_ETINY, q.as_tuple().exponent + unit_exp)
-            q += Decimal((0, (0,), exponent))
+            q += _Decimal((0, (0,), exponent))
         else:
             q = +q  # Multiplication by 1 also rounds to the active Decimal context.
-        if p <= 0 or q < 0:
+        if p <= zero or q < zero:
             raise ValueError("invalid_level")
         if q:
             table[p] = q
@@ -587,7 +596,7 @@ class _Feed:
         batch_updates = {}
         for _ in range(FRAME_BUDGET):
             frame = wire.next_frame()
-            if frame is None and can_read:
+            if frame is None and (can_read or wire.buffered_read_ready()):
                 wire.receive()
                 can_read = False
                 frame = wire.next_frame()

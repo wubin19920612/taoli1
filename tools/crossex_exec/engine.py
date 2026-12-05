@@ -2708,7 +2708,8 @@ class Engine:
         limits = self.opening_limits.restricted(values)
         baseline = dec(pair['baseline_at_open'])
         if posting or self.phase3_mode >= 2:
-            state = self.baseline.require(pair['base'], *(i.market.exchange for i in instruments))
+            state = self.baseline.require(pair['base'], *(i.market.exchange for i in instruments),
+                                          persist_unchanged=False)
             limits.flat(state)
         latest = self._ws_pair_books(pair, instruments, limits)
         if latest is not None:

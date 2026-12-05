@@ -4,6 +4,7 @@ import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from tools.fill_sim.core import dec
 from .adapters import Bitget
 from .background import exception_details
@@ -228,18 +229,27 @@ def _bitget_config_leverage(data, mode, symbol, allow_missing):
         raise BitgetLeverageSkipped(symbol, 'settings_invalid') from None
 
     matches = []
+    _Decimal = Decimal
     for row in configs:
-        if not isinstance(row, dict):
+        if type(row) is not dict and not isinstance(row, dict):
             raise BitgetLeverageSkipped(symbol, 'settings_invalid')
         name = row.get('symbol')
         category = row.get('category')
         margin_mode = row.get('marginMode')
-        if (not isinstance(name, str) or not name or name != name.strip()
-                or not isinstance(category, str) or not isinstance(margin_mode, str)):
-            raise BitgetLeverageSkipped(symbol, 'settings_invalid')
+        if (type(name) is not str or not name or name != name.strip()
+                or type(category) is not str or type(margin_mode) is not str):
+            if (not isinstance(name, str) or not name or name != name.strip()
+                    or not isinstance(category, str) or not isinstance(margin_mode, str)):
+                raise BitgetLeverageSkipped(symbol, 'settings_invalid')
+        raw_lev = row.get('leverage')
         try:
-            leverage = dec(row.get('leverage'))
-        except ValueError:
+            if type(raw_lev) is str:
+                leverage = _Decimal(raw_lev)
+                if not leverage.is_finite():
+                    raise ValueError('nonfinite_number')
+            else:
+                leverage = dec(raw_lev)
+        except (ValueError, InvalidOperation):
             raise BitgetLeverageSkipped(symbol, 'invalid_leverage') from None
         if name == symbol and category == 'USDT-FUTURES':
             matches.append((margin_mode, leverage))
@@ -686,7 +696,9 @@ class Accounts:
         try:
             try:
                 if cached is not None:
-                    data = deepcopy(cached[1])
+                    # cached[1] is already an isolated deepcopy published under lock;
+                    # _bitget_config_leverage reads it without mutating it.
+                    data = cached[1]
                 else:
                     data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
             except Exception:

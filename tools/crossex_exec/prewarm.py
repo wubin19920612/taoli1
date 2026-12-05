@@ -91,6 +91,10 @@ class Prewarmer:
     def _jobs(self, now):
         with self.lock:
             hot = dict(self.hot)
+            current_keys = set(self.current)
+            history_keys = {k for k, h in self.history.items()
+                            if k in self.current and h[0] <= now < min(h[1], self.current[k]['next'] - 5)}
+            oi_keys = set(self.oi)
         for ex, members in self.groups.items():
             if ex == 'binance':
                 yield (ex, 'info', ''), -1
@@ -98,11 +102,15 @@ class Prewarmer:
             if ex in BATCH_OI_URLS and ex != 'bybit':
                 yield (ex, 'oi', ''), 0
             for raw, inst in members.items():
-                rank = 1 if now - hot.get(inst.market.key, -1e20) < 120 else 2
+                key = inst.market.key
+                is_hot = now - hot.get(key, -1e20) < 120
+                if key in current_keys:
+                    # 缺失资金费历史优先于周期性 OI 刷新，避免刚出现信号的币种长时间卡在 funding_unavailable。
+                    hist_rank = (1 if is_hot else 2) if key not in history_keys else (3 if is_hot else 4)
+                    yield (ex, 'history', raw), hist_rank
                 if ex in ('binance', 'bitget'):
-                    yield (ex, 'oi', raw), rank
-                if inst.market.key in self.current:
-                    yield (ex, 'history', raw), rank
+                    oi_rank = (2 if is_hot else 3) if key not in oi_keys else (3 if is_hot else 4)
+                    yield (ex, 'oi', raw), oi_rank
 
     def _fetch(self, job):
         ex, kind, symbol = job

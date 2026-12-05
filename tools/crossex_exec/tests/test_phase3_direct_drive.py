@@ -1326,3 +1326,20 @@ def test_phase3_select_skips_unsupported_non_ascii_bases(sim):
     assert all(inst.base == 'BTC' for inst in markets.values())
     assert all(bad_base not in key for key in markets)
     assert set(classes) == set(markets)
+
+
+def test_prewarmer_prioritizes_missing_hot_history_over_periodic_oi(sim):
+    legs = list(sim.market.mapping.values())
+    hot = Prewarmer(sim.engine.market, sim.engine.accounts, legs)
+    now = sim.engine.clock()
+    for inst in legs:
+        hot.current[inst.market.key] = dict(rate='0', next=now + 3600, interval=3600, captured_at=now)
+        hot.oi[inst.market.key] = [{'openInterest': '1000'}]
+    hot.prioritize(legs)
+    ranks = dict(hot._jobs(now))
+    for inst in legs:
+        hist_job = (inst.market.exchange, 'history', inst.market.raw_symbol)
+        assert ranks[hist_job] == 1
+        oi_job = (inst.market.exchange, 'oi', inst.market.raw_symbol)
+        if oi_job in ranks:
+            assert ranks[hist_job] < ranks[oi_job]
