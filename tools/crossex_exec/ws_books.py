@@ -571,6 +571,13 @@ class _Feed:
                 and msg.get("id") is None and not msg.get("error") and msg.get("success") is not False):
             row = msg.get("result", {})
             raw = self.topics.get(row.get("s"))
+        elif (ex == "binance" and "stream" in msg and "id" not in msg and "code" not in msg
+                and msg.get("event") != "error" and not msg.get("error") and msg.get("success") is not False):
+            raw, row = self.topics.get(msg["stream"]), msg.get("data", {})
+        elif (ex in ("okx", "bitget") and "data" in msg and "event" not in msg
+                and not msg.get("error") and msg.get("success") is not False):
+            raw = self._arg(msg)
+            row = msg["data"][0] if raw else None
         else:
             if ((ex == "gate" and msg.get("channel") == "futures.pong")
                     or (ex == "bybit" and (msg.get("op") == "pong" or
@@ -875,9 +882,12 @@ class WsBooks:
 
     def _invalidate_eval(self, key):
         self._eval_gen += 1
-        self._eval_state.pop(key, None)
+        eval_state = self._eval_state
+        if not eval_state:
+            return
+        eval_state.pop(key, None)
         for mk in self.bus.peer_keys(key):
-            self._eval_state.pop(mk, None)
+            eval_state.pop(mk, None)
 
     def _can_skip_eval_locked(self, key, view, now, *, top_only=False):
         if not fresh_book(view, now, 1.0):
@@ -988,20 +998,22 @@ class WsBooks:
         # 记录本帧精确边界：后续无顶档价格变动且无活跃越线、未逼近时钟偏斜/失鲜边界的增量可等价跳过重算。
         if not has_future_peer and math.isfinite(max_skew_ms) and max_skew_ms > 0:
             had_active = self.bus.has_active(key)
+            _nextafter = math.nextafter
+            _ninf = -math.inf
             my_entry = snap[key]
             my_ms = my_entry[4]
-            min_fresh_until = math.nextafter(
+            min_fresh_until = _nextafter(
                 (view.received_at if view.received_at <= view.exchange_at else view.exchange_at) + 1.0,
-                -math.inf,
+                _ninf,
             )
             half_margin = max_skew_ms * 0.5
             for mk, entry in snap.items():
                 if mk == key:
                     continue
                 pv = entry[1]
-                peer_exp = math.nextafter(
+                peer_exp = _nextafter(
                     (pv.received_at if pv.received_at <= pv.exchange_at else pv.exchange_at) + 1.0,
-                    -math.inf,
+                    _ninf,
                 )
                 if peer_exp < min_fresh_until:
                     min_fresh_until = peer_exp

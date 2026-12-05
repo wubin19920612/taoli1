@@ -646,6 +646,156 @@ class OptNWsBooksAndBusTests(unittest.TestCase):
             c2 = bus.pop(now)
             self.assertIsNotNone(c2)
 
+    def test_optp_inflight_round_prevents_backfill_and_inversion_full_scans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'optp_inflight.db'
+            store = Store(db_path)
+            try:
+                # 校验 WAL journal_size_limit 生效且 synchronous=FULL 保持不变
+                self.assertEqual(store.db.execute('PRAGMA journal_size_limit').fetchone()[0], 16777216)
+                self.assertEqual(store.db.execute('PRAGMA synchronous').fetchone()[0], 2)
+
+                k = pair_key('BTC', 'binance', 'bitget')
+                t0 = NOW - 30.0
+                rows = [(k, int((t0 - i * SAMPLE_SECONDS) // SAMPLE_SECONDS), t0 - i * SAMPLE_SECONDS, f'{(i % 5) + 1}.5')
+                        for i in range(40, -1, -1)]
+                store.add_baseline_samples(rows, t0)
+
+                clk = [t0]
+                b = Baseline(store, clock=lambda: clk[0])
+                # 首次 _record_states 建立缓存锚点（until = t0）
+                b.record({}, ('BTC',), at=t0)
+                anchor = b._cache.get(k)
+                self.assertIsNotNone(anchor)
+                self.assertEqual(anchor.until, t0)
+
+                # 模拟新一轮 refresh_baselines(started = NOW) 在途期间（sample_quotes + add_baseline_samples + _record_states）：
+                # 1) 在 add_baseline_samples 写入 NOW 样本前，主线程在同刻 NOW 与 NOW+2 并发调用 status()（含反向 buy > sell）
+                with b.inflight_round(NOW):
+                    clk[0] = NOW
+                    st_same = b.status('BTC', 'bitget', 'binance', NOW, persist_unchanged=False)
+                    self.assertEqual(b._cache.get(k).until, t0)
+                    self.assertEqual(st_same['count'], 41)
+                    clk[0] = NOW + 2.0
+                    st_pre = b.status('BTC', 'binance', 'bitget', NOW + 2.0, persist_unchanged=False)
+                    # 缓存锚点绝未被推高到 NOW+2
+                    self.assertEqual(b._cache.get(k).until, t0)
+                    self.assertEqual(st_pre['count'], 41)
+
+                    # 2) add_baseline_samples 写入 at = NOW（< NOW+2！）
+                    store.add_baseline_samples([(k, int(NOW // SAMPLE_SECONDS), NOW, '9.5')], NOW)
+
+                    # 3) 主线程在 NOW+4 再次调用 status()：必须命中增量，零 6h 全扫！
+                    sql_main = []
+                    store.db.set_trace_callback(sql_main.append)
+                    try:
+                        st_mid = b.status('BTC', 'binance', 'bitget', NOW + 4.0, persist_unchanged=False)
+                    finally:
+                        store.db.set_trace_callback(None)
+                    self.assertEqual(st_mid['count'], 42)
+                    self.assertEqual(st_mid['latest_at'], NOW)
+                    # 缓存仍锚定在 t0（未倒挂到 NOW+4）
+                    self.assertEqual(b._cache.get(k).until, t0)
+                    # 主线程未触发 6h 全量扫表（since = NOW+4-21600 不应出现在 baseline_samples 查询）
+                    self.assertFalse(any('baseline_samples' in s and str(NOW + 4.0 - WINDOW_SECONDS) in s for s in sql_main))
+
+                    # 4) _record_states(now = NOW) 运行：100% 命中 batch_inc 增量，零 6h 全扫，并推进锚点至 NOW！
+                    with store.baseline_reader() as reader:
+                        sql_rec = []
+                        reader.db.set_trace_callback(sql_rec.append)
+                        try:
+                            b._record_states(('BTC',), NOW, lambda: True, reader)
+                        finally:
+                            reader.db.set_trace_callback(None)
+                    self.assertEqual(b._cache.get(k).until, NOW)
+                    self.assertEqual(b._cache.get(k).stats['count'], 42)
+                    # 无任何逐键 6h 全量扫描（仅有批量 WHERE at>? AND at<=? 与 zero_keys probe）
+                    self.assertFalse(any(f"pair_key='{k}'" in s and 'baseline_samples' in s for s in sql_rec))
+            finally:
+                store.close()
+
+    def test_optp_bounds_cache_tracking_churn_and_exchange_fast_routing(self):
+        a = _inst('binance', 'SOL', 'SOLUSDT', tick='0.01')
+        b = _inst('bitget', 'SOL', 'SOLUSDT', tick='0.01')
+        ak, bk = a.market.key, b.market.key
+        bus = CandidateBus(enter_bps=5.0, exit_bps=1.0, debounce_bps=0.5)
+        bus.compile([a, b])
+
+        ts_ms = int(NOW * 1000)
+
+        def mv(bid, ask, q='10'):
+            return ws_books.BookView(
+                ((Decimal(bid), Decimal(q)),),
+                ((Decimal(ask), Decimal(q)),),
+                NOW, ts_ms / 1000.0, 1, 0, exchange_ms=ts_ms,
+            )
+
+        def snap_of(va, vb, ra=1, rb=1):
+            return {
+                ak: (a, va, (ak, 1, 0), ra, ts_ms),
+                bk: (b, vb, (bk, 1, 0), rb, ts_ms),
+            }
+
+        # 1) 首次越线入队：_active_ver +1，bounds_cache 填充
+        v0 = bus._active_ver
+        va1, vb1 = mv('100.00', '100.01', '10'), mv('100.20', '100.22', '10')
+        bus.update(bk, NOW, None, NOW, fast_snap=snap_of(va1, vb1, 1, 1), token_factory=ws_books.BookToken)
+        self.assertEqual(bus._active_ver, v0 + 1)
+        self.assertIn((ak, bk), bus._bounds_cache)
+        c1 = bus.pop(NOW)
+        self.assertIsNotNone(c1)
+
+        # 2) 顶档价格不变仅数量变化再次入队：反向边 (bk, ak) 首次在 active=True 时填入 bounds_cache，
+        # 随后再次深度变动必须 0 次 math.nextafter 且不递增 _active_ver！
+        va1_q = mv('100.00', '100.01', '25')
+        bus.update(ak, NOW, None, NOW, depth_changed=True, changed=True,
+                   fast_snap=snap_of(va1_q, vb1, 2, 1), token_factory=ws_books.BookToken)
+        self.assertEqual(bus._active_ver, v0 + 1)
+        c2 = bus.pop(NOW)
+        self.assertIsNotNone(c2)
+        self.assertEqual(c2.bounds, c1.bounds)
+
+        va1_q2 = mv('100.00', '100.01', '35')
+        with patch('tools.crossex_exec.trigger_bus.math.nextafter', wraps=math.nextafter) as spy_na:
+            bus.update(ak, NOW, None, NOW, depth_changed=True, changed=True,
+                       fast_snap=snap_of(va1_q2, vb1, 3, 1), token_factory=ws_books.BookToken)
+            self.assertEqual(spy_na.call_count, 0)
+        self.assertEqual(bus._active_ver, v0 + 1)
+        c3 = bus.pop(NOW)
+        self.assertIsNotNone(c3)
+        self.assertEqual(c3.bounds, c1.bounds)
+
+        # 3) 跌破 exit_bps 后同步清理 _active_by_key，且再次空更新不触发冗余 _untrack
+        va_flat, vb_flat = mv('100.00', '100.02'), mv('100.00', '100.02')
+        bus.update(bk, NOW, None, NOW, fast_snap=snap_of(va_flat, vb_flat, 2, 2), token_factory=ws_books.BookToken)
+        self.assertFalse(bus.has_active(ak))
+        self.assertFalse(bus.has_active(bk))
+        with patch.object(bus, '_untrack_pair_locked', wraps=bus._untrack_pair_locked) as spy_untrack:
+            bus.update(bk, NOW, None, NOW, fast_snap=snap_of(va_flat, vb_flat, 2, 3), token_factory=ws_books.BookToken)
+            self.assertEqual(spy_untrack.call_count, 0)
+
+        # 4) binance / okx / bitget 快路径路由仍严格拦截 error / code / success=False，且正常数据帧走快路径
+        c = _inst('okx', 'SOL', 'SOL-USDT-SWAP', tick='0.01')
+        ws = ws_books.WsBooks([a, b, c])
+        shard_a, _ = ws._index[ak]
+        feed_a = ws_books._Feed(ws, shard_a, object(), 1)
+        with self.assertRaisesRegex(ws_books.ws_wire.ProtocolError, 'subscription_rejected'):
+            feed_a.handle(ws_books.ws_wire.Frame(1, '{"stream":"solusdt@depth5@100ms","code":-1,"data":{}}', NOW, NOW, 1))
+        with patch.object(feed_a, '_ack', wraps=feed_a._ack) as spy_ack:
+            feed_a.handle(ws_books.ws_wire.Frame(1, '{"stream":"solusdt@depth5@100ms","data":{"s":"SOLUSDT","u":1,"T":1796450000000,"b":[["100","1"]],"a":[["101","1"]]}}', NOW, NOW, 1))
+            self.assertEqual(spy_ack.call_count, 0)
+        shard_b, _ = ws._index[bk]
+        feed_b = ws_books._Feed(ws, shard_b, object(), 1)
+        with self.assertRaisesRegex(ws_books.ws_wire.ProtocolError, 'subscription_rejected'):
+            feed_b.handle(ws_books.ws_wire.Frame(1, '{"data":[],"error":"bad"}', NOW, NOW, 1))
+        shard_c, _ = ws._index[c.market.key]
+        feed_c = ws_books._Feed(ws, shard_c, object(), 1)
+        with self.assertRaisesRegex(ws_books.ws_wire.ProtocolError, 'subscription_rejected'):
+            feed_c.handle(ws_books.ws_wire.Frame(1, '{"arg":{"channel":"books5","instId":"SOL-USDT-SWAP"},"data":[],"success":false}', NOW, NOW, 1))
+        with patch.object(feed_c, '_ack', wraps=feed_c._ack) as spy_ack_c:
+            feed_c.handle(ws_books.ws_wire.Frame(1, '{"arg":{"channel":"books5","instId":"SOL-USDT-SWAP"},"data":[{"ts":"1796450000000","bids":[["100","1"]],"asks":[["101","1"]]}]}', NOW, NOW, 1))
+            self.assertEqual(spy_ack_c.call_count, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

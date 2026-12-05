@@ -146,6 +146,7 @@ class Store(PublicStore):
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
             PRAGMA busy_timeout=5000;
+            PRAGMA journal_size_limit=16777216;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS meta_revision (key TEXT PRIMARY KEY, rev INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS meta_insert AFTER INSERT ON meta BEGIN

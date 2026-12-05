@@ -8,7 +8,7 @@ import threading
 import uuid
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from functools import lru_cache
 from itertools import chain
@@ -1282,18 +1282,23 @@ class Engine:
     def refresh_baselines(self):
         bases=self.bases or ()
         started=self.clock()
-        try:
-            mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])
-        except Exception:
-            # Even a whole-round failure invalidates the old reference set.
-            self.baseline.record({},bases,at=started,active=lambda: not self._closed)
-            raise
-        # Computation never owns the account/admission lock. Every bounded write
-        # checks _closed under that same lock, including final quote publication.
-        if not 0<=self.clock()-started<=20:
-            mids={}
-        self.baseline.record(mids,bases,at=started,active=lambda: not self._closed,
-                             quotes_valid=lambda: 0<=self.clock()-started<=20)
+        inflight = getattr(self.baseline, 'inflight_round', None)
+        guard = inflight(started) if callable(inflight) else nullcontext()
+        if not (hasattr(guard, '__enter__') and hasattr(guard, '__exit__')):
+            guard = nullcontext()
+        with guard:
+            try:
+                mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])
+            except Exception:
+                # Even a whole-round failure invalidates the old reference set.
+                self.baseline.record({},bases,at=started,active=lambda: not self._closed)
+                raise
+            # Computation never owns the account/admission lock. Every bounded write
+            # checks _closed under that same lock, including final quote publication.
+            if not 0<=self.clock()-started<=20:
+                mids={}
+            self.baseline.record(mids,bases,at=started,active=lambda: not self._closed,
+                                 quotes_valid=lambda: 0<=self.clock()-started<=20)
 
     def start_background(self,bases):
         self.bases=tuple(bases)

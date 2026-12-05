@@ -296,6 +296,26 @@ class Baseline:
         # Only sampling rounds serialize here. Admission/status/account reads
         # never wait for this lock, nor does Engine.close().
         self._record_lock = threading.Lock()
+        self._inflight_lock = threading.Lock()
+        self._inflight_rounds = []
+
+    @contextmanager
+    def inflight_round(self, at):
+        """标记在途采样轮次时间戳，避免并发 on-demand 读取提前推高缓存窗口边界。"""
+        if at is None:
+            yield
+            return
+        with self._inflight_lock:
+            self._inflight_rounds.append(at)
+        try:
+            yield
+        finally:
+            with self._inflight_lock:
+                self._inflight_rounds.remove(at)
+
+    def _inflight_round_at(self):
+        with self._inflight_lock:
+            return min(self._inflight_rounds) if self._inflight_rounds else None
 
     def record(self, mids, bases, at=None, *, active=lambda: True, quotes_valid=lambda: True):
         with self._record_lock:
@@ -304,7 +324,8 @@ class Baseline:
     def _record(self, mids, bases, at, active, quotes_valid):
         now = self.clock() if at is None else at
         try:
-            self._record_round(mids, bases, now, active, quotes_valid)
+            with self.inflight_round(now):
+                self._record_round(mids, bases, now, active, quotes_valid)
         except BaseException:
             self._clear_quotes(now, active)
             raise
@@ -388,7 +409,8 @@ class Baseline:
                             batch, now - WINDOW_SECONDS, now, entries, active=active):
                         result = self._calculate(
                             key, now, active=active, reader=reader,
-                            prefetched=(entries[key], revision, incremental, added))
+                            prefetched=(entries[key], revision, incremental, added),
+                            allow_cache_write=True)
                         if result is None:
                             return
                         computed.append((key, *result))
@@ -396,7 +418,7 @@ class Baseline:
                         return
                 else:
                     for key in batch:
-                        result = self._calculate(key, now, active=active, reader=reader)
+                        result = self._calculate(key, now, active=active, reader=reader, allow_cache_write=True)
                         if result is None:
                             return
                         computed.append((key, *result))
@@ -432,7 +454,8 @@ class Baseline:
                 base, a, b = key.split('|')
                 self.status(base, a, b, now, active=active, preserve_newer=True)
 
-    def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False, prefetched=None):
+    def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False,
+                   prefetched=None, allow_cache_write=False):
         since = now-WINDOW_SECONDS
         if prefetched is not None:
             entry, revision, incremental, added = prefetched
@@ -448,6 +471,8 @@ class Baseline:
                     revision, incremental = None, False
                     added = source.baseline_samples(key, since, now)
         context = arithmetic_context()
+        round_at = None if allow_cache_write else self._inflight_round_at()
+        defer_cache = round_at is not None and now >= round_at
         unchanged = (incremental and not added and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since)
                      and (entry.stats['latest_at'] is None or entry.stats['latest_at'] <= now))
@@ -456,7 +481,7 @@ class Baseline:
         if unchanged:
             stats = dict(entry.stats)
             payload = entry.payload
-            if revision is not None and entry.until < now:
+            if not defer_cache and revision is not None and entry.until < now:
                 self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes)
         elif incremental:
             advanced = advance_window(entry, since, now, added)
@@ -474,7 +499,7 @@ class Baseline:
                              first_at=stamps[0] if n else None, latest_at=stamps[-1] if n else None)
                 payload = (self._cache.put_indexed(key, since, now, revision, stamps, vb, off, ord_,
                                                    base_off, base_seq, stats, evict=evict)
-                           if revision is not None else None)
+                           if not defer_cache and revision is not None else None)
             else:
                 old_stamps, old_values = entry.columns()
                 lo = bisect_left(old_stamps, since)
@@ -494,7 +519,7 @@ class Baseline:
                              first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
                 payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats,
                                                    evict=evict, values_dec=values)
-                           if revision is not None else None)
+                           if not defer_cache and revision is not None else None)
         else:
             rows = added
             values = [dec(value) for _, value in rows]
@@ -507,7 +532,7 @@ class Baseline:
             payload = (self._cache.put_columns(key, since, now, revision,
                                                [r[0] for r in rows], [r[1] for r in rows], stats,
                                                evict=evict, values_dec=values)
-                       if revision is not None else None)
+                       if not defer_cache and revision is not None else None)
         reversed_stats = None
         if reverse and stats['count']:
             if unchanged and entry.reversed_stats is not None:

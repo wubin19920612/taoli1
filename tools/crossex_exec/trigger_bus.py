@@ -93,6 +93,7 @@ class CandidateBus:
         self.enter = float(enter_bps) / 10000
         self.exit = float(exit_bps) / 10000
         self.debounce = float(debounce_bps) / 10000
+        self._enter_guard_cache = self._build_enter_guard(self.enter)
         self.max_skew_ms = max_skew_ms
         self.compatible = compatible or _compatible
         self._lock = threading.Lock()
@@ -104,6 +105,7 @@ class CandidateBus:
         self._peers = {}
         self._align_cache = {}
         self._top_cache = {}
+        self._bounds_cache = {}
         self._instruments = {}
         self._reader = None
         self._checker = None
@@ -139,6 +141,7 @@ class CandidateBus:
             self._peers = peers
             self._align_cache = {}
             self._top_cache = {}
+            self._bounds_cache = {}
             self._instruments = {i.market.key: i for group in groups.values() for i in group}
             self._reader = read_books
             self._checker = check_books
@@ -294,6 +297,55 @@ class CandidateBus:
             self._urgent = True
         self.hub.notify("maker_urgent")
 
+    @staticmethod
+    def _build_enter_guard(enter):
+        if math.isfinite(enter) and enter >= 0.0:
+            enter_safe = 1.0 + enter
+            for _ in range(4):
+                enter_safe = math.nextafter(enter_safe, -math.inf)
+            return (enter, True, enter_safe)
+        return (enter, False, -math.inf)
+
+    @staticmethod
+    def _compute_market_top(inst, raw_bid, raw_ask, qm, tick):
+        if qm == "1" or inst.multiplier == 1:
+            c_bid, c_ask = raw_bid, raw_ask
+        else:
+            m = Fraction(inst.multiplier)
+            c_bid = Fraction(raw_bid) / m
+            c_ask = Fraction(raw_ask) / m
+        maker_bid = _align_tick(c_bid, tick, upward=False)
+        mb_pos = maker_bid > 0
+        if mb_pos:
+            try:
+                mb_f = float(maker_bid)
+            except OverflowError:
+                mb_lo = None
+            else:
+                mb_lo = math.nextafter(mb_f, 0.0) if math.isfinite(mb_f) else None
+        else:
+            mb_lo = 0.0
+        maker_ask = _align_tick(c_ask, tick, upward=True)
+        try:
+            ma_f = float(maker_ask)
+        except OverflowError:
+            ma_hi = None
+        else:
+            ma_hi = math.nextafter(ma_f, math.inf) if math.isfinite(ma_f) else None
+        try:
+            bf = float(c_bid)
+        except OverflowError:
+            bid_hi = None
+        else:
+            bid_hi = math.nextafter(bf, math.inf) if math.isfinite(bf) else None
+        try:
+            af = float(c_ask)
+        except OverflowError:
+            ask_lo = None
+        else:
+            ask_lo = math.nextafter(af, 0.0) if math.isfinite(af) else None
+        return (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi)
+
     def update(self, key, received_at, read_books, now, *, depth_changed=True, changed=True,
                fast_snap=None, token_factory=None):
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
@@ -304,13 +356,11 @@ class CandidateBus:
         _nextafter = math.nextafter
         max_skew_ms = self.max_skew_ms
         enter = self.enter
-        use_fast_guard = _isfinite(enter) and enter >= 0.0
-        if use_fast_guard:
-            enter_safe = 1.0 + enter
-            for _ in range(4):
-                enter_safe = _nextafter(enter_safe, -_inf)
-        else:
-            enter_safe = -_inf
+        guard = self._enter_guard_cache
+        if guard[0] != enter:
+            guard = self._build_enter_guard(enter)
+            self._enter_guard_cache = guard
+        use_fast_guard, enter_safe = guard[1], guard[2]
         initial_graph = None
         force_full = False
         while True:
@@ -322,6 +372,7 @@ class CandidateBus:
                 graph = initial_graph
                 align_cache = self._align_cache
                 top_cache = self._top_cache
+                bounds_cache = self._bounds_cache
                 active_for_key = True if force_full else bool(self._active_by_key.get(key))
                 start_ver = self._active_ver
             adj = graph.get(key, ())
@@ -331,70 +382,19 @@ class CandidateBus:
             if fast_snap is not None:
                 skew_valid = _isfinite(max_skew_ms) and max_skew_ms > 0
                 local_top = {}
-
-                def _market_top(mk, inst, v, tick):
-                    res = local_top.get(mk)
-                    if res is not None:
-                        return res
-                    raw_bid = v.bids[0][0]
-                    raw_ask = v.asks[0][0]
-                    qm = inst.quantity_multiplier
-                    tc = top_cache.get(mk)
-                    if (tc is not None
-                            and (tc[0] is raw_bid or tc[0] == raw_bid)
-                            and (tc[1] is raw_ask or tc[1] == raw_ask)
-                            and tc[2] == qm and tc[3] is tick):
-                        res = tc
-                    else:
-                        if qm == "1" or inst.multiplier == 1:
-                            c_bid, c_ask = raw_bid, raw_ask
-                        else:
-                            m = Fraction(inst.multiplier)
-                            c_bid = Fraction(raw_bid) / m
-                            c_ask = Fraction(raw_ask) / m
-                        maker_bid = _align_tick(c_bid, tick, upward=False)
-                        mb_pos = maker_bid > 0
-                        if mb_pos:
-                            try:
-                                mb_f = float(maker_bid)
-                            except OverflowError:
-                                mb_lo = None
-                            else:
-                                mb_lo = _nextafter(mb_f, 0.0) if _isfinite(mb_f) else None
-                        else:
-                            mb_lo = 0.0
-                        maker_ask = _align_tick(c_ask, tick, upward=True)
-                        try:
-                            ma_f = float(maker_ask)
-                        except OverflowError:
-                            ma_hi = None
-                        else:
-                            ma_hi = _nextafter(ma_f, _inf) if _isfinite(ma_f) else None
-                        try:
-                            bf = float(c_bid)
-                        except OverflowError:
-                            bid_hi = None
-                        else:
-                            bid_hi = _nextafter(bf, _inf) if _isfinite(bf) else None
-                        try:
-                            af = float(c_ask)
-                        except OverflowError:
-                            ask_lo = None
-                        else:
-                            ask_lo = _nextafter(af, 0.0) if _isfinite(af) else None
-                        res = (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi)
-                        top_cache[mk] = res
-                    local_top[mk] = res
-                    return res
-
+                _compute_top = self._compute_market_top
+                snap_get = fast_snap.get
+                local_get = local_top.get
+                top_get = top_cache.get
+                bounds_get = bounds_cache.get
                 for pair, legs, buy_tick, sell_tick in adj:
                     bk, sk = pair
                     if not skew_valid:
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
                         continue
-                    sa = fast_snap.get(bk)
-                    sb = fast_snap.get(sk)
+                    sa = snap_get(bk)
+                    sb = snap_get(sk)
                     if sa is None or sb is None:
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
@@ -406,28 +406,63 @@ class CandidateBus:
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
                         continue
-                    bt = _market_top(bk, sa[0], sa[1], buy_tick)
-                    st = _market_top(sk, sb[0], sb[1], sell_tick)
-                    mb_pos, mb_lo, buy_ask_lo = bt[6], bt[7], bt[5]
-                    sell_bid_hi, ma_hi = st[4], st[8]
-                    if (mb_pos and mb_lo is None) or ma_hi is None or sell_bid_hi is None or buy_ask_lo is None:
-                        raise OverflowError("float_overflow")
-                    if (not active_for_key and use_fast_guard
-                            and buy_ask_lo > 0.0 and (not mb_pos or mb_lo > 0.0)):
-                        if (sell_bid_hi / buy_ask_lo < enter_safe
-                                and (not mb_pos or sell_bid_hi / mb_lo < enter_safe)
-                                and ma_hi / buy_ask_lo < enter_safe):
+                    bt = local_get(bk)
+                    if bt is None:
+                        b_inst_s, b_view = sa[0], sa[1]
+                        raw_bid, raw_ask = b_view.bids[0][0], b_view.asks[0][0]
+                        qm = b_inst_s.quantity_multiplier
+                        tc = top_get(bk)
+                        if (tc is not None
+                                and (tc[0] is raw_bid or tc[0] == raw_bid)
+                                and (tc[1] is raw_ask or tc[1] == raw_ask)
+                                and tc[2] == qm and tc[3] is buy_tick):
+                            bt = tc
+                        else:
+                            bt = _compute_top(b_inst_s, raw_bid, raw_ask, qm, buy_tick)
+                            top_cache[bk] = bt
+                        local_top[bk] = bt
+                    st = local_get(sk)
+                    if st is None:
+                        s_inst_s, s_view = sb[0], sb[1]
+                        raw_bid, raw_ask = s_view.bids[0][0], s_view.asks[0][0]
+                        qm = s_inst_s.quantity_multiplier
+                        tc = top_get(sk)
+                        if (tc is not None
+                                and (tc[0] is raw_bid or tc[0] == raw_bid)
+                                and (tc[1] is raw_ask or tc[1] == raw_ask)
+                                and tc[2] == qm and tc[3] is sell_tick):
+                            st = tc
+                        else:
+                            st = _compute_top(s_inst_s, raw_bid, raw_ask, qm, sell_tick)
+                            top_cache[sk] = st
+                        local_top[sk] = st
+                    bc = bounds_get(pair)
+                    if bc is not None and bc[0] is bt and bc[1] is st:
+                        if not active_for_key and bc[3] < enter:
                             continue
-                    b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
-                    b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
-                    b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
-                    if not active_for_key:
+                        bounds = bc[2]
+                    else:
+                        mb_pos, mb_lo, buy_ask_lo = bt[6], bt[7], bt[5]
+                        sell_bid_hi, ma_hi = st[4], st[8]
+                        if (mb_pos and mb_lo is None) or ma_hi is None or sell_bid_hi is None or buy_ask_lo is None:
+                            raise OverflowError("float_overflow")
+                        if (not active_for_key and use_fast_guard
+                                and buy_ask_lo > 0.0 and (not mb_pos or mb_lo > 0.0)):
+                            if (sell_bid_hi / buy_ask_lo < enter_safe
+                                    and (not mb_pos or sell_bid_hi / mb_lo < enter_safe)
+                                    and ma_hi / buy_ask_lo < enter_safe):
+                                continue
+                        b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
+                        b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
+                        b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
                         best = b0 if b0 >= b1 else b1
                         if b2 > best:
                             best = b2
-                        if best < enter:
+                        bounds = (b0, b1, b2)
+                        bounds_cache[pair] = (bt, st, bounds, best)
+                        if not active_for_key and best < enter:
                             continue
-                    outcomes.append((pair, (b0, b1, b2), (sa, sb),
+                    outcomes.append((pair, bounds, (sa, sb),
                                      sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
                 if not outcomes and not active_for_key:
                     if graph is not self._edges or self._active_ver == start_ver:
@@ -488,9 +523,9 @@ class CandidateBus:
                     continue
                 for pair, bounds, tok_or_snap, pair_first in outcomes:
                     if bounds is None:
-                        self._pending.pop(pair, None)
-                        self._crossings.pop(pair, None)
-                        self._untrack_pair_locked(pair)
+                        had_p = self._pending.pop(pair, None) is not None
+                        if self._crossings.pop(pair, None) is not None or had_p:
+                            self._untrack_pair_locked(pair)
                         continue
                     b0, b1, b2 = bounds
                     best = b0 if b0 >= b1 else b1
@@ -508,8 +543,7 @@ class CandidateBus:
                         self._untrack_pair_locked(pair)
                         previous = None
                     if best < self.enter:
-                        self._pending.pop(pair, None)
-                        if pair not in self._crossings:
+                        if self._pending.pop(pair, None) is not None and pair not in self._crossings:
                             self._untrack_pair_locked(pair)
                         continue
                     if previous and not changed:
@@ -526,12 +560,13 @@ class CandidateBus:
                              if fast_snap is not None else tok_or_snap)
                     candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at)
                     self._crossings[pair] = _Crossing(epochs, first, bounds)
-                    if pair not in self._pending and len(self._pending) == self.capacity:
+                    if queued is None and len(self._pending) == self.capacity:
                         evicted, _ = self._pending.popitem(last=False)
                         if evicted not in self._crossings:
                             self._untrack_pair_locked(evicted)
                     self._pending[pair] = candidate
-                    self._track_pair_locked(pair)
+                    if previous is None and queued is None:
+                        self._track_pair_locked(pair)
                     notified = True
             if notified:
                 self.hub.notify("candidate")
