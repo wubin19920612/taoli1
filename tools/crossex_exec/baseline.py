@@ -382,11 +382,24 @@ class Baseline:
             # Bound the WAL snapshot lifetime to one batch, with only one pair
             # decoded at a time. The reader never owns the account Store lock.
             with reader.snapshot() if reader else nullcontext():
-                for key in batch:
-                    result = self._calculate(key, now, active=active, reader=reader)
-                    if result is None:
+                if reader is not None and hasattr(reader, 'iter_baseline_windows'):
+                    entries = {key: self._cache.get(key) for key in batch}
+                    for key, revision, incremental, added in reader.iter_baseline_windows(
+                            batch, now - WINDOW_SECONDS, now, entries, active=active):
+                        result = self._calculate(
+                            key, now, active=active, reader=reader,
+                            prefetched=(entries[key], revision, incremental, added))
+                        if result is None:
+                            return
+                        computed.append((key, *result))
+                    if len(computed) != len(batch):
                         return
-                    computed.append((key, *result))
+                else:
+                    for key in batch:
+                        result = self._calculate(key, now, active=active, reader=reader)
+                        if result is None:
+                            return
+                        computed.append((key, *result))
             retry = []
             with active_transaction(self.store, active) as accepted:
                 if not accepted:
@@ -419,21 +432,25 @@ class Baseline:
                 base, a, b = key.split('|')
                 self.status(base, a, b, now, active=active, preserve_newer=True)
 
-    def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False):
+    def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False, prefetched=None):
         since = now-WINDOW_SECONDS
-        entry = self._cache.get(key)
-        source = reader or self.store
-        with source.lock:
-            if not active():
-                return None
-            if hasattr(source, 'baseline_window'):
-                revision, incremental, added = source.baseline_window(key, since, now, entry)
-            else:
-                revision, incremental = None, False
-                added = source.baseline_samples(key, since, now)
+        if prefetched is not None:
+            entry, revision, incremental, added = prefetched
+        else:
+            entry = self._cache.get(key)
+            source = reader or self.store
+            with source.lock:
+                if not active():
+                    return None
+                if hasattr(source, 'baseline_window'):
+                    revision, incremental, added = source.baseline_window(key, since, now, entry)
+                else:
+                    revision, incremental = None, False
+                    added = source.baseline_samples(key, since, now)
         context = arithmetic_context()
         unchanged = (incremental and not added and entry.revision == revision and entry.context == context
-                     and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since))
+                     and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since)
+                     and (entry.stats['latest_at'] is None or entry.stats['latest_at'] <= now))
         values = None
         lazy = None
         if unchanged:
@@ -534,7 +551,33 @@ class Baseline:
     def short_window_assessment(self, base, buy, sell, gross_top_bps, now=None, *, baseline_6h_bps):
         """读取最近十分钟的有向样本，判断当前价差是否已持续存在。"""
         now = self.clock() if now is None else now
-        rows = self.store.baseline_samples(pair_key(base, buy, sell), now - 600, now)
+        key = pair_key(base, buy, sell)
+        since = now - 600
+        if hasattr(self.store, 'baseline_window'):
+            entry = self._cache.get(key)
+            _, incremental, added = self.store.baseline_window(key, since, now, entry)
+            if incremental and entry is not None:
+                stamps = entry.stamps_array()
+                lo = bisect_left(stamps, since)
+                hi = bisect_right(stamps, now)
+                if hi > lo:
+                    if entry.offsets_bytes:
+                        off = entry.offsets_array()
+                        k_start = off[lo] - entry.base_off
+                        k_end = off[hi] - entry.base_off - 1
+                        kept_vals = entry.payload[k_start:k_end].decode('ascii').split('\n')
+                    else:
+                        _, all_vals = entry.columns()
+                        kept_vals = all_vals[lo:hi]
+                    rows = list(zip(stamps[lo:hi], kept_vals))
+                else:
+                    rows = []
+                if added:
+                    rows.extend((at_val, bps_val) for at_val, bps_val in added if since <= at_val <= now)
+            else:
+                rows = added
+        else:
+            rows = self.store.baseline_samples(key, since, now)
         b6 = dec(baseline_6h_bps)
         if len(rows) < 16 or not 0 <= now - rows[-1][0] <= 60:
             return dict(active=False, effective_baseline_bps=str(b6), b10m_bps=None,

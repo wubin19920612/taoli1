@@ -260,9 +260,12 @@ def _trim(table, reverse):
 
 
 def _top(table, reverse):
-    if len(table) > 50:
+    size = len(table)
+    if size <= 5:
+        return tuple(sorted(table.items(), reverse=reverse))
+    if size > 50:
         _trim(table, reverse)
-    prices = heapq.nlargest(5, table) if reverse else heapq.nsmallest(5, table)
+    prices = sorted(table, reverse=reverse)[:5]
     return tuple((p, table[p]) for p in prices)
 
 
@@ -314,11 +317,9 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     old_asks = old.asks if (delta and old is not None and len(old.asks) == 5) else None
     bid_levels = row.get(b, []) if delta else row[b]
     ask_levels = row.get(a, []) if delta else row[a]
-    px_cache = None
-    if is_depth:
-        px_cache = state.px_cache
-        if px_cache is None:
-            px_cache = state.px_cache = {}
+    px_cache = state.px_cache
+    if px_cache is None:
+        px_cache = state.px_cache = {}
     bids_touched = _apply(bids, bid_levels if is_depth else bid_levels[:5], factor, delta,
                           top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True,
                           px_cache=px_cache)
@@ -878,13 +879,15 @@ class WsBooks:
         for mk in self.bus.peer_keys(key):
             self._eval_state.pop(mk, None)
 
-    def _can_skip_eval_locked(self, key, view, now):
+    def _can_skip_eval_locked(self, key, view, now, *, top_only=False):
         if not fresh_book(view, now, 1.0):
             return False
         state = self._eval_state.get(key)
         if state is None:
             return False
-        graph_obj, saved_skew, my_epoch, eval_now, eval_ex_ms, min_fresh_until, half_margin = state
+        graph_obj, saved_skew, my_epoch, eval_now, eval_ex_ms, min_fresh_until, half_margin, had_active = state
+        if top_only and had_active:
+            return False
         if (graph_obj is not self.bus._edges or saved_skew != self.bus.max_skew_ms
                 or my_epoch != (view.shard_epoch, view.slot_epoch)):
             return False
@@ -909,22 +912,32 @@ class WsBooks:
             old, state.view = state.view, view
             state.revision += 1
             if old is not None and old.bids is view.bids and old.asks is view.asks:
-                changed = depth_changed = False
+                changed = depth_changed = top_px_changed = False
             else:
                 changed = old is None or old.bids != view.bids or old.asks != view.asks
+                top_px_changed = (changed and (old is None
+                                               or old.bids[0][0] != view.bids[0][0]
+                                               or old.asks[0][0] != view.asks[0][0]))
                 depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
                                              or old.asks[1:] != view.asks[1:]
                                              or old.bids[0][1] != view.bids[0][1]
                                              or old.asks[0][1] != view.asks[0][1])
-            skip = (not changed and not depth_changed
-                    and (batch_updates is None or key not in batch_updates)
-                    and self._can_skip_eval_locked(key, view, now))
-            if not skip:
+            no_batch_pending = batch_updates is None or key not in batch_updates
+            skip_clean = (not changed and not depth_changed and no_batch_pending
+                          and self._can_skip_eval_locked(key, view, now, top_only=False))
+            skip_top = (not skip_clean and not top_px_changed and no_batch_pending
+                        and self._can_skip_eval_locked(key, view, now, top_only=True))
+            if not skip_clean and not skip_top:
                 self._invalidate_eval(key)
         shard.failures = 0
         self.bus.check_top(key, old, view, now)
-        if skip:
+        if skip_clean:
             return
+        if skip_top:
+            if not self.bus.has_active(key):
+                return
+            with self._lock:
+                self._invalidate_eval(key)
         if batch_updates is not None:
             prev = batch_updates.get(key)
             if prev is None:
@@ -945,21 +958,23 @@ class WsBooks:
             return
         snap = {}
         has_future_peer = False
+        index_get = self._index.get
         with self._lock:
             self._invalidate_eval(key)
             gen = self._eval_gen
             for mk in peers:
-                entry = self._index.get(mk)
+                entry = index_get(mk)
                 if entry is None:
                     continue
                 shard, slot = entry
-                if not slot.enabled or shard.active is None:
+                active = shard.active
+                if not slot.enabled or active is None:
                     continue
-                state = shard.active.states.get(slot.inst.market.raw_symbol)
+                state = active.states.get(slot.inst.market.raw_symbol)
                 v = state.view if state and state.ack else None
                 if v is None or (v.shard_epoch, v.slot_epoch) != (shard.epoch, slot.epoch):
                     continue
-                if not fresh_book(v, now, 1.0):
+                if not (v.exchange_at > 0 and 0 <= now - v.received_at <= 1.0 and 0 <= now - v.exchange_at <= 1.0):
                     if mk != key and v.exchange_at > 0 and (now < v.received_at or now < v.exchange_at):
                         has_future_peer = True
                     continue
@@ -970,8 +985,9 @@ class WsBooks:
             return
         self.bus.update(key, view.received_at, self.read_books, now,
                         fast_snap=snap, token_factory=BookToken, **changes)
-        # 记录本帧精确边界：后续无顶 5 变动且未逼近时钟偏斜/失鲜边界的深层增量可等价跳过候选重算。
+        # 记录本帧精确边界：后续无顶档价格变动且无活跃越线、未逼近时钟偏斜/失鲜边界的增量可等价跳过重算。
         if not has_future_peer and math.isfinite(max_skew_ms) and max_skew_ms > 0:
+            had_active = self.bus.has_active(key)
             my_entry = snap[key]
             my_ms = my_entry[4]
             min_fresh_until = math.nextafter(
@@ -997,7 +1013,7 @@ class WsBooks:
                 with self._lock:
                     if self._eval_gen == gen and graph_obj is self.bus._edges:
                         self._eval_state[key] = (graph_obj, max_skew_ms, (view.shard_epoch, view.slot_epoch),
-                                                 now, my_ms, min_fresh_until, half_margin)
+                                                 now, my_ms, min_fresh_until, half_margin, had_active)
 
     def _detach(self, feed):
         shard = feed.shard

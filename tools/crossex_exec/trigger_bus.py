@@ -98,9 +98,12 @@ class CandidateBus:
         self._lock = threading.Lock()
         self._pending = OrderedDict()
         self._crossings = {}
+        self._active_by_key = {}
+        self._active_ver = 0
         self._edges = {}
         self._peers = {}
         self._align_cache = {}
+        self._top_cache = {}
         self._instruments = {}
         self._reader = None
         self._checker = None
@@ -135,6 +138,7 @@ class CandidateBus:
             self._edges = edges
             self._peers = peers
             self._align_cache = {}
+            self._top_cache = {}
             self._instruments = {i.market.key: i for group in groups.values() for i in group}
             self._reader = read_books
             self._checker = check_books
@@ -143,6 +147,33 @@ class CandidateBus:
             for table in (self._crossings, self._pending):
                 for pair in table.keys() - pairs:
                     del table[pair]
+            active_by_key = {}
+            for pair in self._crossings.keys() | self._pending.keys():
+                active_by_key.setdefault(pair[0], set()).add(pair)
+                active_by_key.setdefault(pair[1], set()).add(pair)
+            self._active_by_key = active_by_key
+            self._active_ver += 1
+
+    def _track_pair_locked(self, pair):
+        for k in pair:
+            bucket = self._active_by_key.get(k)
+            if bucket is None:
+                self._active_by_key[k] = {pair}
+            else:
+                bucket.add(pair)
+        self._active_ver += 1
+
+    def _untrack_pair_locked(self, pair):
+        for k in pair:
+            bucket = self._active_by_key.get(k)
+            if bucket is not None:
+                bucket.discard(pair)
+                if not bucket:
+                    del self._active_by_key[k]
+
+    def has_active(self, key):
+        with self._lock:
+            return bool(self._active_by_key.get(key))
 
     def peer_keys(self, key):
         return self._peers.get(key, ())
@@ -158,6 +189,7 @@ class CandidateBus:
             for pair, _, _, _ in self._edges.get(key, ()):
                 self._pending.pop(pair, None)
                 self._crossings.pop(pair, None)
+                self._untrack_pair_locked(pair)
 
     def register_hedge(self, market_key, side=None, *, max_age=1.0, limit_price=None, remaining_qty=None):
         """side 为对冲方向；省略时买卖两侧均受监控。传 None 注销。"""
@@ -267,194 +299,243 @@ class CandidateBus:
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
         if fast_snap is not None and token_factory is None:
             raise ValueError("token_factory_required")
-        with self._lock:
-            graph = self._edges
-            align_cache = self._align_cache
-        adj = graph.get(key, ())
-        if not adj:
-            return
         _inf = math.inf
         _isfinite = math.isfinite
         _nextafter = math.nextafter
         max_skew_ms = self.max_skew_ms
-        outcomes = []
-        if fast_snap is not None:
-            skew_valid = _isfinite(max_skew_ms) and max_skew_ms > 0
-            px_cache = {}
-            hi_cache = {}
-            lo_cache = {}
-            for pair, legs, buy_tick, sell_tick in adj:
-                bk, sk = pair
-                if not skew_valid:
-                    outcomes.append((pair, None, None, None))
-                    continue
-                sa = fast_snap.get(bk)
-                sb = fast_snap.get(sk)
-                if sa is None or sb is None:
-                    outcomes.append((pair, None, None, None))
-                    continue
-                a_inst, b_inst = legs
-                if ((sa[0] is not a_inst and sa[0] != a_inst)
-                        or (sb[0] is not b_inst and sb[0] != b_inst)
-                        or abs(sa[4] - sb[4]) > max_skew_ms):
-                    outcomes.append((pair, None, None, None))
-                    continue
-                bpx = px_cache.get(bk)
-                if bpx is None:
-                    inst, v = sa[0], sa[1]
-                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
-                        bpx = (v.bids[0][0], v.asks[0][0])
+        enter = self.enter
+        use_fast_guard = _isfinite(enter) and enter >= 0.0
+        if use_fast_guard:
+            enter_safe = 1.0 + enter
+            for _ in range(4):
+                enter_safe = _nextafter(enter_safe, -_inf)
+        else:
+            enter_safe = -_inf
+        initial_graph = None
+        force_full = False
+        while True:
+            with self._lock:
+                if initial_graph is None:
+                    initial_graph = self._edges
+                elif self._edges is not initial_graph:
+                    return
+                graph = initial_graph
+                align_cache = self._align_cache
+                top_cache = self._top_cache
+                active_for_key = True if force_full else bool(self._active_by_key.get(key))
+                start_ver = self._active_ver
+            adj = graph.get(key, ())
+            if not adj:
+                return
+            outcomes = []
+            if fast_snap is not None:
+                skew_valid = _isfinite(max_skew_ms) and max_skew_ms > 0
+                local_top = {}
+
+                def _market_top(mk, inst, v, tick):
+                    res = local_top.get(mk)
+                    if res is not None:
+                        return res
+                    raw_bid = v.bids[0][0]
+                    raw_ask = v.asks[0][0]
+                    qm = inst.quantity_multiplier
+                    tc = top_cache.get(mk)
+                    if (tc is not None
+                            and (tc[0] is raw_bid or tc[0] == raw_bid)
+                            and (tc[1] is raw_ask or tc[1] == raw_ask)
+                            and tc[2] == qm and tc[3] is tick):
+                        res = tc
                     else:
-                        m = Fraction(inst.multiplier)
-                        bpx = (Fraction(v.bids[0][0]) / m, Fraction(v.asks[0][0]) / m)
-                    px_cache[bk] = bpx
-                spx = px_cache.get(sk)
-                if spx is None:
-                    inst, v = sb[0], sb[1]
-                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
-                        spx = (v.bids[0][0], v.asks[0][0])
-                    else:
-                        m = Fraction(inst.multiplier)
-                        spx = (Fraction(v.bids[0][0]) / m, Fraction(v.asks[0][0]) / m)
-                    px_cache[sk] = spx
-                buy_bid_px, buy_ask_px = bpx
-                sell_bid_px, sell_ask_px = spx
-                bk_key = (bk, False)
-                cached = align_cache.get(bk_key)
-                if cached is not None and (cached[0] is buy_bid_px or cached[0] == buy_bid_px) and cached[1] is buy_tick:
-                    mb_pos, mb_lo = cached[2], cached[3]
-                else:
-                    maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
-                    mb_pos = maker_bid > 0
-                    if mb_pos:
-                        mb_f = float(maker_bid)
-                        if not _isfinite(mb_f):
-                            raise OverflowError("float_overflow")
-                        mb_lo = _nextafter(mb_f, 0.0)
-                    else:
-                        mb_lo = 0.0
-                    align_cache[bk_key] = (buy_bid_px, buy_tick, mb_pos, mb_lo)
-                sk_key = (sk, True)
-                cached = align_cache.get(sk_key)
-                if cached is not None and (cached[0] is sell_ask_px or cached[0] == sell_ask_px) and cached[1] is sell_tick:
-                    ma_hi = cached[2]
-                else:
-                    maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
-                    ma_f = float(maker_ask)
-                    if not _isfinite(ma_f):
+                        if qm == "1" or inst.multiplier == 1:
+                            c_bid, c_ask = raw_bid, raw_ask
+                        else:
+                            m = Fraction(inst.multiplier)
+                            c_bid = Fraction(raw_bid) / m
+                            c_ask = Fraction(raw_ask) / m
+                        maker_bid = _align_tick(c_bid, tick, upward=False)
+                        mb_pos = maker_bid > 0
+                        if mb_pos:
+                            try:
+                                mb_f = float(maker_bid)
+                            except OverflowError:
+                                mb_lo = None
+                            else:
+                                mb_lo = _nextafter(mb_f, 0.0) if _isfinite(mb_f) else None
+                        else:
+                            mb_lo = 0.0
+                        maker_ask = _align_tick(c_ask, tick, upward=True)
+                        try:
+                            ma_f = float(maker_ask)
+                        except OverflowError:
+                            ma_hi = None
+                        else:
+                            ma_hi = _nextafter(ma_f, _inf) if _isfinite(ma_f) else None
+                        try:
+                            bf = float(c_bid)
+                        except OverflowError:
+                            bid_hi = None
+                        else:
+                            bid_hi = _nextafter(bf, _inf) if _isfinite(bf) else None
+                        try:
+                            af = float(c_ask)
+                        except OverflowError:
+                            ask_lo = None
+                        else:
+                            ask_lo = _nextafter(af, 0.0) if _isfinite(af) else None
+                        res = (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi)
+                        top_cache[mk] = res
+                    local_top[mk] = res
+                    return res
+
+                for pair, legs, buy_tick, sell_tick in adj:
+                    bk, sk = pair
+                    if not skew_valid:
+                        if active_for_key:
+                            outcomes.append((pair, None, None, None))
+                        continue
+                    sa = fast_snap.get(bk)
+                    sb = fast_snap.get(sk)
+                    if sa is None or sb is None:
+                        if active_for_key:
+                            outcomes.append((pair, None, None, None))
+                        continue
+                    a_inst, b_inst = legs
+                    if ((sa[0] is not a_inst and sa[0] != a_inst)
+                            or (sb[0] is not b_inst and sb[0] != b_inst)
+                            or abs(sa[4] - sb[4]) > max_skew_ms):
+                        if active_for_key:
+                            outcomes.append((pair, None, None, None))
+                        continue
+                    bt = _market_top(bk, sa[0], sa[1], buy_tick)
+                    st = _market_top(sk, sb[0], sb[1], sell_tick)
+                    mb_pos, mb_lo, buy_ask_lo = bt[6], bt[7], bt[5]
+                    sell_bid_hi, ma_hi = st[4], st[8]
+                    if (mb_pos and mb_lo is None) or ma_hi is None or sell_bid_hi is None or buy_ask_lo is None:
                         raise OverflowError("float_overflow")
-                    ma_hi = _nextafter(ma_f, _inf)
-                    align_cache[sk_key] = (sell_ask_px, sell_tick, ma_hi)
-                sell_bid_hi = hi_cache.get(sk)
-                if sell_bid_hi is None:
-                    sf = float(sell_bid_px)
-                    if not _isfinite(sf):
+                    if (not active_for_key and use_fast_guard
+                            and buy_ask_lo > 0.0 and (not mb_pos or mb_lo > 0.0)):
+                        if (sell_bid_hi / buy_ask_lo < enter_safe
+                                and (not mb_pos or sell_bid_hi / mb_lo < enter_safe)
+                                and ma_hi / buy_ask_lo < enter_safe):
+                            continue
+                    b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
+                    b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
+                    b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                    if not active_for_key:
+                        best = b0 if b0 >= b1 else b1
+                        if b2 > best:
+                            best = b2
+                        if best < enter:
+                            continue
+                    outcomes.append((pair, (b0, b1, b2), (sa, sb),
+                                     sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
+                if not outcomes and not active_for_key:
+                    if graph is not self._edges or self._active_ver == start_ver:
+                        return
+                    force_full = True
+                    continue
+            else:
+                for pair, legs, buy_tick, sell_tick in adj:
+                    books, token = read_books(legs, now, max_skew_ms=max_skew_ms)
+                    if books is None:
+                        outcomes.append((pair, None, None, None))
+                        continue
+                    buy, sell = books
+                    buy_bid_px = buy.bids[0][0]
+                    bk_key = (pair[0], False)
+                    cached = align_cache.get(bk_key)
+                    if cached is not None and (cached[0] is buy_bid_px or cached[0] == buy_bid_px) and cached[1] is buy_tick:
+                        mb_pos, mb_lo = cached[2], cached[3]
+                    else:
+                        maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
+                        mb_pos = maker_bid > 0
+                        if mb_pos:
+                            mb_f = float(maker_bid)
+                            if not _isfinite(mb_f):
+                                raise OverflowError("float_overflow")
+                            mb_lo = _nextafter(mb_f, 0.0)
+                        else:
+                            mb_lo = 0.0
+                        align_cache[bk_key] = (buy_bid_px, buy_tick, mb_pos, mb_lo)
+                    sell_ask_px = sell.asks[0][0]
+                    sk_key = (pair[1], True)
+                    cached = align_cache.get(sk_key)
+                    if cached is not None and (cached[0] is sell_ask_px or cached[0] == sell_ask_px) and cached[1] is sell_tick:
+                        ma_hi = cached[2]
+                    else:
+                        maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
+                        ma_f = float(maker_ask)
+                        if not _isfinite(ma_f):
+                            raise OverflowError("float_overflow")
+                        ma_hi = _nextafter(ma_f, _inf)
+                        align_cache[sk_key] = (sell_ask_px, sell_tick, ma_hi)
+                    sf = float(sell.bids[0][0])
+                    bf = float(buy.asks[0][0])
+                    if not (_isfinite(sf) and _isfinite(bf)):
                         raise OverflowError("float_overflow")
                     sell_bid_hi = _nextafter(sf, _inf)
-                    hi_cache[sk] = sell_bid_hi
-                buy_ask_lo = lo_cache.get(bk)
-                if buy_ask_lo is None:
-                    bf = float(buy_ask_px)
-                    if not _isfinite(bf):
-                        raise OverflowError("float_overflow")
                     buy_ask_lo = _nextafter(bf, 0.0)
-                    lo_cache[bk] = buy_ask_lo
-                b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
-                b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
-                b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
-                outcomes.append((pair, (b0, b1, b2), (sa, sb),
-                                 sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
-        else:
-            for pair, legs, buy_tick, sell_tick in adj:
-                books, token = read_books(legs, now, max_skew_ms=max_skew_ms)
-                if books is None:
-                    outcomes.append((pair, None, None, None))
+                    b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
+                    b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
+                    b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                    outcomes.append((pair, (b0, b1, b2), token, max(buy.received_at, sell.received_at)))
+            notified = False
+            with self._lock:
+                if graph is not self._edges:
+                    return
+                if fast_snap is not None and not active_for_key and self._active_ver != start_ver:
+                    force_full = True
                     continue
-                buy, sell = books
-                buy_bid_px = buy.bids[0][0]
-                bk_key = (pair[0], False)
-                cached = align_cache.get(bk_key)
-                if cached is not None and (cached[0] is buy_bid_px or cached[0] == buy_bid_px) and cached[1] is buy_tick:
-                    mb_pos, mb_lo = cached[2], cached[3]
-                else:
-                    maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
-                    mb_pos = maker_bid > 0
-                    if mb_pos:
-                        mb_f = float(maker_bid)
-                        if not _isfinite(mb_f):
-                            raise OverflowError("float_overflow")
-                        mb_lo = _nextafter(mb_f, 0.0)
-                    else:
-                        mb_lo = 0.0
-                    align_cache[bk_key] = (buy_bid_px, buy_tick, mb_pos, mb_lo)
-                sell_ask_px = sell.asks[0][0]
-                sk_key = (pair[1], True)
-                cached = align_cache.get(sk_key)
-                if cached is not None and (cached[0] is sell_ask_px or cached[0] == sell_ask_px) and cached[1] is sell_tick:
-                    ma_hi = cached[2]
-                else:
-                    maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
-                    ma_f = float(maker_ask)
-                    if not _isfinite(ma_f):
-                        raise OverflowError("float_overflow")
-                    ma_hi = _nextafter(ma_f, _inf)
-                    align_cache[sk_key] = (sell_ask_px, sell_tick, ma_hi)
-                sf = float(sell.bids[0][0])
-                bf = float(buy.asks[0][0])
-                if not (_isfinite(sf) and _isfinite(bf)):
-                    raise OverflowError("float_overflow")
-                sell_bid_hi = _nextafter(sf, _inf)
-                buy_ask_lo = _nextafter(bf, 0.0)
-                b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
-                b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
-                b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
-                outcomes.append((pair, (b0, b1, b2), token, max(buy.received_at, sell.received_at)))
-        notified = False
-        with self._lock:
-            if graph is not self._edges:
-                return
-            for pair, bounds, tok_or_snap, pair_first in outcomes:
-                if bounds is None:
-                    self._pending.pop(pair, None)
-                    self._crossings.pop(pair, None)
-                    continue
-                b0, b1, b2 = bounds
-                best = b0 if b0 >= b1 else b1
-                if b2 > best:
-                    best = b2
-                previous = self._crossings.get(pair)
-                if fast_snap is not None:
-                    sa, sb = tok_or_snap
-                    epochs = (sa[2], sb[2])
-                else:
-                    epochs = tok_or_snap.epochs
-                if previous and (previous.epochs != epochs or best < self.exit):
-                    self._crossings.pop(pair)
-                    self._pending.pop(pair, None)
-                    previous = None
-                if best < self.enter:
-                    self._pending.pop(pair, None)
-                    continue
-                if previous and not changed:
-                    continue
-                if previous and pair not in self._pending and not depth_changed:
-                    pb = previous.bounds
-                    if max(abs(pb[0] - b0), abs(pb[1] - b1), abs(pb[2] - b2)) < self.debounce:
+                for pair, bounds, tok_or_snap, pair_first in outcomes:
+                    if bounds is None:
+                        self._pending.pop(pair, None)
+                        self._crossings.pop(pair, None)
+                        self._untrack_pair_locked(pair)
                         continue
-                first = previous.first_seen_at if previous else pair_first
-                queued = self._pending.get(pair)
-                pushed_at = time.time()
-                enqueued_at = queued.enqueued_at if queued else pushed_at
-                token = (token_factory(epochs, (sa[1].received_at, sb[1].received_at), (sa[3], sb[3]))
-                         if fast_snap is not None else tok_or_snap)
-                candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at)
-                self._crossings[pair] = _Crossing(epochs, first, bounds)
-                if pair not in self._pending and len(self._pending) == self.capacity:
-                    self._pending.popitem(last=False)
-                self._pending[pair] = candidate
-                notified = True
-        if notified:
-            self.hub.notify("candidate")
+                    b0, b1, b2 = bounds
+                    best = b0 if b0 >= b1 else b1
+                    if b2 > best:
+                        best = b2
+                    previous = self._crossings.get(pair)
+                    if fast_snap is not None:
+                        sa, sb = tok_or_snap
+                        epochs = (sa[2], sb[2])
+                    else:
+                        epochs = tok_or_snap.epochs
+                    if previous and (previous.epochs != epochs or best < self.exit):
+                        self._crossings.pop(pair)
+                        self._pending.pop(pair, None)
+                        self._untrack_pair_locked(pair)
+                        previous = None
+                    if best < self.enter:
+                        self._pending.pop(pair, None)
+                        if pair not in self._crossings:
+                            self._untrack_pair_locked(pair)
+                        continue
+                    if previous and not changed:
+                        continue
+                    if previous and pair not in self._pending and not depth_changed:
+                        pb = previous.bounds
+                        if max(abs(pb[0] - b0), abs(pb[1] - b1), abs(pb[2] - b2)) < self.debounce:
+                            continue
+                    first = previous.first_seen_at if previous else pair_first
+                    queued = self._pending.get(pair)
+                    pushed_at = time.time()
+                    enqueued_at = queued.enqueued_at if queued else pushed_at
+                    token = (token_factory(epochs, (sa[1].received_at, sb[1].received_at), (sa[3], sb[3]))
+                             if fast_snap is not None else tok_or_snap)
+                    candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at)
+                    self._crossings[pair] = _Crossing(epochs, first, bounds)
+                    if pair not in self._pending and len(self._pending) == self.capacity:
+                        evicted, _ = self._pending.popitem(last=False)
+                        if evicted not in self._crossings:
+                            self._untrack_pair_locked(evicted)
+                    self._pending[pair] = candidate
+                    self._track_pair_locked(pair)
+                    notified = True
+            if notified:
+                self.hub.notify("candidate")
+            return
 
     def pop(self, now=None):
         """FIFO 取提示，惰性丢弃已经失效的代次。实际成交成本由消费者复核。"""
@@ -463,6 +544,8 @@ class CandidateBus:
                 if not self._pending:
                     return None
                 pair, item = self._pending.popitem(last=False)
+                if pair not in self._crossings:
+                    self._untrack_pair_locked(pair)
                 checker = self._checker or self._reader
                 legs = tuple(self._instruments[key] for key in pair)
             if checker is None:

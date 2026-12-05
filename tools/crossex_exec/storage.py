@@ -46,14 +46,27 @@ def matches_order(order, *, pair_id=None, states=None, exclude_states=(), sent_s
             and (reduce_only is None or bool(order.get('reduce_only')) == reduce_only))
 
 
+def _clone_instrument(inst):
+    return Instrument(
+        inst.market, inst.spec, inst.symbol, inst.tick,
+        inst.category, inst.canonical_base, inst.quantity_multiplier,
+        inst.mapping_id, inst.rule_type, inst.default_leverage,
+    )
+
+
+def _clone_instruments(group):
+    return tuple(_clone_instrument(inst) for inst in group)
+
+
 class _IsolatedIndex(Mapping):
     '''Decode once, but expose only detached values for the requested key.'''
 
-    def __init__(self, values):
+    def __init__(self, values, clone=deepcopy):
         self._values = values
+        self._clone = clone
 
     def __getitem__(self, key):
-        return deepcopy(self._values[key])
+        return self._clone(self._values[key])
 
     def __contains__(self, key):
         return key in self._values
@@ -74,7 +87,34 @@ def _mapping_indexes(obj):
     for inst in instruments.values():
         groups.setdefault(inst.spec.base, []).append(inst)
     by_base = {base: tuple(group) for base, group in groups.items()}
-    return obj.get('at'), MappingProxyType(_IsolatedIndex(instruments)), MappingProxyType(_IsolatedIndex(by_base))
+    return (obj.get('at'),
+            MappingProxyType(_IsolatedIndex(instruments, _clone_instrument)),
+            MappingProxyType(_IsolatedIndex(by_base, _clone_instruments)))
+
+
+def _decisions_index(obj):
+    return MappingProxyType(_IsolatedIndex(obj))
+
+
+def _symbol_mappings_index(obj):
+    confirmed_by_key = {}
+    for row in obj.values():
+        if not isinstance(row, dict):
+            continue
+        if not row.get('available', True) or row.get('status') != 'confirmed':
+            continue
+        legs = row.get('legs')
+        if not isinstance(legs, (list, tuple)):
+            continue
+        seen = set()
+        for leg in legs:
+            if isinstance(leg, dict):
+                mk = leg.get('market_key')
+                if isinstance(mk, str) and mk not in seen:
+                    seen.add(mk)
+                    confirmed_by_key.setdefault(mk, []).append(row)
+    by_key = {mk: tuple(rows) for mk, rows in confirmed_by_key.items()}
+    return MappingProxyType(_IsolatedIndex(obj)), MappingProxyType(_IsolatedIndex(by_key))
 
 
 def _catalog_index(obj):
@@ -229,6 +269,12 @@ class Store(PublicStore):
     def external_catalog_index(self):
         stamp, by_symbol = self._read_projection('external_catalog', _catalog_index)
         return deepcopy(stamp), by_symbol
+
+    def universe_decisions_snapshot(self):
+        return self._read_projection('universe_decisions', _decisions_index)
+
+    def symbol_mappings_snapshot(self):
+        return self._read_projection('symbol_mappings', _symbol_mappings_index)
 
     def meta(self, key, default=None):
         if key in PUBLIC_KEYS:
@@ -427,10 +473,17 @@ class Store(PublicStore):
                 self.db.execute('BEGIN')
             try:
                 revision = self.baseline_revision(key)
+                unhooked = (type(self).baseline_samples is Store.baseline_samples
+                            and 'baseline_samples' not in vars(self))
+                if (unhooked and previous is not None and previous.since <= since <= until <= previous.until
+                        and revision[0] == previous.revision[0]
+                        and (revision[1] == previous.revision[1]
+                             or (revision[2] is not None and revision[2] < previous.since))):
+                    return revision, True, []
                 if (previous is not None and previous.since <= since <= previous.until <= until
                         and revision[0] >= previous.revision[0]
                         and (revision[1] == previous.revision[1]
-                             or revision[2] < previous.since)):
+                             or (revision[2] is not None and revision[2] < previous.since))):
                     rows = [r for r in self.baseline_samples(key, previous.until, until) if r[0] > previous.until]
                     if len(rows) == revision[0]-previous.revision[0]:
                         return revision, True, rows
@@ -549,6 +602,7 @@ class BaselineReader:
     _baseline_snapshot = True
     baseline_samples = Store.baseline_samples
     baseline_revision = Store.baseline_revision
+    baseline_revisions = Store.baseline_revisions
     baseline_window = Store.baseline_window
 
     def __init__(self, conn):
@@ -562,3 +616,94 @@ class BaselineReader:
             yield
         finally:
             self.db.execute('ROLLBACK')
+
+    def iter_baseline_windows(self, keys, since, until, entries, active=lambda: True):
+        """单次 WAL 快照内批量取 revision 与增量样本；全量回退逐 key 流式返回，维持有界内存。"""
+        if (not self.db.in_transaction
+                or type(self).baseline_samples is not Store.baseline_samples
+                or 'baseline_samples' in vars(self)):
+            for key in keys:
+                with self.lock:
+                    if not active():
+                        return
+                    rev, inc, rows = self.baseline_window(key, since, until, entries.get(key))
+                yield key, rev, inc, rows
+            return
+        with self.lock:
+            if not active():
+                return
+            revisions = self.baseline_revisions(keys)
+            sub_set = set()
+            inc_keys = []
+            zero_keys = []
+            for key in keys:
+                rev = revisions[key]
+                entry = entries.get(key)
+                if entry is not None and (rev[1] == entry.revision[1] or (rev[2] is not None and rev[2] < entry.since)):
+                    if entry.since <= since <= until <= entry.until and rev[0] == entry.revision[0]:
+                        sub_set.add(key)
+                        continue
+                    if entry.since <= since <= entry.until <= until and rev[0] >= entry.revision[0]:
+                        inc_keys.append(key)
+                        continue
+                if rev == (0, 0, None):
+                    zero_keys.append(key)
+            inc_ready = {}
+            batch_inc = [k for k in inc_keys if 0 <= until - entries[k].until <= 600]
+            if batch_inc:
+                min_prev_until = min(entries[k].until for k in batch_inc)
+                inc_set = set(batch_inc)
+                grouped = {}
+                for pk, bkt, at_val, bps_val in self.db.execute(
+                    'SELECT pair_key, bucket, at, bps FROM baseline_samples '
+                    'WHERE at>? AND at<=? ORDER BY pair_key, bucket',
+                    (min_prev_until, until),
+                ):
+                    if pk in inc_set:
+                        grouped.setdefault(pk, []).append((bkt, at_val, bps_val))
+                b_hi = int(until // SAMPLE_SECONDS)
+                for key in batch_inc:
+                    entry = entries[key]
+                    rev = revisions[key]
+                    b_lo = int(entry.until // SAMPLE_SECONDS)
+                    rows = [(at_val, bps_val) for bkt, at_val, bps_val in grouped.get(key, ())
+                            if b_lo <= bkt <= b_hi and at_val > entry.until]
+                    if len(rows) == rev[0] - entry.revision[0]:
+                        inc_ready[key] = rows
+            zero_empty = set()
+            if zero_keys:
+                nonempty = set()
+                b_lo = int(since // SAMPLE_SECONDS)
+                b_hi = int(until // SAMPLE_SECONDS)
+                for start in range(0, len(zero_keys), 500):
+                    chunk = zero_keys[start:start + 500]
+                    params = ','.join('?' for _ in chunk)
+                    for row in self.db.execute(
+                        f'SELECT DISTINCT pair_key FROM baseline_samples '
+                        f'WHERE pair_key IN ({params}) AND bucket>=? AND bucket<=? AND at>=? AND at<=?',
+                        [*chunk, b_lo, b_hi, since, until],
+                    ):
+                        nonempty.add(row[0])
+                zero_empty = {key for key in zero_keys if key not in nonempty}
+        for key in keys:
+            with self.lock:
+                if not active():
+                    return
+                rev = revisions[key]
+                if key in sub_set:
+                    yield key, rev, True, []
+                elif key in inc_ready:
+                    yield key, rev, True, inc_ready.pop(key)
+                elif key in zero_empty:
+                    yield key, rev, False, []
+                else:
+                    entry = entries.get(key)
+                    if (entry is not None and entry.since <= since <= entry.until <= until
+                            and rev[0] >= entry.revision[0]
+                            and (rev[1] == entry.revision[1]
+                                 or (rev[2] is not None and rev[2] < entry.since))):
+                        rows = [r for r in self.baseline_samples(key, entry.until, until) if r[0] > entry.until]
+                        if len(rows) == rev[0] - entry.revision[0]:
+                            yield key, rev, True, rows
+                            continue
+                    yield key, rev, False, self.baseline_samples(key, since, until)

@@ -133,10 +133,15 @@ class Universe:
     def _decisions(self):
         return self.store.meta('universe_decisions', {})
 
+    def _decisions_ro(self):
+        if hasattr(self.store, 'universe_decisions_snapshot'):
+            return self.store.universe_decisions_snapshot()
+        return self._decisions()
+
     def administrative_statuses(self, catalog=None, decisions=None):
         """Stable across quotes; changes on decisions, ABA writes or catalog rules."""
         catalog = self.catalog() if catalog is None else catalog
-        decisions = self._decisions() if decisions is None else decisions
+        decisions = self._decisions_ro() if decisions is None else decisions
         groups = {}
         for key, instrument in sorted(catalog.items()):
             groups.setdefault(instrument.spec.base, {})[key] = instrument.dump()
@@ -191,13 +196,13 @@ class Universe:
             self.store.event('UNIVERSE_CHANGED', dict(base=base, old=old, new=decisions[base], at=self.clock(), source='admin_api'))
         return decisions[base]
 
-    def eligibility(self, i):
-        result = self.eligibility_details(i)
+    def eligibility(self, i, *, catalog=None, decisions=None, by_base=None):
+        result = self.eligibility_details(i, catalog=catalog, decisions=decisions, by_base=by_base)
         return result['category'], result['underlying_market']
 
-    def eligibility_details(self, i, *, catalog=None, decisions=None):
+    def eligibility_details(self, i, *, catalog=None, decisions=None, by_base=None):
         """Resolve a category for admission without rewriting raw metadata."""
-        decisions = self._decisions() if decisions is None else decisions
+        decisions = self._decisions_ro() if decisions is None else decisions
         choice = decisions.get(i.spec.base, {})
         if choice.get('excluded') or decisions.get(i.base, {}).get('excluded'):
             raise ValueError('excluded')
@@ -212,7 +217,9 @@ class Universe:
         # 解禁后恢复精确同名继承；手动分类和市场选择仍优先。
         if (i.category == 'unconfirmed' and 'category' not in choice
                 and not choice.get('excluded') and not choice.get('markets')):
-            if catalog is None:
+            if by_base is not None:
+                same_base = by_base.get(i.spec.base, ())
+            elif catalog is None:
                 _, by_base = self._inheritance_snapshot()
                 same_base = by_base.get(i.spec.base, ())
             else:
@@ -294,8 +301,10 @@ class Universe:
 
     def mappings(self):
         catalog = self.store.mapping_snapshot()[1] if hasattr(self.store, 'mapping_snapshot') else self.catalog()
-        decisions = self._decisions()
-        return [r for r in (self.store.meta('symbol_mappings', {}) or {}).values()
+        decisions = self._decisions_ro()
+        raw = (self.store.symbol_mappings_snapshot()[0] if hasattr(self.store, 'symbol_mappings_snapshot')
+               else (self.store.meta('symbol_mappings', {}) or {}))
+        return [r for r in raw.values()
                 if r.get('available', True) and r['base'] not in PRE_IPO_BASES
                 and all(self._mapping_leg_allowed(k['market_key'], catalog, decisions) for k in r['legs'])]
 
@@ -313,11 +322,18 @@ class Universe:
             self.store.event('MAPPING_CHANGED', dict(id=identity, status=status, at=self.clock(), source='admin_api'))
         return row
 
-    def _confirmed_mappings_for(self, required_keys, catalog, *, exact=False):
-        raw = self.store.meta('symbol_mappings', {}) or {}
-        decisions = None
+    def _confirmed_mappings_for(self, required_keys, catalog, *, exact=False, decisions=None):
+        if hasattr(self.store, 'symbol_mappings_snapshot'):
+            probe_key = next(iter(required_keys), None)
+            if probe_key is None:
+                return []
+            _, confirmed_by_key = self.store.symbol_mappings_snapshot()
+            candidates = confirmed_by_key.get(probe_key, ())
+        else:
+            raw = self.store.meta('symbol_mappings', {}) or {}
+            candidates = raw.values()
         matches = []
-        for row in raw.values():
+        for row in candidates:
             if not row.get('available', True) or row.get('status') != 'confirmed' or row['base'] in PRE_IPO_BASES:
                 continue
             leg_keys = {leg['market_key'] for leg in row['legs']}
@@ -327,25 +343,35 @@ class Universe:
             elif not required_keys <= leg_keys:
                 continue
             if decisions is None:
-                decisions = self._decisions()
+                decisions = self._decisions_ro()
             if all(self._mapping_leg_allowed(key, catalog, decisions) for key in leg_keys):
                 matches.append(row)
         return matches
 
-    def resolve(self, instruments):
+    def resolve(self, instruments, *, catalog=None, by_base=None, decisions=None):
         instruments = list(instruments)
         if len(instruments) != 2 or instruments[0].market.exchange == instruments[1].market.exchange:
             raise ValueError('identity_mismatch')
+        explicit_catalog = catalog is not None
+        if decisions is None:
+            decisions = self._decisions_ro()
         if instruments[0].spec.base != instruments[1].spec.base:
             keys = {i.market.key for i in instruments}
-            catalog = self.store.mapping_snapshot()[1] if hasattr(self.store, 'mapping_snapshot') else self.catalog()
-            matches = self._confirmed_mappings_for(keys, catalog, exact=True)
+            if catalog is None:
+                if hasattr(self.store, 'mapping_snapshot'):
+                    _, catalog, snap_by_base = self.store.mapping_snapshot()
+                    if by_base is None:
+                        by_base = snap_by_base
+                else:
+                    catalog = self.catalog()
+            matches = self._confirmed_mappings_for(keys, catalog, exact=True, decisions=decisions)
             if len(matches) != 1:
                 raise ValueError('mapping_unconfirmed')
             row = matches[0]
             factors = {leg['market_key']: leg['quantity_multiplier'] for leg in row['legs']}
             instruments = [replace(i, canonical_base=row['base'], quantity_multiplier=factors[i.market.key], mapping_id=row['id']) for i in instruments]
-        kinds = [self.eligibility(i) for i in instruments]
+        elig_catalog = catalog if (explicit_catalog and by_base is None) else None
+        kinds = [self.eligibility(i, catalog=elig_catalog, decisions=decisions, by_base=by_base) for i in instruments]
         if kinds[0] != kinds[1]:
             raise ValueError('category_unconfirmed')
         return instruments
@@ -370,6 +396,8 @@ class Universe:
 
     def compatible_markets(self, instruments):
         anchor = instruments[0]
+        decisions = self._decisions_ro()
+        catalog_map = by_base = None
         if hasattr(self.store, 'mapping_snapshot'):
             _, catalog_map, by_base = self.store.mapping_snapshot()
             candidates = []
@@ -382,7 +410,7 @@ class Universe:
                 if anchor_inst is not None:
                     seen.add(anchor_inst.market.key)
                     candidates.append(anchor_inst)
-            for row in self._confirmed_mappings_for({anchor.market.key}, catalog_map):
+            for row in self._confirmed_mappings_for({anchor.market.key}, catalog_map, decisions=decisions):
                 for leg in row['legs']:
                     other_key = leg['market_key']
                     if other_key not in seen:
@@ -396,9 +424,9 @@ class Universe:
         for candidate in candidates:
             try:
                 if candidate.market.key==anchor.market.key:
-                    self.eligibility(candidate)
+                    self.eligibility(candidate, decisions=decisions, by_base=by_base)
                 else:
-                    resolved=self.resolve((anchor,candidate))
+                    resolved=self.resolve((anchor,candidate), catalog=catalog_map, by_base=by_base, decisions=decisions)
                     if resolved[0].base!=anchor.base or resolved[1].base!=anchor.base:
                         continue
                 result.append(candidate)
@@ -407,7 +435,7 @@ class Universe:
         return result
 
     def describe(self):
-        quotes, decisions = self.store.meta('market_tickers', {}), self._decisions()
+        quotes, decisions = self.store.meta('market_tickers', {}), self._decisions_ro()
         catalog = self.catalog()
         statuses = self.administrative_statuses(catalog, decisions)
         result = {}
