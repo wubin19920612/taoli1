@@ -5,7 +5,8 @@ public queue; SQLite retains one observation per unordered pair / 30s bucket.
 """
 from itertools import combinations, islice
 from contextlib import contextmanager, nullcontext
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from decimal import Decimal
 from statistics import median
 import threading
 import time
@@ -116,8 +117,8 @@ def active_transaction(store, active, durable=True):
                 yield True
 
 
-def deviation_rank(ordered, center, rank):
-    """Select from two monotone halves without sorting all deviations again."""
+def _deviation_rank_unique(ordered, center, rank):
+    """Select from two monotone halves without sorting all deviations again, and check strict uniqueness."""
     # Decimal rounding can put an even-count center outside the middle bracket.
     left = bisect_right(ordered, center)
     right = len(ordered)-left
@@ -134,14 +135,36 @@ def deviation_rank(ordered, center, rank):
         elif bp is not None and an is not None and bp > an:
             low = a+1
         else:
-            return bp if ap is None else ap if bp is None else max(ap, bp)
+            if bp is None or (ap is not None and ap > bp):
+                ai = abs(ordered[left-a+1]-center) if a > 1 else None
+                unique = ((an is None or an > ap) and (ai is None or ai < ap)
+                          and (bp is None or bp < ap) and (bn is None or bn > ap))
+                return ap, unique
+            if ap is None or bp > ap:
+                bi = abs(ordered[left+b-2]-center) if b > 1 else None
+                unique = ((bn is None or bn > bp) and (bi is None or bi < bp)
+                          and (ap is None or ap < bp) and (an is None or an > bp))
+                return bp, unique
+            return ap, False
     raise AssertionError('baseline_deviation_partition')
+
+
+def deviation_rank(ordered, center, rank):
+    """Select from two monotone halves without sorting all deviations again."""
+    return _deviation_rank_unique(ordered, center, rank)[0]
 
 
 def median_deviation(values, ordered, center):
     ranks = ((len(values)-1)//2, len(values)//2)
-    lower = deviation_rank(ordered, center, ranks[0])
-    upper = lower if ranks[0] == ranks[1] else deviation_rank(ordered, center, ranks[1])
+    lower, lo_unique = _deviation_rank_unique(ordered, center, ranks[0])
+    if ranks[0] == ranks[1]:
+        if lo_unique:
+            return lower
+        upper = lower
+    else:
+        upper, hi_unique = _deviation_rank_unique(ordered, center, ranks[1])
+        if lo_unique and hi_unique:
+            return median((lower, upper))
     # Decimal equality can hide different scales. The old stable sort selected
     # tied deviations in original bucket order, so recover those exact operands
     # before the even-count average. No float conversion or quantization.
@@ -303,12 +326,31 @@ class Baseline:
         context = arithmetic_context()
         unchanged = (incremental and not added and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since))
-        rows = None
+        values = None
         if unchanged:
             stats = dict(entry.stats)
             payload = entry.payload
+        elif incremental:
+            old_stamps, old_values = entry.columns()
+            lo = bisect_left(old_stamps, since)
+            hi = bisect_right(old_stamps, now)
+            stamps = old_stamps[lo:hi]
+            val_strs = old_values[lo:hi]
+            values = list(map(Decimal, val_strs))
+            for at_val, bps_val in added:
+                values.append(dec(bps_val))
+                stamps.append(at_val)
+                val_strs.append(bps_val)
+            ordered = sorted(values)
+            center = median(ordered[(len(values)-1)//2:len(values)//2+1]) if values else None
+            mad = median_deviation(values, ordered, center) if values else None
+            stats = dict(baseline_bps=str(center) if center is not None else None,
+                         mad_bps=str(mad) if mad is not None else None, count=len(val_strs),
+                         first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
+            payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats, evict=evict)
+                       if revision is not None else None)
         else:
-            rows = ([r for r in entry.rows() if since <= r[0] <= now]+added) if incremental else added
+            rows = added
             values = [dec(value) for _, value in rows]
             ordered = sorted(values)
             center = median(ordered[(len(values)-1)//2:len(values)//2+1]) if values else None
@@ -323,11 +365,11 @@ class Baseline:
             if unchanged and entry.reversed_stats is not None:
                 reversed_stats = dict(entry.reversed_stats)
             else:
-                if rows is None:
-                    rows = entry.rows()
-                values = [(1/(1+dec(v)/10000)-1)*10000 for _, v in rows]
-                center = median(values)
-                reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in values)))
+                if values is None:
+                    values = [dec(v) for _, v in entry.rows()]
+                rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
+                center = median(rev_values)
+                reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
                 if payload is not None:
                     self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
         return stats, revision, reversed_stats

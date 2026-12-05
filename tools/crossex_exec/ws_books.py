@@ -141,6 +141,12 @@ class _State:
     unsub_pending: bool = False
     ack_deadline: float = 0
     revision: int = 0
+    factor: object = None
+
+    def __post_init__(self):
+        if self.factor is None:
+            ex = self.inst.market.exchange
+            self.factor = dec(self.inst.spec.contract_size) if ex in ("okx", "gate") else 1
 
     def discard_staged(self):
         self.staged = self.bids = self.asks = None
@@ -157,11 +163,12 @@ def _integer(value):
     return number
 
 
-def _apply(table, rows, factor, delta):
+def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
     if not isinstance(rows, list) or len(rows) > 100:
         raise ValueError("invalid_depth")
     unit = factor == 1
     unit_exp = factor.as_tuple().exponent if unit and isinstance(factor, Decimal) else 0
+    touched_top = top_limit is None
     for row in rows:
         if isinstance(row, dict):
             p, q = row["p"], row["s"]
@@ -192,6 +199,9 @@ def _apply(table, rows, factor, delta):
             table[p] = q
         elif delta:
             table.pop(p, None)
+        if not touched_top and (p >= top_limit if reverse else p <= top_limit):
+            touched_top = True
+    return touched_top
 
 
 def _top(table, reverse):
@@ -245,16 +255,22 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
         raise ValueError("missing_exchange_time")
     if ex in ("bitget", "okx") and stamp < state.stamp:
         return None
+    old = state.view
     bids, asks = (state.bids, state.asks) if delta else ({}, {})
     b, a = ("bids", "asks") if ex in ("okx", "bitget") else ("b", "a")
-    factor = dec(state.inst.spec.contract_size) if ex in ("okx", "gate") else 1
-    for table, field_name in ((bids, b), (asks, a)):
-        levels = row.get(field_name, []) if delta else row[field_name]
-        _apply(table, levels if is_depth else levels[:5], factor, delta)
-    top_bids, top_asks = _top(bids, True), _top(asks, False)
+    factor = state.factor
+    old_bids = old.bids if (delta and old is not None and len(old.bids) == 5) else None
+    old_asks = old.asks if (delta and old is not None and len(old.asks) == 5) else None
+    bid_levels = row.get(b, []) if delta else row[b]
+    ask_levels = row.get(a, []) if delta else row[a]
+    bids_touched = _apply(bids, bid_levels if is_depth else bid_levels[:5], factor, delta,
+                          top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True)
+    asks_touched = _apply(asks, ask_levels if is_depth else ask_levels[:5], factor, delta,
+                          top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False)
+    top_bids = old_bids if (old_bids is not None and not bids_touched and len(bids) <= 50) else _top(bids, True)
+    top_asks = old_asks if (old_asks is not None and not asks_touched and len(asks) <= 50) else _top(asks, False)
     if not top_bids or not top_asks or top_bids[0][0] >= top_asks[0][0]:
         raise ValueError("empty_or_crossed_book")
-    old = state.view
     if not delta and u == state.last_u and seq == state.last_seq:
         if is_depth and state.bids == bids and state.asks == asks:
             return None

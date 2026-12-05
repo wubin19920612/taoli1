@@ -69,17 +69,7 @@ def _upper(numerator, denominator):
 
 def _align_tick(price, tick, *, upward):
     if isinstance(price, Decimal) and price.is_finite():
-        sign, digits, exponent = price.as_tuple()
-        p_num, p_den = 0, 1
-        for digit in digits:
-            p_num = p_num * 10 + digit
-        if sign:
-            p_num = -p_num
-        if p_num:
-            if exponent < 0:
-                p_den = 10 ** -exponent
-            else:
-                p_num *= 10 ** exponent
+        p_num, p_den = price.as_integer_ratio()
         count, remainder = divmod(p_num * tick.denominator, p_den * tick.numerator)
     else:
         count, remainder = divmod(Fraction(price), tick)
@@ -249,6 +239,7 @@ class CandidateBus:
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
         with self._lock:
             graph = self._edges
+        aligned = {}
         for pair, legs, buy_tick, sell_tick in graph.get(key, ()):
             books, token = read_books(legs, now, max_skew_ms=self.max_skew_ms)
             if books is None:
@@ -259,8 +250,18 @@ class CandidateBus:
                     self._crossings.pop(pair, None)
                 continue
             buy, sell = books
-            maker_bid = _align_tick(buy.bids[0][0], buy_tick, upward=False)
-            maker_ask = _align_tick(sell.asks[0][0], sell_tick, upward=True)
+            buy_bid_px = buy.bids[0][0]
+            bk_key = (pair[0], False, buy_bid_px)
+            maker_bid = aligned.get(bk_key)
+            if maker_bid is None:
+                maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
+                aligned[bk_key] = maker_bid
+            sell_ask_px = sell.asks[0][0]
+            sk_key = (pair[1], True, sell_ask_px)
+            maker_ask = aligned.get(sk_key)
+            if maker_ask is None:
+                maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
+                aligned[sk_key] = maker_ask
             sell_bid, buy_ask = sell.bids[0][0], buy.asks[0][0]
             bounds = (_upper(sell_bid, buy_ask),
                       _upper(sell_bid, maker_bid) if maker_bid > 0 else -math.inf,

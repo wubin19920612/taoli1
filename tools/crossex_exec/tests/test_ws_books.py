@@ -609,6 +609,42 @@ class BookTests(unittest.TestCase):
                     self.assertEqual(ws._top(table, reverse), tuple(ordered[:5]))
                     self.assertEqual(table, dict(ordered[:50]))
 
+    def test_delta_outside_top_five_skips_top_recompute_and_matches_exact_top(self):
+        inst = instrument("bybit")
+        state = ws._State(1, inst)
+        snap = {
+            "type": "snapshot",
+            "data": {
+                "s": "BTCUSDT", "u": 1, "seq": 10,
+                "b": [[str(100 - i), "1"] for i in range(10)],
+                "a": [[str(101 + i), "1"] for i in range(10)],
+            },
+            "cts": 1700000000000,
+        }
+        v1 = ws._book("bybit", state, snap["data"], snap, 1700000000.1, 1, 1700000000000)
+        state.view = v1
+        # Update only levels strictly worse than 5th bid (96) and 5th ask (105).
+        delta_deep = {
+            "type": "delta",
+            "data": {"s": "BTCUSDT", "u": 2, "seq": 11, "b": [["90", "5"]], "a": [["112", "5"]]},
+            "cts": 1700000000100,
+        }
+        with patch.object(ws, "_top", side_effect=AssertionError("recomputed_top")):
+            v2 = ws._book("bybit", state, delta_deep["data"], delta_deep, 1700000000.2, 1, 1700000000100)
+        self.assertEqual(v2.bids, v1.bids)
+        self.assertEqual(v2.asks, v1.asks)
+        state.view = v2
+        # Deleting the 5th bid (96) MUST recompute top-5 and promote 95.
+        delta_edge = {
+            "type": "delta",
+            "data": {"s": "BTCUSDT", "u": 3, "seq": 12, "b": [["96", "0"]], "a": []},
+            "cts": 1700000000200,
+        }
+        v3 = ws._book("bybit", state, delta_edge["data"], delta_edge, 1700000000.3, 1, 1700000000200)
+        self.assertEqual(v3.bids, ws._top(state.bids, True))
+        self.assertEqual(v3.bids[4][0], Decimal("95"))
+        self.assertEqual(v3.asks, v2.asks)
+
     def test_book_skew_uses_exact_exchange_ms_and_legacy_fallback(self):
         legs = [instrument("binance"), instrument("okx")]
         engine = ws.WsBooks(legs)

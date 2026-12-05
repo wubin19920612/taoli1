@@ -3,14 +3,13 @@ from collections import OrderedDict
 from array import array
 from dataclasses import dataclass, replace
 from decimal import getcontext
+import math
 import threading
-import zlib
 
 
-CACHE_BYTES = 160*1024*1024
+CACHE_BYTES = 240*1024*1024
 CACHE_ENTRIES = 16384
 MAX_WINDOW_BYTES = 128*1024
-COMPRESS_MIN_ROWS = 16
 
 
 def arithmetic_context():
@@ -29,14 +28,16 @@ class Window:
     context: tuple
     charge: int
     reversed_stats: dict | None = None
-    compressed: bool = False
+
+    def columns(self):
+        count = int.from_bytes(self.payload[:2], 'little')
+        stamps = array('d')
+        stamps.frombytes(self.payload[2:2+count*8])
+        values = self.payload[2+count*8:].decode('ascii').split('\n') if count else []
+        return stamps, values
 
     def rows(self):
-        raw = zlib.decompress(self.payload) if self.compressed else self.payload
-        count = int.from_bytes(raw[:2], 'little')
-        stamps = array('d')
-        stamps.frombytes(raw[2:2+count*8])
-        values = raw[2+count*8:].decode('ascii').split('\n') if count else ()
+        stamps, values = self.columns()
         return list(zip(stamps, values))
 
 
@@ -65,9 +66,24 @@ class WindowCache:
                     self.admit_new = True
 
     def put(self, key, since, until, revision, rows, stats, *, evict=False):
+        if not rows:
+            return self.put_columns(key, since, until, revision, array('d'), (), stats, evict=evict)
+        with self.lock:
+            if not evict and key not in self.entries and not self.admit_new:
+                return
+        if 2+9*len(rows)+sum(len(r[1]) for r in rows) > MAX_WINDOW_BYTES:
+            return
+        stamps = array('d', (r[0] for r in rows))
+        values = [r[1] for r in rows]
+        return self.put_columns(key, since, until, revision, stamps, values, stats, evict=evict)
+
+    def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False):
         # SQLite REAL timestamps are already doubles. Bps retain their exact
         # Decimal text/scale; only one window is ever decoded into Python rows.
-        if not rows:
+        count = len(val_strs)
+        if len(stamps) != count:
+            return
+        if not count:
             # Catalog combinations without observations must not evict useful
             # windows; their DB read and empty statistics are already cheap.
             with self.lock:
@@ -79,28 +95,23 @@ class WindowCache:
         with self.lock:
             if not evict and key not in self.entries and not self.admit_new:
                 return
-        if 2+9*len(rows)+sum(len(r[1]) for r in rows) > MAX_WINDOW_BYTES:
+        if 2+9*count+sum(len(v) for v in val_strs) > MAX_WINDOW_BYTES:
             return
-        if (any(not r[1].isascii() or '\n' in r[1] for r in rows)
-                or any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))):
+        if any(not v.isascii() or '\n' in v for v in val_strs):
             return  # Noncanonical imported data still uses the exact DB path.
-        stamps = array('d', (r[0] for r in rows)).tobytes()
-        values = '\n'.join(r[1] for r in rows).encode('ascii')
-        raw = len(rows).to_bytes(2, 'little')+stamps+values
-        compressed = False
-        payload = raw
-        if len(rows) >= COMPRESS_MIN_ROWS:
-            comp = zlib.compress(raw, 1)
-            if len(comp) < len(raw):
-                payload, compressed = comp, True
+        stamps_arr = stamps if isinstance(stamps, array) and stamps.typecode == 'd' else array('d', stamps)
+        if (not math.isfinite(stamps_arr[0])
+                or any(not (a < b) or not math.isfinite(b) for a, b in zip(stamps_arr, stamps_arr[1:]))):
+            return  # Noncanonical or nonfinite timestamps still use the exact DB path.
+        values = '\n'.join(val_strs).encode('ascii')
+        payload = count.to_bytes(2, 'little')+stamps_arr.tobytes()+values
         # Conservatively charge key, entry, OrderedDict node, statistics, and
         # allocator overhead as well as the payload. The entry limit is separate.
         # Legacy Decimal result strings can be large even for a one-row window.
         charge = len(payload)+4096+4*len(key)+sum(4*len(v) for v in stats.values() if isinstance(v, str))
         if charge > self.budget:
             return
-        entry = Window(since, until, revision, payload, dict(stats), arithmetic_context(), charge,
-                       compressed=compressed)
+        entry = Window(since, until, revision, payload, dict(stats), arithmetic_context(), charge)
         with self.lock:
             # A scan larger than the budget must not evict every useful entry on
             # each round. Keep the admitted working set; misses use exact DB

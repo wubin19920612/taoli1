@@ -550,7 +550,7 @@ class BaselineTests(unittest.TestCase):
                          self.legacy.status('BTC', 'binance', 'bitget'))
         self.assertTrue(self.baseline._cache.get(key) is None, 'over_budget_window_cached')
 
-    def test_compressed_window_preserves_exact_rows_and_reversed_cache_identity(self):
+    def test_columns_incremental_window_preserves_exact_rows_and_reversed_cache_identity(self):
         key = pair_key('BTC', 'binance', 'bitget')
         rows = [(NOW - (60 - i) * 30, f'{(i - 30) / 7:.18f}') for i in range(60)]
         for store in (self.store, self.old):
@@ -560,13 +560,18 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(self.baseline.status('BTC', 'binance', 'bitget'), expected_fwd)
         entry = self.baseline._cache.get(key)
         self.assertIsNotNone(entry)
-        self.assertTrue(entry.compressed)
         self.assertEqual(entry.rows(), rows)
         self.assertEqual(self.baseline.status('BTC', 'bitget', 'binance'), expected_rev)
         entry_after = self.baseline._cache.get(key)
         self.assertIsNotNone(entry_after.reversed_stats)
         with patch.object(Window, 'rows', side_effect=AssertionError('decoded')):
             self.assertEqual(self.baseline.status('BTC', 'bitget', 'binance'), expected_rev)
+        # Incremental append + reverse directly uses the updated window, never stale entry.rows().
+        self.now = NOW + 30
+        for store in (self.store, self.old):
+            store.add_baseline_samples([(key, int(self.now // 30), self.now, '12.3456789012345678')], self.now)
+        self.assertEqual(self.baseline.status('BTC', 'bitget', 'binance'),
+                         self.legacy.status('BTC', 'bitget', 'binance'))
 
     def test_prune_baseline_states_skips_write_txn_when_clean_and_deletes_across_pages(self):
         bases = tuple(f'C{n}' for n in range(40))  # 600 keys > 512 page size
