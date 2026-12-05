@@ -1,6 +1,7 @@
 """python -m tools.crossex_exec run --env-file /private/path (shadow by default)."""
 import argparse
 from collections import OrderedDict, deque
+import copy
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext
 import http.client
@@ -343,49 +344,69 @@ class Phase3Coordinator:
         self.next_catalog = 0
         self.markets = {}
         self.eligible_count = 0
+        self._select_cache = None
 
     def _select(self):
         engine = self.engine
         catalog = engine.market.mapping
-        families, groups, mappings = {}, {}, {}
-        for key, inst in catalog.items():
-            families.setdefault(inst.spec.base, {})[key] = inst
-        for row in self.store.meta('symbol_mappings', {}).values():
-            if row.get('available', True) and row.get('status') == 'confirmed':
-                for leg in row['legs']:
-                    key = leg['market_key']
-                    # 同一订阅只能有一套共同单位。多重映射仍交给 Shadow 逐对解析。
-                    mappings[key] = None if key in mappings else (row['id'], row['base'], leg['quantity_multiplier'])
-        decisions = self.store.meta('universe_decisions', {})
-        for key, inst in catalog.items():
-            if inst.market.exchange not in URLS or inst.market.market_type != 'future':
-                continue
-            if key in mappings:
-                if mappings[key] is None:
+        raw_mappings = self.store.meta('symbol_mappings', {}) or {}
+        decisions = self.store.meta('universe_decisions', {}) or {}
+        bases_key = tuple(engine.bases or ())
+        universe_sig = (engine.universe, getattr(engine.universe, 'eligibility_details', None))
+        catalog_sig = tuple(
+            (k, inst.market, inst.spec, inst.symbol, inst.tick, inst.category, type(inst.category),
+             inst.canonical_base, inst.quantity_multiplier, inst.mapping_id, inst.rule_type, inst.default_leverage)
+            for k, inst in catalog.items()
+        )
+        cached = self._select_cache
+        if (cached is not None and cached[0] == catalog_sig and cached[1] == raw_mappings
+                and cached[2] == decisions and cached[3] == bases_key and cached[4] == universe_sig):
+            eligible_groups, eligible_keys, self.eligible_count = cached[5], cached[6], cached[7]
+        else:
+            families, groups, mappings = {}, {}, {}
+            for key, inst in catalog.items():
+                families.setdefault(inst.spec.base, {})[key] = inst
+            for row in raw_mappings.values():
+                if row.get('available', True) and row.get('status') == 'confirmed':
+                    for leg in row['legs']:
+                        key = leg['market_key']
+                        # 同一订阅只能有一套共同单位。多重映射仍交给 Shadow 逐对解析。
+                        mappings[key] = None if key in mappings else (row['id'], row['base'], leg['quantity_multiplier'])
+            for key, inst in catalog.items():
+                if inst.market.exchange not in URLS or inst.market.market_type != 'future':
                     continue
-                identity, base, multiplier = mappings[key]
-                inst = replace(inst, mapping_id=identity, canonical_base=base, quantity_multiplier=multiplier)
-            if not supported_base(inst.base):
-                continue
-            if engine.bases and inst.base not in engine.bases:
-                continue
-            try:
-                kind = engine.universe.eligibility_details(inst, catalog=families[inst.spec.base], decisions=decisions)
-            except ValueError:
-                continue
-            group = inst.base, inst.spec.quote, kind['category'], kind['underlying_market'], inst.mapping_id
-            groups.setdefault(group, []).append(inst)
-        quotes = self.store.meta('market_tickers', {})
-        self.eligible_count = sum(len(group) for group in groups.values() if len(group) >= 2)
+                if key in mappings:
+                    if mappings[key] is None:
+                        continue
+                    identity, base, multiplier = mappings[key]
+                    inst = replace(inst, mapping_id=identity, canonical_base=base, quantity_multiplier=multiplier)
+                if not supported_base(inst.base):
+                    continue
+                if engine.bases and inst.base not in engine.bases:
+                    continue
+                try:
+                    kind = engine.universe.eligibility_details(inst, catalog=families[inst.spec.base], decisions=decisions)
+                except ValueError:
+                    continue
+                group = inst.base, inst.spec.quote, kind['category'], kind['underlying_market'], inst.mapping_id
+                groups.setdefault(group, []).append(inst)
+            eligible_groups = tuple((identity, tuple(replace(i) for i in group))
+                                    for identity, group in groups.items() if len(group) >= 2)
+            eligible_keys = tuple(i.market.key for _, group in eligible_groups for i in group)
+            self.eligible_count = len(eligible_keys)
+            self._select_cache = (catalog_sig, copy.deepcopy(raw_mappings), copy.deepcopy(decisions),
+                                  bases_key, universe_sig, eligible_groups, eligible_keys, self.eligible_count)
+        lookup = getattr(self.store, 'market_tickers', None)
+        quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
         def priority(group):
             return (all(i.market.key in self.markets for i in group),
                     max((float(quotes.get(i.market.key, {}).get('volume') or 0) for i in group), default=0))
         # 以完整币组计入驻留上限。未订阅的币组仍可走 Shadow。
         markets = {}
         classes = {}
-        for identity, group in sorted(groups.items(), key=lambda item: priority(item[1]), reverse=True):
-            if len(group) >= 2 and len(markets) + len(group) <= 192:
-                markets.update((i.market.key, i) for i in group)
+        for identity, group in sorted(eligible_groups, key=lambda item: priority(item[1]), reverse=True):
+            if len(markets) + len(group) <= 192:
+                markets.update((i.market.key, replace(i)) for i in group)
                 classes.update((i.market.key, identity) for i in group)
         return markets, classes
 
@@ -499,7 +520,8 @@ class Phase3Coordinator:
         if not self.ws:
             return {}
         now = time.time()
-        valid = sum(self.ws.read_books([inst], now)[0] is not None for inst in self.markets.values())
+        checker = getattr(self.ws, 'check_books', self.ws.read_books)
+        valid = sum(checker([inst], now)[0] is not None for inst in self.markets.values())
         result = dict(mode=self.engine.phase3_mode, eligible=self.eligible_count, subscribed=len(self.markets),
                       valid_books=valid, candidates=dict(self.engine.ws_counts))
         for name, samples in self.engine.ws_latency.items():

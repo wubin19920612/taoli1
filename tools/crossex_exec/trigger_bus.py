@@ -103,6 +103,7 @@ class CandidateBus:
         self._align_cache = {}
         self._instruments = {}
         self._reader = None
+        self._checker = None
         self._hedge_limit = self._hedge_quantity = None
         self._hedge_key = None
         self._hedge_side = None
@@ -112,7 +113,7 @@ class CandidateBus:
         self._hedge_max_age = 1.0
         self._urgent = False
 
-    def compile(self, instruments, read_books=None, *, hedge_view=None):
+    def compile(self, instruments, read_books=None, *, hedge_view=None, check_books=None):
         """在接收循环外编译有向邻接表。compatible 可注入已批准的配对集合。"""
         groups, edges = defaultdict(list), defaultdict(list)
         pairs = set()
@@ -136,6 +137,7 @@ class CandidateBus:
             self._align_cache = {}
             self._instruments = {i.market.key: i for group in groups.values() for i in group}
             self._reader = read_books
+            self._checker = check_books
             self._hedge_view = hedge_view
             # 修改某个合约的规格时，其余有向边保留首次越线时间和队列位置。
             for table in (self._crossings, self._pending):
@@ -461,10 +463,10 @@ class CandidateBus:
                 if not self._pending:
                     return None
                 pair, item = self._pending.popitem(last=False)
-                reader = self._reader
+                checker = self._checker or self._reader
                 legs = tuple(self._instruments[key] for key in pair)
-            if reader is None:
+            if checker is None:
                 return item
-            books, token = reader(legs, time.time() if now is None else now, max_skew_ms=self.max_skew_ms)
+            books, token = checker(legs, time.time() if now is None else now, max_skew_ms=self.max_skew_ms)
             if books is not None and token.epochs == item.token.epochs:
                 return item

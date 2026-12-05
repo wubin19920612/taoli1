@@ -397,11 +397,13 @@ class Engine:
         return (self.ws_books is not None and all(self.ws_markets.get(i.market.key) == i for i in instruments)
                 and self.ws_books.bus.compatible(*instruments))
 
-    def _ws_snapshot(self, instruments, limits, epochs=None):
+    def _ws_snapshot(self, instruments, limits, epochs=None, *, build_books=True):
         if self.ws_books is None:
             raise AdmissionError('book_epoch')
-        books, token = self.ws_books.read_books(instruments, self.clock(), max_age=float(limits.book_age_seconds),
-                                                max_skew_ms=float(limits.book_skew_ms))
+        reader = (self.ws_books.check_books if not build_books and hasattr(self.ws_books, 'check_books')
+                  else self.ws_books.read_books)
+        books, token = reader(instruments, self.clock(), max_age=float(limits.book_age_seconds),
+                              max_skew_ms=float(limits.book_skew_ms))
         if books is None:
             raise AdmissionError(token if token in ('book_epoch', 'book_skew') else 'book_stale')
         if epochs is not None and tuple(map(tuple, epochs)) != token.epochs:
@@ -2060,7 +2062,7 @@ class Engine:
                 return
             self.prewarmer.prioritize(legs)
             try:
-                self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs)
+                self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs, build_books=False)
             except AdmissionError:
                 return
             self.ws_counts['valid'] += 1
@@ -2071,7 +2073,7 @@ class Engine:
                     return
                 now = self.clock()
                 try:
-                    self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs)
+                    self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs, build_books=False)
                 except AdmissionError:
                     return
             if not (0 <= now - candidate.received_at <= 1 and self.can_open()):
@@ -2279,7 +2281,8 @@ class Engine:
             ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
             if ws_legs:
                 self.prewarmer.prioritize(ws_legs)
-                _, token = self._ws_snapshot(ws_legs, opening_limits, candidate.token.epochs if candidate else None)
+                _, token = self._ws_snapshot(ws_legs, opening_limits, candidate.token.epochs if candidate else None,
+                                             build_books=False)
                 context.update(ws_epochs=token.epochs, phase3_version=self.phase3_version, ws_session=self.ws_session)
             if candidate is not None:
                 context.update(first_seen_at=candidate.first_seen_at, received_at=candidate.received_at)
@@ -2681,38 +2684,60 @@ class Engine:
                 self.store.complete_watch_open(identity, pair['id'])
         if item:
             self._watch.pop(item.key, None)
+        maker_reject = {}
+        def _reject_reason(error):
+            if isinstance(error, AdmissionError):
+                return error.reason
+            if isinstance(error, ValueError) and len(error.args) == 1 and type(error.args[0]) is str:
+                text = error.args[0]
+                if 1 <= len(text) <= 64 and text.isascii() and all(c.isalnum() or c == '_' for c in text):
+                    return text
+            return type(error).__name__
         def authorize(order):
-            current = self.store.get_pair(pair['id']) or {}
-            if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
-                    or current.get('maker_cid') != order['cid'] or current.get('maker_reservation') != reservation):
-                raise ValueError('open_gate_changed')
-            self._check_watch_epoch(pair)
-            self.check_send_config(pair, instruments)
-            self.check_cached_volumes(instruments, values)
-            self.check_order(order)
-            now_oi = self.clock()
-            check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
-            stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if oi_urls(inst.market)}
-                        | set(pair['sizing']['oi_legs_used'])
-                        if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
-            if stale_oi:
-                raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
-            if not self._can_open({order['cid']}, reserved_pair=pair['id']):
-                raise ValueError('open_gate_changed')
-            def release():
+            try:
+                current = self.store.get_pair(pair['id']) or {}
+                if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
+                        or current.get('maker_cid') != order['cid'] or current.get('maker_reservation') != reservation):
+                    raise ValueError('open_gate_changed')
+                self._check_watch_epoch(pair)
+                self.check_send_config(pair, instruments)
+                self.check_cached_volumes(instruments, values)
                 self.check_order(order)
-                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                now_oi = self.clock()
+                check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
+                stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if oi_urls(inst.market)}
+                            | set(pair['sizing']['oi_legs_used'])
+                            if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
+                if stale_oi:
+                    raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
+                if not self._can_open({order['cid']}, reserved_pair=pair['id']):
                     raise ValueError('open_gate_changed')
-                self._maker_release(pair, order, instruments, books)
-                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
-                    raise ValueError('open_gate_changed')
-            return release
+                def release():
+                    try:
+                        self.check_order(order)
+                        if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                            raise ValueError('open_gate_changed')
+                        self._maker_release(pair, order, instruments, books)
+                        if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                            raise ValueError('open_gate_changed')
+                    except Exception as error:
+                        maker_reject['stage'] = 'release'
+                        maker_reject['reason'] = _reject_reason(error)
+                        raise
+                return release
+            except Exception as error:
+                if 'reason' not in maker_reject:
+                    maker_reject['stage'] = 'send'
+                    maker_reject['reason'] = _reject_reason(error)
+                raise
         pair['maker_phase'] = 'POST_SENT'
         self.store.pair(pair)
         order = self.executor.execute_maker_open(intent, authorize_send=authorize)
         self._record_ws_write(pair, [order])
         if order['state'] in ('UNSENT','REJECTED','SHADOW'):
             pair.update(maker_phase='DONE', state={'UNSENT':'SKIPPED','REJECTED':'CLOSED','SHADOW':'SHADOW'}[order['state']])
+            if order['state'] == 'UNSENT' and 'reason' in maker_reject:
+                pair['release_rejection' if maker_reject['stage'] == 'release' else 'send_rejection'] = maker_reject['reason']
             if order['state'] == 'REJECTED':
                 pair.update(exit_reason='post_only_rejected' if order.get('post_only_cancelled') else 'maker_rejected',
                             closed_at=self.clock())

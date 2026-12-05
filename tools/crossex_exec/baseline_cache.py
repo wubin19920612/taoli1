@@ -44,6 +44,9 @@ class LazySortedValues:
     def __len__(self):
         return len(self.order)
 
+    def seq_at(self, i):
+        return self.order[i]
+
     def __getitem__(self, i):
         s = self.order[i]
         d = self.cache.get(s)

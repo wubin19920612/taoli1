@@ -6,7 +6,7 @@ public queue; SQLite retains one observation per unordered pair / 30s bucket.
 from itertools import combinations, islice
 from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
-from decimal import Decimal
+from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
 from statistics import median
 import threading
 import time
@@ -155,13 +155,96 @@ def deviation_rank(ordered, center, rank):
     return _deviation_rank_unique(ordered, center, rank)[0]
 
 
+_REV_FLOOR = Decimal('-10000')
+_STANDARD_TRAPS = frozenset((InvalidOperation, DivisionByZero, Overflow))
+
+
+class _LazyReversedValues:
+    """Lazy monotone non-decreasing view of reversed spreads for v > -10000."""
+    __slots__ = ('_lazy', '_n', '_cache', '_all')
+
+    def __init__(self, lazy):
+        self._lazy = lazy
+        self._n = len(lazy)
+        self._cache = {}
+        self._all = None
+
+    def __len__(self):
+        return self._n
+
+    def seq_at(self, i):
+        return self._lazy.seq_at(self._n - 1 - i)
+
+    def __getitem__(self, i):
+        d = self._cache.get(i)
+        if d is None:
+            v = self._lazy[self._n - 1 - i]
+            d = (1 / (1 + v / 10000) - 1) * 10000
+            self._cache[i] = d
+        return d
+
+    def all_values(self):
+        if self._all is None:
+            self._all = [(1 / (1 + v / 10000) - 1) * 10000 for v in self._lazy.all_values()]
+        return self._all
+
+
+def _exact_order_at(seq_view, rank):
+    """Select the exact rank element matching stable chronological sort on ties."""
+    n = len(seq_view)
+    val = seq_view[rank]
+    if (rank == 0 or seq_view[rank - 1] < val) and (rank + 1 == n or seq_view[rank + 1] > val):
+        return val
+    lo = bisect_left(seq_view, val)
+    hi = bisect_right(seq_view, val)
+    pos = sorted(range(lo, hi), key=seq_view.seq_at)[rank - lo]
+    return seq_view[pos]
+
+
+def _deviation_bounds(ordered, center, left, target):
+    """Return exact (l_start, l_end, r_start, r_end) ranges where abs(ordered[i]-center) == target."""
+    lo, hi = 0, left
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if abs(ordered[mid] - center) > target:
+            lo = mid + 1
+        else:
+            hi = mid
+    l_start = lo
+    lo, hi = l_start, left
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if abs(ordered[mid] - center) >= target:
+            lo = mid + 1
+        else:
+            hi = mid
+    l_end = lo
+    lo, hi = left, len(ordered)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if abs(ordered[mid] - center) < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    r_start = lo
+    lo, hi = r_start, len(ordered)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if abs(ordered[mid] - center) <= target:
+            lo = mid + 1
+        else:
+            hi = mid
+    r_end = lo
+    return l_start, l_end, r_start, r_end
+
+
 def median_deviation(values, ordered, center):
     n = len(ordered)
     ranks = ((n-1)//2, n//2)
     lower, lo_unique = _deviation_rank_unique(ordered, center, ranks[0])
     if ranks[0] == ranks[1]:
         if lo_unique:
-            return lower
+            return median((lower,))
         upper = lower
     else:
         upper, hi_unique = _deviation_rank_unique(ordered, center, ranks[1])
@@ -170,6 +253,22 @@ def median_deviation(values, ordered, center):
     # Decimal equality can hide different scales. The old stable sort selected
     # tied deviations in original bucket order, so recover those exact operands
     # before the even-count average. No float conversion or quantization.
+    seq_at = getattr(ordered, 'seq_at', None)
+    if seq_at is not None:
+        left = bisect_right(ordered, center)
+        l_start, l_end, r_start, r_end = _deviation_bounds(ordered, center, left, lower)
+        less = r_start - l_end
+        tie_pos = sorted((*range(l_start, l_end), *range(r_start, r_end)), key=seq_at)
+        first = abs(ordered[tie_pos[ranks[0] - less]] - center)
+        if n % 2:
+            return median((first,))
+        if lower == upper:
+            second = abs(ordered[tie_pos[ranks[1] - less]] - center)
+        else:
+            ul_s, ul_e, ur_s, ur_e = _deviation_bounds(ordered, center, left, upper)
+            best_u = min((*range(ul_s, ul_e), *range(ur_s, ur_e)), key=seq_at)
+            second = abs(ordered[best_u] - center)
+        return median((first, second))
     if callable(values):
         values = values()
     less = 0
@@ -395,11 +494,24 @@ class Baseline:
             if unchanged and entry.reversed_stats is not None:
                 reversed_stats = dict(entry.reversed_stats)
             else:
-                if values is None:
-                    values = lazy.all_values() if lazy is not None else [dec(v) for _, v in entry.rows()]
-                rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
-                center = median(rev_values)
-                reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
+                if lazy is None and unchanged and entry.order_bytes:
+                    lazy = LazySortedValues(entry.payload, entry.offsets_array(), entry.order_array(),
+                                            entry.base_seq, entry.base_off)
+                if lazy is not None and lazy[0] > _REV_FLOOR and set(context[6]) <= _STANDARD_TRAPS:
+                    rev_view = _LazyReversedValues(lazy)
+                    n = len(rev_view)
+                    # 在当前上下文校验两端极点；若触发 DivisionByZero/Overflow 立即与全量路径一致抛出，非有限值则回退全量路径。
+                    if rev_view[n - 1].is_finite() and rev_view[0].is_finite():
+                        center = (median((_exact_order_at(rev_view, n // 2),)) if n % 2
+                                  else median((_exact_order_at(rev_view, n // 2 - 1), _exact_order_at(rev_view, n // 2))))
+                        mad = median_deviation(rev_view.all_values, rev_view, center)
+                        reversed_stats = dict(baseline_bps=str(center), mad_bps=str(mad))
+                if reversed_stats is None:
+                    if values is None:
+                        values = lazy.all_values() if lazy is not None else [dec(v) for _, v in entry.rows()]
+                    rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
+                    center = median(rev_values)
+                    reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
                 if payload is not None:
                     self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
         return stats, revision, reversed_stats

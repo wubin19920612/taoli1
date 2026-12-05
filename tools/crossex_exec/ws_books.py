@@ -751,7 +751,7 @@ class WsBooks:
             enabled = [slot.inst for _, slot in self._index.values() if slot.enabled]
             self._eval_state.clear()
             self._eval_gen += 1
-        self.bus.compile(enabled, self.read_books, hedge_view=self._hedge_view)
+        self.bus.compile(enabled, self.read_books, hedge_view=self._hedge_view, check_books=self.check_books)
 
     def _hedge_view(self, key):
         with self._lock:
@@ -764,9 +764,12 @@ class WsBooks:
         return None
 
     def read_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
-        return self._read_books(instruments, now, max_age, max_skew_ms, None)
+        return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=True)
 
-    def _read_books(self, instruments, now, max_age, max_skew_ms, top_cache):
+    def check_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
+        return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=False)
+
+    def _read_books(self, instruments, now, max_age, max_skew_ms, top_cache, *, build_books=True):
         instruments = tuple(instruments)
         if not (math.isfinite(max_age) and max_age > 0 and math.isfinite(max_skew_ms) and max_skew_ms > 0):
             return None, "invalid_book_limits"
@@ -797,10 +800,18 @@ class WsBooks:
             stamps = [v.exchange_ms or round(v.exchange_at * 1000) for v in views]
             if max(stamps) - min(stamps) > max_skew_ms:
                 return None, "book_skew"
+        token = BookToken(tuple(epochs), tuple(v.received_at for v in views), tuple(revisions))
+        if not build_books:
+            return True, token
         books = []
         for inst, view in zip(specs, views):
             if top_cache is None:
-                books.append(inst.common_book(Book(view.bids, view.asks, view.received_at, view.exchange_at)))
+                if inst.quantity_multiplier == "1":
+                    books.append(Book([[str(+p), str(+q)] for p, q in view.bids],
+                                      [[str(+p), str(+q)] for p, q in view.asks],
+                                      view.received_at, view.exchange_at))
+                else:
+                    books.append(inst.common_book(Book(view.bids, view.asks, view.received_at, view.exchange_at)))
             else:
                 # 同一次行情推送的所有有向边共享顶档换算；缓存生命周期限于本帧。
                 key = id(view)
@@ -814,7 +825,7 @@ class WsBooks:
                                  for p, q in (view.bids[0], view.asks[0])]
                         top_cache[key] = Book(*sides, view.received_at, view.exchange_at)
                 books.append(top_cache[key])
-        return books, BookToken(tuple(epochs), tuple(v.received_at for v in views), tuple(revisions))
+        return books, token
 
     def unsubscribe(self, market_key):
         self._configure(market_key, None)

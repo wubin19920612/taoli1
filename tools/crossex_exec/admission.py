@@ -2,7 +2,7 @@
 from statistics import median
 from copy import copy
 
-from tools.fill_sim.core import Market, dec, timestamp
+from tools.fill_sim.core import Book, Market, dec, timestamp
 from .baseline import BATCH_URLS, FRESH_SECONDS
 
 
@@ -67,6 +67,8 @@ def book_dict(book):
 
 
 def book_time(book):
+    if isinstance(book, Book):
+        return dec(book.received_at if book.exchange_at is None else book.exchange_at)
     row = book_dict(book)
     return dec(row['received_at'] if row.get('exchange_at') is None else row['exchange_at'])
 
@@ -110,21 +112,27 @@ class OpeningLimits:
             raise ValueError('opening_limit_config_invalid')
 
     def books(self, books, now, *, send=False):
+        times = []
         try:
             if len(books) != 2:
                 raise ValueError('missing_book')
             now = dec(now)
             for book in books:
-                row = book_dict(book)
+                if isinstance(book, Book):
+                    recv, ex = book.received_at, book.exchange_at
+                else:
+                    row = book_dict(book)
+                    recv, ex = row['received_at'], row.get('exchange_at')
+                recv_d = dec(recv)
+                bt_d = recv_d if ex is None else dec(ex)
                 # A recent server clock cannot make an old local receipt fresh.
-                if (not 0 <= now-dec(row['received_at']) <= self.book_age_seconds
-                        or not 0 <= now-book_time(row) <= self.book_age_seconds):
+                if (not 0 <= now-recv_d <= self.book_age_seconds
+                        or not 0 <= now-bt_d <= self.book_age_seconds):
                     raise ValueError('invalid_book_time')
+                times.append(bt_d)
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
             raise AdmissionError('book_stale', send=send) from None
-        skew = book_skew_ms(books)
-        if skew is None:
-            raise AdmissionError('book_stale', send=send)
+        skew = abs(times[0] - times[1]) * 1000
         if skew > self.book_skew_ms:
             raise AdmissionError('book_skew', send=send)
         return skew

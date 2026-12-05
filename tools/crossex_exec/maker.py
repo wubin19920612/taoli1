@@ -163,16 +163,23 @@ def release_edge(reservation, books, order, instruments, fees, maker_rate, fundi
 
 
 def _candidate(m, instruments, common, books, fees, maker_rate, funding, baseline,
-               values, available, leg_cap, interests, now, gaps):
+               values, available, leg_cap, interests, now, gaps, *, parsed_books=None):
     h = 1 - m
     steps = [i.spec.qty_step for i in common]
     step = common_step(*steps)
-    bid, ask = dec(books[m].bids[0][0]), dec(books[m].asks[0][0])
+    if parsed_books is not None:
+        m_bids, m_asks = parsed_books[m]
+        bid, ask = m_bids[0][0], m_asks[0][0]
+    else:
+        bid, ask = dec(books[m].bids[0][0]), dec(books[m].asks[0][0])
     price = ceil_tick(ask, common[m].tick) if m else floor_tick(bid, common[m].tick)
     if not (price > bid > 0 if m else 0 < price < ask):
         return None
-    levels = books[h].bids if h else books[h].asks
-    levels = [(dec(p), dec(q)) for p, q in levels]
+    if parsed_books is not None:
+        levels = parsed_books[h][0] if h else parsed_books[h][1]
+    else:
+        levels = books[h].bids if h else books[h].asks
+        levels = [(dec(p), dec(q)) for p, q in levels]
     ref = levels[0][0]
     buffer = dec(values.get('maker_hedge_buffer_bps', 3))
     exit_levels = books[0].bids if m == 0 else books[1].asks
@@ -195,7 +202,31 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         bound = ceil_tick(hedge * rho, common[m].tick) if m else floor_tick(hedge / rho, common[m].tick)
         return hedge, fee, carry, excess, required - excess, bound
 
-    gaps.append(pricing(ref)[4])
+    hedge0, fee0, carry0, excess0, gap0, _ = pricing(ref)
+    gaps.append(gap0)
+    buy0, sell0 = (hedge0, price) if m else (price, hedge0)
+    var_fee = (maker_rate + fees[1]) if m else (2 * fees[1])
+    monotone = (maker_cap >= 0 and abs(baseline) <= 100000
+                and carry0 * buy0 < (frac - var_fee) * 9999 * sell0)
+    eps = dec('1e-9')
+    if monotone and (gap0 > eps or excess0 - fee0 - carry0 < minimum - eps
+                     or excess0 * frac - fee0 - carry0 < target - eps):
+        # 顶档零滑点下仍无盈利空间时跳过 size_plan，同时保留相同的 OI 与参数校验异常语义。
+        valid_oi = False
+        for inst_leg, oi in zip(common, interests):
+            try:
+                if (oi['unit_verified'] is True and oi['market_key'] == inst_leg.market.key
+                        and 0 <= dec(now) - dec(oi['at']) <= 300 and dec(oi['usd']) >= 0):
+                    valid_oi = True
+                    break
+            except (KeyError, TypeError, ValueError):
+                pass
+        if not valid_oi:
+            raise ValueError('oi_missing')
+        dec(available)
+        dec(values['depth_fraction'])
+        dec(values['oi_fraction'])
+        return None
     def evaluate(q, fills, _limits):
         if dec(fills[h]['qty']) != q:
             return None
@@ -281,6 +312,7 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
     fees = list(map(dec, taker_fees))
     if common[0].base != common[1].base or instruments[0].market.exchange == instruments[1].market.exchange:
         raise ValueError('identity_mismatch')
+    parsed_books = []
     for i, book, volume, rate, schedule in zip(instruments, books, turnovers, fees, funding):
         i.spec.validate(i.market)
         if i.market.market_type != 'future' or not 0 <= rate < dec('.02'):
@@ -298,6 +330,7 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
         bids, asks = _levels(book.bids, bids=True), _levels(book.asks, bids=False)
         if bids[0][0] > asks[0][0]:
             raise ValueError('invalid_depth')
+        parsed_books.append((bids, asks))
     quotes, gaps = [], []
     for leg, inst in enumerate(instruments):
         if inst.market.key not in maker_fees:
@@ -306,7 +339,7 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
         try:
             quote = _candidate(leg, instruments, common, books, fees, max(dec(0), rate), funding,
                                dec(baseline_bps), values, dec(available_usd), dec(leg_cap_usd),
-                               open_interests, now, gaps)
+                               open_interests, now, gaps, parsed_books=parsed_books)
         except ValueError as error:
             if str(error) not in ('size_too_small', 'too_thin', 'invalid_price'):
                 raise
