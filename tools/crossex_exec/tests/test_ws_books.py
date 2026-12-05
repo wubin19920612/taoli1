@@ -2002,3 +2002,73 @@ class BookTests(unittest.TestCase):
                 client_tls.close()
                 if srv is not None:
                     srv.close()
+
+
+    def test_clean_eval_skips_safe_deep_deltas_but_rechecks_skew_and_peer_expiry(self):
+        gate_inst, okx_inst = instrument("gate"), instrument("okx")
+        bus = CandidateBus(enter_bps=1, exit_bps=0, max_skew_ms=500)
+        engine = ws.WsBooks([gate_inst, okx_inst], bus=bus)
+        gf, of = feed_for(engine, gate_inst), feed_for(engine, okx_inst)
+        now = time.time() - 0.7
+        stamp = int(now * 1000)
+        deliver(gf, ack(gf, gf.wire.commands()[0]))
+        deliver(of, ack(of, of.wire.commands()[0]))
+        bids50 = [[f"{100 - i * 0.1:.1f}", "10"] for i in range(50)]
+        asks50 = [[f"{100.1 + i * 0.1:.1f}", "10"] for i in range(50)]
+        deliver(of, snapshot(okx_inst, stamp, [["101.0", "10"]], [["101.1", "10"]], u=1), at=now)
+        deliver(gf, {"channel": "futures.obu", "event": "update", "result": {
+            "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": stamp, "u": 1, "full": True, "b": bids50, "a": asks50}}, at=now)
+        # 初始越线应入队候选。
+        self.assertIsNotNone(bus.pop())
+        # 深层 6..50 档更新且时钟仅偏移 20ms (< half_margin=250ms)，应安全跳过 _update_candidates。
+        with patch.object(engine, "_update_candidates", wraps=engine._update_candidates) as upd:
+            deliver(gf, {"channel": "futures.obu", "event": "update", "result": {
+                "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": stamp + 20, "U": 2, "u": 2,
+                "b": [["96.0", "12"]], "a": [["104.0", "12"]]}}, at=now + 0.02)
+            self.assertEqual(upd.call_count, 0)
+        # 一旦交易所时钟跨越 max_skew_ms (500ms)，即使仍为深层无顶 5 变动更新，也绝不能跳过并必须清空 _crossings。
+        with patch.object(engine, "_update_candidates", wraps=engine._update_candidates) as upd:
+            deliver(gf, {"channel": "futures.obu", "event": "update", "result": {
+                "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": stamp + 600, "U": 3, "u": 3,
+                "b": [["96.0", "13"]], "a": [["104.0", "13"]]}}, at=now + 0.6)
+            self.assertEqual(upd.call_count, 1)
+        self.assertEqual(bus._crossings, {})
+        # 验证非有效深层价位（如 NaN/负数）在启用 px_cache 时仍严格触发 gap 校验而非缓存污染。
+        deliver(gf, {"channel": "futures.obu", "event": "update", "result": {
+            "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": stamp + 620, "U": 4, "u": 4,
+            "b": [["-1.0", "5"]], "a": []}}, at=now + 0.62)
+        self.assertNotIn("-1.0", gf.states[gate_inst.market.raw_symbol].px_cache or {})
+
+    def test_clean_eval_does_not_cache_over_future_peer_and_fast_paths_keep_control_errors(self):
+        # 1. 未来时间戳 peer 尚未进入 fresh 窗口时，不得写入 _eval_state，避免其随后变鲜时漏报候选。
+        gate_inst, okx_inst = instrument("gate"), instrument("okx")
+        bus = CandidateBus(enter_bps=1, exit_bps=0, max_skew_ms=500)
+        engine = ws.WsBooks([gate_inst, okx_inst], bus=bus)
+        gf, of = feed_for(engine, gate_inst), feed_for(engine, okx_inst)
+        deliver(gf, ack(gf, gf.wire.commands()[0]))
+        deliver(of, ack(of, of.wire.commands()[0]))
+        t0 = 1000.0
+        bids50 = [[f"{100 - i * 0.1:.1f}", "10"] for i in range(50)]
+        asks50 = [[f"{100.1 + i * 0.1:.1f}", "10"] for i in range(50)]
+        with patch.object(ws.time, "time", return_value=t0):
+            deliver(of, snapshot(okx_inst, int((t0 + 0.05) * 1000), [["102.0", "10"]], [["102.1", "10"]], u=1), at=t0)
+            deliver(gf, {"channel": "futures.obu", "event": "update", "result": {
+                "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": int(t0 * 1000), "u": 1, "full": True, "b": bids50, "a": asks50}}, at=t0)
+        self.assertIsNone(bus.pop(t0))
+        # 60ms 后 OKX 自然变鲜；Gate 仅收到深层增量仍必须触发重算并发出候选。
+        t1 = t0 + 0.06
+        with patch.object(ws.time, "time", return_value=t1):
+            deliver(gf, {"channel": "futures.obu", "event": "update", "result": {
+                "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": int(t1 * 1000), "U": 2, "u": 2,
+                "b": [["96.0", "15"]], "a": [["104.0", "15"]]}}, at=t1)
+        self.assertIsNotNone(bus.pop(t1))
+        # 2. Gate futures.pong 带 event=update 时不能绕过 _pong。
+        gf.ping_sent_at = t1
+        gf.ping_due = time.monotonic() + 5.0
+        deliver(gf, {"channel": "futures.pong", "event": "update"}, at=t1)
+        self.assertIsNone(gf.ping_due)
+        # 3. Bybit 帧带 topic + event=error 必须抛 subscription_rejected。
+        bybit_inst = instrument("bybit")
+        bf = feed_for(ws.WsBooks([bybit_inst]), bybit_inst)
+        with self.assertRaisesRegex(wire.ProtocolError, "subscription_rejected"):
+            deliver(bf, {"topic": f"orderbook.50.{bybit_inst.market.raw_symbol}", "event": "error"}, at=t1)

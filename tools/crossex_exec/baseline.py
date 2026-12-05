@@ -222,22 +222,27 @@ class Baseline:
         bases = tuple(base for base in bases if supported_base(base))
         self._cache.retain(bases)
         clean = {}
+        clean_dec = {}
         for ex in BATCH_URLS:
             for base in bases:
                 try:
                     value = dec(mids[ex][base])
                     if value > 0:
                         clean.setdefault(ex, {})[base] = str(value)
+                        clean_dec.setdefault(ex, {})[base] = value
                 except (KeyError, TypeError, ValueError, ArithmeticError):
                     continue
         mids = clean
         def samples():
+            bucket = int(now//SAMPLE_SECONDS)
+            ex_pairs = tuple(combinations(sorted(BATCH_URLS), 2))
             for base in bases:
-                for a, b in combinations(sorted(BATCH_URLS), 2):
-                    if base not in mids.get(a, {}) or base not in mids.get(b, {}):
+                for a, b in ex_pairs:
+                    da = clean_dec.get(a)
+                    db = clean_dec.get(b)
+                    if da is None or db is None or base not in da or base not in db:
                         continue
-                    ma, mb = dec(mids[a][base]), dec(mids[b][base])
-                    yield (pair_key(base,a,b), int(now//SAMPLE_SECONDS), now, str((mb/ma-1)*10000))
+                    yield (pair_key(base,a,b), bucket, now, str((db[base]/da[base]-1)*10000))
         initially_valid = bool(mids) and quotes_valid()
         if not initially_valid:
             self._clear_quotes(now, active)
@@ -271,7 +276,7 @@ class Baseline:
             if quotes_valid is not None and not revoked and not quotes_valid():
                 self._clear_quotes(now, active)
                 revoked = True
-            batch = list(islice(keys, 512))
+            batch = list(islice(keys, 1024))
             if not batch:
                 return
             computed = []

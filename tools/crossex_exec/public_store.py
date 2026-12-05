@@ -4,6 +4,7 @@ The three old meta keys remain compatibility projections. Production sampling
 updates individual state rows; private journal/event writes still use encode().
 """
 import json
+import math
 from tools.fill_sim.core import Market, dec
 from .baseline import BATCH_URLS, pair_key, active_transaction
 
@@ -50,7 +51,7 @@ def public_read(conn, key, default=None, budget=None):
 class PublicStore:
     def initialize_public(self):
         self.db.executescript('''
-            PRAGMA cache_size=-16384;
+            PRAGMA cache_size=-4096;
             CREATE TABLE IF NOT EXISTS public_round (name TEXT PRIMARY KEY, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS baseline_quotes (
                 exchange TEXT NOT NULL, base TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(exchange,base));
@@ -182,8 +183,13 @@ class PublicStore:
                     raise ValueError('invalid_public_state')
                 value = int(value)
             elif value is not None:
-                number = dec(value)
-                value = str(number) if name in ('baseline_bps','mad_bps') else float(number)
+                if (name not in ('baseline_bps','mad_bps')
+                        and ((type(value) is float and math.isfinite(value))
+                             or (type(value) is int and -1e300 < value < 1e300))):
+                    value = float(value)
+                else:
+                    number = dec(value)
+                    value = str(number) if name in ('baseline_bps','mad_bps') else float(number)
             row.append(value)
         return row
 

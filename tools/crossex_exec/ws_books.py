@@ -143,6 +143,7 @@ class _State:
     ack_deadline: float = 0
     revision: int = 0
     factor: object = None
+    px_cache: dict = None
 
     def __post_init__(self):
         if self.factor is None:
@@ -153,6 +154,8 @@ class _State:
         self.staged = self.bids = self.asks = None
         self.last_u = self.last_seq = -1
         self.stamp = 0
+        if self.px_cache is not None:
+            self.px_cache.clear()
 
 
 def _integer(value):
@@ -167,7 +170,7 @@ def _integer(value):
 _ZERO = Decimal(0)
 
 
-def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
+def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False, px_cache=None):
     if type(rows) is not list and not isinstance(rows, list) or len(rows) > 100:
         raise ValueError("invalid_depth")
     unit = factor == 1
@@ -186,13 +189,30 @@ def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
             p, q = row[0], row[1]
         else:
             raise ValueError("invalid_level_shape")
+        p_raw = p
+        p_cached = False
         try:
-            p = _Decimal(p) if type(p) is str else dec(p)
-            if not p.is_finite():
-                raise ValueError("nonfinite_number")
+            if px_cache is not None and type(p) is str:
+                dp = px_cache.get(p)
+                if dp is not None:
+                    p = dp
+                    p_cached = True
+                else:
+                    p = _Decimal(p)
+                    if not p.is_finite():
+                        raise ValueError("nonfinite_number")
+            else:
+                p = _Decimal(p) if type(p) is str else dec(p)
+                if not p.is_finite():
+                    raise ValueError("nonfinite_number")
             if delta and q == "0":
-                if p <= zero:
-                    raise ValueError("invalid_level")
+                if not p_cached:
+                    if p <= zero:
+                        raise ValueError("invalid_level")
+                    if px_cache is not None and type(p_raw) is str:
+                        if len(px_cache) >= 256:
+                            px_cache.clear()
+                        px_cache[p_raw] = p
                 table.pop(p, None)
                 if not touched_top and (p >= top_limit if reverse else p <= top_limit):
                     touched_top = True
@@ -210,8 +230,12 @@ def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
             q += _Decimal((0, (0,), exponent))
         else:
             q = +q  # Multiplication by 1 also rounds to the active Decimal context.
-        if p <= zero or q < zero:
+        if (not p_cached and p <= zero) or q < zero:
             raise ValueError("invalid_level")
+        if not p_cached and px_cache is not None and type(p_raw) is str:
+            if len(px_cache) >= 256:
+                px_cache.clear()
+            px_cache[p_raw] = p
         if q:
             table[p] = q
         elif delta:
@@ -290,10 +314,17 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     old_asks = old.asks if (delta and old is not None and len(old.asks) == 5) else None
     bid_levels = row.get(b, []) if delta else row[b]
     ask_levels = row.get(a, []) if delta else row[a]
+    px_cache = None
+    if is_depth:
+        px_cache = state.px_cache
+        if px_cache is None:
+            px_cache = state.px_cache = {}
     bids_touched = _apply(bids, bid_levels if is_depth else bid_levels[:5], factor, delta,
-                          top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True)
+                          top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True,
+                          px_cache=px_cache)
     asks_touched = _apply(asks, ask_levels if is_depth else ask_levels[:5], factor, delta,
-                          top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False)
+                          top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False,
+                          px_cache=px_cache)
     if old_bids is not None and not bids_touched:
         if len(bids) > 50:
             _trim(bids, True)
@@ -531,14 +562,23 @@ class _Feed:
             self._pong(frame)
             return
         msg = _JSON_DECODE(frame.data) if type(frame.data) is str else json.loads(frame.data, parse_float=Decimal)
-        if ((self.ex == "gate" and msg.get("channel") == "futures.pong")
-                or (self.ex == "bybit" and (msg.get("op") == "pong" or
-                    (msg.get("op") == "ping" and msg.get("ret_msg") == "pong" and msg.get("success") is True)))):
-            self._pong(frame)
-            return
-        if self._ack(msg):
-            return
-        raw, row = self._route(msg)
+        ex = self.ex
+        if (ex == "bybit" and "topic" in msg and "op" not in msg
+                and msg.get("event") != "error" and not msg.get("error") and msg.get("success") is not False):
+            raw, row = self.topics.get(msg["topic"]), msg.get("data", {})
+        elif (ex == "gate" and msg.get("channel") == "futures.obu" and msg.get("event") == "update"
+                and msg.get("id") is None and not msg.get("error") and msg.get("success") is not False):
+            row = msg.get("result", {})
+            raw = self.topics.get(row.get("s"))
+        else:
+            if ((ex == "gate" and msg.get("channel") == "futures.pong")
+                    or (ex == "bybit" and (msg.get("op") == "pong" or
+                        (msg.get("op") == "ping" and msg.get("ret_msg") == "pong" and msg.get("success") is True)))):
+                self._pong(frame)
+                return
+            if self._ack(msg):
+                return
+            raw, row = self._route(msg)
         state = self.states.get(raw)
         if state is None or state.unsub_pending or not state.request:
             return
@@ -671,6 +711,8 @@ class WsBooks:
         self._shards = []
         self._index = {}
         self._dirty = set()
+        self._eval_state = {}
+        self._eval_gen = 0
         self._stop = threading.Event()
         self._thread = None
         self._signal = None
@@ -707,6 +749,8 @@ class WsBooks:
     def _compile(self):
         with self._lock:
             enabled = [slot.inst for _, slot in self._index.values() if slot.enabled]
+            self._eval_state.clear()
+            self._eval_gen += 1
         self.bus.compile(enabled, self.read_books, hedge_view=self._hedge_view)
 
     def _hedge_view(self, key):
@@ -788,6 +832,8 @@ class WsBooks:
             if slot.enabled:
                 slot.inst = inst
             self._dirty.add(shard)
+            self._eval_state.clear()
+            self._eval_gen += 1
         self.bus.invalidate((key,))
         self._wake()
 
@@ -810,12 +856,35 @@ class WsBooks:
             slot.epoch += 1
             if shard.warming is not None:
                 self._dirty.add(shard)
+            self._invalidate_eval(state.inst.market.key)
         if notify:
             self.bus.invalidate((state.inst.market.key,))
         feed.sync((raw,))
 
+    def _invalidate_eval(self, key):
+        self._eval_gen += 1
+        self._eval_state.pop(key, None)
+        for mk in self.bus.peer_keys(key):
+            self._eval_state.pop(mk, None)
+
+    def _can_skip_eval_locked(self, key, view, now):
+        if not fresh_book(view, now, 1.0):
+            return False
+        state = self._eval_state.get(key)
+        if state is None:
+            return False
+        graph_obj, saved_skew, my_epoch, eval_now, eval_ex_ms, min_fresh_until, half_margin = state
+        if (graph_obj is not self.bus._edges or saved_skew != self.bus.max_skew_ms
+                or my_epoch != (view.shard_epoch, view.slot_epoch)):
+            return False
+        if not (eval_now <= now < min_fresh_until):
+            return False
+        ex_ms = view.exchange_ms or round(view.exchange_at * 1000)
+        return abs(ex_ms - eval_ex_ms) < half_margin
+
     def _publish(self, feed, raw, state, view, *, batch_updates=None):
         shard = feed.shard
+        key = state.inst.market.key
         with self._lock:
             if shard.slots[raw].epoch != state.epoch or not shard.slots[raw].enabled:
                 return
@@ -828,17 +897,23 @@ class WsBooks:
             now = time.time()
             old, state.view = state.view, view
             state.revision += 1
+            if old is not None and old.bids is view.bids and old.asks is view.asks:
+                changed = depth_changed = False
+            else:
+                changed = old is None or old.bids != view.bids or old.asks != view.asks
+                depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
+                                             or old.asks[1:] != view.asks[1:]
+                                             or old.bids[0][1] != view.bids[0][1]
+                                             or old.asks[0][1] != view.asks[0][1])
+            skip = (not changed and not depth_changed
+                    and (batch_updates is None or key not in batch_updates)
+                    and self._can_skip_eval_locked(key, view, now))
+            if not skip:
+                self._invalidate_eval(key)
         shard.failures = 0
-        key = state.inst.market.key
         self.bus.check_top(key, old, view, now)
-        if old is not None and old.bids is view.bids and old.asks is view.asks:
-            changed = depth_changed = False
-        else:
-            changed = old is None or old.bids != view.bids or old.asks != view.asks
-            depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
-                                         or old.asks[1:] != view.asks[1:]
-                                         or old.bids[0][1] != view.bids[0][1]
-                                         or old.asks[0][1] != view.asks[0][1])
+        if skip:
+            return
         if batch_updates is not None:
             prev = batch_updates.get(key)
             if prev is None:
@@ -850,13 +925,18 @@ class WsBooks:
 
     def _update_candidates(self, key, view, now, **changes):
         if not fresh_book(view, now, 1.0):
+            with self._lock:
+                self._invalidate_eval(key)
             self.bus.clear_key(key)
             return
-        peers = self.bus.peer_keys(key)
+        graph_obj, peers, max_skew_ms = self.bus.peer_snapshot(key)
         if not peers:
             return
         snap = {}
+        has_future_peer = False
         with self._lock:
+            self._invalidate_eval(key)
+            gen = self._eval_gen
             for mk in peers:
                 entry = self._index.get(mk)
                 if entry is None:
@@ -869,6 +949,8 @@ class WsBooks:
                 if v is None or (v.shard_epoch, v.slot_epoch) != (shard.epoch, slot.epoch):
                     continue
                 if not fresh_book(v, now, 1.0):
+                    if mk != key and v.exchange_at > 0 and (now < v.received_at or now < v.exchange_at):
+                        has_future_peer = True
                     continue
                 snap[mk] = (slot.inst, v, (mk, shard.epoch, slot.epoch), state.revision,
                             v.exchange_ms or round(v.exchange_at * 1000))
@@ -877,6 +959,34 @@ class WsBooks:
             return
         self.bus.update(key, view.received_at, self.read_books, now,
                         fast_snap=snap, token_factory=BookToken, **changes)
+        # 记录本帧精确边界：后续无顶 5 变动且未逼近时钟偏斜/失鲜边界的深层增量可等价跳过候选重算。
+        if not has_future_peer and math.isfinite(max_skew_ms) and max_skew_ms > 0:
+            my_entry = snap[key]
+            my_ms = my_entry[4]
+            min_fresh_until = math.nextafter(
+                (view.received_at if view.received_at <= view.exchange_at else view.exchange_at) + 1.0,
+                -math.inf,
+            )
+            half_margin = max_skew_ms * 0.5
+            for mk, entry in snap.items():
+                if mk == key:
+                    continue
+                pv = entry[1]
+                peer_exp = math.nextafter(
+                    (pv.received_at if pv.received_at <= pv.exchange_at else pv.exchange_at) + 1.0,
+                    -math.inf,
+                )
+                if peer_exp < min_fresh_until:
+                    min_fresh_until = peer_exp
+                diff = abs(my_ms - entry[4])
+                margin = (max_skew_ms - diff) * 0.5 if diff <= max_skew_ms else (diff - max_skew_ms) * 0.5
+                if margin < half_margin:
+                    half_margin = margin
+            if half_margin > 0:
+                with self._lock:
+                    if self._eval_gen == gen and graph_obj is self.bus._edges:
+                        self._eval_state[key] = (graph_obj, max_skew_ms, (view.shard_epoch, view.slot_epoch),
+                                                 now, my_ms, min_fresh_until, half_margin)
 
     def _detach(self, feed):
         shard = feed.shard
@@ -885,6 +995,8 @@ class WsBooks:
             if active:
                 shard.epoch += 1
                 shard.active = None
+                for k in shard.keys:
+                    self._invalidate_eval(k)
             elif feed is shard.warming:
                 shard.warming = None
         if active:
@@ -918,6 +1030,8 @@ class WsBooks:
                 ready.append((slot.inst.market.key, prior.view if prior else None, v))
             old = shard.active
             shard.epoch, shard.active, shard.warming = feed.epoch, feed, None
+            for k in shard.keys:
+                self._invalidate_eval(k)
         for key, prior, view in ready:
             self.bus.check_top(key, prior, view, now)
             self._update_candidates(key, view, now)

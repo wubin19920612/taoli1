@@ -365,7 +365,7 @@ class Store(PublicStore):
     def add_baseline_samples(self, rows, now, active=lambda: True):
         rows = iter(rows)
         while True:
-            batch = list(islice(rows, 512))
+            batch = list(islice(rows, 1024))
             if not batch:
                 break
             with active_transaction(self, active) as accepted:
@@ -448,7 +448,7 @@ class Store(PublicStore):
                                isolation_level=None, timeout=.05)
         try:
             conn.execute('PRAGMA query_only=ON')
-            conn.execute('PRAGMA cache_size=-16384')
+            conn.execute('PRAGMA cache_size=-4096')
             yield BaselineReader(conn)
         finally:
             conn.close()

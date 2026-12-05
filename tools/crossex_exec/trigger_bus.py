@@ -145,6 +145,10 @@ class CandidateBus:
     def peer_keys(self, key):
         return self._peers.get(key, ())
 
+    def peer_snapshot(self, key):
+        with self._lock:
+            return self._edges, self._peers.get(key, ()), self.max_skew_ms
+
     def clear_key(self, key):
         with self._lock:
             if not self._pending and not self._crossings:
@@ -200,6 +204,8 @@ class CandidateBus:
             return key == self._hedge_key and not 0 <= time.time() - exchange_at <= self._hedge_max_age
 
     def check_hedge(self, now):
+        if self._hedge_key is None or self._hedge_view is None:
+            return
         with self._lock:
             if self._hedge_key is None or self._hedge_view is None:
                 return

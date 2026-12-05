@@ -587,7 +587,7 @@ class BaselineTests(unittest.TestCase):
         self.assertTrue(all(k.split('|')[0] in keep for k in remaining))
 
     def test_batched_record_states_across_512_boundary_matches_legacy(self):
-        bases = tuple(f'B{n}' for n in range(40))  # 600 keys > 512 batch size
+        bases = tuple(f'B{n}' for n in range(72))  # 1080 keys > 1024 batch size
         self.seed(bases[:3], 25)
         for offset, mids in (
             (0, {'binance': {'B0': '100', 'B1': '200'}, 'bitget': {'B0': '100.5', 'B1': '201'}}),
@@ -669,6 +669,19 @@ class BaselineTests(unittest.TestCase):
             actual = self.baseline.status('BTC', 'binance', 'bitget')
         self.assertEqual(actual, self.legacy.status('BTC', 'binance', 'bitget'))
         self.assertLessEqual(calls, 64, f'expected O(log N) Decimal parses, got {calls}')
+
+    def test_baseline_state_row_fast_numeric_rejects_bool_and_nonfinite(self):
+        key = pair_key('BTC', 'binance', 'bitget')
+        base = dict(key=key, baseline_bps='1.25', mad_bps='0.50', count=300,
+                    first_at=NOW - 10800, latest_at=NOW, ready=True, blocked=False,
+                    checked_at=NOW, at=NOW)
+        row = self.store._baseline_state_row(base)
+        self.assertEqual(row[3], 300.0)
+        for bad_field, bad_val in (('count', True), ('at', float('nan')), ('latest_at', float('inf'))):
+            with self.subTest(field=bad_field, val=bad_val):
+                invalid = dict(base, **{bad_field: bad_val})
+                with self.assertRaises(ValueError):
+                    self.store._baseline_state_row(invalid)
 
 
 if __name__ == '__main__':
