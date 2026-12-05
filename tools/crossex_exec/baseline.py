@@ -6,6 +6,7 @@ public queue; SQLite retains one observation per unordered pair / 30s bucket.
 from itertools import combinations, islice
 from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
+import ctypes
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
 from statistics import median
 import threading
@@ -157,6 +158,26 @@ def deviation_rank(ordered, center, rank):
 
 _REV_FLOOR = Decimal('-10000')
 _STANDARD_TRAPS = frozenset((InvalidOperation, DivisionByZero, Overflow))
+_MALLOC_TRIM = None
+
+
+def _trim_heap():
+    """在 Linux glibc 上释放空闲 arena 页，避免窗口轮转挤压 cgroup 文件页缓存。"""
+    global _MALLOC_TRIM
+    fn = _MALLOC_TRIM
+    if fn is None:
+        try:
+            fn = ctypes.CDLL('libc.so.6').malloc_trim
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _MALLOC_TRIM = fn
+        except Exception:
+            _MALLOC_TRIM = fn = False
+    if fn:
+        try:
+            fn(0)
+        except Exception:
+            pass
 
 
 class _LazyReversedValues:
@@ -293,6 +314,7 @@ class Baseline:
     def __init__(self, store, clock=time.time):
         self.store, self.clock = store, clock
         self._cache = WindowCache()
+        self._zero_verified = set()
         # Only sampling rounds serialize here. Admission/status/account reads
         # never wait for this lock, nor does Engine.close().
         self._record_lock = threading.Lock()
@@ -341,6 +363,9 @@ class Baseline:
         # never normalize/rename them or abort valid pairs in the same round.
         bases = tuple(base for base in bases if supported_base(base))
         self._cache.retain(bases)
+        if self._zero_verified:
+            base_set = set(bases)
+            self._zero_verified = {k for k in self._zero_verified if k.split('|', 1)[0] in base_set}
         clean = {}
         clean_dec = {}
         for ex in BATCH_URLS:
@@ -388,6 +413,9 @@ class Baseline:
             if not accepted:
                 return
             self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if initially_valid and quotes_valid() else {}))
+        if hasattr(self.store, 'checkpoint_wal'):
+            self.store.checkpoint_wal(active=active)
+        _trim_heap()
 
     def _record_states(self, bases, now, active, reader, quotes_valid=None):
         keys = (pair_key(base,a,b) for base in bases for a,b in combinations(sorted(BATCH_URLS), 2))
@@ -406,7 +434,8 @@ class Baseline:
                 if reader is not None and hasattr(reader, 'iter_baseline_windows'):
                     entries = {key: self._cache.get(key) for key in batch}
                     for key, revision, incremental, added in reader.iter_baseline_windows(
-                            batch, now - WINDOW_SECONDS, now, entries, active=active):
+                            batch, now - WINDOW_SECONDS, now, entries, active=active,
+                            zero_verified=self._zero_verified):
                         result = self._calculate(
                             key, now, active=active, reader=reader,
                             prefetched=(entries[key], revision, incremental, added),

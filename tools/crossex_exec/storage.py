@@ -412,7 +412,7 @@ class Store(PublicStore):
     def add_baseline_samples(self, rows, now, active=lambda: True):
         rows = iter(rows)
         while True:
-            batch = list(islice(rows, 1024))
+            batch = list(islice(rows, 256))
             if not batch:
                 break
             with active_transaction(self, active) as accepted:
@@ -492,6 +492,45 @@ class Store(PublicStore):
             finally:
                 if own:
                     self.db.execute('ROLLBACK')
+
+    def checkpoint_wal(self, active=lambda: True):
+        """无阻塞排空并截断 WAL，避免超大 WAL 长期挤占 cgroup 文件页缓存。"""
+        if self._baseline_path is None or self.closed or not active():
+            return
+        try:
+            conn = sqlite3.connect(self._baseline_path.as_uri() + '?mode=rw', uri=True,
+                                   isolation_level=None, timeout=0)
+        except sqlite3.Error:
+            return
+        try:
+            conn.execute('PRAGMA synchronous=FULL')
+            conn.execute('PRAGMA cache_size=-4096')
+            conn.execute('PRAGMA busy_timeout=0')
+            row = conn.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+        except sqlite3.Error:
+            return
+        finally:
+            conn.close()
+        wal_path = Path(str(self._baseline_path) + '-wal')
+        try:
+            wal_size = wal_path.stat().st_size
+        except OSError:
+            wal_size = 0
+        if not row or row[0] != 0 or row[1] < 0 or row[2] != row[1] or (row[1] == 0 and wal_size <= 16 * 1024 * 1024):
+            return
+        with self.lock:
+            if self.closed or not active():
+                return
+            try:
+                if self.db.in_transaction:
+                    return
+                self.db.execute('PRAGMA busy_timeout=0')
+                try:
+                    self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                finally:
+                    self.db.execute('PRAGMA busy_timeout=5000')
+            except sqlite3.Error:
+                pass
 
     @contextmanager
     def baseline_reader(self):
@@ -618,7 +657,7 @@ class BaselineReader:
         finally:
             self.db.execute('ROLLBACK')
 
-    def iter_baseline_windows(self, keys, since, until, entries, active=lambda: True):
+    def iter_baseline_windows(self, keys, since, until, entries, active=lambda: True, zero_verified=None):
         """单次 WAL 快照内批量取 revision 与增量样本；全量回退逐 key 流式返回，维持有界内存。"""
         if (not self.db.in_transaction
                 or type(self).baseline_samples is not Store.baseline_samples
@@ -637,9 +676,12 @@ class BaselineReader:
             sub_set = set()
             inc_keys = []
             zero_keys = []
+            zero_empty = set()
             for key in keys:
                 rev = revisions[key]
                 entry = entries.get(key)
+                if rev != (0, 0, None) and zero_verified is not None:
+                    zero_verified.discard(key)
                 if entry is not None and (rev[1] == entry.revision[1] or (rev[2] is not None and rev[2] < entry.since)):
                     if entry.since <= since <= until <= entry.until and rev[0] == entry.revision[0]:
                         sub_set.add(key)
@@ -648,7 +690,10 @@ class BaselineReader:
                         inc_keys.append(key)
                         continue
                 if rev == (0, 0, None):
-                    zero_keys.append(key)
+                    if zero_verified is not None and key in zero_verified:
+                        zero_empty.add(key)
+                    else:
+                        zero_keys.append(key)
             inc_ready = {}
             batch_inc = [k for k in inc_keys if 0 <= until - entries[k].until <= 90]
             if batch_inc:
@@ -676,21 +721,33 @@ class BaselineReader:
                         rows = []
                     if len(rows) == rev[0] - entry.revision[0]:
                         inc_ready[key] = rows
-            zero_empty = set()
             if zero_keys:
                 nonempty = set()
-                b_lo = int(since // SAMPLE_SECONDS)
-                b_hi = int(until // SAMPLE_SECONDS)
-                for start in range(0, len(zero_keys), 500):
-                    chunk = zero_keys[start:start + 500]
-                    params = ','.join('?' for _ in chunk)
-                    for row in self.db.execute(
-                        f'SELECT DISTINCT pair_key FROM baseline_samples '
-                        f'WHERE pair_key IN ({params}) AND bucket>=? AND bucket<=? AND at>=? AND at<=?',
-                        [*chunk, b_lo, b_hi, since, until],
-                    ):
-                        nonempty.add(row[0])
-                zero_empty = {key for key in zero_keys if key not in nonempty}
+                if zero_verified is not None:
+                    for start in range(0, len(zero_keys), 500):
+                        chunk = zero_keys[start:start + 500]
+                        params = ','.join('?' for _ in chunk)
+                        for row in self.db.execute(
+                            f'SELECT DISTINCT pair_key FROM baseline_samples WHERE pair_key IN ({params})',
+                            chunk,
+                        ):
+                            nonempty.add(row[0])
+                    newly_empty = {key for key in zero_keys if key not in nonempty}
+                    zero_empty.update(newly_empty)
+                    zero_verified.update(newly_empty)
+                else:
+                    b_lo = int(since // SAMPLE_SECONDS)
+                    b_hi = int(until // SAMPLE_SECONDS)
+                    for start in range(0, len(zero_keys), 500):
+                        chunk = zero_keys[start:start + 500]
+                        params = ','.join('?' for _ in chunk)
+                        for row in self.db.execute(
+                            f'SELECT DISTINCT pair_key FROM baseline_samples '
+                            f'WHERE pair_key IN ({params}) AND bucket>=? AND bucket<=? AND at>=? AND at<=?',
+                            [*chunk, b_lo, b_hi, since, until],
+                        ):
+                            nonempty.add(row[0])
+                    zero_empty.update(key for key in zero_keys if key not in nonempty)
         for key in keys:
             with self.lock:
                 if not active():

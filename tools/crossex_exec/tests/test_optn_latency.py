@@ -1,6 +1,7 @@
 """OptN 性能与严格等价性回归测试（批量基线快照、Universe 投影、WS 顶档缓存与零分配快路径）。"""
 import heapq
 import math
+import sqlite3
 import tempfile
 import unittest
 from decimal import Decimal
@@ -795,6 +796,87 @@ class OptNWsBooksAndBusTests(unittest.TestCase):
         with patch.object(feed_c, '_ack', wraps=feed_c._ack) as spy_ack_c:
             feed_c.handle(ws_books.ws_wire.Frame(1, '{"arg":{"channel":"books5","instId":"SOL-USDT-SWAP"},"data":[{"ts":"1796450000000","bids":[["100","1"]],"asks":[["101","1"]]}]}', NOW, NOW, 1))
             self.assertEqual(spy_ack_c.call_count, 0)
+
+    def test_optq_zero_verified_skips_repeat_probes_and_invalidates_on_insert_and_wal_truncates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'optq.db'
+            store = Store(db_path)
+            try:
+                k_empty = pair_key('DOGE', 'binance', 'bitget')
+                k_legacy = pair_key('XRP', 'binance', 'bitget')
+                # 1) 构造预触发器遗留行（rev == (0,0,None) 但 baseline_samples 中有旧行）：绝不可进入 zero_verified！
+                store.db.execute('DROP TRIGGER baseline_insert')
+                store.db.execute('INSERT INTO baseline_samples VALUES (?,?,?,?)',
+                                 (k_legacy, int((NOW - 40000) // SAMPLE_SECONDS), NOW - 40000, '3.0'))
+                store.db.execute('''CREATE TRIGGER baseline_insert AFTER INSERT ON baseline_samples BEGIN
+                    INSERT INTO baseline_revision(pair_key,inserted) VALUES (NEW.pair_key,1)
+                    ON CONFLICT(pair_key) DO UPDATE SET inserted=inserted+1;
+                END''')
+
+                b = Baseline(store, clock=lambda: NOW)
+                # 第 1 轮：k_empty 进入 zero_verified，k_legacy 因全局探针非空不进入 zero_verified
+                b.record({}, ('DOGE', 'XRP'), at=NOW)
+                self.assertIn(k_empty, b._zero_verified)
+                self.assertNotIn(k_legacy, b._zero_verified)
+
+                # 第 2 轮：仅查 k_empty，必须零 baseline_samples SQL 探测！
+                with store.baseline_reader() as reader:
+                    with reader.snapshot():
+                        sqls = []
+                        reader.db.set_trace_callback(sqls.append)
+                        try:
+                            out = list(reader.iter_baseline_windows(
+                                [k_empty], NOW - WINDOW_SECONDS, NOW, {}, zero_verified=b._zero_verified))
+                        finally:
+                            reader.db.set_trace_callback(None)
+                self.assertEqual(out, [(k_empty, (0, 0, None), False, [])])
+                self.assertFalse(any('baseline_samples' in s for s in sqls))
+
+                # 2) k_empty 写入首个样本后，baseline_insert 递增 rev[0]，自动移出 zero_verified 并读回真实样本
+                t2 = NOW + SAMPLE_SECONDS
+                store.add_baseline_samples([(k_empty, int(t2 // SAMPLE_SECONDS), t2, '12.5')], t2)
+                with store.baseline_reader() as reader:
+                    with reader.snapshot():
+                        out2 = list(reader.iter_baseline_windows(
+                            [k_empty], t2 - WINDOW_SECONDS, t2, {}, zero_verified=b._zero_verified))
+                self.assertNotIn(k_empty, b._zero_verified)
+                self.assertEqual(out2[0][3], [(t2, '12.5')])
+
+                # 3) bases 缩容时 _zero_verified 同步裁剪
+                k_drop = pair_key('DOGE', 'binance', 'okx')
+                self.assertIn(k_drop, b._zero_verified)
+                b.record({}, ('XRP',), at=t2)
+                self.assertNotIn(k_drop, b._zero_verified)
+
+                # 4) 外部 ro 读者持快照时 checkpoint_wal 零阻塞返回且恢复 busy_timeout=5000
+                wal_path = Path(str(db_path) + '-wal')
+                for i in range(20):
+                    store.set_meta(f'optq_pad_{i}', 'x' * 4096)
+                self.assertGreater(wal_path.stat().st_size, 0)
+                ro = sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, isolation_level=None)
+                try:
+                    ro.execute('BEGIN')
+                    ro.execute('SELECT count(*) FROM meta').fetchone()
+                    store.checkpoint_wal()
+                    self.assertEqual(store.db.execute('PRAGMA busy_timeout').fetchone()[0], 5000)
+                finally:
+                    ro.execute('ROLLBACK')
+                    ro.close()
+
+                # 5) 无读者时将非空 WAL 截断为 0 字节，且不破坏 synchronous=FULL
+                store.checkpoint_wal()
+                self.assertEqual(wal_path.stat().st_size, 0)
+                self.assertEqual(store.db.execute('PRAGMA synchronous').fetchone()[0], 2)
+                self.assertEqual(store.meta('optq_pad_19'), 'x' * 4096)
+            finally:
+                store.close()
+            # 关闭并删除库文件后调用 checkpoint_wal 不重建文件也不抛错
+            for suf in ('', '-wal', '-shm'):
+                p = Path(str(db_path) + suf)
+                if p.exists():
+                    p.unlink()
+            store.checkpoint_wal()
+            self.assertFalse(db_path.exists())
 
 
 if __name__ == '__main__':
