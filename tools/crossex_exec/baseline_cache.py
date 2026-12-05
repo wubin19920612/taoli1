@@ -361,6 +361,20 @@ class WindowCache:
             self.bytes += charge
             return vbytes
 
+    def touch(self, key, since, until, revision, *, payload, stamps_bytes):
+        """无新增样本且窗口首尾未变时推进缓存时间边界，避免静默键 until 漂移过旧。"""
+        with self.lock:
+            entry = self.entries.get(key)
+            if (entry is None or entry.payload is not payload
+                    or not entry.stamps_bytes or entry.stamps_bytes is not stamps_bytes
+                    or entry.revision != revision
+                    or not (entry.since <= since <= entry.until < until)
+                    or (entry.stats['first_at'] is not None and entry.stats['first_at'] < since)
+                    or (entry.stats['latest_at'] is not None and entry.stats['latest_at'] > until)):
+                return
+            self.entries.move_to_end(key)
+            self.entries[key] = replace(entry, since=since, until=until)
+
     def put_reversed(self, key, revision, context, reversed_stats, *, payload):
         """Publish only to the exact window used, even if its revision spans multiple windows."""
         with self.lock:

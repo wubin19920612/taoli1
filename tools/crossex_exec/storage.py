@@ -649,14 +649,13 @@ class BaselineReader:
                 if rev == (0, 0, None):
                     zero_keys.append(key)
             inc_ready = {}
-            batch_inc = [k for k in inc_keys if 0 <= until - entries[k].until <= 600]
+            batch_inc = [k for k in inc_keys if 0 <= until - entries[k].until <= 90]
             if batch_inc:
                 min_prev_until = min(entries[k].until for k in batch_inc)
                 inc_set = set(batch_inc)
                 grouped = {}
                 for pk, bkt, at_val, bps_val in self.db.execute(
-                    'SELECT pair_key, bucket, at, bps FROM baseline_samples '
-                    'WHERE at>? AND at<=? ORDER BY pair_key, bucket',
+                    'SELECT pair_key, bucket, at, bps FROM baseline_samples WHERE at>? AND at<=?',
                     (min_prev_until, until),
                 ):
                     if pk in inc_set:
@@ -666,8 +665,14 @@ class BaselineReader:
                     entry = entries[key]
                     rev = revisions[key]
                     b_lo = int(entry.until // SAMPLE_SECONDS)
-                    rows = [(at_val, bps_val) for bkt, at_val, bps_val in grouped.get(key, ())
-                            if b_lo <= bkt <= b_hi and at_val > entry.until]
+                    matched = grouped.get(key)
+                    if matched:
+                        if len(matched) > 1:
+                            matched.sort()
+                        rows = [(at_val, bps_val) for bkt, at_val, bps_val in matched
+                                if b_lo <= bkt <= b_hi and at_val > entry.until]
+                    else:
+                        rows = []
                     if len(rows) == rev[0] - entry.revision[0]:
                         inc_ready[key] = rows
             zero_empty = set()

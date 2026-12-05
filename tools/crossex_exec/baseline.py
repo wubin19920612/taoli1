@@ -456,6 +456,8 @@ class Baseline:
         if unchanged:
             stats = dict(entry.stats)
             payload = entry.payload
+            if revision is not None and entry.until < now:
+                self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes)
         elif incremental:
             advanced = advance_window(entry, since, now, added)
             if advanced is not None:

@@ -208,9 +208,85 @@ class OptNBaselineStorageTests(unittest.TestCase):
                         self.assertEqual(len(out), 2)
                         self.assertTrue(out[0][2])  # k_hot 增量命中
                         self.assertEqual(out[0][3], [(NOW, '3.0')])
-                        # 批量查询只扫 WHERE at> 一次，且没有针对 k_hot 的单键 baseline_samples 查询
+                        # 批量查询只扫 WHERE at> 一次、不带 SQL ORDER BY（避免 temp B-tree 落盘），且未单键查 k_hot
                         self.assertTrue(any('WHERE at>' in s for s in sql_log))
+                        self.assertFalse(any('WHERE at>' in s and 'ORDER BY' in s for s in sql_log))
                         self.assertFalse(any("pair_key='XRP|binance|bitget'" in s and 'baseline_samples' in s for s in sql_log))
+
+                # OptO 回归：1) 90s 批窗隔离（120s 旧键不拉宽 batch）；2) bucket 与 at 逆序时 Python matched.sort() 严格按 bucket 排序；
+                #           3) unchanged 推进 entry.since/until、保留 reversed_stats、且拒绝 CPython 单字节 b'0' ABA 竞态！
+                k_m = pair_key('AVAX', 'binance', 'bitget')
+                k_q = pair_key('LINK', 'binance', 'bitget')
+                b_base = int((NOW - 30) // SAMPLE_SECONDS)
+                store.add_baseline_samples([
+                    (k_m, int((NOW - 60) // SAMPLE_SECONDS), NOW - 60, '1.0'),
+                    (k_q, int((NOW - 120) // SAMPLE_SECONDS), NOW - 120, '2.0'),
+                ], NOW)
+                b_o = Baseline(store, clock=lambda: NOW)
+                b_o.status('AVAX', 'binance', 'bitget', NOW - 60, persist_unchanged=False)
+                # 用反向查询预填 reversed_stats，确认 touch() 后完整保留
+                b_o.status('LINK', 'bitget', 'binance', NOW - 120, persist_unchanged=False)
+                old_q = b_o._cache.get(k_q)
+                self.assertIsNotNone(old_q.reversed_stats)
+                # 插入两桶，故意让 bucket 与 at 逆序（b_base 对应 NOW，b_base+1 对应 NOW-10）
+                store.add_baseline_samples([
+                    (k_m, b_base, NOW, '4.0'),
+                    (k_m, b_base + 1, NOW - 10, '5.0'),
+                ], NOW)
+                with store.baseline_reader() as reader:
+                    with reader.snapshot():
+                        entries = {k_m: b_o._cache.get(k_m), k_q: b_o._cache.get(k_q)}
+                        sql_o = []
+                        reader.db.set_trace_callback(sql_o.append)
+                        try:
+                            out = list(reader.iter_baseline_windows([k_m, k_q], NOW - WINDOW_SECONDS, NOW, entries))
+                        finally:
+                            reader.db.set_trace_callback(None)
+                        # 严格按 bucket 升序（b_base -> b_base+1），即 (NOW, '4.0') 在 (NOW-10, '5.0') 前！
+                        self.assertEqual(out[0][3], [(NOW, '4.0'), (NOW - 10, '5.0')])
+                        self.assertTrue(out[1][2])
+                        self.assertEqual(out[1][3], [])
+                        # 批量查询下界必须是 NOW - 60，绝未被 120s 旧键 k_q 拉宽至 NOW - 120！
+                        batch_sqls = [s for s in sql_o if 'WHERE at>' in s]
+                        self.assertEqual(len(batch_sqls), 1)
+                        self.assertIn(str(NOW - 60), batch_sqls[0])
+                        self.assertNotIn(str(NOW - 120), batch_sqls[0])
+                        self.assertTrue(any("pair_key='LINK|binance|bitget'" in s and 'baseline_samples' in s for s in sql_o))
+                # unchanged 命中时 touch() 推进 since/until 至 NOW、零拷贝 payload/stamps_bytes 且保留 reversed_stats
+                b_o.status('LINK', 'binance', 'bitget', NOW, persist_unchanged=False)
+                new_q = b_o._cache.get(k_q)
+                self.assertEqual(new_q.since, NOW - WINDOW_SECONDS)
+                self.assertEqual(new_q.until, NOW)
+                self.assertIs(new_q.payload, old_q.payload)
+                self.assertIs(new_q.stamps_bytes, old_q.stamps_bytes)
+                self.assertEqual(new_q.reversed_stats, old_q.reversed_stats)
+
+                # CPython 单字节 b'0' 驻留 ABA 回归：两个不同窗口共享 payload=b'0' 但 stamps_bytes 不同，touch() 必须拒绝！
+                k_aba = pair_key('UNI', 'binance', 'bitget')
+                t_e1, t_e2 = 10000.0, 30000.0
+                store.add_baseline_samples([
+                    (k_aba, int(t_e1 // SAMPLE_SECONDS), t_e1, '0'),
+                    (k_aba, int(t_e2 // SAMPLE_SECONDS), t_e2, '0'),
+                ], 45000.0)
+                b_aba = Baseline(store, clock=lambda: 45000.0)
+                b_aba.status('UNI', 'binance', 'bitget', 35000.0, persist_unchanged=False)
+                entry1 = b_aba._cache.get(k_aba)
+                self.assertEqual(entry1.payload, b'0')
+                b_aba.status('UNI', 'binance', 'bitget', 25000.0, persist_unchanged=False)
+                entry2 = b_aba._cache.get(k_aba)
+                self.assertEqual(entry2.payload, b'0')
+                self.assertIsNot(entry1.stamps_bytes, entry2.stamps_bytes)
+                # 显式传入与 entry2 相同的 payload 对象标识（兼容 Python 3.10 与 3.12 驻留差异），仅凭 entry1.stamps_bytes 必须拒绝！
+                b_aba._cache.touch(k_aba, 45000.0 - WINDOW_SECONDS, 45000.0, entry1.revision,
+                                   payload=entry2.payload, stamps_bytes=entry1.stamps_bytes)
+                after_aba = b_aba._cache.get(k_aba)
+                self.assertEqual(after_aba.until, 25000.0)
+                self.assertIs(after_aba.stamps_bytes, entry2.stamps_bytes)
+                # 随后在 45000.0 查询必须得到真值 count=1, first_at=30000.0，绝不丢失样本！
+                st_aba = b_aba.status('UNI', 'binance', 'bitget', 45000.0, persist_unchanged=False)
+                self.assertEqual(st_aba['count'], 1)
+                self.assertEqual(st_aba['first_at'], t_e2)
+                self.assertEqual(st_aba['baseline_bps'], '0')
             finally:
                 store.close()
 
