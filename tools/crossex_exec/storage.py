@@ -448,7 +448,7 @@ class Store(PublicStore):
                                isolation_level=None, timeout=.05)
         try:
             conn.execute('PRAGMA query_only=ON')
-            conn.execute('PRAGMA cache_size=-4096')
+            conn.execute('PRAGMA cache_size=-16384')
             yield BaselineReader(conn)
         finally:
             conn.close()

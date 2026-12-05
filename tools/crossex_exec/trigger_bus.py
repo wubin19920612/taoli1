@@ -254,54 +254,173 @@ class CandidateBus:
             self._urgent = True
         self.hub.notify("maker_urgent")
 
-    def update(self, key, received_at, read_books, now, *, depth_changed=True, changed=True):
+    def update(self, key, received_at, read_books, now, *, depth_changed=True, changed=True,
+               fast_snap=None, token_factory=None):
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
+        if fast_snap is not None and token_factory is None:
+            raise ValueError("token_factory_required")
         with self._lock:
             graph = self._edges
             align_cache = self._align_cache
         adj = graph.get(key, ())
         if not adj:
             return
+        _inf = math.inf
+        _isfinite = math.isfinite
+        _nextafter = math.nextafter
+        max_skew_ms = self.max_skew_ms
         outcomes = []
-        for pair, legs, buy_tick, sell_tick in adj:
-            books, token = read_books(legs, now, max_skew_ms=self.max_skew_ms)
-            if books is None:
-                outcomes.append((pair, None, None, None))
-                continue
-            buy, sell = books
-            buy_bid_px = buy.bids[0][0]
-            bk_key = (pair[0], False)
-            cached = align_cache.get(bk_key)
-            if cached is not None and cached[0] == buy_bid_px and cached[1] is buy_tick:
-                maker_bid = cached[2]
-            else:
-                maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
-                align_cache[bk_key] = (buy_bid_px, buy_tick, maker_bid)
-            sell_ask_px = sell.asks[0][0]
-            sk_key = (pair[1], True)
-            cached = align_cache.get(sk_key)
-            if cached is not None and cached[0] == sell_ask_px and cached[1] is sell_tick:
-                maker_ask = cached[2]
-            else:
-                maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
-                align_cache[sk_key] = (sell_ask_px, sell_tick, maker_ask)
-            sell_bid, buy_ask = sell.bids[0][0], buy.asks[0][0]
-            bounds = (_upper(sell_bid, buy_ask),
-                      _upper(sell_bid, maker_bid) if maker_bid > 0 else -math.inf,
-                      _upper(maker_ask, buy_ask))
-            outcomes.append((pair, bounds, token, max(buy.received_at, sell.received_at)))
+        if fast_snap is not None:
+            skew_valid = _isfinite(max_skew_ms) and max_skew_ms > 0
+            px_cache = {}
+            hi_cache = {}
+            lo_cache = {}
+            for pair, legs, buy_tick, sell_tick in adj:
+                bk, sk = pair
+                if not skew_valid:
+                    outcomes.append((pair, None, None, None))
+                    continue
+                sa = fast_snap.get(bk)
+                sb = fast_snap.get(sk)
+                if sa is None or sb is None:
+                    outcomes.append((pair, None, None, None))
+                    continue
+                a_inst, b_inst = legs
+                if ((sa[0] is not a_inst and sa[0] != a_inst)
+                        or (sb[0] is not b_inst and sb[0] != b_inst)
+                        or abs(sa[4] - sb[4]) > max_skew_ms):
+                    outcomes.append((pair, None, None, None))
+                    continue
+                bpx = px_cache.get(bk)
+                if bpx is None:
+                    inst, v = sa[0], sa[1]
+                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
+                        bpx = (v.bids[0][0], v.asks[0][0])
+                    else:
+                        m = Fraction(inst.multiplier)
+                        bpx = (Fraction(v.bids[0][0]) / m, Fraction(v.asks[0][0]) / m)
+                    px_cache[bk] = bpx
+                spx = px_cache.get(sk)
+                if spx is None:
+                    inst, v = sb[0], sb[1]
+                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
+                        spx = (v.bids[0][0], v.asks[0][0])
+                    else:
+                        m = Fraction(inst.multiplier)
+                        spx = (Fraction(v.bids[0][0]) / m, Fraction(v.asks[0][0]) / m)
+                    px_cache[sk] = spx
+                buy_bid_px, buy_ask_px = bpx
+                sell_bid_px, sell_ask_px = spx
+                bk_key = (bk, False)
+                cached = align_cache.get(bk_key)
+                if cached is not None and (cached[0] is buy_bid_px or cached[0] == buy_bid_px) and cached[1] is buy_tick:
+                    mb_pos, mb_lo = cached[2], cached[3]
+                else:
+                    maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
+                    mb_pos = maker_bid > 0
+                    if mb_pos:
+                        mb_f = float(maker_bid)
+                        if not _isfinite(mb_f):
+                            raise OverflowError("float_overflow")
+                        mb_lo = _nextafter(mb_f, 0.0)
+                    else:
+                        mb_lo = 0.0
+                    align_cache[bk_key] = (buy_bid_px, buy_tick, mb_pos, mb_lo)
+                sk_key = (sk, True)
+                cached = align_cache.get(sk_key)
+                if cached is not None and (cached[0] is sell_ask_px or cached[0] == sell_ask_px) and cached[1] is sell_tick:
+                    ma_hi = cached[2]
+                else:
+                    maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
+                    ma_f = float(maker_ask)
+                    if not _isfinite(ma_f):
+                        raise OverflowError("float_overflow")
+                    ma_hi = _nextafter(ma_f, _inf)
+                    align_cache[sk_key] = (sell_ask_px, sell_tick, ma_hi)
+                sell_bid_hi = hi_cache.get(sk)
+                if sell_bid_hi is None:
+                    sf = float(sell_bid_px)
+                    if not _isfinite(sf):
+                        raise OverflowError("float_overflow")
+                    sell_bid_hi = _nextafter(sf, _inf)
+                    hi_cache[sk] = sell_bid_hi
+                buy_ask_lo = lo_cache.get(bk)
+                if buy_ask_lo is None:
+                    bf = float(buy_ask_px)
+                    if not _isfinite(bf):
+                        raise OverflowError("float_overflow")
+                    buy_ask_lo = _nextafter(bf, 0.0)
+                    lo_cache[bk] = buy_ask_lo
+                b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
+                b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
+                b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                outcomes.append((pair, (b0, b1, b2), (sa, sb),
+                                 sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
+        else:
+            for pair, legs, buy_tick, sell_tick in adj:
+                books, token = read_books(legs, now, max_skew_ms=max_skew_ms)
+                if books is None:
+                    outcomes.append((pair, None, None, None))
+                    continue
+                buy, sell = books
+                buy_bid_px = buy.bids[0][0]
+                bk_key = (pair[0], False)
+                cached = align_cache.get(bk_key)
+                if cached is not None and (cached[0] is buy_bid_px or cached[0] == buy_bid_px) and cached[1] is buy_tick:
+                    mb_pos, mb_lo = cached[2], cached[3]
+                else:
+                    maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
+                    mb_pos = maker_bid > 0
+                    if mb_pos:
+                        mb_f = float(maker_bid)
+                        if not _isfinite(mb_f):
+                            raise OverflowError("float_overflow")
+                        mb_lo = _nextafter(mb_f, 0.0)
+                    else:
+                        mb_lo = 0.0
+                    align_cache[bk_key] = (buy_bid_px, buy_tick, mb_pos, mb_lo)
+                sell_ask_px = sell.asks[0][0]
+                sk_key = (pair[1], True)
+                cached = align_cache.get(sk_key)
+                if cached is not None and (cached[0] is sell_ask_px or cached[0] == sell_ask_px) and cached[1] is sell_tick:
+                    ma_hi = cached[2]
+                else:
+                    maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
+                    ma_f = float(maker_ask)
+                    if not _isfinite(ma_f):
+                        raise OverflowError("float_overflow")
+                    ma_hi = _nextafter(ma_f, _inf)
+                    align_cache[sk_key] = (sell_ask_px, sell_tick, ma_hi)
+                sf = float(sell.bids[0][0])
+                bf = float(buy.asks[0][0])
+                if not (_isfinite(sf) and _isfinite(bf)):
+                    raise OverflowError("float_overflow")
+                sell_bid_hi = _nextafter(sf, _inf)
+                buy_ask_lo = _nextafter(bf, 0.0)
+                b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
+                b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
+                b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                outcomes.append((pair, (b0, b1, b2), token, max(buy.received_at, sell.received_at)))
         notified = False
         with self._lock:
             if graph is not self._edges:
                 return
-            for pair, bounds, token, pair_first in outcomes:
+            for pair, bounds, tok_or_snap, pair_first in outcomes:
                 if bounds is None:
                     self._pending.pop(pair, None)
                     self._crossings.pop(pair, None)
                     continue
-                best = max(bounds)
+                b0, b1, b2 = bounds
+                best = b0 if b0 >= b1 else b1
+                if b2 > best:
+                    best = b2
                 previous = self._crossings.get(pair)
-                if previous and (previous.epochs != token.epochs or best < self.exit):
+                if fast_snap is not None:
+                    sa, sb = tok_or_snap
+                    epochs = (sa[2], sb[2])
+                else:
+                    epochs = tok_or_snap.epochs
+                if previous and (previous.epochs != epochs or best < self.exit):
                     self._crossings.pop(pair)
                     self._pending.pop(pair, None)
                     previous = None
@@ -311,14 +430,17 @@ class CandidateBus:
                 if previous and not changed:
                     continue
                 if previous and pair not in self._pending and not depth_changed:
-                    if max(abs(x - y) for x, y in zip(previous.bounds, bounds)) < self.debounce:
+                    pb = previous.bounds
+                    if max(abs(pb[0] - b0), abs(pb[1] - b1), abs(pb[2] - b2)) < self.debounce:
                         continue
                 first = previous.first_seen_at if previous else pair_first
                 queued = self._pending.get(pair)
                 pushed_at = time.time()
                 enqueued_at = queued.enqueued_at if queued else pushed_at
+                token = (token_factory(epochs, (sa[1].received_at, sb[1].received_at), (sa[3], sb[3]))
+                         if fast_snap is not None else tok_or_snap)
                 candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at)
-                self._crossings[pair] = _Crossing(token.epochs, first, bounds)
+                self._crossings[pair] = _Crossing(epochs, first, bounds)
                 if pair not in self._pending and len(self._pending) == self.capacity:
                     self._pending.popitem(last=False)
                 self._pending[pair] = candidate

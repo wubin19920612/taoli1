@@ -50,7 +50,7 @@ def public_read(conn, key, default=None, budget=None):
 class PublicStore:
     def initialize_public(self):
         self.db.executescript('''
-            PRAGMA cache_size=-4096;
+            PRAGMA cache_size=-16384;
             CREATE TABLE IF NOT EXISTS public_round (name TEXT PRIMARY KEY, at REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS baseline_quotes (
                 exchange TEXT NOT NULL, base TEXT NOT NULL, mid TEXT NOT NULL, PRIMARY KEY(exchange,base));

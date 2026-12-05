@@ -33,6 +33,7 @@ PONG_TIMEOUT = 5.0
 DATA_ERRORS = (KeyError, IndexError, TypeError, ValueError, ArithmeticError, AttributeError)
 FEED_ERRORS = (OSError, EOFError, RecursionError) + DATA_ERRORS
 ID_BARRIER_EXCHANGES = ("binance", "bybit", "gate")
+_JSON_DECODE = json.JSONDecoder(parse_float=Decimal).decode
 
 
 def _json(value):
@@ -189,6 +190,13 @@ def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
             p = _Decimal(p) if type(p) is str else dec(p)
             if not p.is_finite():
                 raise ValueError("nonfinite_number")
+            if delta and q == "0":
+                if p <= zero:
+                    raise ValueError("invalid_level")
+                table.pop(p, None)
+                if not touched_top and (p >= top_limit if reverse else p <= top_limit):
+                    touched_top = True
+                continue
             q = _Decimal(q) if type(q) is str else dec(q)
             if not q.is_finite():
                 raise ValueError("nonfinite_number")
@@ -213,14 +221,24 @@ def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False):
     return touched_top
 
 
-def _top(table, reverse):
-    if len(table) <= 50:
-        prices = heapq.nlargest(5, table) if reverse else heapq.nsmallest(5, table)
-    else:
-        prices = sorted(table, reverse=reverse)
-        for price in prices[50:]:
+def _trim(table, reverse):
+    excess = len(table) - 50
+    if excess <= 0:
+        return
+    if excess == 1:
+        del table[min(table) if reverse else max(table)]
+    elif excess <= 4:
+        for price in (heapq.nsmallest(excess, table) if reverse else heapq.nlargest(excess, table)):
             del table[price]
-        prices = prices[:5]
+    else:
+        for price in sorted(table, reverse=reverse)[50:]:
+            del table[price]
+
+
+def _top(table, reverse):
+    if len(table) > 50:
+        _trim(table, reverse)
+    prices = heapq.nlargest(5, table) if reverse else heapq.nsmallest(5, table)
     return tuple((p, table[p]) for p in prices)
 
 
@@ -276,8 +294,18 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
                           top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True)
     asks_touched = _apply(asks, ask_levels if is_depth else ask_levels[:5], factor, delta,
                           top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False)
-    top_bids = old_bids if (old_bids is not None and not bids_touched and len(bids) <= 50) else _top(bids, True)
-    top_asks = old_asks if (old_asks is not None and not asks_touched and len(asks) <= 50) else _top(asks, False)
+    if old_bids is not None and not bids_touched:
+        if len(bids) > 50:
+            _trim(bids, True)
+        top_bids = old_bids
+    else:
+        top_bids = _top(bids, True)
+    if old_asks is not None and not asks_touched:
+        if len(asks) > 50:
+            _trim(asks, False)
+        top_asks = old_asks
+    else:
+        top_asks = _top(asks, False)
     if not top_bids or not top_asks or top_bids[0][0] >= top_asks[0][0]:
         raise ValueError("empty_or_crossed_book")
     if not delta and u == state.last_u and seq == state.last_seq:
@@ -502,7 +530,7 @@ class _Feed:
         if frame.data == "pong" and self.ex in ("okx", "bitget"):
             self._pong(frame)
             return
-        msg = json.loads(frame.data, parse_float=Decimal)
+        msg = _JSON_DECODE(frame.data) if type(frame.data) is str else json.loads(frame.data, parse_float=Decimal)
         if ((self.ex == "gate" and msg.get("channel") == "futures.pong")
                 or (self.ex == "bybit" and (msg.get("op") == "pong" or
                     (msg.get("op") == "ping" and msg.get("ret_msg") == "pong" and msg.get("success") is True)))):
@@ -803,11 +831,14 @@ class WsBooks:
         shard.failures = 0
         key = state.inst.market.key
         self.bus.check_top(key, old, view, now)
-        changed = old is None or (old.bids, old.asks) != (view.bids, view.asks)
-        depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
-                                     or old.asks[1:] != view.asks[1:]
-                                     or old.bids[0][1] != view.bids[0][1]
-                                     or old.asks[0][1] != view.asks[0][1])
+        if old is not None and old.bids is view.bids and old.asks is view.asks:
+            changed = depth_changed = False
+        else:
+            changed = old is None or old.bids != view.bids or old.asks != view.asks
+            depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
+                                         or old.asks[1:] != view.asks[1:]
+                                         or old.bids[0][1] != view.bids[0][1]
+                                         or old.asks[0][1] != view.asks[0][1])
         if batch_updates is not None:
             prev = batch_updates.get(key)
             if prev is None:
@@ -844,38 +875,8 @@ class WsBooks:
         if key not in snap:
             self.bus.clear_key(key)
             return
-        cache = {}
-
-        def read_top(legs, _now, *, max_skew_ms):
-            if not (math.isfinite(max_skew_ms) and max_skew_ms > 0):
-                return None, "invalid_book_limits"
-            a_inst, b_inst = legs
-            sa = snap.get(a_inst.market.key)
-            sb = snap.get(b_inst.market.key)
-            if sa is None or sb is None:
-                return None, "book_stale"
-            if ((sa[0] is not a_inst and sa[0] != a_inst)
-                    or (sb[0] is not b_inst and sb[0] != b_inst)):
-                return None, "inactive_book"
-            if abs(sa[4] - sb[4]) > max_skew_ms:
-                return None, "book_skew"
-            books = []
-            for inst, v in ((sa[0], sa[1]), (sb[0], sb[1])):
-                vid = id(v)
-                book = cache.get(vid)
-                if book is None:
-                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
-                        book = Book((v.bids[0],), (v.asks[0],), v.received_at, v.exchange_at)
-                    else:
-                        m = Fraction(inst.multiplier)
-                        book = Book(((Fraction(v.bids[0][0]) / m, Fraction(v.bids[0][1]) * m),),
-                                    ((Fraction(v.asks[0][0]) / m, Fraction(v.asks[0][1]) * m),),
-                                    v.received_at, v.exchange_at)
-                    cache[vid] = book
-                books.append(book)
-            return books, BookToken((sa[2], sb[2]), (sa[1].received_at, sb[1].received_at), (sa[3], sb[3]))
-
-        self.bus.update(key, view.received_at, read_top, now, **changes)
+        self.bus.update(key, view.received_at, self.read_books, now,
+                        fast_snap=snap, token_factory=BookToken, **changes)
 
     def _detach(self, feed):
         shard = feed.shard

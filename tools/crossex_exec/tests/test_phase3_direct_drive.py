@@ -1343,3 +1343,27 @@ def test_prewarmer_prioritizes_missing_hot_history_over_periodic_oi(sim):
         oi_job = (inst.market.exchange, 'oi', inst.market.raw_symbol)
         if oi_job in ranks:
             assert ranks[hist_job] < ranks[oi_job]
+
+
+def test_prewarmer_prioritizes_missing_and_expiring_hot_oi_ahead_of_cold_history(sim):
+    legs = list(sim.market.mapping.values())
+    hot_inst = next(i for i in legs if i.market.exchange in ('binance', 'bitget'))
+    cold_inst = next(i for i in legs if i.market.key != hot_inst.market.key)
+    prewarmer = Prewarmer(sim.engine.market, sim.engine.accounts, legs)
+    now = sim.engine.clock()
+    for inst in legs:
+        prewarmer.current[inst.market.key] = dict(rate='0', next=now + 3600, interval=3600, captured_at=now)
+    prewarmer.prioritize([hot_inst])
+    # 缺失的热点 OI 应优于冷门币种历史资金费 (rank 1 < rank 2)。
+    ranks = dict(prewarmer._jobs(now))
+    hot_oi = (hot_inst.market.exchange, 'oi', hot_inst.market.raw_symbol)
+    cold_hist = (cold_inst.market.exchange, 'history', cold_inst.market.raw_symbol)
+    assert ranks[hot_oi] == 1
+    assert ranks[cold_hist] == 2
+    assert ranks[hot_oi] < ranks[cold_hist]
+    # 新鲜热点 OI 降回 rank 3；过期 (>=240s) 热点 OI 重新升回 rank 1。
+    prewarmer.oi[hot_inst.market.key] = [{'openInterest': '1000'}]
+    prewarmer.oi_at[hot_inst.market.key] = now - 30
+    assert dict(prewarmer._jobs(now))[hot_oi] == 3
+    prewarmer.oi_at[hot_inst.market.key] = now - 245
+    assert dict(prewarmer._jobs(now))[hot_oi] == 1

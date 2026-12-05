@@ -164,6 +164,7 @@ class Wire:
         self.remaining = 0
         self.closed = False
         self.closing = False
+        self._eof = False
 
     @property
     def events(self):
@@ -177,7 +178,7 @@ class Wire:
 
     def buffered_read_ready(self):
         return (self.want_send is None and self.want_recv is None
-                and bool(getattr(self.sock, "pending", lambda: 0)()))
+                and (self._eof or bool(getattr(self.sock, "pending", lambda: 0)())))
 
     def check_send_timeout(self, now):
         for frame in (self.sending, self.controls[0] if self.controls else None):
@@ -251,6 +252,8 @@ class Wire:
         """保存未解析字节，积压超过预算时立即关闭。"""
         if self.want_send is not None:
             return
+        if self._eof:
+            raise EOFError("read_eof")
         try:
             data = self.sock.recv(65536)
         except ssl.SSLWantWriteError:
@@ -275,6 +278,28 @@ class Wire:
                 return
             raise ProtocolError("receive_overflow")
         self.buffer.extend(data)
+        total = len(data)
+        # TLS 每次 SSL_read 最多解一条记录；在单次 64KB 预算内排空已就绪记录，避免内核 Recv-Q 积压变陈旧。
+        if isinstance(self.sock, ssl.SSLSocket) and not self.closing:
+            while total < 65536 and len(self.buffer) < 65536:
+                try:
+                    extra = self.sock.recv(65536 - total)
+                except ssl.SSLWantWriteError:
+                    self.want_recv = WRITE
+                    break
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    break
+                if not extra:
+                    self._eof = True
+                    break
+                if len(self.buffer) + len(extra) > BUFFER_LIMIT:
+                    self.close()
+                    raise ProtocolError("receive_overflow")
+                self.buffer.extend(extra)
+                total += len(extra)
+            if total > len(data):
+                self.received_at = time.time()
+                self.last_rx_at = time.monotonic()
         self._timestamps.append((self._consumed + len(self.buffer), self.received_at, self.last_rx_at, self.rx_seq))
 
     def _consume(self, count):
@@ -350,18 +375,26 @@ class Wire:
                 self.queue(8, payload)
                 self.closing = True
         else:
-            count = min(self.remaining, len(self.buffer))
-            self.message.extend(self.buffer[:count])
-            self._consume(count)
-            self.remaining -= count
-            if self.remaining:
-                return None
-            payload = None
-            if fin:
-                opcode = self.fragment
+            if fin and opcode == 1 and not self.message and len(self.buffer) >= self.remaining:
+                raw = self.buffer[:self.remaining]
+                self._consume(self.remaining)
+                self.remaining = 0
                 start_rx = self._message_start_rx
-                data = _inflate(self.message) if opcode == 2 else self.message
-                payload = data.decode("utf-8")
-                self.fragment, self.message, self._message_start_rx = None, bytearray(), 0
+                payload = raw.decode("utf-8")
+                self.fragment, self._message_start_rx = None, 0
+            else:
+                count = min(self.remaining, len(self.buffer))
+                self.message.extend(self.buffer[:count])
+                self._consume(count)
+                self.remaining -= count
+                if self.remaining:
+                    return None
+                payload = None
+                if fin:
+                    opcode = self.fragment
+                    start_rx = self._message_start_rx
+                    data = _inflate(self.message) if opcode == 2 else self.message
+                    payload = data.decode("utf-8")
+                    self.fragment, self.message, self._message_start_rx = None, bytearray(), 0
         self.header = None
         return Frame(opcode, payload, self._frame_at, self._frame_mono, self._frame_rx, start_rx)

@@ -1,8 +1,10 @@
 """Non-overridable ceilings and a single admission check for every opening send."""
+from contextlib import contextmanager, nullcontext
 from decimal import localcontext, MAX_EMAX, MIN_EMIN
 from itertools import chain
 from functools import lru_cache
 import json
+import math
 import time
 from tools.fill_sim.core import dec
 from .stops import StopLocks
@@ -35,6 +37,28 @@ MAX_TOTAL_USD = dec('600')
 MAX_EQUITY_DROP_USD = dec('150')
 DEFAULT_VAR = '/home/ubuntu/wubin/crossex-exec/var'
 DEFAULT_ENV = '/home/ubuntu/wubin/crossex-exec/crossex-exec.env'
+_MISSING = object()
+
+
+@contextmanager
+def _commit_on_error(store, stops=None):
+    """确保阻断债锁与止损停机写入先提交再重抛下游异常；若提交自身失败则恢复 stops.dirty。"""
+    if not hasattr(store, 'transaction'):
+        yield
+        return
+    refusal = None
+    try:
+        with store.transaction():
+            try:
+                yield
+            except Exception as error:
+                refusal = error
+    except BaseException:
+        if stops is not None:
+            stops.dirty = True
+        raise
+    if refusal is not None:
+        raise refusal
 
 
 def _external_liability_prior(store):
@@ -104,19 +128,57 @@ class HardLimits:
         self.store.event('STARTUP_EQUITY',dict(current=equities,baseline=self.store.meta('account_equity_baseline')))
         self.check_equity(snapshot)
 
-    def check_equity(self,snapshot):
-        with self.lock:
-            return self._check_equity(snapshot)
+    def _stops_owner(self):
+        return (self.stops if self.stops is not None
+                else getattr(getattr(self.alert, '__self__', None), 'stops', None))
 
-    def _check_equity(self,snapshot):
+    def check_equity(self,snapshot,*,persist_unchanged=True):
+        with self.lock:
+            return self._check_equity(snapshot,persist_unchanged=persist_unchanged)
+
+    def _check_equity(self,snapshot,*,persist_unchanged=True):
         equities=self.equities(snapshot)
         baseline=self.store.meta('account_equity_baseline')
         if baseline is None:
             raise ValueError('account_baseline_missing')
-        self.store.set_meta('account_equity_current',equities)
-        self.store.set_meta('liabilities',snapshot['liabilities'])
-        debts=self.liabilities(snapshot)
-        self.store.set_meta('liability_attribution',dict(debts,snapshot_version=snapshot.get('snapshot_version'),at=self.clock()))
+        snap_liabs=snapshot['liabilities']
+        snap_ver=snapshot.get('snapshot_version')
+        if persist_unchanged:
+            self.store.set_meta('account_equity_current',equities)
+            self.store.set_meta('liabilities',snap_liabs)
+            debts=self.liabilities(snapshot)
+            self.store.set_meta('liability_attribution',dict(debts,snapshot_version=snap_ver,at=self.clock()))
+        else:
+            cur_eq=self.store.meta('account_equity_current',_MISSING)
+            cur_liab=self.store.meta('liabilities',_MISSING)
+            eq_changed=cur_eq!=equities
+            liab_changed=cur_liab!=snap_liabs
+            try:
+                debts=self.liabilities(snapshot)
+            except BaseException:
+                if eq_changed or liab_changed:
+                    with _commit_on_error(self.store):
+                        if eq_changed:
+                            self.store.set_meta('account_equity_current',equities)
+                        if liab_changed:
+                            self.store.set_meta('liabilities',snap_liabs)
+                raise
+            cur_attr=self.store.meta('liability_attribution',_MISSING)
+            expected_attr=dict(debts,snapshot_version=snap_ver)
+            attr_same=(isinstance(cur_attr,dict)
+                       and set(cur_attr.keys())==set(expected_attr.keys())|{'at'}
+                       and type(cur_attr.get('at')) in (int,float)
+                       and math.isfinite(cur_attr['at'])
+                       and all(cur_attr.get(k)==v for k,v in expected_attr.items()))
+            if eq_changed or liab_changed or not attr_same:
+                tx=self.store.transaction() if hasattr(self.store,'transaction') else nullcontext()
+                with tx:
+                    if eq_changed:
+                        self.store.set_meta('account_equity_current',equities)
+                    if liab_changed:
+                        self.store.set_meta('liabilities',snap_liabs)
+                    if not attr_same:
+                        self.store.set_meta('liability_attribution',dict(expected_attr,at=self.clock()))
         try:
             previous,crossed=_external_liability_prior(self.store)
             if debts['external']:
@@ -164,12 +226,14 @@ class HardLimits:
             except Exception:
                 pass
         if debts['blocking']:
-            if self.alert:
-                self.alert('account_liability',details={'assets':debts['blocking']},event_kind='ACCOUNT_LIABILITY')
-            else:
-                if 'account_liability' not in self.stops.reasons:
-                    self.store.event('ACCOUNT_LIABILITY',{'assets':snapshot['liabilities']})
-                self.stops.add('account_liability')
+            tx=_commit_on_error(self.store,self._stops_owner()) if not persist_unchanged else nullcontext()
+            with tx:
+                if self.alert:
+                    self.alert('account_liability',details={'assets':debts['blocking']},event_kind='ACCOUNT_LIABILITY')
+                else:
+                    if 'account_liability' not in self.stops.reasons:
+                        self.store.event('ACCOUNT_LIABILITY',{'assets':snapshot['liabilities']})
+                    self.stops.add('account_liability')
         threshold=min(self.drop,MAX_EQUITY_DROP_USD,dec(risk_settings(self.store)['max_equity_drop_usd']))
         loss=None
         if self.program_scope:
@@ -185,19 +249,24 @@ class HardLimits:
         if breached:
             # The coordinator flattens AFTER concurrent IOC workers join. Never
             # close an in-flight pair recursively from inside a send callback.
-            if self.store.meta('state')!='HALTED':
-                self.store.set_meta('state','HALTING')
-                self.store.set_meta('halt_reason','account_equity_drop')
-            values=dict(venues=breached,current=equities,baseline=baseline)
-            if loss:
-                values.update(scope='program',program_total=loss['program_total'],snapshot_version=loss['snapshot_version'])
-            if self.alert:
-                self.alert('account_equity_drop',details=values,event_kind='EQUITY_HALT')
-            else:
-                if values!=self._last_equity_halt:
-                    self.store.event('EQUITY_HALT',values)
-                    self._last_equity_halt=values
-                self.stops.add('account_equity_drop')
+            tx=_commit_on_error(self.store,self._stops_owner()) if not persist_unchanged else nullcontext()
+            new_halt=None
+            with tx:
+                if self.store.meta('state')!='HALTED':
+                    self.store.set_meta('state','HALTING')
+                    self.store.set_meta('halt_reason','account_equity_drop')
+                values=dict(venues=breached,current=equities,baseline=baseline)
+                if loss:
+                    values.update(scope='program',program_total=loss['program_total'],snapshot_version=loss['snapshot_version'])
+                if self.alert:
+                    self.alert('account_equity_drop',details=values,event_kind='EQUITY_HALT')
+                else:
+                    if values!=self._last_equity_halt:
+                        self.store.event('EQUITY_HALT',values)
+                        new_halt=values
+                    self.stops.add('account_equity_drop')
+            if new_halt is not None:
+                self._last_equity_halt=new_halt
         return bool(breached)
 
     def exposure(self,snapshot,intent=None):

@@ -671,3 +671,87 @@ class AllowanceAlertTests(AllowanceFixture, unittest.TestCase):
         self.assertIsNone(self.store.meta('external_liability_status'))
         self.assertIsNone(self.store.meta('alert_states'))
         self.assertEqual(sum(e['kind'] == 'ALERT_INTERNAL_ERROR' for e in self.store.events()), 1)
+
+    def test_check_equity_persist_unchanged_false_skips_writes_until_state_changes(self):
+        self.grant()
+        self.observe()
+        snap = dict(self.snapshot(), snapshot_version=1)
+        self.engine.limits.check_equity(snap, persist_unchanged=True)
+
+        def meta_revs():
+            return dict(self.store.db.execute(
+                "SELECT key, rev FROM meta_revision WHERE key IN "
+                "('account_equity_current','liabilities','liability_attribution')"
+            ).fetchall())
+
+        before = meta_revs()
+        # 相同快照下 persist_unchanged=False 不应产生冗余 meta 写入。
+        self.assertFalse(self.engine.limits.check_equity(snap, persist_unchanged=False))
+        self.assertEqual(meta_revs(), before)
+        # 一旦快照版本、权益或债务变化，必须立即落盘并保留阻塞/止损告警语义。
+        changed = dict(snap, snapshot_version=snap['snapshot_version'] + 1)
+        self.assertFalse(self.engine.limits.check_equity(changed, persist_unchanged=False))
+        after = meta_revs()
+        self.assertGreater(after['liability_attribution'], before['liability_attribution'])
+        self.assertEqual(after['account_equity_current'], before['account_equity_current'])
+        self.assertEqual(after['liabilities'], before['liabilities'])
+        blocking = dict(changed, liabilities=[dict(route='bitget', coin='USDT', liability='5')])
+        self.assertFalse(self.engine.limits.check_equity(blocking, persist_unchanged=False))
+        self.assertIn('account_liability', self.engine.stops.reasons)
+        self.assertEqual(self.store.meta('liabilities'), blocking['liabilities'])
+
+    def test_check_equity_persist_unchanged_false_commits_halt_and_stops_on_downstream_error(self):
+        self.grant()
+        self.observe()
+        # 构造阻断债务场景并注入告警落盘异常：阻断停止锁必须已提交，不能被原始事务回滚。
+        snap = dict(self.snapshot(), snapshot_version=99,
+                    liabilities=[dict(route='bitget', coin='USDT', liability='5')])
+        orig_event = self.store.event
+
+        def boom(kind, value=None, cid=None):
+            if kind == 'ALERT':
+                raise RuntimeError('injected_alert_event_failure')
+            return orig_event(kind, value, cid)
+
+        with patch.object(self.store, 'event', side_effect=boom):
+            with self.assertRaisesRegex(RuntimeError, 'injected_alert_event_failure'):
+                self.engine.limits.check_equity(snap, persist_unchanged=False)
+        self.assertIn('account_liability', self.store.meta('stop_locks', {}))
+        self.assertFalse(self.engine.stops.dirty)
+        # 独立 HardLimits(alert=None)：验证 breached 下游抛错不回滚 HALTING，且 COMMIT 失败时恢复 stops.dirty。
+        from tools.crossex_exec.limits import HardLimits
+        standalone = HardLimits(self.store, lambda: snap, {'CROSSEX_RISK_SCOPE': 'dedicated_account'}, clock=lambda: self.now)
+        self.store.set_meta('external_contracts', {})
+        self.store.set_meta('state', 'RUN')
+        self.store.set_meta('stop_locks', {})
+        standalone.stops.reasons.clear()
+        standalone.stops.dirty = False
+        breached = dict(snap, snapshot_version=100, liabilities=[], equity_by_venue=dict(crossex='700', bitget='1000'))
+        orig_event2 = self.store.event
+
+        def boom_halt(kind, value=None, cid=None):
+            if kind == 'EQUITY_HALT':
+                raise RuntimeError('injected_halt_event_failure')
+            return orig_event2(kind, value, cid)
+
+        with patch.object(self.store, 'event', side_effect=boom_halt):
+            with self.assertRaisesRegex(RuntimeError, 'injected_halt_event_failure'):
+                standalone.check_equity(breached, persist_unchanged=False)
+        self.assertEqual(self.store.meta('state'), 'HALTING')
+        self.assertEqual(self.store.meta('halt_reason'), 'account_equity_drop')
+        # 模拟事务 COMMIT 失败：即使 standalone.stops 初始 bool() 为 False，也必须将 dirty 恢复为 True。
+        standalone.stops.reasons.clear()
+        standalone.stops.dirty = False
+        self.assertFalse(bool(standalone.stops))
+        self.assertIs(standalone._stops_owner(), standalone.stops)
+        from contextlib import contextmanager
+
+        @contextmanager
+        def failing_commit():
+            yield
+            raise OSError('injected_commit_failure')
+
+        with patch.object(self.store, 'transaction', side_effect=failing_commit):
+            with self.assertRaisesRegex(OSError, 'injected_commit_failure'):
+                standalone.check_equity(breached, persist_unchanged=False)
+        self.assertTrue(standalone.stops.dirty)

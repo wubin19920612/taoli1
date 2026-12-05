@@ -1991,8 +1991,11 @@ class Engine:
     def check_new_risk(self,values):
         # A tighter NEW version can deny entry without liquidating older positions.
         snapshot=self.account_cache.read()
-        with self._risk_journal(self.phase3_mode >= 2):
-            breached = self.limits.check_equity(snapshot)
+        if self.phase3_mode >= 2:
+            breached = self.limits.check_equity(snapshot, persist_unchanged=False)
+        else:
+            with self._risk_journal(False):
+                breached = self.limits.check_equity(snapshot)
         if breached:
             self.flatten_all('account_equity_drop')
             raise ValueError('account_equity_halt')

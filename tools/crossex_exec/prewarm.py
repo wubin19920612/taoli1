@@ -18,6 +18,14 @@ FUNDING_URLS = {
 INFO_URL = 'https://fapi.binance.com/fapi/v1/fundingInfo'
 
 
+def _oi_timestamp(parsed, at):
+    stamp = min(float(at), float(parsed['at']))
+    mark_at = (parsed.get('evidence') or {}).get('mark_at')
+    if mark_at is not None:
+        stamp = min(stamp, float(mark_at))
+    return stamp
+
+
 class PublicBudget:
     def __init__(self):
         self.lock = threading.Lock()
@@ -52,7 +60,7 @@ class Prewarmer:
             self.groups[inst.market.exchange][inst.market.raw_symbol] = inst
         self.budget = budget or PublicBudget()
         self.lock = threading.Lock()
-        self.current, self.history, self.oi, self.marks = {}, {}, {}, {}
+        self.current, self.history, self.oi, self.oi_at, self.marks = {}, {}, {}, {}, {}
         self.funding_versions = defaultdict(int)
         self.hot = {}
         self.due, self.errors = {}, {}
@@ -94,7 +102,8 @@ class Prewarmer:
             current_keys = set(self.current)
             history_keys = {k for k, h in self.history.items()
                             if k in self.current and h[0] <= now < min(h[1], self.current[k]['next'] - 5)}
-            oi_keys = set(self.oi)
+            oi_keys = {k for k in self.oi
+                       if k not in self.oi_at or 0 <= now - self.oi_at[k] < 240}
         for ex, members in self.groups.items():
             if ex == 'binance':
                 yield (ex, 'info', ''), -1
@@ -109,7 +118,8 @@ class Prewarmer:
                     hist_rank = (1 if is_hot else 2) if key not in history_keys else (3 if is_hot else 4)
                     yield (ex, 'history', raw), hist_rank
                 if ex in ('binance', 'bitget'):
-                    oi_rank = (2 if is_hot else 3) if key not in oi_keys else (3 if is_hot else 4)
+                    # 热点币缺失或临期 OI 提升至 rank=1，避免排在百余冷门币种历史资金费后面导致 oi_missing。
+                    oi_rank = (1 if is_hot else 3) if key not in oi_keys else (3 if is_hot else 4)
                     yield (ex, 'oi', raw), oi_rank
 
     def _fetch(self, job):
@@ -142,13 +152,15 @@ class Prewarmer:
             return max(5, ttl)
         if symbol:
             raw = [data, self.marks.get(symbol)] if ex == 'binance' else [data]
-            _parse_instrument_oi(inst, raw, None, at)
+            parsed = _parse_instrument_oi(inst, raw, None, at)
+            oi_stamp = _oi_timestamp(parsed, at)
             with self.lock:
                 self.oi[inst.market.key] = raw
+                self.oi_at[inst.market.key] = oi_stamp
             return 90
         field = {'gate': 'contract' if kind == 'oi' else 'name', 'okx':'instId'}.get(ex, 'symbol')
         info = self.market._cached_binance_funding_info(at) if ex == 'binance' else None
-        current, interests, marks = {}, {}, {}
+        current, interests, interest_stamps, marks = {}, {}, {}, {}
         for raw, row in split_public_batch(ex, data, field, members):
             inst = members[raw]
             key = inst.market.key
@@ -162,8 +174,9 @@ class Prewarmer:
             if kind == 'oi' or ex == 'bybit':
                 payload = [([row], at)] if ex == 'gate' else [(row, at)] if ex == 'bybit' else [row]
                 try:
-                    _parse_instrument_oi(inst, payload, None, at)
+                    parsed = _parse_instrument_oi(inst, payload, None, at)
                     interests[key] = payload
+                    interest_stamps[key] = _oi_timestamp(parsed, at)
                 except OI_DATA_ERRORS:
                     pass
         with self.lock:
@@ -174,8 +187,11 @@ class Prewarmer:
                     self.current.pop(key, None)
                 if kind == 'oi' or ex == 'bybit':
                     self.oi.pop(key, None)
+                    self.oi_at.pop(key, None)
             self.current.update(current)
             self.oi.update(interests)
+            if kind == 'oi' or ex == 'bybit':
+                self.oi_at.update(interest_stamps)
             if ex == 'binance':
                 self.marks = marks
         return 30 if kind == 'funding' else 90

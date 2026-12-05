@@ -1860,3 +1860,145 @@ class BookTests(unittest.TestCase):
         with _server(handler) as url:
             with self.assertRaises(ssl.SSLCertVerificationError):
                 wire.connect(url.replace("ws://", "wss://"))
+
+
+    def test_tls_receive_drains_multiple_records_in_one_service_and_coalesces(self):
+        inst_a, inst_b = instrument("binance"), instrument("okx")
+        engine = ws.WsBooks([inst_a, inst_b])
+        feed_a, feed_b = feed_for(engine, inst_a), feed_for(engine, inst_b)
+        now = time.time()
+        stamp = int(now * 1000)
+        for feed, inst in ((feed_a, inst_a), (feed_b, inst_b)):
+            deliver(feed, ack(feed, feed.wire.commands()[0]))
+            deliver(feed, snapshot(inst, stamp, [["100", "2"]], [["100.1", "2"]], u=10), at=now)
+        with tempfile.TemporaryDirectory() as directory:
+            server_ctx, client_ctx = _tls(Path(directory))
+            raw_s, raw_c = socket.socketpair()
+            server_sock = [None]
+
+            def handshake_server():
+                server_sock[0] = server_ctx.wrap_socket(raw_s, server_side=True)
+
+            t = threading.Thread(target=handshake_server)
+            t.start()
+            client_tls = client_ctx.wrap_socket(raw_c, server_hostname="127.0.0.1")
+            t.join(5)
+            srv = server_sock[0]
+            try:
+                client_tls.setblocking(False)
+                feed_a.wire = wire.Wire(client_tls)
+                # 连续发送 10 条独立 TLS 记录（每条 1 帧行情），验证单次 service 完整排空并合并候选更新。
+                for step in range(1, 11):
+                    bid = f"{100 + step * 0.1:.1f}"
+                    ask = f"{100.1 + step * 0.1:.1f}"
+                    payload = json.dumps(snapshot(inst_a, stamp + step, [[bid, "2"]], [[ask, "2"]], u=10 + step)).encode()
+                    srv.sendall(_frame(1, payload))
+                time.sleep(0.05)
+                with patch.object(engine, "_update_candidates", wraps=engine._update_candidates) as upd:
+                    feed_a.service(selectors.EVENT_READ)
+                    self.assertEqual(upd.call_count, 1)
+                books, _ = engine.read_books([inst_a], time.time())
+                self.assertEqual(books[0].bids[0][0], "101.0")
+            finally:
+                client_tls.close()
+                if srv is not None:
+                    srv.close()
+
+
+    def test_deep_delta_over_50_trims_without_changing_top_identity(self):
+        gate_inst, okx_inst = instrument("gate"), instrument("okx")
+        engine = ws.WsBooks([gate_inst, okx_inst])
+        gf, of = feed_for(engine, gate_inst), feed_for(engine, okx_inst)
+        now = time.time()
+        stamp = int(now * 1000)
+        deliver(gf, ack(gf, gf.wire.commands()[0]))
+        deliver(of, ack(of, of.wire.commands()[0]))
+        bids50 = [[f"{100 - i * 0.1:.1f}", "10"] for i in range(50)]
+        asks50 = [[f"{100.1 + i * 0.1:.1f}", "10"] for i in range(50)]
+        deliver(gf, {"channel": "futures.obu", "result": {
+            "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": stamp, "u": 1, "full": True, "b": bids50, "a": asks50}}, at=now)
+        deliver(of, snapshot(okx_inst, stamp, [["100.5", "10"]], [["100.6", "10"]], u=1), at=now)
+        state = gf.states[gate_inst.market.raw_symbol]
+        before_view = state.view
+        # 增加第 51/52 档深层价位并删除一个深层零量档位，不触碰前 5 档。
+        deliver(gf, {"channel": "futures.obu", "result": {
+            "s": f"ob.{gate_inst.market.raw_symbol}.50", "t": stamp + 10, "U": 2, "u": 2,
+            "b": [["94.0", "5"], ["93.9", "5"], ["95.5", "0"]],
+            "a": [["106.0", "5"], ["106.1", "5"], ["104.5", "0"]]}}, at=now + 0.01)
+        self.assertEqual(len(state.bids), 50)
+        self.assertEqual(len(state.asks), 50)
+        self.assertNotIn(Decimal("93.9"), state.bids)
+        self.assertNotIn(Decimal("106.1"), state.asks)
+        self.assertIs(state.view.bids, before_view.bids)
+        self.assertIs(state.view.asks, before_view.asks)
+
+
+    def test_candidate_bus_update_fresh_books_no_id_aliasing(self):
+        members = [instrument(ex, tick="0.1") for ex in ("binance", "okx", "bybit")]
+        prices = {
+            members[0].market.key: (Decimal("100.0"), Decimal("100.1")),
+            members[1].market.key: (Decimal("110.0"), Decimal("110.1")),
+            members[2].market.key: (Decimal("90.0"), Decimal("90.1")),
+        }
+        now = time.time()
+        bus = CandidateBus(enter_bps=10, exit_bps=0)
+        bus.compile(members)
+
+        def fresh_reader(legs, _now, *, max_skew_ms):
+            books = []
+            for inst in legs:
+                b, a = prices[inst.market.key]
+                books.append(ws.Book(((b, Decimal("5")),), ((a, Decimal("5")),), now, now))
+            epochs = tuple((i.market.key, 1, 1) for i in legs)
+            return books, ws.BookToken(epochs, (now, now), (1, 1))
+
+        bus.update(members[0].market.key, now, fresh_reader, now)
+        got = {}
+        while True:
+            item = bus.pop()
+            if item is None:
+                break
+            got[(item.buy_key, item.sell_key)] = item.bounds
+        # binance(100.1) -> okx(110.0): taker ~ +9.89%, bybit(90.1) -> binance(100.0): taker ~ +10.99%
+        self.assertIn((members[0].market.key, members[1].market.key), got)
+        self.assertIn((members[2].market.key, members[0].market.key), got)
+        self.assertNotIn((members[1].market.key, members[0].market.key), got)
+        self.assertNotIn((members[0].market.key, members[2].market.key), got)
+        self.assertAlmostEqual(got[(members[0].market.key, members[1].market.key)][0], 110.0 / 100.1 - 1, places=9)
+        self.assertAlmostEqual(got[(members[2].market.key, members[0].market.key)][0], 100.0 / 90.1 - 1, places=9)
+        with self.assertRaisesRegex(ValueError, "token_factory_required"):
+            bus.update(members[0].market.key, now, fresh_reader, now, fast_snap={})
+
+
+    def test_tls_receive_preserves_eof_after_draining_frame(self):
+        with tempfile.TemporaryDirectory() as directory:
+            server_ctx, client_ctx = _tls(Path(directory))
+            raw_s, raw_c = socket.socketpair()
+            server_sock = [None]
+
+            def handshake_server():
+                server_sock[0] = server_ctx.wrap_socket(raw_s, server_side=True)
+
+            t = threading.Thread(target=handshake_server)
+            t.start()
+            client_tls = client_ctx.wrap_socket(raw_c, server_hostname="127.0.0.1")
+            t.join(5)
+            srv = server_sock[0]
+            try:
+                client_tls.setblocking(False)
+                conn = wire.Wire(client_tls)
+                srv.sendall(_frame(1, b'{"ping":1}'))
+                # 仅关闭写半部触发 TLS/TCP EOF，不延迟等待心跳超时。
+                srv.shutdown(socket.SHUT_WR)
+                time.sleep(0.05)
+                conn.receive()
+                frame = conn.next_frame()
+                self.assertIsNotNone(frame)
+                self.assertEqual(frame.data, '{"ping":1}')
+                self.assertTrue(conn.buffered_read_ready())
+                with self.assertRaisesRegex(EOFError, "read_eof"):
+                    conn.receive()
+            finally:
+                client_tls.close()
+                if srv is not None:
+                    srv.close()
