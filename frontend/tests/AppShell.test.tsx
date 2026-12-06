@@ -7,7 +7,7 @@ vi.mock("../src/pages/DashboardPage", () => ({
 }));
 vi.mock("../src/pages/GateTwapPage", () => ({ GateTwapPage: () => <div>Gate TWAP</div> }));
 vi.mock("../src/pages/LiveExecPage", () => ({ LiveExecPage: () => <div>实盘页面测试</div> }));
-vi.mock("../src/pages/OptionsPutPage", () => ({ OptionsPutPage: () => <div>期权卖 Put 测试</div> }));
+vi.mock("../src/pages/OptionsPutPage", () => ({ OptionsPutPage: () => <div>期权雷达测试</div> }));
 
 import { AppShell } from "../src/components/AppShell";
 
@@ -109,9 +109,9 @@ describe("AppShell", () => {
     localStorage.setItem(navigationOrderStorageKey, JSON.stringify(defaultNavigationOrder.filter(key => key !== "options-put")));
     render(<AppShell />);
     const labels = visibleMenuLabels();
-    expect(labels[labels.indexOf("资金费率套利") + 1]).toBe("期权卖 Put");
-    await userEvent.click(screen.getByRole("menuitem", { name: /期权卖 Put/ }));
-    expect(await screen.findByText("期权卖 Put 测试")).toBeTruthy();
+    expect(labels[labels.indexOf("资金费率套利") + 1]).toBe("期权雷达");
+    await userEvent.click(screen.getByRole("menuitem", { name: /期权雷达/ }));
+    expect(await screen.findByText("期权雷达测试")).toBeTruthy();
     expect(new URLSearchParams(window.location.search).get("page")).toBe("options-put");
   });
 
@@ -196,7 +196,7 @@ describe("AppShell", () => {
     await userEvent.click(screen.getByRole("button", { name: "保存菜单顺序" }));
 
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
-    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "资金费率套利", "期权卖 Put", "标的查询"]);
+    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "资金费率套利", "期权雷达", "标的查询"]);
     expect(visibleMenuLabels().slice(-2)).toEqual(["账户连接", "参数与告警"]);
     expect(visibleMenuLabels()).not.toContain("告警历史");
   });

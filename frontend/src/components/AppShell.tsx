@@ -126,7 +126,7 @@ const standaloneFloatingWatchParam = "floating_watch";
 const defaultNavigationItems: NavigationItem[] = [
   { key: "dashboard", icon: <DashboardOutlined />, label: "实时机会" },
   { key: "funding", icon: <FundProjectionScreenOutlined />, label: "资金费率套利" },
-  { key: "options-put", icon: <LineChartOutlined />, label: "期权卖 Put" },
+  { key: "options-put", icon: <LineChartOutlined />, label: "期权雷达" },
   { key: "instrument", icon: <SearchOutlined />, label: "标的查询" },
   { key: "pair-monitor", icon: <StockOutlined />, label: "价差查询" },
   { key: "premium-index", icon: <LineChartOutlined />, label: "溢价指数" },

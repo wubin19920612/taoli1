@@ -4,7 +4,8 @@
 }
 
 .options-put-workbench > .ant-card-body,
-.options-put-pane {
+.options-put-pane,
+.options-radar-regime-card > .ant-card-body {
   display: grid;
   gap: 12px;
   min-width: 0;
@@ -15,7 +16,8 @@
 .options-put-decision-controls,
 .options-put-market-status,
 .options-put-core-filters,
-.options-put-recommendation-contract {
+.options-put-recommendation-contract,
+.options-radar-regime-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -23,7 +25,8 @@
 }
 
 .options-put-heading,
-.options-put-recommendation-contract {
+.options-put-recommendation-contract,
+.options-radar-regime-head {
   justify-content: space-between;
 }
 
@@ -89,7 +92,8 @@
 
 .options-put-term .ant-tag,
 .options-put-recommendations .ant-tag,
-.options-put-contract-row .ant-tag {
+.options-put-contract-row .ant-tag,
+.options-radar-regime-card .ant-tag {
   margin-inline-end: 0;
 }
 
@@ -123,10 +127,187 @@
   font-variant-numeric: tabular-nums;
 }
 
-.options-put-page .options-put-signal {
+:is(.options-put-page, .options-radar-depth-drawer) .options-put-signal {
   color: var(--options-put-text);
   background: color-mix(in srgb, var(--options-put-primary) 12%, var(--options-put-surface));
-  border-color: color-mix(in srgb, var(--options-put-primary) 23%, var(--options-put-border));
+  border-color: color-mix(in srgb, var(--options-put-primary) 26%, var(--options-put-border));
+}
+
+.options-radar-regime-section {
+  min-width: 0;
+}
+
+.options-radar-regime-headline-group {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.options-radar-regime-headline {
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.options-radar-regime-time {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.options-put-page .options-radar-status-tag {
+  font-weight: 600;
+}
+
+.options-put-page .options-radar-tag-sell-strong {
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-success) 18%, var(--options-put-surface));
+  border-color: color-mix(in srgb, var(--options-put-success) 38%, var(--options-put-border));
+}
+
+.options-put-page .options-radar-tag-sell {
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-success) 10%, var(--options-put-surface));
+  border-color: color-mix(in srgb, var(--options-put-success) 26%, var(--options-put-border));
+}
+
+.options-put-page .options-radar-tag-buy {
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-info) 14%, var(--options-put-surface));
+  border-color: color-mix(in srgb, var(--options-put-info) 32%, var(--options-put-border));
+}
+
+.options-put-page .options-radar-tag-neutral {
+  color: var(--options-put-text);
+  background: var(--options-put-bg-subtle);
+  border-color: var(--options-put-border);
+}
+
+.options-put-page .options-radar-tag-warning {
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-warning) 16%, var(--options-put-surface));
+  border-color: color-mix(in srgb, var(--options-put-warning) 36%, var(--options-put-border));
+}
+
+.options-put-page .options-radar-tag-alert {
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-error) 16%, var(--options-put-surface));
+  border-color: color-mix(in srgb, var(--options-put-error) 38%, var(--options-put-border));
+}
+
+.options-radar-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.options-radar-kpi {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--options-put-bg-subtle) 55%, var(--options-put-surface));
+  border: 1px solid var(--options-put-border);
+  border-radius: 6px;
+}
+
+.options-radar-kpi-label {
+  color: var(--options-put-secondary);
+  font-size: 12px;
+}
+
+.options-radar-kpi-value {
+  color: var(--options-put-text);
+  font-size: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-radar-kpi-sub {
+  color: var(--options-put-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.options-radar-rv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 8px;
+}
+
+.options-radar-rv-grid > div {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--options-put-border);
+  border-radius: 6px;
+  background: var(--options-put-surface);
+}
+
+.options-radar-rv-grid span {
+  color: var(--options-put-secondary);
+  font-size: 12px;
+}
+
+.options-radar-rv-grid strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.options-radar-subtable {
+  margin-top: 8px;
+}
+
+.options-radar-disclaimer {
+  font-size: 12px;
+}
+
+.options-radar-primary-tabs > .ant-tabs-nav {
+  margin-bottom: 12px;
+}
+
+.options-radar-symbol-cell,
+.options-radar-cell-stack,
+.options-radar-spread-legs {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.options-radar-align-end {
+  justify-items: end;
+}
+
+.options-radar-subtext {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-radar-note-clamp {
+  display: block;
+  max-width: 240px;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.options-radar-tooltip-trigger.ant-btn-text,
+.options-radar-note-button.ant-btn-text {
+  height: auto;
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-radar-note-button.ant-btn-text {
+  max-width: 248px;
+  color: var(--options-put-secondary);
+  text-align: start;
+}
+
+.options-radar-tooltip-trigger:focus-visible,
+.options-radar-note-button:focus-visible {
+  outline: 2px solid var(--options-put-primary);
+  outline-offset: 1px;
 }
 
 .options-put-views .ant-tabs-nav {
@@ -231,7 +412,7 @@
 
 .options-put-books {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 12px;
 }
 
@@ -245,6 +426,15 @@
   caption-side: top;
   text-align: start;
   font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.options-radar-book-tag {
+  margin-inline-start: 6px;
+}
+
+.options-radar-book-active caption {
+  color: var(--options-put-primary);
 }
 
 .options-put-book :is(th, td) {

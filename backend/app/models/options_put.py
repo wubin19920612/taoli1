@@ -66,6 +66,10 @@ class Instrument:
     max_qty: Decimal
     step_size: Decimal
     tick_size: Decimal
+    settlement_type: Literal["linear", "inverse"] = "linear"
+    settle_currency: str = "USDT"
+    quote_currency: str = "USDT"
+    native_tick_size: Decimal | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -87,6 +91,10 @@ class Quote:
     trade_count: int | None = None
     open_interest: float | None = None
     open_interest_usd: float | None = None
+    native_bid: Decimal | None = None
+    native_ask: Decimal | None = None
+    native_mark: Decimal | None = None
+    forward_price: Decimal | None = None
 
 
 @dataclass(slots=True, frozen=True)
