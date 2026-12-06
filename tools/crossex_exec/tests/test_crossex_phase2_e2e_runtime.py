@@ -378,13 +378,23 @@ class TestWP25bEndToEndRuntime(unittest.TestCase):
             bus_guard.set_allowed_edges(frozenset({(bn.market.key, blocked_okx.market.key)}))
             self.assertFalse(bus_guard.allows(bn, blocked_okx))
 
-            # 5c. V1 prune_baseline_states 绝不擦除 V2 blocked=True 结构性价差锁存
+            # 5c. V1 Baseline.record 周期清理会删除范围外 V1 键，但绝不擦除 V2 blocked=True 结构性价差锁存
+            self.assertTrue(v2_key.startswith("v2|ETH|"))
+            v1_eth_key = "ETH|binance|bybit"
+            self.store.save_baseline_state({
+                "key": v1_eth_key, "baseline_bps": "5", "mad_bps": "1", "count": 600,
+                "first_at": self.now - 22000, "latest_at": self.now,
+                "ready": True, "blocked": False, "checked_at": self.now, "at": self.now,
+            })
             self.store.save_baseline_state({
                 "key": v2_key, "baseline_bps": "80", "mad_bps": "5", "count": 600,
                 "first_at": self.now - 22000, "latest_at": self.now,
                 "ready": True, "blocked": True, "checked_at": self.now, "at": self.now,
             })
-            self.store.prune_baseline_states(bases=set())
+            engine.baseline.record({"binance": {"BTC": "60000"}, "bybit": {"BTC": "60000"}}, ("BTC",))
+            self.assertEqual(self.store.baseline_state(v1_eth_key), {})
+            self.assertTrue(self.store.baseline_state(v2_key)["blocked"])
+            self.store.prune_baseline_states(bases=set(), include_v2=False)
             self.assertTrue(self.store.baseline_state(v2_key)["blocked"])
 
             # 6. 关闭 hl_data_enabled / lighter_data_enabled 后，既有活跃持仓腿仍被 pin 且保留 Lighter market_id 路由

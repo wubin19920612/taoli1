@@ -222,7 +222,7 @@ class PublicStore:
                 'ON CONFLICT(key) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in fields)+
                 ' WHERE '+' OR '.join('baseline_state.'+k+' IS NOT excluded.'+k for k in fields),rows)
 
-    def prune_baseline_states(self, bases, active=lambda: True):
+    def prune_baseline_states(self, bases, active=lambda: True, *, include_v2=True):
         bases = set(bases)
         after = ''
         while True:
@@ -233,8 +233,11 @@ class PublicStore:
                     'SELECT key FROM baseline_state WHERE key>? ORDER BY key LIMIT 512', (after,))]
             if not keys:
                 return
-            # V1 周期清理仅作用于 V1 键，绝不擦除 V2 有向基线及 600s 结构性价差锁存。
-            stale = [(key,) for key in keys if not key.startswith('v2|') and baseline_key_base(key) not in bases]
+            # V1 周期清理传 include_v2=False，绝不擦除 V2 有向基线及 600s 结构性价差锁存；显式调用默认维持全量清理语义。
+            stale = [
+                (key,) for key in keys
+                if (include_v2 or not key.startswith('v2|')) and baseline_key_base(key) not in bases
+            ]
             if stale:
                 with active_transaction(self, active) as accepted:
                     if not accepted:

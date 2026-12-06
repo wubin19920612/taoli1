@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
 import ctypes
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
+import inspect
 import re
 from statistics import median
 import threading
@@ -485,12 +486,15 @@ class Baseline:
         with self.store.baseline_reader() if versioned else nullcontext(None) as reader:
             self._record_states(bases, now, active, reader, quotes_valid if initially_valid else None)
         if versioned:
-            self.store.prune_baseline_states(bases, active)
+            self.store.prune_baseline_states(bases, active, include_v2=False)
         else:
             with self.store.lock:
                 if not active():
                     return
-                self.store.prune_baseline_states(bases)
+                if 'include_v2' in inspect.signature(self.store.prune_baseline_states).parameters:
+                    self.store.prune_baseline_states(bases, include_v2=False)
+                else:
+                    self.store.prune_baseline_states(bases)
         with active_transaction(self.store, active) as accepted:
             if not accepted:
                 return
