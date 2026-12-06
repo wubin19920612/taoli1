@@ -76,6 +76,10 @@ def oi_urls(market):
     return []  # No verified public Aster OI route or unit; do not guess one.
 
 
+def is_oi_routed(market):
+    return bool(oi_urls(market)) or market.exchange in ('hyperliquid', 'lighter')
+
+
 def bybit_ticker_oi_url(market):
     return 'https://api.bybit.com/v5/market/tickers?'+urlencode(dict(category='linear', symbol=market.raw_symbol))
 

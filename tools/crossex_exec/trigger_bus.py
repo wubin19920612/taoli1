@@ -46,13 +46,21 @@ class _Crossing:
     bounds: tuple
 
 
-def _compatible(buy, sell):
-    # 默认仅接受明确的加密资产身份。人工分类/股票的底层市场由调用方提供配对判定。
-    return (buy.market.exchange != sell.market.exchange and buy.base == sell.base
-            and buy.spec.quote == sell.spec.quote and buy.category == sell.category == "crypto"
+def _hard_edge_invariants(buy, sell):
+    """任何白名单都不可豁免的硬边界：异腿异所、同币种、受支持报价、未禁交易、无显式映射冲突。"""
+    if buy.mapping_id is not None and sell.mapping_id is not None and buy.mapping_id != sell.mapping_id:
+        return False
+    return (buy is not sell and buy.market.key != sell.market.key
+            and buy.market.exchange != sell.market.exchange and buy.base == sell.base
+            and {buy.spec.quote, sell.spec.quote} <= {"USDT", "USDC"}
             and not (buy.trading_blocked or sell.trading_blocked)
             and (buy.spec.base == sell.spec.base or
                  (buy.mapping_id is not None and buy.mapping_id == sell.mapping_id)))
+
+
+def _compatible(buy, sell):
+    # 默认仅接受明确的加密资产身份。人工分类/股票的底层市场由调用方提供配对判定。
+    return _hard_edge_invariants(buy, sell) and buy.category == sell.category == "crypto"
 
 
 def _upper(numerator, denominator):
@@ -184,9 +192,37 @@ class CandidateBus:
         with self._lock:
             return self._allowed_edges, self._allowed_edges_version
 
+    def allows(self, buy, sell):
+        """统一边准入判定：始终强制硬边界不变量，白名单存在时再校验边集合。"""
+        if not _hard_edge_invariants(buy, sell):
+            return False
+        with self._lock:
+            allowed = self._allowed_edges
+        if allowed is not None:
+            return (buy.market.key, sell.market.key) in allowed
+        return bool(self.compatible(buy, sell))
+
     def set_allowed_edges(self, edges):
-        """原子更新带版本的允许边集合；传 None 恢复使用 compatible 回调。"""
-        normalized = None if edges is None else frozenset(edges)
+        """原子更新带版本的允许边集合；非法更新 fail-closed 切为空白名单防旧边残留，传 None 恢复 compatible 回调。"""
+        if edges is None:
+            normalized = None
+        else:
+            items = []
+            try:
+                for entry in edges:
+                    if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+                        raise ValueError("invalid_allowed_edges")
+                    a, b = entry
+                    if not isinstance(a, str) or not isinstance(b, str):
+                        raise ValueError("invalid_allowed_edges")
+                    if a != b and a.split("|", 1)[0] != b.split("|", 1)[0]:
+                        items.append((a, b))
+            except Exception:
+                with self._lock:
+                    self._allowed_edges = frozenset()
+                    self._allowed_edges_version += 1
+                raise ValueError("invalid_allowed_edges") from None
+            normalized = frozenset(items)
         with self._lock:
             if normalized == self._allowed_edges:
                 return self._allowed_edges_version, False
@@ -210,9 +246,9 @@ class CandidateBus:
                     if buy is not sell:
                         bk, sk = buy.market.key, sell.market.key
                         if allowed_edges is not None:
-                            ok = (bk, sk) in allowed_edges
+                            ok = _hard_edge_invariants(buy, sell) and (bk, sk) in allowed_edges
                         else:
-                            ok = self.compatible(buy, sell)
+                            ok = _hard_edge_invariants(buy, sell) and bool(self.compatible(buy, sell))
                         if ok:
                             edge = ((bk, sk), (buy, sell), ticks[bk], ticks[sk])
                             pairs.add((bk, sk))

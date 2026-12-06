@@ -39,7 +39,11 @@ def _quote_volume(quotes, key):
 
 
 def _quote_mid(quotes, key):
-    return _safe_float((quotes.get(key) or {}).get("mid"))
+    row = quotes.get(key) or {}
+    # 严禁采用 Lighter 失真的 last_trade_price 虚高价差来挤占 HL / Aster 的 WS 槽位。
+    if row.get("price_basis") == "last_trade_price" or (isinstance(key, str) and key.startswith("lighter|")):
+        return 0.0
+    return _safe_float(row.get("mid"))
 
 
 def _max_spread_bps(quotes, legs_a, legs_b=None):

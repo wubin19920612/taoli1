@@ -7,7 +7,7 @@ import json
 import math
 from tools.fill_sim.core import Market, dec
 from .baseline import (BATCH_URLS, active_transaction, baseline_key_base,
-                       pair_key, validate_baseline_key)
+                       pair_key, supported_base, validate_baseline_key)
 
 PUBLIC_KEYS = frozenset(('baseline_status', 'baseline_quotes', 'market_tickers'))
 STATE_COLUMNS = ('key', 'baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
@@ -20,9 +20,17 @@ def state_row(row):
     return result
 
 
+USDC_DEX_EXCHANGES = frozenset(('hyperliquid', 'lighter'))
+
+
+def quote_for_exchange(exchange):
+    return 'USDC' if exchange in USDC_DEX_EXCHANGES else 'USDT'
+
+
 def ticker_row(row):
+    exchange = row[0].split('|', 1)[0] if isinstance(row[0], str) else ''
     return dict(market_key=row[0], mid=row[1], volume=row[2], at=row[3], received_at=row[4],
-                volume_basis=row[5], quote='USDT')
+                volume_basis=row[5], quote=quote_for_exchange(exchange))
 
 
 def public_read(conn, key, default=None, budget=None):
@@ -122,7 +130,11 @@ class PublicStore:
             rows = []
             for identity,q in value.items():
                 ex,kind,raw = identity.split('|')
-                Market.from_payload(dict(exchange=ex,market_type=kind,raw_symbol=raw))
+                if ex in USDC_DEX_EXCHANGES:
+                    if kind != 'future' or ':' in raw or not supported_base(raw):
+                        raise ValueError('unsupported_market')
+                else:
+                    Market.from_payload(dict(exchange=ex,market_type=kind,raw_symbol=raw))
                 mid,volume = dec(q['mid']),dec(q['volume'])
                 if kind != 'future' or mid <= 0 or volume < 0:
                     raise ValueError('invalid_public_ticker')
@@ -221,7 +233,8 @@ class PublicStore:
                     'SELECT key FROM baseline_state WHERE key>? ORDER BY key LIMIT 512', (after,))]
             if not keys:
                 return
-            stale = [(key,) for key in keys if baseline_key_base(key) not in bases]
+            # V1 周期清理仅作用于 V1 键，绝不擦除 V2 有向基线及 600s 结构性价差锁存。
+            stale = [(key,) for key in keys if not key.startswith('v2|') and baseline_key_base(key) not in bases]
             if stale:
                 with active_transaction(self, active) as accepted:
                     if not accepted:

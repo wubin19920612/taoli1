@@ -227,6 +227,8 @@ def lighter_open_interest_record(details_payload, inst, now) -> dict:
     except ArithmeticError:
         raise ValueError("lighter_oi_invalid") from None
     return {
+        "market_key": inst.market.key,
+        "symbol": inst.market.raw_symbol,
         "oi_usd": str(oi_usd),
         "oi_base": str(oi_base),
         "last_trade_price": str(last_px),

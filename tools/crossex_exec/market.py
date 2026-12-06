@@ -1,24 +1,131 @@
 """Public market data via fill-sim's bounded transport, parsers and send scheduler."""
+from collections import deque
+from copy import deepcopy
+from email.utils import parsedate_to_datetime
+import http.client
+import json
+import math
 import time
 import threading
-from copy import deepcopy
-from urllib.parse import urlencode
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlsplit
 from tools.fill_sim.core import Market, dec
 from tools.fill_sim.exchanges import endpoint, parse_spec, parse_book, exact, check_response
 from tools.fill_sim.funding import funding_urls, parse_funding
-from tools.fill_sim.network import PublicClient, Limiter
+from tools.fill_sim.network import (DNS_RESOLVER, DeadlineSocket, Limiter, PublicClient,
+                                    connect_addresses, remaining_timeout)
 from tools.fill_sim.scheduler import RequestQueue, DaemonPool
 from .policy import mapped_instrument
 from .baseline import BATCH_URLS, FRESH_SECONDS, parse_tickers, supported_base
 from .liquidity import VOLUME_URLS, parse_batch
 from .universe import Universe, category, alias, PRE_IPO_BASES, COMMODITY_BASES
-from .open_interest import OIStaleError, bybit_ticker_oi_url, oi_urls, parse_oi, record_oi_failure
+from .open_interest import (OIStaleError, _require_fresh, bybit_ticker_oi_url, is_oi_routed,
+                            oi_urls, parse_oi, record_oi_failure)
 from .external_fx import NATIVE_USD, spot_urls, parse_spot_quote, quote_band
+from .hl_public import (HL_INFO_URL, hl_catalog_instruments, hl_current_funding_snapshot,
+                        hl_funding_history_payload, hl_l2_book_payload, hl_meta_and_ctxs_payload,
+                        hl_open_interest_record, hl_ticker_quotes, parse_hl_funding_history,
+                        parse_hl_l2_book, parse_hl_meta_and_ctxs)
+from .lighter_public import (LIGHTER_FUNDING_RATES_URL, LIGHTER_FUNDINGS_HISTORY_URL,
+                             LIGHTER_ORDER_BOOK_DETAILS_URL, LighterWafCircuitBreaker,
+                             forbid_lighter_rest_book_for_open, lighter_catalog_instruments,
+                             lighter_open_interest_record, lighter_ticker_quotes,
+                             parse_lighter_current_funding, parse_lighter_funding_history)
 
 OPENING_OI_TIMEOUT = 3
 LIVE_FUNDING_TTL = 60
 REST_FUNDING_TTL = 180
 OI_DATA_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError)
+DEX_EXCHANGES = frozenset(('hyperliquid', 'lighter'))
+_DEX_MAX_BODY = 8 * 1024 * 1024
+
+
+def lighter_funding_history_url(market_id: int, now: float) -> str:
+    """构造已实盘验证的 Lighter 48h 1h 资金费历史查询 URL。"""
+    if type(market_id) is not int or market_id < 0:
+        raise ValueError('lighter_market_id_invalid')
+    now_f = float(now)
+    if not math.isfinite(now_f) or now_f <= 48 * 3600:
+        raise ValueError('lighter_time_invalid')
+    end_ts = int(now_f)
+    start_ts = end_ts - 48 * 3600
+    return f"{LIGHTER_FUNDINGS_HISTORY_URL}?" + urlencode(
+        dict(market_id=market_id, resolution='1h', start_timestamp=start_ts, end_timestamp=end_ts, count_back=48)
+    )
+
+
+def _parse_retry_after_seconds(headers, now: float):
+    if headers is None:
+        return None
+    raw = headers.get('Retry-After') if hasattr(headers, 'get') else None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        return secs if math.isfinite(secs) and secs > 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        secs = dt.timestamp() - float(now)
+        return secs if math.isfinite(secs) and secs > 0 else None
+    except Exception:
+        return None
+
+
+def _dex_http_json(method: str, url: str, *, payload=None, timeout: float = 10.0):
+    """独立有界 DEX 公有 HTTPS 请求（复用只读 fill_sim DNS/DeadlineSocket，全阶段严守绝对 deadline）。"""
+    parsed = urlsplit(url)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('dex_url_invalid')
+    timeout_s = min(10.0, float(timeout))
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise TimeoutError('request_deadline')
+    clock = time.monotonic
+    deadline = clock() + timeout_s
+    addresses = DNS_RESOLVER.resolve(parsed.hostname, deadline)
+    port = parsed.port or 443
+    path = (parsed.path or '/') + ('?' + parsed.query if parsed.query else '')
+    headers = {'User-Agent': 'crossex-exec/2.5', 'Connection': 'close'}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
+    conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=remaining_timeout(deadline, timeout_s, clock))
+    conn._create_connection = lambda address, *args: connect_addresses(
+        addresses, address[1], deadline, timeout_s, clock
+    )
+    resp = None
+    try:
+        conn.connect()
+        rem = remaining_timeout(deadline, timeout_s, clock)
+        conn.sock.settimeout(rem)
+        conn.request(method, path, body=body, headers=headers)
+        # 响应头与正文读取全部经由 DeadlineSocket 受同一绝对 deadline 约束，防慢速响应头阻塞。
+        resp = http.client.HTTPResponse(DeadlineSocket(conn.sock, deadline, timeout_s, clock), method=method)
+        resp.begin()
+        if resp.status != 200:
+            raise HTTPError(url, resp.status, resp.reason or 'http_error', resp.headers, None)
+        buf = bytearray()
+        while True:
+            chunk = resp.read1(65536)
+            if clock() >= deadline:
+                raise TimeoutError('request_deadline')
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > _DEX_MAX_BODY:
+                raise ValueError('dex_response_too_large')
+        if clock() >= deadline:
+            raise TimeoutError('request_deadline')
+        return json.loads(buf.decode('utf-8'))
+    finally:
+        if resp is not None:
+            resp.close()
+        conn.close()
 
 
 class _DeferredBatchErrors(list):
@@ -218,7 +325,7 @@ def turnover(m,data):
 
 
 class MarketData:
-    def __init__(self,store,clock=time.time,client=None):
+    def __init__(self,store,clock=time.time,client=None,*,dex_post=None,dex_get=None):
         self.store,self.clock=store,clock
         self.client=client or PublicClient(Limiter(state=store.meta('public_limiter'),opening_book_reserve=True))
         self.queue=RequestQueue(self.client,clock)
@@ -237,7 +344,115 @@ class MarketData:
         self._current_rates = {}
         self._settlements = {}
         self._funding_versions = {}
+        self._dex_post = dex_post or (lambda url, payload, timeout=10.0: _dex_http_json('POST', url, payload=payload, timeout=timeout))
+        self._dex_get = dex_get or (lambda url, timeout=10.0: _dex_http_json('GET', url, timeout=timeout))
+        self._dex_rate_lock = threading.Lock()
+        self._dex_history = {'hyperliquid': deque(), 'lighter': deque()}
+        self._dex_rate_limits = {'hyperliquid': 2, 'lighter': 1}
+        self.lighter_breaker = LighterWafCircuitBreaker()
+        self._lighter_fail_gen = 0
+        self.lighter_market_ids = {}
+        self._last_ticker_rows = {}
         self.closed=False
+
+    def _dex_data_enabled(self):
+        try:
+            cfg = self.store.meta('runtime_config', {}) or {}
+            vals = cfg.get('values') if isinstance(cfg, dict) else None
+            if not isinstance(vals, dict):
+                return False, False
+            return vals.get('hl_data_enabled', 0) == 1, vals.get('lighter_data_enabled', 0) == 1
+        except Exception:
+            return False, False
+
+    def lighter_routing(self):
+        with self._mapping_lock:
+            return dict(self.lighter_market_ids)
+
+    def last_ticker_rows(self):
+        with self._mapping_lock:
+            return dict(self._last_ticker_rows)
+
+    def _admit_dex(self, ex: str, deadline: float):
+        cap = self._dex_rate_limits[ex]
+        wait_cap = min(deadline, time.monotonic() + 2.0)
+        while True:
+            with self._dex_rate_lock:
+                now = time.monotonic()
+                hist = self._dex_history[ex]
+                while hist and hist[0] <= now - 1.0:
+                    hist.popleft()
+                if len(hist) < cap:
+                    hist.append(now)
+                    return
+                wait = hist[0] + 1.0 - now
+            if now >= deadline or now + wait > wait_cap:
+                raise ValueError('dex_rate_limited')
+            time.sleep(min(wait, 0.05))
+
+    def fetch_hl_info(self, payload: dict, *, timeout: float = 10.0, allow_when_disabled: bool = False):
+        timeout_s = min(10.0, float(timeout))
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise TimeoutError('request_deadline')
+        deadline = time.monotonic() + timeout_s
+        if not allow_when_disabled and not self._dex_data_enabled()[0]:
+            raise ValueError('dex_data_disabled')
+        self._admit_dex('hyperliquid', deadline)
+        if not allow_when_disabled and not self._dex_data_enabled()[0]:
+            raise ValueError('dex_data_disabled')
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError('request_deadline')
+        return self._dex_post(HL_INFO_URL, payload, rem)
+
+    def fetch_lighter(self, url: str, *, timeout: float = 10.0, allow_when_disabled: bool = False):
+        timeout_s = min(10.0, float(timeout))
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise TimeoutError('request_deadline')
+        deadline = time.monotonic() + timeout_s
+        if not allow_when_disabled and not self._dex_data_enabled()[1]:
+            raise ValueError('dex_data_disabled')
+        with self._dex_rate_lock:
+            if self.lighter_breaker.is_open(self.clock()):
+                raise ValueError('lighter_waf_circuit_open')
+        self._admit_dex('lighter', deadline)
+        if not allow_when_disabled and not self._dex_data_enabled()[1]:
+            raise ValueError('dex_data_disabled')
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError('request_deadline')
+        with self._dex_rate_lock:
+            if self.lighter_breaker.is_open(self.clock()):
+                raise ValueError('lighter_waf_circuit_open')
+            fail_gen = self._lighter_fail_gen
+        try:
+            data = self._dex_get(url, rem)
+        except HTTPError as exc:
+            code = getattr(exc, 'code', None)
+            if code in (403, 429):
+                retry_after = _parse_retry_after_seconds(getattr(exc, 'headers', None), self.clock())
+                with self._dex_rate_lock:
+                    self._lighter_fail_gen += 1
+                    self.lighter_breaker.record_failure(
+                        self.clock(), status_code=code, retry_after_s=retry_after, reason=f'http_{code}'
+                    )
+            raise ValueError(f'lighter_http_{code}') from None
+        except Exception as exc:
+            code = getattr(exc, 'code', None)
+            if code in (403, 429):
+                retry_after = _parse_retry_after_seconds(getattr(exc, 'headers', None), self.clock())
+                with self._dex_rate_lock:
+                    self._lighter_fail_gen += 1
+                    self.lighter_breaker.record_failure(
+                        self.clock(), status_code=code, retry_after_s=retry_after, reason=f'http_{code}'
+                    )
+                raise ValueError(f'lighter_http_{code}') from None
+            raise
+        with self._dex_rate_lock:
+            # 防止更早发出的在途成功响应冲掉更新发生的 403/429 熔断。
+            if self._lighter_fail_gen == fail_gen:
+                self.lighter_breaker.record_success()
+        return data
 
     def close(self):
         with self.store.lock, self._mapping_lock:
@@ -362,6 +577,70 @@ class MarketData:
             mapped={k:i for k,i in mapped.items() if i.market.exchange!=ex}
             mapped.update(venue)
             self.publish_mapping(mapped,errors)
+        if not self.closed:
+            hl_enabled, _ = self._dex_data_enabled()
+            if hl_enabled:
+                venue = {}
+                try:
+                    if rules is None:
+                        raise ValueError('crossex_rules_unavailable')
+                    meta_data = self.fetch_hl_info(hl_meta_and_ctxs_payload())
+                    venue = hl_catalog_instruments(meta_data, rules, self.clock())
+                except Exception:
+                    venue = {}
+                    errors['hyperliquid'] = 'catalog_unavailable'
+                mapped = {k: i for k, i in mapped.items() if i.market.exchange != 'hyperliquid'}
+                mapped.update(venue)
+                self.publish_mapping(mapped, errors)
+            elif any(i.market.exchange == 'hyperliquid' for i in mapped.values()):
+                mapped = {k: i for k, i in mapped.items() if i.market.exchange != 'hyperliquid'}
+                self.publish_mapping(mapped, errors)
+        if not self.closed:
+            # 在实际发起 Lighter 目录请求前再次读取开关，避免 HL 耗时期间已关闭开关后仍外发请求。
+            _, lighter_enabled = self._dex_data_enabled()
+            if lighter_enabled:
+                venue = {}
+                routing = None
+                try:
+                    if rules is None:
+                        raise ValueError('crossex_rules_unavailable')
+                    details_data = self.fetch_lighter(LIGHTER_ORDER_BOOK_DETAILS_URL)
+                    venue, routing_bundle = lighter_catalog_instruments(details_data, rules, self.clock())
+                    routing = dict(routing_bundle['by_symbol'])
+                except Exception:
+                    venue = {}
+                    routing = None
+                    errors['lighter'] = 'catalog_unavailable'
+                # 仅在成功拉取新目录时覆盖路由，并对变更 symbol 同步失效资金费缓存；瞬时 WAF 失败时保留旧路由护盘。
+                if routing is not None:
+                    with self._mapping_lock:
+                        old_routing = dict(self.lighter_market_ids)
+                        self.lighter_market_ids = routing
+                    changed_syms = {
+                        sym for sym in (set(old_routing) | set(routing))
+                        if old_routing.get(sym) != routing.get(sym)
+                    }
+                    if changed_syms:
+                        with self._funding_lock:
+                            for sym in changed_syms:
+                                k = f'lighter|future|{sym}'
+                                self._current_rates.pop(k, None)
+                                self._settlements.pop(k, None)
+                mapped = {k: i for k, i in mapped.items() if i.market.exchange != 'lighter'}
+                mapped.update(venue)
+                self.publish_mapping(mapped, errors)
+            elif any(i.market.exchange == 'lighter' for i in mapped.values()) or self.lighter_routing():
+                with self._mapping_lock:
+                    old_routing = dict(self.lighter_market_ids)
+                    self.lighter_market_ids = {}
+                if old_routing:
+                    with self._funding_lock:
+                        for sym in old_routing:
+                            k = f'lighter|future|{sym}'
+                            self._current_rates.pop(k, None)
+                            self._settlements.pop(k, None)
+                mapped = {k: i for k, i in mapped.items() if i.market.exchange != 'lighter'}
+                self.publish_mapping(mapped, errors)
         return mapped
 
     def publish_mapping(self,mapped,errors):
@@ -380,10 +659,55 @@ class MarketData:
         return self._books(instruments,parse_execution_book,opening_books=True,timings=timings,**options)
 
     def _books(self,instruments,parser,**batch_options):
-        return self.batch([(i.market.exchange,endpoint(i.market,'depth').replace('/fapi/v1/','/fapi/v3/')
-                            if i.market.exchange=='aster' else endpoint(i.market,'depth'),
-                            lambda d,i=i:parser(i.market,i.spec,d,self.clock())) for i in instruments],
-                          priority=0,partial=True,**batch_options)
+        instruments = tuple(instruments)
+        if not any(i.market.exchange in DEX_EXCHANGES for i in instruments):
+            return self.batch([(i.market.exchange,endpoint(i.market,'depth').replace('/fapi/v1/','/fapi/v3/')
+                                if i.market.exchange=='aster' else endpoint(i.market,'depth'),
+                                lambda d,i=i:parser(i.market,i.spec,d,self.clock())) for i in instruments],
+                              priority=0,partial=True,**batch_options)
+        timings_out = batch_options.get('timings')
+        cex_items = []
+        cex_indices = []
+        cex_timings = [] if timings_out is not None else None
+        for idx, i in enumerate(instruments):
+            if i.market.exchange not in DEX_EXCHANGES:
+                cex_indices.append(idx)
+                cex_items.append((i.market.exchange, endpoint(i.market, 'depth').replace('/fapi/v1/', '/fapi/v3/')
+                                  if i.market.exchange == 'aster' else endpoint(i.market, 'depth'),
+                                  lambda d, i=i: parser(i.market, i.spec, d, self.clock())))
+        cex_opts = dict(batch_options)
+        if cex_timings is not None:
+            cex_opts['timings'] = cex_timings
+        cex_results = self.batch(cex_items, priority=0, partial=True, **cex_opts) if cex_items else []
+        results = [None] * len(instruments)
+        per_timing = [None] * len(instruments)
+        for pos, idx in enumerate(cex_indices):
+            results[idx] = cex_results[pos]
+            if cex_timings is not None and pos < len(cex_timings):
+                per_timing[idx] = cex_timings[pos]
+        deadline = batch_options.get('deadline')
+        for idx, i in enumerate(instruments):
+            ex = i.market.exchange
+            if ex not in DEX_EXCHANGES:
+                continue
+            t0 = time.monotonic()
+            try:
+                if ex == 'lighter':
+                    forbid_lighter_rest_book_for_open()
+                if deadline is not None:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        raise TimeoutError('public_deadline')
+                else:
+                    timeout = 10.0
+                raw_data = self.fetch_hl_info(hl_l2_book_payload(i.market.raw_symbol), timeout=timeout)
+                results[idx] = parse_hl_l2_book(i.market.raw_symbol, raw_data, self.clock())
+            except Exception:
+                results[idx] = None
+            per_timing[idx] = dict(queue_wait_ms=0.0, wire_ms=round((time.monotonic() - t0) * 1000, 1), limiter_blocked=False)
+        if timings_out is not None:
+            timings_out.extend(per_timing)
+        return results
 
     def baseline_quotes(self,bases):
         if not bases:
@@ -413,6 +737,67 @@ class MarketData:
     def _store_binance_funding_info(self, info, captured_at):
         self._store_funding_info('binance', info, captured_at)
 
+    def _fetch_dex_funding_leg(self, m, *, include_history, now, hl_parsed, lighter_rates, lighter_rates_at=None):
+        if m.exchange == 'hyperliquid':
+            ctx = hl_parsed.get(m.raw_symbol)
+            if ctx is None:
+                raise ValueError('funding_unavailable')
+            primary_at = ctx['captured_at']
+            snapshot = hl_current_funding_snapshot(ctx, primary_at)
+            with self._funding_lock:
+                if primary_at >= self._current_rates.get(m.key, {}).get('captured_at', 0):
+                    self._current_rates[m.key] = snapshot
+                    self._funding_versions[m.key] = self._funding_versions.get(m.key, 0) + 1
+            if not include_history:
+                return snapshot
+            hist_data = self.fetch_hl_info(hl_funding_history_payload(m.raw_symbol, now))
+            hist_at = self.clock()
+            series = parse_hl_funding_history(m.raw_symbol, hist_data, hist_at)
+            self._publish_settlements(m.key, hist_at, snapshot['next'], series)
+            return funding_window(series, snapshot, hist_at, hist_at)
+        if m.exchange == 'lighter':
+            routing = self.lighter_routing()
+            mid = routing.get(m.raw_symbol)
+            if type(mid) is not int or mid < 0:
+                raise ValueError('lighter_market_id_missing')
+            primary_at = self.clock() if lighter_rates_at is None else lighter_rates_at
+            snapshot = parse_lighter_current_funding(
+                lighter_rates, m.raw_symbol, primary_at, expected_market_id=mid
+            )
+            with self._funding_lock:
+                # 写缓存与无历史分支返回前复核当前路由，防止 bootstrap 换 ID 后被旧费率回填。
+                if self.lighter_routing().get(m.raw_symbol) != mid:
+                    raise ValueError('funding_unavailable')
+                if primary_at >= self._current_rates.get(m.key, {}).get('captured_at', 0):
+                    self._current_rates[m.key] = snapshot
+                    self._funding_versions[m.key] = self._funding_versions.get(m.key, 0) + 1
+            if not include_history:
+                if self.lighter_routing().get(m.raw_symbol) != mid:
+                    raise ValueError('funding_unavailable')
+                return snapshot
+            hist_data = self.fetch_lighter(lighter_funding_history_url(mid, now))
+            hist_at = self.clock()
+            parsed = parse_lighter_funding_history(hist_data, hist_at)
+            series = tuple((dec(ts), dec(r)) for ts, r in parsed['samples'])
+            window = funding_window(series, snapshot, hist_at, hist_at)
+            same_route = self.lighter_routing().get(m.raw_symbol) == mid
+            ok = bool(same_route and parsed['history_ok'] and window['history_ok'])
+            with self._funding_lock:
+                latest_cur = self._current_rates.get(m.key)
+                cur_matches = latest_cur is not None and latest_cur.get('market_id') == mid
+                if ok and cur_matches:
+                    if hist_at >= self._settlements.get(m.key, (0,))[0]:
+                        self._settlements[m.key] = (hist_at, min(hist_at + 1800, snapshot['next'] - 5), series, mid)
+                        self._funding_versions[m.key] = self._funding_versions.get(m.key, 0) + 1
+                else:
+                    ok = False
+                    # 缺口或路由漂移时撤销同 market_id 的旧历史缓存，绝不沿用过期历史。
+                    old_entry = self._settlements.get(m.key)
+                    if old_entry is not None and (len(old_entry) < 4 or old_entry[3] == mid):
+                        self._settlements.pop(m.key, None)
+            return dict(window, history_ok=ok)
+        raise ValueError('funding_unavailable')
+
     def _fetch_funding(self, instruments, *, include_history, priority):
         instruments = tuple(instruments)
         if not instruments:
@@ -428,8 +813,18 @@ class MarketData:
         items = []
         plans = []
         binance_info_slot = None
+        need_hl = False
+        need_lighter = False
         for i in instruments:
             m = i.market
+            if m.exchange == 'hyperliquid':
+                need_hl = True
+                plans.append((m, 'dex', None, None, None))
+                continue
+            if m.exchange == 'lighter':
+                need_lighter = True
+                plans.append((m, 'dex', None, None, None))
+                continue
             urls = funding_urls(m)
             if not urls:
                 plans.append((m, None, None, None, None))
@@ -456,11 +851,45 @@ class MarketData:
                 items.append((m.exchange, history_url(m, now), stamped))
             plans.append((m, primary_slot, info_slot, cached_info, hist_slot))
         responses = self.batch(items, priority=priority) if items else []
-        results = []
+        hl_parsed = None
+        hl_error = None
+        if need_hl:
+            try:
+                hl_meta = self.fetch_hl_info(hl_meta_and_ctxs_payload())
+                hl_parsed = parse_hl_meta_and_ctxs(hl_meta, self.clock())
+            except Exception as exc:
+                hl_error = exc
+        lighter_rates = None
+        lighter_rates_at = None
+        lighter_error = None
+        if need_lighter:
+            try:
+                lighter_rates = self.fetch_lighter(LIGHTER_FUNDING_RATES_URL)
+                lighter_rates_at = self.clock()
+            except Exception as exc:
+                lighter_error = exc
+        results = [None] * len(plans)
+        first_error = None
         stored_binance_info = False
-        for m, primary_slot, info_slot, cached_info, hist_slot in plans:
+        for idx, (m, primary_slot, info_slot, cached_info, hist_slot) in enumerate(plans):
+            if primary_slot == 'dex':
+                if m.exchange == 'hyperliquid' and hl_error is not None:
+                    first_error = first_error or hl_error
+                    continue
+                if m.exchange == 'lighter' and lighter_error is not None:
+                    first_error = first_error or lighter_error
+                    continue
+                try:
+                    results[idx] = self._fetch_dex_funding_leg(
+                        m, include_history=include_history, now=now,
+                        hl_parsed=hl_parsed, lighter_rates=lighter_rates,
+                        lighter_rates_at=lighter_rates_at,
+                    )
+                except Exception as exc:
+                    first_error = first_error or exc
+                continue
             if primary_slot is None:
-                results.append(parse_funding(m, None, self.clock(), None))
+                results[idx] = parse_funding(m, None, self.clock(), None)
                 continue
             primary_data, primary_at = _unpack_stamped(responses[primary_slot], self.clock())
             info_data = cached_info
@@ -481,15 +910,20 @@ class MarketData:
                 hist_data, hist_at = _unpack_stamped(responses[hist_slot], self.clock())
                 series = settled_history(m, hist_data, hist_at)
                 self._publish_settlements(m.key, hist_at, snapshot['next'], series)
-                results.append(funding_window(series, snapshot, hist_at, hist_at))
+                results[idx] = funding_window(series, snapshot, hist_at, hist_at)
             else:
-                results.append(snapshot)
+                results[idx] = snapshot
+        if first_error is not None:
+            raise first_error
         return results
 
-    def _publish_settlements(self, key, at, next_funding, series):
+    def _publish_settlements(self, key, at, next_funding, series, *, market_id=None):
         with self._funding_lock:
             if at >= self._settlements.get(key, (0,))[0]:
-                self._settlements[key] = at, min(at + 1800, next_funding - 5), series
+                self._settlements[key] = (
+                    (at, min(at + 1800, next_funding - 5), series) if market_id is None
+                    else (at, min(at + 1800, next_funding - 5), series, market_id)
+                )
                 self._funding_versions[key] = self._funding_versions.get(key, 0) + 1
 
     def phase3_funding(self, instruments, now, *, cache_only=False, current_ttl=LIVE_FUNDING_TTL):
@@ -511,11 +945,37 @@ class MarketData:
                 continue
             if cache_only or key not in current:
                 raise ValueError('funding_unavailable')
-            data = self.fetch(inst.market.exchange, history_url(inst.market, now))
-            at = self.clock()
-            self._publish_settlements(key, at, current[key]['next'], settled_history(inst.market, data, at))
+            if inst.market.exchange == 'hyperliquid':
+                data = self.fetch_hl_info(hl_funding_history_payload(inst.market.raw_symbol, now))
+                at = self.clock()
+                series = parse_hl_funding_history(inst.market.raw_symbol, data, at)
+                self._publish_settlements(key, at, current[key]['next'], series)
+            elif inst.market.exchange == 'lighter':
+                mid = self.lighter_routing().get(inst.market.raw_symbol)
+                if type(mid) is not int or mid < 0 or current[key].get('market_id') != mid:
+                    raise ValueError('funding_unavailable')
+                data = self.fetch_lighter(lighter_funding_history_url(mid, now))
+                at = self.clock()
+                parsed = parse_lighter_funding_history(data, at)
+                if not parsed['history_ok'] or self.lighter_routing().get(inst.market.raw_symbol) != mid:
+                    with self._funding_lock:
+                        old_entry = self._settlements.get(key)
+                        if old_entry is not None and (len(old_entry) < 4 or old_entry[3] == mid):
+                            self._settlements.pop(key, None)
+                    raise ValueError('funding_unavailable')
+                series = tuple((dec(ts), dec(r)) for ts, r in parsed['samples'])
+                with self._funding_lock:
+                    latest_cur = self._current_rates.get(key)
+                    if latest_cur is None or latest_cur.get('market_id') != mid:
+                        raise ValueError('funding_unavailable')
+                self._publish_settlements(key, at, current[key]['next'], series, market_id=mid)
+            else:
+                data = self.fetch(inst.market.exchange, history_url(inst.market, now))
+                at = self.clock()
+                self._publish_settlements(key, at, current[key]['next'], settled_history(inst.market, data, at))
         if not cache_only:
             now = self.clock()
+        lighter_routing = self.lighter_routing() if any(i.market.exchange == 'lighter' for i in instruments) else {}
         with self._funding_lock:
             rows = []
             for inst in instruments:
@@ -525,6 +985,11 @@ class MarketData:
                 if (not snap or not entry or not 0 <= now - snap['captured_at'] < current_ttl
                         or not entry[0] <= now < min(entry[1], snap['next'] - 5)):
                     raise ValueError('funding_unavailable')
+                if inst.market.exchange == 'lighter':
+                    cur_mid = lighter_routing.get(inst.market.raw_symbol)
+                    entry_mid = entry[3] if len(entry) >= 4 else None
+                    if type(cur_mid) is not int or snap.get('market_id') != cur_mid or entry_mid != cur_mid:
+                        raise ValueError('funding_unavailable')
                 rows.append(dict(funding_window(entry[2], snap, now, entry[0]),
                                  funding_generation=self._funding_versions[key]))
             return rows
@@ -578,6 +1043,44 @@ class MarketData:
                 continue
         if not 0<=self.clock()-started<=20:
             rows={}
+        hl_enabled, _ = self._dex_data_enabled()
+        with self._mapping_lock:
+            snapshot_mapping = dict(self.mapping)
+        # 严格按开关拉取 DEX ticker，按剩余总预算裁剪单次超时，确保 DEX 慢响应绝不拖垮 CEX 20s 窗口。
+        if hl_enabled:
+            rem = min(4.0, 15.0 - max(0.0, self.clock() - started))
+            if rem >= 0.5:
+                hl_started = self.clock()
+                try:
+                    meta_data = self.fetch_hl_info(hl_meta_and_ctxs_payload(), timeout=rem)
+                    hl_at = self.clock()
+                    if 0 <= hl_at - hl_started <= 20:
+                        rows.update(hl_ticker_quotes(tuple(snapshot_mapping.values()), meta_data, hl_at))
+                except Exception:
+                    pass
+        # 在实际发起 Lighter 请求前再次读取开关，防止 HL 等待期间关闭开关后仍发出 Lighter GET。
+        _, lighter_enabled = self._dex_data_enabled()
+        if lighter_enabled:
+            rem = min(4.0, 15.0 - max(0.0, self.clock() - started))
+            if rem >= 0.5:
+                lt_started = self.clock()
+                try:
+                    details_data = self.fetch_lighter(LIGHTER_ORDER_BOOK_DETAILS_URL, timeout=rem)
+                    lt_at = self.clock()
+                    if 0 <= lt_at - lt_started <= 20:
+                        lt_rows = lighter_ticker_quotes(details_data, lt_at)
+                        for key, q in lt_rows.items():
+                            if key in snapshot_mapping:
+                                rows[key] = dict(
+                                    mid=q['last_trade_price'], volume=q['volume'],
+                                    at=q['received_at'], received_at=q['received_at'],
+                                    volume_basis='quote_volume', quote='USDC',
+                                    price_basis='last_trade_price', market_key=key,
+                                )
+                except Exception:
+                    pass
+        with self._mapping_lock:
+            self._last_ticker_rows = dict(rows)
         self.store.set_meta('market_tickers',rows)
         Universe(self.store,self.clock).discover()
         return rows
@@ -594,7 +1097,8 @@ class MarketData:
         decisions=universe._decisions()
         for key,row in rows.items():
             i=self.mapping.get(key)
-            if (i is None or i.trading_blocked or i.category in ('pre_ipo','commodity')
+            if (i is None or i.market.exchange not in BATCH_URLS
+                    or i.trading_blocked or i.category in ('pre_ipo','commodity')
                     or alias(i.spec.base)[0] in PRE_IPO_BASES|COMMODITY_BASES
                     or not 0<=self.clock()-row['at']<=FRESH_SECONDS
                     or decisions.get(i.spec.base,{}).get('category') in ('pre_ipo','commodity')):
@@ -633,15 +1137,104 @@ class MarketData:
         results=[]
         items=[]
         routed_legs=[]
+        hl_legs=[]
+        lighter_legs=[]
         for n,i in enumerate(instruments):
             results.append([])
+            if i.market.exchange == 'hyperliquid':
+                hl_legs.append((n, i))
+                continue
+            if i.market.exchange == 'lighter':
+                lighter_legs.append((n, i))
+                continue
             urls=oi_urls(i.market)
             if urls:
                 start=len(items)
                 convert=gate_received if i.market.exchange=='gate' else received
                 items.extend((i.market.exchange,url,convert) for url in urls)
                 routed_legs.append((n,i,slice(start,len(items))))
+        # 并发提交 DEX 与 CEX OI 请求，避免慢 DEX 耗尽整个 deadline 连累正常 CEX 腿。
+        hl_fut = None
+        lt_fut = None
+
+        def _fetch_hl_oi():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError('public_deadline')
+            meta_data = self.fetch_hl_info(hl_meta_and_ctxs_payload(), timeout=rem)
+            at = self.clock()
+            return parse_hl_meta_and_ctxs(meta_data, at), at
+
+        def _fetch_lt_oi():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError('public_deadline')
+            details_data = self.fetch_lighter(LIGHTER_ORDER_BOOK_DETAILS_URL, timeout=rem)
+            return details_data, self.clock()
+
+        if hl_legs:
+            hl_fut = self.pool.submit(_fetch_hl_oi)
+        if lighter_legs:
+            lt_fut = self.pool.submit(_fetch_lt_oi)
+
+        def _collect_dex_oi():
+            if hl_fut is not None:
+                try:
+                    rem = max(0.0, deadline - time.monotonic())
+                    parsed_hl, at = hl_fut.result(timeout=rem)
+                except Exception as exc:
+                    if failures is not None:
+                        kind = 'timeout' if isinstance(exc, TimeoutError) else 'request_failed'
+                        rows = []
+                        for n, inst in hl_legs:
+                            record_oi_failure(rows, n, inst.market, 'payload', kind)
+                        _extend_diagnostics(failures, rows)
+                    parsed_hl = None
+                if parsed_hl is not None:
+                    for n, inst in hl_legs:
+                        try:
+                            ctx = parsed_hl.get(inst.market.raw_symbol)
+                            if ctx is None:
+                                raise ValueError('hl_oi_missing')
+                            raw = [hl_open_interest_record(inst, ctx, at)]
+                            _parse_instrument_oi(inst, raw, None, self.clock())
+                            results[n] = raw
+                        except OI_DATA_ERRORS as err:
+                            if failures is not None:
+                                rows = []
+                                record_oi_failure(rows, n, inst.market, 'payload', 'parse_invalid', err)
+                                _extend_diagnostics(failures, rows)
+            if lt_fut is not None:
+                try:
+                    rem = max(0.0, deadline - time.monotonic())
+                    details_data, at = lt_fut.result(timeout=rem)
+                except Exception as exc:
+                    if failures is not None:
+                        kind = 'timeout' if isinstance(exc, TimeoutError) else 'request_failed'
+                        rows = []
+                        for n, inst in lighter_legs:
+                            record_oi_failure(rows, n, inst.market, 'payload', kind)
+                        _extend_diagnostics(failures, rows)
+                    details_data = None
+                if details_data is not None:
+                    routing = self.lighter_routing()
+                    for n, inst in lighter_legs:
+                        try:
+                            rec = lighter_open_interest_record(details_data, inst, at)
+                            expected_mid = routing.get(inst.market.raw_symbol)
+                            if expected_mid is None or rec.get('market_id') != expected_mid:
+                                raise ValueError('lighter_oi_market_id_mismatch')
+                            raw = [rec]
+                            _parse_instrument_oi(inst, raw, None, self.clock(), expected_market_id=expected_mid)
+                            results[n] = raw
+                        except OI_DATA_ERRORS as err:
+                            if failures is not None:
+                                rows = []
+                                record_oi_failure(rows, n, inst.market, 'payload', 'parse_invalid', err)
+                                _extend_diagnostics(failures, rows)
+
         if not items:
+            _collect_dex_oi()
             return results
         errors = _DeferredBatchErrors() if failures is not None else None
         pending = []
@@ -717,6 +1310,7 @@ class MarketData:
                     kind, error = 'timeout', None
                 record_oi_failure(rows, n, market, 'payload', kind, error)
             _extend_diagnostics(failures, rows)
+        _collect_dex_oi()
         return results
 
     def open_interests(self,instruments,books):
@@ -740,8 +1334,39 @@ def _unpack_stamped(item, fallback_now):
     return item, fallback_now
 
 
-def _parse_instrument_oi(instrument, payloads, price, now):
+def _parse_instrument_oi(instrument, payloads, price, now, *, expected_market_id=None):
     market = instrument.market
+    if market.exchange == 'hyperliquid':
+        if not isinstance(payloads, (list, tuple)) or len(payloads) != 1 or not isinstance(payloads[0], dict):
+            raise ValueError('oi_missing')
+        rec = payloads[0]
+        if (rec.get('unit_verified') is not True or rec.get('market_key') != market.key
+                or rec.get('quote') != 'USDC'):
+            raise ValueError('oi_identity_mismatch')
+        usd = dec(rec['usd'])
+        at = dec(rec['at'])
+        if usd < 0:
+            raise ValueError('oi_missing')
+        _require_fresh(at, now)
+        return dict(market_key=market.key, usd=str(usd), at=float(at), unit='USDC', unit_verified=True,
+                    source=rec.get('source', 'hl_meta_and_asset_ctxs'), evidence=dict(rec))
+    if market.exchange == 'lighter':
+        if not isinstance(payloads, (list, tuple)) or len(payloads) != 1 or not isinstance(payloads[0], dict):
+            raise ValueError('oi_missing')
+        rec = payloads[0]
+        mid = rec.get('market_id')
+        if (rec.get('quote') != 'USDC' or type(mid) is not int or mid < 0
+                or rec.get('market_key') != market.key or rec.get('symbol') != market.raw_symbol):
+            raise ValueError('oi_identity_mismatch')
+        if expected_market_id is not None and mid != expected_market_id:
+            raise ValueError('oi_identity_mismatch')
+        usd = dec(rec['oi_usd'])
+        at = dec(rec['received_at'])
+        if usd <= 0:
+            raise ValueError('oi_missing')
+        _require_fresh(at, now)
+        return dict(market_key=market.key, usd=str(usd), at=float(at), unit='USDC', unit_verified=True,
+                    source=LIGHTER_ORDER_BOOK_DETAILS_URL, evidence=dict(rec))
     if market.exchange == 'gate':
         tickers, received_at = payloads[0]
         spec = getattr(instrument, 'spec', None)
@@ -774,7 +1399,7 @@ def value_open_interests(instruments,books,payloads,now,*,failures=None,routed_l
         for n, i, error in pending:
             try:
                 market = i.market
-                routed = oi_urls(market) if routed_legs is None else n in routed_legs
+                routed = is_oi_routed(market) if routed_legs is None else n in routed_legs
                 if routed:
                     record_oi_failure(rows, n, market, 'value', 'parse_invalid', error)
             except Exception:

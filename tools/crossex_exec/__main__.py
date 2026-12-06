@@ -31,7 +31,7 @@ from .management import phase3_runtime
 from .policy import Instrument
 from .prewarm import Prewarmer, PublicBudget
 from .trigger_bus import CandidateBus, WakeHub
-from .ws_books import WsBooks, URLS
+from .ws_books import ALL_URLS, URLS, WsBooks
 from .ws_residency import MAX_SLOTS, ResidencyPlanner
 
 
@@ -374,12 +374,64 @@ class Phase3Coordinator:
             self.store.event('ALERT', dict(reason=reason, **details))
         except Exception:
             ok = False
-        if self.engine.alert_sink:
+        sink = getattr(self.engine, 'alert_sink', None)
+        if sink:
             try:
-                self.engine.alert_sink(reason)
+                sink(reason)
             except Exception:
                 ok = False
         return ok
+
+    def _effective_lighter_routing(self, pinned=None, *, complete=True):
+        """合并目录最新 Lighter 路由与持久化活跃固定腿路由；冲突即停用并告警，写盘失败标记脏态持续重试。"""
+        current = (self.engine.market.lighter_routing()
+                   if hasattr(self.engine.market, 'lighter_routing') else {})
+        cache = getattr(self, '_pinned_lighter_routing', None)
+        if cache is None:
+            raw_saved = self.store.meta('pinned_lighter_routing', {}) if hasattr(self.store, 'meta') else {}
+            cache = self._pinned_lighter_routing = (
+                {k: v for k, v in raw_saved.items() if isinstance(k, str) and type(v) is int and v >= 0}
+                if isinstance(raw_saved, dict) else {}
+            )
+            self._pinned_lighter_routing_dirty = False
+        if pinned is None:
+            pinned_map, complete = self._pinned_instruments()
+        else:
+            pinned_map = pinned
+        pinned_lighter_raws = {
+            inst.market.raw_symbol for inst in pinned_map.values()
+            if inst.market.exchange == 'lighter'
+        }
+        before = dict(cache)
+        # 活跃固定腿只要目录出现过已验证 market_id 即持久化保留；仅在固定腿清单完整时清理已解除 pin 的旧路由。
+        for raw in pinned_lighter_raws:
+            if raw in current:
+                cache[raw] = current[raw]
+        if complete:
+            for raw in list(cache):
+                if raw not in pinned_lighter_raws:
+                    del cache[raw]
+        # 反查最新目录是否已将旧 market_id 分配给其他符号：若冲突则停用旧固定腿路由并告警，杜绝双符号共 ID。
+        id_to_current_sym = {mid: sym for sym, mid in current.items()}
+        merged = dict(current)
+        for raw, mid in list(cache.items()):
+            if raw in current:
+                continue
+            owner = id_to_current_sym.get(mid)
+            if owner is not None and owner != raw:
+                del cache[raw]
+                self._safe_alert('lighter_pinned_routing_conflict', symbol=raw, market_id=mid, conflict_symbol=owner)
+                continue
+            merged[raw] = mid
+        if cache != before:
+            self._pinned_lighter_routing_dirty = True
+        if getattr(self, '_pinned_lighter_routing_dirty', False) and hasattr(self.store, 'set_meta'):
+            try:
+                self.store.set_meta('pinned_lighter_routing', dict(cache))
+                self._pinned_lighter_routing_dirty = False
+            except Exception:
+                self._safe_alert('lighter_pinned_routing_persist_failed')
+        return merged
 
     def _pinned_instruments(self):
         """收集所有安全固定腿（活跃持仓、resting maker、在途/未知订单）。任一来源读取不完整返回 complete=False。"""
@@ -397,7 +449,7 @@ class Phase3Coordinator:
                 key = inst.market.key
                 cat_inst = catalog.get(key)
                 chosen = cat_inst if cat_inst is not None else inst
-                if chosen.market.exchange in URLS and chosen.market.market_type == 'future':
+                if chosen.market.exchange in ALL_URLS and chosen.market.market_type == 'future':
                     pinned[key] = replace(chosen)
             except Exception:
                 complete = False
@@ -460,16 +512,30 @@ class Phase3Coordinator:
         raw_mappings = self.store.meta('symbol_mappings', {}) or {}
         decisions = self.store.meta('universe_decisions', {}) or {}
         bases_key = tuple(engine.bases or ())
+        try:
+            vals = engine.settings.read()['values']
+            hl_data = vals.get('hl_data_enabled', 0) == 1
+            lighter_data = vals.get('lighter_data_enabled', 0) == 1
+        except Exception:
+            hl_data = lighter_data = False
+        dex_flags = (hl_data, lighter_data)
+        allowed_exchanges = set(URLS)
+        if hl_data:
+            allowed_exchanges.add('hyperliquid')
+        if lighter_data:
+            allowed_exchanges.add('lighter')
         universe_sig = (engine.universe, getattr(engine.universe, 'eligibility_details', None))
         catalog_sig = tuple(
             (k, inst.market, inst.spec, inst.symbol, inst.tick, inst.category, type(inst.category),
-             inst.canonical_base, inst.quantity_multiplier, inst.mapping_id, inst.rule_type, inst.default_leverage)
+             inst.canonical_base, inst.quantity_multiplier, inst.mapping_id, inst.rule_type,
+             inst.default_leverage, inst.sz_decimals, inst.price_grid_kind)
             for k, inst in catalog.items()
         )
         cached = self._select_cache
         if (cached is not None and cached[0] == catalog_sig and cached[1] == raw_mappings
-                and cached[2] == decisions and cached[3] == bases_key and cached[4] == universe_sig):
-            eligible_groups, eligible_keys, self.eligible_count = cached[5], cached[6], cached[7]
+                and cached[2] == decisions and cached[3] == bases_key and cached[4] == universe_sig
+                and cached[5] == dex_flags):
+            eligible_groups, eligible_keys, self.eligible_count = cached[6], cached[7], cached[8]
         else:
             families, groups, mappings = {}, {}, {}
             for key, inst in catalog.items():
@@ -481,7 +547,7 @@ class Phase3Coordinator:
                         # 同一订阅只能有一套共同单位。多重映射仍交给 Shadow 逐对解析。
                         mappings[key] = None if key in mappings else (row['id'], row['base'], leg['quantity_multiplier'])
             for key, inst in catalog.items():
-                if inst.market.exchange not in URLS or inst.market.market_type != 'future':
+                if inst.market.exchange not in allowed_exchanges or inst.market.market_type != 'future':
                     continue
                 if key in mappings:
                     if mappings[key] is None:
@@ -496,14 +562,16 @@ class Phase3Coordinator:
                     kind = engine.universe.eligibility_details(inst, catalog=families[inst.spec.base], decisions=decisions)
                 except ValueError:
                     continue
-                group = inst.base, inst.spec.quote, kind['category'], kind['underlying_market'], inst.mapping_id
+                quote_group = ('USD_STABLE' if (hl_data or lighter_data) and inst.spec.quote in ('USDT', 'USDC')
+                               else inst.spec.quote)
+                group = inst.base, quote_group, kind['category'], kind['underlying_market'], inst.mapping_id
                 groups.setdefault(group, []).append(inst)
             eligible_groups = tuple((identity, tuple(replace(i) for i in group))
                                     for identity, group in groups.items() if len(group) >= 2)
             eligible_keys = tuple(i.market.key for _, group in eligible_groups for i in group)
             self.eligible_count = len(eligible_keys)
             self._select_cache = (catalog_sig, copy.deepcopy(raw_mappings), copy.deepcopy(decisions),
-                                  bases_key, universe_sig, eligible_groups, eligible_keys, self.eligible_count)
+                                  bases_key, universe_sig, dex_flags, eligible_groups, eligible_keys, self.eligible_count)
         lookup = getattr(self.store, 'market_tickers', None)
         quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
         pinned, complete = self._pinned_instruments()
@@ -548,7 +616,19 @@ class Phase3Coordinator:
         ws_topo_ver = self.ws.topology_version() if (self.ws and hasattr(self.ws, 'topology_version')) else -1
         topo_changed = bool(self.ws and ws_topo_ver != self._synced_ws_topology_ver)
         disable_needed = not mode and (self.ws is not None or bool(self.markets) or row['version'] != self.version or recovered)
-        plan_due = (recovered or row['version'] != self.version or disable_needed
+        try:
+            vals = self.engine.settings.read()['values']
+            dex_flags = (vals.get('hl_data_enabled', 0) == 1, vals.get('lighter_data_enabled', 0) == 1)
+        except Exception:
+            dex_flags = (False, False)
+        dex_flags_changed = getattr(self, '_last_dex_flags', None) is not None and dex_flags != self._last_dex_flags
+        self._last_dex_flags = dex_flags
+        lighter_routing = self._effective_lighter_routing()
+        if (mode and self.ws is not None and hasattr(self.ws, 'set_lighter_market_ids')
+                and lighter_routing != getattr(self, '_last_lighter_routing', {})):
+            self.ws.set_lighter_market_ids(lighter_routing)
+            self._last_lighter_routing = dict(lighter_routing)
+        plan_due = (recovered or row['version'] != self.version or disable_needed or dex_flags_changed
                     or (mode > 0 and (now >= self.next_catalog or self.ws is None)))
         if not plan_due:
             # 1) 若 WS 线程刚因退订 ACK 自动接纳了新腿（拓扑版本推进）或仍有待排空队列，立即同步引擎与预热器而不重跑 planner。
@@ -616,7 +696,13 @@ class Phase3Coordinator:
         if mode and self.ws is None:
             bus = CandidateBus(hub=self.hub)
             bus.set_allowed_edges(allowed_edges)
-            self.ws = WsBooks(markets.values(), bus=bus, capacity=MAX_SLOTS, priority_keys=priority_keys)
+            if hasattr(self.engine, 'sync_bus_fx'):
+                self.engine.sync_bus_fx(bus)
+            self._last_lighter_routing = dict(lighter_routing)
+            ws_kwargs = dict(bus=bus, capacity=MAX_SLOTS, priority_keys=priority_keys)
+            if lighter_routing:
+                ws_kwargs['lighter_market_ids'] = lighter_routing
+            self.ws = WsBooks(markets.values(), **ws_kwargs)
             if hasattr(self.ws, 'active_markets_with_version'):
                 active_markets, synced_ver = self.ws.active_markets_with_version()
             else:

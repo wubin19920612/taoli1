@@ -8,7 +8,7 @@ import time
 from types import MappingProxyType
 
 from tools.fill_sim.core import dec
-from .policy import BinanceCategory, Instrument
+from .policy import BinanceCategory, Instrument, UNBOUNDED_MAX_SIZE_VENUES, validate_spec
 from .settings import volume_floor
 
 
@@ -82,7 +82,8 @@ def validate_resolved_market(market, instrument, store=None):
             and dec(market.contract_size_multiplier) == dec(spec.qty_step)):
         # Bitget 的 sizeMultiplier 在此表示数量步长，规格校验仍使用原生合约面值。
         market = replace(market, contract_size_multiplier=spec.contract_size)
-    return spec.validate(market)
+    is_dex = market.exchange in UNBOUNDED_MAX_SIZE_VENUES
+    return validate_spec(spec, market, allow_usdc=is_dex, allow_unbounded_max_qty=is_dex)
 
 
 def check_mapping_ratio(instruments, books):

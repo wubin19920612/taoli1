@@ -4,6 +4,7 @@ from copy import copy
 
 from tools.fill_sim.core import Book, Market, dec, timestamp
 from .baseline import BATCH_URLS, FRESH_SECONDS
+from .quote_pricing import quote_usdt_bounds
 
 
 MAX_BOOK_SKEW_MS = dec('500')  # 11-18 user: relaxed from 300 after sim review
@@ -164,7 +165,11 @@ class OpeningLimits:
         except (KeyError, TypeError, ValueError, ArithmeticError):
             raise AdmissionError('baseline_not_flat') from None
 
-    def outlier(self, venues, books, snapshot, excess_bps, now):
+    def outlier(self, venues, books, snapshot, excess_bps, now, *, quotes=None, fx_band=None, expected_keys=None):
+        dex_or_usdc = (
+            any(v not in BATCH_URLS for v in venues)
+            or (quotes is not None and any(q != 'USDT' for q in quotes))
+        )
         try:
             if not 0 <= dec(now)-dec(snapshot['at']) <= self.reference_age_seconds:
                 raise ValueError('old_reference')
@@ -176,20 +181,62 @@ class OpeningLimits:
                         mids[ex] = value
                 except (TypeError, ValueError, ArithmeticError):
                     continue
-            if (len(venues) != 2 or len(set(venues)) != 2 or not all(v in mids for v in venues)
-                    or len(mids) < self.min_venues or not set(mids)-set(venues)):
+            if len(venues) != 2 or len(set(venues)) != 2:
                 raise ValueError('missing_reference')
+            if dex_or_usdc:
+                cex_legs = [v for v in venues if v in BATCH_URLS]
+                # 严守法定 CEX 共识下限：绝不以未参与中位数计算的 DEX 腿冲抵 CEX 数量，杜绝 2 所 CEX 分歧绕过。
+                if (not all(v in mids for v in cex_legs)
+                        or len(mids) < self.min_venues
+                        or not (set(mids) - set(venues))):
+                    raise ValueError('missing_reference')
+                if quotes is not None:
+                    leg_quotes = tuple(quotes)
+                else:
+                    if any(v not in BATCH_URLS and v not in ('hyperliquid', 'lighter') for v in venues):
+                        raise ValueError('unsupported_venue')
+                    leg_quotes = tuple('USDC' if v in ('hyperliquid', 'lighter') else 'USDT' for v in venues)
+                if len(leg_quotes) != 2:
+                    raise ValueError('missing_reference')
+                fx_mids = []
+                for q in leg_quotes:
+                    try:
+                        low, high = quote_usdt_bounds(q, fx_band, now=now)
+                    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+                        raise AdmissionError('fx_unavailable') from None
+                    fx_mids.append((low + high) / 2)
+            else:
+                if (not all(v in mids for v in venues)
+                        or len(mids) < self.min_venues or not set(mids)-set(venues)):
+                    raise ValueError('missing_reference')
+                fx_mids = [dec(1), dec(1)]
+        except AdmissionError:
+            raise
         except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
             raise AdmissionError('too_few_venues') from None
         try:
+            if not isinstance(books, (list, tuple)) or len(books) != 2:
+                raise ValueError('invalid_books')
+            if expected_keys is not None:
+                if not isinstance(expected_keys, (list, tuple)) or len(expected_keys) != 2:
+                    raise ValueError('invalid_expected_keys')
             center = median(mids.values())
             current = []
-            for book in books:
+            for idx, (book, fx_mid) in enumerate(zip(books, fx_mids)):
                 row = book_dict(book)
+                # 若盘口携带显式来源身份（market_key 或 exchange），必须与目标腿精确一致；只读 fill_sim.Book 本身不含该字段。
+                if isinstance(row, dict):
+                    row_mk = row.get('market_key')
+                    if row_mk is not None and expected_keys is not None and row_mk != expected_keys[idx]:
+                        raise ValueError('book_identity_mismatch')
+                    row_ex = row.get('exchange')
+                    if row_ex is not None and row_ex != venues[idx]:
+                        raise ValueError('book_identity_mismatch')
                 bid, ask = dec(row['bids'][0][0]), dec(row['asks'][0][0])
                 if not 0 < bid <= ask:
                     raise ValueError('invalid_mid')
-                current.append(((bid+ask)/2-center)/center*10000)
+                mid_usdt = (bid + ask) / 2 * fx_mid
+                current.append((mid_usdt - center) / center * 10000)
             excess = dec(excess_bps)
             if len(current) != 2 or excess <= 0:
                 raise ValueError('invalid_excess')

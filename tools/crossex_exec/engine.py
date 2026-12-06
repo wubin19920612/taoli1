@@ -25,7 +25,7 @@ from .limits import HardLimits, DEFAULT_VAR
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details)
 from .stops import StopLocks
-from .baseline import BATCH_URLS, Baseline, pair_key_v2
+from .baseline import BATCH_URLS, FRESH_SECONDS, Baseline, pair_key_v2, supported_base
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import Settings, aster_volume_bucket, check_dex_open_switches, risk_settings, volume_floor
@@ -34,8 +34,8 @@ from .settlement_policy import (earliest_exit_deadline, is_funding_near_exit,
                                 min_next_funding_seconds, open_buffer_seconds)
 from .sizing import size_plan
 from .market import LIVE_FUNDING_TTL, REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
-from .open_interest import check_gate_send_oi, oi_urls, record_oi_failure
-from .universe import Universe, check_mapping_ratio, validate_resolved_market
+from .open_interest import check_gate_send_oi, is_oi_routed, oi_urls, record_oi_failure
+from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
 from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
@@ -323,6 +323,7 @@ class Engine:
         self.external_accounting=ExternalAccounting(store,self.external,clock)
         self.requested_markets=set()
         self.next_catalog=self.next_fees=0
+        self._last_dex_data_flags = None
         self.fee_keys=set()
         self.next_halt=0
         self.halt_attempts=0
@@ -433,8 +434,13 @@ class Engine:
         return [i for i in instruments if i.market.key in self.ws_markets]
 
     def ws_covered(self, instruments):
-        return (self.ws_books is not None and all(self.ws_markets.get(i.market.key) == i for i in instruments)
-                and self.ws_books.bus.compatible(*instruments))
+        if (self.ws_books is None or len(instruments) != 2
+                or not all(self.ws_markets.get(i.market.key) == i for i in instruments)):
+            return False
+        bus = self.ws_books.bus
+        if hasattr(bus, 'allows'):
+            return bool(bus.allows(*instruments))
+        return bool(bus.compatible(*instruments))
 
     def _ws_snapshot(self, instruments, limits, epochs=None, *, build_books=True):
         if self.ws_books is None:
@@ -588,8 +594,9 @@ class Engine:
                 fx_band = self._trading_fx_band(instruments, now)
                 pricing = (send_review(pair, orders, fees, now) if fx_band is None
                            else send_review(pair, orders, fees, now, fx_band=fx_band))
-                evidence=limits.outlier(venues,pair['last_books'],self.reference_snapshot(instruments),
-                                                      pricing['excess_bps'],self.clock())
+                evidence = self._check_outlier(limits, instruments, pair['last_books'],
+                                               self.reference_snapshot(instruments),
+                                               pricing['excess_bps'], self.clock(), fx_band=fx_band)
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
                             excess_at_open=pricing['excess_bps'])
                 pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
@@ -652,8 +659,8 @@ class Engine:
                     fx_band = self._trading_fx_band(instruments, now)
                     pricing = (send_review(pair, ordered, fees, now) if fx_band is None
                                else send_review(pair, ordered, fees, now, fx_band=fx_band))
-                    limits.outlier(tuple(i.market.exchange for i in instruments), pair['last_books'],
-                                   references, pricing['excess_bps'], self.clock())
+                    self._check_outlier(limits, instruments, pair['last_books'],
+                                        references, pricing['excess_bps'], self.clock(), fx_band=fx_band)
                     limits.books(pair['last_books'], self.clock(), send=True)
                     self._release_funding(pair, instruments, limits, expected=pair['funding'])
                     return
@@ -768,7 +775,13 @@ class Engine:
         if available is None:
             available = self._send_room(config, orders)
         common=[i.common() for i in instruments]
-        interests=pair['open_interests']
+        interests = pair['open_interests']
+        for idx, inst in enumerate(instruments):
+            if inst.market.exchange == 'lighter':
+                expected_mid = self._expected_oi_market_id(inst)
+                rec_ev = (interests[idx] or {}).get('evidence') if idx < len(interests) and isinstance(interests[idx], dict) else None
+                if expected_mid < 0 or not isinstance(rec_ev, dict) or rec_ev.get('market_id') != expected_mid:
+                    raise oi_missing_error(instruments, [idx], stage, 'lighter_oi_routing_changed')
         if now is None:
             now = self.clock()
         check_gate_send_oi(instruments,interests,now,stage,bounded_oi_failures)
@@ -792,7 +805,7 @@ class Engine:
             band = min(band, current_band)
         plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
                                depth_band_bps=band)
-        missing = [n for n, i in enumerate(instruments) if oi_urls(i.market) and n not in plan['oi_legs_used']]
+        missing = [n for n, i in enumerate(instruments) if is_oi_routed(i.market) and n not in plan['oi_legs_used']]
         if missing:
             raise oi_missing_error(instruments, missing, stage, 'not_used_by_sizing')
         if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
@@ -893,12 +906,21 @@ class Engine:
                             self._funding_review_cache[inst.market.key] = deepcopy(row)
         return deepcopy(rows)
 
+    def _expected_oi_market_id(self, inst):
+        if inst.market.exchange != 'lighter':
+            return None
+        routing = self.market.lighter_routing() if hasattr(self.market, 'lighter_routing') else {}
+        mid = routing.get(inst.market.raw_symbol)
+        # Lighter 缺当前路由时返回 -1 触发 _parse_instrument_oi 强拒绝（fail-closed）。
+        return mid if type(mid) is int and mid >= 0 else -1
+
     def _cached_oi_raw(self, inst, now):
-        """在缓存锁内校验接收时间和交易所原始时间戳。"""
+        """在缓存锁内校验接收时间、交易所原始时间戳与 Lighter 最新动态路由 ID。"""
         entry = self._oi_payload_cache.get(inst.market.key)
         if entry is not None and 0 <= now - entry['at'] < 120:
             try:
-                _parse_instrument_oi(inst, entry['raw'], None, now)
+                expected_mid = self._expected_oi_market_id(inst)
+                _parse_instrument_oi(inst, entry['raw'], None, now, expected_market_id=expected_mid)
             except OI_DATA_ERRORS:
                 return None
             return entry['raw']
@@ -908,7 +930,7 @@ class Engine:
         with self._review_cache_lock:
             now = self.clock()
             return any(not self._funding_cacheable(self._funding_review_cache.get(i.market.key), now)
-                       or (oi_urls(i.market) and self._cached_oi_raw(i, now) is None)
+                       or (is_oi_routed(i.market) and self._cached_oi_raw(i, now) is None)
                        for i in instruments)
 
     def _cached_or_fetch_oi_payloads(self, instruments, *, failures=None, watch_enabled=False, cache_only=False):
@@ -919,7 +941,7 @@ class Engine:
         with self._review_cache_lock:
             now = self.clock()
             for idx, inst in enumerate(instruments):
-                if not oi_urls(inst.market):
+                if not is_oi_routed(inst.market):
                     continue
                 raw = self._cached_oi_raw(inst, now)
                 if raw is None:
@@ -942,7 +964,7 @@ class Engine:
                 continue
             now = self.clock()
             try:
-                _parse_instrument_oi(inst, raw, None, now)
+                _parse_instrument_oi(inst, raw, None, now, expected_market_id=self._expected_oi_market_id(inst))
             except OI_DATA_ERRORS:
                 continue
             with self._review_cache_lock:
@@ -950,9 +972,12 @@ class Engine:
         expired_cached = []
         now_after = self.clock()
         for idx, inst in enumerate(instruments):
-            if idx not in missing_indices and oi_urls(inst.market):
+            if idx not in missing_indices and is_oi_routed(inst.market):
                 try:
-                    _parse_instrument_oi(inst, rows[idx], None, now_after)
+                    _parse_instrument_oi(
+                        inst, rows[idx], None, now_after,
+                        expected_market_id=self._expected_oi_market_id(inst),
+                    )
                 except OI_DATA_ERRORS:
                     with self._review_cache_lock:
                         self._oi_payload_cache.pop(inst.market.key, None)
@@ -1005,6 +1030,8 @@ class Engine:
                 instruments[1].spec.quote,
                 persist_unchanged=persist_unchanged,
             )
+        if persist_unchanged:
+            return self.baseline.require(base, *(i.market.exchange for i in instruments))
         return self.baseline.require(
             base, *(i.market.exchange for i in instruments), persist_unchanged=persist_unchanged
         )
@@ -1027,6 +1054,41 @@ class Engine:
         if isinstance(raw_fx, dict):
             return require_trading_fx(raw_fx, now, coin='USDC')
         raise ValueError('fx_unavailable')
+
+    def _check_outlier(self, limits, instruments, books, references, excess_bps, now, *, fx_band=None):
+        venues = tuple(i.market.exchange for i in instruments)
+        needs_dex_fx = any(i.spec.quote != 'USDT' or i.market.exchange not in BATCH_URLS for i in instruments)
+        if not needs_dex_fx:
+            return limits.outlier(venues, books, references, excess_bps, now)
+        band = fx_band
+        if band is None:
+            try:
+                band = self._trading_fx_band(instruments, now)
+            except Exception:
+                band = None
+        return limits.outlier(
+            venues, books, references, excess_bps, now,
+            quotes=tuple(i.spec.quote for i in instruments), fx_band=band,
+            expected_keys=tuple(i.market.key for i in instruments),
+        )
+
+    def sync_bus_fx(self, bus=None, now=None, *, snapshot=None):
+        target = bus if bus is not None else getattr(self.ws_books, 'bus', None)
+        if target is None:
+            return
+        snap = snapshot
+        if snap is None:
+            snap = self.account_cache.value if self.account_cache.value is not None else self.snapshot
+        raw_usdc = ((snap or {}).get('external_fx') or {}).get('USDC') if isinstance(snap, dict) else None
+        if raw_usdc:
+            try:
+                at = self.clock() if now is None else now
+                band = trading_fx_band('USDC', raw_usdc, at) if isinstance(raw_usdc, list) else require_trading_fx(raw_usdc, at, coin='USDC')
+                target.set_fx_bounds('USDC', band['bid_min'], band['ask_max'], band['expires_at'])
+                return
+            except Exception:
+                pass
+        target.clear_fx_bounds('USDC')
 
     def _top_pricing(self, instruments, books, baseline, values, limits, now, *, fx_band=None):
         # 开仓通道已将两腿归一到共同单位。最优档给出任意可成交数量的毛价差上界。
@@ -1099,7 +1161,7 @@ class Engine:
         values=config['values']
         limits=self.opening_limits.restricted(values)
         common=[i.common() for i in instruments]
-        routed_legs=[n for n,i in enumerate(instruments) if oi_urls(i.market)]
+        routed_legs=[n for n,i in enumerate(instruments) if is_oi_routed(i.market)]
         failures=[]
         try:
             payloads=(self.prewarmer.interests(instruments, self.clock()) if ws_epochs is not None and self.ws_covered(instruments) else
@@ -1193,8 +1255,9 @@ class Engine:
                             min_excess_bps=min_net,min_target_net_bps=min_target,
                             convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs)
                 fill.update(sizing=sizing,open_interests=interests)
-                evidence=limits.outlier(tuple(i.market.exchange for i in instruments),books,
-                    self.reference_snapshot(instruments),fill['excess_bps'],self.clock())
+                evidence = self._check_outlier(limits, instruments, books,
+                                               self.reference_snapshot(instruments),
+                                               fill['excess_bps'], self.clock(), fx_band=fx_band)
                 checkpoint='final'
                 limits.books(books,self.clock())
                 if first_book_timing is not None:
@@ -1629,17 +1692,7 @@ class Engine:
                     timing['fx_ms'] = round(max(0.0, time.monotonic() - t_fx) * 1000, 1)
         elif timing is not None:
             timing['fx_ms'] = 0.0
-        bus = getattr(self.ws_books, 'bus', None)
-        if bus is not None:
-            raw_usdc = (snapshot.get('external_fx') or {}).get('USDC')
-            if raw_usdc:
-                try:
-                    band = trading_fx_band('USDC', raw_usdc, self.clock())
-                    bus.set_fx_bounds('USDC', band['bid_min'], band['ask_max'], band['expires_at'])
-                except Exception:
-                    bus.clear_fx_bounds('USDC')
-            else:
-                bus.clear_fx_bounds('USDC')
+        self.sync_bus_fx(snapshot=snapshot)
         t_val = time.monotonic()
         try:
             return value_snapshot(snapshot,self.clock())
@@ -1675,6 +1728,14 @@ class Engine:
 
     def refresh_reference(self):
         now=self.clock()
+        try:
+            vals = self.settings.read()['values']
+            dex_flags = (vals.get('hl_data_enabled', 0) == 1, vals.get('lighter_data_enabled', 0) == 1)
+        except Exception:
+            dex_flags = (False, False)
+        if self._last_dex_data_flags is not None and dex_flags != self._last_dex_data_flags:
+            self.next_catalog = 0
+        self._last_dex_data_flags = dex_flags
         if now>=self.next_catalog:
             try:
                 self.market.bootstrap(self.bases)
@@ -1738,6 +1799,149 @@ class Engine:
                 mids={}
             self.baseline.record(mids,bases,at=started,active=lambda: not self._closed,
                                  quotes_valid=lambda: 0<=self.clock()-started<=20)
+            try:
+                self._sample_v2_baselines(started)
+            except Exception as error:
+                details = exception_details(error)
+                self.background_error('exec-baseline-v2', details['error_type'], details['location'])
+
+    def _sample_v2_baselines(self, started):
+        """二期 V2 有向基线采样：HL 使用实时盘口 midPx，Lighter 仅使用新鲜 WS L2 盘口中价（绝不用陈旧成交价）。"""
+        sample_now = self.clock()
+        if self._closed or not 0 <= sample_now - started <= 20:
+            return
+        try:
+            vals = self.settings.read()['values']
+            hl_on = vals.get('hl_data_enabled', 0) == 1
+            lighter_on = vals.get('lighter_data_enabled', 0) == 1
+            min_vol = dec(vals['sampling_min_quote_volume_usd'])
+        except Exception:
+            return
+        if not (hl_on or lighter_on):
+            return
+        # 1. 获取采样时点新鲜未脱锚 USDC FX 证明（统一使用 sample_now，防止真实推进时钟下误判为未来时间）
+        band = None
+        snap = self.account_cache.value if self.account_cache.value is not None else self.snapshot
+        ext_fx = snap.get('external_fx') if isinstance(snap, dict) else None
+        raw_usdc = ext_fx.get('USDC') if isinstance(ext_fx, dict) else None
+        if raw_usdc:
+            try:
+                band = (trading_fx_band('USDC', raw_usdc, sample_now) if isinstance(raw_usdc, list)
+                        else require_trading_fx(raw_usdc, sample_now, coin='USDC'))
+            except Exception:
+                band = None
+        if band is None and hasattr(self.market, 'spot_fx'):
+            try:
+                fx_map = self.market.spot_fx(['USDC'])
+                sample_now = self.clock()
+                fx_rows = fx_map.get('USDC') if isinstance(fx_map, dict) else None
+                if fx_rows:
+                    band = trading_fx_band('USDC', fx_rows, sample_now)
+            except Exception:
+                band = None
+        if band is None or not 0 <= sample_now - started <= 20:
+            return
+        fx_median = (dec(band['bid_min']) + dec(band['ask_max'])) / 2
+        if fx_median <= 0:
+            return
+        ticker_rows = self.market.last_ticker_rows() if hasattr(self.market, 'last_ticker_rows') else {}
+        mapping = dict(getattr(self.market, 'mapping', None) or {})
+        if not mapping:
+            return
+        # 复用与协调器一致的歧义映射剔除规则：同一 market_key 命中多条确认映射时标为 None 并整条跳过。
+        confirmed = {}
+        for item in self.universe.mappings():
+            if item.get('available', True) and item['status'] == 'confirmed':
+                for leg in item['legs']:
+                    mk = leg['market_key']
+                    confirmed[mk] = None if mk in confirmed else (item['base'], dec(leg['quantity_multiplier']))
+        decisions = self.universe._decisions()
+        ws_markets = getattr(self, 'ws_markets', None) or {}
+        by_base = {}
+        for key, inst in mapping.items():
+            if key in confirmed and confirmed[key] is None:
+                continue
+            ex = inst.market.exchange
+            if ex == 'hyperliquid' and not hl_on:
+                continue
+            if ex == 'lighter' and not lighter_on:
+                continue
+            if ex not in BATCH_URLS and ex not in ('hyperliquid', 'lighter'):
+                continue
+            if (inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
+                    or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES
+                    or decisions.get(inst.spec.base, {}).get('category') in ('pre_ipo', 'commodity')):
+                continue
+            base, mult = confirmed.get(key, (inst.spec.base, dec(1)))
+            if not supported_base(base):
+                continue
+            trow = ticker_rows.get(key)
+            vol = dec(0)
+            if trow is not None and 0 <= sample_now - trow.get('at', -1e20) <= FRESH_SECONDS:
+                try:
+                    vol = dec(trow['volume'])
+                except Exception:
+                    vol = dec(0)
+            if ex == 'lighter':
+                # 严格禁止 Lighter 用 last_trade_price 采样基线；仅采信新鲜 WS L2 盘口中价，并兼容确认映射避免双重除乘数。
+                ws = self.ws_books
+                if ws is None or not hasattr(ws, 'read_books'):
+                    continue
+                ws_inst = ws_markets.get(key) or inst
+                books_res, _ = ws.read_books([ws_inst], sample_now, max_age=30.0)
+                if not books_res or len(books_res) != 1:
+                    continue
+                try:
+                    b = books_res[0]
+                    bid, ask = dec(b.bids[0][0]), dec(b.asks[0][0])
+                    if not 0 < bid <= ask:
+                        continue
+                    # read_books 已按 ws_inst.multiplier 折算为共同单位，还原原生价后再按 confirmed mult 归一化。
+                    mid = (bid + ask) / 2 * ws_inst.multiplier / mult
+                except Exception:
+                    continue
+            else:
+                if (trow is None or trow.get('price_basis') == 'last_trade_price'
+                        or not 0 <= sample_now - trow.get('at', -1e20) <= FRESH_SECONDS):
+                    continue
+                try:
+                    mid = dec(trow['mid']) / mult
+                    if mid <= 0:
+                        continue
+                except Exception:
+                    continue
+            by_base.setdefault(base, []).append((ex, inst.market.raw_symbol, inst.spec.quote, mid, vol))
+        observations = []
+        for base, legs in by_base.items():
+            if not any(vol >= min_vol for _, _, _, _, vol in legs):
+                continue
+            # 同币同所若存在多合约歧义则整所剔除，与 V1 sample_quotes 口径一致。
+            unique = {}
+            ambiguous = set()
+            for leg in legs:
+                ex = leg[0]
+                if ex in unique or ex in ambiguous:
+                    ambiguous.add(ex)
+                    unique.pop(ex, None)
+                else:
+                    unique[ex] = leg
+            clean_legs = list(unique.values())
+            if len(clean_legs) < 2:
+                continue
+            for buy_leg in clean_legs:
+                for sell_leg in clean_legs:
+                    if buy_leg[0] == sell_leg[0]:
+                        continue
+                    if (buy_leg[0] in BATCH_URLS and sell_leg[0] in BATCH_URLS
+                            and buy_leg[2] == 'USDT' and sell_leg[2] == 'USDT'):
+                        continue
+                    observations.append((
+                        base, buy_leg[0], sell_leg[0],
+                        buy_leg[1], sell_leg[1], buy_leg[2], sell_leg[2],
+                        str(buy_leg[3]), str(sell_leg[3]), str(fx_median),
+                    ))
+        if observations:
+            self.baseline.record_v2(observations, now=sample_now, active=lambda: not self._closed)
 
     def start_background(self,bases):
         self.bases=tuple(bases)
@@ -2678,13 +2882,14 @@ class Engine:
                         taker_error.top_gap_bps = error.top_gap_bps
                         raise taker_error from error
                 raise
-            routed_legs = [n for n, inst in enumerate(instruments) if oi_urls(inst.market)]
+            routed_legs = [n for n, inst in enumerate(instruments) if is_oi_routed(inst.market)]
             if any(n not in quote['sizing']['oi_legs_used'] for n in routed_legs):
                 missing = (n for n in routed_legs if n not in quote['sizing']['oi_legs_used'])
                 raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
             limits = self.opening_limits.restricted(values)
-            evidence = limits.outlier(tuple(i.market.exchange for i in instruments), books,
-                                      self.reference_snapshot(instruments), quote['excess_bps'], self.clock())
+            evidence = self._check_outlier(limits, instruments, books,
+                                           self.reference_snapshot(instruments),
+                                           quote['excess_bps'], self.clock())
             limits.books(books, self.clock())
             quote.update(taker_fees=fees)
             return books, quote, evidence, True
@@ -3204,7 +3409,7 @@ class Engine:
                 self.check_order(order)
                 now_oi = self.clock()
                 check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
-                stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if oi_urls(inst.market)}
+                stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if is_oi_routed(inst.market)}
                             | set(pair['sizing']['oi_legs_used'])
                             if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
                 if stale_oi:
@@ -3285,8 +3490,8 @@ class Engine:
         excess = maker.release_edge(reservation, books, order, instruments, fees, rate, pair['funding'],
                                     baseline, values, limits, now)
         if posting:
-            limits.outlier(tuple(i.market.exchange for i in instruments), books, self.reference_snapshot(instruments),
-                           excess, self.clock())
+            self._check_outlier(limits, instruments, books, self.reference_snapshot(instruments),
+                                excess, self.clock(), fx_band=fx_band)
             limits.books(books, self.clock(), send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')

@@ -3,9 +3,17 @@ from collections import defaultdict
 import threading
 import time
 
+from tools.fill_sim.core import dec
 from tools.fill_sim.funding import parse_funding
-from .market import LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi, funding_window, history_url, settled_history
-from .open_interest import BATCH_OI_URLS, oi_urls, split_public_batch
+from .hl_public import (hl_current_funding_snapshot, hl_funding_history_payload,
+                        hl_meta_and_ctxs_payload, hl_open_interest_record,
+                        parse_hl_funding_history, parse_hl_meta_and_ctxs)
+from .lighter_public import (LIGHTER_FUNDING_RATES_URL, LIGHTER_ORDER_BOOK_DETAILS_URL,
+                             lighter_open_interest_record, parse_lighter_current_funding,
+                             parse_lighter_funding_history, parse_lighter_order_book_details)
+from .market import (LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi, funding_window,
+                     history_url, lighter_funding_history_url, settled_history)
+from .open_interest import BATCH_OI_URLS, is_oi_routed, oi_urls, split_public_batch
 
 
 FUNDING_URLS = {
@@ -132,6 +140,9 @@ class Prewarmer:
                     self.hot[inst.market.key] = self.market.clock()
 
     def funding(self, instruments, now):
+        lighter_routing = (self.market.lighter_routing()
+                           if any(i.market.exchange == 'lighter' for i in instruments)
+                           and hasattr(self.market, 'lighter_routing') else {})
         result = []
         with self.lock:
             for inst in instruments:
@@ -141,6 +152,11 @@ class Prewarmer:
                 if (not snap or not history or not 0 <= now - snap['captured_at'] < LIVE_FUNDING_TTL
                         or not history[0] <= now < min(history[1], snap['next'] - 5)):
                     raise ValueError('funding_unavailable')
+                if inst.market.exchange == 'lighter':
+                    cur_mid = lighter_routing.get(inst.market.raw_symbol)
+                    hist_mid = history[3] if len(history) >= 4 else None
+                    if type(cur_mid) is not int or snap.get('market_id') != cur_mid or hist_mid != cur_mid:
+                        raise ValueError('funding_unavailable')
                 result.append(dict(funding_window(history[2], snap, now, history[0]),
                                    funding_generation=self.funding_versions[key]))
         return result
@@ -148,16 +164,25 @@ class Prewarmer:
     def interests(self, instruments, now):
         with self.lock:
             rows = [self.oi.get(i.market.key) for i in instruments]
+        lighter_routing = (self.market.lighter_routing()
+                           if any(i.market.exchange == 'lighter' for i in instruments)
+                           and hasattr(self.market, 'lighter_routing') else {})
         routed = 0
         result = []
         for inst, raw in zip(instruments, rows):
-            if not oi_urls(inst.market):
+            if not is_oi_routed(inst.market):
                 result.append(None)
                 continue
             routed += 1
             if not raw:
                 raise ValueError('oi_missing')
-            _parse_instrument_oi(inst, raw, None, now)
+            if inst.market.exchange == 'lighter':
+                expected_mid = lighter_routing.get(inst.market.raw_symbol)
+                if type(expected_mid) is not int or expected_mid < 0:
+                    raise ValueError('oi_missing')
+                _parse_instrument_oi(inst, raw, None, now, expected_market_id=expected_mid)
+            else:
+                _parse_instrument_oi(inst, raw, None, now)
             result.append(raw)
         if not routed:
             raise ValueError('oi_missing')
@@ -172,11 +197,15 @@ class Prewarmer:
                             if k in self.current and h[0] <= now < min(h[1], self.current[k]['next'] - 5)}
             oi_keys = {k for k in self.oi
                        if k not in self.oi_at or 0 <= now - self.oi_at[k] < 240}
+        lighter_breaker = getattr(self.market, 'lighter_breaker', None)
+        lighter_open = bool(lighter_breaker is not None and lighter_breaker.is_open(now))
         for ex, members in groups.items():
+            if ex == 'lighter' and lighter_open:
+                continue
             if ex in INFO_URLS:
                 yield (ex, 'info', ''), -2
             yield (ex, 'funding', ''), -1
-            if ex in BATCH_OI_URLS and ex != 'bybit':
+            if (ex in BATCH_OI_URLS and ex != 'bybit') or ex == 'lighter':
                 yield (ex, 'oi', ''), 0
             for raw, inst in members.items():
                 key = inst.market.key
@@ -200,6 +229,10 @@ class Prewarmer:
         if not members or (symbol and inst is None):
             return 5
         clock = self.market.clock
+        if ex == 'hyperliquid':
+            return self._fetch_hl(kind, symbol, inst, members, expected_gens, expected_sym_gen, clock)
+        if ex == 'lighter':
+            return self._fetch_lighter(kind, symbol, inst, members, expected_gens, expected_sym_gen, clock)
         if kind == 'history':
             url = history_url(inst.market, clock())
         elif kind == 'info':
@@ -311,6 +344,194 @@ class Prewarmer:
                 self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
         return 30 if kind == 'funding' else 90
 
+    def _fetch_hl(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
+        if kind == 'history':
+            data = self.market.fetch_hl_info(hl_funding_history_payload(symbol, clock()))
+            at = clock()
+            with self.lock:
+                if self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
+            series = parse_hl_funding_history(symbol, data, at)[-128:]
+            with self.lock:
+                cur = self.current.get(inst.market.key)
+                if cur is None or self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
+                ttl = max(0, min(1800, cur['next'] - at - 5))
+                self.history[inst.market.key] = (at, at + ttl, series)
+                self.funding_versions[inst.market.key] += 1
+            return max(5, ttl)
+        if kind != 'funding':
+            return 90
+        data = self.market.fetch_hl_info(hl_meta_and_ctxs_payload())
+        at = clock()
+        parsed_meta = parse_hl_meta_and_ctxs(data, at)
+        with self.lock:
+            active_members = {
+                raw: member for raw, member in members.items()
+                if expected_gens.get(member.market.key) is not None
+                and self._active_gen.get(member.market.key) == expected_gens[member.market.key]
+            }
+        if not active_members:
+            return 30
+        current, interests, interest_stamps = {}, {}, {}
+        for raw, member in active_members.items():
+            key = member.market.key
+            ctx = parsed_meta.get(raw)
+            if ctx is None:
+                continue
+            try:
+                current[key] = hl_current_funding_snapshot(ctx, at)
+            except OI_DATA_ERRORS:
+                pass
+            try:
+                payload = [hl_open_interest_record(member, ctx, at)]
+                parsed_oi = _parse_instrument_oi(member, payload, None, at)
+                interests[key] = payload
+                interest_stamps[key] = _oi_timestamp(parsed_oi, at)
+            except OI_DATA_ERRORS:
+                pass
+        with self.lock:
+            same_gen_keys = {
+                k for k, gen in expected_gens.items()
+                if gen is not None and self._active_gen.get(k) == gen
+            }
+            for member in active_members.values():
+                key = member.market.key
+                if key not in same_gen_keys:
+                    continue
+                self.funding_versions[key] += 1
+                self.current.pop(key, None)
+                self.oi.pop(key, None)
+                self.oi_at.pop(key, None)
+            self.current.update({k: v for k, v in current.items() if k in same_gen_keys})
+            self.oi.update({k: v for k, v in interests.items() if k in same_gen_keys})
+            self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
+        return 30
+
+    def _fetch_lighter(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
+        routing = self.market.lighter_routing() if hasattr(self.market, 'lighter_routing') else {}
+        if kind == 'history':
+            mid = routing.get(symbol)
+            if type(mid) is not int or mid < 0:
+                with self.lock:
+                    if self._active_gen.get(inst.market.key) == expected_sym_gen:
+                        self.history.pop(inst.market.key, None)
+                return 30
+            data = self.market.fetch_lighter(lighter_funding_history_url(mid, clock()))
+            at = clock()
+            with self.lock:
+                if self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
+            parsed = parse_lighter_funding_history(data, at)
+            if not parsed['history_ok']:
+                with self.lock:
+                    if self._active_gen.get(inst.market.key) == expected_sym_gen:
+                        self.history.pop(inst.market.key, None)
+                return 30
+            series = tuple((dec(ts), dec(r)) for ts, r in parsed['samples'])[-128:]
+            latest_routing = self.market.lighter_routing() if hasattr(self.market, 'lighter_routing') else {}
+            with self.lock:
+                if self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
+                cur = self.current.get(inst.market.key)
+                if cur is None or cur.get('market_id') != mid or latest_routing.get(symbol) != mid:
+                    self.history.pop(inst.market.key, None)
+                    return 5
+                ttl = max(0, min(1800, cur['next'] - at - 5))
+                self.history[inst.market.key] = (at, at + ttl, series, mid)
+                self.funding_versions[inst.market.key] += 1
+            return max(5, ttl)
+        url = LIGHTER_FUNDING_RATES_URL if kind == 'funding' else LIGHTER_ORDER_BOOK_DETAILS_URL
+        data = self.market.fetch_lighter(url)
+        at = clock()
+        with self.lock:
+            active_members = {
+                raw: member for raw, member in members.items()
+                if expected_gens.get(member.market.key) is not None
+                and self._active_gen.get(member.market.key) == expected_gens[member.market.key]
+            }
+        if not active_members:
+            return 30 if kind == 'funding' else 90
+        current, interests, interest_stamps = {}, {}, {}
+        if kind == 'oi':
+            # 单次解析整份 orderBookDetails，避免按合约循环 O(N*M) 重复解析，并强绑定 routing market_id。
+            parsed_catalog = parse_lighter_order_book_details(data, at)
+        else:
+            parsed_catalog = None
+        for raw, member in active_members.items():
+            key = member.market.key
+            mid = routing.get(raw)
+            if type(mid) is not int or mid < 0:
+                continue
+            if kind == 'funding':
+                try:
+                    current[key] = parse_lighter_current_funding(data, raw, at, expected_market_id=mid)
+                except OI_DATA_ERRORS:
+                    pass
+            else:
+                info = parsed_catalog.get(raw) if parsed_catalog is not None else None
+                if info is None or info.get('market_id') != mid:
+                    continue
+                try:
+                    oi_base = dec(info['open_interest_base'])
+                    last_px = dec(info['last_trade_price'])
+                    oi_usd = oi_base * last_px
+                    if oi_base <= 0 or last_px <= 0 or not oi_usd.is_finite():
+                        continue
+                    rec = {
+                        'market_key': member.market.key,
+                        'symbol': raw,
+                        'oi_usd': str(oi_usd),
+                        'oi_base': str(oi_base),
+                        'last_trade_price': str(last_px),
+                        'valuation_basis': 'last_trade_price',
+                        'received_at': info['received_at'],
+                        'quote': 'USDC',
+                        'market_id': mid,
+                    }
+                    payload = [rec]
+                    parsed_oi = _parse_instrument_oi(member, payload, None, at)
+                    interests[key] = payload
+                    interest_stamps[key] = _oi_timestamp(parsed_oi, at)
+                except OI_DATA_ERRORS:
+                    pass
+        latest_routing = self.market.lighter_routing() if hasattr(self.market, 'lighter_routing') else {}
+        with self.lock:
+            same_gen_keys = {
+                k for k, gen in expected_gens.items()
+                if gen is not None and self._active_gen.get(k) == gen
+            }
+            for raw, member in active_members.items():
+                key = member.market.key
+                if key not in same_gen_keys:
+                    continue
+                cur_mid = latest_routing.get(raw)
+                if kind == 'funding':
+                    prev = self.current.get(key)
+                    nxt = current.get(key)
+                    if nxt is not None and nxt.get('market_id') != cur_mid:
+                        nxt = None
+                        current.pop(key, None)
+                    # market_id 变更或缺失时同步失效历史与 OI，严禁跨合约复用旧资金费历史。
+                    if nxt is None or (prev is not None and prev.get('market_id') != nxt.get('market_id')):
+                        self.history.pop(key, None)
+                        self.oi.pop(key, None)
+                        self.oi_at.pop(key, None)
+                    self.funding_versions[key] += 1
+                    self.current.pop(key, None)
+                else:
+                    if key in interests and interests[key][0].get('market_id') != cur_mid:
+                        interests.pop(key, None)
+                        interest_stamps.pop(key, None)
+                    self.oi.pop(key, None)
+                    self.oi_at.pop(key, None)
+            if kind == 'funding':
+                self.current.update({k: v for k, v in current.items() if k in same_gen_keys})
+            else:
+                self.oi.update({k: v for k, v in interests.items() if k in same_gen_keys})
+                self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
+        return 30 if kind == 'funding' else 90
+
     def _public_loop(self):
         while not self.stop_event.is_set():
             now = time.monotonic()
@@ -331,6 +552,10 @@ class Prewarmer:
             except Exception:
                 self.errors[ex] = min(6, self.errors.get(ex, 0) + 1)
                 delay = 2 ** self.errors[ex]
+                if ex == 'lighter' and getattr(self.market, 'lighter_breaker', None) is not None:
+                    rem = self.market.lighter_breaker.status(self.market.clock()).get('remaining_s')
+                    if isinstance(rem, (int, float)) and rem > 0:
+                        delay = max(delay, float(rem))
                 backoff = delay
             finally:
                 self.budget.finish(ex, time.monotonic(), backoff)
