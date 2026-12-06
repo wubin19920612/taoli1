@@ -28,9 +28,11 @@ from .api import start_api
 from .equity import EquityAdmin
 from tools.fill_sim.network import ShadowAPI
 from .management import phase3_runtime
+from .policy import Instrument
 from .prewarm import Prewarmer, PublicBudget
 from .trigger_bus import CandidateBus, WakeHub
 from .ws_books import WsBooks, URLS
+from .ws_residency import MAX_SLOTS, ResidencyPlanner
 
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
@@ -347,6 +349,110 @@ class Phase3Coordinator:
         self.markets = {}
         self.eligible_count = 0
         self._select_cache = None
+        self.planner = ResidencyPlanner(capacity=MAX_SLOTS)
+        self._last_plan = None
+        self._pinned_overflow_alerted = False
+        self._pinned_read_failed_alerted = False
+        self._known_pinned_keys = frozenset()
+        self._last_maker_pair = None
+        self._last_maker_pair_ok = False
+        self._last_target_markets = {}
+        self._last_target_classes = {}
+        self._last_allowed_edges = frozenset()
+        self._last_priority_keys = frozenset()
+        self._last_freeze_evictions = False
+        self._next_pending_drain = 0
+        self._synced_ws_topology_ver = -1
+        self._resting_register_retry = False
+        self._reconcile_count = 0
+        self._retire_count = 0
+
+    def _safe_alert(self, reason, **details):
+        """隔离告警存储/回调异常，绝不因告警失败中断安全腿维护。"""
+        ok = True
+        try:
+            self.store.event('ALERT', dict(reason=reason, **details))
+        except Exception:
+            ok = False
+        if self.engine.alert_sink:
+            try:
+                self.engine.alert_sink(reason)
+            except Exception:
+                ok = False
+        return ok
+
+    def _pinned_instruments(self):
+        """收集所有安全固定腿（活跃持仓、resting maker、在途/未知订单）。任一来源读取不完整返回 complete=False。"""
+        pinned = {}
+        complete = True
+        catalog = self.engine.market.mapping
+
+        def add_inst(raw_inst):
+            nonlocal complete
+            if not raw_inst:
+                complete = False
+                return
+            try:
+                inst = raw_inst if hasattr(raw_inst, 'market') else Instrument.load(raw_inst)
+                key = inst.market.key
+                cat_inst = catalog.get(key)
+                chosen = cat_inst if cat_inst is not None else inst
+                if chosen.market.exchange in URLS and chosen.market.market_type == 'future':
+                    pinned[key] = replace(chosen)
+            except Exception:
+                complete = False
+
+        try:
+            for pair in self.store.pairs(active=True):
+                raw_insts = pair.get('instruments') if isinstance(pair, dict) else None
+                if not isinstance(raw_insts, (list, tuple)) or len(raw_insts) != 2:
+                    complete = False
+                if isinstance(raw_insts, (list, tuple)):
+                    for raw_inst in raw_insts:
+                        add_inst(raw_inst)
+        except Exception:
+            complete = False
+
+        try:
+            maker_pair = self.engine.active_maker_pair()
+            self._last_maker_pair_ok = True
+        except Exception:
+            maker_pair = None
+            self._last_maker_pair_ok = False
+            complete = False
+        self._last_maker_pair = maker_pair
+        if maker_pair is not None:
+            raw_insts = maker_pair.get('instruments') if isinstance(maker_pair, dict) else None
+            if not isinstance(raw_insts, (list, tuple)) or len(raw_insts) != 2:
+                complete = False
+            if isinstance(raw_insts, (list, tuple)):
+                for raw_inst in raw_insts:
+                    add_inst(raw_inst)
+
+        try:
+            for order in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT', 'TERMINAL', 'REJECTED')):
+                if not isinstance(order, dict):
+                    complete = False
+                    continue
+                add_inst(order.get('instrument'))
+        except Exception:
+            complete = False
+
+        return pinned, complete
+
+    @staticmethod
+    def _edges_from_classes(markets, classes):
+        edges = set()
+        items = list(markets.items())
+        for idx, (ka, ia) in enumerate(items):
+            ca = classes.get(ka)
+            if ca is None:
+                continue
+            for kb, ib in items[idx + 1:]:
+                if ia.market.exchange != ib.market.exchange and ca == classes.get(kb):
+                    edges.add((ka, kb))
+                    edges.add((kb, ka))
+        return frozenset(edges)
 
     def _select(self):
         engine = self.engine
@@ -400,61 +506,173 @@ class Phase3Coordinator:
                                   bases_key, universe_sig, eligible_groups, eligible_keys, self.eligible_count)
         lookup = getattr(self.store, 'market_tickers', None)
         quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
-        def priority(group):
-            return (all(i.market.key in self.markets for i in group),
-                    max((float(quotes.get(i.market.key, {}).get('volume') or 0) for i in group), default=0))
-        # 以完整币组计入驻留上限。未订阅的币组仍可走 Shadow。
-        markets = {}
-        classes = {}
-        for identity, group in sorted(eligible_groups, key=lambda item: priority(item[1]), reverse=True):
-            if len(markets) + len(group) <= 192:
-                markets.update((i.market.key, replace(i)) for i in group)
-                classes.update((i.market.key, identity) for i in group)
-        return markets, classes
+        pinned, complete = self._pinned_instruments()
+        if not complete:
+            if not self._pinned_read_failed_alerted and self._safe_alert('ws_pinned_read_failed'):
+                self._pinned_read_failed_alerted = True
+            # 安全腿采集不完整时，按 WS 实际槽位冻结驱逐、严禁误删在途订阅，并保留已知及新确认的 Pinned 优先级。
+            frozen_markets = dict(self.markets)
+            if self.ws is not None and hasattr(self.ws, 'snapshot_markets'):
+                frozen_markets.update(self.ws.snapshot_markets())
+            frozen_classes = dict(getattr(self, 'classes', {}))
+            for k, inst in pinned.items():
+                frozen_markets[k] = inst
+            self._known_pinned_keys = self._known_pinned_keys | frozenset(pinned)
+            self._last_freeze_evictions = True
+            self._last_plan = None
+            return frozen_markets, frozen_classes
+        self._pinned_read_failed_alerted = False
+        self._last_freeze_evictions = False
+        now = getattr(self.engine, 'clock', time.time)()
+        plan = self.planner.plan(
+            eligible_groups,
+            quotes,
+            pinned_keys=pinned.keys(),
+            pinned_instruments=pinned,
+            now=now,
+        )
+        self._known_pinned_keys = plan.pinned_keys
+        self._last_plan = plan
+        return plan.markets, plan.classes
 
     def refresh(self):
         row = phase3_runtime(self.store, self.config.get('CROSSEX_PHASE3_MODE'))
         invalid = row.get('source') == 'invalid'
         if invalid and not getattr(self, 'invalid', False):
-            self.store.event('ALERT', dict(reason='invalid_phase3_runtime'))
-            if self.engine.alert_sink:
-                self.engine.alert_sink('invalid_phase3_runtime')
+            self._safe_alert('invalid_phase3_runtime')
         recovered = getattr(self, 'invalid', False) != invalid
         self.invalid = invalid
         mode = row['mode']
         now = getattr(time, 'monotonic', time.time)()
-        if not recovered and row['version'] == self.version and (not mode or now < self.next_catalog):
+        has_pending = bool(self.ws and getattr(self.ws, 'occupancy', lambda: {})().get('pending_adds'))
+        ws_topo_ver = self.ws.topology_version() if (self.ws and hasattr(self.ws, 'topology_version')) else -1
+        topo_changed = bool(self.ws and ws_topo_ver != self._synced_ws_topology_ver)
+        disable_needed = not mode and (self.ws is not None or bool(self.markets) or row['version'] != self.version or recovered)
+        plan_due = (recovered or row['version'] != self.version or disable_needed
+                    or (mode > 0 and (now >= self.next_catalog or self.ws is None)))
+        if not plan_due:
+            # 1) 若 WS 线程刚因退订 ACK 自动接纳了新腿（拓扑版本推进）或仍有待排空队列，立即同步引擎与预热器而不重跑 planner。
+            if mode and self.ws is not None:
+                if has_pending and now >= self._next_pending_drain:
+                    self.ws.reconcile(
+                        self._last_target_markets,
+                        capacity=MAX_SLOTS,
+                        allowed_edges=self._last_allowed_edges,
+                        priority_keys=self._last_priority_keys,
+                        freeze_evictions=self._last_freeze_evictions,
+                    )
+                    self._reconcile_count += 1
+                    self._next_pending_drain = now + 1
+                    topo_changed = True
+                if topo_changed:
+                    if hasattr(self.ws, 'active_markets_with_version'):
+                        active_markets, synced_ver = self.ws.active_markets_with_version()
+                    else:
+                        active_markets = self.ws.active_markets()
+                        synced_ver = self.ws.topology_version() if hasattr(self.ws, 'topology_version') else -1
+                    if self.warmer is not None and hasattr(self.warmer, 'reconcile'):
+                        self.warmer.reconcile(active_markets.values())
+                    self.engine.ws_markets = self.markets = active_markets
+                    self.classes = {k: v for k, v in self._last_target_classes.items() if k in active_markets}
+                    self._synced_ws_topology_ver = synced_ver
+                if mode >= 2 and self._resting_register_retry:
+                    self._register_resting_maker()
             return
+        self._last_plan = None
+        self._last_maker_pair = None
+        self._last_maker_pair_ok = False
         markets, classes = self._select() if mode else ({}, {})
-        changed = markets != self.markets or classes != getattr(self, 'classes', {})
-        if changed or not mode:
+        plan = self._last_plan
+        pinned_overflow = bool(plan and plan.pinned_overflow)
+        if pinned_overflow and not self._pinned_overflow_alerted:
+            if self._safe_alert('ws_pinned_overflow', pinned=len(plan.pinned_keys), capacity=MAX_SLOTS):
+                self._pinned_overflow_alerted = True
+        elif not pinned_overflow:
+            self._pinned_overflow_alerted = False
+        allowed_edges = (plan.allowed_edges if plan is not None
+                         else self._edges_from_classes(markets, classes))
+        priority_keys = frozenset(plan.pinned_keys if plan is not None else self._known_pinned_keys)
+        freeze_evictions = self._last_freeze_evictions if mode else False
+        changed = (markets != self.markets or classes != getattr(self, 'classes', {})
+                   or priority_keys != self._last_priority_keys or allowed_edges != self._last_allowed_edges)
+        self._last_target_markets = dict(markets)
+        self._last_target_classes = dict(classes)
+        self._last_allowed_edges = allowed_edges
+        self._last_priority_keys = priority_keys
+        if not mode:
             self._retire()
+            self.planner.reset()
+            self._known_pinned_keys = frozenset()
+            self._last_freeze_evictions = False
+            self._synced_ws_topology_ver = -1
+            self._resting_register_retry = False
         enabled = mode > 0 and os.environ.get('CROSSEX_KEEPALIVE_ENABLED', '1') != '0'
         for transport in self.transports:
             transport.keepalive = enabled
             if not enabled and hasattr(transport, 'close_idle'):
                 transport.close_idle()
+        active_markets = markets
+        synced_ver = self._synced_ws_topology_ver
         if mode and self.ws is None:
-            def compatible(buy, sell):
-                return buy.market.exchange != sell.market.exchange and classes[buy.market.key] == classes[sell.market.key]
-            self.ws = WsBooks(markets.values(), bus=CandidateBus(hub=self.hub, compatible=compatible))
-            self.warmer = Prewarmer(self.engine.market, self.engine.accounts, markets.values(), budget=self.budget)
+            bus = CandidateBus(hub=self.hub)
+            bus.set_allowed_edges(allowed_edges)
+            self.ws = WsBooks(markets.values(), bus=bus, capacity=MAX_SLOTS, priority_keys=priority_keys)
+            if hasattr(self.ws, 'active_markets_with_version'):
+                active_markets, synced_ver = self.ws.active_markets_with_version()
+            else:
+                active_markets = self.ws.active_markets() if hasattr(self.ws, 'active_markets') else markets
+            self.warmer = Prewarmer(self.engine.market, self.engine.accounts, active_markets.values(), budget=self.budget)
             self.ws.start()
             self.warmer.start()
             self.engine.ws_session = uuid.uuid4().hex
+        elif mode and self.ws is not None and (changed or has_pending or freeze_evictions or topo_changed):
+            # 普通新增始终严守 MAX_SLOTS；排空期 occupied >= MAX_SLOTS 时仅按优先级等空槽，
+            # 真实 Pinned 溢出（有效目标中的 Pinned > MAX_SLOTS）时允许安全腿超额接纳。
+            self.ws.reconcile(markets, capacity=MAX_SLOTS, allowed_edges=allowed_edges,
+                              priority_keys=priority_keys, freeze_evictions=freeze_evictions)
+            if hasattr(self.ws, 'active_markets_with_version'):
+                active_markets, synced_ver = self.ws.active_markets_with_version()
+            else:
+                active_markets = self.ws.active_markets()
+                synced_ver = self.ws.topology_version() if hasattr(self.ws, 'topology_version') else synced_ver
+            if self.warmer is not None and hasattr(self.warmer, 'reconcile'):
+                self.warmer.reconcile(active_markets.values())
+            self._reconcile_count += 1
+            if hasattr(self.engine, '_ws_recent'):
+                for k in list(self.engine._ws_recent):
+                    if isinstance(k, tuple) and any(leg not in active_markets for leg in k[:2]):
+                        del self.engine._ws_recent[k]
         self.engine.ws_books, self.engine.prewarmer = self.ws, self.warmer
-        self.engine.ws_markets = self.markets = markets
-        self.classes = classes
+        self.engine.ws_markets = self.markets = active_markets
+        self.classes = {k: v for k, v in classes.items() if k in active_markets}
+        if self.ws is not None:
+            self._synced_ws_topology_ver = synced_ver
         self.engine.phase3_mode = mode
         self.engine.phase3_version = self.version = row['version']
-        self.next_catalog = now + (30 if markets else 1)
+        # 目录规划周期按规划目标是否为空决定，避免满槽等慢 ACK 时把同一份报价反复推入规划器。
+        self.next_catalog = now + (1 if (mode and not markets) else 30)
+        self._next_pending_drain = now + 1
         if mode >= 2:
-            pair = self.engine.active_maker_pair()
-            if pair and pair['maker_phase'] == 'RESTING':
+            if self._last_maker_pair_ok:
+                self._register_resting_maker(pair=self._last_maker_pair, fetched=True)
+            else:
+                self._resting_register_retry = True
+                self._safe_alert('maker_resting_register_failed')
+
+    def _register_resting_maker(self, pair=None, *, fetched=False):
+        """登记 resting maker 保护；若读取或落库失败则告警并标记下轮重试，绝不静默吞错。"""
+        try:
+            if not fetched:
+                pair = self.engine.active_maker_pair()
+            if isinstance(pair, dict) and pair.get('maker_phase') == 'RESTING':
                 previous = pair.copy()
                 self.engine._register_resting(pair)
                 if previous != pair:
                     self.store.pair(pair)
+            self._resting_register_retry = False
+        except Exception:
+            self._resting_register_retry = True
+            self._safe_alert('maker_resting_register_failed')
 
     def urgent(self):
         if self.ws and self.ws.bus.take_maker_urgent():
@@ -534,7 +752,14 @@ class Phase3Coordinator:
         checker = getattr(self.ws, 'check_books', self.ws.read_books)
         valid = sum(checker([inst], now)[0] is not None for inst in self.markets.values())
         result = dict(mode=self.engine.phase3_mode, eligible=self.eligible_count, subscribed=len(self.markets),
-                      valid_books=valid, candidates=dict(self.engine.ws_counts))
+                      valid_books=valid, candidates=dict(self.engine.ws_counts),
+                      reconciles=self._reconcile_count, retires=self._retire_count)
+        if hasattr(self.ws, 'occupancy'):
+            result['occupancy'] = self.ws.occupancy()
+        if self._last_plan is not None:
+            result['residency'] = dict(pinned=len(self._last_plan.pinned_keys),
+                                       pinned_overflow=self._last_plan.pinned_overflow,
+                                       buckets=dict(self._last_plan.buckets))
         for name, samples in self.engine.ws_latency.items():
             values = sorted(samples)
             if values:
@@ -548,6 +773,7 @@ class Phase3Coordinator:
             resource.request_stop()
         self.retired = [worker for worker in self.retired if worker.is_alive()]
         if resources:
+            self._retire_count += 1
             def join_workers():
                 for resource in resources:
                     resource.stop()

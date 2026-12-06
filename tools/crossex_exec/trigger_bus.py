@@ -97,6 +97,10 @@ class CandidateBus:
         self.max_skew_ms = max_skew_ms
         self.compatible = compatible or _compatible
         self._lock = threading.Lock()
+        self._allowed_edges = None
+        self._allowed_edges_version = 0
+        self._published_compile_version = (0, 0)
+        self._versioned_mode = False
         self._pending = OrderedDict()
         self._crossings = {}
         self._active_by_key = {}
@@ -118,8 +122,25 @@ class CandidateBus:
         self._hedge_max_age = 1.0
         self._urgent = False
 
-    def compile(self, instruments, read_books=None, *, hedge_view=None, check_books=None):
-        """在接收循环外编译有向邻接表。compatible 可注入已批准的配对集合。"""
+    def allowed_edges_snapshot(self):
+        with self._lock:
+            return self._allowed_edges, self._allowed_edges_version
+
+    def set_allowed_edges(self, edges):
+        """原子更新带版本的允许边集合；传 None 恢复使用 compatible 回调。"""
+        normalized = None if edges is None else frozenset(edges)
+        with self._lock:
+            if normalized == self._allowed_edges:
+                return self._allowed_edges_version, False
+            self._allowed_edges = normalized
+            self._allowed_edges_version += 1
+            return self._allowed_edges_version, True
+
+    def compile(self, instruments, read_books=None, *, hedge_view=None, check_books=None, topology_version=None):
+        """在接收循环外编译有向邻接表。仅允许当前最新版本发布，防并发乱序回写旧边。"""
+        with self._lock:
+            allowed_edges = self._allowed_edges
+            edge_ver = self._allowed_edges_version
         groups, edges = defaultdict(list), defaultdict(list)
         pairs = set()
         for inst in instruments:
@@ -128,15 +149,32 @@ class CandidateBus:
             ticks = {i.market.key: Fraction(i.tick) / Fraction(i.multiplier) for i in members}
             for buy in members:
                 for sell in members:
-                    if buy is not sell and self.compatible(buy, sell):
+                    if buy is not sell:
                         bk, sk = buy.market.key, sell.market.key
-                        edge = ((bk, sk), (buy, sell), ticks[bk], ticks[sk])
-                        pairs.add((bk, sk))
-                        edges[bk].append(edge)
-                        edges[sk].append(edge)
+                        if allowed_edges is not None:
+                            ok = (bk, sk) in allowed_edges
+                        else:
+                            ok = self.compatible(buy, sell)
+                        if ok:
+                            edge = ((bk, sk), (buy, sell), ticks[bk], ticks[sk])
+                            pairs.add((bk, sk))
+                            edges[bk].append(edge)
+                            edges[sk].append(edge)
         peers = {k: frozenset({k, *(p[0] if p[1] == k else p[1] for p, _, _, _ in adj)})
                  for k, adj in edges.items()}
         with self._lock:
+            if edge_ver != self._allowed_edges_version:
+                return False
+            if topology_version is not None:
+                candidate_ver = (edge_ver, topology_version)
+                if candidate_ver < self._published_compile_version:
+                    return False
+                self._published_compile_version = candidate_ver
+                self._versioned_mode = True
+            else:
+                if self._versioned_mode:
+                    return False
+                self._published_compile_version = (edge_ver, self._published_compile_version[1])
             self._edges = edges
             self._peers = peers
             self._align_cache = {}

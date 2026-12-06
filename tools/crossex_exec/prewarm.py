@@ -67,10 +67,63 @@ class Prewarmer:
         self.lock = threading.Lock()
         self.current, self.history, self.oi, self.oi_at, self.marks = {}, {}, {}, {}, {}
         self.funding_versions = defaultdict(int)
+        self._residency_seq = defaultdict(int)
+        self._active_gen = {}
+        self._active_insts = {}
+        for inst in self.instruments:
+            k = inst.market.key
+            self._residency_seq[k] = 1
+            self._active_gen[k] = 1
+            self._active_insts[k] = inst
         self.hot = {}
         self.due, self.errors = {}, {}
         self.stop_event = threading.Event()
         self.threads = []
+
+    def reconcile(self, instruments):
+        """差量更新预热集合：保留未变规格市场缓存与驻留代号，新进/重进/规格变更均递增代号并清理旧缓存。"""
+        new_instruments = tuple(instruments)
+        new_groups = defaultdict(dict)
+        new_insts = {}
+        for inst in new_instruments:
+            new_groups[inst.market.exchange][inst.market.raw_symbol] = inst
+            new_insts[inst.market.key] = inst
+        allowed_keys = set(new_insts)
+        with self.lock:
+            old_active = self._active_gen
+            old_insts = self._active_insts
+            new_active = {}
+            reset_keys = set()
+            for key, inst in new_insts.items():
+                if key in old_active and old_insts.get(key) == inst:
+                    new_active[key] = old_active[key]
+                else:
+                    self._residency_seq[key] += 1
+                    new_active[key] = self._residency_seq[key]
+                    reset_keys.add(key)
+            self._active_gen = new_active
+            self._active_insts = new_insts
+            self.instruments = new_instruments
+            self.groups = new_groups
+            for cache in (self.current, self.history, self.oi, self.oi_at, self.hot):
+                for key in list(cache):
+                    if key not in allowed_keys or key in reset_keys:
+                        del cache[key]
+            reset_binance_raws = {
+                inst.market.raw_symbol for key, inst in new_insts.items()
+                if key in reset_keys and inst.market.exchange == 'binance'
+            }
+            for raw in list(self.marks):
+                if raw not in new_groups.get('binance', {}) or raw in reset_binance_raws:
+                    del self.marks[raw]
+            for job in list(self.due):
+                ex, kind, sym = job
+                if ex not in new_groups:
+                    del self.due[job]
+                elif sym:
+                    cur_inst = new_groups[ex].get(sym)
+                    if cur_inst is None or cur_inst.market.key in reset_keys:
+                        del self.due[job]
 
     def prioritize(self, instruments):
         with self.lock:
@@ -113,12 +166,13 @@ class Prewarmer:
     def _jobs(self, now):
         with self.lock:
             hot = dict(self.hot)
+            groups = {ex: dict(members) for ex, members in self.groups.items()}
             current_keys = set(self.current)
             history_keys = {k for k, h in self.history.items()
                             if k in self.current and h[0] <= now < min(h[1], self.current[k]['next'] - 5)}
             oi_keys = {k for k in self.oi
                        if k not in self.oi_at or 0 <= now - self.oi_at[k] < 240}
-        for ex, members in self.groups.items():
+        for ex, members in groups.items():
             if ex in INFO_URLS:
                 yield (ex, 'info', ''), -2
             yield (ex, 'funding', ''), -1
@@ -138,8 +192,13 @@ class Prewarmer:
 
     def _fetch(self, job):
         ex, kind, symbol = job
-        members = self.groups[ex]
-        inst = members.get(symbol)
+        with self.lock:
+            members = dict(self.groups.get(ex, {}))
+            inst = members.get(symbol)
+            expected_gens = {i.market.key: self._active_gen.get(i.market.key) for i in members.values()}
+            expected_sym_gen = expected_gens.get(inst.market.key) if inst is not None else None
+        if not members or (symbol and inst is None):
+            return 5
         clock = self.market.clock
         if kind == 'history':
             url = history_url(inst.market, clock())
@@ -164,17 +223,29 @@ class Prewarmer:
                 raise ValueError('funding_info_cache_unavailable')
             return 40
         if kind == 'history':
+            with self.lock:
+                if self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
             series = settled_history(inst.market, data, at)[-128:]
             with self.lock:
-                ttl = max(0, min(1800, self.current[inst.market.key]['next'] - at - 5))
+                cur = self.current.get(inst.market.key)
+                if cur is None or self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
+                ttl = max(0, min(1800, cur['next'] - at - 5))
                 self.history[inst.market.key] = (at, at + ttl, series)
                 self.funding_versions[inst.market.key] += 1
             return max(5, ttl)
         if symbol:
-            raw = [data, self.marks.get(symbol)] if ex == 'binance' else [data]
+            with self.lock:
+                if self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
+                mark = self.marks.get(symbol) if ex == 'binance' else None
+            raw = [data, mark] if ex == 'binance' else [data]
             parsed = _parse_instrument_oi(inst, raw, None, at)
             oi_stamp = _oi_timestamp(parsed, at)
             with self.lock:
+                if self._active_gen.get(inst.market.key) != expected_sym_gen:
+                    return 5
                 self.oi[inst.market.key] = raw
                 self.oi_at[inst.market.key] = oi_stamp
                 is_hot = at - self.hot.get(inst.market.key, -1e20) < 120
@@ -187,9 +258,17 @@ class Prewarmer:
                 self.market._cached_binance_funding_info(at) if ex == 'binance' else None)
         else:
             info = None
+        with self.lock:
+            active_members = {
+                raw: inst for raw, inst in members.items()
+                if expected_gens.get(inst.market.key) is not None
+                and self._active_gen.get(inst.market.key) == expected_gens[inst.market.key]
+            }
+        if not active_members:
+            return 30 if kind == 'funding' else 90
         current, interests, interest_stamps, marks = {}, {}, {}, {}
-        for raw, row in split_public_batch(ex, data, field, members):
-            inst = members[raw]
+        for raw, row in split_public_batch(ex, data, field, active_members):
+            inst = active_members[raw]
             key = inst.market.key
             if ex == 'binance':
                 marks[raw] = row
@@ -207,20 +286,29 @@ class Prewarmer:
                 except OI_DATA_ERRORS:
                     pass
         with self.lock:
-            for inst in members.values():
+            same_gen_keys = {
+                k for k, gen in expected_gens.items()
+                if gen is not None and self._active_gen.get(k) == gen
+            }
+            for raw, inst in active_members.items():
                 key = inst.market.key
+                if key not in same_gen_keys:
+                    continue
                 if kind == 'funding':
                     self.funding_versions[key] += 1
                     self.current.pop(key, None)
+                    if ex == 'binance':
+                        if raw in marks:
+                            self.marks[raw] = marks[raw]
+                        else:
+                            self.marks.pop(raw, None)
                 if kind == 'oi' or ex == 'bybit':
                     self.oi.pop(key, None)
                     self.oi_at.pop(key, None)
-            self.current.update(current)
-            self.oi.update(interests)
+            self.current.update({k: v for k, v in current.items() if k in same_gen_keys})
+            self.oi.update({k: v for k, v in interests.items() if k in same_gen_keys})
             if kind == 'oi' or ex == 'bybit':
-                self.oi_at.update(interest_stamps)
-            if ex == 'binance':
-                self.marks = marks
+                self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
         return 30 if kind == 'funding' else 90
 
     def _public_loop(self):

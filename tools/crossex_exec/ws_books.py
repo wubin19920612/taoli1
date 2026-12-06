@@ -420,8 +420,11 @@ class _Feed:
     def sync(self, raws=None):
         sub, unsub = [], []
         with self.engine._lock:
-            for raw in self.shard.slots if raws is None else raws:
-                slot = self.shard.slots[raw]
+            targets = list(self.shard.slots) if raws is None else list(raws)
+            for raw in targets:
+                slot = self.shard.slots.get(raw)
+                if slot is None:
+                    continue
                 state = self.states.get(raw)
                 if state is not None and (state.epoch == slot.epoch or state.unsub_pending):
                     continue
@@ -462,25 +465,41 @@ class _Feed:
         del self.ids[rid]
         subscribe = []
         staged_books = []
+        admitted_keys = []
         with self.engine._lock:
+            unsub_done = False
             for raw, epoch in targets:
                 state = self.states.get(raw)
                 if state is None or state.epoch != epoch or str(state.request) != rid:
                     continue
-                slot = self.shard.slots[raw]
+                slot = self.shard.slots.get(raw)
                 if op == "unsubscribe":
                     # Configuration may have changed again while this barrier was pending.
-                    if slot.enabled:
+                    if slot is not None and slot.enabled:
                         self.states[raw] = _State(slot.epoch, slot.inst)
                         self._ack_pending = True
                         subscribe.append(raw)
                     else:
                         del self.states[raw]
-                elif slot.enabled and slot.epoch == epoch:
+                        self.engine._dirty.add(self.shard)
+                        unsub_done = True
+                elif slot is not None and slot.enabled and slot.epoch == epoch:
                     state.ack = True
                     if state.staged is not None:
                         staged_books.append((raw, state, state.staged))
                         state.staged = None
+            if unsub_done:
+                self.engine._reap_disabled_locked()
+                admitted_keys = self.engine._admit_pending_locked()
+                if admitted_keys and (self is self.shard.active or self is self.shard.warming):
+                    for key in admitted_keys:
+                        ad_slot = self.shard.keys.get(key)
+                        if ad_slot is not None and ad_slot.enabled:
+                            ad_raw = ad_slot.inst.market.raw_symbol
+                            if ad_raw not in self.states:
+                                self.states[ad_raw] = _State(ad_slot.epoch, ad_slot.inst)
+                                self._ack_pending = True
+                                subscribe.append(ad_raw)
         for raw, state, staged in staged_books:
             if fresh_book(staged, time.time(), 1.0):
                 self.engine._publish(self, raw, state, staged)
@@ -491,6 +510,9 @@ class _Feed:
                         continue
                     state.discard_staged()
                 self.engine._gap(self, raw, state, notify=False)
+        if admitted_keys:
+            self.engine._compile()
+            self.engine._wake()
         self._send("subscribe", subscribe)
 
     def _gate_ack(self, msg):
@@ -538,6 +560,16 @@ class _Feed:
                 state = self.states.get(raw)
                 if state and op == "subscribe" and state.request == rid:
                     state.ack = True
+                elif op == "unsubscribe":
+                    admitted = []
+                    with self.engine._lock:
+                        self.engine._dirty.add(self.shard)
+                        if not pending:
+                            self.engine._reap_disabled_locked()
+                            admitted = self.engine._admit_pending_locked()
+                    if admitted:
+                        self.engine._compile()
+                        self.engine._wake()
         return True
 
     def _route(self, msg):
@@ -715,7 +747,8 @@ class _Feed:
 class WsBooks:
     """用 start/stop 管理守护线程。调用方持有独立的只读 Instrument 快照。"""
 
-    def __init__(self, instruments, *, bus=None, shard_size=80, urls=None, ssl_context=None):
+    def __init__(self, instruments, *, bus=None, shard_size=80, urls=None, ssl_context=None,
+                 capacity=None, priority_keys=()):
         budgets = dict.fromkeys(URLS, 80)
         if isinstance(shard_size, dict):
             budgets.update(shard_size)
@@ -723,6 +756,9 @@ class WsBooks:
             budgets = dict.fromkeys(URLS, shard_size)
         if budgets.keys() != URLS.keys() or any(type(n) is not int or not 1 <= n <= 80 for n in budgets.values()):
             raise ValueError("invalid_shard_size")
+        if capacity is not None and (type(capacity) is not int or capacity < 0):
+            raise ValueError("invalid_capacity")
+        self._budgets = budgets
         self.bus = bus or CandidateBus()
         self._urls = dict(URLS, **(urls or {}))
         self._context = ssl_context
@@ -731,29 +767,49 @@ class WsBooks:
         self._shards = []
         self._index = {}
         self._dirty = set()
+        self._pending_adds = {}
+        self._priority_keys = frozenset()
+        self._capacity = capacity
+        self._key_epoch = {}
+        self._topology_ver = 0
         self._eval_state = {}
         self._eval_gen = 0
         self._stop = threading.Event()
         self._thread = None
         self._signal = None
-        by_exchange = defaultdict(list)
-        for inst in instruments:
-            self._validate(inst)
-            by_exchange[inst.market.exchange].append(replace(inst))
-        for ex, members in by_exchange.items():
-            limit = min(budgets[ex], 48 if ex == "bitget" else 80)
-            for offset in range(0, len(members), limit):
-                slots = {}
-                keys = {}
-                shard = _Shard(ex, len(self._shards), slots, keys)
-                for inst in members[offset:offset + limit]:
-                    key = inst.market.key
-                    if key in self._index:
-                        raise ValueError("duplicate_market")
-                    slot = _Slot(inst)
-                    slots[inst.market.raw_symbol] = keys[key] = slot
-                    self._index[key] = (shard, slot)
-                self._shards.append(shard)
+        if capacity is not None:
+            validated_init = {}
+            for inst in instruments:
+                self._validate(inst)
+                key = inst.market.key
+                if key in validated_init:
+                    raise ValueError("duplicate_market")
+                validated_init[key] = replace(inst)
+            with self._lock:
+                self._priority_keys = frozenset(k for k in priority_keys if k in validated_init)
+                self._pending_adds = validated_init
+                self._admit_pending_locked()
+        else:
+            by_exchange = defaultdict(list)
+            for inst in instruments:
+                self._validate(inst)
+                by_exchange[inst.market.exchange].append(replace(inst))
+            for ex, members in by_exchange.items():
+                limit = min(budgets[ex], 48 if ex == "bitget" else 80)
+                for offset in range(0, len(members), limit):
+                    slots = {}
+                    keys = {}
+                    shard = _Shard(ex, len(self._shards), slots, keys)
+                    for inst in members[offset:offset + limit]:
+                        key = inst.market.key
+                        if key in self._index:
+                            raise ValueError("duplicate_market")
+                        epoch = self._next_epoch_locked(key)
+                        slot = _Slot(inst, epoch=epoch)
+                        slots[inst.market.raw_symbol] = keys[key] = slot
+                        self._index[key] = (shard, slot)
+                    self._shards.append(shard)
+            self._priority_keys = frozenset(k for k in priority_keys if k in self._index)
         self._compile()
 
     @staticmethod
@@ -766,12 +822,19 @@ class WsBooks:
         if inst.market.exchange == "bitget":
             list(_groups("bitget", [inst.market.raw_symbol], "unsubscribe"))
 
+    def _next_epoch_locked(self, key):
+        epoch = self._key_epoch.get(key, -1) + 1
+        self._key_epoch[key] = epoch
+        return epoch
+
     def _compile(self):
         with self._lock:
             enabled = [slot.inst for _, slot in self._index.values() if slot.enabled]
-            self._eval_state.clear()
+            self._topology_ver += 1
+            topo_ver = self._topology_ver
             self._eval_gen += 1
-        self.bus.compile(enabled, self.read_books, hedge_view=self._hedge_view, check_books=self.check_books)
+        self.bus.compile(enabled, self.read_books, hedge_view=self._hedge_view,
+                         check_books=self.check_books, topology_version=topo_ver)
 
     def _hedge_view(self, key):
         with self._lock:
@@ -847,25 +910,288 @@ class WsBooks:
                 books.append(top_cache[key])
         return books, token
 
+    @staticmethod
+    def _slot_occupied_locked(shard, raw, slot):
+        if slot.enabled:
+            return True
+        for feed in (shard.active, shard.warming):
+            if feed is None:
+                continue
+            if raw in feed.states or raw in feed.pending_topics:
+                return True
+        return False
+
+    def _occupied_counts_locked(self):
+        enabled = unsub_pending = 0
+        for shard in self._shards:
+            for raw, slot in shard.slots.items():
+                if slot.enabled:
+                    enabled += 1
+                elif self._slot_occupied_locked(shard, raw, slot):
+                    unsub_pending += 1
+        return enabled, unsub_pending
+
+    def occupancy(self):
+        with self._lock:
+            enabled, unsub_pending = self._occupied_counts_locked()
+            return dict(
+                enabled=enabled,
+                unsub_pending=unsub_pending,
+                occupied=enabled + unsub_pending,
+                pending_adds=len(self._pending_adds),
+            )
+
+    def topology_version(self):
+        with self._lock:
+            return self._topology_ver
+
+    def active_markets(self):
+        with self._lock:
+            return {key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled}
+
+    def active_markets_with_version(self):
+        """单把锁下原子返回当前活跃市场与拓扑版本，避免同步窗口漏接 ACK 接纳结果。"""
+        with self._lock:
+            return ({key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled},
+                    self._topology_ver)
+
+    def snapshot_markets(self):
+        """返回当前 WS 锁内已启用及待接纳的全部市场，供读取异常冻结时保底不驱逐。"""
+        with self._lock:
+            out = {key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled}
+            out.update(self._pending_adds)
+            return out
+
+    def _reap_disabled_locked(self):
+        reaped = False
+        for shard in self._shards:
+            for raw in list(shard.slots):
+                slot = shard.slots[raw]
+                if self._slot_occupied_locked(shard, raw, slot):
+                    continue
+                key = slot.inst.market.key
+                del shard.slots[raw]
+                shard.keys.pop(key, None)
+                if self._index.get(key) == (shard, slot):
+                    del self._index[key]
+                if shard.exchange not in ("okx", "bitget"):
+                    topic = str(_topic(shard.exchange, raw))
+                    for feed in (shard.active, shard.warming):
+                        if feed is not None:
+                            feed.topics.pop(topic, None)
+                reaped = True
+        return reaped
+
+    def _attach_slot_locked(self, inst):
+        ex = inst.market.exchange
+        raw = inst.market.raw_symbol
+        key = inst.market.key
+        limit = min(self._budgets[ex], 48 if ex == "bitget" else 80)
+        target_shard = None
+        for shard in self._shards:
+            if shard.exchange == ex and len(shard.slots) < limit:
+                target_shard = shard
+                break
+        if target_shard is None:
+            target_shard = _Shard(ex, len(self._shards), {}, {})
+            self._shards.append(target_shard)
+        slot = _Slot(replace(inst), epoch=self._next_epoch_locked(key))
+        target_shard.slots[raw] = target_shard.keys[key] = slot
+        self._index[key] = (target_shard, slot)
+        if ex not in ("okx", "bitget"):
+            topic = str(_topic(ex, raw))
+            for feed in (target_shard.active, target_shard.warming):
+                if feed is not None:
+                    feed.topics[topic] = raw
+        self._dirty.add(target_shard)
+        return target_shard
+
+    def _admit_pending_locked(self):
+        if not self._pending_adds:
+            return []
+        enabled, unsub_pending = self._occupied_counts_locked()
+        occupied = enabled + unsub_pending
+        cap = self._capacity
+        admitted = []
+        # 固定安全腿优先接纳；仍在退订 ACK 等待中的旧槽不可提前重新启用，须待 ACK 回收后再建新代槽。
+        ordered_keys = sorted(
+            self._pending_adds,
+            key=lambda k: (0 if k in self._priority_keys else 1),
+        )
+        for key in ordered_keys:
+            entry = self._index.get(key)
+            if entry is not None:
+                shard, slot = entry
+                if slot.enabled:
+                    del self._pending_adds[key]
+                    continue
+                if self._slot_occupied_locked(shard, slot.inst.market.raw_symbol, slot):
+                    continue
+            is_priority = key in self._priority_keys
+            # 优先级仅决定下一个空槽归属；只有当当前有效目标/活跃中的 Pinned 自身数量超出总容量时，才允许安全腿超额接纳。
+            effective_priority_count = sum(
+                1 for pk in self._priority_keys
+                if pk in self._pending_adds or (pk in self._index and self._index[pk][1].enabled)
+            )
+            allow_priority_overflow = is_priority and cap is not None and effective_priority_count > cap
+            if cap is not None and occupied >= cap and not allow_priority_overflow:
+                continue
+            inst = self._pending_adds.pop(key)
+            if entry is not None:
+                shard, slot = entry
+                slot.epoch = self._next_epoch_locked(key)
+                slot.enabled = True
+                slot.inst = replace(inst)
+                self._dirty.add(shard)
+            else:
+                self._attach_slot_locked(inst)
+            occupied += 1
+            admitted.append(key)
+        return admitted
+
+    def reconcile(self, target_markets, *, capacity=192, allowed_edges=None, priority_keys=(),
+                  freeze_evictions=False):
+        """差量更新订阅集合：不重连未变更市场，严守 活跃+待ACK+待退订 <= capacity（安全腿优先）。"""
+        validated = {}
+        for key, inst in target_markets.items():
+            self._validate(inst)
+            if inst.market.key != key:
+                raise ValueError("market_key_mismatch")
+            validated[key] = replace(inst)
+        if capacity is not None and (type(capacity) is not int or capacity < 0):
+            raise ValueError("invalid_capacity")
+        raw_priority = frozenset(priority_keys)
+
+        old_edges, _ = self.bus.allowed_edges_snapshot()
+        edges_changed = False
+        affected_edge_keys = set()
+        if allowed_edges is not None:
+            new_edges = frozenset(allowed_edges)
+            _, edges_changed = self.bus.set_allowed_edges(new_edges)
+            if edges_changed:
+                diff_edges = new_edges if old_edges is None else (old_edges ^ new_edges)
+                for a, b in diff_edges:
+                    affected_edge_keys.add(a)
+                    affected_edge_keys.add(b)
+
+        invalidated = []
+        removed = []
+        kept = []
+        changed_topology = edges_changed
+        with self._lock:
+            self._capacity = capacity
+            self._reap_disabled_locked()
+            ordered_targets = sorted(validated, key=lambda k: (0 if k in raw_priority else 1))
+            new_pending = dict(self._pending_adds) if freeze_evictions else {}
+            if not freeze_evictions:
+                for key, (shard, slot) in list(self._index.items()):
+                    if slot.enabled and key not in validated:
+                        slot.epoch = self._next_epoch_locked(key)
+                        slot.enabled = False
+                        self._dirty.add(shard)
+                        invalidated.append(key)
+                        removed.append(key)
+                        changed_topology = True
+            for key in ordered_targets:
+                inst = validated[key]
+                entry = self._index.get(key)
+                if entry is not None:
+                    shard, slot = entry
+                    if slot.enabled and slot.inst == inst:
+                        kept.append(key)
+                        new_pending.pop(key, None)
+                    elif slot.enabled:
+                        slot.epoch = self._next_epoch_locked(key)
+                        slot.inst = inst
+                        self._dirty.add(shard)
+                        invalidated.append(key)
+                        changed_topology = True
+                        new_pending.pop(key, None)
+                    else:
+                        new_pending[key] = inst
+                else:
+                    new_pending[key] = inst
+            self._pending_adds = new_pending
+            # 按冻结后的有效已启用与待接纳集合过滤优先级，既防无效旧键误触发溢出，也保冻结态在位安全腿。
+            effective_keys = {k for k, (_, s) in self._index.items() if s.enabled} | set(self._pending_adds)
+            self._priority_keys = frozenset(k for k in raw_priority if k in effective_keys)
+            self._reap_disabled_locked()
+            admitted = self._admit_pending_locked()
+            if admitted:
+                changed_topology = True
+            if changed_topology:
+                for mk in set(invalidated) | set(admitted) | affected_edge_keys:
+                    self._invalidate_eval(mk)
+            enabled, unsub_pending = self._occupied_counts_locked()
+            pending_count = len(self._pending_adds)
+        if invalidated:
+            self.bus.invalidate(invalidated)
+        if changed_topology:
+            self._compile()
+        if changed_topology or pending_count:
+            self._wake()
+        return dict(
+            added=admitted,
+            removed=removed,
+            kept=kept,
+            pending_adds=pending_count,
+            occupied=enabled + unsub_pending,
+        )
+
     def unsubscribe(self, market_key):
         self._configure(market_key, None)
 
     def replace_instrument(self, inst):
-        """替换已有市场的规格或恢复订阅；旧代在调用返回前失效。"""
+        """替换已有市场的规格或恢复订阅；旧代在调用返回前失效，复用统一排队/退订屏障与容量守恒。"""
         self._validate(inst)
         self._configure(inst.market.key, replace(inst))
 
     def _configure(self, key, inst):
+        invalidated = False
+        changed_topology = False
         with self._lock:
-            shard, slot = self._index[key]
-            slot.epoch += 1
-            slot.enabled = inst is not None
-            if slot.enabled:
-                slot.inst = inst
-            self._dirty.add(shard)
-            self._eval_state.clear()
-            self._eval_gen += 1
-        self.bus.invalidate((key,))
+            self._reap_disabled_locked()
+            entry = self._index.get(key)
+            if inst is None:
+                self._pending_adds.pop(key, None)
+                if entry is None:
+                    return
+                shard, slot = entry
+                if slot.enabled:
+                    slot.epoch = self._next_epoch_locked(key)
+                    slot.enabled = False
+                    self._dirty.add(shard)
+                    self._invalidate_eval(key)
+                    invalidated = True
+                    changed_topology = True
+                self._reap_disabled_locked()
+                admitted = self._admit_pending_locked()
+                if admitted:
+                    changed_topology = True
+                    for mk in admitted:
+                        self._invalidate_eval(mk)
+            else:
+                if entry is not None and entry[1].enabled:
+                    shard, slot = entry
+                    slot.epoch = self._next_epoch_locked(key)
+                    slot.inst = inst
+                    self._dirty.add(shard)
+                    self._invalidate_eval(key)
+                    invalidated = True
+                    changed_topology = True
+                else:
+                    # 已被回收或处于退订屏障中的槽统一进入待接纳队列，绝不绕过退订 ACK 或容量上限。
+                    self._pending_adds[key] = inst
+                    admitted = self._admit_pending_locked()
+                    if admitted:
+                        changed_topology = True
+                        for mk in admitted:
+                            self._invalidate_eval(mk)
+                    invalidated = True
+        if invalidated:
+            self.bus.invalidate((key,))
+        if changed_topology:
+            self._compile()
         self._wake()
 
     def _wake(self):
@@ -884,7 +1210,7 @@ class WsBooks:
                 raise ws_wire.ProtocolError("warming_book_gap")
             if shard.active is not feed or slot.epoch != state.epoch:
                 return
-            slot.epoch += 1
+            slot.epoch = self._next_epoch_locked(state.inst.market.key)
             if shard.warming is not None:
                 self._dirty.add(shard)
             self._invalidate_eval(state.inst.market.key)
@@ -1155,8 +1481,10 @@ class WsBooks:
             while not self._stop.is_set():
                 now = time.monotonic()
                 with self._lock:
+                    reaped = self._reap_disabled_locked()
+                    admitted = self._admit_pending_locked() if reaped or self._pending_adds else []
                     dirty, self._dirty = self._dirty, set()
-                if dirty:
+                if dirty or reaped or admitted:
                     self._compile()
                 while not results.empty():
                     shard, wire = results.get()
@@ -1177,6 +1505,12 @@ class WsBooks:
                     selector.register(wire.sock, ev, feed)
                     dirty.add(shard)
                 for shard in self._shards:
+                    if not shard.slots:
+                        if shard.active is not None and not shard.active.states and not shard.active.pending_topics:
+                            drop(shard.active)
+                        if shard.warming is not None and not shard.warming.states and not shard.warming.pending_topics:
+                            drop(shard.warming)
+                        continue
                     active = shard.active
                     age = now - active.started if active else 0
                     rotate = shard.exchange in BINANCE_LIKE and age >= 22 * 3600 + shard.index * 137 % 2400

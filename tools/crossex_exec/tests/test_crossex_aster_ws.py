@@ -144,7 +144,8 @@ class AsterWsTests(unittest.TestCase):
         self.assertEqual(engine.read_books([aster], now + 0.1), (None, "inactive_book"))
         deliver(feed, ack(feed, unsub_cmd), now + 0.15)
         deliver(feed, ack(feed, sub_cmd), now + 0.2)
-        self.assertEqual(engine.read_books([aster], now + 0.2), (None, "inactive_book"))
+        # UNSUBSCRIBE ACK 后槽位自动回收，迟到 ACK 亦不得复活。
+        self.assertEqual(engine.read_books([aster], now + 0.2), (None, "unknown_market"))
 
 
 class AsterPrewarmerTests(unittest.TestCase):
