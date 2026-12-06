@@ -10,12 +10,17 @@ from .open_interest import BATCH_OI_URLS, oi_urls, split_public_batch
 
 FUNDING_URLS = {
     'binance': 'https://fapi.binance.com/fapi/v1/premiumIndex',
+    'aster': 'https://fapi.asterdex.com/fapi/v3/premiumIndex',
     'bybit': BATCH_OI_URLS['bybit'],
     'gate': 'https://api.gateio.ws/api/v4/futures/usdt/contracts',
     'okx': 'https://www.okx.com/api/v5/public/funding-rate?instId=ANY',
     'bitget': 'https://api.bitget.com/api/v2/mix/market/current-fund-rate?productType=USDT-FUTURES',
 }
-INFO_URL = 'https://fapi.binance.com/fapi/v1/fundingInfo'
+INFO_URLS = {
+    'binance': 'https://fapi.binance.com/fapi/v1/fundingInfo',
+    'aster': 'https://fapi.asterdex.com/fapi/v3/fundingInfo',
+}
+INFO_URL = INFO_URLS['binance']
 
 
 def _oi_timestamp(parsed, at):
@@ -90,11 +95,20 @@ class Prewarmer:
     def interests(self, instruments, now):
         with self.lock:
             rows = [self.oi.get(i.market.key) for i in instruments]
+        routed = 0
+        result = []
         for inst, raw in zip(instruments, rows):
+            if not oi_urls(inst.market):
+                result.append(None)
+                continue
+            routed += 1
             if not raw:
                 raise ValueError('oi_missing')
             _parse_instrument_oi(inst, raw, None, now)
-        return rows
+            result.append(raw)
+        if not routed:
+            raise ValueError('oi_missing')
+        return result
 
     def _jobs(self, now):
         with self.lock:
@@ -105,7 +119,7 @@ class Prewarmer:
             oi_keys = {k for k in self.oi
                        if k not in self.oi_at or 0 <= now - self.oi_at[k] < 240}
         for ex, members in self.groups.items():
-            if ex == 'binance':
+            if ex in INFO_URLS:
                 yield (ex, 'info', ''), -2
             yield (ex, 'funding', ''), -1
             if ex in BATCH_OI_URLS and ex != 'bybit':
@@ -130,7 +144,7 @@ class Prewarmer:
         if kind == 'history':
             url = history_url(inst.market, clock())
         elif kind == 'info':
-            url = INFO_URL
+            url = INFO_URLS[ex]
         elif kind == 'funding':
             url = FUNDING_URLS[ex]
         else:
@@ -141,7 +155,13 @@ class Prewarmer:
         data = self.market.client.fetch(ex, url)
         at = clock()
         if kind == 'info':
-            self.market._store_binance_funding_info(data, at)
+            store_info = getattr(self.market, '_store_funding_info', None)
+            if callable(store_info):
+                store_info(ex, data, at)
+            elif ex == 'binance':
+                self.market._store_binance_funding_info(data, at)
+            else:
+                raise ValueError('funding_info_cache_unavailable')
             return 40
         if kind == 'history':
             series = settled_history(inst.market, data, at)[-128:]
@@ -161,7 +181,12 @@ class Prewarmer:
             # OI 有效 TTL 为 300s，冷门合约拉长至 180s（热点 120s），为资金费历史腾出公有预算。
             return 120 if is_hot else 180
         field = {'gate': 'contract' if kind == 'oi' else 'name', 'okx':'instId'}.get(ex, 'symbol')
-        info = self.market._cached_binance_funding_info(at) if ex == 'binance' else None
+        cached_info = getattr(self.market, '_cached_funding_info', None)
+        if ex in INFO_URLS:
+            info = cached_info(ex, at) if callable(cached_info) else (
+                self.market._cached_binance_funding_info(at) if ex == 'binance' else None)
+        else:
+            info = None
         current, interests, interest_stamps, marks = {}, {}, {}, {}
         for raw, row in split_public_batch(ex, data, field, members):
             inst = members[raw]

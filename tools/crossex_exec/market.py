@@ -392,20 +392,26 @@ class MarketData:
                             for ex,url in BATCH_URLS.items()],priority=2,partial=True)
         return {ex:rows for ex,rows in zip(BATCH_URLS,results) if rows is not None}
 
-    def _cached_binance_funding_info(self, now):
+    def _cached_funding_info(self, ex, now):
         with self._funding_lock:
-            entry = self._funding_info_cache.get('binance')
+            entry = self._funding_info_cache.get(ex)
             if entry is not None and 0 <= now - entry['at'] < 60:
                 return deepcopy(entry['data'])
             return None
 
-    def _store_binance_funding_info(self, info, captured_at):
-        _validate_binance_funding_info(info)
+    def _store_funding_info(self, ex, info, captured_at):
+        _validate_funding_info(ex, info)
         with self._funding_lock:
-            existing = self._funding_info_cache.get('binance')
+            existing = self._funding_info_cache.get(ex)
             if (0 <= self.clock() - captured_at < 60
                     and (existing is None or captured_at >= existing['at'])):
-                self._funding_info_cache['binance'] = dict(at=captured_at, data=deepcopy(info))
+                self._funding_info_cache[ex] = dict(at=captured_at, data=deepcopy(info))
+
+    def _cached_binance_funding_info(self, now):
+        return self._cached_funding_info('binance', now)
+
+    def _store_binance_funding_info(self, info, captured_at):
+        self._store_funding_info('binance', info, captured_at)
 
     def _fetch_funding(self, instruments, *, include_history, priority):
         instruments = tuple(instruments)
@@ -718,10 +724,14 @@ class MarketData:
         return value_open_interests(instruments,books,payloads,self.clock())
 
 
-def _validate_binance_funding_info(info):
-    check_response('binance', info)
+def _validate_funding_info(ex, info):
+    check_response(ex, info)
     if not isinstance(info, list) or any(not isinstance(row, dict) for row in info):
         raise ValueError('funding_interval_unavailable')
+
+
+def _validate_binance_funding_info(info):
+    _validate_funding_info('binance', info)
 
 
 def _unpack_stamped(item, fallback_now):

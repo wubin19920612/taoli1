@@ -515,7 +515,7 @@ def deliver(feed, msg, at=None):
 
 def ack(feed, command):
     ex = feed.ex
-    if ex == "binance":
+    if ex in ("binance", "aster"):
         return {"result": None, "id": command["id"]}
     if ex == "bybit":
         return {"op": command["op"], "success": True, "req_id": command["req_id"]}
@@ -531,6 +531,9 @@ def snapshot(inst, stamp, bids=None, asks=None, u=10):
     asks = [["101", "2.5"], ["102", "3"]] if asks is None else asks
     if ex == "binance":
         return {"stream": raw.lower() + "@depth5@100ms", "data": dict(s=raw, T=stamp, u=u, b=bids, a=asks)}
+    if ex == "aster":
+        return {"stream": raw.lower() + "@depth5@100ms",
+                "data": dict(s=raw, T=stamp, U=u, u=u, pu=max(0, u - 1), b=bids, a=asks)}
     if ex == "gate":
         return {"channel": "futures.obu", "result": dict(s="ob." + raw + ".50", t=stamp,
                                                          u=u, full=True, b=bids, a=asks)}
@@ -1178,7 +1181,7 @@ class BookTests(unittest.TestCase):
             feed = feed_for(engine, inst)
             cmd, = feed.wire.commands()
             raw = inst.market.raw_symbol
-            if ex == "binance":
+            if ex in ("binance", "aster"):
                 assert cmd["params"] == [raw.lower() + "@depth5@100ms"]
             elif ex == "gate":
                 assert cmd["channel"] == "futures.obu" and cmd["payload"] == ["ob." + raw + ".50"]
@@ -1194,13 +1197,14 @@ class BookTests(unittest.TestCase):
             deliver(feed, msg, now)
             assert engine.read_books([inst], now)[0] is None
             deliver(feed, ack(feed, cmd), now)
-            if ex in ("binance", "bitget", "okx"):
+            if ex in ("binance", "aster", "bitget", "okx"):
                 assert engine.read_books([inst], now) == (None, "book_epoch")
             deliver(feed, msg, now)
             books, token = engine.read_books([inst], now)
             assert token.epochs[0] == (inst.market.key, 1, 0)
             bids, asks = [["99", "1.5"], ["98", "2"]], [["101", "2.5"], ["102", "3"]]
             rest = {"binance": dict(T=stamp, bids=bids, asks=asks),
+                    "aster": dict(T=stamp, bids=bids, asks=asks),
                     "gate": dict(update=now, bids=bids, asks=asks),
                     "okx": {"code": "0", "data": [dict(ts=stamp, bids=bids, asks=asks)]},
                     "bitget": {"code": "00000", "data": dict(ts=stamp, bids=bids, asks=asks)},
@@ -1442,7 +1446,7 @@ class BookTests(unittest.TestCase):
             base = max(feed.last_rx, feed.last_ping)
             with patch.object(time, "monotonic", return_value=base + 20.1):
                 feed.heartbeat(base + 20.1)
-            expected = {"okx": "ping", "bitget": "ping", "binance": b"books"}
+            expected = {"okx": "ping", "bitget": "ping", "binance": b"books", "aster": b"books"}
             if ex in expected:
                 assert feed.wire.sent[-1][1] == expected[ex]
             elif ex == "gate":
@@ -1459,7 +1463,8 @@ class BookTests(unittest.TestCase):
             elif ex == "gate":
                 deliver(feed, {"channel": "futures.pong"})
             else:
-                feed.handle(wire.Frame(10 if ex == "binance" else 1, b"books" if ex == "binance" else "pong", now + 1))
+                feed.handle(wire.Frame(10 if ex in ("binance", "aster") else 1,
+                                       b"books" if ex in ("binance", "aster") else "pong", now + 1))
             assert feed.ping_due is None
             assert engine.read_books([inst], now)[0][0].received_at == before == now
             assert engine.read_books([inst], now + 1.1)[1] == "book_stale"
@@ -1621,7 +1626,7 @@ class BookTests(unittest.TestCase):
             feed = feed_for(engine, inst)
             deliver(feed, ack(feed, feed.wire.commands()[0]))
             correct = snapshot(inst, int(time.time() * 1000))
-            if ex in ("binance", "bybit"):
+            if ex in ("binance", "aster", "bybit"):
                 correct["data"]["s"] = "OTHERUSDT"
                 with self.assertRaisesRegex(wire.ProtocolError, "symbol_mismatch"):
                     deliver(feed, correct)

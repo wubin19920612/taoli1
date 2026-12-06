@@ -22,17 +22,19 @@ from . import ws_wire
 
 URLS = {
     "binance": "wss://fstream.binance.com/public/stream",
+    "aster": "wss://fstream.asterdex.com/stream",
     "okx": "wss://ws.okx.com/ws/v5/public",
     "bitget": "wss://ws.bitget.com/v2/ws/public",
     "gate": "wss://fx-ws.gateio.ws/v4/ws/usdt",
     "bybit": "wss://stream.bybit.com/v5/public/linear",
 }
+BINANCE_LIKE = ("binance", "aster")
 READ, WRITE = selectors.EVENT_READ, selectors.EVENT_WRITE
 FRAME_BUDGET = 32
 PONG_TIMEOUT = 5.0
 DATA_ERRORS = (KeyError, IndexError, TypeError, ValueError, ArithmeticError, AttributeError)
 FEED_ERRORS = (OSError, EOFError, RecursionError) + DATA_ERRORS
-ID_BARRIER_EXCHANGES = ("binance", "bybit", "gate")
+ID_BARRIER_EXCHANGES = ("binance", "aster", "bybit", "gate")
 _JSON_DECODE = json.JSONDecoder(parse_float=Decimal).decode
 
 
@@ -41,7 +43,7 @@ def _json(value):
 
 
 def _topic(ex, raw):
-    if ex == "binance":
+    if ex in BINANCE_LIKE:
         return raw.lower() + "@depth5@100ms"
     if ex == "gate":
         return "ob." + raw + ".50"
@@ -55,7 +57,7 @@ def _topic(ex, raw):
 
 def _command(ex, op, raws, rid):
     args = [_topic(ex, raw) for raw in raws]
-    if ex == "binance":
+    if ex in BINANCE_LIKE:
         return {"method": op.upper(), "params": args, "id": rid}
     if ex == "gate":
         return {"time": int(time.time()), "id": rid, "channel": "futures.obu",
@@ -272,7 +274,7 @@ def _top(table, reverse):
 def _exchange_stamp(ex, row, envelope):
     if ex == "bybit":
         return _integer(envelope["cts"])
-    return _integer(row[{"gate": "t", "binance": "T"}.get(ex, "ts")])
+    return _integer(row[{"gate": "t", "binance": "T", "aster": "T"}.get(ex, "ts")])
 
 
 def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
@@ -280,8 +282,18 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     is_depth = ex in ("gate", "bybit")
     u = seq = -1
     delta = False
-    if ex == "binance":
+    if ex in BINANCE_LIKE:
         u = _integer(row["u"])
+        if ex == "aster":
+            if _integer(row["U"]) > u:
+                raise ValueError("update_range_invalid")
+            if _integer(row["pu"]) > u:
+                raise ValueError("update_prev_invalid")
+        else:
+            if "U" in row and _integer(row["U"]) > u:
+                raise ValueError("update_range_invalid")
+            if "pu" in row and _integer(row["pu"]) > u:
+                raise ValueError("update_prev_invalid")
         if u == state.last_u:
             return None
         if u < state.last_u:
@@ -495,11 +507,11 @@ class _Feed:
     def _ack(self, msg):
         ex = self.ex
         if (msg.get("error") or msg.get("event") == "error" or msg.get("success") is False
-                or ("code" in msg and ex == "binance")):
+                or ("code" in msg and ex in BINANCE_LIKE)):
             raise ws_wire.ProtocolError("subscription_rejected")
         if ex == "gate":
             return self._gate_ack(msg)
-        if ex == "binance":
+        if ex in BINANCE_LIKE:
             if "id" not in msg:
                 return False
             if "result" in msg and msg["result"] is None:
@@ -529,7 +541,7 @@ class _Feed:
         return True
 
     def _route(self, msg):
-        if self.ex == "binance":
+        if self.ex in BINANCE_LIKE:
             raw, row = self.topics.get(msg.get("stream")), msg.get("data", {})
         elif self.ex == "bybit":
             raw, row = self.topics.get(msg.get("topic")), msg.get("data", {})
@@ -556,7 +568,7 @@ class _Feed:
         if frame.opcode == 8:
             raise EOFError("peer_close")
         if frame.opcode >= 8 or frame.data is None:
-            if frame.opcode == 10 and self.ex == "binance" and frame.data == b"books":
+            if frame.opcode == 10 and self.ex in BINANCE_LIKE and frame.data == b"books":
                 self._pong(frame)
             return
         if frame.data == "pong" and self.ex in ("okx", "bitget"):
@@ -571,7 +583,7 @@ class _Feed:
                 and msg.get("id") is None and not msg.get("error") and msg.get("success") is not False):
             row = msg.get("result", {})
             raw = self.topics.get(row.get("s"))
-        elif (ex == "binance" and "stream" in msg and "id" not in msg and "code" not in msg
+        elif (ex in BINANCE_LIKE and "stream" in msg and "id" not in msg and "code" not in msg
                 and msg.get("event") != "error" and not msg.get("error") and msg.get("success") is not False):
             raw, row = self.topics.get(msg["stream"]), msg.get("data", {})
         elif (ex in ("okx", "bitget") and "data" in msg and "event" not in msg
@@ -600,7 +612,7 @@ class _Feed:
                 snapshot = row.get("full") is True if self.ex == "gate" else msg.get("type") == "snapshot"
                 if not snapshot:
                     return
-        if self.ex in ("binance", "bybit") and row.get("s") != raw:
+        if self.ex in ("binance", "aster", "bybit") and row.get("s") != raw:
             raise ws_wire.ProtocolError("topic_symbol_mismatch")
         try:
             stamp = _exchange_stamp(self.ex, row, msg)
@@ -637,7 +649,7 @@ class _Feed:
                     if now > s.ack_deadline:
                         raise TimeoutError("heartbeat_or_ack_timeout")
             self._ack_pending = pending
-        base = self.last_rx if self.ex in ("okx", "binance") else self.last_ping
+        base = self.last_rx if self.ex in ("okx", "binance", "aster") else self.last_ping
         if self.ping_send_due is not None or self.ping_due is not None or now - base < 20:
             return
         self.last_ping, self.ping_send_due = now, now + ws_wire.SEND_TIMEOUT
@@ -648,7 +660,7 @@ class _Feed:
             self.ping_sent_rx = getattr(self.wire, "rx_seq", None)
             self.ping_due = time.monotonic() + PONG_TIMEOUT
 
-        if self.ex == "binance":
+        if self.ex in BINANCE_LIKE:
             opcode, payload = 9, b"books"
         elif self.ex == "gate":
             opcode, payload = 1, _json({"time": int(time.time()), "channel": "futures.ping"})
@@ -1167,7 +1179,7 @@ class WsBooks:
                 for shard in self._shards:
                     active = shard.active
                     age = now - active.started if active else 0
-                    rotate = shard.exchange == "binance" and age >= 22 * 3600 + shard.index * 137 % 2400
+                    rotate = shard.exchange in BINANCE_LIKE and age >= 22 * 3600 + shard.index * 137 % 2400
                     if rotate and age >= 23 * 3600 - 1:
                         drop(active)
                         active = None
