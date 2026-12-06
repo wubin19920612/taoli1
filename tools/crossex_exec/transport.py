@@ -14,10 +14,49 @@ import sys
 import threading
 import time
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 from tools.fill_sim.network import DNS_RESOLVER, DeadlineSocket, connect_addresses, remaining_timeout
 from .security import REDACTOR
+
+
+class AdmitWaitCollector:
+    """线程安全的限频等待耗时脱敏聚合器（仅记录 venue:group 与毫秒数）。"""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._waits_ms = defaultdict(float)
+
+    def add(self, venue, group, wait_ms):
+        key = f'{venue}:{group}'
+        with self._lock:
+            self._waits_ms[key] += max(0.0, float(wait_ms))
+
+    def snapshot(self):
+        with self._lock:
+            return {k: round(v, 2) for k, v in sorted(self._waits_ms.items())}
+
+
+_ADMIT_WAIT_TLS = threading.local()
+
+
+def get_admit_wait_collector():
+    return getattr(_ADMIT_WAIT_TLS, 'collector', None)
+
+
+def set_admit_wait_collector(collector):
+    previous = getattr(_ADMIT_WAIT_TLS, 'collector', None)
+    _ADMIT_WAIT_TLS.collector = collector
+    return previous
+
+
+@contextmanager
+def collect_admit_wait(collector):
+    previous = set_admit_wait_collector(collector)
+    try:
+        yield collector
+    finally:
+        set_admit_wait_collector(previous)
 
 
 def gate_sign(secret, method, path, query, body, timestamp):
@@ -460,21 +499,30 @@ class Transport:
         limit = (20 if self.venue == 'gate' else 10) if group == 'query' else (10 if group == 'write' else 5)
         if self.venue == 'bitget' and group == 'fee':
             limit = 2
-        deadline = min(time.monotonic()+2,budget_deadline) if budget_deadline is not None else time.monotonic()+2
-        while True:
-            with self.lock:
-                now = time.monotonic()
-                paused = max(self.paused, self.fee_paused) if group == 'fee' else self.paused
-                history = self.history[group]
-                while history and history[0] <= now-1.05:
-                    history.popleft()
-                if now<deadline and now >= paused and len(history)+self.inflight[group] < limit:
-                    self.inflight[group]+=1
-                    self._admit_tls.count = getattr(self._admit_tls, 'count', 0) + 1
-                    return
-                if now >= deadline or paused > deadline:
-                    raise APIError('rate_limited')
-            time.sleep(.01)
+        started = time.monotonic()
+        deadline = min(started+2,budget_deadline) if budget_deadline is not None else started+2
+        try:
+            while True:
+                with self.lock:
+                    now = time.monotonic()
+                    paused = max(self.paused, self.fee_paused) if group == 'fee' else self.paused
+                    history = self.history[group]
+                    while history and history[0] <= now-1.05:
+                        history.popleft()
+                    if now<deadline and now >= paused and len(history)+self.inflight[group] < limit:
+                        self.inflight[group]+=1
+                        self._admit_tls.count = getattr(self._admit_tls, 'count', 0) + 1
+                        return
+                    if now >= deadline or paused > deadline:
+                        raise APIError('rate_limited')
+                time.sleep(.01)
+        finally:
+            collector = get_admit_wait_collector()
+            if collector is not None:
+                try:
+                    collector.add(self.venue, group, max(0.0, (time.monotonic() - started) * 1000.0))
+                except Exception:
+                    pass
 
     def _send(self, conn, method, path, query, payload, before_send, deadline):
         remaining_timeout(deadline, self.timeout, time.monotonic)

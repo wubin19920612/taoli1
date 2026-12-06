@@ -128,6 +128,8 @@ class PeriodicWorker:
                             logging.getLogger(__name__).error('background_failure_journal_unavailable worker=%s',self.name)
             self.stopped.wait(max(.2,self.interval-(time.monotonic()-started)))
 
-    def close(self):
+    def close(self, timeout=10.0):
         self.stopped.set()
-        self.thread.join(.1)
+        if self.thread.is_alive() and threading.current_thread() is not self.thread:
+            self.thread.join(timeout)
+        return not self.thread.is_alive()

@@ -2,14 +2,18 @@
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import weakref
 from tools.fill_sim.core import dec
 from .adapters import Bitget
 from .background import exception_details
-from .history import error_details
+from .history import (HistoryError, error_details, get_history_stats_collector, set_history_stats_collector,
+                      set_history_abort_check)
 from .policy import MIN_OPENING_LEVERAGE, TARGET_LEVERAGE, Instrument, _crossex_leverage_target
+from .transport import get_admit_wait_collector, set_admit_wait_collector
 
 
 # Keep the real adapter method identifiable even when Bitget.settings itself is replaced.
@@ -438,6 +442,71 @@ class Accounts:
         self._bitget_settings_seq = 0
         self._bitget_settings_cache_seq = 0
         self.last_ensure_wrote = False
+        self._dual_lock = threading.Lock()
+        self._dual_pool = None
+        self._dual_closed = False
+        self._dual_finalizer = None
+
+    def mark_closing(self):
+        """禁止新阶段或新账户读取，允许已在途的单次请求返回后立即中止。"""
+        with self._dual_lock:
+            self._dual_closed = True
+
+    def _check_open(self):
+        with self._dual_lock:
+            if self._dual_closed:
+                raise RuntimeError('accounts_closed')
+
+    def close(self, wait=True):
+        with self._dual_lock:
+            self._dual_closed = True
+            pool, self._dual_pool = self._dual_pool, None
+            finalizer, self._dual_finalizer = self._dual_finalizer, None
+        if finalizer is not None:
+            finalizer.detach()
+        if pool is not None:
+            pool.shutdown(wait=wait)
+
+    def _run_dual(self, cross_fn, bitget_fn):
+        """同阶段内并发读取 CrossEx（调用线程）与 Bitget（单线程工作池），主线程汇总并确保排空。"""
+        hist_collector = get_history_stats_collector()
+        wait_collector = get_admit_wait_collector()
+
+        def run_bitget():
+            prev_hist = set_history_stats_collector(hist_collector)
+            prev_wait = set_admit_wait_collector(wait_collector)
+            prev_abort = set_history_abort_check(self._check_open)
+            try:
+                self._check_open()
+                return True, bitget_fn()
+            except BaseException as exc:
+                return False, exc
+            finally:
+                set_history_abort_check(prev_abort)
+                set_history_stats_collector(prev_hist)
+                set_admit_wait_collector(prev_wait)
+
+        with self._dual_lock:
+            if self._dual_closed:
+                raise RuntimeError('accounts_closed')
+            if self._dual_pool is None:
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='acct-bg')
+                self._dual_pool = pool
+                self._dual_finalizer = weakref.finalize(self, pool.shutdown, False)
+            try:
+                future = self._dual_pool.submit(run_bitget)
+            except RuntimeError:
+                raise RuntimeError('accounts_closed') from None
+        prev_abort = set_history_abort_check(self._check_open)
+        try:
+            self._check_open()
+            cross_res = (True, cross_fn())
+        except BaseException as exc:
+            cross_res = (False, exc)
+        finally:
+            set_history_abort_check(prev_abort)
+        bg_res = future.result()
+        return cross_res, bg_res
 
     @property
     def fees_by_market(self):
@@ -614,14 +683,62 @@ class Accounts:
             raise
 
     def _snapshot(self,evidence):
-        raw_accounts=evidence['raw_accounts']={}
-        a=raw_accounts['crossex']=self.cross.account()
-        b=raw_accounts['bitget']=self.bitget.account()
-        bitget_settings(self.bitget.settings(),self.bitget.mode)
+        cross_acct, bg_acct = {}, {}
+
+        def read_cross_account():
+            self._check_open()
+            a = self.cross.account()
+            cross_acct['account'] = a
+            return a
+
+        def read_bitget_account():
+            self._check_open()
+            b = self.bitget.account()
+            bg_acct['account'] = b
+            self._check_open()
+            bitget_settings(self.bitget.settings(), self.bitget.mode)
+            return b
+
+        cross_res, bg_res = self._run_dual(read_cross_account, read_bitget_account)
+        raw_accounts = evidence['raw_accounts'] = {}
+        if 'account' in cross_acct:
+            raw_accounts['crossex'] = cross_acct['account']
+        if 'account' in bg_acct:
+            raw_accounts['bitget'] = bg_acct['account']
+        if not cross_res[0]:
+            raise cross_res[1]
+        if not bg_res[0]:
+            raise bg_res[1]
+        a = cross_res[1]
+        b = bg_res[1]
         margins=[gate_margin(a,self.cross.mode),bitget_margin(b)]
-        raw_positions=evidence['raw_positions']={}
-        ga=raw_positions['crossex']=self.cross.positions()
-        ba=raw_positions['bitget']=self.bitget.positions()
+
+        cross_pos, bg_pos = {}, {}
+
+        def read_cross_positions():
+            self._check_open()
+            ga = self.cross.positions()
+            cross_pos['positions'] = ga
+            return ga
+
+        def read_bitget_positions():
+            self._check_open()
+            ba = self.bitget.positions()
+            bg_pos['positions'] = ba
+            return ba
+
+        pos_cross_res, pos_bg_res = self._run_dual(read_cross_positions, read_bitget_positions)
+        raw_positions = evidence['raw_positions'] = {}
+        if 'positions' in cross_pos:
+            raw_positions['crossex'] = cross_pos['positions']
+        if 'positions' in bg_pos:
+            raw_positions['bitget'] = bg_pos['positions']
+        if not pos_cross_res[0]:
+            raise pos_cross_res[1]
+        if not pos_bg_res[0]:
+            raise pos_bg_res[1]
+        ga = pos_cross_res[1]
+        ba = pos_bg_res[1]
         attributes={}
         positions=remote_positions(ga,ba,attributes=attributes)
         upnl=sum((dec(r['upnl']) for r in ga),dec(0))+sum((dec(r['unrealisedPnl']) for r in ba),dec(0))
@@ -824,20 +941,85 @@ class Accounts:
         finally:
             self.last_ensure_wrote = any_sent
 
+    @staticmethod
+    def _validate_position_history_symbols(rows, route, endpoint, start_ms, end_ms):
+        if not isinstance(rows, list):
+            raise HistoryError(dict(route=route, endpoint=endpoint, from_ms=start_ms,
+                                    to_ms=end_ms, condition='response_list_invalid'))
+        for row in rows:
+            sym = row.get('symbol') if isinstance(row, dict) else None
+            if not isinstance(sym, str) or not sym or sym != sym.strip():
+                raise HistoryError(dict(route=route, endpoint=endpoint, from_ms=start_ms,
+                                        to_ms=end_ms, condition='row_symbol_missing'))
+
     def program_activity(self,contracts,start_ms,end_ms):
         """Only funding and independent counters for exact program symbols.
 
         Bill endpoints document type filters, not symbol filters. Filter exact
         symbols locally as well; never infer that a requested symbol was honored.
+        CrossEx multi-contract position history uses one bulk full-pagination read
+        plus strict symbol presence validation and local exact filtering; Bitget
+        and single-contract reads remain per-symbol.
         """
-        result=dict(from_ms=start_ms,to_ms=end_ms,complete=False,crossex_trades=[])
-        for route,venue in (('crossex',self.cross),('bitget',self.bitget)):
-            symbols={symbol for r,symbol in contracts if r==route}
-            result[route+'_book']=([r for r in venue.funding_records(start_ms,end_ms)
-                                   if r.get('symbol') in symbols] if symbols else [])
-            rows=[]
-            for symbol in sorted(symbols):
-                rows.extend(r for r in venue.position_history(start_ms,end_ms,symbol=symbol)
-                            if r.get('symbol')==symbol)
-            result[route+'_position_history']=rows
-        return dict(result,complete=True)
+        cross_symbols = {symbol for r, symbol in contracts if r == 'crossex'}
+        bg_symbols = {symbol for r, symbol in contracts if r == 'bitget'}
+
+        def read_cross():
+            if not cross_symbols:
+                return [], []
+            self._check_open()
+            book = [r for r in self.cross.funding_records(start_ms, end_ms) if r.get('symbol') in cross_symbols]
+            self._check_open()
+            if len(cross_symbols) == 1:
+                sym = next(iter(cross_symbols))
+                raw_rows = self.cross.position_history(start_ms, end_ms, symbol=sym)
+                self._validate_position_history_symbols(
+                    raw_rows, 'crossex', '/api/v4/crossex/history_positions', start_ms, end_ms)
+                rows = [r for r in raw_rows if r['symbol'] == sym]
+            else:
+                raw_rows = self.cross.position_history(start_ms, end_ms)
+                self._validate_position_history_symbols(
+                    raw_rows, 'crossex', '/api/v4/crossex/history_positions', start_ms, end_ms)
+                rows = [r for r in raw_rows if r['symbol'] in cross_symbols]
+            return book, rows
+
+        def read_bitget():
+            if not bg_symbols:
+                return [], []
+            self._check_open()
+            book = [r for r in self.bitget.funding_records(start_ms, end_ms) if r.get('symbol') in bg_symbols]
+            rows = []
+            for symbol in sorted(bg_symbols):
+                self._check_open()
+                raw_rows = self.bitget.position_history(start_ms, end_ms, symbol=symbol)
+                self._validate_position_history_symbols(
+                    raw_rows, 'bitget', '/api/v3/position/history-position', start_ms, end_ms)
+                rows.extend(r for r in raw_rows if r['symbol'] == symbol)
+            return book, rows
+
+        cross_res, bg_res = self._run_dual(read_cross, read_bitget)
+        if not cross_res[0]:
+            raise cross_res[1]
+        if not bg_res[0]:
+            raise bg_res[1]
+        cross_book, cross_pos = cross_res[1]
+        bg_book, bg_pos = bg_res[1]
+        collector = get_history_stats_collector()
+        if collector is not None:
+            try:
+                collector.set_filtered('crossex_book', len(cross_book))
+                collector.set_filtered('crossex_position_history', len(cross_pos))
+                collector.set_filtered('bitget_book', len(bg_book))
+                collector.set_filtered('bitget_position_history', len(bg_pos))
+            except Exception:
+                pass
+        return dict(
+            from_ms=start_ms,
+            to_ms=end_ms,
+            complete=True,
+            crossex_trades=[],
+            crossex_book=cross_book,
+            crossex_position_history=cross_pos,
+            bitget_book=bg_book,
+            bitget_position_history=bg_pos,
+        )

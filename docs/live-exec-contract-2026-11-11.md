@@ -755,7 +755,7 @@ CLI 保留 `reason=startup_or_runtime_failed_closed` 和退出码 1；标准输�
 
 无程序合约时不读资金费历史；存在程序合约时，仅核验其资金费与独立持仓累计计数。首次程序认领前的流水和已完全结束的用户生命周期被排除；跨越认领边界且无法解释的生命周期继续拒绝。缺失/改写历史、币种或身份不符、跨 UTC 日归属不明、读取不完整均保持停开，不能把缺失资金费填零。混仓导致账本数量不一致时，不认证合并生命周期的资金费，保留上一次已核实金额。
 
-CrossEx account_book 使用 `statement_type=FUNDING_FEE`；Bitget financial-records 分别读取两个资金费 type；返回结果再按完整原始 symbol 精确过滤。两个账本接口的当前公开参数表没有声明 symbol 请求过滤，因此没有假定服务器会执行未声明参数。独立 position_history 接口按 symbol 请求，并复核返回 symbol。分页、时间窗、唯一 ID、游标、总行数和读取时限保持原限制。[CrossEx 账本文档](https://www.gate.com/docs/developers/crossex/#query-account-asset-change-history)、[Bitget 财务流水文档](https://www.bitget.com/docs/catalog/account/assets-balance)
+CrossEx account_book 使用 `statement_type=FUNDING_FEE`；Bitget financial-records 分别读取两个资金费 type；返回结果再按完整原始 symbol 精确过滤。两个账本接口的当前公开参数表没有声明 symbol 请求过滤，因此没有假定服务器会执行未声明参数。独立 position_history 接口在单合约与 Bitget 路由保持按 symbol 请求并复核返回 symbol；CrossEx 认领合约数大于 1 时（OptT，2026-12-06 确认修订）改为单次不带 symbol 全分页批量读取（`limit=1000`），完整校验原始页、唯一键与非空字符串 `symbol` 字段（缺/非法 `symbol` 一律 fail-closed 拒绝，绝不静默丢弃），再按精确 `(route, 原始 symbol)` 本地过滤。分页、时间窗、唯一 ID、游标、总行数和读取时限保持原限制。[CrossEx 账本文档](https://www.gate.com/docs/developers/crossex/#query-account-asset-change-history)、[Bitget 财务流水文档](https://www.bitget.com/docs/catalog/account/assets-balance)
 
 不再调用整户成交/非资金费流水核算，也不再证明整户现金连续性。独立持久化键为 `program_funding_anchor`、`program_funding_checkpoint`、`program_verified_history`、`program_funding_baseline`、`program_activity`；原 UTC 证明、历史摘要缓存和提交前版本/账本/时效复查继续使用。旧 `external_*` 诊断数据保留。新程序证明成功后可解除旧现金证明锁及 `program_income_unverifiable`；不解除亏损、负债、订单或仓位保护锁。rebaseline 不需要外部权益锚点，仍要求程序空仓、无未决订单/记账、账户和保证金证据完整，并在原审计事务内更新基线。
 

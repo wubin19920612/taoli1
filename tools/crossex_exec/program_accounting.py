@@ -1,5 +1,6 @@
 """Risk evidence from own executions, own funding, and own marked inventory."""
 from collections import defaultdict
+import time
 from tools.fill_sim.core import dec, day
 from .inventory import leg_inventory
 from .external import ExternalUnverifiable, plain, route_symbol
@@ -47,35 +48,71 @@ def _program_state(snapshot,contracts):
     return settlement_state(dict(raw_positions=raw,raw_accounts={}))['positions']
 
 
-def read_program_snapshot(accounts,store,clock,*,pending_ownership=None):
+def read_program_snapshot(accounts,store,clock,*,pending_ownership=None,timing=None):
     with store.lock:
         contracts=program_contracts(store)
         orders=list(store.iter_orders(exclude_states=('SHADOW','UNSENT')))
         anchor=store.meta('program_funding_anchor')
         origin=min((float(r['created_at']) for r in orders),default=clock())
         start=min(origin,anchor['captured_at'] if anchor else origin,midnight(clock()))
+    if timing is not None:
+        timing['contracts_count']=len(contracts)
+        timing['crossex_contracts']=sum(1 for route,_ in contracts if route=='crossex')
+        timing['bitget_contracts']=sum(1 for route,_ in contracts if route=='bitget')
+        timing['earliest_from_ms']=int(start*1000)
     started=clock()
-    first=accounts.snapshot()
+    t_snap1=time.monotonic()
+    try:
+        first=accounts.snapshot()
+    finally:
+        if timing is not None:
+            timing['first_snapshot_ms']=round(max(0.0,time.monotonic()-t_snap1)*1000,1)
     cutoff=clock()
+    if timing is not None:
+        window_days=max(0.0,cutoff-start)/86400.0
+        raw_days_remaining=90.0-window_days
+        timing['window_days']=round(window_days,2)
+        timing['days_remaining_to_90d']=round(raw_days_remaining,2)
+        if raw_days_remaining<=0.0:
+            timing['retention_90d_exceeded']=True
     ownership_failure=None
+    t_own1=time.monotonic()
     try:
         record_funding_ownership(store,first,cutoff,orders,pending_ownership)
     except (ValueError,KeyError,TypeError,ArithmeticError):
         # Keep the raw account/FX observation available for diagnostics and
         # physical protection; invalid ownership cannot certify program income.
         ownership_failure=dict(condition='program_ownership_observation_failed')
+    finally:
+        if timing is not None:
+            timing['first_ownership_ms']=round(max(0.0,time.monotonic()-t_own1)*1000,1)
     activity=dict(from_ms=int(start*1000),to_ms=int(cutoff*1000),complete=True,
         crossex_book=[],bitget_book=[],crossex_trades=[],crossex_position_history=[],bitget_position_history=[])
     snapshot=first
     if contracts:
         try:
-            activity=accounts.program_activity(contracts,int(start*1000),int(cutoff*1000))
-            snapshot=accounts.snapshot()
-            record_funding_ownership(store,snapshot,clock(),orders,pending_ownership)
+            t_hist=time.monotonic()
+            try:
+                activity=accounts.program_activity(contracts,int(start*1000),int(cutoff*1000))
+            finally:
+                if timing is not None:
+                    timing['history_ms']=round(max(0.0,time.monotonic()-t_hist)*1000,1)
+            t_snap2=time.monotonic()
+            try:
+                snapshot=accounts.snapshot()
+            finally:
+                if timing is not None:
+                    timing['second_snapshot_ms']=round(max(0.0,time.monotonic()-t_snap2)*1000,1)
+            t_own2=time.monotonic()
+            try:
+                record_funding_ownership(store,snapshot,clock(),orders,pending_ownership)
+            finally:
+                if timing is not None:
+                    timing['second_ownership_ms']=round(max(0.0,time.monotonic()-t_own2)*1000,1)
             if _program_state(first,contracts)!=_program_state(snapshot,contracts):
                 activity=dict(activity,complete=False,failure=dict(condition='program_settlement_changed_during_read'))
         except Exception as error:
-            if pending_ownership:
+            if pending_ownership and not getattr(store, 'closed', False):
                 try:
                     flush_funding_ownership(store,pending_ownership)
                 except (ValueError,KeyError,TypeError,ArithmeticError):
@@ -84,6 +121,10 @@ def read_program_snapshot(accounts,store,clock,*,pending_ownership=None):
             diagnostic=error.diagnostic if isinstance(error,HistoryError) else dict(
                 condition='program_funding_read_failed',**error_details(error))
             activity=dict(activity,complete=False,failure=diagnostic)
+    elif timing is not None:
+        timing['history_ms']=0.0
+        timing['second_snapshot_ms']=0.0
+        timing['second_ownership_ms']=0.0
     if ownership_failure:
         activity=dict(activity,complete=False,failure=ownership_failure)
     return dict(snapshot,captured_at=started,accounting_at=cutoff,activity=activity,

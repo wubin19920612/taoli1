@@ -4,6 +4,7 @@ The original merged ledger/counters are still verified before allocation. Closed
 intervals charge every expense and credit no income; no quantity ratio is needed.
 Sampled program-flat interiors exclude both signs, with adverse transition gaps.
 """
+from collections import defaultdict
 from tools.fill_sim.core import dec
 from .external import route_symbol
 from .ownership import ProgramOwnership, program_contracts, journal_positions
@@ -76,14 +77,23 @@ def _compute_funding_ownership(store, snapshot, at, orders):
     state=dict(previous,version=4,contracts=dict(prev_contracts))
     now=int(at*1000)
     clean_only=(previous.get('version')==4 and stable)
+    orders_by_contract=defaultdict(list)
+    for row in current:
+        orders_by_contract[route_symbol(row['instrument'])].append(row)
+    local_by_contract=defaultdict(dict)
+    for k,q in owned.items():
+        local_by_contract[tuple(k.split('|')[:2])][k]=q
+    remote_by_contract=defaultdict(dict)
+    for k,q in projection['positions'].items():
+        remote_by_contract[tuple(k.split('|')[:2])][k]=dec(q)
     for contract in sorted(program_contracts(store)):
         name='|'.join(contract)
         old=state['contracts'].get(name,{})
         if now<old.get('last_ms',0):
             continue  # an older in-flight read cannot erase newer evidence
-        local={k:q for k,q in owned.items() if tuple(k.split('|')[:2])==contract}
-        remote={k:dec(q) for k,q in projection['positions'].items() if tuple(k.split('|')[:2])==contract}
-        rows=[r for r in current if route_symbol(r['instrument'])==contract]
+        local=local_by_contract.get(contract,{})
+        remote=remote_by_contract.get(contract,{})
+        rows=orders_by_contract.get(contract,[])
         origin=min((int(float(r['created_at'])*1000) for r in rows),default=now)
         maximum=_maximum_program_positions(rows)
         mixed=any(q>maximum.get(k,dec(0)) for k,q in remote.items())

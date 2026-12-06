@@ -22,7 +22,8 @@ from .execution import Executor, NONTERMINAL
 from . import maker
 from .inventory import leg_inventory, replay_pair_cashflows
 from .limits import HardLimits, DEFAULT_VAR
-from .background import SnapshotCache, PeriodicWorker, account_failure_details, exception_details
+from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
+                         account_failure_details, exception_details)
 from .stops import StopLocks
 from .baseline import Baseline
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
@@ -45,9 +46,28 @@ from .program_risk import require_program_proof, program_notionals
 from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
 from .trigger_bus import Candidate
 from .management import phase3_runtime
+from .history import ALLOWED_FILTER_KINDS, HistoryStatsCollector, collect_history_stats
+from .transport import AdmitWaitCollector, collect_admit_wait
 
 
 ACCOUNT_RECOVERY_SNAPSHOTS = 3
+ALLOWED_HISTORY_ENDPOINTS = frozenset((
+    '/api/v4/crossex/account_book',
+    '/api/v4/crossex/history_positions',
+    '/api/v4/crossex/history_trades',
+    '/api/v3/account/financial-records',
+    '/api/v3/position/history-position',
+))
+ALLOWED_ADMIT_KEYS = frozenset(
+    f'{venue}:{group}'
+    for venue in ('gate', 'bitget')
+    for group in ('account', 'position', 'query', 'write', 'fee')
+)
+ALLOWED_REFRESH_FAILURE_REASONS = ACCOUNT_FAILURE_REASONS | frozenset((
+    'account_refresh_unavailable',
+    'account_request_failed',
+    'unknown',
+))
 
 
 class DailyBaselinePending(ValueError):
@@ -271,11 +291,20 @@ class Engine:
         self._account_fresh_at=None
         self._account_refresh_seq=self._account_published_seq=0
         self._account_read_durations=deque(maxlen=16)
+        self.on_account_publish=None
+        self._refresh_timing_lock=threading.Lock()
+        self._refresh_timing_local=threading.local()
+        self._refresh_timing_last=None
+        self._refresh_total_ms=deque(maxlen=64)
+        self._publish_to_certify_ms=deque(maxlen=64)
+        self._refresh_pending_publish=None
+        self._refresh_fail_counts=Counter()
         self._ws_fail_diag_count=0
         self._ws_fail_diag_at=0.0
         self._pending_ownership=threading.local()
         self._equity_admin_active=False
         self._closed=False
+        self.close_complete=True
         self._startup_order_lists = set()
         self.workers=[]
         self.bases=None
@@ -1100,19 +1129,175 @@ class Engine:
         old_budget = (9.0 - max(0.0, now - cache_at)) if (self.account_cache.value is not None and cache_at is not None) else 0.0
         return max(0.0, min(0.5, new_budget, old_budget))
 
+    @staticmethod
+    def _latency_summary(samples):
+        values = sorted(samples)
+        if not values:
+            return {}
+        n = len(values)
+        return dict(
+            count=n,
+            p50_ms=values[(n - 1) // 2],
+            p95_ms=values[(95 * n + 99) // 100 - 1],
+            p99_ms=values[(99 * n + 99) // 100 - 1],
+            max_ms=values[-1],
+        )
+
+    @staticmethod
+    def _summarize_history_stats(stats):
+        if not isinstance(stats, dict):
+            return dict(endpoints=[], filtered_rows={})
+        grouped = {}
+        for row in stats.get('reads') or ():
+            if not isinstance(row, dict):
+                continue
+            route = row.get('route')
+            endpoint = row.get('endpoint')
+            if route not in ('crossex', 'bitget') or endpoint not in ALLOWED_HISTORY_ENDPOINTS:
+                continue
+            filter_kind = row.get('filter_kind')
+            if filter_kind is not None and filter_kind not in ALLOWED_FILTER_KINDS:
+                filter_kind = None
+            symbol_filtered = bool(row.get('symbol_filtered'))
+            key = (route, endpoint, filter_kind, symbol_filtered)
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = dict(
+                    route=route,
+                    endpoint=endpoint,
+                    filter_kind=filter_kind,
+                    symbol_filtered=symbol_filtered,
+                    calls=0,
+                    windows=0,
+                    raw_pages=0,
+                    raw_rows=0,
+                    duration_ms=0.0,
+                    failed_calls=0,
+                )
+                grouped[key] = bucket
+            bucket['calls'] += 1
+            bucket['windows'] += max(0, int(row.get('windows') or 0))
+            bucket['raw_pages'] += max(0, int(row.get('raw_pages') or 0))
+            bucket['raw_rows'] += max(0, int(row.get('raw_rows') or 0))
+            dur = float(row.get('duration_ms') or 0.0)
+            if math.isfinite(dur) and dur >= 0:
+                bucket['duration_ms'] = round(bucket['duration_ms'] + dur, 1)
+            if not row.get('ok'):
+                bucket['failed_calls'] += 1
+        endpoints = [grouped[k] for k in sorted(grouped, key=lambda item: (item[0], item[1], item[2] or '', item[3]))]
+        allowed_streams = ('crossex_book', 'crossex_position_history', 'bitget_book', 'bitget_position_history')
+        raw_filtered = stats.get('filtered_rows') if isinstance(stats.get('filtered_rows'), dict) else {}
+        filtered = {
+            k: int(raw_filtered[k]) for k in allowed_streams
+            if k in raw_filtered and type(raw_filtered[k]) is int and raw_filtered[k] >= 0
+        }
+        return dict(endpoints=endpoints, filtered_rows=filtered)
+
+    @classmethod
+    def _sanitized_refresh_timing(cls, raw):
+        out = {}
+        int_keys = ('refresh_seq', 'snapshot_version', 'contracts_count', 'crossex_contracts',
+                    'bitget_contracts', 'earliest_from_ms')
+        float_keys = ('first_snapshot_ms', 'first_ownership_ms', 'history_ms', 'second_snapshot_ms',
+                      'second_ownership_ms', 'fx_ms', 'value_snapshot_ms', 'read_ms', 'yield_wait_ms',
+                      'publish_ms', 'publish_to_certify_ms', 'total_ms', 'window_days', 'days_remaining_to_90d')
+        for key in int_keys:
+            value = raw.get(key)
+            if type(value) is int:
+                out[key] = value
+        for key in float_keys:
+            value = raw.get(key)
+            if type(value) in (int, float) and math.isfinite(value):
+                out[key] = round(float(value), 2 if key in ('window_days', 'days_remaining_to_90d') else 1)
+        if raw.get('retention_90d_exceeded') is True:
+            out['retention_90d_exceeded'] = True
+        outcome = raw.get('outcome')
+        if outcome in ('ok', 'failed', 'superseded', 'unknown'):
+            out['outcome'] = outcome
+        if 'failure_reason' in raw or outcome == 'failed':
+            reason = raw.get('failure_reason')
+            out['failure_reason'] = reason if reason in ALLOWED_REFRESH_FAILURE_REASONS else 'unknown'
+        raw_waits = raw.get('admit_wait_ms')
+        if isinstance(raw_waits, dict):
+            waits = {}
+            for key, value in raw_waits.items():
+                if (key in ALLOWED_ADMIT_KEYS
+                        and type(value) in (int, float) and math.isfinite(value) and value >= 0):
+                    waits[key] = round(float(value), 1)
+            out['admit_wait_ms'] = waits
+        if 'history' in raw:
+            out['history'] = cls._summarize_history_stats(raw['history'])
+        return out
+
+    def _record_refresh_timing(self, raw_timing, *, published_version=None, published_mono=None):
+        sanitized = self._sanitized_refresh_timing(raw_timing)
+        with self._refresh_timing_lock:
+            self._refresh_timing_last = sanitized
+            total_ms = sanitized.get('total_ms')
+            if type(total_ms) in (int, float) and math.isfinite(total_ms) and total_ms >= 0:
+                self._refresh_total_ms.append(float(total_ms))
+            if sanitized.get('outcome') == 'failed':
+                self._refresh_fail_counts[sanitized.get('failure_reason', 'unknown')] += 1
+            if type(published_version) is int and published_mono is not None:
+                self._refresh_pending_publish = (published_version, float(published_mono))
+        return sanitized
+
+    def _record_publish_to_certify(self, snapshot_version):
+        try:
+            if type(snapshot_version) is not int:
+                return
+            with self._refresh_timing_lock:
+                pending = self._refresh_pending_publish
+                if pending is None or pending[0] != snapshot_version:
+                    return
+                latency_ms = round(max(0.0, time.monotonic() - pending[1]) * 1000, 1)
+                self._publish_to_certify_ms.append(latency_ms)
+                self._refresh_pending_publish = None
+                if (self._refresh_timing_last is not None
+                        and self._refresh_timing_last.get('snapshot_version') == snapshot_version):
+                    self._refresh_timing_last = dict(self._refresh_timing_last, publish_to_certify_ms=latency_ms)
+        except Exception:
+            pass  # 脱敏观测异常不得影响补证结果或对账主流程。
+
+    def account_refresh_metrics(self):
+        try:
+            with self._refresh_timing_lock:
+                result = {}
+                if self._refresh_timing_last is not None:
+                    result['latest'] = deepcopy(self._refresh_timing_last)
+                if self._refresh_total_ms:
+                    result['total_ms'] = self._latency_summary(self._refresh_total_ms)
+                if self._publish_to_certify_ms:
+                    result['publish_to_certify_ms'] = self._latency_summary(self._publish_to_certify_ms)
+                if self._refresh_fail_counts:
+                    result['failures'] = dict(self._refresh_fail_counts)
+                return result
+        except Exception:
+            return {}
+
     def refresh_accounts(self):
         with self._lifecycle_lock:
             self._account_refresh_seq += 1
             seq = self._account_refresh_seq
         started=self.clock()
+        total_t0 = time.monotonic()
         revision=self.store.meta('equity_baseline_revision',0)
         pending=[]
         prev_pending=getattr(self._pending_ownership,'items',None)
+        prev_timing=getattr(self._refresh_timing_local,'timing',None)
+        timing=dict(refresh_seq=seq, outcome='unknown')
+        history_collector=HistoryStatsCollector()
+        admit_collector=AdmitWaitCollector()
         self._pending_ownership.items=pending
+        self._refresh_timing_local.timing=timing
+        published = False
         try:
             read_t0 = time.monotonic()
-            snapshot=self.read_account_snapshot()
-            self._account_read_durations.append(max(0.0, time.monotonic() - read_t0))
+            with collect_history_stats(history_collector), collect_admit_wait(admit_collector):
+                snapshot=self.read_account_snapshot()
+            read_s = max(0.0, time.monotonic() - read_t0)
+            self._account_read_durations.append(read_s)
+            timing['read_ms'] = round(read_s * 1000, 1)
             if self.limits.program_scope and self.risk == 'RUN' and bool(self.executor.owned):
                 budget = self._yield_budget_for_publish(started)
                 if budget > 0:
@@ -1121,11 +1306,13 @@ class Engine:
                     while bool(self.executor.owned) and not self._closed and time.monotonic() < deadline:
                         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
                     waited_ms = round((time.monotonic() - t_wait) * 1000, 1)
+                    timing['yield_wait_ms'] = waited_ms
                     with self._lifecycle_lock:
                         if not self._closed:
                             self.store.event('ACCOUNT_PUBLISH_YIELDED', dict(
                                 waited_ms=waited_ms, budget_ms=round(budget * 1000, 1),
                                 cleared=not bool(self.executor.owned)))
+            publish_t0 = time.monotonic()
             with self._lifecycle_lock:
                 if not self._closed:
                     prior = self.store.meta('account_snapshot') or {}
@@ -1157,6 +1344,21 @@ class Engine:
                     self.limits.check_equity(snapshot)
                     self.roll_daily_upnl(snapshot,started)
                     self.observe_account_snapshot(snapshot,started)
+                    published = True
+                    try:
+                        now_mono = time.monotonic()
+                        published_version = self.account_cache.version
+                        timing['publish_ms'] = round(max(0.0, now_mono - publish_t0) * 1000, 1)
+                        timing['total_ms'] = round(max(0.0, now_mono - total_t0) * 1000, 1)
+                        timing['snapshot_version'] = published_version
+                        timing['outcome'] = 'ok'
+                        timing['history'] = history_collector.snapshot()
+                        timing['admit_wait_ms'] = admit_collector.snapshot()
+                        sanitized = self._record_refresh_timing(
+                            timing, published_version=published_version, published_mono=now_mono)
+                        self.store.set_meta('account_refresh_timing', sanitized)
+                    except Exception:
+                        pass  # 脱敏观测写入不得影响账户刷新发布与风控状态。
         except Exception as error:
             with self._lifecycle_lock:
                 if not self._closed:
@@ -1169,10 +1371,21 @@ class Engine:
                     self.account_cache.invalidate()
                     self.preserve_account_failure(error)
                     diagnostic=account_failure_details(error)
+                    try:
+                        timing['outcome'] = 'failed'
+                        timing['failure_reason'] = diagnostic.get('reason', 'unknown')
+                        timing['total_ms'] = round(max(0.0, time.monotonic() - total_t0) * 1000, 1)
+                        timing['history'] = history_collector.snapshot()
+                        timing['admit_wait_ms'] = admit_collector.snapshot()
+                        sanitized = self._record_refresh_timing(timing)
+                        self.store.set_meta('account_refresh_timing', sanitized)
+                    except Exception:
+                        pass
                     self.store.event('ACCOUNT_REFRESH_FAILED',diagnostic)
                     self.alert('account_snapshot_unavailable',details=dict(account_failure=diagnostic))
         finally:
             self._pending_ownership.items=prev_pending
+            self._refresh_timing_local.timing=prev_timing
             if pending:
                 with self._lifecycle_lock:
                     if not self._closed and not getattr(self.store,'closed',False):
@@ -1180,6 +1393,13 @@ class Engine:
                             flush_funding_ownership(self.store,pending)
                         except (ValueError,KeyError,TypeError,ArithmeticError):
                             pass
+            if published and not self._closed:
+                notify = self.on_account_publish
+                if notify is not None:
+                    try:
+                        notify()
+                    except Exception:
+                        pass
 
     def preserve_account_failure(self,error):
         evidence=getattr(error,'account_snapshot',None)
@@ -1253,7 +1473,8 @@ class Engine:
 
     def read_account_snapshot(self):
         pending=getattr(self._pending_ownership,'items',None)
-        snapshot=(read_program_snapshot(self.accounts,self.store,self.clock,pending_ownership=pending)
+        timing=getattr(self._refresh_timing_local,'timing',None)
+        snapshot=(read_program_snapshot(self.accounts,self.store,self.clock,pending_ownership=pending,timing=timing)
                   if self.limits.program_scope else self.accounts.snapshot())
         currencies={r['identity']['quote'] for r in self.external.records().values()}-NATIVE_USD
         if self.limits.program_scope:
@@ -1266,12 +1487,23 @@ class Engine:
             pass  # value_snapshot and final risk checks will refuse unknown units.
         snapshot['external_fx']={}
         if currencies:
+            t_fx = time.monotonic()
             try:
                 snapshot['external_fx']=self.market.spot_fx(currencies)
             except Exception:
                 # Missing public prices must not hide accounts or hard exits.
                 snapshot['external_fx_error']='external_fx_unavailable'
-        return value_snapshot(snapshot,self.clock())
+            finally:
+                if timing is not None:
+                    timing['fx_ms'] = round(max(0.0, time.monotonic() - t_fx) * 1000, 1)
+        elif timing is not None:
+            timing['fx_ms'] = 0.0
+        t_val = time.monotonic()
+        try:
+            return value_snapshot(snapshot,self.clock())
+        finally:
+            if timing is not None:
+                timing['value_snapshot_ms'] = round(max(0.0, time.monotonic() - t_val) * 1000, 1)
 
     def require_external_income(self):
         with self.store.lock:
@@ -1377,14 +1609,37 @@ class Engine:
             if not self._closed:
                 self.store.event('BACKGROUND_FAILED',dict(worker=worker,error_type=kind,location=location))
 
-    def close(self):
+    def close(self, *, worker_timeout=10.0):
         with self._coordinator_lock, self._lifecycle_lock:
             self._closed=True
             if self._watch and not self.store.closed:
                 self._abandon_watches()
-        self._ioc_pool.shutdown(wait=True)
+        mark_closing = getattr(self.accounts, 'mark_closing', None)
+        if callable(mark_closing):
+            mark_closing()
         for worker in self.workers:
-            worker.close()
+            stopped_ev = getattr(worker, 'stopped', None)
+            if stopped_ev is not None:
+                stopped_ev.set()
+        deadline = time.monotonic() + max(0.0, float(worker_timeout))
+        all_stopped = True
+        for worker in self.workers:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                stopped_ok = worker.close(timeout=remaining)
+            except TypeError:
+                stopped_ok = worker.close()
+            if stopped_ok is False:
+                all_stopped = False
+        self.close_complete = all_stopped
+        close_accounts = getattr(self.accounts, 'close', None)
+        if callable(close_accounts):
+            try:
+                close_accounts(wait=all_stopped)
+            except TypeError:
+                close_accounts()
+        self._ioc_pool.shutdown(wait=True)
+        return all_stopped
 
     def _observe_stop_file(self):
         with self.store.lock:
@@ -1826,6 +2081,7 @@ class Engine:
                 self.snapshot = snapshot
                 self.last_reconcile = self.clock()
                 self.risk = 'RUN'
+                self._record_publish_to_certify(snapshot.get('snapshot_version'))
                 return True
             except (ValueError, KeyError, TypeError, ArithmeticError):
                 # The coordinator's next full reconcile owns diagnostics, recovery and hard exits.
@@ -1978,6 +2234,8 @@ class Engine:
                 self.alert('daily_loss')
             if self.store.meta('daily_loss_day')==current_day and self.risk=='RUN':
                 self.risk='STOP'
+            if self.limits.program_scope and income is not None:
+                self._record_publish_to_certify(self.snapshot.get('snapshot_version'))
             self.store.event('RECONCILE',dict(matched=same,margins=self.snapshot['margins'],daily=str(daily),total=str(total),risk=self.risk))
             if (total<=-dec(settings['total_loss_stop_usd']) or equity_halt) and self.store.meta('state')!='HALTED':
                 self.store.set_meta('state','HALTING')
@@ -2062,40 +2320,41 @@ class Engine:
 
     def check_new_risk(self,values):
         # A tighter NEW version can deny entry without liquidating older positions.
-        snapshot=self.account_cache.read()
-        if self.phase3_mode >= 2:
-            breached = self.limits.check_equity(snapshot, persist_unchanged=False)
-        else:
-            with self._risk_journal(False):
-                breached = self.limits.check_equity(snapshot)
-        if breached:
-            self.flatten_all('account_equity_drop')
-            raise ValueError('account_equity_halt')
-        if self.limits.liabilities(snapshot)['blocking']:
-            raise ValueError('account_liability')
-        if self.limits.program_scope:
-            # A later publication must not reclassify a bad journal as a refresh race.
-            with self.store.lock:
-                try:
-                    loss=require_program_proof(self.store,snapshot,self.clock())
-                except ValueError as error:
-                    error.refresh_pending = self._refresh_pending()
-                    raise
-            if (dec(loss['program_daily'])<=-dec(values['daily_loss_stop_usd'])
-                    or dec(loss['program_total'])<=-dec(values['total_loss_stop_usd'])):
-                raise ValueError('runtime_loss_limit')
-            if dec(loss['program_total'])<=-min(self.limits.drop,dec(values['max_equity_drop_usd'])):
-                raise ValueError('runtime_equity_limit')
-            return snapshot
-        loss=self.store.meta('account_loss_current',{})
-        if (dec(loss.get('daily',0))<=-dec(values['daily_loss_stop_usd'])
-                or dec(loss.get('total',0))<=-dec(values['total_loss_stop_usd'])):
-            raise ValueError('runtime_loss_limit')
-        baseline=self.store.meta('account_equity_baseline')
-        if any(dec(baseline[v])-dec(q)>=min(self.limits.drop,dec(values['max_equity_drop_usd']))
-               for v,q in self.limits.equities(snapshot).items()):
-            raise ValueError('runtime_equity_limit')
-        return snapshot
+        breached = False
+        with self.store.lock:
+            snapshot=self.account_cache.read()
+            if self.phase3_mode >= 2:
+                breached = self.limits.check_equity(snapshot, persist_unchanged=False)
+            else:
+                with self._risk_journal(False):
+                    breached = self.limits.check_equity(snapshot)
+            if not breached:
+                if self.limits.liabilities(snapshot)['blocking']:
+                    raise ValueError('account_liability')
+                if self.limits.program_scope:
+                    # A later publication must not reclassify a bad journal as a refresh race.
+                    try:
+                        loss=require_program_proof(self.store,snapshot,self.clock())
+                    except ValueError as error:
+                        error.refresh_pending = self._refresh_pending()
+                        raise
+                    if (dec(loss['program_daily'])<=-dec(values['daily_loss_stop_usd'])
+                            or dec(loss['program_total'])<=-dec(values['total_loss_stop_usd'])):
+                        raise ValueError('runtime_loss_limit')
+                    if dec(loss['program_total'])<=-min(self.limits.drop,dec(values['max_equity_drop_usd'])):
+                        raise ValueError('runtime_equity_limit')
+                    return snapshot
+                loss=self.store.meta('account_loss_current',{})
+                if (dec(loss.get('daily',0))<=-dec(values['daily_loss_stop_usd'])
+                        or dec(loss.get('total',0))<=-dec(values['total_loss_stop_usd'])):
+                    raise ValueError('runtime_loss_limit')
+                baseline=self.store.meta('account_equity_baseline')
+                if any(dec(baseline[v])-dec(q)>=min(self.limits.drop,dec(values['max_equity_drop_usd']))
+                       for v,q in self.limits.equities(snapshot).items()):
+                    raise ValueError('runtime_equity_limit')
+                return snapshot
+        self.flatten_all('account_equity_drop')
+        raise ValueError('account_equity_halt')
 
     def check_volumes(self,instruments,values):
         return self.validate_volumes(instruments,values,self.market.turnovers(instruments))

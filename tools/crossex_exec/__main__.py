@@ -336,6 +336,8 @@ class Phase3Coordinator:
         self.engine, self.store, self.config = engine, store, config
         self.transports = transports
         self.hub = WakeHub()
+        self._on_account_publish = lambda: self.hub.notify('account_refresh')
+        self.engine.on_account_publish = self._on_account_publish
         self.seen_triggers = _SeenTriggers(4096)
         self.budget = PublicBudget()
         self.ws = self.warmer = None
@@ -476,7 +478,7 @@ class Phase3Coordinator:
         pending_rows=deque()
         mono = getattr(time, 'monotonic', time.time)
         seq = next_tick = 0
-        more = shadow_due = False
+        more = shadow_due = account_refresh_due = False
         while not stopped() and store.meta('state')!='HALTED':
             try:
                 self.urgent()
@@ -488,7 +490,8 @@ class Phase3Coordinator:
                     self.urgent()
                     next_tick = mono() + .1
                 maker_busy = tick_due and engine.step_maker() is True
-                if tick_due and not maker_busy:
+                if (tick_due or account_refresh_due) and not maker_busy:
+                    account_refresh_due = False
                     engine.reconcile_if_refresh_pending()
                 now=time.time()
                 watched=tick_due and not maker_busy and engine.step_watch()
@@ -500,8 +503,14 @@ class Phase3Coordinator:
                     consume_triggers(engine,store,poller,pending_rows,seen_ids=self.seen_triggers)
                     shadow_due = False
                 if now-last_status>=300:
+                    metrics_fn = getattr(engine, 'account_refresh_metrics', None)
+                    try:
+                        account_refresh = metrics_fn() if callable(metrics_fn) else {}
+                    except Exception:
+                        account_refresh = {}
                     emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
                          phase3=self.metrics(),
+                         account_refresh=account_refresh,
                          stop_reason=store.meta('stop_reason'),active_pairs=len(store.pairs(active=True)),
                          liabilities=store.meta('liabilities',[]),
                          equity_baseline=store.meta('account_equity_baseline'),
@@ -514,7 +523,9 @@ class Phase3Coordinator:
             if self.ws is None:
                 time.sleep(.1)
             else:
-                seq, _ = self.hub.wait_next(seq, 0 if more else max(0, next_tick-mono()))
+                seq, wake_kinds = self.hub.wait_next(seq, 0 if more else max(0, next_tick-mono()))
+                if 'account_refresh' in wake_kinds:
+                    account_refresh_due = True
 
     def metrics(self):
         if not self.ws:
@@ -550,6 +561,8 @@ class Phase3Coordinator:
         self.engine._ws_recent = {}
 
     def stop(self):
+        if getattr(self.engine, 'on_account_publish', None) is self._on_account_publish:
+            self.engine.on_account_publish = None
         self._retire()
         for worker in self.retired:
             worker.join()
