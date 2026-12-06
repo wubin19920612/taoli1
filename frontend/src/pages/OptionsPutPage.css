@@ -1,0 +1,273 @@
+.options-put-page {
+  min-width: 0;
+  gap: 16px;
+}
+
+.options-put-workbench > .ant-card-body,
+.options-put-pane {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.options-put-heading,
+.options-put-pane-toolbar,
+.options-put-decision-controls,
+.options-put-market-status,
+.options-put-core-filters,
+.options-put-recommendation-contract {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.options-put-heading,
+.options-put-recommendation-contract {
+  justify-content: space-between;
+}
+
+.options-put-heading h4,
+.options-put-pane-toolbar h5 {
+  margin: 0;
+}
+
+.options-put-control {
+  display: grid;
+  gap: 4px;
+}
+
+.options-put-quote .ant-typography:last-child {
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-put-core-filters {
+  align-items: flex-start;
+}
+
+.options-put-core-filters .ant-form-item:not(.options-put-apply) {
+  flex: 0 1 210px;
+}
+
+.options-put-core-filters .ant-form-item,
+.options-put-advanced-grid .ant-form-item {
+  margin-bottom: 10px;
+}
+
+.options-put-core-filters .ant-input-number,
+.options-put-advanced-grid .ant-input-number {
+  width: 100%;
+}
+
+.options-put-apply {
+  padding-top: 30px;
+}
+
+.options-put-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 0 12px;
+}
+
+.options-put-notes {
+  margin: 0;
+  padding-inline-start: 20px;
+}
+
+.options-put-terms {
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+  gap: 8px;
+  padding: 2px 1px 6px;
+}
+
+.options-put-term {
+  flex: 0 0 224px;
+}
+
+.options-put-term .ant-tag,
+.options-put-recommendations .ant-tag,
+.options-put-contract-row .ant-tag {
+  margin-inline-end: 0;
+}
+
+.options-put-recommendations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 12px;
+}
+
+.options-put-recommendation-contract .ant-btn-link,
+.options-put-contract-button.ant-btn-link {
+  padding-inline: 0;
+  font-weight: 600;
+}
+
+.options-put-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  margin: 10px 0;
+}
+
+.options-put-metrics dt {
+  color: var(--options-put-secondary);
+  font-size: 12px;
+}
+
+.options-put-metrics dd {
+  margin: 0;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-put-page .options-put-signal {
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-primary) 12%, var(--options-put-surface));
+  border-color: color-mix(in srgb, var(--options-put-primary) 23%, var(--options-put-border));
+}
+
+.options-put-views .ant-tabs-nav {
+  margin-bottom: 12px;
+}
+
+.options-put-contract-row {
+  cursor: pointer;
+}
+
+.options-put-matrix-scroll {
+  max-width: 100%;
+  max-height: 62vh;
+  overflow: auto;
+  border: 1px solid var(--options-put-border);
+  border-radius: 6px;
+}
+
+.options-put-matrix {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-put-matrix th,
+.options-put-matrix td {
+  min-width: 112px;
+  padding: 4px;
+  border-inline-end: 1px solid var(--options-put-border);
+  border-bottom: 1px solid var(--options-put-border);
+  white-space: nowrap;
+}
+
+.options-put-matrix th {
+  position: sticky;
+  z-index: 1;
+  background: var(--options-put-surface);
+  padding: 8px 10px;
+}
+
+.options-put-matrix thead th {
+  top: 0;
+}
+
+.options-put-matrix th:first-child {
+  left: 0;
+}
+
+.options-put-matrix thead th:first-child {
+  z-index: 2;
+}
+
+.options-put-matrix-cell {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 2px;
+  width: 100%;
+  min-height: 48px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: var(--options-put-text);
+  background: color-mix(in srgb, var(--options-put-primary) var(--options-put-tint), var(--options-put-surface));
+  font: inherit;
+  cursor: pointer;
+}
+
+.options-put-matrix-cell:hover {
+  border-color: var(--options-put-primary);
+}
+
+.options-put-matrix-cell:focus-visible,
+.options-put-matrix-scroll:focus-visible,
+.options-put-terms:focus-visible {
+  outline: 2px solid var(--options-put-primary);
+  outline-offset: -2px;
+}
+
+.options-put-matrix-cell small,
+.options-put-matrix-empty {
+  color: var(--options-put-secondary);
+}
+
+.options-put-weights-input.ant-space-compact {
+  width: min(100%, 260px);
+}
+
+.options-put-pyramid-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+  gap: 8px;
+}
+
+.options-put-summary-value {
+  display: block;
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-put-books {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 12px;
+}
+
+.options-put-book {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.options-put-book caption {
+  caption-side: top;
+  text-align: start;
+  font-weight: 600;
+}
+
+.options-put-book :is(th, td) {
+  padding: 5px 6px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 16%, transparent);
+  text-align: end;
+}
+
+.options-put-book :is(th, td):first-child {
+  text-align: start;
+}
+
+@media (max-width: 600px) {
+  .options-put-core-filters .ant-form-item:not(.options-put-apply) {
+    flex: 1 1 170px;
+  }
+
+  .options-put-apply {
+    padding-top: 0;
+  }
+
+  .options-put-page .ant-segmented {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+}

@@ -40,6 +40,7 @@ from app.api import (
     routes_index_components,
     routes_instruments,
     routes_opportunities,
+    routes_options_put,
     routes_pair_spread,
     routes_premium_index,
     routes_phone_alerts,
@@ -146,6 +147,7 @@ from app.services.index_components import (
 from app.services.instrument_market_cap import InstrumentMarketCapService
 from app.services.instrument_statistics import InstrumentStatisticsService
 from app.services.orderbook_validator import OrderBookDepthValidator
+from app.services.options.cache import OptionsPutService
 from app.services.opportunity_trade_availability import (
     OpportunityTradeAvailabilityReport,
     build_opportunity_trade_availability_report,
@@ -1776,6 +1778,7 @@ def create_app(
                     "account_connection_service",
                     "instrument_market_cap_service",
                     "instrument_statistics_service",
+                    "options_put_service",
                     "feishu_notifier",
                     "fcm",
                 )
@@ -1821,6 +1824,7 @@ def create_app(
     app.state.shadow_runtime = ShadowRuntime(app_settings, store)
     app.state.instrument_market_cap_service = InstrumentMarketCapService()
     app.state.instrument_statistics_service = InstrumentStatisticsService()
+    app.state.options_put_service = OptionsPutService()
     app.state.market_collector = None
     app.state.orderbook_validator = None
     app.state.pair_spread_shared_cache = None
@@ -1912,6 +1916,7 @@ def create_app(
         routes_arb_mvp.router,
         routes_live_exec.router,
         routes_opportunities.router,
+        routes_options_put.router,
         routes_history.router,
         routes_hyperliquid_trade_status.router,
         routes_trade_availability.router,

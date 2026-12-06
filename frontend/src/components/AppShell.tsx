@@ -45,6 +45,7 @@ type PageKey =
   | "live-exec"
   | "dashboard"
   | "funding"
+  | "options-put"
   | "instrument"
   | "pair-monitor"
   | "premium-index"
@@ -71,6 +72,9 @@ const lazyPages: Record<PageKey, LazyPage> = {
     import("../pages/FundingArbitragePage").then((module) => ({
       default: module.FundingArbitragePage
     }))
+  ),
+  "options-put": lazy(() =>
+    import("../pages/OptionsPutPage").then((module) => ({ default: module.OptionsPutPage }))
   ),
   instrument: lazy(() =>
     import("../pages/InstrumentLookupPage").then((module) => ({
@@ -122,6 +126,7 @@ const standaloneFloatingWatchParam = "floating_watch";
 const defaultNavigationItems: NavigationItem[] = [
   { key: "dashboard", icon: <DashboardOutlined />, label: "实时机会" },
   { key: "funding", icon: <FundProjectionScreenOutlined />, label: "资金费率套利" },
+  { key: "options-put", icon: <LineChartOutlined />, label: "期权卖 Put" },
   { key: "instrument", icon: <SearchOutlined />, label: "标的查询" },
   { key: "pair-monitor", icon: <StockOutlined />, label: "价差查询" },
   { key: "premium-index", icon: <LineChartOutlined />, label: "溢价指数" },
@@ -195,6 +200,9 @@ function normalizeNavigationOrder(value: unknown): PageKey[] {
   // Insert the new page beside the ledger for users with an existing saved menu.
   if (known.includes("shadow-ledger") && !known.includes("live-exec")) {
     known.splice(known.indexOf("shadow-ledger") + 1, 0, "live-exec");
+  }
+  if (known.includes("funding") && !known.includes("options-put")) {
+    known.splice(known.indexOf("funding") + 1, 0, "options-put");
   }
   return [...known, ...defaultNavigationOrder.filter((key) => !known.includes(key))];
 }
