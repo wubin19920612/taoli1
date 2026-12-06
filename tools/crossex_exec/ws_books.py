@@ -30,10 +30,11 @@ URLS = {
 }
 DEX_WS_URLS = {
     "hyperliquid": "wss://api.hyperliquid.xyz/ws",
+    "lighter": "wss://mainnet.zklighter.elliot.ai/stream",
 }
 ALL_URLS = {**URLS, **DEX_WS_URLS}
 BINANCE_LIKE = ("binance", "aster")
-PER_TOPIC_ACK_EXCHANGES = ("okx", "bitget", "hyperliquid")
+PER_TOPIC_ACK_EXCHANGES = ("okx", "bitget", "hyperliquid", "lighter")
 READ, WRITE = selectors.EVENT_READ, selectors.EVENT_WRITE
 FRAME_BUDGET = 32
 PONG_TIMEOUT = 5.0
@@ -47,7 +48,7 @@ def _json(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False)
 
 
-def _topic(ex, raw):
+def _topic(ex, raw, *, market_ids=None):
     if ex in BINANCE_LIKE:
         return raw.lower() + "@depth5@100ms"
     if ex == "gate":
@@ -56,14 +57,19 @@ def _topic(ex, raw):
         return "orderbook.50." + raw
     if ex == "hyperliquid":
         return {"type": "l2Book", "coin": raw}
+    if ex == "lighter":
+        mid = (market_ids or {}).get(raw)
+        if type(mid) is not int or mid < 0:
+            raise ValueError("lighter_market_id_missing")
+        return f"order_book/{mid}"
     arg = {"channel": "books5", "instId": raw}
     if ex == "bitget":
         arg["instType"] = "USDT-FUTURES"
     return arg
 
 
-def _command(ex, op, raws, rid):
-    args = [_topic(ex, raw) for raw in raws]
+def _command(ex, op, raws, rid, *, market_ids=None):
+    args = [_topic(ex, raw, market_ids=market_ids) for raw in raws]
     if ex in BINANCE_LIKE:
         return {"method": op.upper(), "params": args, "id": rid}
     if ex == "gate":
@@ -71,6 +77,8 @@ def _command(ex, op, raws, rid):
                 "event": op, "payload": args}
     if ex == "hyperliquid":
         return {"method": op, "subscription": args[0]}
+    if ex == "lighter":
+        return {"type": op, "channel": args[0]}
     result = {"op": op, "args": args}
     if ex == "bybit":
         result["req_id"] = str(rid)
@@ -82,7 +90,7 @@ def _command(ex, op, raws, rid):
 def _groups(ex, raws, op="subscribe"):
     batch = []
     for raw in raws:
-        if ex in ("gate", "hyperliquid") and batch:
+        if ex in ("gate", "hyperliquid", "lighter") and batch:
             yield batch
             batch = []
         if ex == "bitget" and len(_json(_command(ex, op, batch + [raw], 0)).encode()) > 4096:
@@ -181,8 +189,9 @@ def _integer(value):
 _ZERO = Decimal(0)
 
 
-def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False, px_cache=None, dict_keys=("p", "s")):
-    if type(rows) is not list and not isinstance(rows, list) or len(rows) > 100:
+def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False, px_cache=None,
+           dict_keys=("p", "s"), max_rows=100):
+    if type(rows) is not list and not isinstance(rows, list) or len(rows) > max_rows:
         raise ValueError("invalid_depth")
     unit = factor == 1
     unit_exp = factor.as_tuple().exponent if unit and isinstance(factor, Decimal) else 0
@@ -286,12 +295,20 @@ def _exchange_stamp(ex, row, envelope):
         return _integer(envelope["cts"])
     if ex == "hyperliquid":
         return _integer(row["time"])
+    if ex == "lighter":
+        raw_ts = _integer(row["last_updated_at"])
+        # Lighter last_updated_at 实测为微秒（16 位），换算为整毫秒供统一盘口新鲜度检查。
+        if raw_ts >= 10**14:
+            return raw_ts // 1000
+        if raw_ts >= 10**11:
+            return raw_ts
+        raise ValueError("missing_exchange_time")
     return _integer(row[{"gate": "t", "binance": "T", "aster": "T"}.get(ex, "ts")])
 
 
 def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     """先校验序列并应用整个消息，确认双边完整后才发布不可变投影。"""
-    is_depth = ex in ("gate", "bybit")
+    is_depth = ex in ("gate", "bybit", "lighter")
     u = seq = -1
     delta = False
     if ex in BINANCE_LIKE:
@@ -312,13 +329,37 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
             raise ValueError("update_regression")
     elif is_depth:
         built = state.bids is not None
-        u = _integer(row["u"])
-        if ex == "gate":
+        if ex == "lighter":
+            kind = envelope.get("type")
+            if kind == "subscribed/order_book":
+                if state.ack or built:
+                    raise ValueError("lighter_unexpected_snapshot")
+                delta = False
+                u = _integer(row["nonce"])
+                seq = _integer(row["offset"] if "offset" in row else envelope["offset"])
+            elif kind == "update/order_book":
+                delta = True
+                if not built:
+                    raise ValueError("lighter_gap")
+                begin_nonce = _integer(row["begin_nonce"])
+                u = _integer(row["nonce"])
+                seq = _integer(row["offset"] if "offset" in row else envelope["offset"])
+                if begin_nonce != state.last_u or u < state.last_u or seq < state.last_seq:
+                    raise ValueError("lighter_gap")
+                if u == state.last_u and seq == state.last_seq:
+                    if not row.get("bids") and not row.get("asks"):
+                        return None
+                    raise ValueError("lighter_gap")
+            else:
+                raise ValueError("lighter_type")
+        elif ex == "gate":
+            u = _integer(row["u"])
             delta = row.get("full") is not True
             if delta and (not built or _integer(row["U"]) != state.last_u + 1
                           or u < state.last_u + 1):
                 raise ValueError("gate_gap")
         else:
+            u = _integer(row["u"])
             seq = _integer(row["seq"])
             kind = envelope["type"]
             if kind not in ("snapshot", "delta"):
@@ -344,20 +385,21 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
             raise ValueError("invalid_depth")
         bid_levels, ask_levels = levels[0], levels[1]
     else:
-        b, a = ("bids", "asks") if ex in ("okx", "bitget") else ("b", "a")
+        b, a = ("bids", "asks") if ex in ("okx", "bitget", "lighter") else ("b", "a")
         bid_levels = row.get(b, []) if delta else row[b]
         ask_levels = row.get(a, []) if delta else row[a]
     px_cache = state.px_cache
     if px_cache is None:
         px_cache = state.px_cache = {}
     level_slice = None if is_depth else (20 if ex == "hyperliquid" else 5)
-    dict_keys = ("px", "sz") if ex == "hyperliquid" else ("p", "s")
+    dict_keys = ("px", "sz") if ex == "hyperliquid" else (("price", "size") if ex == "lighter" else ("p", "s"))
+    max_rows = 2000 if ex == "lighter" else 100
     bids_touched = _apply(bids, bid_levels if level_slice is None else bid_levels[:level_slice], factor, delta,
                           top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True,
-                          px_cache=px_cache, dict_keys=dict_keys)
+                          px_cache=px_cache, dict_keys=dict_keys, max_rows=max_rows)
     asks_touched = _apply(asks, ask_levels if level_slice is None else ask_levels[:level_slice], factor, delta,
                           top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False,
-                          px_cache=px_cache, dict_keys=dict_keys)
+                          px_cache=px_cache, dict_keys=dict_keys, max_rows=max_rows)
     if old_bids is not None and not bids_touched:
         if len(bids) > 50:
             _trim(bids, True)
@@ -401,6 +443,12 @@ class _Feed:
         self.ping_send_due = None
         self.more = True
         self._ack_pending = True
+        self.connected_ready = self.ex != "lighter"
+        self._lighter_ids = dict(getattr(engine, "_lighter_market_ids", {})) if self.ex == "lighter" else {}
+        self._lighter_channels = {}
+        for _raw, _mid in self._lighter_ids.items():
+            self._lighter_channels[f"order_book:{_mid}"] = _raw
+            self._lighter_channels[f"order_book/{_mid}"] = _raw
         self.topics = {str(_topic(self.ex, raw)): raw for raw in shard.slots
                        if self.ex not in PER_TOPIC_ACK_EXCHANGES}
 
@@ -435,22 +483,39 @@ class _Feed:
             if op == "subscribe":
                 targets = tuple((raw, self.states[raw], self.states[raw].epoch) for raw in batch)
                 on_sent = partial(self._subscribe_sent, rid, targets)
-            self.wire.queue(1, _json(_command(self.ex, op, batch, rid)), on_sent=on_sent)
+            payload = _command(self.ex, op, batch, rid, market_ids=self._lighter_ids)
+            self.wire.queue(1, _json(payload), on_sent=on_sent)
 
     def sync(self, raws=None):
+        if self.ex == "lighter" and not self.connected_ready:
+            return
         sub, unsub = [], []
         with self.engine._lock:
+            if self.ex == "lighter":
+                desired = getattr(self.engine, "_lighter_market_ids", {})
+                # 任何已绑定/已发订阅的 symbol 若发生 market_id 变更或删除，强制断开重建 Lighter 连接，彻底隔离旧流。
+                for bound_raw, bound_mid in self._lighter_ids.items():
+                    if bound_raw in self.states and desired.get(bound_raw) != bound_mid:
+                        raise EOFError("lighter_routing_changed")
+                # 仅增量补充尚未订阅的新 symbol 路由，绝不就地覆盖已订阅连接上的旧 ID 映射。
+                for sym, mid in desired.items():
+                    if sym not in self._lighter_ids and f"order_book:{mid}" not in self._lighter_channels:
+                        self._lighter_ids[sym] = mid
+                        self._lighter_channels[f"order_book:{mid}"] = sym
+                        self._lighter_channels[f"order_book/{mid}"] = sym
             targets = list(self.shard.slots) if raws is None else list(raws)
             for raw in targets:
                 slot = self.shard.slots.get(raw)
                 if slot is None:
+                    continue
+                if self.ex == "lighter" and raw not in self._lighter_ids:
                     continue
                 state = self.states.get(raw)
                 if state is not None and (state.epoch == slot.epoch or state.unsub_pending):
                     continue
                 if state is not None:
                     unsub.append(raw)
-                    if self.ex in ID_BARRIER_EXCHANGES or self.ex == "hyperliquid":
+                    if self.ex in ID_BARRIER_EXCHANGES or self.ex in ("hyperliquid", "lighter"):
                         self.states[raw] = _State(slot.epoch, slot.inst, unsub_pending=True)
                         self._ack_pending = True
                         continue
@@ -462,6 +527,47 @@ class _Feed:
                     self.states.pop(raw, None)
         self._send("unsubscribe", unsub)
         self._send("subscribe", sub)
+
+    def _lighter_raw_from_channel(self, channel):
+        if type(channel) is not str:
+            return None
+        raw = self._lighter_channels.get(channel)
+        return raw if raw in self.shard.slots else None
+
+    def _complete_lighter_unsub(self, raw):
+        pending = self.pending_topics.get(raw)
+        if not pending or pending[0][0] != "unsubscribe":
+            return
+        pending.popleft()
+        if not pending:
+            del self.pending_topics[raw]
+        subscribe = []
+        admitted = []
+        with self.engine._lock:
+            slot = self.shard.slots.get(raw)
+            if slot is not None and slot.enabled and raw in self._lighter_ids:
+                self.states[raw] = _State(slot.epoch, slot.inst)
+                self._ack_pending = True
+                subscribe.append(raw)
+            else:
+                self.states.pop(raw, None)
+                self.engine._dirty.add(self.shard)
+                if not pending:
+                    self.engine._reap_disabled_locked()
+                    admitted = self.engine._admit_pending_locked()
+                    if admitted and (self is self.shard.active or self is self.shard.warming):
+                        for key in admitted:
+                            ad_slot = self.shard.keys.get(key)
+                            if ad_slot is not None and ad_slot.enabled:
+                                ad_raw = ad_slot.inst.market.raw_symbol
+                                if ad_raw in self._lighter_ids and ad_raw not in self.states:
+                                    self.states[ad_raw] = _State(ad_slot.epoch, ad_slot.inst)
+                                    self._ack_pending = True
+                                    subscribe.append(ad_raw)
+        if admitted:
+            self.engine._compile()
+            self.engine._wake()
+        self._send("subscribe", subscribe)
 
     def _arg(self, msg):
         arg = msg.get("arg", {})
@@ -700,6 +806,72 @@ class _Feed:
             row = msg["data"]
             coin = row.get("coin")
             raw = coin if coin in self.shard.slots else None
+        elif ex == "lighter":
+            mtype = msg.get("type")
+            if mtype == "connected":
+                self.connected_ready = True
+                self.sync()
+                return
+            if mtype == "pong":
+                self._pong(frame)
+                return
+            if mtype == "ping":
+                self.wire.queue(1, '{"type":"pong"}', priority=True)
+                return
+            if mtype == "error" or msg.get("error"):
+                raise ws_wire.ProtocolError("subscription_rejected")
+            if mtype == "unsubscribed/order_book":
+                raw = self._lighter_raw_from_channel(msg.get("channel"))
+                if raw is not None:
+                    self._complete_lighter_unsub(raw)
+                return
+            if mtype == "subscribed/order_book" and isinstance(msg.get("order_book"), dict):
+                raw = self._lighter_raw_from_channel(msg.get("channel"))
+                row = msg["order_book"]
+                state = self.states.get(raw)
+                if state is None or state.unsub_pending or not state.request:
+                    return
+                if state.ack:
+                    # 运行态重复快照不得覆盖既有盘口：立即清盘口并走 _gap 重订！
+                    if batch_updates is not None:
+                        batch_updates.pop(state.inst.market.key, None)
+                    self.engine._gap(self, raw, state)
+                    return
+                pending = self.pending_topics.get(raw)
+                slot = self.shard.slots.get(raw)
+                if (not pending or pending[0][0] != "subscribe" or state.request != pending[0][1]
+                        or slot is None or not slot.enabled or slot.epoch != state.epoch):
+                    return
+                # 先校验时间戳、序号、档位并构建候选盘口，全部通过后再一次性提交 ACK 与盘口！
+                try:
+                    stamp = _exchange_stamp("lighter", row, msg)
+                    view = _book("lighter", state, row, msg, frame.received_at, self.epoch, stamp)
+                except DATA_ERRORS:
+                    # 该次 subscribe 响应已消费完毕（绝不置 ack=True），弹出已消费项后立即走 _gap 退订重订。
+                    pending.popleft()
+                    if not pending:
+                        del self.pending_topics[raw]
+                    state.discard_staged()
+                    if batch_updates is not None:
+                        batch_updates.pop(state.inst.market.key, None)
+                    self.engine._gap(self, raw, state, notify=False)
+                    return
+                pending.popleft()
+                if not pending:
+                    del self.pending_topics[raw]
+                with self.engine._lock:
+                    cur_slot = self.shard.slots.get(raw)
+                    if self.states.get(raw) is not state or cur_slot is None or not cur_slot.enabled or cur_slot.epoch != state.epoch:
+                        return
+                    state.ack = True
+                if view is not None:
+                    self.engine._publish(self, raw, state, view, batch_updates=batch_updates)
+                return
+            if mtype == "update/order_book" and isinstance(msg.get("order_book"), dict):
+                raw = self._lighter_raw_from_channel(msg.get("channel"))
+                row = msg["order_book"]
+            else:
+                return
         else:
             if ((ex == "gate" and msg.get("channel") == "futures.pong")
                     or (ex == "hyperliquid" and msg.get("channel") == "pong")
@@ -779,6 +951,8 @@ class _Feed:
             opcode, payload = 1, '{"op":"ping"}'
         elif self.ex == "hyperliquid":
             opcode, payload = 1, '{"method":"ping"}'
+        elif self.ex == "lighter":
+            opcode, payload = 1, '{"type":"ping"}'
         else:
             opcode, payload = 1, "ping"
         self.wire.queue(opcode, payload, priority=True, on_sent=sent)
@@ -829,7 +1003,7 @@ class WsBooks:
     """用 start/stop 管理守护线程。调用方持有独立的只读 Instrument 快照。"""
 
     def __init__(self, instruments, *, bus=None, shard_size=80, urls=None, ssl_context=None,
-                 capacity=None, priority_keys=()):
+                 capacity=None, priority_keys=(), lighter_market_ids=None):
         budgets = dict.fromkeys(ALL_URLS, 80)
         if isinstance(shard_size, dict):
             budgets.update(shard_size)
@@ -855,6 +1029,7 @@ class WsBooks:
         self._topology_ver = 0
         self._eval_state = {}
         self._eval_gen = 0
+        self._lighter_market_ids = self._validate_lighter_market_ids(lighter_market_ids)
         self._stop = threading.Event()
         self._thread = None
         self._signal = None
@@ -892,6 +1067,49 @@ class WsBooks:
                     self._shards.append(shard)
             self._priority_keys = frozenset(k for k in priority_keys if k in self._index)
         self._compile()
+
+    @staticmethod
+    def _validate_lighter_market_ids(mapping):
+        if mapping is None:
+            return {}
+        if not isinstance(mapping, dict):
+            raise ValueError("invalid_lighter_market_ids")
+        cleaned = {}
+        seen_ids = set()
+        for sym, mid in mapping.items():
+            if not isinstance(sym, str) or not sym or type(mid) is not int or mid < 0 or mid in seen_ids:
+                raise ValueError("invalid_lighter_market_ids")
+            seen_ids.add(mid)
+            cleaned[sym] = mid
+        return cleaned
+
+    def set_lighter_market_ids(self, mapping):
+        """原子更新 Lighter 动态 raw_symbol -> market_id 路由表：变更或移除时立即撤销旧盘口并触发重连隔离。"""
+        cleaned = self._validate_lighter_market_ids(mapping)
+        clear_keys = []
+        with self._lock:
+            old = self._lighter_market_ids
+            self._lighter_market_ids = cleaned
+            for shard in self._shards:
+                if shard.exchange != "lighter":
+                    continue
+                changed = False
+                for raw, slot in shard.slots.items():
+                    if old.get(raw) != cleaned.get(raw):
+                        changed = True
+                        slot.epoch = self._next_epoch_locked(slot.inst.market.key)
+                        clear_keys.append(slot.inst.market.key)
+                        for feed in (shard.active, shard.warming):
+                            if feed is not None:
+                                st = feed.states.get(raw)
+                                if st is not None:
+                                    st.view = None
+                                    st.discard_staged()
+                if changed or any(raw in cleaned and raw not in old for raw in shard.slots):
+                    self._dirty.add(shard)
+        for key in clear_keys:
+            self.bus.clear_key(key)
+        self._wake()
 
     @staticmethod
     def _validate(inst):
