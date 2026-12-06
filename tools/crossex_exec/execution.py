@@ -410,7 +410,12 @@ class Executor:
         else:
             try:
                 i.update(self.adapter(i).fills(i))
-            except Exception:
+                if i.get('accounting_pending'):
+                    self.alert('fills_pending')
+            except Exception as err:
+                partial = getattr(err, 'partial_fills', None)
+                if isinstance(partial, dict):
+                    i.update(partial)
                 i['accounting_pending']=True
                 self.alert('fills_pending')
         self.save(i,'FILLS' if not i['accounting_pending'] else 'FILLS_PENDING')

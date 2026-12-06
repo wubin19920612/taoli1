@@ -17,7 +17,8 @@ from .ownership import journal_positions, program_contracts
 from .program_accounting import funding_view, program_floating
 from .program_funding import allocate_funding
 from .program_risk import journal_fingerprint, require_program_proof
-from .settings import risk_settings, volume_floor
+from .settlement_policy import open_buffer_seconds
+from .settings import check_dex_open_switches, risk_settings, volume_floor
 from .sizing import size_plan
 
 
@@ -236,7 +237,8 @@ def release_edge(reservation, books, order, instruments, fees, maker_rate, fundi
         if depth < dec(values.get('maker_min_hedge_depth_mult', 3)) * quantity * levels[0][0]:
             raise ValueError('maker_adverse_book')
     if (any(not 0 <= dec(f) < dec('.02') for f in fees) or not 0 <= maker_rate < dec('.02')
-            or any(not row['history_ok'] or not 0 <= now-row['captured_at'] <= 300 or row['next']-now < 1800
+            or any(not row['history_ok'] or not 0 <= now-row['captured_at'] <= 300
+                   or dec(row['next'])-dec(now) < open_buffer_seconds(row)
                    or max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding)):
         raise ValueError('open_gate_changed')
     limits.funding(funding)
@@ -414,6 +416,7 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
     fees = list(map(dec, taker_fees))
     if common[0].base != common[1].base or instruments[0].market.exchange == instruments[1].market.exchange:
         raise ValueError('identity_mismatch')
+    check_dex_open_switches(instruments, values, maker_open=True)
     parsed_books = []
     for i, book, volume, rate, schedule in zip(instruments, books, turnovers, fees, funding):
         is_dex = i.market.exchange in UNBOUNDED_MAX_SIZE_VENUES
@@ -430,7 +433,7 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
                    for at in (dec(book.received_at), book_time(book))):
             raise ValueError('stale_book')
         if (not schedule or not schedule.get('history_ok') or not 0 <= dec(now)-dec(schedule['captured_at']) <= 300
-                or dec(schedule['next']) - dec(now) < 1800 or dec(schedule['interval']) <= 0):
+                or dec(schedule['next']) - dec(now) < open_buffer_seconds(schedule) or dec(schedule['interval']) <= 0):
             raise ValueError('funding_unknown_or_near')
         if max(abs(dec(schedule['rate'])), dec(schedule['max_abs_24h'])) > dec('.005'):
             raise ValueError('funding_blacklist')

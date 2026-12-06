@@ -24,7 +24,8 @@ SKIP_REASONS = ('book_skew', 'book_stale', 'funding_diff', 'baseline_not_flat',
 REVIEW_SKIP_REASONS = SKIP_REASONS + (
     'baseline_warming', 'structural_spread', 'pair_cooldown', 'mapping_unconfirmed',
     'excluded', 'external_contract_forbidden', 'leverage_set_failed', 'leverage_set_skipped',
-    'funding_unavailable',
+    'funding_unavailable', 'usdc_live_disabled', 'lighter_live_disabled', 'usdc_maker_disabled',
+    'fx_unavailable',
 )
 
 

@@ -28,7 +28,10 @@ from .stops import StopLocks
 from .baseline import BATCH_URLS, Baseline, pair_key_v2
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
-from .settings import Settings, aster_volume_bucket, risk_settings, volume_floor
+from .settings import Settings, aster_volume_bucket, check_dex_open_switches, risk_settings, volume_floor
+from .settlement_policy import (earliest_exit_deadline, is_funding_near_exit,
+                                is_funding_near_open, merge_refreshed_funding,
+                                min_next_funding_seconds, open_buffer_seconds)
 from .sizing import size_plan
 from .market import LIVE_FUNDING_TTL, REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
 from .open_interest import check_gate_send_oi, oi_urls, record_oi_failure
@@ -501,7 +504,8 @@ class Engine:
         limits.funding(rows)
         now = self.clock()
         try:
-            valid = all(0 <= now - row['captured_at'] < self._funding_ttl and row['next'] - now >= 1800
+            valid = all(0 <= now - row['captured_at'] < self._funding_ttl
+                        and dec(row['next']) - dec(now) >= open_buffer_seconds(row)
                         for row in rows)
         except (KeyError, TypeError, ArithmeticError):
             valid = False
@@ -735,6 +739,14 @@ class Engine:
             raise ValueError('config_version_changed')
         if any(i.market.key not in self.market.mapping for i in instruments):
             raise ValueError('send_catalog_unavailable')
+        entry_mode = pair.get('entry_mode')
+        if entry_mode not in (None, 'maker_taker', 'taker_taker'):
+            raise ValueError('open_gate_changed')
+        active_cfg = config if config is not None else self.settings.read()
+        check_dex_open_switches(
+            instruments, active_cfg['values'],
+            maker_open=(entry_mode == 'maker_taker' or bool(pair.get('maker_reservation'))),
+        )
         if config:
             current=self.universe.resolve([self.market.mapping[i.market.key] for i in instruments])
             if [i.dump() for i in current]!=[i.dump() for i in instruments]:
@@ -2641,6 +2653,7 @@ class Engine:
 
     def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, **review_options):
         values = config['values']
+        check_dex_open_switches(instruments, values, maker_open=False)
         try:
             books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
             return books, fill, evidence, False
@@ -2725,6 +2738,8 @@ class Engine:
             if not observed:
                 self._check_review_risk(values)
             instruments=self.universe.resolve(instruments)
+            if not observed:
+                check_dex_open_switches(instruments, values, maker_open=False)
             covered = self.phase3_mode > 0 and self.ws_covered(instruments)
             if candidate is None and covered and self.phase3_mode == 3:
                 if item:
@@ -2826,7 +2841,7 @@ class Engine:
                 # 过期/临近结算的资费与无效费率都不能被瞬时盘口失败掩盖。
                 at = self.clock()
                 if any(not row.get('history_ok') or not 0 <= at-row['captured_at'] <= 300
-                       or row['next']-at < 1800 for row in funding):
+                       or dec(row['next'])-dec(at) < open_buffer_seconds(row) for row in funding):
                     raise AdmissionError('funding_unknown_or_near')
                 if any(max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding):
                     raise AdmissionError('funding_blacklist')
@@ -2940,7 +2955,8 @@ class Engine:
             pair=dict(id=uuid.uuid4().hex,trigger_id=identity,base=base,state='OPENING',opened_at=self.clock(),
                       baseline_at_open=fill['baseline_bps'],excess_at_open=fill['excess_bps'],
                       open_book_skew_ms=float(book_skew_ms(books)),close_book_skew_ms=None,outlier_at_open=evidence,
-                      instruments=[i.dump() for i in instruments],fill=fill,funding=funding,turnovers=turnovers,
+                      instruments=[i.dump() for i in instruments],fill=fill,funding=funding,
+                      funding_exit_deadline=float(earliest_exit_deadline(funding)),turnovers=turnovers,
                       config_at_open=config,sizing=fill['sizing'],open_interests=fill['open_interests'],
                       remaining=['0','0'],last_books=[b.to_dict() for b in books],last_good=[b.received_at for b in books],
                       next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0, **context)
@@ -3104,7 +3120,8 @@ class Engine:
             for leg in pair['sizing']['oi_legs_used']:
                 if not 0 <= dec(now) - dec(pair['open_interests'][leg]['at']) <= 300:
                     raise AdmissionError('oi_missing')
-            if any(not 0 <= now-row['captured_at'] <= 300 or row['next']-now < 1800 for row in pair['funding']):
+            if any(not 0 <= now-row['captured_at'] <= 300
+                   or dec(row['next'])-dec(now) < open_buffer_seconds(row) for row in pair['funding']):
                 raise AdmissionError('funding_unknown_or_near')
             limits.books(pair['last_books'], now)
             if (self._current_pause_epoch() != item.pause_epoch or self._last_stop_mtime_ns is not None
@@ -3155,7 +3172,8 @@ class Engine:
                         certified_proof_anchor=deepcopy(anchor), expires_at=now+float(values['maker_ttl_seconds']),
                         watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
                         open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
-                        instruments=[i.dump() for i in instruments], fill=fill, funding=funding, turnovers=turnovers,
+                        instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
+                        funding_exit_deadline=float(earliest_exit_deadline(funding)), turnovers=turnovers,
                         config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
                         remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
                         next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
@@ -3465,9 +3483,21 @@ class Engine:
                     if not ok:
                         self._cancel_maker(pair, row, reason)
                         return
+                funding_near = is_funding_near_open(pair['funding'], now)
+                if not funding_near and any(dec(s['next']) - dec(now) < 1800 for s in pair['funding']):
+                    # 处于 600s..1800s 低费率 1h 宽限带内，必须有新鲜费率证据支撑，否则回退严格档撤单。
+                    try:
+                        live_funding = self._phase3_funding(instruments, cache_only=True)
+                    except Exception:
+                        live_funding = None
+                    if live_funding is not None:
+                        pair['funding'] = live_funding
+                    if (is_funding_near_open(pair['funding'], now)
+                            or any(not 0 <= now - s.get('captured_at', -1e9) <= 60 for s in pair['funding'])):
+                        funding_near = True
                 reason = ('maker_risk_gate' if self._maker_risk_breached(pair) else
                           'maker_stopped' if self._maker_stopped(pair) else 'maker_ttl' if now >= pair['expires_at'] else
-                          'funding_near' if any(s['next']-now < 1800 for s in pair['funding']) else None)
+                          'funding_near' if funding_near else None)
                 if reason:
                     self._cancel_maker(pair, row, reason)
                     return
@@ -4086,13 +4116,18 @@ class Engine:
         """
         now = self.clock()
         age = now - pair['opened_at']
-        next_funding = min(s['next'] - now for s in pair['funding'])
         stale = max(now - t for t in pair['last_good'])
         if stale >= 60:
             return True, None, None, 'stale_exit'
         if age >= 7200:
             return True, None, None, 'max_age'
-        if next_funding < 300:
+        try:
+            next_funding = float(min_next_funding_seconds(pair.get('funding'), now))
+        except ValueError:
+            return True, None, None, 'funding_unknown'
+        funding_due = is_funding_near_exit(pair['funding'], now,
+                                           persisted_deadline=pair.get('funding_exit_deadline'))
+        if funding_due:
             return True, None, None, 'funding_exit'
         if not books or len(books) != 2 or any(b is None for b in books):
             return False, 'close_book_stale_or_skew', None, None
@@ -4114,7 +4149,8 @@ class Engine:
                 notional=notional, next_funding=next_funding, stale_age=stale,
                 baseline_at_open=pair.get('baseline_at_open'), excess_at_open=pair.get('excess_at_open'),
                 convergence_fraction=(pair.get('config_at_open') or {}).get('values', {}).get(
-                    'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')))
+                    'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')),
+                funding_exit_due=funding_due)
             if recheck and recheck != 'converged':
                 return True, None, spread, recheck
             if not books_fresh:
@@ -4292,18 +4328,31 @@ class Engine:
             self.close_pair(pair,'stale_exit')
             return
         age=now-pair['opened_at']
-        next_funding=min(s['next']-now for s in pair['funding'])
-        if age>=7200 or next_funding<300:
-            self.close_pair(pair,'max_age' if age>=7200 else 'funding_exit')
+        if age>=7200:
+            self.close_pair(pair,'max_age')
             return
-        if now-pair.get('funding_checked_at',pair['opened_at'])>=300:
+        try:
+            next_funding = float(min_next_funding_seconds(pair.get('funding'), now))
+        except ValueError:
+            self.close_pair(pair,'funding_unknown')
+            return
+        funding_due=is_funding_near_exit(pair['funding'], now,
+                                         persisted_deadline=pair.get('funding_exit_deadline'))
+        if funding_due:
+            self.close_pair(pair,'funding_exit')
+            return
+        since_funding_check = now - pair.get('funding_checked_at', pair['opened_at'])
+        # 常规每 300s 刷新；若进入严格 300s 临界区前（<=360s）强制提前刷新（间隔 >=30s），防 1h 费率突跳漏强平。
+        needs_funding_refresh = since_funding_check >= 300 or (next_funding <= 360 and since_funding_check >= 30)
+        if needs_funding_refresh:
             try:
                 fresh = (self._phase3_funding(instruments, cache_only=True) if cache_only
                          else self.market.current_funding(instruments))
-                # Never roll an already-due settlement forward to hide an overrun.
-                settlements = [min(old['next'], new['next']) for old, new in zip(pair['funding'], fresh, strict=True)]
-                for row, settlement in zip(pair['funding'], settlements):
-                    row['next'] = settlement
+                # Never roll an already-due settlement forward to hide an overrun; tighten if 1h rate spikes or fields vanish.
+                merged, deadline = merge_refreshed_funding(
+                    pair['funding'], fresh, persisted_deadline=pair.get('funding_exit_deadline'))
+                pair['funding'] = merged
+                pair['funding_exit_deadline'] = deadline
                 pair['funding_checked_at']=now
                 self.store.pair(pair)
             except Exception as error:
@@ -4312,8 +4361,15 @@ class Engine:
                     self.close_pair(pair,'funding_unknown')
                     return
                 # A resting maker cannot wait for HTTP. Keep the check due for the next cycle.
-            next_funding = min(row['next'] - self.clock() for row in pair['funding'])
-            if next_funding < 300:
+            check_now = self.clock()
+            try:
+                next_funding = float(min_next_funding_seconds(pair.get('funding'), check_now))
+            except ValueError:
+                self.close_pair(pair,'funding_unknown')
+                return
+            funding_due = is_funding_near_exit(pair['funding'], check_now,
+                                               persisted_deadline=pair.get('funding_exit_deadline'))
+            if funding_due:
                 self.close_pair(pair,'funding_exit')
                 return
         if not all(books):
@@ -4341,7 +4397,8 @@ class Engine:
                                notional=notional,next_funding=next_funding,stale_age=stale,
                                baseline_at_open=pair.get('baseline_at_open'),excess_at_open=pair.get('excess_at_open'),
                                convergence_fraction=(pair.get('config_at_open') or {}).get('values', {}).get(
-                                   'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')))
+                                   'convergence_fraction', pair.get('fill', {}).get('convergence_fraction')),
+                               funding_exit_due=funding_due)
             if reason=='converged' and (not self._converged_books_valid(pair,books,now)
                                         or not self._converged_net_positive(pair,opens,instruments,books,a,now)):
                 return

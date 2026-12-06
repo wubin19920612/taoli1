@@ -46,6 +46,12 @@ SCHEMA = {
     'max_reference_age_seconds': rule(90, 0, 90),
     'min_outlier_share': rule(.7, .7, 1),
     'min_venues': rule(3, 3, 6, integer=True),
+    # 二期分层开关（默认全部关闭 0；关闭新开开关绝不影响行情监控、账务与既有仓位平仓/减仓）
+    'hl_data_enabled': rule(0, 0, 1, integer=True),
+    'lighter_data_enabled': rule(0, 0, 1, integer=True),
+    'usdc_live_enabled': rule(0, 0, 1, integer=True),
+    'usdc_maker_enabled': rule(0, 0, 1, integer=True),
+    'lighter_live_enabled': rule(0, 0, 1, integer=True),
 }
 
 RISK_NAMES = ('max_equity_drop_usd', 'daily_loss_stop_usd', 'total_loss_stop_usd')
@@ -89,6 +95,22 @@ def aster_volume_bucket(turnover_usd):
     if amount < dec(500000):
         return '150k-500k'
     return '>=500k'
+
+
+def check_dex_open_switches(instruments, values, *, maker_open=False):
+    """仅门禁二期 USDC / DEX 新开方向；纯 USDT 零影响，且绝不应用于平仓或风控减仓。"""
+    has_usdc_or_dex = any(
+        i.spec.quote != 'USDT' or i.market.exchange in ('hyperliquid', 'lighter')
+        for i in instruments
+    )
+    if not has_usdc_or_dex:
+        return
+    if values.get('usdc_live_enabled', 0) != 1:
+        raise ValueError('usdc_live_disabled')
+    if any(i.market.exchange == 'lighter' for i in instruments) and values.get('lighter_live_enabled', 0) != 1:
+        raise ValueError('lighter_live_disabled')
+    if maker_open and values.get('usdc_maker_enabled', 0) != 1:
+        raise ValueError('usdc_maker_disabled')
 
 
 def risk_settings(store):

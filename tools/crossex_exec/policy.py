@@ -9,6 +9,8 @@ from .native_price_grid import FixedTickGrid, HyperliquidPriceGrid
 from .quote_pricing import (DEFAULT_FX_DRIFT_BUFFER_BPS, entry_fx_buffer_bps,
                             entry_gross_bps, quote_usdt_bounds,
                             realized_exit_pnl_lower_bound_usdt)
+from .settlement_policy import (exit_buffer_seconds, is_funding_near_open,
+                                open_buffer_seconds)
 from .settings import checked_volume_floor
 
 
@@ -264,7 +266,7 @@ def discrete_funding_cost_bps(funding, now, *, stress_seconds=600, leg_notionals
     except (KeyError, TypeError, ValueError):
         raise ValueError('funding_unknown_or_near') from None
     now = dec(now)
-    exit_at = min(now + 7200, min(at for _, _, at in schedules) - 300)
+    exit_at = min(now + 7200, min(dec(s['next']) - exit_buffer_seconds(s) for s in funding))
     horizon = exit_at + dec(stress_seconds)
     cost = dec(0)
     if horizon <= now:
@@ -336,7 +338,7 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
         if not 0<=now-b.received_at<=3 or (b.exchange_at is not None and not -5<=now-b.exchange_at<=3):
             raise ValueError('stale_book')
         if (not s or not s.get('history_ok') or not 0<=now-s['captured_at']<=300
-                or s['next']-now<1800):
+                or dec(s['next'])-dec(now)<open_buffer_seconds(s)):
             raise ValueError('funding_unknown_or_near')
         if max(abs(dec(s.get('rate'))),dec(s['max_abs_24h']))>dec('.005'):
             raise ValueError('funding_blacklist')
@@ -404,7 +406,8 @@ def send_review(pair, orders, fees, now, *, fx_band=None):
     if quantities[0]!=quantities[1]:
         raise ValueError('opening_quantity_mismatch')
     funding=pair['funding']
-    if any(not s.get('history_ok') or not 0<=now-s['captured_at']<=300 or s['next']-now<1800 for s in funding):
+    if any(not s.get('history_ok') or not 0<=now-s['captured_at']<=300
+           or dec(s['next'])-dec(now)<open_buffer_seconds(s) for s in funding):
         raise ValueError('send_funding_stale')
     bq, sq = insts[0].spec.quote, insts[1].spec.quote
     gross = entry_gross_bps(bq, sq, fills[0]['vwap'], fills[1]['vwap'], fx_band=fx_band, now=now)
@@ -561,12 +564,14 @@ def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec
 
 def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale_age,
                 baseline_at_open=None, excess_at_open=None, convergence_fraction=None,
-                converged_pnl_ok=True):
+                converged_pnl_ok=True, funding_exit_due=None):
     if stale_age>=60:
         return 'stale_exit'
     if age>=7200:
         return 'max_age'
-    if next_funding<300:
+    if funding_exit_due is not None and type(funding_exit_due) is not bool:
+        raise ValueError('invalid_funding_exit_due')
+    if (next_funding<300 if funding_exit_due is None else funding_exit_due):
         return 'funding_exit'
     if dec(pnl)<=-dec(notional)*dec('.01'):
         return 'loss_limit'

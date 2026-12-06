@@ -1,4 +1,5 @@
 """Documented private routes. These are exercised ONLY against localhost in tests."""
+from collections import defaultdict
 import re
 import time
 from urllib.parse import quote
@@ -53,10 +54,25 @@ def checked_status(data, i, *, gate):
     return status
 
 
+def _expected_fee_coin(i, gate):
+    if not gate:
+        return 'USDT'
+    spec = i.get('instrument', {}).get('spec')
+    if not isinstance(spec, dict) or 'quote' not in spec:
+        raise APIError('invalid_response')
+    quote = spec['quote']
+    if quote not in ('USDT', 'USDC'):
+        raise APIError('invalid_response')
+    return quote
+
+
 def summarize_fills(rows, i, gate):
+    expected_coin = _expected_fee_coin(i, gate)
     seen_by_tid = {}
     details = []
     cost = quantity = fee = dec(0)
+    fees_by_coin = defaultdict(lambda: dec(0))
+    unknown_fee_coins = set()
     for r in rows:
         oid = str(r['order_id' if gate else 'orderId'])
         if oid != i['oid']:
@@ -68,8 +84,9 @@ def summarize_fills(rows, i, gate):
         if q <= 0 or p <= 0:
             raise APIError('invalid_response')
         if gate:
-            if r['fee_coin'] != 'USDT':
-                raise APIError('invalid_response')
+            fc = r.get('fee_coin')
+            # 缺失/空/非字符串 fee_coin 不丢弃成交，标记为未知币种并走 accounting_pending=True fail-closed。
+            row_coin = fc if isinstance(fc, str) and fc else '<missing>'
             row_fee = dec(r['fee'])
         else:
             if not r['feeDetail']:
@@ -79,9 +96,10 @@ def summarize_fills(rows, i, gate):
                 if part['feeCoin'] != 'USDT' or part.get('deduction','no') != 'no':
                     raise APIError('invalid_response')
                 row_fee += dec(part['fee'])
+            row_coin = 'USDT'
         at = dec(r['create_time' if gate else 'createdTime'])
         role = r.get('match_role' if gate else 'tradeScope')
-        amounts = (q, p, row_fee)
+        amounts = (q, p, row_fee, row_coin)
         if tid in seen_by_tid:
             if amounts != seen_by_tid[tid]:
                 raise APIError('invalid_response')
@@ -89,13 +107,27 @@ def summarize_fills(rows, i, gate):
         seen_by_tid[tid] = amounts
         quantity += q
         cost += q*p
-        fee += row_fee
+        fees_by_coin[row_coin] += row_fee
         ts_ms = int(at) if at == at.to_integral_value() else float(at)
-        details.append(dict(tid=tid, qty=str(q), price=str(p), fee=str(row_fee), ts_ms=ts_ms, role=role))
+        entry = dict(tid=tid, qty=str(q), price=str(p), fee=str(row_fee), ts_ms=ts_ms, role=role)
+        if row_coin != expected_coin:
+            unknown_fee_coins.add(row_coin)
+            entry['fee_coin'] = row_coin
+        else:
+            fee += row_fee
+        details.append(entry)
     if quantity != dec(i['filled']):
         raise APIError('invalid_response')
     details.sort(key=lambda f: (f['ts_ms'], f['tid']))
+    if unknown_fee_coins:
+        # 未知/异币/缺失手续费币种绝不丢弃成交记录，保留完整明细并 fail-closed 置 accounting_pending=True 阻断新开。
+        return dict(vwap=str(cost/quantity) if quantity else None, fee=None,
+                    fees_by_coin={k: str(v) for k, v in sorted(fees_by_coin.items())},
+                    unknown_fee_coins=sorted(unknown_fee_coins),
+                    fill_ms=details[-1]['ts_ms'] if details else None, trade_ids=sorted(seen_by_tid),
+                    accounting_pending=True, fills_detail=details)
     return dict(vwap=str(cost/quantity) if quantity else None, fee=str(fee),
+                fees_by_coin={k: str(v) for k, v in sorted(fees_by_coin.items())},
                 fill_ms=details[-1]['ts_ms'] if details else None, trade_ids=sorted(seen_by_tid),
                 accounting_pending=False, fills_detail=details)
 
@@ -176,16 +208,22 @@ class CrossEx:
         end = int(time.time() * 1000) + 1000
         rows = self._order_history(i, '/api/v4/crossex/history_trades', end)
         summary = summarize_fills(rows, i, True)
-        if any(dec(f['fee']) < 0 for f in summary['fills_detail']):
-            self._verify_rebate(i, summary, end)
+        if not summary['accounting_pending'] and any(dec(f['fee']) < 0 for f in summary['fills_detail']):
+            try:
+                self._verify_rebate(i, summary, end)
+            except Exception as err:
+                # 返佣查询/核验失败时在异常上附带已验证成交明细，供 execution.account 持久化且置待核不丢成交。
+                err.partial_fills = dict(summary, fee=None, accounting_pending=True, rebate_unverified=True)
+                raise
         return summary
 
     def _verify_rebate(self, i, summary, end):
         symbol = i['instrument']['symbol']
+        expected_coin = _expected_fee_coin(i, True)
         rows = self._order_history(i, '/api/v4/crossex/account_book', end, statement_type='TRADING_FEE')
         try:
             matched = [r for r in rows if str(r['business_id']) == str(i['oid'])
-                       and r['coin'] == 'USDT' and r.get('symbol', symbol) == symbol
+                       and r['coin'] == expected_coin and r.get('symbol', symbol) == symbol
                        and r.get('statement_type', 'TRADING_FEE') == 'TRADING_FEE']
             ids = [str(r['id']) for r in matched if r.get('id') is not None]
             if (not matched or len(set(ids)) != len(ids)

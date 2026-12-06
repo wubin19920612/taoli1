@@ -10,7 +10,9 @@ from tools.fill_sim.core import dec
 from .stops import StopLocks
 from .settings import risk_settings
 from .position_values import notional_values, key_currency, usd_value
-from .program_risk import require_program_proof, program_notionals, debt_attribution
+from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS,
+                           USDC_LIABILITY_ZERO_KEY, debt_attribution,
+                           program_notionals, require_program_proof)
 from .external import route_symbol
 from .ownership import MAKER_RESERVED_PHASES
 
@@ -128,6 +130,45 @@ class HardLimits:
         self.store.event('STARTUP_EQUITY',dict(current=equities,baseline=self.store.meta('account_equity_baseline')))
         self.check_equity(snapshot)
 
+    def _record_zero_usdc_liabilities(self, snapshot):
+        """当白名单 USDC 域被明确观测到零负债时，推进其零负债锚点时间戳，防已还清的历史亏损被后续无关借款复用。"""
+        if not self.program_scope:
+            return
+        try:
+            assets = snapshot.get('raw_accounts', {}).get('crossex', {}).get('assets')
+            if not isinstance(assets, list):
+                return
+            captured = snapshot.get('captured_at')
+            stamp = float(captured) if type(captured) in (int, float) and math.isfinite(captured) else float(self.clock())
+            liab_groups = {
+                (d.get('exchange_type'), d.get('coin'))
+                for d in snapshot.get('liabilities', ())
+                if d.get('route') == 'crossex'
+            }
+            anchors = dict(self.store.meta(USDC_LIABILITY_ZERO_KEY, {}) or {})
+            changed = False
+            for grp in PROGRAM_USDC_LIABILITY_GROUPS:
+                if grp in liab_groups:
+                    continue
+                matched = [a for a in assets if (a.get('exchange_type'), a.get('coin')) == grp]
+                if len(matched) == 1 and dec(matched[0].get('liability', 0)) == 0:
+                    key = f"{grp[0]}|{grp[1]}"
+                    prev = anchors.get(key)
+                    if prev is None or prev < stamp:
+                        has_newer_order = any(
+                            o['instrument']['market']['exchange'].upper() == grp[0]
+                            and o['instrument'].get('spec', {}).get('quote') == grp[1]
+                            and (prev is None or float(o.get('fill_ms') or (o.get('created_at', 0) * 1000)) > prev * 1000)
+                            for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
+                        )
+                        if prev is None or has_newer_order:
+                            anchors[key] = stamp
+                            changed = True
+            if changed:
+                self.store.set_meta(USDC_LIABILITY_ZERO_KEY, anchors)
+        except Exception:
+            pass
+
     def _stops_owner(self):
         return (self.stops if self.stops is not None
                 else getattr(getattr(self.alert, '__self__', None), 'stops', None))
@@ -146,9 +187,11 @@ class HardLimits:
         if persist_unchanged:
             self.store.set_meta('account_equity_current',equities)
             self.store.set_meta('liabilities',snap_liabs)
+            self._record_zero_usdc_liabilities(snapshot)
             debts=self.liabilities(snapshot)
             self.store.set_meta('liability_attribution',dict(debts,snapshot_version=snap_ver,at=self.clock()))
         else:
+            self._record_zero_usdc_liabilities(snapshot)
             cur_eq=self.store.meta('account_equity_current',_MISSING)
             cur_liab=self.store.meta('liabilities',_MISSING)
             eq_changed=cur_eq!=equities

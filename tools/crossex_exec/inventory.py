@@ -12,11 +12,13 @@ def _events(order):
         try:
             if not isinstance(details, list):
                 raise ValueError
-            events = [(dec(d['ts_ms']), str(d['tid']), dec(d['qty']), dec(d['price']), dec(d['fee']))
+            pending_unknown_fee = order.get('fee') is None and order.get('accounting_pending') is True
+            events = [(dec(d['ts_ms']), str(d['tid']), dec(d['qty']), dec(d['price']),
+                       dec(0) if pending_unknown_fee else dec(d['fee']))
                       for d in details]
             if (any(q <= 0 for _, _, q, _, _ in events)
                     or sum(e[2] for e in events) != filled
-                    or sum(e[4] for e in events) != dec(order['fee'])):
+                    or (not pending_unknown_fee and sum(e[4] for e in events) != dec(order['fee']))):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
             raise ValueError('program_cash_unverifiable') from None
