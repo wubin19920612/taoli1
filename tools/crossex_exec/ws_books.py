@@ -15,7 +15,7 @@ import threading
 import time
 
 from tools.fill_sim.core import Book, dec
-from .policy import Instrument
+from .policy import Instrument, validate_spec
 from .trigger_bus import CandidateBus, fresh_book
 from . import ws_wire
 
@@ -28,7 +28,12 @@ URLS = {
     "gate": "wss://fx-ws.gateio.ws/v4/ws/usdt",
     "bybit": "wss://stream.bybit.com/v5/public/linear",
 }
+DEX_WS_URLS = {
+    "hyperliquid": "wss://api.hyperliquid.xyz/ws",
+}
+ALL_URLS = {**URLS, **DEX_WS_URLS}
 BINANCE_LIKE = ("binance", "aster")
+PER_TOPIC_ACK_EXCHANGES = ("okx", "bitget", "hyperliquid")
 READ, WRITE = selectors.EVENT_READ, selectors.EVENT_WRITE
 FRAME_BUDGET = 32
 PONG_TIMEOUT = 5.0
@@ -49,6 +54,8 @@ def _topic(ex, raw):
         return "ob." + raw + ".50"
     if ex == "bybit":
         return "orderbook.50." + raw
+    if ex == "hyperliquid":
+        return {"type": "l2Book", "coin": raw}
     arg = {"channel": "books5", "instId": raw}
     if ex == "bitget":
         arg["instType"] = "USDT-FUTURES"
@@ -62,6 +69,8 @@ def _command(ex, op, raws, rid):
     if ex == "gate":
         return {"time": int(time.time()), "id": rid, "channel": "futures.obu",
                 "event": op, "payload": args}
+    if ex == "hyperliquid":
+        return {"method": op, "subscription": args[0]}
     result = {"op": op, "args": args}
     if ex == "bybit":
         result["req_id"] = str(rid)
@@ -73,7 +82,7 @@ def _command(ex, op, raws, rid):
 def _groups(ex, raws, op="subscribe"):
     batch = []
     for raw in raws:
-        if ex == "gate" and batch:
+        if ex in ("gate", "hyperliquid") and batch:
             yield batch
             batch = []
         if ex == "bitget" and len(_json(_command(ex, op, batch + [raw], 0)).encode()) > 4096:
@@ -172,7 +181,7 @@ def _integer(value):
 _ZERO = Decimal(0)
 
 
-def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False, px_cache=None):
+def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False, px_cache=None, dict_keys=("p", "s")):
     if type(rows) is not list and not isinstance(rows, list) or len(rows) > 100:
         raise ValueError("invalid_depth")
     unit = factor == 1
@@ -180,13 +189,14 @@ def _apply(table, rows, factor, delta, *, top_limit=None, reverse=False, px_cach
     touched_top = top_limit is None
     _Decimal = Decimal
     zero = _ZERO
+    pk, qk = dict_keys
     for row in rows:
         if type(row) is list:
             if len(row) < 2:
                 raise ValueError("invalid_level_shape")
             p, q = row[0], row[1]
         elif isinstance(row, dict):
-            p, q = row["p"], row["s"]
+            p, q = row[pk], row[qk]
         elif isinstance(row, list) and len(row) >= 2:
             p, q = row[0], row[1]
         else:
@@ -274,6 +284,8 @@ def _top(table, reverse):
 def _exchange_stamp(ex, row, envelope):
     if ex == "bybit":
         return _integer(envelope["cts"])
+    if ex == "hyperliquid":
+        return _integer(row["time"])
     return _integer(row[{"gate": "t", "binance": "T", "aster": "T"}.get(ex, "ts")])
 
 
@@ -319,25 +331,33 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
                 raise ValueError("bybit_gap")
     if not stamp:
         raise ValueError("missing_exchange_time")
-    if ex in ("bitget", "okx") and stamp < state.stamp:
+    if ex in ("bitget", "okx", "hyperliquid") and stamp < state.stamp:
         return None
     old = state.view
     bids, asks = (state.bids, state.asks) if delta else ({}, {})
-    b, a = ("bids", "asks") if ex in ("okx", "bitget") else ("b", "a")
     factor = state.factor
     old_bids = old.bids if (delta and old is not None and len(old.bids) == 5) else None
     old_asks = old.asks if (delta and old is not None and len(old.asks) == 5) else None
-    bid_levels = row.get(b, []) if delta else row[b]
-    ask_levels = row.get(a, []) if delta else row[a]
+    if ex == "hyperliquid":
+        levels = row["levels"]
+        if not isinstance(levels, list) or len(levels) != 2:
+            raise ValueError("invalid_depth")
+        bid_levels, ask_levels = levels[0], levels[1]
+    else:
+        b, a = ("bids", "asks") if ex in ("okx", "bitget") else ("b", "a")
+        bid_levels = row.get(b, []) if delta else row[b]
+        ask_levels = row.get(a, []) if delta else row[a]
     px_cache = state.px_cache
     if px_cache is None:
         px_cache = state.px_cache = {}
-    bids_touched = _apply(bids, bid_levels if is_depth else bid_levels[:5], factor, delta,
+    level_slice = None if is_depth else (20 if ex == "hyperliquid" else 5)
+    dict_keys = ("px", "sz") if ex == "hyperliquid" else ("p", "s")
+    bids_touched = _apply(bids, bid_levels if level_slice is None else bid_levels[:level_slice], factor, delta,
                           top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True,
-                          px_cache=px_cache)
-    asks_touched = _apply(asks, ask_levels if is_depth else ask_levels[:5], factor, delta,
+                          px_cache=px_cache, dict_keys=dict_keys)
+    asks_touched = _apply(asks, ask_levels if level_slice is None else ask_levels[:level_slice], factor, delta,
                           top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False,
-                          px_cache=px_cache)
+                          px_cache=px_cache, dict_keys=dict_keys)
     if old_bids is not None and not bids_touched:
         if len(bids) > 50:
             _trim(bids, True)
@@ -382,7 +402,7 @@ class _Feed:
         self.more = True
         self._ack_pending = True
         self.topics = {str(_topic(self.ex, raw)): raw for raw in shard.slots
-                       if self.ex not in ("okx", "bitget")}
+                       if self.ex not in PER_TOPIC_ACK_EXCHANGES}
 
     def _subscribe_sent(self, rid, targets):
         with self.engine._lock:
@@ -395,7 +415,7 @@ class _Feed:
         for batch in _groups(self.ex, raws, op):
             self.next_id += 1
             rid = self.next_id
-            if self.ex in ("okx", "bitget"):
+            if self.ex in PER_TOPIC_ACK_EXCHANGES:
                 for raw in batch:
                     pending = self.pending_topics[raw]
                     if len(pending) >= 8:
@@ -430,7 +450,7 @@ class _Feed:
                     continue
                 if state is not None:
                     unsub.append(raw)
-                    if self.ex in ID_BARRIER_EXCHANGES:
+                    if self.ex in ID_BARRIER_EXCHANGES or self.ex == "hyperliquid":
                         self.states[raw] = _State(slot.epoch, slot.inst, unsub_pending=True)
                         self._ack_pending = True
                         continue
@@ -545,6 +565,56 @@ class _Feed:
             if msg.get("success") is True:
                 self._complete_request(msg.get("req_id"), msg["op"])
             return True
+        if ex == "hyperliquid":
+            if msg.get("channel") == "error":
+                raise ws_wire.ProtocolError("subscription_rejected")
+            if msg.get("channel") != "subscriptionResponse":
+                return False
+            data = msg.get("data", {})
+            event = data.get("method")
+            sub = data.get("subscription", {})
+            if event not in ("subscribe", "unsubscribe") or sub.get("type") != "l2Book":
+                return True
+            raw = sub.get("coin")
+            pending = self.pending_topics.get(raw)
+            if pending:
+                op, rid = pending[0]
+                if op == event:
+                    pending.popleft()
+                    if not pending:
+                        del self.pending_topics[raw]
+                    subscribe = []
+                    admitted = []
+                    with self.engine._lock:
+                        state = self.states.get(raw)
+                        slot = self.shard.slots.get(raw)
+                        if state and op == "subscribe" and state.request == rid and slot and slot.enabled and slot.epoch == state.epoch:
+                            state.ack = True
+                        elif op == "unsubscribe":
+                            if slot is not None and slot.enabled:
+                                self.states[raw] = _State(slot.epoch, slot.inst)
+                                self._ack_pending = True
+                                subscribe.append(raw)
+                            else:
+                                self.states.pop(raw, None)
+                                self.engine._dirty.add(self.shard)
+                                if not pending:
+                                    self.engine._reap_disabled_locked()
+                                    admitted = self.engine._admit_pending_locked()
+                                    if admitted and (self is self.shard.active or self is self.shard.warming):
+                                        for key in admitted:
+                                            ad_slot = self.shard.keys.get(key)
+                                            if ad_slot is not None and ad_slot.enabled:
+                                                ad_raw = ad_slot.inst.market.raw_symbol
+                                                if ad_raw not in self.states:
+                                                    self.states[ad_raw] = _State(ad_slot.epoch, ad_slot.inst)
+                                                    self._ack_pending = True
+                                                    subscribe.append(ad_raw)
+                    if admitted:
+                        self.engine._compile()
+                        self.engine._wake()
+                    self._send("subscribe", subscribe)
+            return True
         event = msg.get("event")
         if event not in ("subscribe", "unsubscribe"):
             return False
@@ -580,6 +650,10 @@ class _Feed:
         elif self.ex == "gate":
             row = msg.get("result", {})
             raw = self.topics.get(row.get("s")) if msg.get("channel") == "futures.obu" else None
+        elif self.ex == "hyperliquid":
+            row = msg.get("data", {})
+            coin = row.get("coin") if msg.get("channel") == "l2Book" and isinstance(row, dict) else None
+            raw = coin if coin in self.shard.slots else None
         else:
             raw = self._arg(msg)
             row = msg["data"][0] if raw else None
@@ -622,8 +696,13 @@ class _Feed:
                 and not msg.get("error") and msg.get("success") is not False):
             raw = self._arg(msg)
             row = msg["data"][0] if raw else None
+        elif ex == "hyperliquid" and msg.get("channel") == "l2Book" and isinstance(msg.get("data"), dict):
+            row = msg["data"]
+            coin = row.get("coin")
+            raw = coin if coin in self.shard.slots else None
         else:
             if ((ex == "gate" and msg.get("channel") == "futures.pong")
+                    or (ex == "hyperliquid" and msg.get("channel") == "pong")
                     or (ex == "bybit" and (msg.get("op") == "pong" or
                         (msg.get("op") == "ping" and msg.get("ret_msg") == "pong" and msg.get("success") is True)))):
                 self._pong(frame)
@@ -698,6 +777,8 @@ class _Feed:
             opcode, payload = 1, _json({"time": int(time.time()), "channel": "futures.ping"})
         elif self.ex == "bybit":
             opcode, payload = 1, '{"op":"ping"}'
+        elif self.ex == "hyperliquid":
+            opcode, payload = 1, '{"method":"ping"}'
         else:
             opcode, payload = 1, "ping"
         self.wire.queue(opcode, payload, priority=True, on_sent=sent)
@@ -749,18 +830,18 @@ class WsBooks:
 
     def __init__(self, instruments, *, bus=None, shard_size=80, urls=None, ssl_context=None,
                  capacity=None, priority_keys=()):
-        budgets = dict.fromkeys(URLS, 80)
+        budgets = dict.fromkeys(ALL_URLS, 80)
         if isinstance(shard_size, dict):
             budgets.update(shard_size)
         else:
-            budgets = dict.fromkeys(URLS, shard_size)
-        if budgets.keys() != URLS.keys() or any(type(n) is not int or not 1 <= n <= 80 for n in budgets.values()):
+            budgets = dict.fromkeys(ALL_URLS, shard_size)
+        if budgets.keys() != ALL_URLS.keys() or any(type(n) is not int or not 1 <= n <= 80 for n in budgets.values()):
             raise ValueError("invalid_shard_size")
         if capacity is not None and (type(capacity) is not int or capacity < 0):
             raise ValueError("invalid_capacity")
         self._budgets = budgets
         self.bus = bus or CandidateBus()
-        self._urls = dict(URLS, **(urls or {}))
+        self._urls = dict(ALL_URLS, **(urls or {}))
         self._context = ssl_context
         self._lock = threading.Lock()
         self._lifecycle = threading.Lock()
@@ -814,9 +895,10 @@ class WsBooks:
 
     @staticmethod
     def _validate(inst):
-        if inst.market.exchange not in URLS or inst.market.market_type != "future":
+        if inst.market.exchange not in ALL_URLS or inst.market.market_type != "future":
             raise ValueError("unsupported_ws_market")
-        inst.spec.validate(inst.market)
+        is_dex = inst.market.exchange in DEX_WS_URLS
+        validate_spec(inst.spec, inst.market, allow_usdc=is_dex, allow_unbounded_max_qty=is_dex)
         if dec(inst.common().tick) <= 0:
             raise ValueError("invalid_tick")
         if inst.market.exchange == "bitget":
@@ -974,7 +1056,7 @@ class WsBooks:
                 shard.keys.pop(key, None)
                 if self._index.get(key) == (shard, slot):
                     del self._index[key]
-                if shard.exchange not in ("okx", "bitget"):
+                if shard.exchange not in PER_TOPIC_ACK_EXCHANGES:
                     topic = str(_topic(shard.exchange, raw))
                     for feed in (shard.active, shard.warming):
                         if feed is not None:
@@ -998,7 +1080,7 @@ class WsBooks:
         slot = _Slot(replace(inst), epoch=self._next_epoch_locked(key))
         target_shard.slots[raw] = target_shard.keys[key] = slot
         self._index[key] = (target_shard, slot)
-        if ex not in ("okx", "bitget"):
+        if ex not in PER_TOPIC_ACK_EXCHANGES:
             topic = str(_topic(ex, raw))
             for feed in (target_shard.active, target_shard.warming):
                 if feed is not None:

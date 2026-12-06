@@ -10,7 +10,8 @@ from .adapters import validate_intent
 from .external_accounting import history_index
 from .external import route_symbol
 from .inventory import leg_inventory, replay_pair_cashflows
-from .policy import Instrument, _convergence_fraction, _review_funding_cost, reduction_limit_price
+from .policy import (Instrument, UNBOUNDED_MAX_SIZE_VENUES, _convergence_fraction,
+                     _review_funding_cost, reduction_limit_price, validate_spec)
 from .position_values import key_currency, usd_value
 from .ownership import journal_positions, program_contracts
 from .program_accounting import funding_view, program_floating
@@ -323,7 +324,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             return None
         # 买入减空取对齐 tick 后的卖挂限价作名义额下界，卖出减多取吃满数量后的保护卖价。
         deepest = walk(exit_levels, quantity=q)['deepest']
-        exit_price = price if m else dec(reduction_limit_price(deepest, 'sell', common[m].tick, exit_bps))
+        m_grid = common[m].price_grid() if getattr(common[m], 'price_grid_kind', None) else None
+        exit_price = price if m else dec(reduction_limit_price(deepest, 'sell', common[m].tick, exit_bps, grid=m_grid))
         def min_quantity(leg, at_price, increment):
             spec = common[leg].spec
             return ceil_step(max(dec(spec.min_qty), dec(spec.min_notional) / at_price), increment)
@@ -378,15 +380,17 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     # 先按挂单价限制最大合法数量，再由对冲盘口和逐档收益决定最终数量。
     sizing_instruments = list(common)
     maker_spec = common[m].spec
-    max_qty = min(dec(maker_spec.max_qty), floor_step(maker_cap / price, step))
+    maker_cap_qty = floor_step(maker_cap / price, step)
+    max_qty = maker_cap_qty if maker_spec.max_qty is None else min(dec(maker_spec.max_qty), maker_cap_qty)
     sizing_instruments[m] = replace(common[m], spec=replace(maker_spec, max_qty=str(max_qty)))
     extra_q = []
     hedge_cum = dec(0)
     for p_lvl, q_lvl in levels:
         hedge_cum += p_lvl * q_lvl
         extra_q.append(floor_step(hedge_cum / (depth_mult * ref), step))
+    m_grid = common[m].price_grid() if getattr(common[m], 'price_grid_kind', None) else None
     for ex_p, _ in exit_levels:
-        ex_price = price if m else dec(reduction_limit_price(ex_p, 'sell', common[m].tick, exit_bps))
+        ex_price = price if m else dec(reduction_limit_price(ex_p, 'sell', common[m].tick, exit_bps, grid=m_grid))
         min_red = ceil_step(max(dec(maker_spec.min_qty), dec(maker_spec.min_notional) / ex_price), steps[m])
         extra_q.append(ceil_step(min_red, step))
     config = dict(values, order_usd_max=maker_cap)
@@ -412,7 +416,8 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
         raise ValueError('identity_mismatch')
     parsed_books = []
     for i, book, volume, rate, schedule in zip(instruments, books, turnovers, fees, funding):
-        i.spec.validate(i.market)
+        is_dex = i.market.exchange in UNBOUNDED_MAX_SIZE_VENUES
+        validate_spec(i.spec, i.market, allow_usdc=is_dex, allow_unbounded_max_qty=is_dex)
         if i.market.market_type != 'future' or not 0 <= rate < dec('.02'):
             raise ValueError('fee_or_market_invalid')
         try:
@@ -536,8 +541,11 @@ def _hedge_terms(store, pair, intent, snapshot, now):
     inst = instruments[h]
     qty, price = dec(intent['quantity']), dec(intent['price'])
     effective_limit = price / inst.multiplier
-    if (not _hedge_price_allowed(reservation, effective_limit) or floor_tick(price, inst.tick) != price
-            or floor_step(qty, inst.spec.qty_step) != qty or not dec(inst.spec.min_qty) <= qty <= dec(inst.spec.max_qty)
+    price_ok = (inst.price_grid().accept(price) if getattr(inst, 'price_grid_kind', None)
+                else floor_tick(price, inst.tick) == price)
+    qty_in_max = inst.spec.max_qty is None or qty <= dec(inst.spec.max_qty)
+    if (not _hedge_price_allowed(reservation, effective_limit) or not price_ok
+            or floor_step(qty, inst.spec.qty_step) != qty or qty < dec(inst.spec.min_qty) or not qty_in_max
             or not dec(inst.spec.min_notional) <= qty * price <= dec(reservation['hedge_max_usd'])):
         raise ValueError('reserved_hedge_limit')
     existing = store.order(intent['cid'])

@@ -3,7 +3,9 @@ from dataclasses import dataclass, asdict, replace
 from enum import Enum
 from decimal import ROUND_CEILING, ROUND_FLOOR
 from tools.fill_sim.core import Book, Market, Spec, common_step, opening, dec, walk
+from .baseline import supported_base
 from .inventory import leg_inventory
+from .native_price_grid import FixedTickGrid, HyperliquidPriceGrid
 from .settings import checked_volume_floor
 
 
@@ -39,6 +41,8 @@ class Instrument:
     mapping_id: str = None
     rule_type: str = None
     default_leverage: str | None = None
+    sz_decimals: int | None = None
+    price_grid_kind: str | None = None
 
     @property
     def base(self):
@@ -51,10 +55,16 @@ class Instrument:
             raise ValueError('mapping_multiplier_invalid')
         return value
 
+    def price_grid(self):
+        if self.price_grid_kind == 'hyperliquid':
+            return HyperliquidPriceGrid(self.sz_decimals, self.tick)
+        return FixedTickGrid(self.tick)
+
     def common(self):
         m = self.multiplier
+        common_max = None if self.spec.max_qty is None else str(dec(self.spec.max_qty)*m)
         return replace(self, spec=replace(self.spec, base=self.base, qty_step=str(dec(self.spec.qty_step)*m),
-                       min_qty=str(dec(self.spec.min_qty)*m), max_qty=str(dec(self.spec.max_qty)*m)),
+                       min_qty=str(dec(self.spec.min_qty)*m), max_qty=common_max),
                        tick=str(dec(self.tick)/m), quantity_multiplier='1')
 
     def common_book(self, book):
@@ -71,6 +81,10 @@ class Instrument:
             row['binance_subtypes_verified'] = True
         if self.default_leverage is None:
             del row['default_leverage']  # Preserve legacy fingerprints when the rule does not lower the target.
+        if self.sz_decimals is None:
+            del row['sz_decimals']
+        if self.price_grid_kind is None:
+            del row['price_grid_kind']
         return row
 
     @classmethod
@@ -80,6 +94,7 @@ class Instrument:
             category = BinanceCategory.VERIFIED_CRYPTO
         return cls(Market(**row['market']),Spec(**row['spec']),row['symbol'],row['tick'],
                    category=category, default_leverage=row.get('default_leverage'),
+                   sz_decimals=row.get('sz_decimals'), price_grid_kind=row.get('price_grid_kind'),
                    **{k:row[k] for k in ('canonical_base','quantity_multiplier','mapping_id','rule_type') if k in row})
 
     @property
@@ -87,51 +102,134 @@ class Instrument:
         return self.market.exchange=='okx' and self.rule_type not in (None,'','normal')
 
 
-def mapped_instrument(market, spec, native_tick, rules):
-    spec.validate(market)
+UNBOUNDED_MAX_SIZE_VENUES = frozenset(('hyperliquid', 'lighter'))
+ALLOWED_QUOTES_BY_VENUE = {
+    'hyperliquid': frozenset(('USDC',)),
+    'lighter': frozenset(('USDC',)),
+}
+
+
+def validate_spec(spec, market, *, allow_usdc=False, allow_unbounded_max_qty=False):
+    """在不改动 tools/fill_sim/core.py 的前提下校验执行规格（支持 USDC 与 HL/Lighter 合法 null max_qty）。"""
+    for x in (spec.contract_size, spec.qty_step, spec.price_multiplier):
+        if isinstance(x, bool) or dec(x) <= 0:
+            raise ValueError('invalid_spec')
+    if spec.max_qty is None:
+        if not (allow_unbounded_max_qty and market.exchange in UNBOUNDED_MAX_SIZE_VENUES):
+            raise ValueError('invalid_spec')
+    elif isinstance(spec.max_qty, bool) or dec(spec.max_qty) <= 0:
+        raise ValueError('invalid_spec')
+    if min(dec(spec.min_qty), dec(spec.min_notional)) < 0:
+        raise ValueError('unsupported_spec')
+    allowed_quotes = ALLOWED_QUOTES_BY_VENUE.get(market.exchange, frozenset(('USDT',)))
+    if not allow_usdc and spec.quote != 'USDT':
+        raise ValueError('unsupported_spec')
+    if spec.quote not in allowed_quotes:
+        raise ValueError('unsupported_spec')
+    if market.exchange in UNBOUNDED_MAX_SIZE_VENUES:
+        if (':' in market.raw_symbol or ':' in spec.base
+                or not supported_base(spec.base) or market.raw_symbol != spec.base):
+            raise ValueError('unsupported_market')
+    if dec(market.price_multiplier) != dec(spec.price_multiplier):
+        raise ValueError('spec_mismatch')
+    if (market.contract_size_multiplier is not None
+            and dec(market.contract_size_multiplier) != dec(spec.contract_size)):
+        raise ValueError('spec_mismatch')
+
+
+def mapped_instrument(market, spec, native_tick, rules, *, sz_decimals=None):
+    is_usdc_dex = market.exchange in UNBOUNDED_MAX_SIZE_VENUES
+    validate_spec(spec, market, allow_usdc=is_usdc_dex, allow_unbounded_max_qty=is_usdc_dex)
     if market.market_type != 'future' or dec(spec.price_multiplier) != 1:
         raise ValueError('unsupported_market')
     if market.exchange == 'bitget':
         return Instrument(market,spec,market.raw_symbol,str(native_tick))
-    symbol = market.exchange.upper()+'_FUTURE_'+spec.base+'_USDT'
+    symbol = f"{market.exchange.upper()}_FUTURE_{spec.base}_{spec.quote}"
     matches = [r for r in rules if r['symbol']==symbol]
     if len(matches)!=1:
         raise ValueError('mapping_missing_or_ambiguous')
     r = matches[0]
+    # 显式检查 tag：HL/Lighter 必须严格为 ""（阻断 None 或 HIP-3 子 DEX），普通所保持原 falsy 约束。
+    bad_tag = (r.get('tag') != '') if is_usdc_dex else bool(r.get('tag'))
     if (r['state']!='live' or r['business_type']!='FUTURE' or r['exchange_type']!=market.exchange.upper()
-            or str(r.get('delist_time'))!='0' or r.get('tag') or r.get('support_cross')!='true'):
+            or str(r.get('delist_time'))!='0' or bad_tag or r.get('support_cross')!='true'):
         raise ValueError('mapping_not_live')
     # CrossEx v1.0.8: base quantity uniformly; deprecated contract_size is NOT applied.
-    for key in ('lot_size','min_size','max_limit_size','tick_size'):
-        if dec(r[key]) <= 0:
+    for key in ('lot_size','min_size','tick_size'):
+        if key not in r or r[key] is None or isinstance(r[key], bool) or dec(r[key]) <= 0:
             raise ValueError('invalid_crossex_rule')
+    # 严格区分 max_limit_size：字段缺失必拒；HL/Lighter 显式 None 保留无原生上限语义；有值必为正数。
+    if 'max_limit_size' not in r:
+        raise ValueError('invalid_crossex_rule')
+    raw_max_limit = r['max_limit_size']
+    if raw_max_limit is None:
+        if not is_usdc_dex:
+            raise ValueError('invalid_crossex_rule')
+        rule_max_qty = None
+    elif isinstance(raw_max_limit, bool) or dec(raw_max_limit) <= 0:
+        raise ValueError('invalid_crossex_rule')
+    else:
+        rule_max_qty = dec(raw_max_limit)
+    native_max_qty = None if spec.max_qty is None else dec(spec.max_qty)
+    if native_max_qty is None and rule_max_qty is None:
+        final_max_qty = None
+    elif native_max_qty is None:
+        final_max_qty = str(rule_max_qty)
+    elif rule_max_qty is None:
+        final_max_qty = str(native_max_qty)
+    else:
+        final_max_qty = str(min(native_max_qty, rule_max_qty))
     spec = replace(spec,qty_step=str(common_step(spec.qty_step,r['lot_size'])),
                    min_qty=str(max(dec(spec.min_qty),dec(r['min_size']))),
                    min_notional=str(max(dec(spec.min_notional),dec(r['min_notional'] or 0))),
-                   max_qty=str(min(dec(spec.max_qty),dec(r['max_limit_size']))))
+                   max_qty=final_max_qty)
     target = _crossex_leverage_target(r.get('default_leverage'))
-    return Instrument(market,spec,symbol,str(common_step(native_tick,r['tick_size'])),
-                      default_leverage=None if target == TARGET_LEVERAGE else target)
+    grid_kind = None
+    if market.exchange == 'hyperliquid':
+        if type(sz_decimals) is not int or not 0 <= sz_decimals <= 6:
+            raise ValueError('invalid_sz_decimals')
+        grid_kind = 'hyperliquid'
+        tick_str = str(dec(r['tick_size']))
+    else:
+        tick_str = str(common_step(native_tick, r['tick_size']))
+    return Instrument(market,spec,symbol,tick_str,
+                      default_leverage=None if target == TARGET_LEVERAGE else target,
+                      sz_decimals=sz_decimals if grid_kind else None,
+                      price_grid_kind=grid_kind)
 
 
-def limit_price(deepest, side, tick, bps=3):
+def limit_price(deepest, side, tick, bps=3, *, grid=None, min_price=None, max_price=None):
+    if side not in ('buy', 'sell'):
+        raise ValueError('invalid_side')
+    value = dec(deepest)*(1+dec(bps)/10000*(1 if side=='buy' else -1))
+    if value <= 0:
+        raise ValueError('invalid_price')
+    if grid is not None:
+        direction = 'up' if side == 'buy' else 'down'
+        price = grid.project_bounded(value, direction, min_price=min_price, max_price=max_price)
+        return grid.format_price(price)
     tick = dec(tick)
     if tick <= 0:
         raise ValueError('invalid_tick')
-    value = dec(deepest)*(1+dec(bps)/10000*(1 if side=='buy' else -1))
     # Round outward so the specified worst level remains executable.
     price = (value/tick).to_integral_value(rounding=ROUND_CEILING if side=='buy' else ROUND_FLOOR)*tick
     if price <= 0:
         raise ValueError('invalid_price')
+    if min_price is not None and price < dec(min_price):
+        raise ValueError('invalid_price')
+    if max_price is not None and price > dec(max_price):
+        raise ValueError('invalid_price')
     return format(price,'f')
 
 
-def reduction_limit_price(deepest, side, tick, bps):
+def reduction_limit_price(deepest, side, tick, bps, *, grid=None, min_price=None, max_price=None):
     try:
-        return limit_price(deepest, side, tick, bps)
+        return limit_price(deepest, side, tick, bps, grid=grid, min_price=min_price, max_price=max_price)
     except ValueError as error:
         if (str(error) == 'invalid_price' and side == 'sell' and dec(deepest) >= dec(tick) > 0
-                and 0 <= dec(bps) < 10000):
+                and 0 <= dec(bps) < 10000 and min_price is None):
+            if grid is not None:
+                return grid.format_price(grid.project(tick, 'up'))
             return tick
         raise
 
@@ -227,7 +325,8 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
     baseline=dec(baseline_bps)
     frac = _convergence_fraction(convergence_fraction)
     for i,b,f,s in zip(instruments,books,fees,funding):
-        i.spec.validate(i.market)
+        is_dex = i.market.exchange in UNBOUNDED_MAX_SIZE_VENUES
+        validate_spec(i.spec, i.market, allow_usdc=is_dex, allow_unbounded_max_qty=is_dex)
         if i.market.market_type!='future' or f is None or not 0<=dec(f)<dec('.02'):
             raise ValueError('fee_or_market_invalid')
         if not 0<=now-b.received_at<=3 or (b.exchange_at is not None and not -5<=now-b.exchange_at<=3):
@@ -260,8 +359,11 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
             raise ValueError('review_rejected')
         quantity = result['quantity']
     quantity = dec(quantity)
-    prices=[limit_price(f['deepest'],side,i.tick) for f,side,i in zip(fills,('buy','sell'),instruments)]
-    if any(quantity>dec(i.spec.max_qty) or quantity*dec(p)>150 for i,p in zip(instruments,prices)):
+    prices=[limit_price(f['deepest'],side,i.tick,
+                        grid=i.price_grid() if getattr(i,'price_grid_kind',None) else None)
+            for f,side,i in zip(fills,('buy','sell'),instruments)]
+    if any((i.spec.max_qty is not None and quantity>dec(i.spec.max_qty)) or quantity*dec(p)>150
+           for i,p in zip(instruments,prices)):
         raise ValueError('final_size_above_max')
     if any(quantity<dec(i.spec.min_qty) or quantity*dec(p)<dec(i.spec.min_notional)
            for i,p in zip(instruments,prices)):

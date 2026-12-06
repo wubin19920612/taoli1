@@ -5,8 +5,11 @@ from tools.fill_sim.core import common_step, dec, walk
 from .policy import limit_price
 
 
-def _passive_price(book, side, tick):
-    raw, tick = dec((book.bids if side == 'buy' else book.asks)[0][0]), dec(tick)
+def _passive_price(book, side, tick, *, grid=None):
+    raw = dec((book.bids if side == 'buy' else book.asks)[0][0])
+    if grid is not None:
+        return grid.project_passive(raw, side)
+    tick = dec(tick)
     with localcontext() as ctx:
         ctx.prec = max(ctx.prec, len(raw.as_tuple().digits), len(tick.as_tuple().digits),
                        raw.adjusted() - tick.as_tuple().exponent + 2)
@@ -16,15 +19,29 @@ def _passive_price(book, side, tick):
         return units * tick
 
 
+def _instrument_grid(inst):
+    return inst.price_grid() if getattr(inst, 'price_grid_kind', None) else None
+
+
+def _grid_bounds(deepest, side, bps=3, max_slippage_bps=50):
+    d = dec(deepest)
+    cap_bps = max(dec(bps), dec(max_slippage_bps))
+    if side == 'buy':
+        return dict(min_price=d, max_price=d * (1 + cap_bps / 10000))
+    return dict(min_price=max(dec('1e-18'), d * (1 - cap_bps / 10000)), max_price=d)
+
+
 def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
     fills, limits = [], []
     for leg, (i, book, side) in enumerate(zip(instruments, books, ('buy', 'sell'))):
+        grid = _instrument_grid(i)
         if leg in active_depth_legs:
             fill = walk(book.asks if side == 'buy' else book.bids, quantity=quantity)
-            limit = limit_price(fill['deepest'], side, i.tick)
+            bounds = _grid_bounds(fill['deepest'], side) if grid is not None else {}
+            limit = limit_price(fill['deepest'], side, i.tick, grid=grid, **bounds)
         else:
-            price = _passive_price(book, side, i.tick)
-            limit = format(price, 'f')
+            price = _passive_price(book, side, i.tick, grid=grid)
+            limit = grid.format_price(price) if grid is not None else format(price, 'f')
             fill = dict(qty=str(quantity), notional=str(quantity * price), vwap=limit,
                         deepest=limit, levels=1, slippage_bps='0')
         fills.append(fill)
@@ -59,7 +76,9 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
         for instrument, price in zip(instruments, map(dec, limits)):
             spec = instrument.spec
             lower = max(lower, dec(spec.min_qty), dec(spec.min_notional) / price)
-            upper = min(upper, dec(spec.max_qty), cap_usd / price)
+            upper = min(upper, cap_usd / price)
+            if spec.max_qty is not None:
+                upper = min(upper, dec(spec.max_qty))
         first = (lower / step).to_integral_value(rounding=ROUND_CEILING) * step
         if first > upper:
             continue
@@ -96,6 +115,7 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
         raise ValueError('oi_missing')
     depths, prices, available_quantities = [], [], []
     for leg, (i, book, side) in enumerate(zip(instruments, books, ('buy', 'sell'))):
+        grid = _instrument_grid(i)
         if leg not in active_depth_legs:
             resting = book.bids if side == 'buy' else book.asks
             if not resting:
@@ -103,7 +123,7 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
             raw_price, volume = map(dec, resting[0])
             if raw_price <= 0 or volume <= 0:
                 raise ValueError('invalid_depth')
-            price = _passive_price(book, side, i.tick)
+            price = _passive_price(book, side, i.tick, grid=grid)
             if price <= 0:
                 raise ValueError('invalid_depth')
             depths.append(None)
@@ -124,22 +144,28 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
         # 先把限价向外取整计入预算，再把数量向下取整。
         if side == 'buy':
             deepest = max(p for p, _ in eligible)
-            prices.append(dec(limit_price(deepest, side, i.tick)))
+            bounds = _grid_bounds(deepest, side) if grid is not None else {}
+            prices.append(dec(limit_price(deepest, side, i.tick, grid=grid, **bounds)))
         else:
-            prices.append(max(top, dec(limit_price(top, side, i.tick))))
+            bounds = _grid_bounds(top, side) if grid is not None else {}
+            prices.append(max(top, dec(limit_price(top, side, i.tick, grid=grid, **bounds))))
     remaining = max(dec(0), dec(remaining_total))
     cap_usd = min(dec(config['order_usd_max']), dec(hard_leg_usd), dec(150))
     constraints = dict(order_usd_max=cap_usd,
                        depth=min(depths[leg] for leg in active_depth_legs)*dec(config['depth_fraction']),
                        oi=min(v for _, v in valid)*dec(config['oi_fraction']),
                        remaining_total=remaining*max(prices)/sum(prices))
-    max_qty_cap = min(dec(i.spec.max_qty) for i in instruments)
-    constraints['exchange_max'] = max_qty_cap * max(prices)
+    native_max_caps = [dec(i.spec.max_qty) for i in instruments if i.spec.max_qty is not None]
+    if native_max_caps:
+        max_qty_cap = min(native_max_caps)
+        constraints['exchange_max'] = max_qty_cap * max(prices)
+    else:
+        max_qty_cap = None
     limiting = min(constraints, key=constraints.get)
     budget = constraints[limiting]
     step = common_step(*(i.spec.qty_step for i in instruments))
     book_qty_cap = min(available_quantities)
-    budget_qty = min(budget/max(prices), max_qty_cap)
+    budget_qty = budget / max(prices) if max_qty_cap is None else min(budget/max(prices), max_qty_cap)
     raw_qty = min(budget_qty, book_qty_cap)
     quantity = (raw_qty/step).to_integral_value(rounding=ROUND_FLOOR)*step
     if quantity <= 0:
@@ -150,7 +176,7 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
         if quantity <= 0:
             raise ValueError('size_too_small')
         fills, limits = _quote(instruments, books, quantity, active_depth_legs)
-    if any(quantity > dec(i.spec.max_qty) for i in instruments):
+    if any(i.spec.max_qty is not None and quantity > dec(i.spec.max_qty) for i in instruments):
         raise ValueError('final_size_above_max')
     plan = dict(quantity=str(quantity), limits=limits, depth_usd=[str(d) if d is not None else '0' for d in depths],
                 oi_usd=[str(next((v for leg, v in valid if leg == n), '')) or None for n in (0, 1)],

@@ -207,7 +207,8 @@ def _spec_feasible(instruments, books, values, hard_leg_usd, maker_rates=()):
     from tools.fill_sim.core import common_step
     common = [i.common() for i in instruments]
     step = common_step(*(c.spec.qty_step for c in common))
-    max_cap_qty = min(dec(c.spec.max_qty) for c in common)
+    native_caps = [dec(c.spec.max_qty) for c in common if c.spec.max_qty is not None]
+    max_cap_qty = min(native_caps) if native_caps else None
     cap = min(dec(values['order_usd_max']), dec(hard_leg_usd), dec(150))
     try:
         ask, bid = _taker_top_prices(books)
@@ -215,7 +216,7 @@ def _spec_feasible(instruments, books, values, hard_leg_usd, maker_rates=()):
                     max(bid, dec(maker.floor_tick(bid * dec('0.9997'), common[1].tick)))]
         q_taker = max(maker.ceil_step(max(dec(c.spec.min_qty), dec(c.spec.min_notional) / p), step)
                       for c, p in zip(common, t_prices))
-        if q_taker <= max_cap_qty and all(q_taker * p <= cap for p in t_prices):
+        if (max_cap_qty is None or q_taker <= max_cap_qty) and all(q_taker * p <= cap for p in t_prices):
             return True
     except Exception:
         pass
@@ -3763,7 +3764,10 @@ class Engine:
         native=Instrument.load(pair['instruments'][leg])
         i=native.common()
         step=dec(i.spec.qty_step)
-        quantity=(min(dec(quantity),dec(pair['remote_remaining'][leg]),dec(i.spec.max_qty))/step).to_integral_value(rounding=ROUND_FLOOR)*step
+        caps = [dec(quantity), dec(pair['remote_remaining'][leg])]
+        if i.spec.max_qty is not None:
+            caps.append(dec(i.spec.max_qty))
+        quantity=(min(caps)/step).to_integral_value(rounding=ROUND_FLOOR)*step
         if quantity<=0 or quantity<dec(i.spec.min_qty):
             raise ValueError('reduction_below_min')
         if book is None:
@@ -3781,7 +3785,8 @@ class Engine:
             deepest,estimate=priced['deepest'],priced['vwap']
         except ValueError:
             deepest=levels[-1][0]
-        price = reduction_limit_price(deepest, side, i.tick, bps)
+        grid = i.price_grid() if getattr(i, 'price_grid_kind', None) else None
+        price = reduction_limit_price(deepest, side, i.tick, bps, grid=grid)
         if quantity*dec(price)<dec(i.spec.min_notional):
             raise ValueError('reduction_below_min_notional')
         skew=book_skew_ms(pair['last_books'])
