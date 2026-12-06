@@ -6,7 +6,9 @@ trade, catalog and registration identities retain their strict venue semantics.
 from .position_values import position_identity
 
 
-USDT_CEX = frozenset(('BINANCE', 'OKX', 'GATE', 'BYBIT', 'BITGET'))
+# 实盘 account_book 证实 CrossEx 站内 USDT 永续（含 ASTER）现金流水均落 CROSSEX/USDT；
+# 持仓、成交、目录与外仓登记身份仍保持严格原始交易所语义，绝不放宽非 USDT 币种。
+USDT_CEX = frozenset(('BINANCE', 'OKX', 'GATE', 'BYBIT', 'BITGET', 'ASTER'))
 
 
 def cash_identity(row, expected=None):

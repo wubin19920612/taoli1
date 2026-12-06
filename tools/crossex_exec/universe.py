@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 from tools.fill_sim.core import dec
 from .policy import BinanceCategory, Instrument
+from .settings import volume_floor
 
 
 FORBIDDEN = ('pre_ipo', 'commodity')
@@ -388,7 +389,7 @@ class Universe:
         for candidate in candidates:
             try:
                 row = quotes[candidate.market.key]
-                if 0<=self.clock()-row['at']<=300 and dec(row['volume'])>=dec(values['min_quote_volume_usd']):
+                if 0<=self.clock()-row['at']<=300 and dec(row['volume'])>=dec(volume_floor(candidate.market.exchange, values)):
                     venues.add(candidate.market.exchange)
             except (ValueError,KeyError,TypeError):
                 continue

@@ -4,6 +4,8 @@ import json
 import math
 import time
 
+from tools.fill_sim.core import dec
+
 
 def rule(default, minimum, maximum=None, integer=False):
     return dict(default=default, min=minimum, max=maximum, integer=integer)
@@ -11,6 +13,7 @@ def rule(default, minimum, maximum=None, integer=False):
 
 SCHEMA = {
     'min_quote_volume_usd': rule(1000000, 100000),
+    'aster_min_quote_volume_usd': rule(1000000, 100000),
     'min_venues_with_volume': rule(2, 2, integer=True),
     'sampling_min_quote_volume_usd': rule(200000, 0),
     'order_usd_max': rule(50, 5, 150),
@@ -45,6 +48,46 @@ SCHEMA = {
 }
 
 RISK_NAMES = ('max_equity_drop_usd', 'daily_loss_stop_usd', 'total_loss_stop_usd')
+
+
+def checked_volume_floor(raw):
+    """校验单腿成交额门槛必须为非负有限数值，拒绝 bool/负值/NaN/非数字防绕过风控。"""
+    if isinstance(raw, bool):
+        raise ValueError('volume_floor_invalid')
+    try:
+        floor = dec(raw)
+    except Exception:
+        raise ValueError('volume_floor_invalid') from None
+    if not floor.is_finite() or floor < 0:
+        raise ValueError('volume_floor_invalid')
+    return floor
+
+
+def volume_floor(exchange, values):
+    """按交易所返回单腿 24h 成交额下限（仅 Aster 使用独立门槛，绝不外溢到 CEX）。"""
+    raw = (values['aster_min_quote_volume_usd']
+           if exchange == 'aster' and 'aster_min_quote_volume_usd' in values
+           else values['min_quote_volume_usd'])
+    return checked_volume_floor(raw)
+
+
+def aster_volume_bucket(turnover_usd):
+    """将 Aster 单腿 24h 成交额归入灰度分桶：100k-150k / 150k-500k / >=500k；无效输入返回 None 绝不抛错。"""
+    if isinstance(turnover_usd, bool):
+        return None
+    try:
+        amount = dec(turnover_usd)
+    except Exception:
+        return None
+    if not amount.is_finite() or amount < 0:
+        return None
+    if amount < dec(100000):
+        return '<100k'
+    if amount < dec(150000):
+        return '100k-150k'
+    if amount < dec(500000):
+        return '150k-500k'
+    return '>=500k'
 
 
 def risk_settings(store):

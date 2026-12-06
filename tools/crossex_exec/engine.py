@@ -28,7 +28,7 @@ from .stops import StopLocks
 from .baseline import Baseline
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
-from .settings import Settings, risk_settings
+from .settings import Settings, aster_volume_bucket, risk_settings, volume_floor
 from .sizing import size_plan
 from .market import LIVE_FUNDING_TTL, REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
 from .open_interest import check_gate_send_oi, oi_urls, record_oi_failure
@@ -266,6 +266,7 @@ class Engine:
         self.ws_session = None
         self.ws_markets = {}
         self.ws_counts = Counter()
+        self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
             'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review')}
         self._ws_recent = {}
@@ -1073,7 +1074,8 @@ class Engine:
                 if depth_band_bps > 3:
                     sizing['depth_band_bps'] = str(depth_band_bps)
                 fill=review(common,books,fees,funding,turnovers,now,baseline_bps=effective,
-                            quantity=sizing['quantity'],min_turnover=values['min_quote_volume_usd'],
+                            quantity=sizing['quantity'],
+                            min_turnover=tuple(volume_floor(i.market.exchange, values) for i in instruments),
                             min_excess_bps=min_net,min_target_net_bps=min_target,
                             convergence_fraction=frac,funding_stress_seconds=stress)
                 fill.update(sizing=sizing,open_interests=interests)
@@ -2356,6 +2358,20 @@ class Engine:
         self.flatten_all('account_equity_drop')
         raise ValueError('account_equity_halt')
 
+    @staticmethod
+    def _aster_bucket(instruments, turnovers):
+        try:
+            for inst, turnover in zip(instruments, turnovers):
+                if inst.market.exchange == 'aster':
+                    return aster_volume_bucket(turnover)
+        except Exception:
+            return None
+        return None
+
+    def aster_volume_metrics(self):
+        """独立只读指标通道：输出 Aster 成交额分桶统计，不改动既有状态/API schema。"""
+        return dict(self.aster_volume_buckets)
+
     def check_volumes(self,instruments,values):
         return self.validate_volumes(instruments,values,self.market.turnovers(instruments))
 
@@ -2364,11 +2380,12 @@ class Engine:
 
     def validate_volumes(self,instruments,values,turnovers):
         try:
-            if len(turnovers)!=2 or any(dec(v)<0 for v in turnovers):
+            if len(instruments)!=2 or len(turnovers)!=2 or any(isinstance(v, bool) or dec(v)<0 for v in turnovers):
                 raise ValueError('volume_unknown')
-        except (ValueError,TypeError,ArithmeticError):
+            floors = [volume_floor(inst.market.exchange, values) for inst in instruments]
+        except (ValueError,TypeError,KeyError,ArithmeticError):
             raise ValueError('volume_unknown') from None
-        if any(dec(v)<dec(values['min_quote_volume_usd']) for v in turnovers):
+        if any(dec(v)<floor for v, floor in zip(turnovers, floors)):
             raise ValueError('volume_too_low')
         if values['min_venues_with_volume']>2:
             if len(self.universe.volume_venues(instruments,values))<values['min_venues_with_volume']:
@@ -2675,6 +2692,9 @@ class Engine:
             opening_limits.funding(funding)
             turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot
                        else self.check_volumes(instruments,values))
+            aster_bucket = self._aster_bucket(instruments, turnovers)
+            if aster_bucket is not None:
+                self.aster_volume_buckets['evaluated:' + aster_bucket] += 1
             if values.get('watch_window_seconds', 0) > 0:
                 # 过期/临近结算的资费与无效费率都不能被瞬时盘口失败掩盖。
                 at = self.clock()
@@ -2797,6 +2817,9 @@ class Engine:
                       config_at_open=config,sizing=fill['sizing'],open_interests=fill['open_interests'],
                       remaining=['0','0'],last_books=[b.to_dict() for b in books],last_good=[b.received_at for b in books],
                       next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0, **context)
+            open_aster_bucket = self._aster_bucket(instruments, turnovers)
+            if open_aster_bucket is not None:
+                self.aster_volume_buckets['attempted:' + open_aster_bucket] += 1
             if item is not None:
                 pair['watch_expires_at'] = item.expires_at
                 pair['watch_pause_epoch'] = item.pause_epoch
@@ -3010,6 +3033,9 @@ class Engine:
                         remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
                         next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
                         **(context or {}))
+            maker_aster_bucket = self._aster_bucket(instruments, turnovers)
+            if maker_aster_bucket is not None:
+                self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
             intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
                           role='maker_open', time_in_force='POC')
             pair['maker_cid'] = intent['cid']

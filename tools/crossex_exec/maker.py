@@ -16,7 +16,7 @@ from .ownership import journal_positions, program_contracts
 from .program_accounting import funding_view, program_floating
 from .program_funding import allocate_funding
 from .program_risk import journal_fingerprint, require_program_proof
-from .settings import risk_settings
+from .settings import risk_settings, volume_floor
 from .sizing import size_plan
 
 
@@ -415,7 +415,11 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
         i.spec.validate(i.market)
         if i.market.market_type != 'future' or not 0 <= rate < dec('.02'):
             raise ValueError('fee_or_market_invalid')
-        if dec(volume) < dec(values['min_quote_volume_usd']):
+        try:
+            floor = volume_floor(i.market.exchange, values)
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            raise ValueError('volume_too_low') from None
+        if isinstance(volume, bool) or not dec(volume).is_finite() or dec(volume) < floor:
             raise ValueError('volume_too_low')
         if not all(0 <= dec(now) - at <= dec(values.get('max_book_age_seconds', 1))
                    for at in (dec(book.received_at), book_time(book))):

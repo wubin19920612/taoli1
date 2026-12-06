@@ -4,6 +4,7 @@ from enum import Enum
 from decimal import ROUND_CEILING, ROUND_FLOOR
 from tools.fill_sim.core import Book, Market, Spec, common_step, opening, dec, walk
 from .inventory import leg_inventory
+from .settings import checked_volume_floor
 
 
 TARGET_LEVERAGE = '3'
@@ -200,8 +201,27 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
         raise ValueError('two_legs_required')
     if instruments[0].spec.base!=instruments[1].spec.base or instruments[0].market.exchange==instruments[1].market.exchange:
         raise ValueError('identity_mismatch')
-    if any(dec(v)<dec(min_turnover) for v in turnovers) or len(turnovers)!=2:
+    if len(turnovers) != 2:
         raise ValueError('volume_too_low')
+    if isinstance(min_turnover, (tuple, list)):
+        if len(min_turnover) != 2:
+            raise ValueError('volume_too_low')
+        try:
+            floors = tuple(checked_volume_floor(x) for x in min_turnover)
+        except ValueError:
+            raise ValueError('volume_too_low') from None
+    else:
+        try:
+            floor = checked_volume_floor(min_turnover)
+        except ValueError:
+            raise ValueError('volume_too_low') from None
+        floors = (floor, floor)
+    try:
+        if any(isinstance(v, bool) or not dec(v).is_finite() or dec(v) < floor
+               for v, floor in zip(turnovers, floors)):
+            raise ValueError('volume_too_low')
+    except (ValueError, TypeError, ArithmeticError):
+        raise ValueError('volume_too_low') from None
     if baseline_bps is None:
         raise ValueError('baseline_warming')
     baseline=dec(baseline_bps)
