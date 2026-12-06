@@ -31,6 +31,7 @@ SCHEMA = {
     'total_loss_stop_usd': rule(100, 1, 100),
     'min_excess_bps': rule(15, 8),
     'min_target_net_bps': rule(5, 0),
+    'fx_drift_buffer_bps': rule(2.5, 0, 20),
     'convergence_fraction': rule(0.5, 0.5, 0.9),
     'funding_stress_seconds': rule(-1, -1, 3600, integer=True),
     'watch_window_seconds': rule(0, 0, 30),

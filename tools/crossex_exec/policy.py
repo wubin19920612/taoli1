@@ -6,6 +6,9 @@ from tools.fill_sim.core import Book, Market, Spec, common_step, opening, dec, w
 from .baseline import supported_base
 from .inventory import leg_inventory
 from .native_price_grid import FixedTickGrid, HyperliquidPriceGrid
+from .quote_pricing import (DEFAULT_FX_DRIFT_BUFFER_BPS, entry_fx_buffer_bps,
+                            entry_gross_bps, quote_usdt_bounds,
+                            realized_exit_pnl_lower_bound_usdt)
 from .settings import checked_volume_floor
 
 
@@ -294,7 +297,8 @@ def _convergence_fraction(value):
 
 def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=None,
            quantity=None, min_turnover=1000000, min_excess_bps=15, min_target_net_bps=5,
-           convergence_fraction='0.5', funding_stress_seconds=None):
+           convergence_fraction='0.5', funding_stress_seconds=None,
+           fx_band=None, fx_drift_buffer_bps=DEFAULT_FX_DRIFT_BUFFER_BPS):
     if len(instruments)!=2 or len(books)!=2 or len(funding)!=2 or len(fees)!=2:
         raise ValueError('two_legs_required')
     if instruments[0].spec.base!=instruments[1].spec.base or instruments[0].market.exchange==instruments[1].market.exchange:
@@ -349,10 +353,12 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
         result=dict(status='opened',fee_a=fees[0],fee_b=fees[1])
         fills=[walk(books[0].asks,quantity=quantity),walk(books[1].bids,quantity=quantity)]
     funding_cost = _review_funding_cost(funding, now, funding_stress_seconds, fills)
-    gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
-    excess=gross-baseline
-    net = excess - fee_bps - funding_cost
-    target_net = excess * frac - fee_bps - funding_cost
+    bq, sq = instruments[0].spec.quote, instruments[1].spec.quote
+    gross = entry_gross_bps(bq, sq, fills[0]['vwap'], fills[1]['vwap'], fx_band=fx_band, now=now)
+    fx_buf = entry_fx_buffer_bps(bq, sq, fx_drift_buffer_bps)
+    excess = gross - baseline
+    net = excess - fee_bps - funding_cost - fx_buf
+    target_net = excess * frac - fee_bps - funding_cost - fx_buf
     rejected = net < dec(min_excess_bps) or target_net < dec(min_target_net_bps)
     if quantity is None:
         if rejected:
@@ -362,8 +368,10 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
     prices=[limit_price(f['deepest'],side,i.tick,
                         grid=i.price_grid() if getattr(i,'price_grid_kind',None) else None)
             for f,side,i in zip(fills,('buy','sell'),instruments)]
-    if any((i.spec.max_qty is not None and quantity>dec(i.spec.max_qty)) or quantity*dec(p)>150
-           for i,p in zip(instruments,prices)):
+    # 异币腿按保守 USDT 上界折算检查单腿 150 USD 硬上限；min_notional 按原生币种核验。
+    usdt_uppers = [quote_usdt_bounds(i.spec.quote, fx_band, now=now)[1] for i in instruments]
+    if any((i.spec.max_qty is not None and quantity>dec(i.spec.max_qty)) or quantity*dec(p)*u>150
+           for i,p,u in zip(instruments,prices,usdt_uppers)):
         raise ValueError('final_size_above_max')
     if any(quantity<dec(i.spec.min_qty) or quantity*dec(p)<dec(i.spec.min_notional)
            for i,p in zip(instruments,prices)):
@@ -374,10 +382,12 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
                   target_net_bps=str(target_net), target_spread_bps=str(baseline + excess * (1-frac)),
                   convergence_fraction=str(frac),
                   baseline_bps=str(baseline),excess_bps=str(excess),funding_cost_bps=str(funding_cost),limits=prices)
+    if fx_buf > 0:
+        result['fx_drift_buffer_bps'] = str(fx_buf)
     return result
 
 
-def send_review(pair, orders, fees, now):
+def send_review(pair, orders, fees, now, *, fx_band=None):
     """Pure last-moment check: no account or market network calls in workers."""
     if len(orders)!=2 or len(fees)!=2:
         raise ValueError('opening_pair_missing')
@@ -387,7 +397,8 @@ def send_review(pair, orders, fees, now):
             raise ValueError('send_book_stale')
     if any(f is None or not 0<=dec(f)<dec('.02') for f in fees):
         raise ValueError('send_fees_missing')
-    multipliers=[Instrument.load(i).multiplier for i in pair['instruments']]
+    insts = [Instrument.load(i) for i in pair['instruments']]
+    multipliers=[i.multiplier for i in insts]
     quantities=[dec(o['quantity'])*m for o,m in zip(orders,multipliers)]
     fills=[walk(books[0]['asks'],quantity=quantities[0]),walk(books[1]['bids'],quantity=quantities[1])]
     if quantities[0]!=quantities[1]:
@@ -395,16 +406,18 @@ def send_review(pair, orders, fees, now):
     funding=pair['funding']
     if any(not s.get('history_ok') or not 0<=now-s['captured_at']<=300 or s['next']-now<1800 for s in funding):
         raise ValueError('send_funding_stale')
-    gross=(dec(fills[1]['vwap'])/dec(fills[0]['vwap'])-1)*10000
+    bq, sq = insts[0].spec.quote, insts[1].spec.quote
+    gross = entry_gross_bps(bq, sq, fills[0]['vwap'], fills[1]['vwap'], fx_band=fx_band, now=now)
     excess=gross-dec(pair['baseline_at_open'])
     values = pair.get('config_at_open', {}).get('values', {})
+    fx_buf = entry_fx_buffer_bps(bq, sq, values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
     frac = _convergence_fraction(values.get('convergence_fraction', pair.get('fill', {}).get('convergence_fraction', '0.5')))
     cost = _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1), fills)
     minimum = dec(values.get('min_excess_bps', 15))
     min_target = dec(values.get('min_target_net_bps', 5))
     fee_bps = 2 * sum(map(dec, fees)) * 10000
-    net = excess - fee_bps - cost
-    target_net = excess * frac - fee_bps - cost
+    net = excess - fee_bps - cost - fx_buf
+    target_net = excess * frac - fee_bps - cost - fx_buf
     if (net < minimum or target_net < min_target
             or dec(fills[0]['deepest']) > dec(orders[0]['price'])/multipliers[0]
             or dec(fills[1]['deepest']) < dec(orders[1]['price'])/multipliers[1]):
@@ -456,17 +469,22 @@ def _opening_cost(orders, leg, quantity, fill, side, fee_key, rate):
     return value, fee
 
 
-def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec(0), *, funding_settled_ok=False):
+def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec(0), *,
+                  funding_settled_ok=False, fx_band=None, accrued_funding_by_currency=None):
     """按多头开仓名义额计算净收益。盘口、数量及传入的资金费现金流均对应本次平仓。
 
     可用 open_orders 传入两腿原生成交订单；按平仓占比分摊实际开仓手续费。
-    缺少账单时使用开仓快照的费率估算，平仓费按当前盘口逐档成交额计算。
+    对含 USDC 腿的交易对，逐币汇总原生 PnL 后按 (L=min bid, H=max ask) 计算 USDT 保守下界，
+    杜绝仅因汇差漂移造成的假收敛平仓。
     """
     quantity = dec(quantity)
     if len(books) != 2 or len(fees) != 2 or quantity <= 0:
         raise ValueError('invalid_close_inputs')
-    if accrued_funding_usd is None:
+    if accrued_funding_usd is None and accrued_funding_by_currency is None:
         raise ValueError('close_funding_unknown')
+    if (accrued_funding_by_currency is not None and accrued_funding_usd is not None
+            and dec(accrued_funding_usd) != 0):
+        raise ValueError('close_funding_conflict')
     if now is not None and not funding_settled_ok:
         for s in pair.get('funding') or ():
             if s and not s.get('spot') and (s.get('next') is None or dec(now) >= dec(s['next'])):
@@ -477,29 +495,73 @@ def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec
         orders = tuple(orders)
         if {o['leg'] for o in orders} != {0, 1} or any(o.get('reduce_only') for o in orders):
             raise ValueError('invalid_open_orders')
-    funding = dec(accrued_funding_usd)
-    pnl = funding
+    raw_insts = pair.get('instruments') or ()
+    quotes = [
+        (inst.get('spec', {}).get('quote', 'USDT') if isinstance(inst, dict) else inst.spec.quote)
+        for inst in raw_insts
+    ] if len(raw_insts) == 2 else ['USDT', 'USDT']
+    if quotes == ['USDT', 'USDT'] and accrued_funding_by_currency is None:
+        funding = dec(accrued_funding_usd)
+        pnl = funding
+        for leg, (side, levels_key, fee_key) in enumerate((('buy', 'bids', 'fee_a'), ('sell', 'asks', 'fee_b'))):
+            book = books[leg]
+            levels = book[levels_key] if isinstance(book, dict) else getattr(book, levels_key)
+            close_value = dec(walk(levels, quantity=quantity)['notional'])
+            rate = dec(fees[leg])
+            if rate < 0 or close_value <= 0:
+                raise ValueError('invalid_close_inputs')
+            open_value, open_fee = _opening_cost(orders, leg, quantity, fill, side, fee_key, rate)
+            if open_value <= 0:
+                raise ValueError('invalid_entry_price')
+            if leg == 0:
+                long_notional = open_value
+                pnl += close_value - open_value
+            else:
+                pnl += open_value - close_value
+            pnl -= open_fee + close_value * rate
+        return pnl * 10000 / long_notional
+
+    # 含 USDC 腿路径：逐币汇总原生开/平仓价差、手续费与资金费，再折算 USDT 保守下界。
+    leg_walks = []
+    open_vals = []
+    open_fees = []
     for leg, (side, levels_key, fee_key) in enumerate((('buy', 'bids', 'fee_a'), ('sell', 'asks', 'fee_b'))):
         book = books[leg]
         levels = book[levels_key] if isinstance(book, dict) else getattr(book, levels_key)
-        close_value = dec(walk(levels, quantity=quantity)['notional'])
+        walked = walk(levels, quantity=quantity)
         rate = dec(fees[leg])
-        if rate < 0 or close_value <= 0:
+        if rate < 0 or dec(walked['notional']) <= 0:
             raise ValueError('invalid_close_inputs')
         open_value, open_fee = _opening_cost(orders, leg, quantity, fill, side, fee_key, rate)
         if open_value <= 0:
             raise ValueError('invalid_entry_price')
-        if leg == 0:
-            long_notional = open_value
-            pnl += close_value - open_value
-        else:
-            pnl += open_value - close_value
-        pnl -= open_fee + close_value * rate
-    return pnl * 10000 / long_notional
+        leg_walks.append(walked)
+        open_vals.append(open_value)
+        open_fees.append(open_fee)
+    funding_map = (dict(accrued_funding_by_currency) if accrued_funding_by_currency is not None
+                   else ({'USDT': dec(accrued_funding_usd)} if dec(accrued_funding_usd) else {}))
+    details = realized_exit_pnl_lower_bound_usdt(
+        quantity=quantity,
+        buy_quote=quotes[0],
+        sell_quote=quotes[1],
+        open_buy_price=open_vals[0] / quantity,
+        open_sell_price=open_vals[1] / quantity,
+        exit_bid_vwap=dec(leg_walks[0]['notional']) / quantity,
+        exit_ask_vwap=dec(leg_walks[1]['notional']) / quantity,
+        buy_fee_native=open_fees[0],
+        sell_fee_native=open_fees[1],
+        buy_exit_fee_rate=fees[0],
+        sell_exit_fee_rate=fees[1],
+        funding_by_currency=funding_map,
+        fx_band=fx_band,
+        now=now,
+    )
+    return dec(details['net_bps_lower'])
 
 
 def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale_age,
-                baseline_at_open=None, excess_at_open=None, convergence_fraction=None):
+                baseline_at_open=None, excess_at_open=None, convergence_fraction=None,
+                converged_pnl_ok=True):
     if stale_age>=60:
         return 'stale_exit'
     if age>=7200:
@@ -515,7 +577,7 @@ def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale
         target = dec(baseline_at_open) + dec(excess_at_open) * (1-frac)
     else:
         target = dec(entry_spread)/2
-    if dec(spread)<=target:
+    if dec(spread)<=target and converged_pnl_ok:
         return 'converged'
     return None
 

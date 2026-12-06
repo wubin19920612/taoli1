@@ -6,7 +6,8 @@ updates individual state rows; private journal/event writes still use encode().
 import json
 import math
 from tools.fill_sim.core import Market, dec
-from .baseline import BATCH_URLS, pair_key, active_transaction
+from .baseline import (BATCH_URLS, active_transaction, baseline_key_base,
+                       pair_key, validate_baseline_key)
 
 PUBLIC_KEYS = frozenset(('baseline_status', 'baseline_quotes', 'market_tickers'))
 STATE_COLUMNS = ('key', 'baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
@@ -172,9 +173,7 @@ class PublicStore:
 
     @staticmethod
     def _baseline_state_row(state):
-        base,a,b = state['key'].split('|')
-        if pair_key(base,a,b) != state['key']:
-            raise ValueError('baseline_identity_invalid')
+        validate_baseline_key(state['key'])
         row = [state['key']]
         for name in STATE_COLUMNS[1:]:
             value = state[name]
@@ -222,7 +221,7 @@ class PublicStore:
                     'SELECT key FROM baseline_state WHERE key>? ORDER BY key LIMIT 512', (after,))]
             if not keys:
                 return
-            stale = [(key,) for key in keys if key.split('|')[0] not in bases]
+            stale = [(key,) for key in keys if baseline_key_base(key) not in bases]
             if stale:
                 with active_transaction(self, active) as accepted:
                     if not accepted:

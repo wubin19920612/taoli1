@@ -110,6 +110,8 @@ class CandidateBus:
         self._align_cache = {}
         self._top_cache = {}
         self._bounds_cache = {}
+        self._fx_bounds = {}
+        self._fx_version = 0
         self._instruments = {}
         self._reader = None
         self._checker = None
@@ -121,6 +123,62 @@ class CandidateBus:
         self._hedge_fault = False
         self._hedge_max_age = 1.0
         self._urgent = False
+
+    def set_fx_bounds(self, coin, lower_bid, upper_ask, expires_at):
+        """更新异币候选检测使用的交易级 FX 边界 (L=min bid, H=max ask, expires_at)。"""
+        lo, hi, exp = float(lower_bid), float(upper_ask), float(expires_at)
+        if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(exp) and 0 < lo <= hi):
+            raise ValueError("invalid_fx_bounds")
+        with self._lock:
+            self._fx_bounds[coin] = (lo, hi, exp)
+            self._fx_version += 1
+            self._bounds_cache = {}
+
+    def _pair_uses_fx_coin(self, pair, coin=None):
+        buy_inst = self._instruments.get(pair[0])
+        sell_inst = self._instruments.get(pair[1])
+        if buy_inst is None or sell_inst is None:
+            return False
+        bq, sq = buy_inst.spec.quote, sell_inst.spec.quote
+        if bq == sq:
+            return False
+        if coin is None:
+            return True
+        return bq == coin or sq == coin
+
+    def clear_fx_bounds(self, coin=None):
+        with self._lock:
+            if coin is None:
+                self._fx_bounds.clear()
+            else:
+                self._fx_bounds.pop(coin, None)
+            self._fx_version += 1
+            self._bounds_cache = {}
+            stale_pairs = [
+                pair for pair in (self._pending.keys() | self._crossings.keys())
+                if self._pair_uses_fx_coin(pair, coin)
+            ]
+            for pair in stale_pairs:
+                self._pending.pop(pair, None)
+                self._crossings.pop(pair, None)
+                self._untrack_pair_locked(pair)
+
+    def _fx_multiplier(self, buy_inst, sell_inst, now, fx_snap):
+        """返回异币价差系数 (L_sell / H_buy)；同币对（含 USDC↔USDC）返回 1.0，缺失或过期返回 None。"""
+        bq, sq = buy_inst.spec.quote, sell_inst.spec.quote
+        if bq == sq:
+            return 1.0
+        if bq == "USDT" and sq == "USDC":
+            entry = fx_snap.get("USDC")
+            if entry is None or now > entry[2]:
+                return None
+            return math.nextafter(entry[0], math.inf)
+        if bq == "USDC" and sq == "USDT":
+            entry = fx_snap.get("USDC")
+            if entry is None or now > entry[2]:
+                return None
+            return math.nextafter(1.0 / entry[1], math.inf)
+        return None
 
     def allowed_edges_snapshot(self):
         with self._lock:
@@ -420,6 +478,8 @@ class CandidateBus:
                 align_cache = self._align_cache
                 top_cache = self._top_cache
                 bounds_cache = self._bounds_cache
+                fx_snap = dict(self._fx_bounds) if self._fx_bounds else {}
+                fx_ver = self._fx_version
                 active_for_key = True if force_full else bool(self._active_by_key.get(key))
                 start_ver = self._active_ver
             adj = graph.get(key, ())
@@ -483,8 +543,13 @@ class CandidateBus:
                             st = _compute_top(s_inst_s, raw_bid, raw_ask, qm, sell_tick)
                             top_cache[sk] = st
                         local_top[sk] = st
+                    fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
+                    if fx_mult is None:
+                        if active_for_key:
+                            outcomes.append((pair, None, None, None))
+                        continue
                     bc = bounds_get(pair)
-                    if bc is not None and bc[0] is bt and bc[1] is st:
+                    if bc is not None and bc[0] is bt and bc[1] is st and bc[4] == fx_mult:
                         if not active_for_key and bc[3] < enter:
                             continue
                         bounds = bc[2]
@@ -493,6 +558,9 @@ class CandidateBus:
                         sell_bid_hi, ma_hi = st[4], st[8]
                         if (mb_pos and mb_lo is None) or ma_hi is None or sell_bid_hi is None or buy_ask_lo is None:
                             raise OverflowError("float_overflow")
+                        if fx_mult != 1.0:
+                            sell_bid_hi = _nextafter(sell_bid_hi * fx_mult, _inf)
+                            ma_hi = _nextafter(ma_hi * fx_mult, _inf)
                         if (not active_for_key and use_fast_guard
                                 and buy_ask_lo > 0.0 and (not mb_pos or mb_lo > 0.0)):
                             if (sell_bid_hi / buy_ask_lo < enter_safe
@@ -506,7 +574,7 @@ class CandidateBus:
                         if b2 > best:
                             best = b2
                         bounds = (b0, b1, b2)
-                        bounds_cache[pair] = (bt, st, bounds, best)
+                        bounds_cache[pair] = (bt, st, bounds, best, fx_mult)
                         if not active_for_key and best < enter:
                             continue
                     outcomes.append((pair, bounds, (sa, sb),
@@ -518,6 +586,10 @@ class CandidateBus:
                     continue
             else:
                 for pair, legs, buy_tick, sell_tick in adj:
+                    fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
+                    if fx_mult is None:
+                        outcomes.append((pair, None, None, None))
+                        continue
                     books, token = read_books(legs, now, max_skew_ms=max_skew_ms)
                     if books is None:
                         outcomes.append((pair, None, None, None))
@@ -557,6 +629,9 @@ class CandidateBus:
                         raise OverflowError("float_overflow")
                     sell_bid_hi = _nextafter(sf, _inf)
                     buy_ask_lo = _nextafter(bf, 0.0)
+                    if fx_mult != 1.0:
+                        sell_bid_hi = _nextafter(sell_bid_hi * fx_mult, _inf)
+                        ma_hi = _nextafter(ma_hi * fx_mult, _inf)
                     b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
                     b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
                     b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
@@ -568,7 +643,17 @@ class CandidateBus:
                 if fast_snap is not None and not active_for_key and self._active_ver != start_ver:
                     force_full = True
                     continue
+                fx_changed = self._fx_version != fx_ver
                 for pair, bounds, tok_or_snap, pair_first in outcomes:
+                    is_cross_quote = self._pair_uses_fx_coin(pair)
+                    if is_cross_quote:
+                        buy_i = self._instruments.get(pair[0])
+                        sell_i = self._instruments.get(pair[1])
+                        if (fx_changed or buy_i is None or sell_i is None
+                                or self._fx_multiplier(buy_i, sell_i, now, self._fx_bounds) is None):
+                            if self._pending.pop(pair, None) is not None or self._crossings.pop(pair, None) is not None:
+                                self._untrack_pair_locked(pair)
+                            continue
                     if bounds is None:
                         had_p = self._pending.pop(pair, None) is not None
                         if self._crossings.pop(pair, None) is not None or had_p:
@@ -620,8 +705,9 @@ class CandidateBus:
             return
 
     def pop(self, now=None):
-        """FIFO 取提示，惰性丢弃已经失效的代次。实际成交成本由消费者复核。"""
+        """FIFO 取提示，惰性丢弃已经失效的代次及 FX 已撤销/过期的异币候选。实际成交成本由消费者复核。"""
         while True:
+            check_at = time.time() if now is None else now
             with self._lock:
                 if not self._pending:
                     return None
@@ -630,8 +716,13 @@ class CandidateBus:
                     self._untrack_pair_locked(pair)
                 checker = self._checker or self._reader
                 legs = tuple(self._instruments[key] for key in pair)
+                if (legs[0].spec.quote != legs[1].spec.quote
+                        and self._fx_multiplier(legs[0], legs[1], check_at, self._fx_bounds) is None):
+                    if self._crossings.pop(pair, None) is not None:
+                        self._untrack_pair_locked(pair)
+                    continue
             if checker is None:
                 return item
-            books, token = checker(legs, time.time() if now is None else now, max_skew_ms=self.max_skew_ms)
+            books, token = checker(legs, check_at, max_skew_ms=self.max_skew_ms)
             if books is not None and token.epochs == item.token.epochs:
                 return item

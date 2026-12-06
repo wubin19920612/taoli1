@@ -17,6 +17,8 @@ from tools.fill_sim.exchanges import check_response, exact
 NATIVE_USD = frozenset(('USDT','USD'))
 MAX_AGE = 60
 UNCERTAINTY = dec('.002')
+DEPEG_MAX = dec('.005')
+STABLECOINS = frozenset(('USDC',))
 VENUES = ('okx','bitget','bybit')
 
 
@@ -88,6 +90,22 @@ def quote_band(coin,rows,now):
         raise ValueError('external_fx_divergence')
     return dict(median=str(price),lower=str(lower),upper=str(upper),
                 expires_at=float(min(at for bid,ask,at in values)+MAX_AGE),sources=rows)
+
+
+def check_depeg(coin, band, *, max_depeg=DEPEG_MAX):
+    """绝对脱锚守卫：即便三所价格一致（如集体跌至 0.97），稳定币偏离 1 超限亦阻断跨币新开。"""
+    if coin not in STABLECOINS:
+        return
+    limit = dec(max_depeg)
+    if limit <= 0 or limit >= dec('0.5'):
+        raise ValueError('external_fx_depeg')
+    lo, hi = dec(1) - limit, dec(1) + limit
+    med = dec(band['median'])
+    if not lo <= med <= hi:
+        raise ValueError('external_fx_depeg')
+    for row in band.get('sources', ()):
+        if dec(row['bid']) < lo or dec(row['ask']) > hi:
+            raise ValueError('external_fx_depeg')
 
 
 def upper_contribution(value,band):

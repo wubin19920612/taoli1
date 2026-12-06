@@ -25,7 +25,7 @@ from .limits import HardLimits, DEFAULT_VAR
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details)
 from .stops import StopLocks
-from .baseline import Baseline
+from .baseline import BATCH_URLS, Baseline, pair_key_v2
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import Settings, aster_volume_bucket, risk_settings, volume_floor
@@ -41,6 +41,8 @@ from .program_accounting import ProgramAccounting, read_program_snapshot
 from .program_funding import flush_funding_ownership
 from .flatness import flat_projection, FINAL_FLAT_LOCKS
 from .external_fx import NATIVE_USD, require_fresh_fx
+from .quote_pricing import (DEFAULT_FX_DRIFT_BUFFER_BPS, entry_fx_buffer_bps,
+                            entry_gross_bps, require_trading_fx, trading_fx_band)
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
 from .program_risk import require_program_proof, program_notionals
 from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
@@ -192,10 +194,10 @@ def _taker_top_prices(books):
     return ask, bid
 
 
-def _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now):
-    """扣除首档手续费和资金费，按剩余价差确定允许计入预算的深度。"""
-    cost = fee_bps + _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1),
-                                          [dict(notional=p) for p in top_prices])
+def _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now, *, fx_buf=dec(0)):
+    """扣除首档手续费、资金费及异币入场缓冲，按剩余价差确定允许计入预算的深度。"""
+    cost = fee_bps + dec(fx_buf) + _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1),
+                                                        [dict(notional=p) for p in top_prices])
     required = max(dec(values['min_excess_bps']) + cost,
                    (dec(values.get('min_target_net_bps', 5)) + cost) / dec(values.get('convergence_fraction', .5)))
     gap = required - top_excess
@@ -560,8 +562,7 @@ class Engine:
         hot_pair = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs(instruments)))
         for attempt in range(BOOK_RETRIES+1):
             try:
-                state=(self.baseline.require(pair['base'],*venues,persist_unchanged=False)
-                       if hot_pair else self.baseline.require(pair['base'],*venues))
+                state = self._require_pair_baseline(pair['base'], instruments, persist_unchanged=not hot_pair)
                 limits.flat(state)
                 if self.phase3_mode >= 2 and not self._ws_legs(instruments):
                     pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
@@ -569,7 +570,10 @@ class Engine:
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
                 if config:
                     books = [Book(**book) for book in pair['last_books']]
-                    effective, _, _ = self._top_pricing(instruments, books, state, config['values'], limits, self.clock())
+                    now_top = self.clock()
+                    fx_top = self._trading_fx_band(instruments, now_top)
+                    effective, _, _ = self._top_pricing(instruments, books, state, config['values'], limits, now_top,
+                                                        fx_band=fx_top)
                     if effective > dec(pair['baseline_at_open']):
                         pair['baseline_at_open'] = str(effective)
                 limits.flat(dict(state,baseline_bps=pair['baseline_at_open']))
@@ -577,7 +581,9 @@ class Engine:
                 fees = self.fees_for(instruments, now)
                 limits.funding(pair['funding'])
                 self.check_send_size(pair, orders, instruments, fees=fees, now=now)
-                pricing = send_review(pair, orders, fees, now)
+                fx_band = self._trading_fx_band(instruments, now)
+                pricing = (send_review(pair, orders, fees, now) if fx_band is None
+                           else send_review(pair, orders, fees, now, fx_band=fx_band))
                 evidence=limits.outlier(venues,pair['last_books'],self.reference_snapshot(instruments),
                                                       pricing['excess_bps'],self.clock())
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
@@ -639,7 +645,9 @@ class Engine:
                     fees = self.fees_for(instruments, now)
                     self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
                                          available=available)
-                    pricing = send_review(pair, ordered, fees, now)
+                    fx_band = self._trading_fx_band(instruments, now)
+                    pricing = (send_review(pair, ordered, fees, now) if fx_band is None
+                               else send_review(pair, ordered, fees, now, fx_band=fx_band))
                     limits.outlier(tuple(i.market.exchange for i in instruments), pair['last_books'],
                                    references, pricing['excess_bps'], self.clock())
                     limits.books(pair['last_books'], self.clock(), send=True)
@@ -656,7 +664,11 @@ class Engine:
                         fees = self.fees_for(instruments, now)
                         self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
                                              available=available)
-                        send_review(pair, ordered, fees, now)
+                        fx_band = self._trading_fx_band(instruments, now)
+                        if fx_band is None:
+                            send_review(pair, ordered, fees, now)
+                        else:
+                            send_review(pair, ordered, fees, now, fx_band=fx_band)
                     if self.clock() == now:
                         break
                 else:
@@ -668,7 +680,11 @@ class Engine:
                         fees = self.fees_for(instruments, now)
                         self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
                                              available=available)
-                        send_review(pair, ordered, fees, now)
+                        fx_band = self._trading_fx_band(instruments, now)
+                        if fx_band is None:
+                            send_review(pair, ordered, fees, now)
+                        else:
+                            send_review(pair, ordered, fees, now, fx_band=fx_band)
                 if self.phase3_mode >= 1:
                     self._release_funding(pair, instruments, limits, expected=pair['funding'])
             except ValueError as error:
@@ -748,11 +764,19 @@ class Engine:
         band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
         if band > 3:
             prices = _taker_top_prices(common_books)
-            excess = (prices[1] / prices[0] - 1) * 10000 - dec(pair['baseline_at_open'])
+            fx_band = self._trading_fx_band(instruments, now)
+            fx_buf = entry_fx_buffer_bps(
+                instruments[0].spec.quote, instruments[1].spec.quote,
+                config['values'].get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS),
+            )
+            excess = entry_gross_bps(
+                instruments[0].spec.quote, instruments[1].spec.quote,
+                prices[0], prices[1], fx_band=fx_band, now=now,
+            ) - dec(pair['baseline_at_open'])
             if fees is None:
                 fees = self.fees_for(instruments, now)
             fee_bps = 2 * sum(map(dec, fees)) * 10000
-            current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now)
+            current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now, fx_buf=fx_buf)
             band = min(band, current_band)
         plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
                                depth_band_bps=band)
@@ -940,13 +964,69 @@ class Engine:
                         self._oi_payload_cache[inst.market.key] = {'at': now, 'raw': deepcopy(raw)}
         return rows
 
-    def _top_pricing(self, instruments, books, baseline, values, limits, now):
+    @staticmethod
+    def _uses_v2_baseline(instruments):
+        return any(i.spec.quote != 'USDT' or i.market.exchange not in BATCH_URLS for i in instruments)
+
+    @staticmethod
+    def _v2_baseline_key(base, instruments):
+        return pair_key_v2(
+            base,
+            instruments[0].market.exchange,
+            instruments[1].market.exchange,
+            instruments[0].market.raw_symbol,
+            instruments[1].market.raw_symbol,
+            instruments[0].spec.quote,
+            instruments[1].spec.quote,
+        )
+
+    def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True):
+        """纯 USDT 交易对走 V1 基线；含 USDC 或 DEX 腿严格走 V2 有向基线（绝不回退 V1）。"""
+        if self._uses_v2_baseline(instruments):
+            return self.baseline.require_v2(
+                base,
+                instruments[0].market.exchange,
+                instruments[1].market.exchange,
+                instruments[0].market.raw_symbol,
+                instruments[1].market.raw_symbol,
+                instruments[0].spec.quote,
+                instruments[1].spec.quote,
+                persist_unchanged=persist_unchanged,
+            )
+        return self.baseline.require(
+            base, *(i.market.exchange for i in instruments), persist_unchanged=persist_unchanged
+        )
+
+    def _trading_fx_band(self, instruments, now, *, snapshot=None):
+        """纯 USDT 返回 None；含 USDC 腿时强校验新鲜未脱锚的交易级 FX 证明，缺失/陈旧/脱锚立即 fail-closed。"""
+        quotes = {i.spec.quote for i in instruments} - NATIVE_USD
+        if not quotes:
+            return None
+        if quotes != {'USDC'}:
+            raise ValueError('unsupported_quote_currency')
+        snap = snapshot
+        if snap is None:
+            snap = self.account_cache.value if self.account_cache.value is not None else self.snapshot
+        if not isinstance(snap, dict):
+            raise ValueError('fx_unavailable')
+        raw_fx = (snap.get('external_fx') or {}).get('USDC')
+        if isinstance(raw_fx, list):
+            return trading_fx_band('USDC', raw_fx, now)
+        if isinstance(raw_fx, dict):
+            return require_trading_fx(raw_fx, now, coin='USDC')
+        raise ValueError('fx_unavailable')
+
+    def _top_pricing(self, instruments, books, baseline, values, limits, now, *, fx_band=None):
         # 开仓通道已将两腿归一到共同单位。最优档给出任意可成交数量的毛价差上界。
         min_ask, max_bid = _taker_top_prices(books)
-        gross = (max_bid / min_ask - 1) * 10000
+        gross = entry_gross_bps(
+            instruments[0].spec.quote, instruments[1].spec.quote,
+            min_ask, max_bid, fx_band=fx_band, now=now,
+        )
+        v2_key = self._v2_baseline_key(instruments[0].base, instruments) if self._uses_v2_baseline(instruments) else None
         assessment = self.baseline.short_window_assessment(
             instruments[0].base, *(i.market.exchange for i in instruments), gross, now,
-            baseline_6h_bps=baseline['baseline_bps'])
+            baseline_6h_bps=baseline['baseline_bps'], key=v2_key)
         if assessment['persistent']:
             raise AdmissionError('structural_spread')
         effective = dec(assessment['effective_baseline_bps'])
@@ -967,7 +1047,13 @@ class Engine:
             raise
         check_mapping_ratio([i.common() for i in instruments], books)
         self.universe.check_identity_prices(instruments, books)
-        effective, top_excess, _ = self._top_pricing(instruments, books, baseline, values, limits, self.clock())
+        now = self.clock()
+        fx_band = self._trading_fx_band(instruments, now)
+        fx_buf = entry_fx_buffer_bps(
+            instruments[0].spec.quote, instruments[1].spec.quote,
+            values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS),
+        )
+        effective, top_excess, _ = self._top_pricing(instruments, books, baseline, values, limits, now, fx_band=fx_band)
         # 给逐档成交均价的 Decimal 舍入预留余量。
         top_excess += dec('1e-9')
         fee_bps = 2 * sum(map(dec, fees)) * 10000
@@ -978,13 +1064,17 @@ class Engine:
                     cost = sum(map(dec, fees)) + dec(fees[1-leg]) + max(dec(0), dec(rates[inst.market.key]))
                     fee_bps = min(fee_bps, cost * 10000)
                     sides = [book.asks if leg else book.bids for book in books]
-                    top_excess = max(top_excess, (dec(sides[1][0][0])/dec(sides[0][0][0])-1)*10000-effective+dec('1e-9'))
+                    top_excess = max(
+                        top_excess,
+                        entry_gross_bps(instruments[0].spec.quote, instruments[1].spec.quote,
+                                        sides[0][0][0], sides[1][0][0], fx_band=fx_band, now=now) - effective + dec('1e-9'),
+                    )
         frac = dec(values.get('convergence_fraction', 0.5))
-        if (top_excess - fee_bps < dec(values['min_excess_bps'])
-                or top_excess * frac - fee_bps < dec(values.get('min_target_net_bps', 5))):
+        if (top_excess - fee_bps - fx_buf < dec(values['min_excess_bps'])
+                or top_excess * frac - fee_bps - fx_buf < dec(values.get('min_target_net_bps', 5))):
             # 近门槛信号继续核验资费、成交量及实际成本，只有正式复核才可入队。
-            required = max(dec(values['min_excess_bps']) + fee_bps,
-                           (dec(values.get('min_target_net_bps', 5)) + fee_bps) / frac)
+            required = max(dec(values['min_excess_bps']) + fee_bps + fx_buf,
+                           (dec(values.get('min_target_net_bps', 5)) + fee_bps + fx_buf) / frac)
             max_gap = dec(values.get('watch_max_gap_bps', 10))
             if values.get('watch_window_seconds', 0) > 0 and required - top_excess <= max_gap:
                 return attempt
@@ -1050,13 +1140,23 @@ class Engine:
                 available=max(dec(0),min(self.limits.total,dec(values['max_total_open_usd']))-
                               self.limits.exposure(self.account_cache.read()))
                 now = self.clock()
-                effective, top_excess, top_prices = self._top_pricing(instruments, books, baseline, values, limits, now)
-                depth_band_bps, top_gap = _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now)
+                fx_band = self._trading_fx_band(instruments, now)
+                fx_buf_raw = values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS)
+                fx_buf = entry_fx_buffer_bps(instruments[0].spec.quote, instruments[1].spec.quote, fx_buf_raw)
+                effective, top_excess, top_prices = self._top_pricing(instruments, books, baseline, values, limits, now,
+                                                                      fx_band=fx_band)
+                depth_band_bps, top_gap = _taker_depth_band(top_prices, top_excess, fee_bps, funding, values, now,
+                                                            fx_buf=fx_buf)
 
                 def edge_check(q, fills_q, limits_q):
-                    excess = (dec(fills_q[1]['vwap']) / dec(fills_q[0]['vwap']) - 1) * 10000 - effective
+                    gross_q = entry_gross_bps(
+                        instruments[0].spec.quote, instruments[1].spec.quote,
+                        fills_q[0]['vwap'], fills_q[1]['vwap'], fx_band=fx_band, now=now,
+                    )
+                    excess = gross_q - effective
                     funding_cost = _review_funding_cost(funding, now, stress, fills_q)
-                    return excess - fee_bps - funding_cost >= min_net and excess * frac - fee_bps - funding_cost >= min_target
+                    return (excess - fee_bps - funding_cost - fx_buf >= min_net
+                            and excess * frac - fee_bps - funding_cost - fx_buf >= min_target)
 
                 try:
                     sizing = _call_size_plan(common, books, interests, values, available, now, self.limits.leg,
@@ -1074,11 +1174,12 @@ class Engine:
                     raise oi_missing_error(instruments,missing,'sizing','not_used_by_sizing')
                 if depth_band_bps > 3:
                     sizing['depth_band_bps'] = str(depth_band_bps)
+                fx_kwargs = {} if fx_band is None else dict(fx_band=fx_band, fx_drift_buffer_bps=fx_buf_raw)
                 fill=review(common,books,fees,funding,turnovers,now,baseline_bps=effective,
                             quantity=sizing['quantity'],
                             min_turnover=tuple(volume_floor(i.market.exchange, values) for i in instruments),
                             min_excess_bps=min_net,min_target_net_bps=min_target,
-                            convergence_fraction=frac,funding_stress_seconds=stress)
+                            convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs)
                 fill.update(sizing=sizing,open_interests=interests)
                 evidence=limits.outlier(tuple(i.market.exchange for i in instruments),books,
                     self.reference_snapshot(instruments),fill['excess_bps'],self.clock())
@@ -1484,6 +1585,21 @@ class Engine:
             from .external import route_symbol
             currencies|={key_currency('|'.join((*route_symbol(r['instrument']),r['position_side'])))
                 for r in self.store.iter_orders(exclude_states=('SHADOW','UNSENT'))}-NATIVE_USD
+        # 二期首单 FX 保活：涵盖已映射非 USDT 候选合约、资产余额与负债币种，杜绝 0 持仓首单缺 USDC 汇率。
+        try:
+            mapping = getattr(self.market, 'mapping', None) or {}
+            currencies |= {inst.spec.quote for inst in mapping.values()
+                           if getattr(inst, 'spec', None) is not None and inst.spec.quote} - NATIVE_USD
+        except Exception:
+            pass
+        try:
+            raw_cx = (snapshot.get('raw_accounts') or {}).get('crossex') or {}
+            for row in raw_cx.get('assets') or ():
+                coin = row.get('coin')
+                if coin and coin not in NATIVE_USD and (dec(row.get('balance', 0)) != 0 or dec(row.get('liability', 0)) != 0):
+                    currencies.add(coin)
+        except Exception:
+            pass
         try:
             currencies|={key_currency(k) for k in snapshot['notionals']}-NATIVE_USD
         except (KeyError,ValueError,TypeError):
@@ -1501,6 +1617,17 @@ class Engine:
                     timing['fx_ms'] = round(max(0.0, time.monotonic() - t_fx) * 1000, 1)
         elif timing is not None:
             timing['fx_ms'] = 0.0
+        bus = getattr(self.ws_books, 'bus', None)
+        if bus is not None:
+            raw_usdc = (snapshot.get('external_fx') or {}).get('USDC')
+            if raw_usdc:
+                try:
+                    band = trading_fx_band('USDC', raw_usdc, self.clock())
+                    bus.set_fx_bounds('USDC', band['bid_min'], band['ask_max'], band['expires_at'])
+                except Exception:
+                    bus.clear_fx_bounds('USDC')
+            else:
+                bus.clear_fx_bounds('USDC')
         t_val = time.monotonic()
         try:
             return value_snapshot(snapshot,self.clock())
@@ -2626,8 +2753,7 @@ class Engine:
                           else self.store.meta('mapping')['at'])
             if isinstance(mapping_at, bool) or now-mapping_at>21600:
                 raise ValueError('reference_data_stale')
-            baseline=(self.baseline.require(base,*(i.market.exchange for i in instruments),persist_unchanged=False)
-                      if candidate is not None else self.baseline.require(base,*(i.market.exchange for i in instruments)))
+            baseline = self._require_pair_baseline(base, instruments, persist_unchanged=candidate is None)
             opening_limits.flat(baseline)
             ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
             if ws_legs:
@@ -3116,8 +3242,7 @@ class Engine:
         limits = self.opening_limits.restricted(values)
         baseline = dec(pair['baseline_at_open'])
         if posting:
-            state = self.baseline.require(pair['base'], *(i.market.exchange for i in instruments),
-                                          persist_unchanged=False)
+            state = self._require_pair_baseline(pair['base'], instruments, persist_unchanged=False)
             limits.flat(state)
         latest = self._ws_pair_books(pair, instruments, limits, hedge_leg=None if posting else reservation['hedge_leg'])
         if latest is not None:
@@ -3126,7 +3251,8 @@ class Engine:
             pair['funding'] = self._release_funding(pair, instruments, limits)
         now = self.clock()
         if posting:
-            effective, _, _ = self._top_pricing(instruments, books, state, values, limits, now)
+            fx_band = self._trading_fx_band(instruments, now)
+            effective, _, _ = self._top_pricing(instruments, books, state, values, limits, now, fx_band=fx_band)
             if effective > baseline:
                 raise ValueError('baseline_changed')
         m = reservation['maker_leg']
@@ -4084,8 +4210,13 @@ class Engine:
             self.alert('close_incomplete')
 
     def _converged_net_positive(self, pair, opens, instruments, books, quantity, now):
-        """自愿 converged 止盈必须满足扣双边开平手续费后 N_close > 0；强制退出不经过此守卫。"""
+        """自愿 converged 止盈必须满足扣双边开平手续费与原生汇差后 N_close > 0；强制退出不经过此守卫。"""
         strict = 'config_at_open' in pair
+        has_non_usdt = any(i.spec.quote not in NATIVE_USD for i in instruments)
+        try:
+            fx_band = self._trading_fx_band(instruments, now)
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            return False
         try:
             close_fees = self.fees_for(instruments, now=now)
         except ValueError:
@@ -4096,23 +4227,27 @@ class Engine:
                 return False
             else:
                 close_fees = ['0', '0']
+        fx_kwargs = {} if fx_band is None else dict(fx_band=fx_band)
         try:
             net = close_net_bps(dict(pair, open_orders=opens), books, close_fees,
-                                quantity, now=now, accrued_funding_usd=dec(0))
+                                quantity, now=now, accrued_funding_usd=dec(0), **fx_kwargs)
             return net > 0
         except ValueError as error:
-            if strict or str(error) in ('close_funding_unsettled', 'close_funding_unknown'):
+            if (strict or has_non_usdt
+                    or str(error) in ('close_funding_unsettled', 'close_funding_unknown',
+                                      'close_funding_conflict', 'fx_unavailable')
+                    or str(error).startswith('external_fx_')):
                 return False
         except (KeyError, TypeError):
-            if strict:
+            if strict or has_non_usdt:
                 return False
         # 兼容仅含简化字段的旧测试夹具，避免误触 exit_pricing_unavailable 告警
         try:
             net = close_net_bps(dict(pair, open_orders=None), books, close_fees,
-                                quantity, now=now, accrued_funding_usd=dec(0))
+                                quantity, now=now, accrued_funding_usd=dec(0), **fx_kwargs)
             return net > 0
         except (ValueError, KeyError, TypeError):
-            return True
+            return False if has_non_usdt else True
 
     def track(self,pair, *, cache_only=None):
         if cache_only is None:

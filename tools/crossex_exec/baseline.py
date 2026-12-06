@@ -8,6 +8,7 @@ from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
 import ctypes
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
+import re
 from statistics import median
 import threading
 import time
@@ -27,6 +28,8 @@ BATCH_URLS = {
     # The current official documentation recommends V3 for new integrations.
     'aster': 'https://fapi.asterdex.com/fapi/v3/ticker/bookTicker',
 }
+V2_EXCHANGES = frozenset(BATCH_URLS) | frozenset(('hyperliquid', 'lighter'))
+V2_QUOTES = frozenset(('USDT', 'USDC'))
 SAMPLE_SECONDS = 30
 WINDOW_SECONDS = 21600
 RETENTION_SECONDS = 86400
@@ -49,6 +52,76 @@ def pair_key(base, a, b):
     if not supported_base(base) or a == b or a not in BATCH_URLS or b not in BATCH_URLS:
         raise ValueError('baseline_identity_invalid')
     return '|'.join((base, *sorted((a, b))))
+
+
+_V2_RAW_RE = re.compile(r'^[A-Za-z0-9._-]{1,40}$')
+
+
+def _valid_v2_raw(raw):
+    return isinstance(raw, str) and bool(_V2_RAW_RE.fullmatch(raw))
+
+
+def pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote):
+    """V2 有向带合约原名与币种的基线键（独立命名空间，防同名异合约/异 DEX 冲突，绝不覆盖 V1）。"""
+    if (not supported_base(base) or buy == sell
+            or buy not in V2_EXCHANGES or sell not in V2_EXCHANGES
+            or not _valid_v2_raw(buy_raw) or not _valid_v2_raw(sell_raw)
+            or buy_quote not in V2_QUOTES or sell_quote not in V2_QUOTES):
+        raise ValueError('baseline_identity_invalid')
+    return f"v2|{base}|{buy}:{buy_raw}:{buy_quote}>{sell}:{sell_raw}:{sell_quote}"
+
+
+def validate_baseline_key(key):
+    if not isinstance(key, str) or not key:
+        raise ValueError('baseline_identity_invalid')
+    parts = key.split('|')
+    if len(parts) == 3 and parts[0] != 'v2':
+        if pair_key(*parts) != key:
+            raise ValueError('baseline_identity_invalid')
+        return key
+    if len(parts) == 3 and parts[0] == 'v2':
+        base, legs = parts[1], parts[2]
+        if legs.count('>') != 1:
+            raise ValueError('baseline_identity_invalid')
+        left, right = legs.split('>', 1)
+        l_parts = left.split(':')
+        r_parts = right.split(':')
+        if len(l_parts) != 3 or len(r_parts) != 3:
+            raise ValueError('baseline_identity_invalid')
+        b_ex, b_raw, b_q = l_parts
+        s_ex, s_raw, s_q = r_parts
+        if pair_key_v2(base, b_ex, s_ex, b_raw, s_raw, b_q, s_q) != key:
+            raise ValueError('baseline_identity_invalid')
+        return key
+    raise ValueError('baseline_identity_invalid')
+
+
+def baseline_key_base(key):
+    parts = key.split('|')
+    if len(parts) == 3 and parts[0] == 'v2':
+        return parts[1]
+    return parts[0]
+
+
+def compute_v2_observation_bps(buy_mid, sell_mid, buy_quote, sell_quote, fx_median=None):
+    """按采样当时 FX 中位价计算 V2 有向基线观测点（绝不回填今日汇价，同币对共享 FX 相消）。"""
+    if buy_quote not in V2_QUOTES or sell_quote not in V2_QUOTES:
+        raise ValueError('unsupported_quote_currency')
+    bm, sm = dec(buy_mid), dec(sell_mid)
+    if bm <= 0 or sm <= 0:
+        raise ValueError('invalid_public_mid')
+    if buy_quote == sell_quote:
+        return (sm / bm - 1) * 10000
+    if fx_median is None:
+        raise ValueError('fx_unavailable')
+    fx = dec(fx_median)
+    if fx <= 0:
+        raise ValueError('external_fx_price')
+    if buy_quote == 'USDC' and sell_quote == 'USDT':
+        return (sm / (bm * fx) - 1) * 10000
+    if buy_quote == 'USDT' and sell_quote == 'USDC':
+        return ((sm * fx) / bm - 1) * 10000
+    raise ValueError('unsupported_quote_currency')
 
 
 def parse_tickers(ex, data, bases, now):
@@ -104,7 +177,16 @@ def cooldown_for(pair):
             or pair.get('net_usd') is None or dec(pair['net_usd']) >= 0):
         return None
     legs = pair['instruments']
-    key = pair_key(pair['base'], *(i['market']['exchange'] for i in legs))
+    exchanges = tuple(i['market']['exchange'] for i in legs)
+    quotes = tuple(i.get('spec', {}).get('quote', 'USDT') for i in legs)
+    if any(ex not in BATCH_URLS for ex in exchanges) or any(q != 'USDT' for q in quotes):
+        key = pair_key_v2(
+            pair['base'], exchanges[0], exchanges[1],
+            legs[0]['market']['raw_symbol'], legs[1]['market']['raw_symbol'],
+            quotes[0], quotes[1],
+        )
+    else:
+        key = pair_key(pair['base'], *exchanges)
     return key, float(dec(pair['closed_at'])+RETENTION_SECONDS)
 
 
@@ -365,7 +447,7 @@ class Baseline:
         self._cache.retain(bases)
         if self._zero_verified:
             base_set = set(bases)
-            self._zero_verified = {k for k in self._zero_verified if k.split('|', 1)[0] in base_set}
+            self._zero_verified = {k for k in self._zero_verified if baseline_key_base(k) in base_set}
         clean = {}
         clean_dec = {}
         for ex in BATCH_URLS:
@@ -606,10 +688,14 @@ class Baseline:
     def latest(self, base):
         return self.store.latest_baseline(base)
 
-    def short_window_assessment(self, base, buy, sell, gross_top_bps, now=None, *, baseline_6h_bps):
+    def short_window_assessment(self, base, buy, sell, gross_top_bps, now=None, *, baseline_6h_bps, key=None):
         """读取最近十分钟的有向样本，判断当前价差是否已持续存在。"""
         now = self.clock() if now is None else now
-        key = pair_key(base, buy, sell)
+        is_v2 = key is not None
+        if is_v2:
+            validate_baseline_key(key)
+        else:
+            key = pair_key(base, buy, sell)
         since = now - 600
         if hasattr(self.store, 'baseline_window'):
             entry = self._cache.get(key)
@@ -641,7 +727,7 @@ class Baseline:
             return dict(active=False, effective_baseline_bps=str(b6), b10m_bps=None,
                         persistent=False, sample_count=len(rows))
         values = [dec(v) for _, v in rows]
-        if buy > sell:
+        if not is_v2 and buy > sell:
             values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
         b10m = median(values)
         b0 = max(dec(0), b6)
@@ -694,6 +780,66 @@ class Baseline:
         if self.store.meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
         state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged)
+        if not state['ready']:
+            raise ValueError('baseline_warming')
+        if state['blocked']:
+            raise ValueError('structural_spread')
+        return state
+
+    def record_v2(self, observations, now=None, *, active=lambda: True):
+        """记录带采样时点 FX 折算的 V2 有向观测样本。
+
+        observations 元素为: (base, buy, sell, buy_raw, sell_raw, buy_q, sell_q, buy_mid, sell_mid, fx_median)。
+        """
+        now = self.clock() if now is None else now
+        bucket = int(now // SAMPLE_SECONDS)
+        rows = []
+        keys = set()
+        for base, buy, sell, buy_raw, sell_raw, bq, sq, b_mid, s_mid, fx_med in observations:
+            key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, bq, sq)
+            bps = compute_v2_observation_bps(b_mid, s_mid, bq, sq, fx_median=fx_med)
+            rows.append((key, bucket, now, str(bps)))
+            keys.add(key)
+        if not rows:
+            return 0
+        with self._record_lock, self.inflight_round(now):
+            if not self.store.add_baseline_samples(rows, now, active=active):
+                return 0
+            for key in keys:
+                self._calculate_and_save_v2(key, now, active=active)
+        return len(rows)
+
+    def _calculate_and_save_v2(self, key, now, *, active=lambda: True, persist_unchanged=True):
+        for _ in range(3):
+            result = self._calculate(key, now, reverse=False, active=active, evict=True)
+            if result is None:
+                return None
+            stats, revision, _ = result
+            with active_transaction(self.store, active, revision is not None) as accepted:
+                if not accepted:
+                    return None
+                if revision is not None and self.store.baseline_revision(key) != revision:
+                    continue
+                previous = self.store.baseline_state(key)
+                state = self._state(key, stats, previous, now)
+                if persist_unchanged or state != previous:
+                    self.store.save_baseline_state(state)
+            return state
+        raise ValueError('baseline_changed')
+
+    def status_v2(self, base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote,
+                  now=None, *, active=lambda: True, persist_unchanged=True):
+        now = self.clock() if now is None else now
+        key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
+        return self._calculate_and_save_v2(key, now, active=active, persist_unchanged=persist_unchanged)
+
+    def require_v2(self, base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote, *, persist_unchanged=True):
+        now = self.clock()
+        key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
+        if self.store.meta('pair_cooldowns', {}).get(key, 0) > now:
+            raise ValueError('pair_cooldown')
+        state = self.status_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote,
+                               now, persist_unchanged=persist_unchanged)
         if not state['ready']:
             raise ValueError('baseline_warming')
         if state['blocked']:
