@@ -1,6 +1,13 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  OptionsAlertEventRecord,
+  OptionsAlertRuleRecord,
+  OptionsMonitorSettings,
+  OptionsMonitorStatusResponse,
+  OptionsPositionRecord
+} from "../api/optionsMonitor";
 import type { PutContract } from "../api/optionsPut";
 import {
   getOptionsRadarDepth,
@@ -27,6 +34,7 @@ import {
 } from "../api/optionsRadar";
 import { AppShell } from "../components/AppShell";
 import { ArbitrageTab } from "../components/optionsRadar/ArbitrageTab";
+import { MonitorTab } from "../components/optionsRadar/MonitorTab";
 import { OptionsPutPage } from "./OptionsPutPage";
 
 const storageKey = "taoli1:options-put-filters.v1";
@@ -2354,5 +2362,1105 @@ describe("期权雷达工作台", () => {
     );
     expect(crossArbCalls).toHaveLength(1);
     expect(pendingCross[0].signal?.aborted).toBe(false);
+  });
+});
+
+function makeMonitorSettings(overrides: Partial<OptionsMonitorSettings> = {}): OptionsMonitorSettings {
+  return {
+    enabled: true,
+    poll_interval_seconds: 60,
+    default_cooldown_minutes: 60,
+    quiet_hours_enabled: false,
+    quiet_start_hour_utc8: 0,
+    quiet_end_hour_utc8: 8,
+    quiet_allow_critical: true,
+    max_notifications_per_cycle: 5,
+    retention_days: 30,
+    record_mobile: true,
+    ...overrides
+  };
+}
+
+function makeMonitorStatus(overrides: Partial<OptionsMonitorStatusResponse> = {}): OptionsMonitorStatusResponse {
+  return {
+    env_monitor_enabled: true,
+    env_notify_enabled: false,
+    feishu_live_send_enabled: false,
+    feishu_webhook_configured: false,
+    effective_mode: "shadow",
+    running: true,
+    in_quiet_hours: false,
+    settings: makeMonitorSettings(),
+    rules_total: 1,
+    rules_enabled: 1,
+    positions_open: 2,
+    positions_total: 2,
+    delivery_unknown_count: 2,
+    last_sent_at_ms: asOf - 600_000,
+    last_cycle_started_at_ms: asOf - 60_000,
+    last_cycle_finished_at_ms: asOf - 55_000,
+    last_cycle_ok: true,
+    last_cycle_error: null,
+    test_notify_cooldown_remaining_seconds: 0,
+    ...overrides
+  };
+}
+
+function makeSampleRule(overrides: Partial<OptionsAlertRuleRecord> = {}): OptionsAlertRuleRecord {
+  return {
+    id: "rule-sell-put-1",
+    name: "BTC 卖 Put 高年化提醒",
+    rule_type: "sell_put",
+    enabled: true,
+    exchange: "binance",
+    underlying: "BTC",
+    params: {
+      target_buy_price: "52000",
+      min_net_apr_pct: "18",
+      min_dte_days: 5,
+      max_dte_days: 30,
+      min_abs_delta: 0.15,
+      max_abs_delta: 0.35,
+      max_spread_pct: "6",
+      otm_only: true,
+      capital_usdt: "50000"
+    },
+    cooldown_minutes: 60,
+    confirm_hits: 2,
+    revision: 3,
+    created_at_ms: asOf - 86_400_000,
+    updated_at_ms: asOf - 3_600_000,
+    ...overrides
+  };
+}
+
+function makeSamplePositions(): OptionsPositionRecord[] {
+  return [
+    {
+      id: "pos-okx-1",
+      status: "open",
+      exchange: "okx",
+      underlying: "BTC",
+      symbol: okxPutSymbol,
+      side: "PUT",
+      position_side: "short",
+      strike: "50000",
+      expiry_ms: expiryMs,
+      unit: "0.01",
+      settlement_type: "inverse",
+      contract_verified: true,
+      quantity_contracts: "100",
+      entry_price_usd: "350",
+      entry_native_price: "0.0058",
+      entry_fee_amount: "0.0003",
+      entry_fee_currency: "BTC",
+      opened_at_ms: asOf - 86_400_000,
+      notes: "OKX 币本位卖 Put",
+      alerts_enabled: true,
+      alerts_config_corrupted: false,
+      cooldown_minutes: 120,
+      remind_dte_hours: [24, 4],
+      dte_notified_hours: [],
+      take_profit_pct: "50",
+      stop_loss_pct: "100",
+      itm_alert_buffer_pct: "3",
+      max_abs_delta_alert: 0.45,
+      closed_at_ms: null,
+      close_price: null,
+      close_price_currency: null,
+      close_fee_amount: null,
+      close_fee_known: false,
+      revision: 2,
+      created_at_ms: asOf - 86_400_000,
+      updated_at_ms: asOf - 1000,
+      valuation: {
+        quote_available: true,
+        valuation_basis: "top_of_book_ask",
+        pnl_basis_currency: "BTC",
+        close_price_usd: "240",
+        close_native_price: "0.004",
+        index_price_usd: "60000",
+        unrealized_pnl_usd: "108",
+        unrealized_pnl_native: "0.0015",
+        pnl_pct: 25.86,
+        dte_hours: 288,
+        distance_to_strike_pct: 16.67,
+        itm_status: "otm",
+        abs_delta: 0.22,
+        quote_as_of_ms: asOf,
+        stale: false,
+        warnings: ["一档卖量 20 张小于持仓 100 张"]
+      }
+    },
+    {
+      id: "pos-okx-unverified",
+      status: "open",
+      exchange: "okx",
+      underlying: "BTC",
+      symbol: "BTC-USD-261218-65000-P",
+      side: "PUT",
+      position_side: "short",
+      strike: "65000",
+      expiry_ms: expiryMs,
+      unit: "0.01",
+      settlement_type: "inverse",
+      contract_verified: false,
+      quantity_contracts: "50",
+      entry_price_usd: "600",
+      entry_native_price: null,
+      entry_fee_amount: "0",
+      entry_fee_currency: "USDT",
+      opened_at_ms: asOf - 86_400_000,
+      notes: "历史手工补录",
+      alerts_enabled: true,
+      alerts_config_corrupted: false,
+      cooldown_minutes: 120,
+      remind_dte_hours: [24, 4],
+      dte_notified_hours: [],
+      take_profit_pct: null,
+      stop_loss_pct: null,
+      itm_alert_buffer_pct: null,
+      max_abs_delta_alert: null,
+      closed_at_ms: null,
+      close_price: null,
+      close_price_currency: null,
+      close_fee_amount: null,
+      close_fee_known: false,
+      revision: 1,
+      created_at_ms: asOf - 86_400_000,
+      updated_at_ms: asOf - 1000,
+      valuation: {
+        quote_available: false,
+        valuation_basis: "unavailable",
+        pnl_basis_currency: "unknown",
+        close_price_usd: null,
+        close_native_price: null,
+        index_price_usd: "60000",
+        unrealized_pnl_usd: null,
+        unrealized_pnl_native: null,
+        pnl_pct: null,
+        dte_hours: 12,
+        distance_to_strike_pct: -8.33,
+        itm_status: "itm",
+        abs_delta: null,
+        quote_as_of_ms: asOf,
+        stale: false,
+        warnings: ["缺少原币成本且合约未核验"]
+      }
+    }
+  ];
+}
+
+function makeSampleEvents(): OptionsAlertEventRecord[] {
+  return [
+    {
+      id: 101,
+      event_key: "rule:rule-sell-put-1:2026-12-06",
+      source_type: "rule",
+      source_id: "rule-sell-put-1",
+      trigger_kind: "sell_put_opportunity",
+      severity: "warn",
+      exchange: "binance",
+      underlying: "BTC",
+      symbol: putSymbol,
+      title: "卖 Put 净年化达标提醒",
+      message_text: "标的 BTC 合约 BTC-261218-50000-P 净年化 18.5%（已脱敏正文）",
+      payload_json: "{}",
+      delivery_status: "delivery_unknown",
+      delivery_error: "feishu_timeout",
+      created_at_ms: asOf - 120_000,
+      delivered_at_ms: null
+    }
+  ];
+}
+
+describe("期权雷达第 6 Tab「监控与持仓」", () => {
+  interface MonitorMockState {
+    monitorCalls: { method: string; pathname: string; searchParams: URLSearchParams; body?: unknown; signal?: AbortSignal }[];
+    status: OptionsMonitorStatusResponse;
+    rules: OptionsAlertRuleRecord[];
+    positions: OptionsPositionRecord[];
+    events: OptionsAlertEventRecord[];
+    ruleUpdateStatus?: number;
+    positionUpdateStatus?: number;
+    positionCloseStatus?: number;
+    testNotifyStatus?: number;
+    testNotifyDetail?: string;
+    testNotifyRetryAfter?: string;
+    deferStatus?: boolean;
+    resolveStatus?: (res: Response) => void;
+    deferPositions?: boolean;
+    pendingPositions: { url: URL; signal?: AbortSignal; resolve: (res: Response) => void }[];
+  }
+
+  function installMonitorMock(overrides: Partial<MonitorMockState> = {}): MonitorMockState {
+    const state: MonitorMockState = {
+      monitorCalls: [],
+      status: makeMonitorStatus(),
+      rules: [makeSampleRule()],
+      positions: makeSamplePositions(),
+      events: makeSampleEvents(),
+      pendingPositions: [],
+      ...overrides
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Response.json(regimeResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Response.json(sellPutResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/buy") {
+        buyCalls.push(url);
+        return Response.json(buyResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/depth") {
+        depthCalls.push(url);
+        return Response.json(depthResponse(url.searchParams));
+      }
+      if (url.pathname.startsWith("/api/options/radar/monitor/")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        state.monitorCalls.push({
+          method,
+          pathname: url.pathname,
+          searchParams: url.searchParams,
+          body,
+          signal: init?.signal ?? undefined
+        });
+        const sub = url.pathname.replace("/api/options/radar/monitor", "");
+        if (sub === "/status" && method === "GET") {
+          if (state.deferStatus) {
+            return new Promise<Response>((resolve) => {
+              state.resolveStatus = resolve;
+            });
+          }
+          return Response.json(state.status);
+        }
+        if (sub === "/settings" && method === "PUT") {
+          state.status = {
+            ...state.status,
+            settings: body as OptionsMonitorSettings
+          };
+          return Response.json(state.status.settings);
+        }
+        if (sub === "/settings" && method === "PATCH") {
+          state.status = {
+            ...state.status,
+            settings: {
+              ...state.status.settings,
+              ...(body as Partial<OptionsMonitorSettings>)
+            }
+          };
+          return Response.json(state.status.settings);
+        }
+        if (sub === "/rules" && method === "GET") {
+          return Response.json(state.rules);
+        }
+        if (sub === "/rules" && method === "POST") {
+          const created: OptionsAlertRuleRecord = {
+            id: `rule-created-${state.rules.length + 1}`,
+            ...(body as Omit<OptionsAlertRuleRecord, "id" | "revision" | "created_at_ms" | "updated_at_ms">),
+            revision: 1,
+            created_at_ms: asOf,
+            updated_at_ms: asOf
+          };
+          state.rules = [...state.rules, created];
+          state.status = { ...state.status, rules_total: state.rules.length, rules_enabled: state.rules.filter((r) => r.enabled).length };
+          return Response.json(created);
+        }
+        if (sub.startsWith("/rules/") && method === "PUT") {
+          if (state.ruleUpdateStatus === 409) {
+            return Response.json({ detail: "规则版本已过期" }, { status: 409 });
+          }
+          const id = decodeURIComponent(sub.slice("/rules/".length));
+          const existing = state.rules.find((r) => r.id === id) ?? state.rules[0];
+          const updated: OptionsAlertRuleRecord = {
+            ...existing,
+            ...(body as Partial<OptionsAlertRuleRecord>),
+            revision: existing.revision + 1,
+            updated_at_ms: asOf
+          };
+          state.rules = state.rules.map((r) => (r.id === id ? updated : r));
+          return Response.json(updated);
+        }
+        if (sub.startsWith("/rules/") && method === "DELETE") {
+          const id = decodeURIComponent(sub.slice("/rules/".length));
+          state.rules = state.rules.filter((r) => r.id !== id);
+          return Response.json({ deleted: true, id });
+        }
+        if (sub === "/positions" && method === "GET") {
+          if (state.deferPositions) {
+            return new Promise<Response>((resolve) => {
+              state.pendingPositions.push({ url, signal: init?.signal ?? undefined, resolve });
+            });
+          }
+          const statusFilter = url.searchParams.get("status");
+          const filtered = statusFilter ? state.positions.filter((p) => p.status === statusFilter) : state.positions;
+          return Response.json(filtered);
+        }
+        if (sub === "/positions" && method === "POST") {
+          const payload = body as Record<string, unknown>;
+          const created: OptionsPositionRecord = {
+            id: `pos-created-${state.positions.length + 1}`,
+            status: "open",
+            exchange: payload.exchange as "binance" | "okx",
+            underlying: payload.underlying as "BTC" | "ETH",
+            symbol: String(payload.symbol),
+            side: payload.side as "PUT" | "CALL",
+            position_side: payload.position_side as "short" | "long",
+            strike: String(payload.strike),
+            expiry_ms: Number(payload.expiry_ms),
+            unit: String(payload.unit),
+            settlement_type: payload.settlement_type as "linear" | "inverse",
+            contract_verified: true,
+            quantity_contracts: String(payload.quantity_contracts),
+            entry_price_usd: String(payload.entry_price_usd),
+            entry_native_price: payload.entry_native_price != null ? String(payload.entry_native_price) : null,
+            entry_fee_amount: String(payload.entry_fee_amount ?? "0"),
+            entry_fee_currency: (payload.entry_fee_currency as "USDT" | "BTC" | "ETH") ?? "USDT",
+            opened_at_ms: asOf,
+            notes: String(payload.notes ?? ""),
+            alerts_enabled: payload.alerts_enabled !== false,
+            alerts_config_corrupted: false,
+            cooldown_minutes: Number(payload.cooldown_minutes ?? 120),
+            remind_dte_hours: (payload.remind_dte_hours as number[]) ?? [24, 4],
+            dte_notified_hours: [],
+            take_profit_pct: payload.take_profit_pct != null ? String(payload.take_profit_pct) : null,
+            stop_loss_pct: payload.stop_loss_pct != null ? String(payload.stop_loss_pct) : null,
+            itm_alert_buffer_pct: payload.itm_alert_buffer_pct != null ? String(payload.itm_alert_buffer_pct) : null,
+            max_abs_delta_alert: (payload.max_abs_delta_alert as number | null) ?? null,
+            closed_at_ms: null,
+            close_price: null,
+            close_price_currency: null,
+            close_fee_amount: null,
+            close_fee_known: false,
+            revision: 1,
+            created_at_ms: asOf,
+            updated_at_ms: asOf,
+            valuation: null
+          };
+          state.positions = [created, ...state.positions];
+          return Response.json(created);
+        }
+        if (sub.startsWith("/positions/") && !sub.endsWith("/close") && method === "PUT") {
+          if (state.positionUpdateStatus === 409) {
+            return Response.json({ detail: "持仓修订号冲突" }, { status: 409 });
+          }
+          const id = decodeURIComponent(sub.slice("/positions/".length));
+          const existing = state.positions.find((p) => p.id === id) ?? state.positions[0];
+          const patch = body as Record<string, unknown>;
+          const updated: OptionsPositionRecord = {
+            ...existing,
+            quantity_contracts: patch.quantity_contracts != null ? String(patch.quantity_contracts) : existing.quantity_contracts,
+            entry_price_usd: patch.entry_price_usd != null ? String(patch.entry_price_usd) : existing.entry_price_usd,
+            entry_native_price: "entry_native_price" in patch
+              ? (patch.entry_native_price != null ? String(patch.entry_native_price) : null)
+              : existing.entry_native_price,
+            entry_fee_amount: patch.entry_fee_amount != null ? String(patch.entry_fee_amount) : existing.entry_fee_amount,
+            entry_fee_currency: (patch.entry_fee_currency as "USDT" | "BTC" | "ETH") ?? existing.entry_fee_currency,
+            notes: patch.notes != null ? String(patch.notes) : existing.notes,
+            alerts_enabled: typeof patch.alerts_enabled === "boolean" ? patch.alerts_enabled : existing.alerts_enabled,
+            take_profit_pct: "take_profit_pct" in patch
+              ? (patch.take_profit_pct != null ? String(patch.take_profit_pct) : null)
+              : existing.take_profit_pct,
+            stop_loss_pct: "stop_loss_pct" in patch
+              ? (patch.stop_loss_pct != null ? String(patch.stop_loss_pct) : null)
+              : existing.stop_loss_pct,
+            revision: existing.revision + 1,
+            updated_at_ms: asOf
+          };
+          state.positions = state.positions.map((p) => (p.id === id ? updated : p));
+          return Response.json(updated);
+        }
+        if (sub.endsWith("/close") && method === "POST") {
+          if (state.positionCloseStatus === 409) {
+            return Response.json({ detail: "持仓修订号冲突" }, { status: 409 });
+          }
+          const id = decodeURIComponent(sub.slice("/positions/".length, -"/close".length));
+          const existing = state.positions.find((p) => p.id === id) ?? state.positions[0];
+          const closeBody = body as Record<string, unknown>;
+          const closed: OptionsPositionRecord = {
+            ...existing,
+            status: "closed",
+            close_price: String(closeBody.close_price),
+            close_price_currency: closeBody.close_price_currency as "USDT" | "BTC" | "ETH",
+            close_fee_known: Boolean(closeBody.close_fee_known),
+            close_fee_amount: closeBody.close_fee_amount != null ? String(closeBody.close_fee_amount) : null,
+            closed_at_ms: asOf,
+            revision: existing.revision + 1
+          };
+          state.positions = state.positions.map((p) => (p.id === id ? closed : p));
+          return Response.json(closed);
+        }
+        if (sub === "/events" && method === "GET") {
+          return Response.json(state.events);
+        }
+        if (sub === "/test-notify" && method === "POST") {
+          if (state.testNotifyStatus === 429) {
+            const headers: HeadersInit = state.testNotifyRetryAfter
+              ? { "Retry-After": state.testNotifyRetryAfter }
+              : {};
+            return Response.json(
+              { detail: state.testNotifyDetail ?? "测试推送冷却中，请 45 秒后再试" },
+              { status: 429, headers }
+            );
+          }
+          return Response.json({
+            ok: true,
+            delivery_status: "sent",
+            event_id: 202,
+            message: "已向飞书发送测试推送",
+            cooldown_remaining_seconds: 60
+          });
+        }
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    return state;
+  }
+
+  it("首屏未切第 6 Tab 零 /monitor/* 请求；默认进入规则子视图不请求持仓估值，切到持仓子视图才按需请求", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock();
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+    expect(state.monitorCalls).toHaveLength(0);
+
+    await user.click(screen.getByRole("tab", { name: "监控与持仓" }));
+
+    expect(await screen.findByText("纯影子观察（落库不发飞书）")).toBeTruthy();
+    expect(await screen.findByText("存在 2 条投递结果未知记录，系统不盲重发")).toBeTruthy();
+    expect(await screen.findByText("BTC 卖 Put 高年化提醒")).toBeTruthy();
+
+    // 规则子视图仅请求 status 和 rules，绝不预加载 /positions?with_valuation=true，计数直接来自 /status
+    expect(state.monitorCalls.some((c) => c.pathname === "/api/options/radar/monitor/status")).toBe(true);
+    expect(state.monitorCalls.some((c) => c.pathname === "/api/options/radar/monitor/rules")).toBe(true);
+    expect(state.monitorCalls.some((c) => c.pathname === "/api/options/radar/monitor/positions")).toBe(false);
+    expect(screen.getByText("买卖持仓台账 (2)")).toBeTruthy();
+
+    // 切换到持仓子视图后才按需请求 /positions?status=open&with_valuation=true
+    await user.click(screen.getByText("买卖持仓台账 (2)"));
+    await waitFor(() => {
+      expect(
+        state.monitorCalls.some(
+          (c) =>
+            c.pathname === "/api/options/radar/monitor/positions"
+            && c.searchParams.get("status") === "open"
+            && c.searchParams.get("with_valuation") === "true"
+        )
+      ).toBe(true);
+    });
+
+    // 点击未知投递告警横幅中的快捷跳转，切到事件视图并筛选 delivery_unknown
+    await user.click(screen.getByRole("button", { name: "查看未知记录" }));
+    expect(await screen.findByText("卖 Put 净年化达标提醒")).toBeTruthy();
+    expect(screen.getByText("feishu_timeout")).toBeTruthy();
+    expect(
+      state.monitorCalls.some(
+        (c) =>
+          c.pathname === "/api/options/radar/monitor/events"
+          && c.searchParams.get("delivery_status") === "delivery_unknown"
+      )
+    ).toBe(true);
+
+    // 展开事件查看脱敏正文
+    const expandBtn = document.querySelector(".ant-table-row-expand-icon") as HTMLElement | null;
+    expect(expandBtn).toBeTruthy();
+    await user.click(expandBtn!);
+    expect(await screen.findByText(/已脱敏正文/)).toBeTruthy();
+  });
+
+  it("创建规则支持 6 类策略联动与双所锁定，编辑携带 expected_revision 并提示 409 冲突", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock({ ruleUpdateStatus: 409 });
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+    await user.click(screen.getByRole("tab", { name: "监控与持仓" }));
+    await screen.findByText("BTC 卖 Put 高年化提醒");
+
+    // 打开新建监控规则弹窗
+    await user.click(screen.getByRole("button", { name: "新建监控规则" }));
+    const createDialog = await screen.findByRole("dialog", { name: "新建监控规则" });
+
+    // 切到 regime_shift：自动锁定双所 (both) 并渲染目标档位
+    fireEvent.mouseDown(within(createDialog).getByLabelText("策略类型"));
+    await user.click(await screen.findByText("市场体制 / IVR", { selector: ".ant-select-item-option-content" }));
+    expect(within(createDialog).getByText("该策略类型固定覆盖双所（both）")).toBeTruthy();
+    expect(within(createDialog).getByText("目标波动率档位")).toBeTruthy();
+
+    // 切到 arb_cross：保持锁定双所 (both) 并渲染锁汇净边际
+    fireEvent.mouseDown(within(createDialog).getByLabelText("策略类型"));
+    await user.click(await screen.findByText("跨所套利", { selector: ".ant-select-item-option-content" }));
+    expect(within(createDialog).getByText("最低锁汇净边际（USD）")).toBeTruthy();
+
+    // 切到 arb_parity：恢复单所并渲染最低基差净年化
+    fireEvent.mouseDown(within(createDialog).getByLabelText("策略类型"));
+    await user.click(await screen.findByText("平价基差", { selector: ".ant-select-item-option-content" }));
+    expect(within(createDialog).getByText("最低基差净年化（%，可空）")).toBeTruthy();
+
+    // 切到 arb_calendar：恢复单所并渲染最小近远月间隔
+    fireEvent.mouseDown(within(createDialog).getByLabelText("策略类型"));
+    await user.click(await screen.findByText("日历倒挂", { selector: ".ant-select-item-option-content" }));
+    expect(within(createDialog).getByText("最小近远月间隔（天）")).toBeTruthy();
+
+    fireEvent.change(within(createDialog).getByLabelText("规则名称"), { target: { value: "BTC 日历倒挂机会" } });
+    await user.click(within(createDialog).getByRole("button", { name: "创建规则" }));
+
+    await waitFor(() => {
+      const post = state.monitorCalls.find((c) => c.method === "POST" && c.pathname === "/api/options/radar/monitor/rules");
+      expect(post).toBeTruthy();
+      expect(post?.body).toMatchObject({
+        name: "BTC 日历倒挂机会",
+        rule_type: "arb_calendar",
+        exchange: "binance",
+        underlying: "BTC"
+      });
+    });
+
+    // 编辑已有规则触发 409 冲突：等待刷新并同步最新修订号提示
+    const editButtons = screen.getAllByRole("button", { name: /编\s*辑/ });
+    await user.click(editButtons[0]);
+    const editDialog = await screen.findByRole("dialog", { name: "编辑监控规则" });
+    await user.click(within(editDialog).getByRole("button", { name: "保存规则" }));
+    expect(await within(editDialog).findByText(/规则版本冲突（HTTP 409）/)).toBeTruthy();
+    const put = state.monitorCalls.find((c) => c.method === "PUT" && c.pathname.startsWith("/api/options/radar/monitor/rules/"));
+    expect(put?.body).toMatchObject({ expected_revision: 3 });
+  }, 15_000);
+
+  it("支持前 5 Tab 一键带入登记持仓（Binance 彻底省略 entry_native_price）、展示中性虚值与动态币种平仓", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock();
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    // 1. 在卖 Put 列表点击「登记持仓」自动切到第 6 Tab、同步 URL 并预填结构化表单
+    const listRegion = within(screen.getByRole("region", { name: "优选合约" }));
+    await user.click(listRegion.getByRole("button", { name: "登记持仓" }));
+    expect(new URLSearchParams(window.location.search).get("tab")).toBe("monitor");
+
+    const createDialog = await screen.findByRole("dialog", { name: "登记期权持仓" });
+    expect((within(createDialog).getByLabelText("合约代码") as HTMLInputElement).value).toBe(putSymbol);
+    expect((within(createDialog).getByLabelText("行权价（USD）") as HTMLInputElement).value).toBe("50000");
+
+    await user.click(within(createDialog).getByRole("button", { name: "确认登记" }));
+    await waitFor(() => {
+      const post = state.monitorCalls.find((c) => c.method === "POST" && c.pathname === "/api/options/radar/monitor/positions");
+      expect(post).toBeTruthy();
+      expect(post?.body).toMatchObject({
+        exchange: "binance",
+        underlying: "BTC",
+        symbol: putSymbol,
+        side: "PUT",
+        position_side: "short",
+        settlement_type: "linear",
+        entry_fee_currency: "USDT"
+      });
+      // Binance linear 持仓严禁序列化 entry_native_price 键（连 null 都不能有）
+      expect(Object.prototype.hasOwnProperty.call(post?.body, "entry_native_price")).toBe(false);
+    });
+
+    // 2. 校验 OKX 反向原币真源、缺原币提示、一档价深度未知、未核验合约、中性虚值与实值徽章
+    const posRegion = within(screen.getByRole("region", { name: "买卖持仓台账" }));
+    expect(await posRegion.findByText(/原币真源 · 占入场权利金/)).toBeTruthy();
+    expect(posRegion.getByText(/≈ \+108 USD（按当前指数折算）/)).toBeTruthy();
+    expect(posRegion.getByText("一档买/卖价估算，深度未知")).toBeTruthy();
+    expect(posRegion.getByText("虚值（OTM）")).toBeTruthy();
+    expect(posRegion.queryByText("安全 OTM")).toBeNull();
+    expect(posRegion.getByText(/距行权 \+16.67%/)).toBeTruthy();
+    expect(posRegion.getByText("原币成本未知")).toBeTruthy();
+    expect(posRegion.getByText("未核验合约 · 仅到期提醒")).toBeTruthy();
+    expect(posRegion.getByText("已穿破实值")).toBeTruthy();
+
+    // 3. 整笔平仓弹窗（标签含动态币种 BTC）
+    const okxRow = posRegion.getByText(okxPutSymbol).closest("tr")!;
+    await user.click(within(okxRow).getByRole("button", { name: "整笔平仓" }));
+    const closeDialog = await screen.findByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" });
+    expect((within(closeDialog).getByLabelText("平仓成交价（BTC，支持 0 归零作废）") as HTMLInputElement).value).toBe("0.004");
+
+    await user.click(within(closeDialog).getByLabelText("已知平仓手续费"));
+    const feeInput = await within(closeDialog).findByLabelText("平仓手续费金额（BTC）");
+    fireEvent.change(feeInput, { target: { value: "0.0002" } });
+    await user.click(within(closeDialog).getByRole("button", { name: "确认整笔平仓" }));
+
+    await waitFor(() => {
+      const closeCall = state.monitorCalls.find((c) => c.method === "POST" && c.pathname === "/api/options/radar/monitor/positions/pos-okx-1/close");
+      expect(closeCall).toBeTruthy();
+      expect(closeCall?.body).toMatchObject({
+        expected_revision: 2,
+        close_price: "0.004",
+        close_price_currency: "BTC",
+        close_fee_known: true,
+        close_fee_amount: "0.0002"
+      });
+    });
+  }, 15_000);
+
+  it("DecimalStr 0.00000001 编辑只改备注零改动透传不变成 1e-8，且卖方止盈/止损双标占入场权利金并保留 0.1% 精度", async () => {
+    const user = userEvent.setup();
+    const tinyPos = {
+      ...makeSamplePositions()[0],
+      id: "pos-okx-tiny",
+      entry_native_price: "0.00000001",
+      entry_fee_amount: "0.00000001",
+      take_profit_pct: "0.1",
+      stop_loss_pct: "0.1",
+      notes: "旧备注"
+    };
+    const state = installMonitorMock({ positions: [tinyPos] });
+
+    window.history.replaceState(null, "", "/?page=options-put&tab=monitor");
+    render(<OptionsPutPage />);
+    await screen.findByText("纯影子观察（落库不发飞书）");
+
+    await user.click(screen.getByText(/买卖持仓台账/));
+    const posRegion = within(await screen.findByRole("region", { name: "买卖持仓台账" }));
+    expect(await posRegion.findByText(/止盈 0.1%（占入场权利金） · 止损 0.1%（占入场权利金）/)).toBeTruthy();
+
+    await user.click(posRegion.getByRole("button", { name: "编辑阈值" }));
+    const editDialog = await screen.findByRole("dialog", { name: /编辑持仓与提醒/ });
+    expect((within(editDialog).getByLabelText("OKX 原币入场价（BTC，盈亏率真源）") as HTMLInputElement).value).toBe("0.00000001");
+    expect(within(editDialog).getByLabelText("止损提醒（%，占入场权利金）")).toBeTruthy();
+
+    // 仅修改备注并保存：所有 DecimalStr 字段必须保持原始普通十进制字符串，绝不变 "1e-8"
+    fireEvent.change(within(editDialog).getByLabelText("备注"), { target: { value: "只改备注不碰精度" } });
+    await user.click(within(editDialog).getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() => {
+      const put = state.monitorCalls.find(
+        (c) => c.method === "PUT" && c.pathname === "/api/options/radar/monitor/positions/pos-okx-tiny"
+      );
+      expect(put).toBeTruthy();
+      expect(put?.body).toMatchObject({
+        entry_native_price: "0.00000001",
+        entry_fee_amount: "0.00000001",
+        take_profit_pct: "0.1",
+        stop_loss_pct: "0.1",
+        notes: "只改备注不碰精度"
+      });
+    });
+  });
+
+  it("无估值或陈旧估值平仓价默认留空并支持显式归零；OKX 平仓切币种清空旧价格与手续费并动态更新标签", async () => {
+    const user = userEvent.setup();
+    const basePositions = makeSamplePositions();
+    const stalePos: OptionsPositionRecord = {
+      ...basePositions[0],
+      id: "pos-okx-stale",
+      symbol: "BTC-USD-261218-48000-P",
+      valuation: {
+        ...basePositions[0].valuation!,
+        quote_available: true,
+        stale: true,
+        close_native_price: "0.0035"
+      }
+    };
+    const state = installMonitorMock({
+      positions: [basePositions[0], basePositions[1], stalePos]
+    });
+
+    window.history.replaceState(null, "", "/?page=options-put&tab=monitor");
+    render(<OptionsPutPage />);
+    await screen.findByText("纯影子观察（落库不发飞书）");
+    await user.click(screen.getByText(/买卖持仓台账/));
+    const posRegion = within(await screen.findByRole("region", { name: "买卖持仓台账" }));
+    await posRegion.findByText(okxPutSymbol);
+
+    // 1. 无估值持仓：平仓价默认留空，点「填入 0（归零作废）」才填 "0"
+    const noQuoteRow = posRegion.getByText("BTC-USD-261218-65000-P").closest("tr")!;
+    await user.click(within(noQuoteRow).getByRole("button", { name: "整笔平仓" }));
+    let closeDialog = await screen.findByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" });
+    const noQuotePriceInput = within(closeDialog).getByLabelText("平仓成交价（BTC，支持 0 归零作废）") as HTMLInputElement;
+    expect(noQuotePriceInput.value).toBe("");
+
+    // 直接确认会被表单校验拦截，不发平仓请求
+    await user.click(within(closeDialog).getByRole("button", { name: "确认整笔平仓" }));
+    await waitFor(() => expect(within(closeDialog).getByText(/请填写平仓成交价/)).toBeTruthy());
+    expect(state.monitorCalls.some((c) => c.pathname.endsWith("/close"))).toBe(false);
+
+    // 点击显式归零按钮填入 "0"
+    await user.click(within(closeDialog).getByRole("button", { name: "填入 0（归零作废）" }));
+    expect(noQuotePriceInput.value).toBe("0");
+    await user.click(within(closeDialog).getByRole("button", { name: /取\s*消/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" })).toBeNull());
+
+    // 2. 陈旧估值持仓：展示陈旧警告与快照时间，默认留空且禁用「重用快照参考价」
+    const staleRow = posRegion.getByText("BTC-USD-261218-48000-P").closest("tr")!;
+    await user.click(within(staleRow).getByRole("button", { name: "整笔平仓" }));
+    closeDialog = await screen.findByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" });
+    expect(within(closeDialog).getByText(/当前估值行情已陈旧/)).toBeTruthy();
+    expect((within(closeDialog).getByLabelText("平仓成交价（BTC，支持 0 归零作废）") as HTMLInputElement).value).toBe("");
+    const reuseStaleBtn = within(closeDialog).getByRole("button", { name: "重用快照参考价" }) as HTMLButtonElement;
+    expect(reuseStaleBtn.disabled).toBe(true);
+    await user.click(within(closeDialog).getByRole("button", { name: /取\s*消/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" })).toBeNull());
+
+    // 3. 有效估值 OKX 持仓：切币种 BTC -> USDT 清空价格和手续费并更新标签；重用快照切回 BTC 同样清空旧 USDT 手续费
+    const freshRow = posRegion.getByText(okxPutSymbol).closest("tr")!;
+    await user.click(within(freshRow).getByRole("button", { name: "整笔平仓" }));
+    closeDialog = await screen.findByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" });
+    expect((within(closeDialog).getByLabelText("平仓成交价（BTC，支持 0 归零作废）") as HTMLInputElement).value).toBe("0.004");
+
+    await user.click(within(closeDialog).getByLabelText("已知平仓手续费"));
+    const btcFeeInput = (await within(closeDialog).findByLabelText("平仓手续费金额（BTC）")) as HTMLInputElement;
+    fireEvent.change(btcFeeInput, { target: { value: "0.0003" } });
+    expect(btcFeeInput.value).toBe("0.0003");
+
+    // 切币种 BTC -> USDT
+    fireEvent.mouseDown(within(closeDialog).getByLabelText("成交币种"));
+    await user.click(await screen.findByText("USDT", { selector: ".ant-select-item-option-content" }));
+
+    const usdtPriceInput = (await within(closeDialog).findByLabelText("平仓成交价（USDT，支持 0 归零作废）")) as HTMLInputElement;
+    const usdtFeeInput = (await within(closeDialog).findByLabelText("平仓手续费金额（USDT）")) as HTMLInputElement;
+    expect(usdtPriceInput.value).toBe("");
+    expect(usdtFeeInput.value).toBe("");
+
+    // 填入 USDT 手续费后再点「重用快照参考价」切回 BTC：旧 USDT 手续费被清空
+    fireEvent.change(usdtFeeInput, { target: { value: "12.5" } });
+    await user.click(within(closeDialog).getByRole("button", { name: "重用快照参考价" }));
+    const restoredBtcPrice = (await within(closeDialog).findByLabelText("平仓成交价（BTC，支持 0 归零作废）")) as HTMLInputElement;
+    const clearedBtcFee = (await within(closeDialog).findByLabelText("平仓手续费金额（BTC）")) as HTMLInputElement;
+    expect(restoredBtcPrice.value).toBe("0.004");
+    expect(clearedBtcFee.value).toBe("");
+  }, 15_000);
+
+  it("429 解析 Retry-After 响应头、首次状态未就绪前禁用测试推送按钮、并区分 live+未运行与运行态", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock({
+      deferStatus: true,
+      testNotifyStatus: 429,
+      testNotifyDetail: "冷却中请稍候",
+      testNotifyRetryAfter: "37",
+      status: makeMonitorStatus({
+        env_monitor_enabled: true,
+        env_notify_enabled: true,
+        feishu_live_send_enabled: true,
+        feishu_webhook_configured: true,
+        effective_mode: "live",
+        running: false,
+        delivery_unknown_count: 0
+      })
+    });
+
+    window.history.replaceState(null, "", "/?page=options-put&tab=monitor");
+    render(<OptionsPutPage />);
+
+    // 1. 首次 /status 返回确认服务端冷却状态前，测试推送按钮必须保持禁用
+    const testBtnBefore = (await screen.findByRole("button", { name: "测试飞书推送" })) as HTMLButtonElement;
+    expect(testBtnBefore.disabled).toBe(true);
+
+    // 2. /status 返回 effective_mode="live" && running=false：展示“飞书实发已配置 · 后台未运行”，绝不误称“飞书实发运行中”
+    await act(async () => {
+      state.resolveStatus?.(Response.json(state.status));
+    });
+    expect(await screen.findByText("飞书实发已配置 · 后台未运行")).toBeTruthy();
+    expect(screen.queryByText("飞书实发运行中")).toBeNull();
+    await waitFor(() => expect(testBtnBefore.disabled).toBe(false));
+
+    // 3. 429 带 Retry-After: 37（detail 中不含数字）正确按 37s 进入冷却倒计时
+    await user.click(testBtnBefore);
+    expect(await screen.findByText(/剩余约 37 秒/)).toBeTruthy();
+    const cooldownBtn = screen.getByRole("button", { name: /测试飞书推送 \(3[67]s\)/ }) as HTMLButtonElement;
+    expect(cooldownBtn.disabled).toBe(true);
+  });
+
+  it("手动登记无假默认值、切交易所/标的联动清空、总开关用 PATCH 且切持仓筛选取消旧请求不漏显旧仓位", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock();
+
+    window.history.replaceState(null, "", "/?page=options-put&tab=monitor");
+    render(<OptionsPutPage />);
+    await screen.findByText("纯影子观察（落库不发飞书）");
+
+    // 1. 顶部总开关仅发单字段 PATCH /settings
+    await user.click(screen.getByRole("switch", { name: "期权监控总开关" }));
+    await waitFor(() => {
+      const patch = state.monitorCalls.find((c) => c.method === "PATCH" && c.pathname === "/api/options/radar/monitor/settings");
+      expect(patch).toBeTruthy();
+      expect(patch?.body).toEqual({ enabled: false });
+    });
+
+    // 2. 切到持仓子视图并点击手动「登记持仓」：严禁预填假行权价、假到期时间或入场价 100
+    await user.click(screen.getByText(/买卖持仓台账/));
+    const posRegion = within(await screen.findByRole("region", { name: "买卖持仓台账" }));
+    await posRegion.findByText(okxPutSymbol);
+
+    await user.click(screen.getByRole("button", { name: "登记持仓" }));
+    const createDialog = await screen.findByRole("dialog", { name: "登记期权持仓" });
+    expect((within(createDialog).getByLabelText("行权价（USD）") as HTMLInputElement).value).toBe("");
+    expect((within(createDialog).getByLabelText("到期时间（北京时间 UTC+8）") as HTMLInputElement).value).toBe("");
+    expect((within(createDialog).getByLabelText("入场价格（USDT）") as HTMLInputElement).value).toBe("");
+
+    // 填入合约后切换交易所 Binance -> OKX：联动清空合约与成本字段
+    fireEvent.change(within(createDialog).getByLabelText("合约代码"), { target: { value: putSymbol } });
+    fireEvent.change(within(createDialog).getByLabelText("行权价（USD）"), { target: { value: "50000" } });
+    fireEvent.change(within(createDialog).getByLabelText("入场价格（USDT）"), { target: { value: "310" } });
+    fireEvent.mouseDown(within(createDialog).getByLabelText("交易所"));
+    await user.click(await screen.findByText("OKX (币本位反向)", { selector: ".ant-select-item-option-content" }));
+
+    expect((within(createDialog).getByLabelText("合约代码") as HTMLInputElement).value).toBe("");
+    expect((within(createDialog).getByLabelText("行权价（USD）") as HTMLInputElement).value).toBe("");
+    expect((within(createDialog).getByLabelText("入场折算价（USD / 币名义）") as HTMLInputElement).value).toBe("");
+    await user.click(within(createDialog).getByRole("button", { name: /取\s*消/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记期权持仓" })).toBeNull());
+
+    // 3. 切持仓筛选进行中 -> 已平仓（延迟返回）-> 已到期：立即隐藏旧仓位并中止在途的已平仓请求
+    state.deferPositions = true;
+    await user.click(screen.getByRole("radio", { name: "已平仓" }));
+    await waitFor(() => expect(state.pendingPositions).toHaveLength(1));
+    expect(posRegion.queryByText(okxPutSymbol)).toBeNull();
+
+    await user.click(screen.getByRole("radio", { name: "已到期" }));
+    await waitFor(() => expect(state.pendingPositions).toHaveLength(2));
+    expect(state.pendingPositions[0].signal?.aborted).toBe(true);
+    expect(state.pendingPositions[1].url.searchParams.get("status")).toBe("expired");
+  }, 15_000);
+
+  it("买方抽屉快捷登记严禁套用卖 Put 买一价且缺失项留空；popstate 缺失或非法 tab 一律回退 sell-put", async () => {
+    const user = userEvent.setup();
+    installMonitorMock();
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    // 1. 切到买方优选 Tab 并检查 URL 同步
+    await user.click(screen.getByRole("tab", { name: "买方优选" }));
+    expect(new URLSearchParams(window.location.search).get("tab")).toBe("buy");
+    const buyList = within(await screen.findByRole("region", { name: "买方情景优选列表" }));
+    await user.click(buyList.getByRole("button", { name: buyCallSymbol }));
+
+    const drawer = within(await screen.findByRole("dialog", { name: buyCallSymbol }));
+    await user.click(drawer.getByRole("button", { name: "一键登记持仓并提醒" }));
+    expect(new URLSearchParams(window.location.search).get("tab")).toBe("monitor");
+
+    // 买方抽屉无结构化买方报价字段时入场价留空，绝不抠文本或填 100
+    const createDialog = await screen.findByRole("dialog", { name: "登记期权持仓" });
+    expect((within(createDialog).getByLabelText("合约代码") as HTMLInputElement).value).toBe(buyCallSymbol);
+    expect((within(createDialog).getByLabelText("入场价格（USDT）") as HTMLInputElement).value).toBe("");
+    await user.click(within(createDialog).getByRole("button", { name: /取\s*消/ }));
+
+    // 2. popstate 遇到缺失或非法 tab 一律回退到 sell-put
+    act(() => {
+      window.history.pushState({}, "", "/?page=options-put&tab=not-a-tab");
+      window.dispatchEvent(new Event("popstate"));
+    });
+    expect(screen.getByRole("tab", { name: "卖 Put 抄底" }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("编辑弹窗打开期间收到新快捷草稿先暂存提示确认替换；409 冲突同步新版 revision 或已平仓自动关闭；切走 Tab 中止在途操作", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock();
+    let patchResolve: ((res: Response) => void) | null = null;
+    let patchSignal: AbortSignal | undefined;
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/options/radar/monitor/settings" && init?.method === "PATCH") {
+        patchSignal = init.signal ?? undefined;
+        state.monitorCalls.push({
+          method: "PATCH",
+          pathname: url.pathname,
+          searchParams: url.searchParams,
+          body: init.body ? JSON.parse(String(init.body)) : undefined,
+          signal: init.signal ?? undefined
+        });
+        return new Promise<Response>((resolve) => {
+          patchResolve = resolve;
+        });
+      }
+      return baseFetch(input, init);
+    });
+
+    // 1. 组件级测试：弹窗打开编辑持仓 A 时收到新草稿 B，先暂存不覆盖，点「确认替换」后才以 B 重建表单
+    const onConsume = vi.fn();
+    const { rerender, unmount } = render(
+      <MonitorTab
+        active
+        defaultExchange="binance"
+        defaultUnderlying="BTC"
+        forceRefreshNonce={0}
+        pendingPositionDraft={null}
+        onConsumePositionDraft={onConsume}
+        onOpenDepth={vi.fn()}
+      />
+    );
+    await screen.findByText("纯影子观察（落库不发飞书）");
+    await user.click(screen.getByText(/买卖持仓台账/));
+    const posRegion = within(await screen.findByRole("region", { name: "买卖持仓台账" }));
+    await posRegion.findByText(okxPutSymbol);
+
+    const okxRow = posRegion.getByText(okxPutSymbol).closest("tr")!;
+    await user.click(within(okxRow).getByRole("button", { name: "编辑阈值" }));
+    const editDialog = await screen.findByRole("dialog", { name: new RegExp(`编辑持仓与提醒 · ${okxPutSymbol}`) });
+    const noteInput = within(editDialog).getByLabelText("备注") as HTMLInputElement;
+    fireEvent.change(noteInput, { target: { value: "未保存的编辑内容" } });
+
+    rerender(
+      <MonitorTab
+        active
+        defaultExchange="binance"
+        defaultUnderlying="BTC"
+        forceRefreshNonce={0}
+        pendingPositionDraft={{
+          exchange: "binance",
+          underlying: "BTC",
+          symbol: putSymbol,
+          side: "PUT",
+          position_side: "short",
+          strike: "50000",
+          expiry_ms: expiryMs,
+          unit: "1",
+          settlement_type: "linear",
+          quantity_contracts: "2",
+          entry_price_usd: "310",
+          entry_native_price: null,
+          nonce: 99
+        }}
+        onConsumePositionDraft={onConsume}
+        onOpenDepth={vi.fn()}
+      />
+    );
+
+    // 尚未确认替换：原编辑内容完好保留，顶部出现确认条
+    expect(await within(editDialog).findByText(new RegExp(`收到新合约快捷草稿（${putSymbol}）`))).toBeTruthy();
+    expect(noteInput.value).toBe("未保存的编辑内容");
+    expect(onConsume).toHaveBeenCalledTimes(1);
+
+    // 点击「确认替换」后重建为新建弹窗，彻底清除旧编辑字段
+    await user.click(within(editDialog).getByRole("button", { name: "确认替换" }));
+    const newDialog = await screen.findByRole("dialog", { name: "登记期权持仓" });
+    expect((within(newDialog).getByLabelText("合约代码") as HTMLInputElement).value).toBe(putSymbol);
+    expect((within(newDialog).getByLabelText("备注") as HTMLInputElement).value).toBe("");
+    await user.click(within(newDialog).getByRole("button", { name: /取\s*消/ }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "登记期权持仓" })).toBeNull());
+
+    // 2. 409 冲突刷新同步新 revision，重试成功；再模拟平仓 409 后持仓已平仓自动关闭弹窗
+    state.positionUpdateStatus = 409;
+    await user.click(within(okxRow).getByRole("button", { name: "编辑阈值" }));
+    let conflictDialog = await screen.findByRole("dialog", { name: new RegExp(`编辑持仓与提醒 · ${okxPutSymbol}`) });
+    // 模拟服务端已升到 revision=5，刷新列表返回 v5
+    state.positions = state.positions.map((p) => (p.id === "pos-okx-1" ? { ...p, revision: 5, notes: "他人最新备注" } : p));
+    await user.click(within(conflictDialog).getByRole("button", { name: "保存修改" }));
+
+    conflictDialog = await screen.findByRole("dialog", { name: new RegExp(`编辑持仓与提醒 · ${okxPutSymbol}`) });
+    expect(await within(conflictDialog).findByText(/已同步最新持仓（v5）/)).toBeTruthy();
+    expect((within(conflictDialog).getByLabelText("备注") as HTMLInputElement).value).toBe("他人最新备注");
+
+    // 解除 409 后原地再次提交：必须携带最新 expected_revision=5
+    state.positionUpdateStatus = undefined;
+    await user.click(within(conflictDialog).getByRole("button", { name: "保存修改" }));
+    await waitFor(() => {
+      const puts = state.monitorCalls.filter(
+        (c) => c.method === "PUT" && c.pathname === "/api/options/radar/monitor/positions/pos-okx-1"
+      );
+      expect(puts).toHaveLength(2);
+      expect(puts[1].body).toMatchObject({ expected_revision: 5 });
+    });
+
+    // 平仓 409 且刷新后持仓已非 open -> 自动关闭平仓弹窗并给出提示
+    state.positionCloseStatus = 409;
+    const latestOkxRow = posRegion.getByText(okxPutSymbol).closest("tr")!;
+    await user.click(within(latestOkxRow).getByRole("button", { name: "整笔平仓" }));
+    const closeDialog = await screen.findByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" });
+    state.positions = state.positions.map((p) => (p.id === "pos-okx-1" ? { ...p, status: "closed", revision: 7 } : p));
+    await user.click(within(closeDialog).getByRole("button", { name: "确认整笔平仓" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "整笔平仓（一次平掉全部数量）" })).toBeNull());
+    expect(await screen.findByText(/该持仓已平仓、已到期或已删除/)).toBeTruthy();
+
+    // 3. 切走 Tab（active=false）立即中止在途总开关 PATCH 请求，离开后绝不再继续发出 /monitor/* 请求
+    await user.click(screen.getByRole("switch", { name: "期权监控总开关" }));
+    await waitFor(() => expect(patchResolve).not.toBeNull());
+    expect(patchSignal?.aborted).toBe(false);
+    const countBeforeDeactivate = state.monitorCalls.length;
+    rerender(
+      <MonitorTab
+        active={false}
+        defaultExchange="binance"
+        defaultUnderlying="BTC"
+        forceRefreshNonce={0}
+        pendingPositionDraft={null}
+        onConsumePositionDraft={onConsume}
+        onOpenDepth={vi.fn()}
+      />
+    );
+    expect(patchSignal?.aborted).toBe(true);
+    await act(async () => {
+      patchResolve?.(Response.json(makeMonitorSettings({ enabled: false })));
+    });
+    expect(state.monitorCalls).toHaveLength(countBeforeDeactivate);
+    unmount();
+  }, 15_000);
+
+  it("监控设置校验静默起止不能相同且不含 Webhook 输入框；测试飞书推送支持 429 冷却倒计时与成功提示", async () => {
+    const user = userEvent.setup();
+    const state = installMonitorMock({
+      testNotifyStatus: 429,
+      testNotifyDetail: "测试推送冷却中，请 45 秒后再试"
+    });
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+    await user.click(screen.getByRole("tab", { name: "监控与持仓" }));
+    await screen.findByText("纯影子观察（落库不发飞书）");
+
+    // 1. 监控设置弹窗校验
+    await user.click(screen.getByRole("button", { name: "监控设置" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "期权监控全局设置" });
+    expect(within(settingsDialog).queryByLabelText(/webhook/i)).toBeNull();
+    expect(within(settingsDialog).queryByPlaceholderText(/webhook/i)).toBeNull();
+
+    await user.click(within(settingsDialog).getByLabelText("启用 UTC+8 静默时段"));
+    fireEvent.change(within(settingsDialog).getByLabelText("静默开始小时（UTC+8，0-23）"), { target: { value: "8" } });
+    fireEvent.change(within(settingsDialog).getByLabelText("静默结束小时（UTC+8，0-23）"), { target: { value: "8" } });
+    await user.click(within(settingsDialog).getByRole("button", { name: "保存设置" }));
+    expect(await within(settingsDialog).findByText(/静默起止小时不能相同/)).toBeTruthy();
+    expect(state.monitorCalls.some((c) => c.method === "PUT" && c.pathname === "/api/options/radar/monitor/settings")).toBe(false);
+
+    fireEvent.change(within(settingsDialog).getByLabelText("静默结束小时（UTC+8，0-23）"), { target: { value: "20" } });
+    await user.click(within(settingsDialog).getByRole("button", { name: "保存设置" }));
+    await waitFor(() => {
+      const put = state.monitorCalls.find((c) => c.method === "PUT" && c.pathname === "/api/options/radar/monitor/settings");
+      expect(put?.body).toMatchObject({
+        quiet_hours_enabled: true,
+        quiet_start_hour_utc8: 8,
+        quiet_end_hour_utc8: 20
+      });
+    });
+
+    // 2. 测试推送 429 冷却提示与按钮倒计时禁用
+    await user.click(screen.getByRole("button", { name: "测试飞书推送" }));
+    expect(await screen.findByText(/测试推送冷却中（HTTP 429）/)).toBeTruthy();
+    const cooldownBtn = screen.getByRole("button", { name: /测试飞书推送 \(4[45]s\)/ }) as HTMLButtonElement;
+    expect(cooldownBtn.disabled).toBe(true);
+  });
+
+  it("支持 URL ?tab=monitor 直达第 6 Tab，不触发卖 Put 请求并隐藏单所冲突回退提示", async () => {
+    window.history.replaceState(null, "", "/?page=options-put&tab=monitor");
+    const state = installMonitorMock({
+      status: makeMonitorStatus({
+        env_monitor_enabled: true,
+        env_notify_enabled: true,
+        feishu_live_send_enabled: true,
+        feishu_webhook_configured: true,
+        effective_mode: "live",
+        running: true,
+        delivery_unknown_count: 0
+      })
+    });
+
+    render(<OptionsPutPage />);
+    expect(await screen.findByText("飞书实发运行中")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "监控与持仓" }).getAttribute("aria-selected")).toBe("true");
+    expect(sellPutCalls).toHaveLength(0);
+    expect(state.monitorCalls.some((c) => c.pathname === "/api/options/radar/monitor/status")).toBe(true);
+    expect(screen.queryByText("回退：市场体制参考（非单所指数）")).toBeNull();
   });
 });

@@ -145,6 +145,8 @@ class Settings:
     bn_offhours_funding_max_rt_slippage_bps: float = 15.0
     bn_offhours_funding_min_volume_24h_usdt: float = 1_000_000.0
     bn_offhours_funding_confirm_hits: int = 2
+    options_radar_monitor_enabled: bool = False
+    options_radar_monitor_notify_enabled: bool = False
 
     dashboard_totp_secret: str = ""
     dashboard_api_token: str = ""
@@ -546,5 +548,9 @@ def get_settings() -> Settings:
                 "BN_OFFHOURS_FUNDING_CONFIRM_HITS",
                 str(Settings.bn_offhours_funding_confirm_hits),
             )
+        ),
+        options_radar_monitor_enabled=bool_env("OPTIONS_RADAR_MONITOR_ENABLED", False),
+        options_radar_monitor_notify_enabled=bool_env(
+            "OPTIONS_RADAR_MONITOR_NOTIFY_ENABLED", False
         ),
     )

@@ -121,6 +121,16 @@ async def _ensure_mobile_inbox_session_hash(db: aiosqlite.Connection) -> None:
     )
 
 
+async def _ensure_options_monitor_state_columns(db: aiosqlite.Connection) -> None:
+    cursor = await db.execute("PRAGMA table_info(options_monitor_state)")
+    rows = await cursor.fetchall()
+    existing = {row["name"] for row in rows}
+    if "state_version" not in existing:
+        await db.execute(
+            "ALTER TABLE options_monitor_state ADD COLUMN state_version INTEGER NOT NULL DEFAULT 1"
+        )
+
+
 async def initialize_schema(db: aiosqlite.Connection) -> None:
     await db.executescript(
         """
@@ -870,6 +880,101 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
           ON bn_offhours_funding_events(pair_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_bn_offhours_funding_events_type_time
           ON bn_offhours_funding_events(event_type, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS options_alert_rules (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          rule_type TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          exchange TEXT NOT NULL,
+          underlying TEXT NOT NULL,
+          params_json TEXT NOT NULL,
+          cooldown_minutes INTEGER NOT NULL DEFAULT 60,
+          confirm_hits INTEGER NOT NULL DEFAULT 2,
+          revision INTEGER NOT NULL DEFAULT 1,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS options_positions (
+          id TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          exchange TEXT NOT NULL,
+          underlying TEXT NOT NULL,
+          symbol TEXT NOT NULL,
+          side TEXT NOT NULL,
+          position_side TEXT NOT NULL,
+          strike TEXT NOT NULL,
+          expiry_ms INTEGER NOT NULL,
+          unit TEXT NOT NULL,
+          settlement_type TEXT NOT NULL,
+          contract_verified INTEGER NOT NULL DEFAULT 0,
+          quantity_contracts TEXT NOT NULL,
+          entry_price_usd TEXT NOT NULL,
+          entry_native_price TEXT,
+          entry_fee_amount TEXT NOT NULL DEFAULT '0',
+          entry_fee_currency TEXT NOT NULL DEFAULT 'USDT',
+          opened_at_ms INTEGER NOT NULL,
+          notes TEXT NOT NULL DEFAULT '',
+          alerts_enabled INTEGER NOT NULL DEFAULT 1,
+          cooldown_minutes INTEGER NOT NULL DEFAULT 120,
+          remind_dte_hours_json TEXT NOT NULL DEFAULT '[24, 4]',
+          dte_notified_hours_json TEXT NOT NULL DEFAULT '[]',
+          take_profit_pct TEXT,
+          stop_loss_pct TEXT,
+          itm_alert_buffer_pct TEXT,
+          max_abs_delta_alert REAL,
+          closed_at_ms INTEGER,
+          close_price TEXT,
+          close_price_currency TEXT,
+          close_fee_amount TEXT,
+          close_fee_known INTEGER NOT NULL DEFAULT 0,
+          revision INTEGER NOT NULL DEFAULT 1,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS options_monitor_state (
+          state_key TEXT PRIMARY KEY,
+          hit_streak INTEGER NOT NULL DEFAULT 0,
+          last_obs_key TEXT NOT NULL DEFAULT '',
+          last_level TEXT NOT NULL DEFAULT '',
+          last_digest TEXT NOT NULL DEFAULT '',
+          last_live_at_ms INTEGER NOT NULL DEFAULT 0,
+          live_cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+          last_shadow_at_ms INTEGER NOT NULL DEFAULT 0,
+          shadow_cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+          state_version INTEGER NOT NULL DEFAULT 1,
+          updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS options_alert_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_key TEXT NOT NULL UNIQUE,
+          source_type TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          trigger_kind TEXT NOT NULL,
+          severity TEXT NOT NULL,
+          exchange TEXT NOT NULL DEFAULT '',
+          underlying TEXT NOT NULL DEFAULT '',
+          symbol TEXT NOT NULL DEFAULT '',
+          title TEXT NOT NULL,
+          message_text TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          delivery_status TEXT NOT NULL,
+          delivery_error TEXT NOT NULL DEFAULT '',
+          created_at_ms INTEGER NOT NULL,
+          delivered_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_options_positions_status_expiry
+          ON options_positions(status, expiry_ms);
+        CREATE INDEX IF NOT EXISTS idx_options_alert_events_created
+          ON options_alert_events(created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_options_alert_events_source
+          ON options_alert_events(source_type, source_id, created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_options_alert_events_status
+          ON options_alert_events(delivery_status, created_at_ms DESC);
         """
     )
     await _ensure_opportunity_history_columns(db)
@@ -878,6 +983,7 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
     await _ensure_pair_spread_funding_columns(db)
     await _ensure_oil_news_columns(db)
     await _ensure_mobile_inbox_session_hash(db)
+    await _ensure_options_monitor_state_columns(db)
     await _migrate_alert_rule_excluded_labels(db)
     from app.db.retired_squeeze_schema import initialize_squeeze_schema
 

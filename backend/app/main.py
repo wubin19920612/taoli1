@@ -40,6 +40,7 @@ from app.api import (
     routes_index_components,
     routes_instruments,
     routes_opportunities,
+    routes_options_monitor,
     routes_options_put,
     routes_options_radar,
     routes_pair_spread,
@@ -82,6 +83,7 @@ from app.services.astro_card_attempts import AstroCardAttemptRepository
 from app.db.ah_close_anchor_repo import AhCloseAnchorRepository
 from app.db.bn_offhours_funding_repo import BnOffhoursFundingRepository
 from app.db.market_identity_repository import MarketIdentityRepository
+from app.db.options_monitor_repo import OptionsMonitorRepository, connect_options_monitor_db
 from app.services.market_validation_review import AlertFilterChanged, MarketValidationService
 from app.services.market_identity_catalog import OfficialMarketIdentityCatalog
 from app.models.alert import AlertEvent
@@ -149,6 +151,7 @@ from app.services.instrument_market_cap import InstrumentMarketCapService
 from app.services.instrument_statistics import InstrumentStatisticsService
 from app.services.orderbook_validator import OrderBookDepthValidator
 from app.services.options.cache import OptionsPutService
+from app.services.options.monitor_service import MONITOR_TASK_NAME, OptionsRadarMonitor
 from app.services.options.radar_service import OptionsRadarService
 from app.services.opportunity_trade_availability import (
     OpportunityTradeAvailabilityReport,
@@ -1206,6 +1209,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
         bn_offhours_db = None
+        options_monitor_db = None
         query_http_client = httpx.AsyncClient(
             timeout=PAIR_SPREAD_TIMEOUT,
             headers=DEFAULT_HEADERS,
@@ -1443,6 +1447,42 @@ def create_app(
             app.state.trade_availability_service,
             alert_sender=text_alert_sender,
         )
+        # 期权雷达二期 M3 监控专用 512 KiB SQLite 连接与服务（初始化失败仅降级，绝不阻断主应用）。
+        try:
+            options_monitor_db = await connect_options_monitor_db(business_path, uri=in_memory)
+            options_monitor_repo = OptionsMonitorRepository(options_monitor_db)
+            app.state.options_monitor_db = options_monitor_db
+            app.state.options_monitor_repo = options_monitor_repo
+            app.state.options_radar_monitor = OptionsRadarMonitor(
+                options_monitor_repo,
+                app.state.options_put_service,
+                app.state.options_radar_service,
+                app.state.feishu_notifier,
+                env_monitor_enabled=app_settings.options_radar_monitor_enabled,
+                env_notify_enabled=app_settings.options_radar_monitor_notify_enabled,
+                feishu_live_send_enabled=app_settings.feishu_live_send_enabled,
+                feishu_webhook_configured=bool(
+                    app_settings.feishu_live_send_enabled
+                    and app_settings.feishu_webhook_url.strip()
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - 可选监控初始化失败绝不阻断主应用启动
+            logger.warning(
+                "期权雷达监控初始化失败，已降级继续启动: error=%s",
+                type(exc).__name__,
+            )
+            app.state.options_radar_monitor = None
+            app.state.options_monitor_repo = None
+            app.state.options_monitor_db = None
+            if options_monitor_db is not None and options_monitor_db is not db:
+                try:
+                    await options_monitor_db.close()
+                except Exception as close_exc:  # noqa: BLE001
+                    logger.warning(
+                        "期权雷达监控初始化失败后关闭连接异常: error=%s",
+                        type(close_exc).__name__,
+                    )
+            options_monitor_db = None
         # Fresh supervisor per lifespan so the same app can start again after stop().
         supervisor = TaskSupervisor()
         app.state.task_supervisor = supervisor
@@ -1534,6 +1574,15 @@ def create_app(
                 lambda: app.state.trade_availability_monitor.run(stop_event),
                 name="trade-availability-monitor",
             )
+            if (
+                app_settings.options_radar_monitor_enabled
+                and app.state.options_radar_monitor is not None
+            ):
+                _start_background_task(
+                    supervisor,
+                    lambda: app.state.options_radar_monitor.run_loop(stop_event),
+                    name=MONITOR_TASK_NAME,
+                )
         collector: MarketCollector | None = None
         announcement_provider = None
         ah_anchor_db = None
@@ -1799,19 +1848,35 @@ def create_app(
                 app.state.pair_spread_shared_cache = None
                 if not query_http_client.is_closed:
                     await query_http_client.aclose()
-                if identity_db is not db:
-                    await identity_db.close()
-                if preset_db is not db:
-                    await preset_db.close()
-                if attempts_db is not db:
-                    await attempts_db.close()
-                if ah_anchor_db is not None and ah_anchor_db is not db:
-                    await ah_anchor_db.close()
-                if bn_offhours_db is not None and bn_offhours_db is not db:
-                    try:
-                        await bn_offhours_db.close()
-                    except Exception:
-                        logger.warning("Failed to close bn-offhours-funding database on shutdown", exc_info=True)
+                try:
+                    if identity_db is not db:
+                        await identity_db.close()
+                    if preset_db is not db:
+                        await preset_db.close()
+                    if attempts_db is not db:
+                        await attempts_db.close()
+                    if ah_anchor_db is not None and ah_anchor_db is not db:
+                        await ah_anchor_db.close()
+                    if bn_offhours_db is not None and bn_offhours_db is not db:
+                        try:
+                            await bn_offhours_db.close()
+                        except Exception:
+                            logger.warning(
+                                "Failed to close bn-offhours-funding database on shutdown",
+                                exc_info=True,
+                            )
+                finally:
+                    if options_monitor_db is not None and options_monitor_db is not db:
+                        try:
+                            await options_monitor_db.close()
+                        except Exception as close_exc:  # noqa: BLE001
+                            logger.warning(
+                                "关闭期权雷达监控数据库连接失败: error=%s",
+                                type(close_exc).__name__,
+                            )
+                    app.state.options_monitor_db = None
+                    app.state.options_monitor_repo = None
+                    app.state.options_radar_monitor = None
                 await price_watch_db.close()
                 if mobile_db is not db:
                     await mobile_db.close()
@@ -1829,6 +1894,9 @@ def create_app(
     app.state.instrument_statistics_service = InstrumentStatisticsService()
     app.state.options_put_service = OptionsPutService()
     app.state.options_radar_service = OptionsRadarService(app.state.options_put_service)
+    app.state.options_monitor_db = None
+    app.state.options_monitor_repo = None
+    app.state.options_radar_monitor = None
     app.state.market_collector = None
     app.state.orderbook_validator = None
     app.state.pair_spread_shared_cache = None
@@ -1922,6 +1990,7 @@ def create_app(
         routes_opportunities.router,
         routes_options_put.router,
         routes_options_radar.router,
+        routes_options_monitor.router,
         routes_history.router,
         routes_hyperliquid_trade_status.router,
         routes_trade_availability.router,

@@ -5,6 +5,14 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  comparePlainDecimals,
+  isPlainDecimalString,
+  numberToPlainDecimalString,
+  type MonitorUnderlying,
+  type PositionExchange,
+  type QuickPositionDraft
+} from "../api/optionsMonitor";
 import type { ExpiryMetrics, OptionsPutScanParams, PutContract } from "../api/optionsPut";
 import {
   DEFAULT_MIN_PREMIUM_BY_UNDERLYING,
@@ -27,6 +35,7 @@ import { ArbitrageTab, type ArbitrageMarketMeta } from "../components/optionsRad
 import { BuyOptionsTab } from "../components/optionsRadar/BuyOptionsTab";
 import { ExchangeCompareTab } from "../components/optionsRadar/ExchangeCompareTab";
 import { MarketRegimeBanner } from "../components/optionsRadar/MarketRegimeBanner";
+import { MonitorTab } from "../components/optionsRadar/MonitorTab";
 import { RadarDepthDrawer, type RadarDepthTarget } from "../components/optionsRadar/RadarDepthDrawer";
 import { SellCallTab } from "../components/optionsRadar/SellCallTab";
 import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
@@ -36,7 +45,71 @@ const storageKey = "taoli1:options-put-filters.v1";
 const refreshIntervalMs = 20_000;
 const highSkewThreshold = 0.03;
 
-type PrimaryTabKey = "sell-put" | "sell-call" | "buy" | "compare" | "arbitrage";
+type PrimaryTabKey = "sell-put" | "sell-call" | "buy" | "compare" | "arbitrage" | "monitor";
+const PRIMARY_TAB_KEYS: readonly PrimaryTabKey[] = ["sell-put", "sell-call", "buy", "compare", "arbitrage", "monitor"];
+
+function parseTabFromSearch(search: string): PrimaryTabKey {
+  const requested = new URLSearchParams(search).get("tab");
+  if (requested && (PRIMARY_TAB_KEYS as readonly string[]).includes(requested)) {
+    return requested as PrimaryTabKey;
+  }
+  return "sell-put";
+}
+
+function readInitialPrimaryTab(): PrimaryTabKey {
+  if (typeof window === "undefined") return "sell-put";
+  return parseTabFromSearch(window.location.search);
+}
+
+function writeTabToUrl(nextTab: PrimaryTabKey): void {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("tab") === nextTab) return;
+  url.searchParams.set("tab", nextTab);
+  window.history.pushState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+function toValidUtc8ExpiryMs(year: number, month: number, day: number): number | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utcMs = Date.UTC(year, month - 1, day, 8, 0, 0, 0);
+  if (!Number.isFinite(utcMs) || utcMs <= 0) return null;
+  const check = new Date(utcMs);
+  if (
+    check.getUTCFullYear() !== year
+    || check.getUTCMonth() !== month - 1
+    || check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return utcMs;
+}
+
+function parseOptionSymbolMeta(symbol: string, expiryDate?: string): { strike: string | null; expiryMs: number | null } {
+  let strike: string | null = null;
+  let expiryMs: number | null = null;
+  if (expiryDate) {
+    const dateMatch = expiryDate.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dateMatch) {
+      expiryMs = toValidUtc8ExpiryMs(Number(dateMatch[1]), Number(dateMatch[2]), Number(dateMatch[3]));
+    }
+  }
+  const symMatch = symbol.match(/(?:^|-)(\d{2})(\d{2})(\d{2})-(\d+(?:\.\d+)?)-([PC])$/i);
+  if (symMatch) {
+    if (expiryMs === null) {
+      expiryMs = toValidUtc8ExpiryMs(2000 + Number(symMatch[1]), Number(symMatch[2]), Number(symMatch[3]));
+    }
+    const rawStrike = symMatch[4];
+    if (isPlainDecimalString(rawStrike) && comparePlainDecimals(rawStrike, "0") > 0) {
+      strike = rawStrike;
+    }
+  }
+  return { strike, expiryMs };
+}
+
+function positiveNumberToDecimalStr(value: number | null | undefined): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return numberToPlainDecimalString(value);
+}
 
 type Filters = Required<Omit<OptionsPutScanParams, "exchange" | "force" | "pyramid_enabled" | "underlying">> & {
   exchange: RadarExchange;
@@ -438,7 +511,7 @@ export function OptionsPutPage() {
     fee_cap_ratio: false,
     min_premium_usdt: false
   });
-  const [activeTab, setActiveTab] = useState<PrimaryTabKey>("sell-put");
+  const [activeTab, setActiveTab] = useState<PrimaryTabKey>(readInitialPrimaryTab);
   const [arbMode, setArbMode] = useState<ArbitrageMode>("cross_exchange");
   const [form] = Form.useForm<FormFilters>();
   const [filterError, setFilterError] = useState<string | null>(null);
@@ -460,12 +533,32 @@ export function OptionsPutPage() {
   // 子 Tab 刷新信号 & 市场元信息汇总
   const [forceRefreshNonce, setForceRefreshNonce] = useState(0);
   const [autoRefreshNonce, setAutoRefreshNonce] = useState(0);
-  const [tabMarketMeta, setTabMarketMeta] = useState<Partial<Record<Exclude<PrimaryTabKey, "sell-put" | "arbitrage">, MarketMeta>>>({});
+  const [tabMarketMeta, setTabMarketMeta] = useState<Partial<Record<Exclude<PrimaryTabKey, "sell-put" | "arbitrage" | "monitor">, MarketMeta>>>({});
   const [arbMarketMeta, setArbMarketMeta] = useState<ArbitrageMarketMeta | null>(null);
   const [arbLoading, setArbLoading] = useState(false);
+  const [monitorLoading, setMonitorLoading] = useState(false);
 
-  // 通用盘口抽屉
+  // 通用盘口抽屉 & 快捷登记持仓联动
   const [depthTarget, setDepthTarget] = useState<RadarDepthTarget | null>(null);
+  const [pendingPositionDraft, setPendingPositionDraft] = useState<QuickPositionDraft | null>(null);
+  const draftNonceRef = useRef(0);
+
+  const navigatePrimaryTab = useCallback((nextTab: PrimaryTabKey) => {
+    setActiveTab(nextTab);
+    writeTabToUrl(nextTab);
+  }, []);
+
+  useEffect(() => {
+    const syncTabFromUrl = () => {
+      setActiveTab(parseTabFromSearch(window.location.search));
+    };
+    window.addEventListener("popstate", syncTabFromUrl);
+    window.addEventListener("taoli1:navigate", syncTabFromUrl);
+    return () => {
+      window.removeEventListener("popstate", syncTabFromUrl);
+      window.removeEventListener("taoli1:navigate", syncTabFromUrl);
+    };
+  }, []);
 
   function updateFilters(change: Partial<Filters>) {
     setFilters((previous) => Object.entries(change).every(([key, value]) => previous[key as keyof Filters] === value)
@@ -706,7 +799,9 @@ export function OptionsPutPage() {
     ? loading
     : activeTab === "arbitrage"
       ? arbLoading
-      : false;
+      : activeTab === "monitor"
+        ? monitorLoading
+        : false;
 
   const triggerManualRefresh = useCallback(() => {
     if (isActiveTabLoading) return;
@@ -722,7 +817,7 @@ export function OptionsPutPage() {
     void loadRegime(false);
     if (activeTab === "sell-put") {
       void loadSellPut(false);
-    } else {
+    } else if (activeTab !== "monitor") {
       setAutoRefreshNonce((n) => n + 1);
     }
   }, [activeTab, loadRegime, loadSellPut]);
@@ -792,10 +887,117 @@ export function OptionsPutPage() {
   }, [scan]);
   const termsByDate = useMemo(() => new Map(scan?.term_structure.map((term) => [term.expiry_date, term])), [scan]);
 
+  const handleQuickRecordPosition = useCallback((draft: Omit<QuickPositionDraft, "nonce">) => {
+    setDepthTarget(null);
+    setPendingPositionDraft({ ...draft, nonce: ++draftNonceRef.current });
+    navigatePrimaryTab("monitor");
+  }, [navigatePrimaryTab]);
+
+  const handleOpenRadarDepth = useCallback((rawTarget: RadarDepthTarget) => {
+    const normalizedExchange = rawTarget.exchange.toLowerCase();
+    const normalizedUnderlying = rawTarget.underlying.toUpperCase();
+    if (
+      (normalizedExchange !== "binance" && normalizedExchange !== "okx")
+      || (normalizedUnderlying !== "BTC" && normalizedUnderlying !== "ETH")
+    ) {
+      setDepthTarget(rawTarget);
+      return;
+    }
+    const exchange = normalizedExchange as PositionExchange;
+    const underlying = normalizedUnderlying as MonitorUnderlying;
+    const parsed = parseOptionSymbolMeta(rawTarget.symbol, rawTarget.expiryDate);
+
+    // 仅当交易所、标的、合约类型精确匹配当前卖 Put 快照时，才读取结构化合约元数据；
+    // 严禁把卖 Put 的买一价套给买方（orderSide === "buy"），也严禁从展示文案用正则抠数字。
+    const exactPutContract = scan
+      && scan.exchange.toLowerCase() === exchange
+      && scan.underlying.toUpperCase() === underlying
+      && rawTarget.side === "PUT"
+      ? contracts.get(rawTarget.symbol)
+      : undefined;
+    const isExactSellPutQuote = Boolean(exactPutContract && rawTarget.orderSide === "sell");
+    const putNative = isExactSellPutQuote
+      && exactPutContract
+      && exchange === "okx"
+      && (scan?.quote_currency ?? underlying).toUpperCase() === underlying
+      ? readNativeQuote(scan?.native_quotes?.[exactPutContract.symbol])
+      : null;
+
+    const draft: Omit<QuickPositionDraft, "nonce"> = {
+      exchange,
+      underlying,
+      symbol: rawTarget.symbol,
+      side: rawTarget.side,
+      position_side: rawTarget.orderSide === "sell" ? "short" : "long",
+      strike: positiveNumberToDecimalStr(exactPutContract?.strike) ?? parsed.strike,
+      expiry_ms: (exactPutContract && Number.isFinite(exactPutContract.expiry_ms) && exactPutContract.expiry_ms > 0)
+        ? exactPutContract.expiry_ms
+        : parsed.expiryMs,
+      unit: positiveNumberToDecimalStr(exactPutContract?.unit ?? rawTarget.unit),
+      settlement_type: rawTarget.settlementType ?? (exchange === "okx" ? "inverse" : "linear"),
+      quantity_contracts: positiveNumberToDecimalStr(rawTarget.orderQty),
+      entry_price_usd: isExactSellPutQuote && exactPutContract
+        ? positiveNumberToDecimalStr(exactPutContract.premium ?? exactPutContract.bid ?? exactPutContract.mark)
+        : null,
+      entry_native_price: isExactSellPutQuote && exchange === "okx"
+        ? positiveNumberToDecimalStr(putNative?.premium ?? putNative?.bid ?? putNative?.mark)
+        : null
+    };
+
+    const quickSection = {
+      title: "持仓与提醒联动",
+      items: [
+        {
+          key: "quick-record-position",
+          label: "登记至监控台账",
+          value: (
+            <Button
+              type="primary"
+              size="small"
+              onClick={() => handleQuickRecordPosition(draft)}
+            >
+              一键登记持仓并提醒
+            </Button>
+          )
+        }
+      ]
+    };
+
+    setDepthTarget({
+      ...rawTarget,
+      sections: [quickSection, ...(rawTarget.sections ?? [])]
+    });
+  }, [contracts, handleQuickRecordPosition, scan]);
+
+  const handleQuickRecordPut = useCallback((contract: PutContract) => {
+    if (!scan) return;
+    const exchange: PositionExchange = scan.exchange.toLowerCase() === "okx" ? "okx" : "binance";
+    const underlying: MonitorUnderlying = scan.underlying.toUpperCase() === "ETH" ? "ETH" : "BTC";
+    const nativeQuote = exchange === "okx" && (scan.quote_currency || underlying).toUpperCase() === underlying
+      ? readNativeQuote(scan.native_quotes?.[contract.symbol])
+      : null;
+    handleQuickRecordPosition({
+      exchange,
+      underlying,
+      symbol: contract.symbol,
+      side: "PUT",
+      position_side: "short",
+      strike: positiveNumberToDecimalStr(contract.strike),
+      expiry_ms: Number.isFinite(contract.expiry_ms) && contract.expiry_ms > 0 ? contract.expiry_ms : null,
+      unit: positiveNumberToDecimalStr(contract.unit),
+      settlement_type: scan.settlement_type ?? (exchange === "okx" ? "inverse" : "linear"),
+      quantity_contracts: positiveNumberToDecimalStr(contract.sell_qty),
+      entry_price_usd: positiveNumberToDecimalStr(contract.premium ?? contract.bid ?? contract.mark),
+      entry_native_price: exchange === "okx"
+        ? positiveNumberToDecimalStr(nativeQuote?.premium ?? nativeQuote?.bid ?? nativeQuote?.mark)
+        : null
+    });
+  }, [handleQuickRecordPosition, scan]);
+
   const selectPutContract = useCallback((contract: PutContract) => {
     if (!scan) return;
-    setDepthTarget(buildSellPutDepthTarget(contract, scan, filters.fee_rate, filters.fee_cap_ratio));
-  }, [filters.fee_cap_ratio, filters.fee_rate, scan]);
+    handleOpenRadarDepth(buildSellPutDepthTarget(contract, scan, filters.fee_rate, filters.fee_cap_ratio));
+  }, [filters.fee_cap_ratio, filters.fee_rate, handleOpenRadarDepth, scan]);
 
   const isOkxSellPut = filters.exchange === "okx";
   const quoteCurrency = scan?.quote_currency || (isOkxSellPut ? filters.underlying : "USDT");
@@ -845,6 +1047,21 @@ export function OptionsPutPage() {
           hasTarget={filters.target_buy_price != null}
         />
       )
+    },
+    {
+      title: "操作",
+      key: "record-position",
+      render: (_, contract) => (
+        <Button
+          size="small"
+          onClick={(event) => {
+            event.stopPropagation();
+            handleQuickRecordPut(contract);
+          }}
+        >
+          登记持仓
+        </Button>
+      )
     }
   ];
 
@@ -855,11 +1072,13 @@ export function OptionsPutPage() {
     : null;
 
   const isCrossArbView = activeTab === "arbitrage" && arbMode === "cross_exchange";
+  const isMonitorView = activeTab === "monitor";
   const isMultiExchangeView = activeTab === "compare" || isCrossArbView;
 
   // 顶部行情卡片严格同源：仅使用与当前 (underlying, exchange, activeTab, arbMode/queryKey) 完全匹配的单一快照；
   // 价格与来源/时间/陈旧态成组展示，绝不把 regime 的价格配上另一响应的时间或陈旧标记。
   const activeTabSource: MarketMeta | null = (() => {
+    if (activeTab === "monitor") return null;
     if (activeTab === "sell-put") {
       if (!scan) return null;
       return {
@@ -1147,7 +1366,7 @@ export function OptionsPutPage() {
           <div className="options-put-control options-put-quote">
             <Space size={6} wrap>
               <Typography.Text type="secondary">{filters.underlying} 现货指数价</Typography.Text>
-              {isRegimePriceFallback && (
+              {isRegimePriceFallback && !isMonitorView && (
                 <Tag className="options-radar-tag-neutral">
                   {isMultiExchangeView ? "来源：市场体制参考" : "回退：市场体制参考（非单所指数）"}
                 </Tag>
@@ -1203,7 +1422,7 @@ export function OptionsPutPage() {
       <Tabs
         className="options-radar-primary-tabs"
         activeKey={activeTab}
-        onChange={(key) => setActiveTab(key as PrimaryTabKey)}
+        onChange={(key) => navigatePrimaryTab(key as PrimaryTabKey)}
         items={[
           {
             key: "sell-put",
@@ -1220,7 +1439,7 @@ export function OptionsPutPage() {
                 active={activeTab === "sell-call"}
                 forceRefreshNonce={forceRefreshNonce}
                 autoRefreshNonce={autoRefreshNonce}
-                onOpenDepth={setDepthTarget}
+                onOpenDepth={handleOpenRadarDepth}
                 onMarketMeta={handleSellCallMeta}
               />
             )
@@ -1235,7 +1454,7 @@ export function OptionsPutPage() {
                 active={activeTab === "buy"}
                 forceRefreshNonce={forceRefreshNonce}
                 autoRefreshNonce={autoRefreshNonce}
-                onOpenDepth={setDepthTarget}
+                onOpenDepth={handleOpenRadarDepth}
                 onMarketMeta={handleBuyMeta}
               />
             )
@@ -1249,7 +1468,7 @@ export function OptionsPutPage() {
                 active={activeTab === "compare"}
                 forceRefreshNonce={forceRefreshNonce}
                 autoRefreshNonce={autoRefreshNonce}
-                onOpenDepth={setDepthTarget}
+                onOpenDepth={handleOpenRadarDepth}
                 onMarketMeta={handleCompareMeta}
               />
             )
@@ -1266,16 +1485,34 @@ export function OptionsPutPage() {
                 onModeChange={setArbMode}
                 forceRefreshNonce={forceRefreshNonce}
                 autoRefreshNonce={autoRefreshNonce}
-                onOpenDepth={setDepthTarget}
+                onOpenDepth={handleOpenRadarDepth}
                 onMarketMeta={handleArbitrageMeta}
                 onLoadingChange={setArbLoading}
+              />
+            )
+          },
+          {
+            key: "monitor",
+            label: "监控与持仓",
+            children: (
+              <MonitorTab
+                active={activeTab === "monitor"}
+                defaultExchange={filters.exchange}
+                defaultUnderlying={filters.underlying}
+                forceRefreshNonce={forceRefreshNonce}
+                pendingPositionDraft={pendingPositionDraft}
+                onConsumePositionDraft={() => setPendingPositionDraft(null)}
+                onOpenDepth={setDepthTarget}
+                onLoadingChange={setMonitorLoading}
               />
             )
           }
         ]}
       />
 
-      <RadarDepthDrawer target={depthTarget} palette={palette} onClose={() => setDepthTarget(null)} />
+      {depthTarget && (
+        <RadarDepthDrawer target={depthTarget} palette={palette} onClose={() => setDepthTarget(null)} />
+      )}
     </div>
   );
 }

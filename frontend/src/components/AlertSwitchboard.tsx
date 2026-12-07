@@ -4,6 +4,12 @@ import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 
 import { getAnnouncementSettings, getRiskSettings, listPhonePriceAlertRules, updateAnnouncementSettings } from "../api/client";
+import {
+  getOptionsMonitorStatus,
+  patchOptionsMonitorEnabled,
+  type EffectiveMonitorMode,
+  type OptionsMonitorStatusResponse
+} from "../api/optionsMonitor";
 import type { AlertRule, AnnouncementSettings, RiskSettings } from "../api/types";
 import "./AlertSwitchboard.css";
 
@@ -52,6 +58,36 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function deriveOptionsMonitorMode(
+  status: OptionsMonitorStatusResponse,
+  enabled: boolean
+): EffectiveMonitorMode {
+  if (!status.env_monitor_enabled || !enabled) return "disabled";
+  if (status.env_notify_enabled && status.feishu_live_send_enabled && status.feishu_webhook_configured) {
+    return "live";
+  }
+  return "shadow";
+}
+
+function formatOptionsMonitorSummary(
+  status: OptionsMonitorStatusResponse | null,
+  loading: boolean,
+  error: string
+): string {
+  if (loading) return "加载中";
+  if (error || !status) return "加载失败（不影响其他告警开关）";
+  const modeLabel = status.effective_mode === "live"
+    ? (status.running ? "飞书实发" : "飞书实发已配置（后台未运行）")
+    : status.effective_mode === "shadow"
+      ? (status.running ? "纯影子观察" : "纯影子已配置（后台未运行）")
+      : "已停用";
+  const envNotice = status.env_monitor_enabled ? "" : "（环境变量未开启后台循环）";
+  const unknownNotice = status.delivery_unknown_count > 0
+    ? ` · 待确认投递 ${status.delivery_unknown_count}`
+    : "";
+  return `${modeLabel}${envNotice} · 规则 ${status.rules_enabled}/${status.rules_total} · 活跃持仓 ${status.positions_open}${unknownNotice}`;
+}
+
 export function AlertSwitchboard({ riskForm, rules, loading, error, saveRisk, onNavigate }: Props) {
   // Watch the existing form store, including fields that have not been visited yet.
   const risk = Form.useWatch([], { form: riskForm, preserve: true }) as RiskSettings | undefined;
@@ -63,6 +99,13 @@ export function AlertSwitchboard({ riskForm, rules, loading, error, saveRisk, on
   const [announcementSaving, setAnnouncementSaving] = useState<AnnouncementSwitch | null>(null);
   const announcementBusy = useRef(false);
   const [phoneSummary, setPhoneSummary] = useState("加载中");
+  const [optionsMonitor, setOptionsMonitor] = useState<OptionsMonitorStatusResponse | null>(null);
+  const [optionsMonitorLoading, setOptionsMonitorLoading] = useState(true);
+  const [optionsMonitorError, setOptionsMonitorError] = useState("");
+  const [optionsMonitorSaving, setOptionsMonitorSaving] = useState(false);
+  const optionsMonitorBusy = useRef(false);
+  const optionsMonitorActionCtrlRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
   const [saveError, setSaveError] = useState("");
 
   const loadAnnouncements = async () => {
@@ -78,9 +121,29 @@ export function AlertSwitchboard({ riskForm, rules, loading, error, saveRisk, on
   };
 
   useEffect(() => {
+    mountedRef.current = true;
+    const controller = new AbortController();
     void loadAnnouncements();
-    void listPhonePriceAlertRules().then((next) => setPhoneSummary(summary(next)))
-      .catch(() => setPhoneSummary("加载失败"));
+    void listPhonePriceAlertRules().then((next) => {
+      if (!controller.signal.aborted && mountedRef.current) setPhoneSummary(summary(next));
+    }).catch(() => {
+      if (!controller.signal.aborted && mountedRef.current) setPhoneSummary("加载失败");
+    });
+    setOptionsMonitorLoading(true);
+    setOptionsMonitorError("");
+    void getOptionsMonitorStatus(controller.signal).then((next) => {
+      if (!controller.signal.aborted && mountedRef.current) setOptionsMonitor(next);
+    }).catch((exc) => {
+      if (!controller.signal.aborted && mountedRef.current) setOptionsMonitorError(errorText(exc));
+    }).finally(() => {
+      if (!controller.signal.aborted && mountedRef.current) setOptionsMonitorLoading(false);
+    });
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+      optionsMonitorActionCtrlRef.current?.abort();
+      optionsMonitorActionCtrlRef.current = null;
+    };
   }, []);
 
   const toggleRisk = async (field: RiskSwitch, checked: boolean) => {
@@ -120,6 +183,55 @@ export function AlertSwitchboard({ riskForm, rules, loading, error, saveRisk, on
     } finally {
       announcementBusy.current = false;
       setAnnouncementSaving(null);
+    }
+  };
+
+  const toggleOptionsMonitor = async (checked: boolean) => {
+    if (
+      optionsMonitorBusy.current
+      || !optionsMonitor
+      || optionsMonitorLoading
+      || optionsMonitorError
+      || !mountedRef.current
+    ) {
+      return;
+    }
+    const previous = optionsMonitor;
+    optionsMonitorBusy.current = true;
+    setOptionsMonitorSaving(true);
+    setSaveError("");
+    const actionController = new AbortController();
+    optionsMonitorActionCtrlRef.current?.abort();
+    optionsMonitorActionCtrlRef.current = actionController;
+    setOptionsMonitor({
+      ...previous,
+      effective_mode: deriveOptionsMonitorMode(previous, checked),
+      settings: { ...previous.settings, enabled: checked }
+    });
+    try {
+      // 仅使用单字段 PATCH 更新 enabled，避免并发覆盖其他页面刚修改的静默时段或轮询参数。
+      const saved = await patchOptionsMonitorEnabled(checked, actionController.signal);
+      if (actionController.signal.aborted || !mountedRef.current) return;
+      setOptionsMonitor((current) => {
+        const base = current ?? previous;
+        return {
+          ...base,
+          effective_mode: deriveOptionsMonitorMode(base, saved.enabled),
+          settings: saved
+        };
+      });
+    } catch (exc) {
+      if (actionController.signal.aborted || !mountedRef.current) return;
+      setOptionsMonitor(previous);
+      setSaveError(`保存失败：${errorText(exc)}`);
+    } finally {
+      if (optionsMonitorActionCtrlRef.current === actionController) {
+        optionsMonitorActionCtrlRef.current = null;
+      }
+      optionsMonitorBusy.current = false;
+      if (mountedRef.current) {
+        setOptionsMonitorSaving(false);
+      }
     }
   };
 
@@ -177,6 +289,20 @@ export function AlertSwitchboard({ riskForm, rules, loading, error, saveRisk, on
         ))}
       </section>
       <Row label="手机价格提醒" status={phoneSummary} onConfigure={() => onNavigate("rules")} />
+      <Row
+        label="期权雷达告警"
+        href="?page=options-put&tab=monitor"
+        status={formatOptionsMonitorSummary(optionsMonitor, optionsMonitorLoading, optionsMonitorError)}
+        control={(
+          <Switch
+            aria-label="期权雷达告警"
+            checked={Boolean(optionsMonitor?.settings.enabled)}
+            loading={optionsMonitorSaving}
+            disabled={!optionsMonitor || optionsMonitorLoading || Boolean(optionsMonitorError) || optionsMonitorSaving}
+            onChange={(checked) => void toggleOptionsMonitor(checked)}
+          />
+        )}
+      />
     </section>
   );
 }
