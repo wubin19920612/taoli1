@@ -1,7 +1,9 @@
-"""192 槽 WS 差量驻留调度器：安全腿固定 + DEX/优质/探索软配额 + 防 Churn 滞回。"""
+"""192 槽 WS 差量驻留调度器：安全腿固定 + 可交易优先边筛选 + DEX/优质/探索软配额 + 防 Churn 滞回。"""
 from dataclasses import dataclass
 from itertools import combinations
 import math
+
+from .baseline import BATCH_URLS, pair_key, pair_key_v2, supported_base
 
 DEX_VENUES = frozenset(("aster", "hyperliquid", "lighter"))
 CROSSEX_LOW_FEE_CEX = frozenset(("binance", "okx", "bybit", "gate"))
@@ -15,6 +17,21 @@ MAX_DEX_PEERS = 2
 MAX_CEX_LEGS = 4
 EXPLORE_MIN_WAIT_BONUS = 10.0
 
+# 可交易优先评分与边界滞回参数：
+# ready 包得分区间 [20.0, 100.0]，warming 包严格压制在 [0.5, 12.0] (< 20.0 / 1.20)，
+# 保证就绪健康币稳定优先于 warming 币，且在 1.20x 挑战边际下兼顾流动性与真实净偏离。
+MAX_EXCESS_BPS = 100.0
+EXCESS_WEIGHT = 0.6
+VOL_WEIGHT = 5.0
+VOL_LOG_CAP = 4.0  # $100k -> 0, $1B+ -> 4.0 * 5.0 = 20.0
+READY_BASE_SCORE = 20.0
+WARMING_BASE_SCORE = 0.5
+WARMING_MAX_SPAN = 11.5
+LOW_FEE_CEX_BONUS = 3.0  # 等价约 5bp 往返费差（Bitget 6bp vs CrossEx 低费 CEX 3.5bp）
+RESIDENT_VOLUME_HYSTERESIS = 0.85
+DEFAULT_SHADOW_DEX_SLOT_CAP = 12
+DEFAULT_BASELINE_LIMITS = (50.0, 50.0)
+
 
 @dataclass(frozen=True, slots=True)
 class ResidencyPlan:
@@ -26,7 +43,21 @@ class ResidencyPlan:
     buckets: dict
 
 
+@dataclass(frozen=True, slots=True)
+class _EdgeEval:
+    ab_allowed: bool
+    ba_allowed: bool
+    ready: bool
+    excess_bps: float
+
+    @property
+    def any_allowed(self):
+        return self.ab_allowed or self.ba_allowed
+
+
 def _safe_float(value):
+    if isinstance(value, bool):
+        return 0.0
     try:
         out = float(value)
         return out if math.isfinite(out) and out > 0 else 0.0
@@ -34,105 +65,601 @@ def _safe_float(value):
         return 0.0
 
 
+def _safe_nonneg_float(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+        return out if math.isfinite(out) and out >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _safe_signed_float(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _normalize_baseline_limits(baseline_limits):
+    """校验基线上限必须为非负有限二元组；显式传 None 或非法值一律返回 None 触发 fail-closed 拦截。"""
+    if not isinstance(baseline_limits, (tuple, list)) or len(baseline_limits) != 2:
+        return None
+    max_base = _safe_nonneg_float(baseline_limits[0])
+    max_mad = _safe_nonneg_float(baseline_limits[1])
+    if max_base is None or max_mad is None:
+        return None
+    return (max_base, max_mad)
+
+
+def _quote_row(quotes, key):
+    if not isinstance(quotes, dict):
+        return {}
+    row = quotes.get(key)
+    return row if isinstance(row, dict) else {}
+
+
 def _quote_volume(quotes, key):
-    return _safe_float((quotes.get(key) or {}).get("volume"))
+    return _safe_float(_quote_row(quotes, key).get("volume"))
 
 
 def _quote_mid(quotes, key):
-    row = quotes.get(key) or {}
+    row = _quote_row(quotes, key)
     # 严禁采用 Lighter 失真的 last_trade_price 虚高价差来挤占 HL / Aster 的 WS 槽位。
     if row.get("price_basis") == "last_trade_price" or (isinstance(key, str) and key.startswith("lighter|")):
         return 0.0
     return _safe_float(row.get("mid"))
 
 
-def _max_spread_bps(quotes, legs_a, legs_b=None):
-    """基于批量 ticker 中间价估算组内跨所最大价差（封顶 300bp 防脏点支配）。"""
-    mids_a = [_quote_mid(quotes, i.market.key) for i in legs_a]
-    mids_a = [m for m in mids_a if m > 0]
-    if legs_b is None:
-        if len(mids_a) < 2:
-            return 0.0
-        lo, hi = min(mids_a), max(mids_a)
-        return min(300.0, (hi / lo - 1.0) * 10000.0) if lo > 0 else 0.0
-    mids_b = [_quote_mid(quotes, i.market.key) for i in legs_b]
-    mids_b = [m for m in mids_b if m > 0]
-    if not mids_a or not mids_b:
+def _vol_term(volume):
+    if volume <= 0:
         return 0.0
-    best = 0.0
-    for ma in mids_a:
-        for mb in mids_b:
-            lo, hi = (ma, mb) if ma <= mb else (mb, ma)
-            bps = (hi / lo - 1.0) * 10000.0
-            if bps > best:
-                best = bps
-    return min(300.0, best)
+    return max(0.0, min(VOL_LOG_CAP, math.log10(max(1.0, volume)) - 5.0)) * VOL_WEIGHT
 
 
-def _select_dex_pack(group, quotes, *, max_peers=MAX_DEX_PEERS, locked_keys=None):
+def _cooldown_active(cooldowns, key, now):
+    """fail-closed 冷却判定：键存在但到期值为 None/负值/脏/非有限/bool 时均维持冷却，绝不误放行。"""
+    if not isinstance(cooldowns, dict) or key not in cooldowns:
+        return False
+    expiry = _safe_nonneg_float(cooldowns.get(key))
+    if expiry is None:
+        return True
+    return expiry > now
+
+
+def _uses_v1_baseline(inst_a, inst_b):
+    return (
+        inst_a.spec.quote == "USDT"
+        and inst_b.spec.quote == "USDT"
+        and inst_a.market.exchange in BATCH_URLS
+        and inst_b.market.exchange in BATCH_URLS
+    )
+
+
+def collect_baseline_keys(eligible_groups):
+    """按通过预过滤的组收集去重后的 V1/V2 基线键（跳过不参与选包的 DEX<->DEX 对，供单次批量读）。"""
+    keys = []
+    seen = set()
+
+    def add(k):
+        if k not in seen:
+            seen.add(k)
+            keys.append(k)
+
+    for _, group in eligible_groups:
+        for a, b in combinations(group, 2):
+            if a.market.exchange == b.market.exchange:
+                continue
+            if a.market.exchange in DEX_VENUES and b.market.exchange in DEX_VENUES:
+                continue
+            base = a.base
+            if base != b.base or not supported_base(base):
+                continue
+            if _uses_v1_baseline(a, b):
+                try:
+                    add(pair_key(base, a.market.exchange, b.market.exchange))
+                except ValueError:
+                    continue
+            else:
+                for u, v in ((a, b), (b, a)):
+                    try:
+                        add(pair_key_v2(
+                            base, u.market.exchange, v.market.exchange,
+                            u.market.raw_symbol, v.market.raw_symbol,
+                            u.spec.quote, v.spec.quote,
+                        ))
+                    except ValueError:
+                        continue
+    return keys
+
+
+def _adjusted_mids(inst_a, inst_b, quotes, fx_rates):
+    mid_a = _quote_mid(quotes, inst_a.market.key)
+    mid_b = _quote_mid(quotes, inst_b.market.key)
+    if mid_a <= 0 or mid_b <= 0:
+        return None, None
+    qa, qb = inst_a.spec.quote, inst_b.spec.quote
+    if qa == qb:
+        return mid_a, mid_b
+    # 跨币种缺少新鲜 FX 时严禁静默用 1.0 伪造偏离；返回 None 暂停偏离打分，仅保留流动性排序。
+    rates = fx_rates if isinstance(fx_rates, dict) else {}
+    ra = 1.0 if qa == "USDT" else _safe_float(rates.get(qa))
+    rb = 1.0 if qb == "USDT" else _safe_float(rates.get(qb))
+    if ra <= 0 or rb <= 0:
+        return None, None
+    adj_a = mid_a * ra
+    adj_b = mid_b * rb
+    if not (math.isfinite(adj_a) and adj_a > 0 and math.isfinite(adj_b) and adj_b > 0):
+        return None, None
+    return adj_a, adj_b
+
+
+def _evaluate_edge(
+    inst_a,
+    inst_b,
+    quotes,
+    *,
+    baseline_states=None,
+    baseline_limits=DEFAULT_BASELINE_LIMITS,
+    fx_rates=None,
+    cooldowns=None,
+    now=0.0,
+    unknown_baseline_ineligible=False,
+):
+    if inst_a.market.exchange == inst_b.market.exchange:
+        return _EdgeEval(False, False, False, 0.0)
+
+    adj_a, adj_b = _adjusted_mids(inst_a, inst_b, quotes, fx_rates)
+    raw_ab = raw_ba = None
+    if adj_a is not None and adj_b is not None:
+        r_ab = (adj_b / adj_a - 1.0) * 10000.0
+        r_ba = (adj_a / adj_b - 1.0) * 10000.0
+        if math.isfinite(r_ab) and math.isfinite(r_ba):
+            raw_ab, raw_ba = r_ab, r_ba
+
+    norm_limits = _normalize_baseline_limits(baseline_limits)
+    if norm_limits is None:
+        return _EdgeEval(False, False, False, 0.0)
+    if baseline_states is None and not cooldowns and not unknown_baseline_ineligible:
+        best_raw = max(0.0, raw_ab, raw_ba) if raw_ab is not None else 0.0
+        return _EdgeEval(True, True, True, min(MAX_EXCESS_BPS, best_raw))
+
+    max_base, max_mad = norm_limits
+    base = inst_a.base
+    if base != inst_b.base or not supported_base(base):
+        if unknown_baseline_ineligible:
+            return _EdgeEval(False, False, False, 0.0)
+        best_raw = max(0.0, raw_ab, raw_ba) if raw_ab is not None else 0.0
+        return _EdgeEval(True, True, baseline_states is None, min(MAX_EXCESS_BPS, best_raw))
+
+    if _uses_v1_baseline(inst_a, inst_b):
+        try:
+            k = pair_key(base, inst_a.market.exchange, inst_b.market.exchange)
+        except ValueError:
+            return _EdgeEval(False, False, False, 0.0)
+        if _cooldown_active(cooldowns, k, now):
+            return _EdgeEval(False, False, False, 0.0)
+        if baseline_states is None:
+            if unknown_baseline_ineligible:
+                return _EdgeEval(False, False, False, 0.0)
+            best_raw = max(0.0, raw_ab, raw_ba) if raw_ab is not None else 0.0
+            return _EdgeEval(True, True, True, min(MAX_EXCESS_BPS, best_raw))
+        if k in baseline_states:
+            st = baseline_states[k]
+            if st is not None:
+                if (not isinstance(st, dict)
+                        or not isinstance(st.get("ready"), bool)
+                        or not isinstance(st.get("blocked"), bool)):
+                    return _EdgeEval(False, False, False, 0.0)
+                if st.get("blocked"):
+                    return _EdgeEval(False, False, False, 0.0)
+                if st.get("mad_bps") is not None and _safe_nonneg_float(st.get("mad_bps")) is None:
+                    return _EdgeEval(False, False, False, 0.0)
+                if st.get("ready"):
+                    bbps = _safe_signed_float(st.get("baseline_bps"))
+                    mbps = _safe_nonneg_float(st.get("mad_bps"))
+                    if bbps is None or mbps is None or abs(bbps) > max_base or mbps > max_mad:
+                        return _EdgeEval(False, False, False, 0.0)
+                    if raw_ab is None:
+                        return _EdgeEval(True, True, True, 0.0)
+                    denom = 1.0 + bbps / 10000.0
+                    rev_base = (-bbps / denom) if denom > 0 else -bbps
+                    if inst_a.market.exchange < inst_b.market.exchange:
+                        base_ab, base_ba = bbps, rev_base
+                    else:
+                        base_ab, base_ba = rev_base, bbps
+                    excess = max(0.0, raw_ab - base_ab, raw_ba - base_ba)
+                    return _EdgeEval(True, True, True, min(MAX_EXCESS_BPS, excess))
+            best_raw = max(0.0, raw_ab, raw_ba) if raw_ab is not None else 0.0
+            return _EdgeEval(True, True, False, min(MAX_EXCESS_BPS, best_raw))
+        if unknown_baseline_ineligible:
+            return _EdgeEval(False, False, False, 0.0)
+        best_raw = max(0.0, raw_ab, raw_ba) if raw_ab is not None else 0.0
+        return _EdgeEval(True, True, False, min(MAX_EXCESS_BPS, best_raw))
+
+    # V2 有向基线与有向冷却：独立裁决 a->b 与 b->a，绝不把被禁方向的偏离算给健康方向。
+    def eval_dir(buy_inst, sell_inst, raw_dir):
+        try:
+            k = pair_key_v2(
+                base,
+                buy_inst.market.exchange,
+                sell_inst.market.exchange,
+                buy_inst.market.raw_symbol,
+                sell_inst.market.raw_symbol,
+                buy_inst.spec.quote,
+                sell_inst.spec.quote,
+            )
+        except ValueError:
+            return False, False, 0.0
+        if _cooldown_active(cooldowns, k, now):
+            return False, False, 0.0
+        if baseline_states is None:
+            if unknown_baseline_ineligible:
+                return False, False, 0.0
+            return True, True, max(0.0, raw_dir) if raw_dir is not None else 0.0
+        if k in baseline_states:
+            st = baseline_states[k]
+            if st is not None:
+                if (not isinstance(st, dict)
+                        or not isinstance(st.get("ready"), bool)
+                        or not isinstance(st.get("blocked"), bool)):
+                    return False, False, 0.0
+                if st.get("blocked"):
+                    return False, False, 0.0
+                if st.get("mad_bps") is not None and _safe_nonneg_float(st.get("mad_bps")) is None:
+                    return False, False, 0.0
+                if st.get("ready"):
+                    bbps = _safe_signed_float(st.get("baseline_bps"))
+                    mbps = _safe_nonneg_float(st.get("mad_bps"))
+                    if bbps is None or mbps is None or abs(bbps) > max_base or mbps > max_mad:
+                        return False, False, 0.0
+                    ex = max(0.0, raw_dir - bbps) if raw_dir is not None else 0.0
+                    return True, True, ex
+            return True, False, max(0.0, raw_dir) if raw_dir is not None else 0.0
+        if unknown_baseline_ineligible:
+            return False, False, 0.0
+        return True, False, max(0.0, raw_dir) if raw_dir is not None else 0.0
+
+    ab_ok, ab_ready, ab_ex = eval_dir(inst_a, inst_b, raw_ab)
+    ba_ok, ba_ready, ba_ex = eval_dir(inst_b, inst_a, raw_ba)
+    if not ab_ok and not ba_ok:
+        return _EdgeEval(False, False, False, 0.0)
+    any_ready = (ab_ok and ab_ready) or (ba_ok and ba_ready)
+    if any_ready:
+        candidates = []
+        if ab_ok and ab_ready:
+            candidates.append(ab_ex)
+        if ba_ok and ba_ready:
+            candidates.append(ba_ex)
+        best_ex = max(candidates)
+    else:
+        candidates = []
+        if ab_ok:
+            candidates.append(ab_ex)
+        if ba_ok:
+            candidates.append(ba_ex)
+        best_ex = max(candidates)
+    return _EdgeEval(ab_ok, ba_ok, any_ready, min(MAX_EXCESS_BPS, best_ex))
+
+
+def _make_edge_cache(
+    quotes,
+    *,
+    baseline_states,
+    baseline_limits,
+    fx_rates,
+    cooldowns,
+    now,
+    unknown_baseline_ineligible=False,
+):
+    cache = {}
+    norm_limits = _normalize_baseline_limits(baseline_limits)
+    if norm_limits is None:
+        return lambda _a, _b: _EdgeEval(False, False, False, 0.0)
+
+    def eval_pair(inst_a, inst_b):
+        ka, kb = inst_a.market.key, inst_b.market.key
+        if ka == kb:
+            return _EdgeEval(False, False, False, 0.0)
+        if ka < kb:
+            pair = (ka, kb)
+            ev = cache.get(pair)
+            if ev is None:
+                ev = _evaluate_edge(
+                    inst_a, inst_b, quotes,
+                    baseline_states=baseline_states,
+                    baseline_limits=norm_limits,
+                    fx_rates=fx_rates,
+                    cooldowns=cooldowns,
+                    now=now,
+                    unknown_baseline_ineligible=unknown_baseline_ineligible,
+                )
+                cache[pair] = ev
+            return ev
+        pair = (kb, ka)
+        ev = cache.get(pair)
+        if ev is None:
+            ev = _evaluate_edge(
+                inst_b, inst_a, quotes,
+                baseline_states=baseline_states,
+                baseline_limits=norm_limits,
+                fx_rates=fx_rates,
+                cooldowns=cooldowns,
+                now=now,
+                unknown_baseline_ineligible=unknown_baseline_ineligible,
+            )
+            cache[pair] = ev
+        return _EdgeEval(ev.ba_allowed, ev.ab_allowed, ev.ready, ev.excess_bps)
+
+    return eval_pair
+
+
+def _leg_passes_volume(inst, quotes, volume_floors, *, is_resident=False, allow_empty_quotes=True):
+    if volume_floors is None:
+        return True
+    if not isinstance(volume_floors, dict):
+        return False
+    raw_floor = volume_floors.get(inst.market.exchange, volume_floors.get("default"))
+    floor = _safe_nonneg_float(raw_floor)
+    # 显式传入成交额门槛但该交易所/默认门槛缺失或非法（如 inf/NaN/负值/bool）时一律 fail-closed。
+    if floor is None:
+        return False
+    if floor == 0:
+        return True
+    if not quotes:
+        return bool(allow_empty_quotes)
+    row = _quote_row(quotes, inst.market.key)
+    if not row:
+        return False
+    vol = _safe_nonneg_float(row.get("volume"))
+    if vol is None:
+        return False
+    effective = floor * RESIDENT_VOLUME_HYSTERESIS if is_resident else floor
+    return vol >= effective
+
+
+def _pack_edges(pack, edge_fn, *, is_dex=False):
+    edges = []
+    if is_dex:
+        dex_legs = [i for i in pack if i.market.exchange in DEX_VENUES]
+        cex_legs = [i for i in pack if i.market.exchange not in DEX_VENUES]
+        for d in dex_legs:
+            for c in cex_legs:
+                ev = edge_fn(d, c)
+                if ev.any_allowed:
+                    edges.append((d, c, ev))
+    else:
+        for a, b in combinations(pack, 2):
+            ev = edge_fn(a, b)
+            if ev.any_allowed:
+                edges.append((a, b, ev))
+    return edges
+
+
+def _pack_components(pack, edge_fn, *, is_dex=False):
+    edges = _pack_edges(pack, edge_fn, is_dex=is_dex)
+    if not edges:
+        return []
+    adj = {}
+    for a, b, _ in edges:
+        ka, kb = a.market.key, b.market.key
+        adj.setdefault(ka, set()).add(kb)
+        adj.setdefault(kb, set()).add(ka)
+    by_key = {i.market.key: i for i in pack}
+    order_pos = {i.market.key: idx for idx, i in enumerate(pack)}
+    visited = set()
+    comps = []
+    for inst in pack:
+        start = inst.market.key
+        if start in visited or start not in adj:
+            continue
+        stack = [start]
+        comp_keys = set()
+        while stack:
+            cur = stack.pop()
+            if cur in comp_keys:
+                continue
+            comp_keys.add(cur)
+            visited.add(cur)
+            for nxt in adj.get(cur, ()):
+                if nxt not in comp_keys:
+                    stack.append(nxt)
+        ordered = tuple(by_key[k] for k in sorted(comp_keys, key=lambda x: order_pos[x]))
+        if len(ordered) >= 2:
+            comps.append(ordered)
+    return comps
+
+
+def _pack_legs_connected(pack, edge_fn, *, is_dex=False):
+    if len(pack) < 2:
+        return False
+    comps = _pack_components(pack, edge_fn, is_dex=is_dex)
+    return len(comps) == 1 and len(comps[0]) == len(pack)
+
+
+def _prune_resident_pack(kept_pack, quotes, edge_fn, *, is_dex=False):
+    """原驻留包若仅个别非固定腿失格或断边，按单连通分量裁剪保留唯一确定性最优合法原腿子包，绝不留断裂双分量或跨类偷换。"""
+    if len(kept_pack) < 2:
+        return ()
+    valid_comps = []
+    for comp in _pack_components(kept_pack, edge_fn, is_dex=is_dex):
+        if is_dex:
+            if not (any(i.market.exchange in DEX_VENUES for i in comp)
+                    and any(i.market.exchange not in DEX_VENUES for i in comp)):
+                continue
+        elif any(i.market.exchange in DEX_VENUES for i in comp):
+            continue
+        score, is_ready = _pack_score(comp, quotes, edge_fn, is_dex=is_dex)
+        valid_comps.append(((is_ready, score, len(comp), tuple(i.market.key for i in comp)), comp))
+    if not valid_comps:
+        return ()
+    valid_comps.sort(key=lambda item: item[0], reverse=True)
+    return valid_comps[0][1]
+
+
+def _pack_score(pack, quotes, edge_fn=None, *, is_dex=False, fx_rates=None):
+    if edge_fn is None:
+        edge_fn = _make_edge_cache(
+            quotes, baseline_states=None, baseline_limits=DEFAULT_BASELINE_LIMITS,
+            fx_rates=fx_rates, cooldowns=None, now=0.0,
+        )
+    vols = sorted(_quote_volume(quotes, i.market.key) for i in pack)
+    weak_vol = vols[0] if vols else 0.0
+    second_vol = vols[-2] if len(vols) >= 2 else weak_vol
+    vol_term = _vol_term(weak_vol if is_dex else second_vol)
+    edges = _pack_edges(pack, edge_fn, is_dex=is_dex)
+    if not edges:
+        return 0.0, False
+    any_ready = any(ev.ready for _, _, ev in edges)
+    if any_ready:
+        best_excess = max(ev.excess_bps for _, _, ev in edges if ev.ready)
+        score = READY_BASE_SCORE + min(MAX_EXCESS_BPS, best_excess) * EXCESS_WEIGHT + vol_term
+        return score, True
+    best_excess = max(ev.excess_bps for _, _, ev in edges)
+    max_norm = MAX_EXCESS_BPS * EXCESS_WEIGHT + VOL_LOG_CAP * VOL_WEIGHT
+    raw_norm = min(1.0, (min(MAX_EXCESS_BPS, best_excess) * EXCESS_WEIGHT + vol_term) / max_norm)
+    return WARMING_BASE_SCORE + raw_norm * WARMING_MAX_SPAN, False
+
+
+def _peer_rank_score(cex_inst, ev, quotes):
+    low_fee = LOW_FEE_CEX_BONUS if cex_inst.market.exchange in CROSSEX_LOW_FEE_CEX else 0.0
+    return ev.excess_bps * EXCESS_WEIGHT + _vol_term(_quote_volume(quotes, cex_inst.market.key)) + low_fee
+
+
+def _select_dex_pack(
+    group,
+    quotes,
+    edge_fn=None,
+    *,
+    max_peers=MAX_DEX_PEERS,
+    dex_live_exchanges=None,
+    locked_keys=None,
+):
+    if edge_fn is None:
+        edge_fn = _make_edge_cache(
+            quotes, baseline_states=None, baseline_limits=DEFAULT_BASELINE_LIMITS,
+            fx_rates=None, cooldowns=None, now=0.0,
+        )
     by_key = {i.market.key: i for i in group}
     if locked_keys and all(k in by_key for k in locked_keys):
         locked_pack = tuple(by_key[k] for k in locked_keys)
         if (any(i.market.exchange in DEX_VENUES for i in locked_pack)
-                and any(i.market.exchange not in DEX_VENUES for i in locked_pack)):
+                and any(i.market.exchange not in DEX_VENUES for i in locked_pack)
+                and _pack_legs_connected(locked_pack, edge_fn, is_dex=True)):
             return locked_pack
+
     dex_legs = [i for i in group if i.market.exchange in DEX_VENUES]
     cex_legs = [i for i in group if i.market.exchange not in DEX_VENUES]
     if not dex_legs or not cex_legs:
         return ()
-    # 选定一条最优 DEX 腿（防同币多 DEX 膨胀占槽），再配至多两条高流动性低费 CEX 腿。
-    dex_sorted = sorted(
-        dex_legs,
-        key=lambda i: (
-            _max_spread_bps(quotes, [i], cex_legs),
-            _quote_volume(quotes, i.market.key),
-            i.market.key,
-        ),
-        reverse=True,
-    )
-    cex_sorted = sorted(
-        cex_legs,
-        key=lambda i: (
-            _quote_volume(quotes, i.market.key) > 0,
-            i.market.exchange in CROSSEX_LOW_FEE_CEX,
-            _quote_volume(quotes, i.market.key),
-            i.market.key,
-        ),
-        reverse=True,
-    )
-    return (dex_sorted[0],) + tuple(cex_sorted[:max_peers])
+
+    # 先验证健康 DEX<->CEX 边再选最优 DEX 腿，避免“无健康对腿的 DEX 腿”压死同币健康 DEX 腿。
+    best_choice = None
+    for d in dex_legs:
+        healthy_peers = []
+        for c in cex_legs:
+            ev = edge_fn(d, c)
+            if ev.any_allowed:
+                healthy_peers.append((c, ev))
+        if not healthy_peers:
+            continue
+        healthy_peers.sort(
+            key=lambda item: (
+                item[1].ready,
+                _quote_volume(quotes, item[0].market.key) > 0,
+                _peer_rank_score(item[0], item[1], quotes),
+                item[0].market.exchange in CROSSEX_LOW_FEE_CEX,
+                _quote_volume(quotes, item[0].market.key),
+                item[0].market.key,
+            ),
+            reverse=True,
+        )
+        pack = (d,) + tuple(c for c, _ in healthy_peers[:max_peers])
+        score, is_ready = _pack_score(pack, quotes, edge_fn, is_dex=True)
+        is_live = dex_live_exchanges is None or d.market.exchange in dex_live_exchanges
+        rank = (is_live, is_ready, score, _quote_volume(quotes, d.market.key), d.market.key)
+        if best_choice is None or rank > best_choice[0]:
+            best_choice = (rank, pack)
+    return best_choice[1] if best_choice is not None else ()
 
 
-def _select_cex_pack(group, quotes, *, max_legs=MAX_CEX_LEGS, locked_keys=None):
+def _select_cex_pack(group, quotes, edge_fn=None, *, max_legs=MAX_CEX_LEGS, locked_keys=None):
+    if edge_fn is None:
+        edge_fn = _make_edge_cache(
+            quotes, baseline_states=None, baseline_limits=DEFAULT_BASELINE_LIMITS,
+            fx_rates=None, cooldowns=None, now=0.0,
+        )
     by_key = {i.market.key: i for i in group}
     if locked_keys and len(locked_keys) >= 2 and all(k in by_key for k in locked_keys):
-        return tuple(by_key[k] for k in locked_keys)
+        locked_pack = tuple(by_key[k] for k in locked_keys)
+        if _pack_legs_connected(locked_pack, edge_fn, is_dex=False):
+            return locked_pack
+
     cex_legs = [i for i in group if i.market.exchange not in DEX_VENUES]
     if len(cex_legs) < 2:
         return ()
-    cex_sorted = sorted(
-        cex_legs,
-        key=lambda i: (_quote_volume(quotes, i.market.key), i.market.exchange in CROSSEX_LOW_FEE_CEX, i.market.key),
-        reverse=True,
+
+    healthy_edges = []
+    for a, b in combinations(cex_legs, 2):
+        ev = edge_fn(a, b)
+        if ev.any_allowed:
+            va = _quote_volume(quotes, a.market.key)
+            vb = _quote_volume(quotes, b.market.key)
+            both_low_fee = (
+                LOW_FEE_CEX_BONUS
+                if (a.market.exchange in CROSSEX_LOW_FEE_CEX and b.market.exchange in CROSSEX_LOW_FEE_CEX)
+                else 0.0
+            )
+            edge_score = ev.excess_bps * EXCESS_WEIGHT + _vol_term(min(va, vb)) + both_low_fee
+            healthy_edges.append((
+                (ev.ready, edge_score, max(va, vb), a.market.key, b.market.key),
+                a, b,
+            ))
+    if not healthy_edges:
+        return ()
+
+    healthy_edges.sort(key=lambda item: item[0], reverse=True)
+    _, first, second = healthy_edges[0]
+    chosen = [first, second]
+    chosen_keys = {first.market.key, second.market.key}
+    while len(chosen) < max_legs:
+        best_next = None
+        for cand in cex_legs:
+            if cand.market.key in chosen_keys:
+                continue
+            links = [edge_fn(cand, peer) for peer in chosen]
+            links = [ev for ev in links if ev.any_allowed]
+            if not links:
+                continue
+            any_ready = any(ev.ready for ev in links)
+            best_ex = max(ev.excess_bps for ev in links if ev.ready) if any_ready else max(ev.excess_bps for ev in links)
+            vc = _quote_volume(quotes, cand.market.key)
+            low_fee = LOW_FEE_CEX_BONUS if cand.market.exchange in CROSSEX_LOW_FEE_CEX else 0.0
+            rank = (any_ready, best_ex * EXCESS_WEIGHT + _vol_term(vc) + low_fee, cand.market.exchange in CROSSEX_LOW_FEE_CEX, vc, cand.market.key)
+            if best_next is None or rank > best_next[0]:
+                best_next = (rank, cand)
+        if best_next is None:
+            break
+        chosen.append(best_next[1])
+        chosen_keys.add(best_next[1].market.key)
+    return tuple(chosen)
+
+
+def _pack_is_shadow_dex(pack, dex_live_exchanges):
+    if dex_live_exchanges is None:
+        return False
+    return any(
+        i.market.exchange in DEX_VENUES and i.market.exchange not in dex_live_exchanges
+        for i in pack
     )
-    return tuple(cex_sorted[:max_legs])
 
 
-def _pack_score(pack, quotes, *, is_dex=False):
-    vols = sorted(_quote_volume(quotes, i.market.key) for i in pack)
-    weak_vol = vols[0] if vols else 0.0
-    second_vol = vols[-2] if len(vols) >= 2 else weak_vol
-    vol_term = math.log10(max(1.0, weak_vol if is_dex else second_vol))
-    if is_dex:
-        dex_legs = [i for i in pack if i.market.exchange in DEX_VENUES]
-        cex_legs = [i for i in pack if i.market.exchange not in DEX_VENUES]
-        spread_bps = _max_spread_bps(quotes, dex_legs, cex_legs)
-    else:
-        spread_bps = _max_spread_bps(quotes, pack)
-    return spread_bps * 0.5 + vol_term * 2.0
-
-
-def _build_allowed_edges(markets, classes):
+def _build_allowed_edges(markets, classes, *, edge_fn=None, leg_open_ok=None):
+    """逐方向裁决候选开仓边：即使端点被 pinned（仅保障订阅与平仓盘口），禁用方向或低于成交额下限的腿也不得放行新开候选。"""
     by_class = {}
     for key, inst in markets.items():
         cid = classes.get(key)
@@ -141,14 +668,25 @@ def _build_allowed_edges(markets, classes):
     edges = set()
     for members in by_class.values():
         for a, b in combinations(members, 2):
-            if a.market.exchange != b.market.exchange:
-                edges.add((a.market.key, b.market.key))
-                edges.add((b.market.key, a.market.key))
+            if a.market.exchange == b.market.exchange:
+                continue
+            if leg_open_ok is not None and (not leg_open_ok(a) or not leg_open_ok(b)):
+                continue
+            ka, kb = a.market.key, b.market.key
+            if edge_fn is None:
+                edges.add((ka, kb))
+                edges.add((kb, ka))
+                continue
+            ev = edge_fn(a, b)
+            if ev.ab_allowed:
+                edges.add((ka, kb))
+            if ev.ba_allowed:
+                edges.add((kb, ka))
     return frozenset(edges)
 
 
 class ResidencyPlanner:
-    """有界 192 槽调度器：安全腿固定 + 50/35/15 软配额 + 滞回防抖。"""
+    """有界 192 槽调度器：安全腿固定 + 可交易边过滤 + 50/35/15 软配额 + 影子硬顶 + 滞回防抖。"""
 
     def __init__(
         self,
@@ -159,6 +697,7 @@ class ResidencyPlanner:
         challenger_margin=CHALLENGER_MARGIN,
         rotation_window_seconds=ROTATION_WINDOW_SECONDS,
         max_rotations_per_window=MAX_ROTATIONS_PER_WINDOW,
+        shadow_dex_slot_cap=DEFAULT_SHADOW_DEX_SLOT_CAP,
     ):
         self.capacity = int(capacity)
         self.min_residency_seconds = float(min_residency_seconds)
@@ -166,13 +705,18 @@ class ResidencyPlanner:
         self.challenger_margin = float(challenger_margin)
         self.rotation_window_seconds = float(rotation_window_seconds)
         self.max_rotations_per_window = int(max_rotations_per_window)
-        self._resident_groups = {}     # identity -> {'entered_at': float, 'bucket': str, 'keys': tuple, 'is_dex': bool}
-        self._challenger_streaks = {}  # identity -> int
+        self.shadow_dex_slot_cap = max(0, int(shadow_dex_slot_cap))
+        self._resident_groups = {}     # identity -> {'entered_at', 'bucket', 'keys', 'is_dex', 'is_shadow_dex'}
+        self._live_extras = {}         # identity -> market_key（已旁路挂载的 live DEX 腿，支持 Stage A->B 无缝晋升与余槽增挂）
+        self._shadow_extras = {}       # identity -> market_key（已旁路挂载的影子 DEX 腿，供有余槽时跨轮稳态保留）
+        self._challenger_streaks = {}  # identity -> (streak: int, keys: tuple, is_shadow: bool)
         self._rotations = []           # timestamps of non-pinned evictions
         self._last_seen_in_ws = {}     # identity -> float
 
     def reset(self):
         self._resident_groups.clear()
+        self._live_extras.clear()
+        self._shadow_extras.clear()
         self._challenger_streaks.clear()
         self._rotations.clear()
         self._last_seen_in_ws.clear()
@@ -181,9 +725,36 @@ class ResidencyPlanner:
         cutoff = now - self.rotation_window_seconds
         self._rotations = [t for t in self._rotations if t >= cutoff]
 
-    def plan(self, eligible_groups, quotes, *, pinned_keys=(), pinned_instruments=None, now=0.0):
+    def plan(
+        self,
+        eligible_groups,
+        quotes,
+        *,
+        pinned_keys=(),
+        pinned_instruments=None,
+        now=0.0,
+        volume_floors=None,
+        baseline_states=None,
+        baseline_limits=DEFAULT_BASELINE_LIMITS,
+        fx_rates=None,
+        cooldowns=None,
+        dex_live_exchanges=None,
+        shadow_dex_slot_cap=None,
+        unknown_baseline_ineligible=False,
+    ):
         self._prune_rotations(now)
         pinned_set = frozenset(pinned_keys)
+        eff_shadow_cap = self.shadow_dex_slot_cap if shadow_dex_slot_cap is None else max(0, int(shadow_dex_slot_cap))
+        edge_fn = _make_edge_cache(
+            quotes,
+            baseline_states=baseline_states,
+            baseline_limits=baseline_limits,
+            fx_rates=fx_rates,
+            cooldowns=cooldowns,
+            now=now,
+            unknown_baseline_ineligible=unknown_baseline_ineligible,
+        )
+
         by_key = {}
         key_class = {}
         for identity, group in eligible_groups:
@@ -207,65 +778,268 @@ class ResidencyPlanner:
                 classes[key] = key_class[key]
             active_pinned.add(key)
 
+        def _leg_open_ok(inst):
+            return _leg_passes_volume(inst, quotes, volume_floors, is_resident=False, allow_empty_quotes=False)
+
         pinned_overflow = len(markets) > self.capacity
         if pinned_overflow:
-            # 溢出提前返回前同样结算状态：清零所有挑战计数，并将被移出普通组记为离开时间。
             self._challenger_streaks = {}
+            self._live_extras = {}
+            self._shadow_extras = {}
             for ident in self._resident_groups:
                 self._last_seen_in_ws[ident] = now
             self._resident_groups = {}
             return ResidencyPlan(
                 markets=markets,
                 classes=classes,
-                allowed_edges=_build_allowed_edges(markets, classes),
+                allowed_edges=_build_allowed_edges(markets, classes, edge_fn=edge_fn, leg_open_ok=_leg_open_ok),
                 pinned_keys=frozenset(active_pinned),
                 pinned_overflow=True,
                 buckets={"pinned": len(markets), "dex": 0, "cex": 0, "explore": 0},
             )
 
-        # 构建候选包：未满最小驻留期且原腿仍在场的已驻留组全局锁包预留，防止配额波动或新增 DEX 腿导致提前失锁。
-        locked_residents = []
-        dex_candidates = []
-        cex_candidates = []
+        # 构建候选包：已驻留组若仅个别非固定腿失格/断边，只收缩至仍连通的合法原腿子包，
+        # 若原包彻底失效则退出驻留（新组合作为全新挑战者参与竞争，绝不继承旧入场时间或跨类偷换）。
+        locked_live = []       # (identity, bucket, pack, score, is_dex, False, entered_at)
+        locked_shadow = []     # (identity, bucket, pack, score, True, True, entered_at)
+        mature_live = []       # (identity, bucket, pack, score, is_dex, False)
+        mature_shadow = []     # (identity, bucket, pack, score, True, True)
+        shadow_res_groups = {} # identity -> strict challenger_group（供被影子硬顶拒收的原驻留 shadow 同轮回退 live CEX）
+        dex_challengers = []   # (identity, pack, score, True, is_shadow)
+        cex_challengers = []   # (identity, pack, score, False, False)
+        group_shadow_dex = {}  # identity -> 严格达标的非活 DEX 腿列表（供余槽旁路挂载，覆盖原驻留与新入场 live CEX）
         eligible_identities = set()
-        for identity, group in eligible_groups:
-            group_by_key = {i.market.key: i for i in group}
-            prev_res = self._resident_groups.get(identity)
-            if (prev_res is not None
-                    and len(prev_res["keys"]) >= 2
-                    and all(k in group_by_key for k in prev_res["keys"])):
-                orig_pack = tuple(group_by_key[k] for k in prev_res["keys"])
-                is_dex = bool(prev_res.get("is_dex"))
-                score = _pack_score(orig_pack, quotes, is_dex=is_dex)
-                if now - prev_res["entered_at"] < self.min_residency_seconds:
-                    locked_residents.append((identity, prev_res["bucket"], orig_pack, score, is_dex, prev_res["entered_at"]))
-                elif is_dex:
-                    dex_candidates.append((identity, orig_pack, score, True))
-                else:
-                    cex_candidates.append((identity, orig_pack, score, False))
-                eligible_identities.add(identity)
-                continue
+        retired_residents = set()
 
-            locked_keys = prev_res["keys"] if prev_res is not None else None
-            dpack = _select_dex_pack(group, quotes, locked_keys=locked_keys if (prev_res and prev_res.get("is_dex")) else None)
-            if len(dpack) >= 2:
-                dex_candidates.append((identity, dpack, _pack_score(dpack, quotes, is_dex=True), True))
-                eligible_identities.add(identity)
+        for identity, group in eligible_groups:
+            prev_res = self._resident_groups.get(identity)
+            prev_keys = set(prev_res["keys"]) if prev_res is not None else set()
+            filtered_group = tuple(
+                inst for inst in group
+                if _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys))
+            )
+            if len(filtered_group) < 2:
                 continue
-            cpack = _select_cex_pack(group, quotes, locked_keys=locked_keys if (prev_res and not prev_res.get("is_dex")) else None)
+            strict_group = (
+                tuple(inst for inst in group if _leg_passes_volume(inst, quotes, volume_floors, is_resident=False))
+                if prev_res is not None else filtered_group
+            )
+            if dex_live_exchanges is not None:
+                s_dex = tuple(
+                    i for i in strict_group
+                    if i.market.exchange in DEX_VENUES and i.market.exchange not in dex_live_exchanges
+                )
+                if s_dex:
+                    group_shadow_dex[identity] = s_dex
+            group_by_key = {i.market.key: i for i in filtered_group}
+            strict_by_key = {i.market.key: i for i in strict_group}
+
+            if prev_res is not None and len(prev_res["keys"]) >= 2:
+                is_dex = bool(prev_res.get("is_dex"))
+                kept_orig = tuple(group_by_key[k] for k in prev_res["keys"] if k in group_by_key)
+                surviving = _prune_resident_pack(kept_orig, quotes, edge_fn, is_dex=is_dex)
+                if surviving:
+                    score, _ = _pack_score(surviving, quotes, edge_fn, is_dex=is_dex)
+                    cur_shadow = _pack_is_shadow_dex(surviving, dex_live_exchanges) if is_dex else False
+                    extra_inst = None
+                    promoted_score = score
+                    if not is_dex:
+                        prev_extra_key = self._live_extras.get(identity) or self._shadow_extras.get(identity)
+                        if prev_extra_key is not None:
+                            cand_d = strict_by_key.get(prev_extra_key)
+                            if (cand_d is not None
+                                    and cand_d.market.exchange in DEX_VENUES
+                                    and (dex_live_exchanges is None or cand_d.market.exchange in dex_live_exchanges)
+                                    and cand_d.market.key not in {i.market.key for i in surviving}):
+                                already_pinned = cand_d.market.key in active_pinned and cand_d.market.key in markets
+                                if _leg_open_ok(cand_d):
+                                    open_cex = tuple(c for c in surviving if _leg_open_ok(c))
+                                    linked_cex = tuple(c for c in open_cex if edge_fn(cand_d, c).any_allowed)
+                                    if linked_cex:
+                                        extra_inst = cand_d
+                                        dex_score, _ = _pack_score((cand_d,) + linked_cex, quotes, edge_fn, is_dex=True)
+                                        promoted_score = max(score, dex_score)
+                                elif already_pinned and not quotes:
+                                    # 空行情时仍被 pin 的原旁路腿占 0 增量槽：保留跨轮记忆；若配置了正成交额门槛，开仓边仍由 _build_allowed_edges 严格拦截。
+                                    if any(edge_fn(cand_d, c).any_allowed for c in surviving):
+                                        extra_inst = cand_d
+                                        promoted_score = score
+                    bname = prev_res["bucket"] if prev_res["bucket"] in ("dex", "cex", "explore") else ("dex" if is_dex else "cex")
+                    # Stage B -> A 降级为 shadow 时解除 15m 锁包以立即接受硬顶裁减；
+                    # Stage A -> B 晋升为 live 时原地保留（零轮换）并立即归还影子额度。
+                    downgraded_to_shadow = cur_shadow and (prev_res.get("is_shadow_dex") is False)
+                    if now - prev_res["entered_at"] < self.min_residency_seconds and not downgraded_to_shadow:
+                        if cur_shadow:
+                            locked_shadow.append((identity, bname, surviving, score, is_dex, True, prev_res["entered_at"]))
+                            shadow_res_groups[identity] = strict_group
+                        else:
+                            locked_live.append((identity, bname, surviving, score, is_dex, False, prev_res["entered_at"], extra_inst, promoted_score))
+                    else:
+                        if cur_shadow:
+                            mature_shadow.append((identity, bname, surviving, score, is_dex, True))
+                            shadow_res_groups[identity] = strict_group
+                        else:
+                            mature_live.append((identity, bname, surviving, score, is_dex, False, extra_inst, promoted_score))
+                    eligible_identities.add(identity)
+                    continue
+                # 原包已完全失效：注销旧驻留身份，下方若有全新合法组包则以全新挑战者身份入场。
+                retired_residents.add(identity)
+
+            # 对新组合严格按新挑战者门槛（非 85% 滞回）过滤，防止失格残腿借重选钻空子。
+            challenger_group = strict_group
+            if len(challenger_group) < 2:
+                continue
+            dpack = _select_dex_pack(
+                challenger_group,
+                quotes,
+                edge_fn,
+                dex_live_exchanges=dex_live_exchanges,
+                locked_keys=None,
+            )
+            if len(dpack) >= 2:
+                score, _ = _pack_score(dpack, quotes, edge_fn, is_dex=True)
+                is_shadow = _pack_is_shadow_dex(dpack, dex_live_exchanges)
+                if not is_shadow:
+                    dex_challengers.append((identity, dpack, score, True, False))
+                    eligible_identities.add(identity)
+                    continue
+                cpack = _select_cex_pack(challenger_group, quotes, edge_fn, locked_keys=None)
+                if len(cpack) >= 2:
+                    cscore, _ = _pack_score(cpack, quotes, edge_fn, is_dex=False)
+                    # 只要同组存在合法 live CEX 包，一律直接进入 live CEX 优先通道（绝不被任何 shadow 抢槽）；
+                    # 其影子 DEX 腿统一由末段余槽旁路挂载逻辑按真实连通边与剩余硬顶处理。
+                    cex_challengers.append((identity, cpack, cscore, False, False))
+                    eligible_identities.add(identity)
+                    continue
+                shadow_non_pinned = sum(1 for i in dpack if i.market.key not in active_pinned)
+                if shadow_non_pinned <= eff_shadow_cap:
+                    dex_challengers.append((identity, dpack, score, True, True))
+                    eligible_identities.add(identity)
+                continue
+            cpack = _select_cex_pack(challenger_group, quotes, edge_fn, locked_keys=None)
             if len(cpack) >= 2:
-                cex_candidates.append((identity, cpack, _pack_score(cpack, quotes, is_dex=False), False))
+                score, _ = _pack_score(cpack, quotes, edge_fn, is_dex=False)
+                cex_challengers.append((identity, cpack, score, False, False))
                 eligible_identities.add(identity)
 
         for ident in list(self._resident_groups):
-            if ident not in eligible_identities:
+            if ident not in eligible_identities or ident in retired_residents:
                 self._last_seen_in_ws[ident] = now
                 del self._resident_groups[ident]
                 self._challenger_streaks.pop(ident, None)
 
-        has_dex = bool(dex_candidates) or any(item[4] for item in locked_residents)
-        has_cex = bool(cex_candidates) or any(not item[4] for item in locked_residents)
-        free_total = max(0, self.capacity - len(markets))
+        chosen_entries = []  # list of (identity, bucket, keys, is_dex, is_shadow_dex)
+        chosen_identities = set()
+        shadow_dex_keys = set()
+        bucket_counts = {"pinned": len(markets), "dex": 0, "cex": 0, "explore": 0}
+        round_won_challengers = {}  # ident -> (pack_keys, is_shadow)
+        round_promoted_challengers = set()
+        reset_entered_identities = set()
+
+        def marginal_cost(pack, extra_existing=None):
+            existing = markets if extra_existing is None else (markets.keys() | extra_existing)
+            return sum(1 for i in pack if i.market.key not in existing)
+
+        def shadow_fits(pack, is_shadow):
+            if not is_shadow:
+                return True
+            non_pinned_keys = {i.market.key for i in pack if i.market.key not in active_pinned}
+            return len(shadow_dex_keys | non_pinned_keys) <= eff_shadow_cap
+
+        def add_pack(identity, pack, bucket, is_dex, is_shadow, *, enforce_shadow_cap=True):
+            if identity in chosen_identities:
+                return False
+            if enforce_shadow_cap and not shadow_fits(pack, is_shadow):
+                return False
+            cost = marginal_cost(pack)
+            if len(markets) + cost > self.capacity:
+                return False
+            for inst in pack:
+                k = inst.market.key
+                if k not in markets:
+                    markets[k] = inst
+                classes[k] = identity
+            if is_shadow:
+                for inst in pack:
+                    if inst.market.key not in active_pinned:
+                        shadow_dex_keys.add(inst.market.key)
+            chosen_entries.append((identity, bucket, tuple(i.market.key for i in pack), is_dex, is_shadow))
+            chosen_identities.add(identity)
+            bucket_counts[bucket] += cost
+            return True
+
+        # 1) 严格分层全序预留：pinned > 全部 locked_live 核心 > 全部 mature_live 核心 >
+        #    已晋升 live DEX 旁路腿（先锁后熟，原子合入所属组贯穿 Step 2/3a/3b 与重建）> locked_shadow > mature_shadow。
+        # 先确保全部 live 核心组入槽再附加旁路腿，杜绝先处理组的旁路腿挤掉后处理组的锁定/成熟核心腿。
+        entry_idx_by_id = {}
+        mature_idx_by_id = {}
+        pending_live_extras = []  # list of (priority_tier, sort_score, identity, bname, extra_inst, promoted_score)
+
+        locked_live.sort(key=lambda item: (item[6], -item[3], item[0]))
+        for identity, bname, pack, _, is_dex, _, entered_at, extra_inst, promoted_score in locked_live:
+            if add_pack(identity, pack, bname, is_dex, False, enforce_shadow_cap=False):
+                entry_idx_by_id[identity] = len(chosen_entries) - 1
+                if extra_inst is not None:
+                    pending_live_extras.append((0, entered_at, -promoted_score, identity, bname, extra_inst, promoted_score))
+
+        kept_mature = []
+        mature_live.sort(key=lambda x: (x[3], x[0]), reverse=True)
+        for identity, bname, pack, score, is_dex, _, extra_inst, promoted_score in mature_live:
+            if add_pack(identity, pack, bname, is_dex, False, enforce_shadow_cap=False):
+                entry_idx_by_id[identity] = len(chosen_entries) - 1
+                mature_idx_by_id[identity] = len(kept_mature)
+                kept_mature.append((identity, bname, pack, score, is_dex, False))
+                if extra_inst is not None:
+                    pending_live_extras.append((1, 0.0, -promoted_score, identity, bname, extra_inst, promoted_score))
+
+        # 旁路腿附加顺序：所有锁定组优先于成熟组；锁定组内按 entered_at 升序（再按 promoted_score 降序），
+        # 成熟组内与 mature_live 一致按 promoted_score 降序择优。
+        pending_live_extras.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        eligible_live_extras = {}
+        for _, _, _, identity, bname, extra_inst, promoted_score in pending_live_extras:
+            k = extra_inst.market.key
+            eligible_live_extras[identity] = k
+            cost = 0 if k in markets else 1
+            if len(markets) + cost > self.capacity:
+                continue
+            if k not in markets:
+                markets[k] = extra_inst
+            classes[k] = identity
+            bucket_counts[bname] += cost
+            ce_idx = entry_idx_by_id[identity]
+            ce_id, ce_b, ce_keys, ce_dex, ce_sh = chosen_entries[ce_idx]
+            chosen_entries[ce_idx] = (ce_id, ce_b, ce_keys + (k,), ce_dex, ce_sh)
+            if identity in mature_idx_by_id:
+                km_idx = mature_idx_by_id[identity]
+                km_id, km_b, km_pack, _, km_dex, km_sh = kept_mature[km_idx]
+                kept_mature[km_idx] = (km_id, km_b, km_pack + (extra_inst,), promoted_score, km_dex, km_sh)
+
+        locked_shadow.sort(key=lambda item: (item[6], -item[3], item[0]))
+        for identity, bname, pack, _, is_dex, _, _ in locked_shadow:
+            add_pack(identity, pack, bname, is_dex, True, enforce_shadow_cap=True)
+
+        mature_shadow.sort(key=lambda x: (x[3], x[0]), reverse=True)
+        for item in mature_shadow:
+            identity, bname, pack, score, is_dex, _ = item
+            if add_pack(identity, pack, bname, is_dex, True, enforce_shadow_cap=True):
+                kept_mature.append(item)
+
+        # 若原驻留 shadow 包因硬顶收紧/解除 pin/Stage B->A 未获预留，当轮立即回退用其合法 live CEX 包竞争，
+        # 并在随后重算软配额；若以全新 CEX 包入场则重置其 entered_at 享受完整最短驻留期。
+        for ident, strict_grp in shadow_res_groups.items():
+            if ident in chosen_identities or len(strict_grp) < 2:
+                continue
+            cpack = _select_cex_pack(strict_grp, quotes, edge_fn, locked_keys=None)
+            if len(cpack) >= 2:
+                cscore, _ = _pack_score(cpack, quotes, edge_fn, is_dex=False)
+                cex_challengers.append((ident, cpack, cscore, False, False))
+                reset_entered_identities.add(ident)
+
+        live_dex_challengers = [c for c in dex_challengers if not c[4]]
+        shadow_dex_challengers = [c for c in dex_challengers if c[4]]
+        has_dex = any(e[3] for e in chosen_entries) or bool(live_dex_challengers) or (eff_shadow_cap > 0 and bool(shadow_dex_challengers))
+        has_cex = any(not e[3] for e in chosen_entries) or bool(cex_challengers)
+        free_total = max(0, self.capacity - len(active_pinned))
         target_dex = int(free_total * 0.35)
         target_cex = int(free_total * 0.50)
         if not has_cex:
@@ -276,192 +1050,389 @@ class ResidencyPlanner:
             target_dex = 0
         target_explore = max(0, free_total - target_dex - target_cex)
 
-        chosen_entries = []  # list of (identity, bucket, keys, is_dex)
-        chosen_identities = set()
-        bucket_counts = {"pinned": len(markets), "dex": 0, "cex": 0, "explore": 0}
-        # 独立规划轮次内每组最多累加一次挑战胜出；本轮未胜出者清零。
-        round_won_challengers = set()
-        round_promoted_challengers = set()
+        # 2) 按 35/50/15 软配额填充真正空闲的剩余槽位：先完成所有 live 挑战者各桶及溢出填充，再接纳 shadow（受硬顶约束），
+        # 确保 shadow 包绝不挤占本可溢出入场的 live CEX / live DEX 包。
 
-        def marginal_cost(pack, extra_existing=None):
-            existing = markets if extra_existing is None else (markets.keys() | extra_existing)
-            return sum(1 for i in pack if i.market.key not in existing)
-
-        def add_pack(identity, pack, bucket, is_dex):
-            if identity in chosen_identities:
-                return False
-            cost = marginal_cost(pack)
-            if len(markets) + cost > self.capacity:
-                return False
-            for inst in pack:
-                k = inst.market.key
-                if k not in markets:
-                    markets[k] = inst
-                classes[k] = identity
-            chosen_entries.append((identity, bucket, tuple(i.market.key for i in pack), is_dex))
-            chosen_identities.add(identity)
-            bucket_counts[bucket] += cost
-            return True
-
-        # 1) 全局预留所有仍合格的已驻留组（未满 15m 锁定原包优先，满 15m 成熟驻留组次之），
-        # 任何新挑战者都绝不可借跨桶配额绕过滞回/连胜/轮换窗口直接挤掉现有驻留组。
-        locked_residents.sort(key=lambda item: (item[5], -item[3], item[0]))
-        for identity, bucket, pack, _, is_dex, _ in locked_residents:
-            add_pack(identity, pack, bucket if bucket in ("dex", "cex", "explore") else ("dex" if is_dex else "cex"), is_dex)
-
-        # 构建成熟驻留组（可被挑战但先保留在位）与挑战者列表。
-        mature_residents = []  # list of [identity, bucket, pack, score, is_dex]
-        dex_challengers = []
-        cex_challengers = []
-        for identity, pack, score, is_dex in dex_candidates + cex_candidates:
-            if identity in chosen_identities:
-                continue
-            prev_res = self._resident_groups.get(identity)
-            if prev_res is not None:
-                bname = prev_res["bucket"] if prev_res["bucket"] in ("dex", "cex", "explore") else ("dex" if is_dex else "cex")
-                mature_residents.append((identity, bname, pack, score, is_dex))
-            elif is_dex:
-                dex_challengers.append((identity, pack, score, True))
-            else:
-                cex_challengers.append((identity, pack, score, False))
-
-        # 成熟驻留组按得分优先保位（不超出总容量）。
-        mature_residents.sort(key=lambda x: (x[3], x[0]), reverse=True)
-        kept_mature = []  # mutable list of (identity, bucket, pack, score, is_dex)
-        for item in mature_residents:
-            identity, bname, pack, score, is_dex = item
-            if add_pack(identity, pack, bname, is_dex):
-                kept_mature.append(item)
-
-        # 2) 先按 35/50/15 软配额填充真正空闲的剩余槽位（无需驱逐，不触发滞回）。
         def fill_free_bucket(challengers, bucket_name, slot_cap):
             if slot_cap <= 0 or not challengers:
                 return
             used = 0
-            for identity, pack, _, is_dex in sorted(challengers, key=lambda x: (x[2], x[0]), reverse=True):
+            ordered = sorted(challengers, key=lambda x: (not x[4], x[2], x[0]), reverse=True)
+            for identity, pack, _, is_dex, is_shadow in ordered:
                 if identity in chosen_identities:
+                    continue
+                if not shadow_fits(pack, is_shadow):
                     continue
                 cost = marginal_cost(pack)
                 if used + cost <= slot_cap and len(markets) + cost <= self.capacity:
                     target_bucket = ("dex" if is_dex else "cex") if bucket_name == "overflow" else bucket_name
-                    if add_pack(identity, pack, target_bucket, is_dex):
+                    if add_pack(identity, pack, target_bucket, is_dex, is_shadow, enforce_shadow_cap=True):
                         used += cost
                         round_promoted_challengers.add(identity)
 
-        fill_free_bucket(dex_challengers, "dex", max(0, target_dex - bucket_counts["dex"]))
+        def build_explore(pool):
+            out = []
+            for identity, pack, base_score, is_dex, is_shadow in pool:
+                if identity in chosen_identities:
+                    continue
+                last_seen = self._last_seen_in_ws.get(identity)
+                wait_bonus = EXPLORE_MIN_WAIT_BONUS if last_seen is None else min(
+                    EXPLORE_MIN_WAIT_BONUS, max(0.0, (now - last_seen) / 3600.0)
+                )
+                out.append((identity, pack, base_score + wait_bonus, is_dex, is_shadow))
+            return out
+
+        fill_free_bucket(live_dex_challengers, "dex", max(0, target_dex - bucket_counts["dex"]))
         fill_free_bucket(cex_challengers, "cex", max(0, target_cex - bucket_counts["cex"]))
-        explore_free = []
-        for identity, pack, base_score, is_dex in dex_challengers + cex_challengers:
-            if identity in chosen_identities:
-                continue
-            last_seen = self._last_seen_in_ws.get(identity)
-            wait_bonus = EXPLORE_MIN_WAIT_BONUS if last_seen is None else min(
-                EXPLORE_MIN_WAIT_BONUS, max(0.0, (now - last_seen) / 3600.0)
-            )
-            explore_free.append((identity, pack, base_score + wait_bonus, is_dex))
-        fill_free_bucket(explore_free, "explore", max(0, target_explore - bucket_counts["explore"]))
+        fill_free_bucket(build_explore(live_dex_challengers + cex_challengers), "explore", max(0, target_explore - bucket_counts["explore"]))
         if len(markets) < self.capacity:
-            fill_free_bucket(dex_challengers + cex_challengers, "overflow", self.capacity - len(markets))
+            fill_free_bucket(live_dex_challengers + cex_challengers, "overflow", self.capacity - len(markets))
 
-        # 3) 全局滞回挑战替换：仅对已满 15m 的成熟驻留组，逐个检验得分边际、3 轮连胜、5m 轮换上限与净槽位容量。
+        # 3a) 先执行全部 live 挑战替换（确保 4 腿 live CEX 可先借剩余空槽换出成熟组，绝不被 shadow 提前占槽）。
         rotations_left = max(0, self.max_rotations_per_window - len(self._rotations))
-        if rotations_left > 0 and kept_mature:
-            # 将未入场的挑战者按对应桶顺序聚合（每个 identity 至多挑战 1 次）。
-            remaining_chals = []
-            for identity, pack, score, is_dex in sorted(dex_challengers, key=lambda x: (x[2], x[0]), reverse=True):
-                if identity not in chosen_identities:
-                    remaining_chals.append((identity, "dex", pack, score, is_dex))
-            for identity, pack, score, is_dex in sorted(cex_challengers, key=lambda x: (x[2], x[0]), reverse=True):
-                if identity not in chosen_identities:
-                    remaining_chals.append((identity, "cex", pack, score, is_dex))
+        live_remaining = []
+        for identity, pack, score, is_dex, _ in sorted(
+            live_dex_challengers, key=lambda x: (x[2], x[0]), reverse=True
+        ):
+            if identity not in chosen_identities:
+                live_remaining.append((identity, "dex", pack, score, is_dex, False))
+        for identity, pack, score, is_dex, _ in sorted(
+            cex_challengers, key=lambda x: (x[2], x[0]), reverse=True
+        ):
+            if identity not in chosen_identities:
+                live_remaining.append((identity, "cex", pack, score, is_dex, False))
 
-            # 重建可变集合以精确核算换出某成熟组后剩余总占用（包含 pinned + locked + 其余已选）。
-            fixed_entries = [e for e in chosen_entries if e[0] not in {m[0] for m in kept_mature}]
-            active_mature = list(kept_mature)  # (identity, bucket, pack, score, is_dex)
+        def _rebuild_from_challenge(fixed_entries, active_mature):
+            nonlocal markets, classes, chosen_entries, chosen_identities, shadow_dex_keys, bucket_counts, kept_mature
+            markets = {}
+            classes = {}
+            for key in sorted(active_pinned):
+                inst = by_key.get(key)
+                if inst is not None:
+                    markets[key] = inst
+                    if key in key_class:
+                        classes[key] = key_class[key]
+            chosen_entries = []
+            chosen_identities = set()
+            shadow_dex_keys = set()
+            bucket_counts = {"pinned": len(markets), "dex": 0, "cex": 0, "explore": 0}
+            for identity, bucket, keys, is_dex, is_shadow in fixed_entries:
+                pack = tuple(by_key[k] for k in keys if k in by_key)
+                add_pack(identity, pack, bucket, is_dex, is_shadow, enforce_shadow_cap=is_shadow)
+            new_kept = []
+            for item in active_mature:
+                identity, bucket, pack, _, is_dex, is_shadow = item
+                if add_pack(identity, pack, bucket, is_dex, is_shadow, enforce_shadow_cap=is_shadow):
+                    new_kept.append(item)
+            kept_mature = new_kept
+
+        evaluated_live_ids = set()
+
+        def _pending_live_ids():
+            ids = {
+                ident for ident, (_, is_sh) in round_won_challengers.items()
+                if not is_sh and ident not in chosen_identities and ident not in round_promoted_challengers
+            }
+            if rotations_left <= 0:
+                for lident, _, lpack, _, _, _ in live_remaining:
+                    if (lident in chosen_identities or lident in round_promoted_challengers
+                            or lident in evaluated_live_ids):
+                        continue
+                    prev = self._challenger_streaks.get(lident)
+                    if (isinstance(prev, tuple) and len(prev) == 3 and prev[2] is False
+                            and prev[1] == tuple(sorted(i.market.key for i in lpack))):
+                        ids.add(lident)
+            return ids
+
+        def _has_pending_live_challenge():
+            return bool(_pending_live_ids())
+
+        def _run_step3(chal_list, *, live_free_pool=()):
+            nonlocal rotations_left
+            if not chal_list or not kept_mature:
+                return
+            mature_ids = {m[0] for m in kept_mature}
+            fixed_entries = [e for e in chosen_entries if e[0] not in mature_ids]
+            active_mature = list(kept_mature)
             swapped = False
-            for cident, cbucket, cpack, cscore, cis_dex in remaining_chals:
-                if cident in round_won_challengers or cident in chosen_identities:
-                    continue
-                # 若上一轮替换已释放出足够净空槽，直接接纳当前挑战者而不再驱逐其他成熟组。
-                base_keys = set(active_pinned)
-                for _, _, fkeys, _ in fixed_entries:
-                    base_keys.update(fkeys)
-                for _, _, mpack, _, _ in active_mature:
+
+            def current_base_keys():
+                bkeys = set(active_pinned)
+                for _, _, fkeys, _, _ in fixed_entries:
+                    bkeys.update(fkeys)
+                for _, _, mpack, _, _, _ in active_mature:
                     for inst in mpack:
-                        base_keys.add(inst.market.key)
-                if len(base_keys | {inst.market.key for inst in cpack}) <= self.capacity:
-                    fixed_entries.append((cident, cbucket, tuple(i.market.key for i in cpack), cis_dex))
-                    round_promoted_challengers.add(cident)
-                    swapped = True
+                        bkeys.add(inst.market.key)
+                return bkeys
+
+            def admit_free_live():
+                nonlocal swapped
+                for lident, lbucket, lpack, _, lis_dex, _ in live_free_pool:
+                    if lident in chosen_identities or lident in round_promoted_challengers:
+                        continue
+                    lkeys = tuple(i.market.key for i in lpack)
+                    if len(current_base_keys() | set(lkeys)) <= self.capacity:
+                        fixed_entries.append((lident, lbucket, lkeys, lis_dex, False))
+                        round_promoted_challengers.add(lident)
+                        swapped = True
+
+            def trial_shadow_count(extra_pack=None, skip_mature_idx=None):
+                skeys = set()
+                for _, _, fkeys, _, fshadow in fixed_entries:
+                    if fshadow:
+                        for k in fkeys:
+                            if k not in active_pinned:
+                                skeys.add(k)
+                for j, (_, _, mpack, _, _, mshadow) in enumerate(active_mature):
+                    if j != skip_mature_idx and mshadow:
+                        for inst in mpack:
+                            if inst.market.key not in active_pinned:
+                                skeys.add(inst.market.key)
+                if extra_pack is not None:
+                    for inst in extra_pack:
+                        if inst.market.key not in active_pinned:
+                            skeys.add(inst.market.key)
+                return len(skeys)
+
+            def current_streak_for(cident, ckey_sig, cis_shadow):
+                prev = self._challenger_streaks.get(cident)
+                if isinstance(prev, tuple) and len(prev) == 3 and prev[1] == ckey_sig and prev[2] == cis_shadow:
+                    return prev[0]
+                return 0
+
+            for cident, cbucket, cpack, cscore, cis_dex, cis_shadow in chal_list:
+                if cident in round_won_challengers or cident in chosen_identities or cident in round_promoted_challengers:
                     continue
+                ckeys = tuple(i.market.key for i in cpack)
+                ckey_sig = tuple(sorted(ckeys))
+                if len(current_base_keys() | set(ckeys)) <= self.capacity:
+                    if cis_shadow:
+                        admit_free_live()
+                        if cident in round_promoted_challengers or _has_pending_live_challenge():
+                            continue
+                    if len(current_base_keys() | set(ckeys)) <= self.capacity and (
+                        not cis_shadow or trial_shadow_count(extra_pack=cpack) <= eff_shadow_cap
+                    ):
+                        fixed_entries.append((cident, cbucket, ckeys, cis_dex, cis_shadow))
+                        round_promoted_challengers.add(cident)
+                        swapped = True
+                        continue
                 if rotations_left <= 0:
                     continue
-                # 查找最弱且满足 1.20x 边际与净槽位合法的成熟驻留组
+                if not cis_shadow:
+                    evaluated_live_ids.add(cident)
                 ordered_victims = sorted(range(len(active_mature)), key=lambda i: (active_mature[i][3], active_mature[i][0]))
                 evict_pos = None
                 for idx in ordered_victims:
-                    vident, _, vpack, vscore, _ = active_mature[idx]
+                    vident, _, vpack, vscore, _, vshadow = active_mature[idx]
+                    if cis_shadow and not vshadow:
+                        continue
                     res_meta = self._resident_groups.get(vident)
                     if res_meta is None or now - res_meta["entered_at"] < self.min_residency_seconds:
                         continue
                     threshold = max(vscore * self.challenger_margin, vscore + 1.0)
                     if cscore < threshold:
                         continue
+                    if cis_shadow and trial_shadow_count(extra_pack=cpack, skip_mature_idx=idx) > eff_shadow_cap:
+                        continue
                     trial_keys = set(active_pinned)
-                    for _, _, fkeys, _ in fixed_entries:
+                    for _, _, fkeys, _, _ in fixed_entries:
                         trial_keys.update(fkeys)
-                    for j, (_, _, mpack, _, _) in enumerate(active_mature):
+                    for j, (_, _, mpack, _, _, _) in enumerate(active_mature):
                         if j != idx:
                             for inst in mpack:
                                 trial_keys.add(inst.market.key)
                     for inst in cpack:
                         trial_keys.add(inst.market.key)
+                    if cis_shadow and _has_pending_live_challenge() and len(trial_keys) > len(current_base_keys()):
+                        continue
                     if len(trial_keys) <= self.capacity:
                         evict_pos = idx
                         break
                 if evict_pos is None:
                     continue
-                round_won_challengers.add(cident)
-                next_streak = self._challenger_streaks.get(cident, 0) + 1
+                round_won_challengers[cident] = (ckey_sig, cis_shadow)
+                next_streak = current_streak_for(cident, ckey_sig, cis_shadow) + 1
                 if next_streak >= self.challenger_streak:
                     active_mature.pop(evict_pos)
-                    fixed_entries.append((cident, cbucket, tuple(i.market.key for i in cpack), cis_dex))
+                    fixed_entries.append((cident, cbucket, ckeys, cis_dex, cis_shadow))
                     self._rotations.append(now)
                     rotations_left -= 1
                     round_promoted_challengers.add(cident)
                     swapped = True
+                    admit_free_live()
 
-            # 若发生替换或空槽接纳，按最终集合原子重建 markets / classes / chosen_entries / bucket_counts。
+            admit_free_live()
             if swapped:
-                markets = {}
-                classes = {}
-                for key in sorted(active_pinned):
-                    inst = by_key.get(key)
-                    if inst is not None:
-                        markets[key] = inst
-                        if key in key_class:
-                            classes[key] = key_class[key]
-                chosen_entries = []
-                chosen_identities = set()
-                bucket_counts = {"pinned": len(markets), "dex": 0, "cex": 0, "explore": 0}
-                for identity, bucket, keys, is_dex in fixed_entries:
-                    pack = tuple(by_key[k] for k in keys if k in by_key)
-                    add_pack(identity, pack, bucket, is_dex)
-                for identity, bucket, pack, _, is_dex in active_mature:
-                    add_pack(identity, pack, bucket, is_dex)
+                _rebuild_from_challenge(fixed_entries, active_mature)
 
-        # 统一结算本轮挑战计数：未在本轮胜出者全部清零；已晋升者清除计数。
+        if rotations_left > 0 and live_remaining:
+            _run_step3(live_remaining, live_free_pool=live_remaining)
+
+        # 3b) 全部 live 填槽与挑战完成后（且无在途未晋升 live 挑战连胜），依次执行：
+        # ① 纯 shadow 空槽填补 -> ② shadow 间成熟替换 -> ③ 末段余槽旁路挂载影子 DEX 腿；
+        # 当存在在途 live 挑战时暂停新增 shadow，但对已挂载旁路腿在不挤占在途 live 净槽位需求的前提下稳态保留。
+        pending_ids = _pending_live_ids()
+        if not pending_ids:
+            if len(markets) < self.capacity and shadow_dex_challengers:
+                fill_free_bucket(shadow_dex_challengers, "dex", max(0, target_dex - bucket_counts["dex"]))
+                fill_free_bucket(build_explore(shadow_dex_challengers), "explore", max(0, target_explore - bucket_counts["explore"]))
+                if len(markets) < self.capacity:
+                    fill_free_bucket(shadow_dex_challengers, "overflow", self.capacity - len(markets))
+
+            shadow_remaining = [
+                (identity, "dex", pack, score, is_dex, True)
+                for identity, pack, score, is_dex, _ in sorted(shadow_dex_challengers, key=lambda x: (x[2], x[0]), reverse=True)
+                if identity not in chosen_identities
+            ]
+            if rotations_left > 0 and shadow_remaining:
+                _run_step3(shadow_remaining, live_free_pool=live_remaining)
+
+        prev_live_extras = self._live_extras
+        # 凡所属 live CEX 核心组仍留在 chosen_entries 且原旁路腿本轮仍合格（含仅因临时容量压缩暂缓挂载者），
+        # 均保留其 _live_extras 记忆，待下一轮槽位释放时自动恢复挂载。
+        new_live_extras = {
+            ident: eligible_live_extras[ident]
+            for ident, _, _, _, _ in chosen_entries
+            if ident in eligible_live_extras
+        }
+        self._live_extras = new_live_extras
+
+        new_shadow_extras = {}
+        pending_ids = _pending_live_ids()
+        reserved_for_pending = 0
+        if pending_ids and kept_mature:
+            cur_market_keys = set(markets)
+            mature_ids_now = {m[0] for m in kept_mature}
+            fixed_keys_now = set(active_pinned)
+            for ident, _, fkeys, _, _ in chosen_entries:
+                if ident not in mature_ids_now:
+                    fixed_keys_now.update(fkeys)
+            for lident, _, lpack, lscore, _, _ in live_remaining:
+                if lident not in pending_ids:
+                    continue
+                lkeys = {i.market.key for i in lpack}
+                best_need = None
+                for idx, (vident, _, _, vscore, _, _) in enumerate(kept_mature):
+                    res_meta = self._resident_groups.get(vident)
+                    if res_meta is None or now - res_meta["entered_at"] < self.min_residency_seconds:
+                        continue
+                    if lscore < max(vscore * self.challenger_margin, vscore + 1.0):
+                        continue
+                    trial_keys = set(fixed_keys_now) | lkeys
+                    for j, (_, _, mpack, _, _, _) in enumerate(kept_mature):
+                        if j != idx:
+                            for inst in mpack:
+                                trial_keys.add(inst.market.key)
+                    if len(trial_keys) <= self.capacity:
+                        need = max(0, len(trial_keys) - len(cur_market_keys))
+                        if best_need is None or need < best_need:
+                            best_need = need
+                if best_need is not None and best_need > reserved_for_pending:
+                    reserved_for_pending = best_need
+
+        if group_shadow_dex:
+            # 优先保留上轮已挂载的旁路腿（含 Stage B->A 刚降级回 shadow 的原 live 旁路腿，以及正被 pin 占 0 增量槽的旁路腿），
+            # 无在途 live 挑战时再接纳新增旁路影子腿；均要求与通过 _leg_open_ok 的实际入选 CEX 腿有合法边。
+            ordered_entries = sorted(
+                chosen_entries,
+                key=lambda e: (e[0] in self._shadow_extras or e[0] in prev_live_extras, e[0]),
+                reverse=True,
+            )
+            for ident, _, keys, is_dex, is_shadow in ordered_entries:
+                if is_dex or is_shadow or ident in new_live_extras:
+                    continue
+                prev_extra_key = self._shadow_extras.get(ident) or prev_live_extras.get(ident)
+                if pending_ids and prev_extra_key is None:
+                    continue
+                cand_dex = group_shadow_dex.get(ident)
+                if not cand_dex:
+                    continue
+                cex_insts = tuple(
+                    markets[k] for k in keys
+                    if k in markets and markets[k].market.exchange not in DEX_VENUES and _leg_open_ok(markets[k])
+                )
+                all_cex_insts = tuple(
+                    markets[k] for k in keys
+                    if k in markets and markets[k].market.exchange not in DEX_VENUES
+                )
+                if not cex_insts and not (not quotes and all_cex_insts):
+                    continue
+                best_d = None
+                for d in cand_dex:
+                    if pending_ids and d.market.key != prev_extra_key:
+                        continue
+                    already_pinned = d.market.key in active_pinned and d.market.key in markets
+                    if already_pinned:
+                        if d.market.key != prev_extra_key:
+                            continue
+                    elif d.market.key in markets:
+                        continue
+                    if not _leg_open_ok(d) and not (already_pinned and not quotes):
+                        continue
+                    peer_cex = cex_insts if cex_insts else (all_cex_insts if (already_pinned and not quotes) else ())
+                    if not peer_cex:
+                        continue
+                    non_pin_d = set() if already_pinned else (set() if d.market.key in active_pinned else {d.market.key})
+                    cost_d = 0 if already_pinned else 1
+                    if cost_d > 0 and len(markets) + cost_d + reserved_for_pending > self.capacity:
+                        continue
+                    if len(shadow_dex_keys | non_pin_d) > eff_shadow_cap:
+                        continue
+                    evs = [edge_fn(d, c) for c in peer_cex]
+                    evs = [ev for ev in evs if ev.any_allowed]
+                    if not evs:
+                        continue
+                    any_ready = any(ev.ready for ev in evs)
+                    best_ex = max(ev.excess_bps for ev in evs if ev.ready) if any_ready else max(ev.excess_bps for ev in evs)
+                    rank = (d.market.key == prev_extra_key, any_ready, best_ex, _quote_volume(quotes, d.market.key), d.market.key)
+                    if best_d is None or rank > best_d[0]:
+                        best_d = (rank, d, non_pin_d, already_pinned)
+                if best_d is not None:
+                    _, chosen_d, non_pin_d, already_pinned = best_d
+                    if not already_pinned:
+                        markets[chosen_d.market.key] = chosen_d
+                        classes[chosen_d.market.key] = ident
+                        shadow_dex_keys.update(non_pin_d)
+                        bucket_counts["dex"] += 1
+                    new_shadow_extras[ident] = chosen_d.market.key
+        self._shadow_extras = new_shadow_extras
+
         new_streaks = {}
-        for ident in round_won_challengers:
+        for ident, (ckeys, cis_shadow) in round_won_challengers.items():
             if ident not in chosen_identities and ident not in round_promoted_challengers and ident in eligible_identities:
-                new_streaks[ident] = self._challenger_streaks.get(ident, 0) + 1
+                prev = self._challenger_streaks.get(ident)
+                prev_n = prev[0] if (isinstance(prev, tuple) and len(prev) == 3 and prev[1] == ckeys and prev[2] == cis_shadow) else 0
+                new_streaks[ident] = (prev_n + 1, ckeys, cis_shadow)
+        # 仅对因 5m 轮换窗口耗尽而“完全未被本轮评估”的 live 挑战者保留上轮同态连胜；本轮已评估失败者一律清零。
+        if rotations_left <= 0:
+            for lident, _, lpack, _, _, _ in live_remaining:
+                if (lident in new_streaks or lident in chosen_identities
+                        or lident in round_promoted_challengers or lident in evaluated_live_ids
+                        or lident not in eligible_identities):
+                    continue
+                lkey_sig = tuple(sorted(i.market.key for i in lpack))
+                prev = self._challenger_streaks.get(lident)
+                if isinstance(prev, tuple) and len(prev) == 3 and prev[2] is False and prev[1] == lkey_sig:
+                    new_streaks[lident] = prev
         self._challenger_streaks = new_streaks
 
         new_residents = {}
-        for identity, bucket, keys, is_dex in chosen_entries:
+        for identity, bucket, keys, is_dex, is_shadow in chosen_entries:
+            extra_key = new_live_extras.get(identity)
+            core_keys = tuple(k for k in keys if k != extra_key) if extra_key is not None else keys
             prev = self._resident_groups.get(identity)
-            entered_at = prev["entered_at"] if prev is not None else now
-            new_residents[identity] = {"entered_at": entered_at, "bucket": bucket, "keys": keys, "is_dex": is_dex}
+            if prev is None or identity in reset_entered_identities or prev.get("is_dex") != is_dex:
+                entered_at = now
+            else:
+                entered_at = prev["entered_at"]
+            new_residents[identity] = {
+                "entered_at": entered_at,
+                "bucket": bucket,
+                "keys": core_keys,
+                "is_dex": is_dex,
+                "is_shadow_dex": is_shadow,
+            }
             self._last_seen_in_ws[identity] = now
         for ident in set(self._resident_groups) - set(new_residents):
             self._last_seen_in_ws[ident] = now
@@ -470,7 +1441,7 @@ class ResidencyPlanner:
         return ResidencyPlan(
             markets=markets,
             classes=classes,
-            allowed_edges=_build_allowed_edges(markets, classes),
+            allowed_edges=_build_allowed_edges(markets, classes, edge_fn=edge_fn, leg_open_ok=_leg_open_ok),
             pinned_keys=frozenset(active_pinned),
             pinned_overflow=False,
             buckets=bucket_counts,

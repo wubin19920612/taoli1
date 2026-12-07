@@ -30,9 +30,11 @@ from tools.fill_sim.network import ShadowAPI
 from .management import phase3_runtime
 from .policy import Instrument
 from .prewarm import Prewarmer, PublicBudget
+from .quote_pricing import require_trading_fx, trading_fx_band
+from .settings import volume_floor
 from .trigger_bus import CandidateBus, WakeHub
 from .ws_books import ALL_URLS, URLS, WsBooks
-from .ws_residency import MAX_SLOTS, ResidencyPlanner
+from .ws_residency import MAX_SLOTS, ResidencyPlanner, _leg_passes_volume, collect_baseline_keys
 
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
@@ -366,6 +368,10 @@ class Phase3Coordinator:
         self._resting_register_retry = False
         self._reconcile_count = 0
         self._retire_count = 0
+        self._last_baseline_states = None
+        self._last_cooldowns = None
+        self._last_plan_vals = None
+        self._settings_read_failed = False
 
     def _safe_alert(self, reason, **details):
         """隔离告警存储/回调异常，绝不因告警失败中断安全腿维护。"""
@@ -506,18 +512,68 @@ class Phase3Coordinator:
                     edges.add((kb, ka))
         return frozenset(edges)
 
+    def _read_plan_settings(self):
+        settings = getattr(self.engine, 'settings', None)
+        if settings is None or not hasattr(settings, 'read'):
+            self._settings_read_failed = False
+            return None
+        try:
+            vals = settings.read().get('values')
+            if isinstance(vals, dict):
+                self._last_plan_vals = dict(vals)
+                self._settings_read_failed = False
+                return vals
+        except Exception:
+            pass
+        self._settings_read_failed = True
+        return dict(self._last_plan_vals) if isinstance(self._last_plan_vals, dict) else None
+
+    @staticmethod
+    def _plan_flags(vals):
+        if not isinstance(vals, dict):
+            return (False, False, False, False, None, None, None, None)
+        return (
+            vals.get('hl_data_enabled', 0) == 1,
+            vals.get('lighter_data_enabled', 0) == 1,
+            vals.get('usdc_live_enabled', 0) == 1,
+            vals.get('lighter_live_enabled', 0) == 1,
+            vals.get('min_quote_volume_usd'),
+            vals.get('aster_min_quote_volume_usd'),
+            vals.get('max_baseline_bps'),
+            vals.get('max_baseline_mad_bps'),
+        )
+
+    def _current_fx_rates(self, now):
+        snap = None
+        cache = getattr(self.engine, 'account_cache', None)
+        if cache is not None and getattr(cache, 'value', None) is not None:
+            snap = cache.value
+        elif getattr(self.engine, 'snapshot', None) is not None:
+            snap = self.engine.snapshot
+        ext_fx = snap.get('external_fx') if isinstance(snap, dict) else None
+        raw_usdc = ext_fx.get('USDC') if isinstance(ext_fx, dict) else None
+        if not raw_usdc:
+            return {}
+        try:
+            band = (trading_fx_band('USDC', raw_usdc, now)
+                    if isinstance(raw_usdc, list)
+                    else require_trading_fx(raw_usdc, now, coin='USDC'))
+            mid = (float(band['bid_min']) + float(band['ask_max'])) * 0.5
+            return {'USDC': mid} if mid > 0 else {}
+        except Exception:
+            return {}
+
     def _select(self):
         engine = self.engine
         catalog = engine.market.mapping
         raw_mappings = self.store.meta('symbol_mappings', {}) or {}
         decisions = self.store.meta('universe_decisions', {}) or {}
         bases_key = tuple(engine.bases or ())
-        try:
-            vals = engine.settings.read()['values']
-            hl_data = vals.get('hl_data_enabled', 0) == 1
-            lighter_data = vals.get('lighter_data_enabled', 0) == 1
-        except Exception:
-            hl_data = lighter_data = False
+        vals = getattr(self, '_round_plan_vals', None)
+        if vals is None:
+            vals = self._read_plan_settings()
+        hl_data = isinstance(vals, dict) and vals.get('hl_data_enabled', 0) == 1
+        lighter_data = isinstance(vals, dict) and vals.get('lighter_data_enabled', 0) == 1
         dex_flags = (hl_data, lighter_data)
         allowed_exchanges = set(URLS)
         if hl_data:
@@ -592,12 +648,144 @@ class Phase3Coordinator:
         self._pinned_read_failed_alerted = False
         self._last_freeze_evictions = False
         now = getattr(self.engine, 'clock', time.time)()
+        volume_floors = None
+        baseline_limits = (50.0, 50.0)
+        dex_live_exchanges = None
+        if isinstance(vals, dict):
+            try:
+                raw_ast = volume_floor('aster', vals)
+                raw_def = volume_floor('binance', vals)
+                if isinstance(raw_ast, bool) or isinstance(raw_def, bool):
+                    raise ValueError('volume_floor_invalid')
+                volume_floors = {
+                    'aster': float(raw_ast),
+                    'default': float(raw_def),
+                }
+            except Exception:
+                volume_floors = {'default': float('inf')}
+            raw_mb, raw_mm = vals.get('max_baseline_bps', 50), vals.get('max_baseline_mad_bps', 50)
+            try:
+                mb = float(raw_mb) if not isinstance(raw_mb, bool) else float('nan')
+                mm = float(raw_mm) if not isinstance(raw_mm, bool) else float('nan')
+                import math
+                baseline_limits = (
+                    mb if math.isfinite(mb) and mb >= 0 else float('nan'),
+                    mm if math.isfinite(mm) and mm >= 0 else float('nan'),
+                )
+            except Exception:
+                baseline_limits = (float('nan'), float('nan'))
+            live_dex = {'aster'}
+            if vals.get('usdc_live_enabled', 0) == 1:
+                live_dex.add('hyperliquid')
+                if vals.get('lighter_live_enabled', 0) == 1:
+                    live_dex.add('lighter')
+            dex_live_exchanges = frozenset(live_dex)
+        elif self._settings_read_failed:
+            # 配置存在但读取持续失败且无历史快照时，成交额与基线上限一律 fail-closed 拦截开仓候选边。
+            volume_floors = {'default': float('inf')}
+            baseline_limits = (float('nan'), float('nan'))
+
+        # 优先收集安全腿(pinned)与原驻留组及成交额合格组的基线键；冷启动 quotes={} 截断未查组时，
+        # 全程启用 unknown_baseline_ineligible=True（仅已查证无行的键标 None 进 warming，未查键一律 fail-closed），
+        # 且按键增量合并缓存（绝不因窄/空批次擦除已有有效裁决）。
+        baseline_states = None
+        unknown_baseline_ineligible = False
+        bs_lookup = getattr(self.store, 'baseline_states', None)
+        if bs_lookup is not None:
+            unknown_baseline_ineligible = True
+            pinned_set = frozenset(pinned)
+            res_groups = getattr(self.planner, '_resident_groups', {})
+            priority_groups = []
+            normal_groups = []
+            for ident, group in eligible_groups:
+                prev_res = res_groups.get(ident)
+                prev_keys = set(prev_res['keys']) if prev_res is not None else set()
+                kept = tuple(
+                    inst for inst in group
+                    if (inst.market.key in pinned_set
+                        or _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys)))
+                )
+                if len(kept) < 2:
+                    continue
+                if prev_res is not None or any(inst.market.key in pinned_set for inst in kept):
+                    priority_groups.append((ident, kept))
+                else:
+                    normal_groups.append((ident, kept))
+            if not quotes:
+                rem = max(0, 120 - len(priority_groups))
+                vol_groups = priority_groups + normal_groups[:rem]
+            else:
+                vol_groups = priority_groups + normal_groups
+            needed_keys = collect_baseline_keys(vol_groups)
+            priority_keys = collect_baseline_keys(priority_groups) if priority_groups else ()
+            merged_bs = OrderedDict(self._last_baseline_states) if isinstance(self._last_baseline_states, dict) else OrderedDict()
+            try:
+                if needed_keys:
+                    fetched = bs_lookup(needed_keys)
+                    if not isinstance(fetched, dict):
+                        raise ValueError('baseline_states_invalid')
+                    for k in needed_keys:
+                        if k not in fetched:
+                            merged_bs[k] = None
+                        else:
+                            v = fetched[k]
+                            if (isinstance(v, dict)
+                                    and isinstance(v.get('ready'), bool)
+                                    and isinstance(v.get('blocked'), bool)):
+                                merged_bs[k] = {
+                                    'ready': v['ready'],
+                                    'blocked': v['blocked'],
+                                    'baseline_bps': v.get('baseline_bps'),
+                                    'mad_bps': v.get('mad_bps'),
+                                }
+                            else:
+                                # 库中返回已存在但缺失布尔 ready/blocked 或形状损坏的记录一律 fail-closed 封禁。
+                                merged_bs[k] = {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}
+                        merged_bs.move_to_end(k)
+                    # 将本轮 pinned/原驻留组键移至 LRU 最尾，且缓存容量至少覆盖本轮全量 needed_keys，绝不淘汰刚查到的键。
+                    for k in priority_keys:
+                        if k in merged_bs:
+                            merged_bs.move_to_end(k)
+                    lru_cap = max(12000, len(needed_keys))
+                    while len(merged_bs) > lru_cap:
+                        merged_bs.popitem(last=False)
+                    self._last_baseline_states = merged_bs
+                baseline_states = merged_bs
+            except Exception:
+                baseline_states = merged_bs
+
+        cooldowns = self._last_cooldowns
+        cooldown_read_failed = False
+        if hasattr(self.store, 'meta'):
+            try:
+                raw_cooldowns = self.store.meta('pair_cooldowns', {})
+                if isinstance(raw_cooldowns, dict):
+                    cooldowns = raw_cooldowns
+                    self._last_cooldowns = dict(raw_cooldowns)
+                else:
+                    cooldown_read_failed = True
+            except Exception:
+                cooldown_read_failed = True
+        if cooldown_read_failed and cooldowns is None:
+            # 首次读取冷却表即失败且无历史快照时，一律 fail-closed 拦截新开候选边，绝不误放行冷却对。
+            baseline_limits = (float('nan'), float('nan'))
+            cooldowns = {}
+        elif cooldowns is None:
+            cooldowns = {}
+        fx_rates = self._current_fx_rates(now) if (hl_data or lighter_data) else {}
         plan = self.planner.plan(
             eligible_groups,
             quotes,
             pinned_keys=pinned.keys(),
             pinned_instruments=pinned,
             now=now,
+            volume_floors=volume_floors,
+            baseline_states=baseline_states,
+            baseline_limits=baseline_limits,
+            fx_rates=fx_rates,
+            cooldowns=cooldowns,
+            dex_live_exchanges=dex_live_exchanges,
+            unknown_baseline_ineligible=unknown_baseline_ineligible,
         )
         self._known_pinned_keys = plan.pinned_keys
         self._last_plan = plan
@@ -616,19 +804,16 @@ class Phase3Coordinator:
         ws_topo_ver = self.ws.topology_version() if (self.ws and hasattr(self.ws, 'topology_version')) else -1
         topo_changed = bool(self.ws and ws_topo_ver != self._synced_ws_topology_ver)
         disable_needed = not mode and (self.ws is not None or bool(self.markets) or row['version'] != self.version or recovered)
-        try:
-            vals = self.engine.settings.read()['values']
-            dex_flags = (vals.get('hl_data_enabled', 0) == 1, vals.get('lighter_data_enabled', 0) == 1)
-        except Exception:
-            dex_flags = (False, False)
-        dex_flags_changed = getattr(self, '_last_dex_flags', None) is not None and dex_flags != self._last_dex_flags
-        self._last_dex_flags = dex_flags
+        round_vals = self._read_plan_settings()
+        plan_flags = self._plan_flags(round_vals)
+        plan_flags_changed = getattr(self, '_last_plan_flags', None) is not None and plan_flags != self._last_plan_flags
+        self._last_plan_flags = plan_flags
         lighter_routing = self._effective_lighter_routing()
         if (mode and self.ws is not None and hasattr(self.ws, 'set_lighter_market_ids')
                 and lighter_routing != getattr(self, '_last_lighter_routing', {})):
             self.ws.set_lighter_market_ids(lighter_routing)
             self._last_lighter_routing = dict(lighter_routing)
-        plan_due = (recovered or row['version'] != self.version or disable_needed or dex_flags_changed
+        plan_due = (recovered or row['version'] != self.version or disable_needed or plan_flags_changed
                     or (mode > 0 and (now >= self.next_catalog or self.ws is None)))
         if not plan_due:
             # 1) 若 WS 线程刚因退订 ACK 自动接纳了新腿（拓扑版本推进）或仍有待排空队列，立即同步引擎与预热器而不重跑 planner。
@@ -661,7 +846,11 @@ class Phase3Coordinator:
         self._last_plan = None
         self._last_maker_pair = None
         self._last_maker_pair_ok = False
-        markets, classes = self._select() if mode else ({}, {})
+        self._round_plan_vals = round_vals
+        try:
+            markets, classes = self._select() if mode else ({}, {})
+        finally:
+            self._round_plan_vals = None
         plan = self._last_plan
         pinned_overflow = bool(plan and plan.pinned_overflow)
         if pinned_overflow and not self._pinned_overflow_alerted:
@@ -686,6 +875,10 @@ class Phase3Coordinator:
             self._last_freeze_evictions = False
             self._synced_ws_topology_ver = -1
             self._resting_register_retry = False
+            self._last_baseline_states = None
+            self._last_cooldowns = None
+            self._last_plan_vals = None
+            self._settings_read_failed = False
         enabled = mode > 0 and os.environ.get('CROSSEX_KEEPALIVE_ENABLED', '1') != '0'
         for transport in self.transports:
             transport.keepalive = enabled
