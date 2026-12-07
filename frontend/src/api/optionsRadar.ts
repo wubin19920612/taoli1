@@ -18,6 +18,19 @@ export type Side = "PUT" | "CALL";
 export type ComparePerspective = "sell" | "buy";
 export type RegimeStatus = "rich_sell" | "favorable_sell" | "neutral" | "favorable_buy";
 export type StrategyBias = "sell" | "neutral" | "buy";
+export type ArbitrageMode = "cross_exchange" | "parity_perp" | "calendar";
+export type CrossArbDirection = "sell_binance_buy_okx" | "sell_okx_buy_binance";
+export type ParityArbDirection = "short_syn_long_perp" | "long_syn_short_perp";
+export type CalendarBreakevenStatus =
+  | "bounded"
+  | "open_left"
+  | "open_right"
+  | "unbounded_in_range"
+  | "no_profit_at_strike"
+  | "breakeven_at_strike"
+  | "eval_error"
+  | "missing_far_iv"
+  | "iv_missing";
 
 export const EXCHANGE_DEFAULT_FEES: Record<RadarExchange, { fee_rate: number; fee_cap_ratio: number }> = {
   binance: { fee_rate: 0.00024, fee_cap_ratio: 0.1 },
@@ -505,7 +518,278 @@ export interface RadarDepthResponse extends SettlementMeta {
   notes: string[];
 }
 
-type RadarEndpoint = "regime" | "sell-put" | "sell-call" | "buy" | "compare" | "depth";
+export interface PerpLegSummary {
+  exchange: string;
+  underlying: string;
+  symbol: string;
+  bid: number | null;
+  ask: number | null;
+  mark_price: number | null;
+  index_price: number | null;
+  bbo_as_of_ms: number | null;
+  funding_rate: number | null;
+  funding_interval_hours: number | null;
+  funding_interval_assumed: boolean;
+  funding_apr_pct: number | null;
+  funding_as_of_ms: number | null;
+  next_funding_time_ms: number | null;
+}
+
+export interface CrossArbParams {
+  underlying?: string;
+  side?: Side | null;
+  min_dte_days?: number;
+  max_dte_days?: number;
+  only_major_expiries?: boolean;
+  max_spread_pct?: number;
+  max_abs_delta?: number;
+  max_coin_exposure?: number;
+  min_net_edge_usd?: number;
+  spot_hedge_fee_rate?: number;
+  force?: boolean;
+}
+
+export interface CrossArbCandidate {
+  expiry_date: string;
+  expiry_ms: number;
+  expiry_type: OptionsPutExpiryKind;
+  is_major_expiry: boolean;
+  dte_days: number;
+  strike: number;
+  side: Side;
+  direction: CrossArbDirection;
+  sell_exchange: string;
+  buy_exchange: string;
+  sell_symbol: string;
+  buy_symbol: string;
+  sell_unit: number;
+  buy_unit: number;
+  sell_bid_usd: number;
+  buy_ask_usd: number;
+  okx_native_price: number | null;
+  okx_quote_currency: string;
+  sell_open_fee_usd: number;
+  buy_open_fee_usd: number;
+  gross_spread_usd: number;
+  net_open_edge_usd: number;
+  okx_signed_coin_flow: number;
+  spot_1pct_coin_exposure_usd: number;
+  spot_fx_hedge_fee_usd: number;
+  spot_hedged_edge_usd: number;
+  edge_pct_of_spot: number;
+  est_ref_apr_pct: number | null;
+  sell_spread_pct: number | null;
+  buy_spread_pct: number | null;
+  bn_mark_iv: number | null;
+  okx_mark_iv: number | null;
+  iv_diff_pts: number | null;
+  abs_delta: number | null;
+  score: number;
+  executable_flag: boolean;
+  risk_notes: string[];
+}
+
+export interface CrossArbSummary {
+  matched_count: number;
+  positive_open_edge_count: number;
+  positive_hedged_edge_count: number;
+  max_spot_hedged_edge_usd: number | null;
+  binance_as_of_ms: number | null;
+  okx_as_of_ms: number | null;
+  snapshot_gap_ms: number | null;
+  freshness_ok: boolean;
+  freshness_reason: string | null;
+}
+
+export interface CrossArbResponse {
+  underlying: string;
+  as_of_ms: number;
+  stale: boolean;
+  partial_warnings: string[];
+  summary: CrossArbSummary;
+  opportunities: CrossArbCandidate[];
+  risk_disclaimer: string;
+}
+
+export interface ParityArbParams {
+  exchange?: string;
+  underlying?: string;
+  min_dte_days?: number;
+  max_dte_days?: number;
+  only_major_expiries?: boolean;
+  max_moneyness_pct?: number;
+  max_spread_pct?: number;
+  perp_fee_rate?: number;
+  fee_rate?: number | null;
+  fee_cap_ratio?: number | null;
+  force?: boolean;
+}
+
+export interface ParityArbCandidate {
+  exchange: string;
+  settlement_type: SettlementType;
+  quote_currency: string;
+  expiry_date: string;
+  expiry_ms: number;
+  expiry_type: OptionsPutExpiryKind;
+  is_major_expiry: boolean;
+  dte_days: number;
+  strike: number;
+  moneyness_pct: number;
+  direction: ParityArbDirection;
+  call_symbol: string;
+  put_symbol: string;
+  option_unit: number;
+  call_action: "sell" | "buy";
+  put_action: "sell" | "buy";
+  perp_action: "buy" | "sell";
+  call_price_usd: number;
+  put_price_usd: number;
+  call_native_price: number | null;
+  put_native_price: number | null;
+  perp_price_used: number;
+  hedge_perp_qty_per_coin: number;
+  synthetic_forward_usd: number;
+  official_forward_usd: number | null;
+  tick_sensitivity_usd: number | null;
+  gross_basis_usd: number;
+  call_open_fee_usd: number;
+  put_open_fee_usd: number;
+  perp_roundtrip_fee_usd: number;
+  total_est_fee_usd: number;
+  net_basis_usd: number;
+  basis_net_apr_pct: number;
+  perp_funding_effect_apr_pct: number | null;
+  combined_ref_apr_pct: number | null;
+  call_spread_pct: number | null;
+  put_spread_pct: number | null;
+  score: number;
+  executable_flag: boolean;
+  risk_notes: string[];
+}
+
+export interface ParityArbSummary {
+  evaluated_pairs: number;
+  positive_basis_count: number;
+  best_basis_net_apr_pct: number | null;
+  best_combined_ref_apr_pct: number | null;
+  option_as_of_ms: number | null;
+  perp_bbo_as_of_ms: number | null;
+  perp_funding_as_of_ms: number | null;
+  freshness_ok: boolean;
+  freshness_reason: string | null;
+}
+
+export interface ParityArbResponse {
+  exchange: string;
+  underlying: string;
+  as_of_ms: number;
+  index_price: number;
+  stale: boolean;
+  partial_warnings: string[];
+  perp: PerpLegSummary | null;
+  summary: ParityArbSummary;
+  opportunities: ParityArbCandidate[];
+  risk_disclaimer: string;
+}
+
+export interface CalendarArbParams {
+  exchange?: string;
+  underlying?: string;
+  side?: Side | null;
+  near_min_dte_days?: number;
+  near_max_dte_days?: number;
+  far_min_dte_days?: number;
+  far_max_dte_days?: number;
+  min_dte_gap_days?: number;
+  max_moneyness_pct?: number;
+  max_spread_pct?: number;
+  min_iv_spread_pts?: number;
+  fee_rate?: number | null;
+  fee_cap_ratio?: number | null;
+  force?: boolean;
+}
+
+export interface CalendarArbCandidate {
+  exchange: string;
+  settlement_type: SettlementType;
+  quote_currency: string;
+  side: Side;
+  strike: number;
+  moneyness_pct: number;
+  unit: number;
+  near_symbol: string;
+  far_symbol: string;
+  near_expiry_date: string;
+  far_expiry_date: string;
+  near_expiry_ms: number;
+  far_expiry_ms: number;
+  near_dte_days: number;
+  far_dte_days: number;
+  dte_gap_days: number;
+  near_bid_usd: number;
+  far_ask_usd: number;
+  near_native_bid: number | null;
+  far_native_ask: number | null;
+  near_open_fee_usd: number;
+  far_open_fee_usd: number;
+  net_debit_per_contract_usd: number;
+  native_net_debit_per_contract: number | null;
+  entry_credit: boolean;
+  near_bid_iv: number | null;
+  far_ask_iv: number | null;
+  far_mark_iv: number | null;
+  iv_spread_pts: number | null;
+  base_far_iv_used: number | null;
+  scenario_pnl_at_k_base_usd: number | null;
+  scenario_pnl_at_k_iv_down_5_usd: number | null;
+  scenario_pnl_at_k_iv_down_10_usd: number | null;
+  base_roi_pct: number | null;
+  breakeven_low_usd: number | null;
+  breakeven_high_usd: number | null;
+  profit_zone_width_pct: number | null;
+  breakeven_status: CalendarBreakevenStatus | string;
+  net_theta: number | null;
+  net_vega: number | null;
+  net_delta: number | null;
+  near_spread_pct: number | null;
+  far_spread_pct: number | null;
+  score: number;
+  risk_notes: string[];
+}
+
+export interface CalendarArbSummary {
+  evaluated_pairs: number;
+  entry_credit_count: number;
+  positive_iv_spread_count: number;
+  max_iv_spread_pts: number | null;
+  as_of_ms: number | null;
+  freshness_ok: boolean;
+  freshness_reason: string | null;
+}
+
+export interface CalendarArbResponse {
+  exchange: string;
+  underlying: string;
+  as_of_ms: number;
+  index_price: number;
+  stale: boolean;
+  partial_warnings: string[];
+  summary: CalendarArbSummary;
+  opportunities: CalendarArbCandidate[];
+  risk_disclaimer: string;
+}
+
+type RadarEndpoint =
+  | "regime"
+  | "sell-put"
+  | "sell-call"
+  | "buy"
+  | "compare"
+  | "depth"
+  | "arb/cross-exchange"
+  | "arb/parity-perp"
+  | "arb/calendar";
 
 async function fetchOptionsRadar<T>(path: RadarEndpoint, params: object, signal?: AbortSignal): Promise<T> {
   const query = new URLSearchParams();
@@ -567,4 +851,25 @@ export function getOptionsRadarDepth(
     order_qty: params.order_qty != null && params.order_qty > 0 ? params.order_qty : undefined
   };
   return fetchOptionsRadar("depth", sanitizedParams, signal);
+}
+
+export function scanOptionsRadarCrossArb(
+  params: CrossArbParams = {},
+  signal?: AbortSignal
+): Promise<CrossArbResponse> {
+  return fetchOptionsRadar("arb/cross-exchange", params, signal);
+}
+
+export function scanOptionsRadarParityArb(
+  params: ParityArbParams = {},
+  signal?: AbortSignal
+): Promise<ParityArbResponse> {
+  return fetchOptionsRadar("arb/parity-perp", params, signal);
+}
+
+export function scanOptionsRadarCalendarArb(
+  params: CalendarArbParams = {},
+  signal?: AbortSignal
+): Promise<CalendarArbResponse> {
+  return fetchOptionsRadar("arb/calendar", params, signal);
 }

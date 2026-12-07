@@ -1,4 +1,4 @@
-"""期权雷达二期只读路由：市场状态、卖 Put、卖 Call、买方优选、双所比价与盘口核验。"""
+"""期权雷达二期只读路由：市场状态、卖 Put、卖 Call、买方优选、双所比价、套利扫描与盘口核验。"""
 
 import logging
 from decimal import Decimal
@@ -6,6 +6,14 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.models.options_arb import (
+    CalendarArbParams,
+    CalendarArbResponse,
+    CrossArbParams,
+    CrossArbResponse,
+    ParityArbParams,
+    ParityArbResponse,
+)
 from app.models.options_radar import (
     BuyScanParams,
     BuyScanResponse,
@@ -29,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 def _raise_upstream(label: str, exc: OptionsUpstreamError) -> None:
-    logger.warning("期权雷达 %s 上游失败：%s", label, exc)
+    logger.warning("期权雷达 %s 上游失败：%s", label, type(exc).__name__)
     raise HTTPException(502, f"{label}暂不可用，请稍后重试") from exc
 
 
@@ -99,6 +107,45 @@ async def compare(
         raise HTTPException(400, "不支持该交易所或期权标的") from exc
     except OptionsUpstreamError as exc:
         _raise_upstream("跨所比价行情", exc)
+
+
+@router.get("/arb/cross-exchange", response_model=CrossArbResponse)
+async def arb_cross_exchange(
+    request: Request,
+    params: Annotated[CrossArbParams, Query()],
+):
+    try:
+        return await request.app.state.options_radar_service.scan_arb_cross_exchange(params)
+    except UnsupportedMarket as exc:
+        raise HTTPException(400, "不支持该交易所或期权标的") from exc
+    except OptionsUpstreamError as exc:
+        _raise_upstream("跨所套利期权行情", exc)
+
+
+@router.get("/arb/parity-perp", response_model=ParityArbResponse)
+async def arb_parity_perp(
+    request: Request,
+    params: Annotated[ParityArbParams, Query()],
+):
+    try:
+        return await request.app.state.options_radar_service.scan_arb_parity_perp(params)
+    except UnsupportedMarket as exc:
+        raise HTTPException(400, "不支持该交易所或期权标的") from exc
+    except OptionsUpstreamError as exc:
+        _raise_upstream("平价套利行情", exc)
+
+
+@router.get("/arb/calendar", response_model=CalendarArbResponse)
+async def arb_calendar(
+    request: Request,
+    params: Annotated[CalendarArbParams, Query()],
+):
+    try:
+        return await request.app.state.options_radar_service.scan_arb_calendar(params)
+    except UnsupportedMarket as exc:
+        raise HTTPException(400, "不支持该交易所或期权标的") from exc
+    except OptionsUpstreamError as exc:
+        _raise_upstream("日历套利期权行情", exc)
 
 
 @router.get("/depth", response_model=RadarDepthResponse)

@@ -11,6 +11,7 @@ import {
   EXCHANGE_DEFAULT_FEES,
   getOptionsRadarRegime,
   scanOptionsRadarSellPut,
+  type ArbitrageMode,
   type MarketRegimeResponse,
   type RadarExchange,
   type RadarSellPutScanResponse,
@@ -22,6 +23,7 @@ import {
   expiryTypeLabels, formatOptionNumber, formatOptionPercent, formatOptionPoints,
   formatOptionQty, formatOptionTime, formatOptionVolatility, OptionsPutRecommendations
 } from "../components/optionsPut/OptionsPutRecommendations";
+import { ArbitrageTab, type ArbitrageMarketMeta } from "../components/optionsRadar/ArbitrageTab";
 import { BuyOptionsTab } from "../components/optionsRadar/BuyOptionsTab";
 import { ExchangeCompareTab } from "../components/optionsRadar/ExchangeCompareTab";
 import { MarketRegimeBanner } from "../components/optionsRadar/MarketRegimeBanner";
@@ -34,7 +36,7 @@ const storageKey = "taoli1:options-put-filters.v1";
 const refreshIntervalMs = 20_000;
 const highSkewThreshold = 0.03;
 
-type PrimaryTabKey = "sell-put" | "sell-call" | "buy" | "compare";
+type PrimaryTabKey = "sell-put" | "sell-call" | "buy" | "compare" | "arbitrage";
 
 type Filters = Required<Omit<OptionsPutScanParams, "exchange" | "force" | "pyramid_enabled" | "underlying">> & {
   exchange: RadarExchange;
@@ -437,6 +439,7 @@ export function OptionsPutPage() {
     min_premium_usdt: false
   });
   const [activeTab, setActiveTab] = useState<PrimaryTabKey>("sell-put");
+  const [arbMode, setArbMode] = useState<ArbitrageMode>("cross_exchange");
   const [form] = Form.useForm<FormFilters>();
   const [filterError, setFilterError] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -457,7 +460,9 @@ export function OptionsPutPage() {
   // 子 Tab 刷新信号 & 市场元信息汇总
   const [forceRefreshNonce, setForceRefreshNonce] = useState(0);
   const [autoRefreshNonce, setAutoRefreshNonce] = useState(0);
-  const [tabMarketMeta, setTabMarketMeta] = useState<Partial<Record<PrimaryTabKey, MarketMeta>>>({});
+  const [tabMarketMeta, setTabMarketMeta] = useState<Partial<Record<Exclude<PrimaryTabKey, "sell-put" | "arbitrage">, MarketMeta>>>({});
+  const [arbMarketMeta, setArbMarketMeta] = useState<ArbitrageMarketMeta | null>(null);
+  const [arbLoading, setArbLoading] = useState(false);
 
   // 通用盘口抽屉
   const [depthTarget, setDepthTarget] = useState<RadarDepthTarget | null>(null);
@@ -697,14 +702,21 @@ export function OptionsPutPage() {
     cancelSellPutRequest();
   }, [cancelSellPutRequest]);
 
+  const isActiveTabLoading = activeTab === "sell-put"
+    ? loading
+    : activeTab === "arbitrage"
+      ? arbLoading
+      : false;
+
   const triggerManualRefresh = useCallback(() => {
+    if (isActiveTabLoading) return;
     void loadRegime(true);
     if (activeTab === "sell-put") {
       void loadSellPut(true);
     } else {
       setForceRefreshNonce((n) => n + 1);
     }
-  }, [activeTab, loadRegime, loadSellPut]);
+  }, [activeTab, isActiveTabLoading, loadRegime, loadSellPut]);
 
   const triggerAutoRefresh = useCallback(() => {
     void loadRegime(false);
@@ -763,6 +775,10 @@ export function OptionsPutPage() {
     stale: boolean;
   }) => {
     setTabMarketMeta((prev) => ({ ...prev, compare: meta }));
+  }, []);
+
+  const handleArbitrageMeta = useCallback((meta: ArbitrageMarketMeta | null) => {
+    setArbMarketMeta(meta);
   }, []);
 
   const scan = snapshot?.queryKey === sellPutKey ? snapshot.data : null;
@@ -838,8 +854,11 @@ export function OptionsPutPage() {
     ? regimeSnapshot.data
     : null;
 
-  // 顶部行情卡片严格同源：仅使用与当前 (underlying, exchange, activeTab) 完全匹配的单一快照，
-  // 若当前 Tab 尚未返回匹配快照，则整体回退到同标的 regime 快照，绝不混拼字段。
+  const isCrossArbView = activeTab === "arbitrage" && arbMode === "cross_exchange";
+  const isMultiExchangeView = activeTab === "compare" || isCrossArbView;
+
+  // 顶部行情卡片严格同源：仅使用与当前 (underlying, exchange, activeTab, arbMode/queryKey) 完全匹配的单一快照；
+  // 价格与来源/时间/陈旧态成组展示，绝不把 regime 的价格配上另一响应的时间或陈旧标记。
   const activeTabSource: MarketMeta | null = (() => {
     if (activeTab === "sell-put") {
       if (!scan) return null;
@@ -852,6 +871,14 @@ export function OptionsPutPage() {
         stale: scan.stale
       };
     }
+    if (activeTab === "arbitrage") {
+      if (!arbMarketMeta) return null;
+      if (arbMarketMeta.subMode !== arbMode || arbMarketMeta.underlying !== filters.underlying) return null;
+      if (arbMode === "cross_exchange") {
+        return arbMarketMeta.exchange === "multi" ? arbMarketMeta : null;
+      }
+      return arbMarketMeta.exchange === filters.exchange ? arbMarketMeta : null;
+    }
     const meta = tabMarketMeta[activeTab];
     if (!meta || meta.underlying !== filters.underlying) return null;
     if (activeTab === "compare") {
@@ -860,19 +887,30 @@ export function OptionsPutPage() {
     return meta.exchange === filters.exchange ? meta : null;
   })();
 
-  const marketSource: MarketMeta | null = activeTabSource ?? (currentRegime ? {
+  const regimeMarketSource: MarketMeta | null = currentRegime ? {
     exchange: "multi",
     underlying: filters.underlying,
     indexPrice: currentRegime.spot_price != null && currentRegime.spot_price > 0 ? currentRegime.spot_price : null,
     asOfMs: currentRegime.as_of_ms,
     indexTimeMs: null,
     stale: currentRegime.stale
-  } : null);
+  } : null;
 
-  const displaySpotPrice = marketSource?.indexPrice ?? null;
-  const displayAsOfMs = marketSource?.asOfMs ?? null;
-  const displayIndexTimeMs = marketSource?.indexTimeMs ?? null;
-  const displayStale = marketSource?.stale ?? false;
+  const hasOwnTabPrice = activeTabSource?.indexPrice != null;
+  const isRegimePriceFallback = !hasOwnTabPrice && regimeMarketSource?.indexPrice != null;
+  const isSplitCrossPriceAndScan = Boolean(activeTabSource && !hasOwnTabPrice);
+  const priceSource: MarketMeta | null = hasOwnTabPrice
+    ? activeTabSource
+    : regimeMarketSource?.indexPrice != null
+      ? regimeMarketSource
+      : null;
+  const statusSource: MarketMeta | null = activeTabSource ?? regimeMarketSource;
+  const isStatusRegimeFallback = !activeTabSource && regimeMarketSource != null;
+
+  const displaySpotPrice = priceSource?.indexPrice ?? null;
+  const displayAsOfMs = statusSource?.asOfMs ?? null;
+  const displayIndexTimeMs = statusSource?.indexTimeMs ?? null;
+  const displayStale = statusSource?.stale ?? false;
 
   const palette = {
     "--options-put-primary": token.colorPrimary,
@@ -1067,7 +1105,15 @@ export function OptionsPutPage() {
           <Space wrap>
             <Switch checked={autoRefresh} onChange={setAutoRefresh} aria-label="自动刷新（20 秒）" />
             <Typography.Text>自动刷新（20 秒）</Typography.Text>
-            <Button icon={<ReloadOutlined aria-hidden />} onClick={triggerManualRefresh}>立即刷新</Button>
+            <Button
+              aria-label="立即刷新"
+              icon={<ReloadOutlined aria-hidden />}
+              loading={isActiveTabLoading}
+              disabled={isActiveTabLoading}
+              onClick={triggerManualRefresh}
+            >
+              立即刷新
+            </Button>
           </Space>
         </div>
 
@@ -1085,10 +1131,11 @@ export function OptionsPutPage() {
             <Space size={6}>
               <Typography.Text type="secondary">交易所</Typography.Text>
               {activeTab === "compare" && <Tag className="options-put-signal">比价视图自动对比双所</Tag>}
+              {isCrossArbView && <Tag className="options-put-signal">跨所扫描自动对比双所</Tag>}
             </Space>
             <Segmented<RadarExchange>
               aria-label="交易所"
-              disabled={activeTab === "compare"}
+              disabled={isMultiExchangeView}
               options={[
                 { value: "binance", label: "Binance" },
                 { value: "okx", label: "OKX" }
@@ -1098,10 +1145,25 @@ export function OptionsPutPage() {
             />
           </div>
           <div className="options-put-control options-put-quote">
-            <Typography.Text type="secondary">{filters.underlying} 现货指数价</Typography.Text>
-            <Typography.Text strong>
+            <Space size={6} wrap>
+              <Typography.Text type="secondary">{filters.underlying} 现货指数价</Typography.Text>
+              {isRegimePriceFallback && (
+                <Tag className="options-radar-tag-neutral">
+                  {isMultiExchangeView ? "来源：市场体制参考" : "回退：市场体制参考（非单所指数）"}
+                </Tag>
+              )}
+            </Space>
+            <Typography.Text strong className="options-put-quote-value">
               {displaySpotPrice != null ? `${formatOptionNumber(displaySpotPrice)} USDT` : "—"}
             </Typography.Text>
+            {isSplitCrossPriceAndScan && regimeMarketSource && regimeMarketSource.indexPrice != null && (
+              <Space size={6} wrap>
+                <Typography.Text type="secondary" className="options-radar-subtext">
+                  体制参考更新 {formatOptionTime(regimeMarketSource.asOfMs)}（北京时间）
+                </Typography.Text>
+                {regimeMarketSource.stale && <Tag color="warning">体制参考陈旧</Tag>}
+              </Space>
+            )}
           </div>
         </div>
 
@@ -1109,14 +1171,22 @@ export function OptionsPutPage() {
           {displayAsOfMs != null ? (
             <>
               <Typography.Text type="secondary">
-                行情更新 {formatOptionTime(displayAsOfMs)}（北京时间）
+                {isStatusRegimeFallback
+                  ? `体制参考更新 ${formatOptionTime(displayAsOfMs)}（北京时间）`
+                  : isSplitCrossPriceAndScan
+                    ? `${isCrossArbView ? "跨所套利扫描更新" : "当前视图扫描更新"} ${formatOptionTime(displayAsOfMs)}（北京时间）`
+                    : `行情更新 ${formatOptionTime(displayAsOfMs)}（北京时间）`}
                 {displayIndexTimeMs != null && ` · 指数 ${formatOptionTime(displayIndexTimeMs)}`}
               </Typography.Text>
-              {displayStale && <Tag color="warning">行情陈旧</Tag>}
-              {(loading && activeTab === "sell-put") && <Spin size="small" aria-label="更新行情中" />}
+              {displayStale && (
+                <Tag color="warning">
+                  {isSplitCrossPriceAndScan && isCrossArbView ? "扫描行情陈旧" : "行情陈旧"}
+                </Tag>
+              )}
+              {isActiveTabLoading && <Spin size="small" aria-label="更新行情中" />}
             </>
           ) : (
-            (loading || regimeLoading) && (
+            (isActiveTabLoading || regimeLoading) && (
               <Space><Spin size="small" /><Typography.Text type="secondary">正在扫描行情…</Typography.Text></Space>
             )
           )}
@@ -1181,6 +1251,24 @@ export function OptionsPutPage() {
                 autoRefreshNonce={autoRefreshNonce}
                 onOpenDepth={setDepthTarget}
                 onMarketMeta={handleCompareMeta}
+              />
+            )
+          },
+          {
+            key: "arbitrage",
+            label: "套利扫描",
+            children: (
+              <ArbitrageTab
+                exchange={filters.exchange}
+                underlying={filters.underlying}
+                active={activeTab === "arbitrage"}
+                mode={arbMode}
+                onModeChange={setArbMode}
+                forceRefreshNonce={forceRefreshNonce}
+                autoRefreshNonce={autoRefreshNonce}
+                onOpenDepth={setDepthTarget}
+                onMarketMeta={handleArbitrageMeta}
+                onLoadingChange={setArbLoading}
               />
             )
           }

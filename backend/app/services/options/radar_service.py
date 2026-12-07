@@ -1,12 +1,21 @@
-"""期权雷达二期服务装配层：共享链单飞缓存、聚合基准并分发各策略纯函数引擎。"""
+"""期权雷达二期服务装配层：共享链单飞缓存、聚合基准与永续参考并分发各策略纯函数引擎。"""
 
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from decimal import ROUND_DOWN, Decimal, localcontext
 from typing import Literal
 
+from app.models.options_arb import (
+    CalendarArbParams,
+    CalendarArbResponse,
+    CrossArbParams,
+    CrossArbResponse,
+    ParityArbParams,
+    ParityArbResponse,
+    PerpLegSummary,
+)
 from app.models.options_put import Basis, ChainSnapshot, D, PutContract, Quote, ScanParams
 from app.models.options_radar import (
     BuyScanParams,
@@ -21,11 +30,15 @@ from app.models.options_radar import (
     SellCallScanResponse,
 )
 from app.services.options.analytics import build_scan
+from app.services.options.arb_calendar import build_calendar_arb
+from app.services.options.arb_cross import build_cross_exchange_arb
+from app.services.options.arb_parity import build_parity_perp_arb
 from app.services.options.buy_analytics import build_buy_scan
 from app.services.options.cache import OptionsPutService
 from app.services.options.common import calc_open_fee, resolve_fee_schedule, round_to_tick
 from app.services.options.compare import build_exchange_compare
 from app.services.options.providers.base import OptionsUpstreamError, UnsupportedMarket
+from app.services.options.providers.perp import PerpReferenceProvider
 from app.services.options.providers.volatility import (
     VolatilityBenchmarkProvider,
     VolatilityBenchmarkSnapshot,
@@ -52,9 +65,41 @@ def _positive(value: Decimal | None) -> Decimal | None:
 
 
 def _upstream_warning(label: str, exc: Exception) -> str:
-    """将上游异常收敛为固定脱敏中文告警，原始错误仅记入服务端日志。"""
-    logger.warning("期权雷达上游降级：%s (%s)", label, exc)
+    """将上游异常收敛为固定脱敏中文告警，服务端日志仅记录受控异常类型。"""
+    logger.warning("期权雷达上游降级：%s (%s)", label, type(exc).__name__)
     return f"{label}暂不可用"
+
+
+def _sanitize_perp_warnings(warnings: Iterable[str]) -> list[str]:
+    """脱敏并按首次出现顺序去重永续提供器告警，防止异常 URL 或堆栈透出。"""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in warnings:
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            continue
+        lower = text.lower()
+        if (
+            "://" in lower
+            or "\n" in text
+            or "\r" in text
+            or "traceback" in lower
+            or len(text) > 120
+        ):
+            text = "永续参考行情部分字段降级"
+        if text not in seen:
+            seen.add(text)
+            cleaned.append(text)
+    return cleaned
+
+
+def _rethrow_base_exceptions(results: Iterable[object]) -> None:
+    """并发 gather 后优先透传 CancelledError 等非 Exception 基类异常，绝不吞掉取消信号。"""
+    for item in results:
+        if isinstance(item, asyncio.CancelledError):
+            raise item
+        if isinstance(item, BaseException) and not isinstance(item, Exception):
+            raise item
 
 
 def _empty_benchmark(underlying: str, now_ms: int) -> VolatilityBenchmarkSnapshot:
@@ -269,7 +314,7 @@ def _build_radar_sell_put(
 
 
 class OptionsRadarService:
-    """期权雷达二期统一服务：复用 OptionsPutService 单飞链缓存并组合波动率基准提供器。"""
+    """期权雷达二期统一服务：复用 OptionsPutService 单飞链缓存并组合波动率基准与永续参考提供器。"""
 
     SUPPORTED_UNDERLYINGS = SUPPORTED_UNDERLYINGS
 
@@ -277,12 +322,25 @@ class OptionsRadarService:
         self,
         put_service: OptionsPutService,
         benchmark_provider: VolatilityBenchmarkProvider | None = None,
+        perp_provider: PerpReferenceProvider | None = None,
         *,
         wall: Callable[[], float] = time.time,
+        close_injected_providers: bool = True,
     ) -> None:
         self.put_service = put_service
-        self.benchmark_provider = benchmark_provider or VolatilityBenchmarkProvider(wall=wall)
+        self._owns_benchmark_provider = benchmark_provider is None
+        self._owns_perp_provider = perp_provider is None
+        self._close_injected_providers = close_injected_providers
+        self.benchmark_provider = (
+            VolatilityBenchmarkProvider(wall=wall)
+            if benchmark_provider is None
+            else benchmark_provider
+        )
+        self.perp_provider = (
+            PerpReferenceProvider(wall=wall) if perp_provider is None else perp_provider
+        )
         self.wall = wall
+        self._close_task: asyncio.Task[None] | None = None
 
     @classmethod
     def _validate_underlying(cls, underlying: str) -> str:
@@ -290,6 +348,13 @@ class OptionsRadarService:
         if symbol not in cls.SUPPORTED_UNDERLYINGS:
             raise UnsupportedMarket("不支持该期权标的")
         return symbol
+
+    def _resolve_market(self, exchange: str, underlying: str) -> tuple[str, str]:
+        """规范化并在任何网络外呼前校验交易所与支持的期权标的。"""
+        ex = exchange.strip().lower()
+        sym = self._validate_underlying(underlying)
+        provider = self.put_service.registry.resolve(ex, sym)
+        return provider.exchange, sym
 
     async def get_regime(
         self, underlying: str, *, force: bool = False
@@ -465,6 +530,120 @@ class OptionsRadarService:
 
         return await asyncio.to_thread(_compute_compare)
 
+    async def scan_arb_cross_exchange(
+        self, params: CrossArbParams
+    ) -> CrossArbResponse:
+        """跨所同合约套利扫描：并发复用双所期权链缓存，零永续外呼。"""
+        bn_ex, symbol = self._resolve_market("binance", params.underlying)
+        okx_ex, _ = self._resolve_market("okx", symbol)
+        results = await asyncio.gather(
+            self.put_service.get_chain(bn_ex, symbol, force=params.force),
+            self.put_service.get_chain(okx_ex, symbol, force=params.force),
+            return_exceptions=True,
+        )
+        _rethrow_base_exceptions(results)
+        bn_res, okx_res = results
+        if isinstance(bn_res, UnsupportedMarket):
+            raise bn_res
+        if isinstance(okx_res, UnsupportedMarket):
+            raise okx_res
+        extra_warnings: list[str] = []
+
+        if isinstance(bn_res, Exception):
+            binance_chain: ChainSnapshot | None = None
+            bn_stale = False
+            extra_warnings.append(_upstream_warning("Binance 期权链", bn_res))
+        else:
+            binance_chain, bn_stale = bn_res
+
+        if isinstance(okx_res, Exception):
+            okx_chain: ChainSnapshot | None = None
+            okx_stale = False
+            extra_warnings.append(_upstream_warning("OKX 期权链", okx_res))
+        else:
+            okx_chain, okx_stale = okx_res
+
+        if binance_chain is None and okx_chain is None:
+            raise OptionsUpstreamError("Binance 与 OKX 期权链均暂不可用")
+
+        now_ms = int(self.wall() * 1000)
+        return await asyncio.to_thread(
+            build_cross_exchange_arb,
+            underlying=symbol,
+            params=params,
+            binance_chain=binance_chain,
+            okx_chain=okx_chain,
+            now_ms=now_ms,
+            stale=bn_stale or okx_stale,
+            extra_warnings=extra_warnings,
+        )
+
+    async def scan_arb_parity_perp(
+        self, params: ParityArbParams
+    ) -> ParityArbResponse:
+        """平价合成永续扫描：并发拉取所选交易所期权链与对应永续行情，永续失败局部降级。"""
+        exchange, symbol = self._resolve_market(params.exchange, params.underlying)
+        results = await asyncio.gather(
+            self.put_service.get_chain(exchange, symbol, force=params.force),
+            self.perp_provider.fetch_perp(exchange, symbol, force=params.force),
+            return_exceptions=True,
+        )
+        _rethrow_base_exceptions(results)
+        chain_res, perp_res = results
+
+        if isinstance(chain_res, UnsupportedMarket):
+            raise chain_res
+        if isinstance(chain_res, OptionsUpstreamError):
+            raise chain_res
+        if isinstance(chain_res, Exception):
+            logger.warning("平价套利拉取期权链异常：%s", type(chain_res).__name__)
+            raise OptionsUpstreamError("期权链暂不可用") from chain_res
+        snapshot, chain_stale = chain_res
+
+        extra_warnings: list[str] = []
+        if isinstance(perp_res, Exception):
+            perp_summary: PerpLegSummary | None = None
+            perp_stale = False
+            extra_warnings.append(_upstream_warning("永续参考行情", perp_res))
+        else:
+            perp_summary, perp_stale, perp_warnings = perp_res
+            extra_warnings.extend(_sanitize_perp_warnings(perp_warnings))
+
+        now_ms = int(self.wall() * 1000)
+        return await asyncio.to_thread(
+            build_parity_perp_arb,
+            snapshot=snapshot,
+            perp=perp_summary,
+            params=params,
+            now_ms=now_ms,
+            stale=chain_stale,
+            perp_stale=perp_stale,
+            extra_warnings=extra_warnings,
+        )
+
+    async def scan_arb_calendar(
+        self, params: CalendarArbParams
+    ) -> CalendarArbResponse:
+        """日历倒挂扫描：仅复用所选单所期权链缓存，绝不触发永续或他所外呼。"""
+        exchange, symbol = self._resolve_market(params.exchange, params.underlying)
+        try:
+            snapshot, stale = await self.put_service.get_chain(
+                exchange, symbol, force=params.force
+            )
+        except (UnsupportedMarket, OptionsUpstreamError):
+            raise
+        except Exception as exc:
+            logger.warning("日历套利拉取期权链异常：%s", type(exc).__name__)
+            raise OptionsUpstreamError("期权链暂不可用") from exc
+        now_ms = int(self.wall() * 1000)
+        return await asyncio.to_thread(
+            build_calendar_arb,
+            snapshot=snapshot,
+            params=params,
+            now_ms=now_ms,
+            stale=stale,
+        )
+
     async def depth(
         self,
         exchange: str,
@@ -486,9 +665,20 @@ class OptionsRadarService:
             order_qty=order_qty,
         )
 
+    async def _do_close(self) -> None:
+        targets: list[tuple[str, object]] = []
+        if self._close_injected_providers or self._owns_benchmark_provider:
+            targets.append(("波动率基准提供器", self.benchmark_provider))
+        if self._close_injected_providers or self._owns_perp_provider:
+            targets.append(("永续参考提供器", self.perp_provider))
+        for label, provider in targets:
+            try:
+                await provider.aclose()  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("关闭%s失败：%s", label, type(exc).__name__)
+
     async def aclose(self) -> None:
-        """仅关闭自身持有的波动率基准提供器，幂等且不阻断其他共享服务清理。"""
-        try:
-            await self.benchmark_provider.aclose()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("关闭波动率基准提供器失败：%s", exc)
+        """单飞受取消保护关闭自身持有（或托管）的提供器，顺序/并发调用均严格幂等。"""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._do_close())
+        await asyncio.shield(self._close_task)

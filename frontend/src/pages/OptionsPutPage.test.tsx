@@ -6,20 +6,27 @@ import {
   getOptionsRadarDepth,
   getOptionsRadarRegime,
   scanOptionsRadarBuy,
+  scanOptionsRadarCalendarArb,
   scanOptionsRadarCompare,
+  scanOptionsRadarCrossArb,
+  scanOptionsRadarParityArb,
   scanOptionsRadarSellCall,
   scanOptionsRadarSellPut,
   type BuyContract,
   type BuyScanResponse,
+  type CalendarArbResponse,
   type CallContract,
   type CompareScanResponse,
+  type CrossArbResponse,
   type DebitSpreadCandidate,
   type MarketRegimeResponse,
+  type ParityArbResponse,
   type RadarDepthResponse,
   type RadarSellPutScanResponse,
   type SellCallScanResponse
 } from "../api/optionsRadar";
 import { AppShell } from "../components/AppShell";
+import { ArbitrageTab } from "../components/optionsRadar/ArbitrageTab";
 import { OptionsPutPage } from "./OptionsPutPage";
 
 const storageKey = "taoli1:options-put-filters.v1";
@@ -33,6 +40,11 @@ const callSymbol = "BTC-261218-70000-C";
 const buyCallSymbol = "BTC-261218-65000-C";
 const buyCallShortSymbol = "BTC-261218-75000-C";
 const hedgePutSymbol = "BTC-261218-52000-P";
+const okxCallSymbol = "BTC-USD-261218-60000-C";
+const okxParityPutSymbol = "BTC-USD-261218-60000-P";
+const farCallSymbol = "BTC-270129-60000-C";
+const nearCallSymbol = "BTC-261218-60000-C";
+const farOkxCallSymbol = "BTC-USD-270129-60000-C";
 
 const hitPut: PutContract = {
   symbol: putSymbol, expiry_date: expiry, expiry_ms: expiryMs, expiry_type: "weekly",
@@ -386,12 +398,256 @@ function depthResponse(query: URLSearchParams): RadarDepthResponse {
   };
 }
 
+function crossArbResponse(
+  query: URLSearchParams,
+  options?: { staleFreshness?: boolean; asOfMs?: number }
+): CrossArbResponse {
+  const underlying = query.get("underlying") ?? "BTC";
+  const freshnessOk = !options?.staleFreshness;
+  const now = options?.asOfMs ?? Date.now();
+  const sellSymbol = underlying === "ETH" ? "ETH-261218-3000-P" : putSymbol;
+  const buySymbol = underlying === "ETH" ? "ETH-USD-261218-3000-P" : okxPutSymbol;
+  return {
+    underlying,
+    as_of_ms: now,
+    stale: !freshnessOk,
+    partial_warnings: freshnessOk ? [] : ["跨所套利新鲜度门禁未通过：Binance 快照已滞后 45.0 秒（上限 30 秒）"],
+    summary: {
+      matched_count: 14,
+      positive_open_edge_count: 4,
+      positive_hedged_edge_count: 3,
+      max_spot_hedged_edge_usd: 112.5,
+      binance_as_of_ms: freshnessOk ? now : now - 45_000,
+      okx_as_of_ms: now - 600,
+      snapshot_gap_ms: freshnessOk ? 600 : 44_400,
+      freshness_ok: freshnessOk,
+      freshness_reason: freshnessOk ? null : "Binance 快照已滞后 45.0 秒（上限 30 秒）"
+    },
+    opportunities: [{
+      expiry_date: expiry,
+      expiry_ms: expiryMs,
+      expiry_type: "weekly",
+      is_major_expiry: true,
+      dte_days: 12,
+      strike: underlying === "ETH" ? 3000 : 50_000,
+      side: "PUT",
+      direction: "sell_binance_buy_okx",
+      sell_exchange: "binance",
+      buy_exchange: "okx",
+      sell_symbol: sellSymbol,
+      buy_symbol: buySymbol,
+      sell_unit: 1,
+      buy_unit: 0.01,
+      sell_bid_usd: 2850,
+      buy_ask_usd: 2700,
+      okx_native_price: 0.045,
+      okx_quote_currency: underlying,
+      sell_open_fee_usd: 14.4,
+      buy_open_fee_usd: 18,
+      gross_spread_usd: 150,
+      net_open_edge_usd: 117.6,
+      okx_signed_coin_flow: -0.045,
+      spot_1pct_coin_exposure_usd: 27,
+      spot_fx_hedge_fee_usd: 5.1,
+      spot_hedged_edge_usd: 112.5,
+      edge_pct_of_spot: 0.1875,
+      est_ref_apr_pct: 5.7,
+      sell_spread_pct: 1.8,
+      buy_spread_pct: 2.1,
+      bn_mark_iv: 0.64,
+      okx_mark_iv: 0.60,
+      iv_diff_pts: 0.04,
+      abs_delta: 0.28,
+      score: 76.5,
+      executable_flag: freshnessOk,
+      risk_notes: ["买 OKX 净支出 0.0450 BTC/币名义，需即刻买入现货锁汇"]
+    }],
+    risk_disclaimer: "跨所保证金不可抵消，Binance 30 分钟 TWAP USDT 交割与 OKX 币本位指数存在结算价差，仅按公开盘口与开仓换汇口径估算，不构成无风险锁定收益。"
+  };
+}
+
+function parityArbResponse(
+  query: URLSearchParams,
+  options?: { missingFunding?: boolean; asOfMs?: number }
+): ParityArbResponse {
+  const exchange = query.get("exchange") ?? "binance";
+  const underlying = query.get("underlying") ?? "BTC";
+  const isOkx = exchange === "okx";
+  const missingFunding = Boolean(options?.missingFunding);
+  const now = options?.asOfMs ?? Date.now();
+  const perpSymbol = isOkx ? `${underlying}-USDT-SWAP` : `${underlying}USDT`;
+  const callSym = isOkx ? okxCallSymbol : nearCallSymbol;
+  const putSym = isOkx ? okxParityPutSymbol : "BTC-261218-60000-P";
+  const qScale = isOkx ? 0.945 : 1;
+  return {
+    exchange,
+    underlying,
+    as_of_ms: now,
+    index_price: underlying === "ETH" ? 3000 : 60_000,
+    stale: false,
+    partial_warnings: [],
+    perp: {
+      exchange,
+      underlying,
+      symbol: perpSymbol,
+      bid: 60_010,
+      ask: 60_020,
+      mark_price: 60_015,
+      index_price: 60_000,
+      bbo_as_of_ms: now - 200,
+      funding_rate: missingFunding ? null : 0.0001,
+      funding_interval_hours: missingFunding ? null : 8,
+      funding_interval_assumed: !isOkx && !missingFunding,
+      funding_apr_pct: missingFunding ? null : 10.95,
+      funding_as_of_ms: missingFunding ? null : now - 1000,
+      next_funding_time_ms: missingFunding ? null : now + 3_600_000
+    },
+    summary: {
+      evaluated_pairs: 6,
+      positive_basis_count: 2,
+      best_basis_net_apr_pct: 14.2,
+      best_combined_ref_apr_pct: missingFunding ? null : 3.25,
+      option_as_of_ms: now,
+      perp_bbo_as_of_ms: now - 200,
+      perp_funding_as_of_ms: missingFunding ? null : now - 1000,
+      freshness_ok: true,
+      freshness_reason: null
+    },
+    opportunities: [{
+      exchange,
+      settlement_type: isOkx ? "inverse" : "linear",
+      quote_currency: isOkx ? underlying : "USDT",
+      expiry_date: expiry,
+      expiry_ms: expiryMs,
+      expiry_type: "weekly",
+      is_major_expiry: true,
+      dte_days: 12,
+      strike: 60_000,
+      moneyness_pct: 0,
+      direction: "short_syn_long_perp",
+      call_symbol: callSym,
+      put_symbol: putSym,
+      option_unit: isOkx ? 0.01 : 1,
+      call_action: "sell",
+      put_action: "buy",
+      perp_action: "buy",
+      call_price_usd: 4100,
+      put_price_usd: 3500,
+      call_native_price: isOkx ? 0.0683 : null,
+      put_native_price: isOkx ? 0.0583 : null,
+      perp_price_used: 60_020,
+      hedge_perp_qty_per_coin: qScale,
+      synthetic_forward_usd: isOkx ? 63_492.06 : 60_600,
+      official_forward_usd: 60_520,
+      tick_sensitivity_usd: isOkx ? 6.72 : null,
+      gross_basis_usd: 580,
+      call_open_fee_usd: 14.4,
+      put_open_fee_usd: 14.4,
+      perp_roundtrip_fee_usd: 60.02,
+      total_est_fee_usd: 88.82,
+      net_basis_usd: 491.18,
+      basis_net_apr_pct: 14.2,
+      perp_funding_effect_apr_pct: missingFunding ? null : -10.95,
+      combined_ref_apr_pct: missingFunding ? null : 3.25,
+      call_spread_pct: 1.5,
+      put_spread_pct: 1.7,
+      score: 82.4,
+      executable_flag: true,
+      risk_notes: isOkx
+        ? ["每 1 币期权名义配对 0.9450 币线性永续，盘中币本位保证金路径非对称"]
+        : ["永续资金费率按当前单期外推，后续浮动且不锁定"]
+    }],
+    risk_disclaimer: "基差年化已扣期权开仓费与永续开平双边费，未含到期行权费（实值触发另计）；资金费率为当前单期外推参考且浮动不锁定，USD≈USDT 按 1:1 近似。"
+  };
+}
+
+function calendarArbResponse(
+  query: URLSearchParams,
+  options?: { asOfMs?: number }
+): CalendarArbResponse {
+  const exchange = query.get("exchange") ?? "binance";
+  const underlying = query.get("underlying") ?? "BTC";
+  const isOkx = exchange === "okx";
+  const now = options?.asOfMs ?? Date.now();
+  return {
+    exchange,
+    underlying,
+    as_of_ms: now,
+    index_price: underlying === "ETH" ? 3000 : 60_000,
+    stale: false,
+    partial_warnings: [],
+    summary: {
+      evaluated_pairs: 9,
+      entry_credit_count: 1,
+      positive_iv_spread_count: 5,
+      max_iv_spread_pts: 0.065,
+      as_of_ms: now,
+      freshness_ok: true,
+      freshness_reason: null
+    },
+    opportunities: [{
+      exchange,
+      settlement_type: isOkx ? "inverse" : "linear",
+      quote_currency: isOkx ? underlying : "USDT",
+      side: "CALL",
+      strike: 60_000,
+      moneyness_pct: 0,
+      unit: isOkx ? 0.01 : 1,
+      near_symbol: isOkx ? okxCallSymbol : nearCallSymbol,
+      far_symbol: isOkx ? farOkxCallSymbol : farCallSymbol,
+      near_expiry_date: expiry,
+      far_expiry_date: "2027-01-29",
+      near_expiry_ms: expiryMs,
+      far_expiry_ms: expiryMs + 42 * 86_400_000,
+      near_dte_days: 12,
+      far_dte_days: 54,
+      dte_gap_days: 42,
+      near_bid_usd: 2300,
+      far_ask_usd: 2240,
+      near_native_bid: isOkx ? 0.0383 : null,
+      far_native_ask: isOkx ? 0.0373 : null,
+      near_open_fee_usd: 14.4,
+      far_open_fee_usd: 14.4,
+      net_debit_per_contract_usd: -31.2,
+      native_net_debit_per_contract: isOkx ? -0.00052 : null,
+      entry_credit: true,
+      near_bid_iv: 0.72,
+      far_ask_iv: 0.655,
+      far_mark_iv: 0.65,
+      iv_spread_pts: 0.065,
+      base_far_iv_used: 0.65,
+      scenario_pnl_at_k_base_usd: 520,
+      scenario_pnl_at_k_iv_down_5_usd: 185,
+      scenario_pnl_at_k_iv_down_10_usd: -140,
+      base_roi_pct: null,
+      breakeven_low_usd: 55_400,
+      breakeven_high_usd: 65_100,
+      profit_zone_width_pct: 16.17,
+      breakeven_status: "bounded",
+      net_theta: 18.5,
+      net_vega: 32.4,
+      net_delta: 0.02,
+      near_spread_pct: 1.9,
+      far_spread_pct: 2.3,
+      score: 88.2,
+      risk_notes: [
+        "开仓净收款（entry_credit），但不同到期远期贴水/升水基差差异及近月到期实值交割仍可能导致亏损",
+        "Vol Crush -10pp 压力情景下 T1 理论盈亏转负"
+      ]
+    }],
+    risk_disclaimer: "开仓收款（entry_credit）仅表示开仓净现金流为收款，不同到期远期基差差异下近月到期交割仍可能亏损；情景盈亏基于近月到期日远月 BS 理论估值且未扣退出/交割费，事件结束后远月 IV 可能同步回落。"
+  };
+}
+
 let regimeCalls: URL[];
 let sellPutCalls: URL[];
 let sellCallCalls: URL[];
 let buyCalls: URL[];
 let compareCalls: URL[];
 let depthCalls: URL[];
+let crossArbCalls: URL[];
+let parityArbCalls: URL[];
+let calendarArbCalls: URL[];
 
 beforeEach(() => {
   window.history.replaceState(null, "", "/");
@@ -402,6 +658,9 @@ beforeEach(() => {
   buyCalls = [];
   compareCalls = [];
   depthCalls = [];
+  crossArbCalls = [];
+  parityArbCalls = [];
+  calendarArbCalls = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
     const url = new URL(input, "http://localhost");
     if (url.pathname === "/api/options/radar/regime") {
@@ -427,6 +686,18 @@ beforeEach(() => {
     if (url.pathname === "/api/options/radar/depth") {
       depthCalls.push(url);
       return Response.json(depthResponse(url.searchParams));
+    }
+    if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+      crossArbCalls.push(url);
+      return Response.json(crossArbResponse(url.searchParams));
+    }
+    if (url.pathname === "/api/options/radar/arb/parity-perp") {
+      parityArbCalls.push(url);
+      return Response.json(parityArbResponse(url.searchParams));
+    }
+    if (url.pathname === "/api/options/radar/arb/calendar") {
+      calendarArbCalls.push(url);
+      return Response.json(calendarArbResponse(url.searchParams));
     }
     if (url.pathname === "/api/features") return Response.json({ disabled: [] });
     throw new Error(`意外请求 ${url.pathname}`);
@@ -455,6 +726,9 @@ describe("期权雷达工作台", () => {
     expect(buyCalls).toHaveLength(0);
     expect(compareCalls).toHaveLength(0);
     expect(depthCalls).toHaveLength(0);
+    expect(crossArbCalls).toHaveLength(0);
+    expect(parityArbCalls).toHaveLength(0);
+    expect(calendarArbCalls).toHaveLength(0);
 
     // 市场波动率状态条校验（暴跌暂缓偏向警报 + KPI + 三所对照展开）
     const regimeRegion = within(screen.getByRole("region", { name: "市场波动率状态" }));
@@ -1270,5 +1544,815 @@ describe("期权雷达工作台", () => {
     expect(buyList.getByText("-2.8%")).toBeTruthy();
     expect(buyList.getByText("0%")).toBeTruthy();
     expect(buyList.getByText("+0.45%")).toBeTruthy();
+  });
+
+  it("套利扫描第 5 Tab 严格懒加载，跨所同合约展示有符号币敞口、过旧禁执行警示并直开双腿盘口", async () => {
+    const user = userEvent.setup();
+    let staleCross = false;
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Response.json(regimeResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Response.json(sellPutResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        return Response.json(crossArbResponse(url.searchParams, { staleFreshness: staleCross }));
+      }
+      if (url.pathname === "/api/options/radar/depth") {
+        depthCalls.push(url);
+        return Response.json(depthResponse(url.searchParams));
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+    expect(crossArbCalls).toHaveLength(0);
+    expect(parityArbCalls).toHaveLength(0);
+    expect(calendarArbCalls).toHaveLength(0);
+
+    // 切到套利扫描第 5 Tab（默认跨所同合约）
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    expect(await screen.findByText("跨所扫描自动对比双所")).toBeTruthy();
+    expect(crossArbCalls).toHaveLength(1);
+    expect(screen.getByRole("radio", { name: "Binance" })).toHaveProperty("disabled", true);
+
+    // 顶部风险声明、专属筛选条与汇总 KPI
+    expect(screen.getAllByText(/跨所保证金不可抵消/).length).toBeGreaterThan(0);
+    expect(screen.getByRole("spinbutton", { name: "最大币敞口（币/1币名义）" })).toBeTruthy();
+    expect(screen.queryByRole("spinbutton", { name: "永续单边费率（%）" })).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: "最小 IV 倒挂（百分点）" })).toBeNull();
+    const summary = within(screen.getByRole("region", { name: "跨所套利汇总" }));
+    expect(summary.getByText("14")).toBeTruthy();
+    expect(summary.getByText("+112.5 USD")).toBeTruthy();
+    expect(summary.getByText("新鲜度通过")).toBeTruthy();
+
+    // 有符号 OKX 币敞口与可聚焦 Tooltip 按钮 + 可执行状态
+    const tableRegion = within(screen.getByRole("region", { name: "跨所同合约套利列表" }));
+    expect(tableRegion.getByText("卖 BN 买 OKX")).toBeTruthy();
+    expect(tableRegion.getByText("可执行")).toBeTruthy();
+    const coinFlowBtn = tableRegion.getByRole("button", { name: /OKX 有符号币现金流 -0.045 BTC/ });
+    expect(coinFlowBtn.tagName).toBe("BUTTON");
+    expect(tableRegion.getByText("1% 敏感度 27 USD")).toBeTruthy();
+
+    // 点击卖腿/买腿盘口按钮直开 RadarDepthDrawer
+    await user.click(tableRegion.getByRole("button", { name: `查看卖腿盘口 ${putSymbol}` }));
+    await waitFor(() => expect(depthCalls).toHaveLength(1));
+    expect(lastParams(depthCalls)).toMatchObject({ exchange: "binance", symbol: putSymbol, order_side: "sell" });
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    await user.click(tableRegion.getByRole("button", { name: `查看买腿盘口 ${okxPutSymbol}` }));
+    await waitFor(() => expect(depthCalls).toHaveLength(2));
+    expect(lastParams(depthCalls)).toMatchObject({ exchange: "okx", symbol: okxPutSymbol, order_side: "buy" });
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // 模拟双所过旧禁执行警示
+    staleCross = true;
+    await user.click(screen.getByRole("button", { name: "立即刷新" }));
+    expect(await screen.findByText(/双所行情新鲜度门禁未通过 · 当前结果仅观察禁止执行/)).toBeTruthy();
+    expect(tableRegion.getByText("仅观察（行情陈旧或超差）")).toBeTruthy();
+  });
+
+  it("平价合成永续展示永续参考条、assumed 8h、缺资费严显 —、OKX q≠1 与三腿明细展开直开盘口", async () => {
+    const user = userEvent.setup();
+    let missingFunding = false;
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Response.json(regimeResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Response.json(sellPutResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        return Response.json(crossArbResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/parity-perp") {
+        parityArbCalls.push(url);
+        return Response.json(parityArbResponse(url.searchParams, { missingFunding }));
+      }
+      if (url.pathname === "/api/options/radar/depth") {
+        depthCalls.push(url);
+        return Response.json(depthResponse(url.searchParams));
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    await screen.findByRole("region", { name: "跨所套利汇总" });
+
+    // 切到平价合成永续：只展示平价筛选条，且交易所解除禁用
+    await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+    const perpBar = within(await screen.findByRole("region", { name: "永续参考行情" }));
+    expect(screen.queryByText("跨所扫描自动对比双所")).toBeNull();
+    expect(screen.getByRole("radio", { name: "OKX" })).toHaveProperty("disabled", false);
+    expect(perpBar.getByText("BTCUSDT")).toBeTruthy();
+    expect(perpBar.getByText("周期 推定 8h")).toBeTruthy();
+    expect(perpBar.getByText("+0.01%")).toBeTruthy();
+    expect(perpBar.getByText("+10.95%")).toBeTruthy();
+    expect(screen.getByRole("spinbutton", { name: "永续单边费率（%）" })).toBeTruthy();
+    expect(screen.queryByRole("spinbutton", { name: "最大币敞口（币/1币名义）" })).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: "最小 IV 倒挂（百分点）" })).toBeNull();
+    expect(lastParams(parityArbCalls)).toMatchObject({
+      exchange: "binance", underlying: "BTC", fee_rate: "0.00024", fee_cap_ratio: "0.1"
+    });
+
+    // 切 OKX：首帧自动携带 OKX 默认费率，展示 q≠1 与 1-tick 敏感度，且展开三腿明细直开 Call/Put 盘口
+    const parityCallsBeforeOkx = parityArbCalls.length;
+    await user.click(screen.getByRole("radio", { name: "OKX" }));
+    await waitFor(() => expect(parityArbCalls).toHaveLength(parityCallsBeforeOkx + 1));
+    expect(lastParams(parityArbCalls)).toMatchObject({
+      exchange: "okx", fee_rate: "0.0003", fee_cap_ratio: "0.125"
+    });
+
+    const parityList = within(await screen.findByRole("region", { name: "平价合成永续套利列表" }));
+    expect(parityList.getByText("0.945 币永续 / 1 币期权")).toBeTruthy();
+    expect(parityList.getByText("反向缩放 q≠1")).toBeTruthy();
+    expect(parityList.getByText("1-tick 敏感度 ±6.72 USD")).toBeTruthy();
+    expect(parityList.getByText("官方 fwdPx 60,520 USD")).toBeTruthy();
+
+    // 展开三腿明细（Call + Put + 永续）并点击 Call/Put 盘口
+    await user.click(parityList.getByRole("button", { name: /展开三腿明细/ }));
+    const legsPanel = within(await screen.findByRole("generic", { name: `三腿明细 ${okxCallSymbol}` }));
+    expect(legsPanel.getByText(okxCallSymbol)).toBeTruthy();
+    expect(legsPanel.getByText(okxParityPutSymbol)).toBeTruthy();
+    expect(legsPanel.getByText("BTC-USDT-SWAP")).toBeTruthy();
+
+    await user.click(legsPanel.getByRole("button", { name: "Call 10 档盘口" }));
+    await waitFor(() => expect(depthCalls).toHaveLength(1));
+    expect(lastParams(depthCalls)).toMatchObject({ exchange: "okx", symbol: okxCallSymbol, order_side: "sell" });
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    await user.click(legsPanel.getByRole("button", { name: "Put 10 档盘口" }));
+    await waitFor(() => expect(depthCalls).toHaveLength(2));
+    expect(lastParams(depthCalls)).toMatchObject({ exchange: "okx", symbol: okxParityPutSymbol, order_side: "buy" });
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    // 缺资费场景：合并参考年化严格显示 —，绝不填 0
+    missingFunding = true;
+    await user.click(screen.getByRole("button", { name: "立即刷新" }));
+    expect(await screen.findByText("资金费率暂缺")).toBeTruthy();
+    expect(parityList.getByText("合并 —")).toBeTruthy();
+    expect(parityList.getByText("资费影响 —")).toBeTruthy();
+  });
+
+  it("日历倒挂展示客观开仓收款标签、Vol Crush -5pp/-10pp 情景与直开近/远月盘口", async () => {
+    const user = userEvent.setup();
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    await screen.findByRole("region", { name: "跨所套利汇总" });
+
+    await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+    const calSummary = within(await screen.findByRole("region", { name: "日历倒挂汇总" }));
+    expect(screen.getByRole("spinbutton", { name: "最小 IV 倒挂（百分点）" })).toBeTruthy();
+    expect(screen.queryByRole("spinbutton", { name: "最大币敞口（币/1币名义）" })).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: "永续单边费率（%）" })).toBeNull();
+    expect(calSummary.getByText("9")).toBeTruthy();
+    expect(calSummary.getByText("+6.5 个百分点")).toBeTruthy();
+
+    // 绝不出现“无风险硬套利”字样，使用客观“开仓收款”Tag，entry_credit 时基准 ROI 为 —
+    const arbPane = screen.getByRole("generic", { name: "套利扫描工作区" });
+    expect(arbPane.textContent).not.toContain("无风险硬套利");
+
+    const calList = within(screen.getByRole("region", { name: "日历倒挂套利列表" }));
+    expect(calList.getByText("开仓收款")).toBeTruthy();
+    expect(calList.getByText("-31.2 USD")).toBeTruthy();
+    expect(calList.getByText("+520 USD")).toBeTruthy();
+    expect(calList.getByText("IV -5pp +185 USD")).toBeTruthy();
+    expect(calList.getByText("IV -10pp -140 USD")).toBeTruthy();
+    expect(calList.getByText("[55,400, 65,100] USD")).toBeTruthy();
+    expect(calList.getByText(/有界盈利区间/)).toBeTruthy();
+    expect(calList.getByText("卖近月取买一 IV 72% / 买远月取卖一 IV 65.5%")).toBeTruthy();
+    expect(calList.getByText("Θ +18.5 / ν +32.4")).toBeTruthy();
+
+    // 校验基准 ROI 单元格为 —
+    const roiHeaderCells = calList.getAllByRole("columnheader").map((th) => th.textContent?.trim());
+    const roiColIdx = roiHeaderCells.indexOf("基准 ROI");
+    const firstRowCells = calList.getAllByRole("row")[1].querySelectorAll("td");
+    expect(firstRowCells[roiColIdx]?.textContent?.trim()).toBe("—");
+
+    // 点击近月/远月盘口直开 RadarDepthDrawer
+    await user.click(calList.getByRole("button", { name: `查看近月盘口 ${nearCallSymbol}` }));
+    await waitFor(() => expect(depthCalls).toHaveLength(1));
+    expect(lastParams(depthCalls)).toMatchObject({ exchange: "binance", symbol: nearCallSymbol, order_side: "sell" });
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    await user.click(calList.getByRole("button", { name: `查看远月盘口 ${farCallSymbol}` }));
+    await waitFor(() => expect(depthCalls).toHaveLength(2));
+    expect(lastParams(depthCalls)).toMatchObject({ exchange: "binance", symbol: farCallSymbol, order_side: "buy" });
+  });
+
+  it("套利扫描 3 子模式切换按查询键防竞态中止旧请求、旧响应不回写且切回已缓存模式清理 loading", async () => {
+    const user = userEvent.setup();
+    interface PendingFetch {
+      url: URL;
+      signal?: AbortSignal;
+      resolve: (res: Response) => void;
+    }
+    const pendingParity: PendingFetch[] = [];
+    const pendingCalendar: PendingFetch[] = [];
+    let deferParity = false;
+    let deferCalendar = false;
+
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Promise.resolve(Response.json(regimeResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Promise.resolve(Response.json(sellPutResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        return Promise.resolve(Response.json(crossArbResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/arb/parity-perp") {
+        parityArbCalls.push(url);
+        if (deferParity) {
+          return new Promise<Response>((resolve) => {
+            pendingParity.push({ url, signal: init?.signal ?? undefined, resolve });
+          });
+        }
+        return Promise.resolve(Response.json(parityArbResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/arb/calendar") {
+        calendarArbCalls.push(url);
+        if (deferCalendar) {
+          return new Promise<Response>((resolve) => {
+            pendingCalendar.push({ url, signal: init?.signal ?? undefined, resolve });
+          });
+        }
+        return Promise.resolve(Response.json(calendarArbResponse(url.searchParams)));
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    // 直接校验 3 套利端点客户端路径与零值参数序列化
+    await scanOptionsRadarCrossArb({ underlying: "BTC", min_dte_days: 0, max_spread_pct: 0, min_net_edge_usd: 0, only_major_expiries: false });
+    await scanOptionsRadarParityArb({ exchange: "binance", underlying: "BTC", min_dte_days: 0, perp_fee_rate: 0, fee_rate: 0, fee_cap_ratio: 0 });
+    await scanOptionsRadarCalendarArb({ exchange: "okx", underlying: "ETH", near_min_dte_days: 0, min_iv_spread_pts: 0, fee_rate: 0, fee_cap_ratio: 0 });
+    expect(lastParams(crossArbCalls)).toMatchObject({ min_dte_days: "0", max_spread_pct: "0", min_net_edge_usd: "0", only_major_expiries: "false" });
+    expect(lastParams(parityArbCalls)).toMatchObject({ min_dte_days: "0", perp_fee_rate: "0", fee_rate: "0", fee_cap_ratio: "0" });
+    expect(lastParams(calendarArbCalls)).toMatchObject({ near_min_dte_days: "0", min_iv_spread_pts: "0", fee_rate: "0", fee_cap_ratio: "0" });
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    expect(await screen.findByRole("region", { name: "跨所套利汇总" })).toBeTruthy();
+
+    // 跨所 -> 平价(在途) -> 日历(在途)：平价旧请求应立即 abort，晚到不回写
+    deferParity = true;
+    deferCalendar = true;
+    await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+    await waitFor(() => expect(pendingParity).toHaveLength(1));
+    expect(screen.queryByRole("region", { name: "跨所套利汇总" })).toBeNull();
+
+    await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+    await waitFor(() => expect(pendingCalendar).toHaveLength(1));
+    expect(pendingParity[0].signal?.aborted).toBe(true);
+
+    // 即使旧平价响应后到达，绝不污染日历视图
+    await act(async () => {
+      pendingParity[0].resolve(Response.json(parityArbResponse(pendingParity[0].url.searchParams)));
+    });
+    expect(screen.queryByRole("region", { name: "永续参考行情" })).toBeNull();
+
+    // 日历响应到达后正常展示
+    await act(async () => {
+      pendingCalendar[0].resolve(Response.json(calendarArbResponse(pendingCalendar[0].url.searchParams)));
+    });
+    expect(await screen.findByRole("region", { name: "日历倒挂汇总" })).toBeTruthy();
+
+    // 日历(已缓存) -> 平价(在途) -> 日历(切回缓存)：中止平价在途请求并清理 loading
+    await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+    await waitFor(() => expect(pendingParity).toHaveLength(2));
+    await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+    expect(pendingParity[1].signal?.aborted).toBe(true);
+    expect(screen.getByRole("region", { name: "日历倒挂汇总" })).toBeTruthy();
+    expect(screen.queryByText("正在扫描套利机会…")).toBeNull();
+
+    // 在途切走一级 Tab：立即中止在途套利请求
+    await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+    await waitFor(() => expect(pendingParity).toHaveLength(3));
+    await user.click(screen.getByRole("tab", { name: "卖 Put 抄底" }));
+    expect(pendingParity[2].signal?.aborted).toBe(true);
+  });
+
+  it("离开套利 Tab 超 30 秒切回主动刷新并在过期/刷新失败时撤下可执行；行门禁与日历不可执行警示统一生效", async () => {
+    const user = userEvent.setup();
+    let nowMs = Date.UTC(2026, 11, 7, 1, 0, 0);
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    let failCross = false;
+    let forceStaleRowExecTrue = false;
+    let calendarStale = false;
+
+    window.localStorage.setItem(storageKey, JSON.stringify({ autoRefresh: false }));
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Response.json(regimeResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Response.json(sellPutResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        if (failCross) return Response.json({ detail: "上游超时" }, { status: 503 });
+        const payload = crossArbResponse(url.searchParams, { asOfMs: nowMs });
+        if (forceStaleRowExecTrue) {
+          payload.summary.freshness_ok = false;
+          payload.summary.freshness_reason = "双所快照时差超限";
+          payload.opportunities[0].executable_flag = true;
+        }
+        return Response.json(payload);
+      }
+      if (url.pathname === "/api/options/radar/arb/parity-perp") {
+        parityArbCalls.push(url);
+        const payload = parityArbResponse(url.searchParams, { asOfMs: nowMs });
+        payload.stale = true;
+        payload.opportunities[0].executable_flag = true;
+        return Response.json(payload);
+      }
+      if (url.pathname === "/api/options/radar/arb/calendar") {
+        calendarArbCalls.push(url);
+        const payload = calendarArbResponse(url.searchParams, { asOfMs: nowMs });
+        if (calendarStale) {
+          payload.summary.freshness_ok = false;
+          payload.summary.freshness_reason = "期权链快照已滞后 40 秒";
+        }
+        return Response.json(payload);
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    try {
+      render(<OptionsPutPage />);
+      await screen.findByText("60,000 USDT");
+
+      await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+      const crossTable = within(await screen.findByRole("region", { name: "跨所同合约套利列表" }));
+      expect(crossTable.getByText("可执行")).toBeTruthy();
+      expect(crossArbCalls).toHaveLength(1);
+
+      // 离开第 5 Tab，时钟推进 35 秒且后台刷新失败：切回必须主动发 force=false 刷新，并撤下可执行显示过期提示
+      await user.click(screen.getByRole("tab", { name: "卖 Put 抄底" }));
+      nowMs += 35_000;
+      failCross = true;
+      await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+
+      await waitFor(() => expect(crossArbCalls).toHaveLength(2));
+      expect(lastParams(crossArbCalls)).not.toHaveProperty("force");
+      expect(await screen.findByText("快照已过期，仅观察不可执行")).toBeTruthy();
+      expect(crossTable.queryByText("可执行")).toBeNull();
+      expect(crossTable.getByText("仅观察（行情陈旧或超差）")).toBeTruthy();
+
+      // 后端 summary.freshness_ok=false 但 row.executable_flag=true：统一门禁必须强制不可执行
+      failCross = false;
+      forceStaleRowExecTrue = true;
+      await user.click(screen.getByRole("button", { name: "立即刷新" }));
+      expect(await screen.findByText(/双所行情新鲜度门禁未通过 · 当前结果仅观察禁止执行/)).toBeTruthy();
+      expect(crossTable.queryByText("可执行")).toBeNull();
+      expect(crossTable.getByText("仅观察（行情陈旧或超差）")).toBeTruthy();
+
+      // 平价模式 data.stale=true 且 row.executable_flag=true：行级同样强制不可执行
+      await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+      const parityList = within(await screen.findByRole("region", { name: "平价合成永续套利列表" }));
+      expect(parityList.queryByText("可执行")).toBeNull();
+      expect(parityList.getByText("仅观察（行情陈旧或超差）")).toBeTruthy();
+
+      // 日历模式新鲜度未通过：警示必须明确写出“仅观察，不可执行”
+      calendarStale = true;
+      await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+      expect(await screen.findByText(/期权链快照新鲜度未通过 · 仅观察，不可执行/)).toBeTruthy();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("顶部行情卡片严格同源展示，跨所不混拼 regime 与套利状态，切子模式隔离槽位并显式标注回退来源", async () => {
+    const user = userEvent.setup();
+    const regimeTime = Date.UTC(2026, 11, 7, 2, 0, 0);
+    const crossTime = Date.UTC(2026, 11, 7, 2, 5, 0);
+    const parityTime = Date.UTC(2026, 11, 7, 2, 6, 0);
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => parityTime);
+    let resolveCalendar: ((res: Response) => void) | null = null;
+
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        const payload = regimeResponse(url.searchParams);
+        payload.as_of_ms = regimeTime;
+        payload.spot_price = 60_000;
+        payload.stale = false;
+        return Promise.resolve(Response.json(payload));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Promise.resolve(Response.json(sellPutResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        const payload = crossArbResponse(url.searchParams, { staleFreshness: true, asOfMs: crossTime });
+        return Promise.resolve(Response.json(payload));
+      }
+      if (url.pathname === "/api/options/radar/arb/parity-perp") {
+        parityArbCalls.push(url);
+        const payload = parityArbResponse(url.searchParams, { asOfMs: parityTime });
+        payload.index_price = 61_500;
+        payload.stale = true;
+        return Promise.resolve(Response.json(payload));
+      }
+      if (url.pathname === "/api/options/radar/arb/calendar") {
+        calendarArbCalls.push(url);
+        return new Promise<Response>((resolve) => {
+          resolveCalendar = resolve;
+        });
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    try {
+      render(<OptionsPutPage />);
+      await screen.findByText("60,000 USDT");
+
+      // 跨所套利：regime(60,000, stale=false) 与 crossArb(stale=true) 来源、时间、状态分离展示
+      await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+      expect(await screen.findByText("来源：市场体制参考")).toBeTruthy();
+      expect(screen.getByText(/体制参考更新 .*（北京时间）/)).toBeTruthy();
+      expect(screen.queryByText("体制参考陈旧")).toBeNull();
+      expect(screen.getByText(/跨所套利扫描更新 .*（北京时间）/)).toBeTruthy();
+      expect(screen.getByText("扫描行情陈旧")).toBeTruthy();
+
+      // 切平价：顶部展示平价自身指数价 61,500 USDT 与陈旧标记
+      await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+      expect(await screen.findByText("61,500 USDT")).toBeTruthy();
+      expect(screen.getByText("行情陈旧")).toBeTruthy();
+
+      // 同所同币种切到日历（在途未返回）：绝不沿用平价 61,500 USDT 与平价行情陈旧，而是回退 regime 并显式标注回退来源
+      await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+      await waitFor(() => expect(resolveCalendar).not.toBeNull());
+      expect(screen.queryByText("61,500 USDT")).toBeNull();
+      expect(screen.getByText("60,000 USDT")).toBeTruthy();
+      expect(screen.getByText("回退：市场体制参考（非单所指数）")).toBeTruthy();
+      expect(screen.queryByText("行情陈旧")).toBeNull();
+
+      // 日历返回后，顶部切换为日历自身指数价并撤下回退标注
+      await act(async () => {
+        const calPayload = calendarArbResponse(new URLSearchParams("exchange=binance&underlying=BTC"), { asOfMs: parityTime });
+        calPayload.index_price = 61_800;
+        resolveCalendar!(Response.json(calPayload));
+      });
+      expect(await screen.findByText("61,800 USDT")).toBeTruthy();
+      expect(screen.queryByText("回退：市场体制参考（非单所指数）")).toBeNull();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("日历基准 ROI 双重防线、全部 breakeven_status 中文映射与无歧义 IV 文案完整生效", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Response.json(regimeResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Response.json(sellPutResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        return Response.json(crossArbResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/calendar") {
+        calendarArbCalls.push(url);
+        const payload = calendarArbResponse(url.searchParams);
+        const baseRow = payload.opportunities[0];
+        payload.opportunities = [
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-60000-C",
+            far_symbol: "BTC-270129-60000-C",
+            entry_credit: false,
+            net_debit_per_contract_usd: 100,
+            base_roi_pct: 0,
+            breakeven_status: "breakeven_at_strike"
+          },
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-61000-C",
+            far_symbol: "BTC-270129-61000-C",
+            entry_credit: false,
+            net_debit_per_contract_usd: 0,
+            base_roi_pct: 42.5,
+            breakeven_status: "eval_error"
+          },
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-62000-C",
+            far_symbol: "BTC-270129-62000-C",
+            entry_credit: false,
+            net_debit_per_contract_usd: -5,
+            base_roi_pct: 18.2,
+            breakeven_status: "open_left"
+          },
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-63000-C",
+            far_symbol: "BTC-270129-63000-C",
+            entry_credit: false,
+            net_debit_per_contract_usd: 50,
+            base_roi_pct: 12.5,
+            breakeven_status: "open_right"
+          },
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-64000-C",
+            far_symbol: "BTC-270129-64000-C",
+            entry_credit: true,
+            net_debit_per_contract_usd: -10,
+            base_roi_pct: null,
+            breakeven_status: "unbounded_in_range"
+          },
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-65000-C",
+            far_symbol: "BTC-270129-65000-C",
+            entry_credit: false,
+            net_debit_per_contract_usd: 80,
+            base_roi_pct: -5,
+            breakeven_status: "no_profit_at_strike"
+          },
+          {
+            ...baseRow,
+            near_symbol: "BTC-261218-66000-C",
+            far_symbol: "BTC-270129-66000-C",
+            entry_credit: false,
+            net_debit_per_contract_usd: 80,
+            base_roi_pct: null,
+            breakeven_status: "iv_missing"
+          }
+        ];
+        return Response.json(payload);
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    await screen.findByRole("region", { name: "跨所套利汇总" });
+    await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+
+    const calList = within(await screen.findByRole("region", { name: "日历倒挂套利列表" }));
+    const headers = calList.getAllByRole("columnheader").map((th) => th.textContent?.trim());
+    const roiIdx = headers.indexOf("基准 ROI");
+    const rows = calList.getAllByRole("row").slice(1);
+
+    // 正净支出下真实 0% 显示 0.00%；零净支出/负净支出即使 entry_credit=false 且 base_roi_pct 非空也严显 —
+    expect(rows[0].querySelectorAll("td")[roiIdx]?.textContent?.trim()).toBe("0.00%");
+    expect(rows[1].querySelectorAll("td")[roiIdx]?.textContent?.trim()).toBe("—");
+    expect(rows[2].querySelectorAll("td")[roiIdx]?.textContent?.trim()).toBe("—");
+    expect(rows[3].querySelectorAll("td")[roiIdx]?.textContent?.trim()).toBe("+12.50%");
+
+    // 全部 breakeven_status 中文映射校验（无英文裸露，且使用严谨搜索范围措辞）
+    expect(calList.getByText(/行权价处盈亏平衡/)).toBeTruthy();
+    expect(calList.getByText(/盈亏平衡计算失败/)).toBeTruthy();
+    expect(calList.getByText(/搜索范围内未找到左侧盈亏平衡点/)).toBeTruthy();
+    expect(calList.getByText(/搜索范围内未找到右侧盈亏平衡点/)).toBeTruthy();
+    expect(calList.getByText(/搜索范围内未找到盈亏平衡点/)).toBeTruthy();
+    expect(calList.getByText(/行权价处无盈利/)).toBeTruthy();
+    expect(calList.getByText(/远月 IV 缺失/)).toBeTruthy();
+    expect(calList.queryByText(/breakeven_at_strike|eval_error|iv_missing/)).toBeNull();
+    expect(calList.getAllByText(/卖近月取买一 IV .* \/ 买远月取卖一 IV/).length).toBeGreaterThan(0);
+  });
+
+  it("响应身份错配拒绝写入报错、平价 q 精度与缺 tick/缺永续兜底、平价与日历费率重置互不干扰", async () => {
+    const user = userEvent.setup();
+    let mismatchCrossUnderlying = true;
+    let mismatchParityExchange = false;
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Response.json(regimeResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Response.json(sellPutResponse(url.searchParams));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        const payload = crossArbResponse(url.searchParams);
+        if (mismatchCrossUnderlying) payload.underlying = "ETH";
+        return Response.json(payload);
+      }
+      if (url.pathname === "/api/options/radar/arb/parity-perp") {
+        parityArbCalls.push(url);
+        const payload = parityArbResponse(url.searchParams);
+        if (mismatchParityExchange) {
+          payload.exchange = "okx";
+          return Response.json(payload);
+        }
+        payload.perp = {
+          ...payload.perp!,
+          symbol: "",
+          funding_interval_hours: 4,
+          funding_interval_assumed: true
+        };
+        payload.opportunities[0] = {
+          ...payload.opportunities[0],
+          settlement_type: "inverse",
+          hedge_perp_qty_per_coin: 1.00015,
+          tick_sensitivity_usd: null
+        };
+        return Response.json(payload);
+      }
+      if (url.pathname === "/api/options/radar/arb/calendar") {
+        calendarArbCalls.push(url);
+        return Response.json(calendarArbResponse(url.searchParams));
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+
+    // 1. 跨所响应标的不匹配：拒绝写入并显示错误提示
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    expect(await screen.findByText(/套利响应标的不匹配/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "跨所套利汇总" })).toBeNull();
+    mismatchCrossUnderlying = false;
+
+    // 2. 平价响应交易所不匹配：同样拒绝写入并显示错误提示
+    mismatchParityExchange = true;
+    await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+    expect(await screen.findByText(/套利响应身份不匹配/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "平价套利汇总" })).toBeNull();
+
+    // 3. 恢复身份匹配后，校验 q 精度（1.00015 不四舍五入成 1.0000）、缺 tick 显 —、推定 4h 与缺永续 symbol 显 —
+    mismatchParityExchange = false;
+    await user.click(screen.getByRole("button", { name: "立即刷新" }));
+    const perpBar = within(await screen.findByRole("region", { name: "永续参考行情" }));
+    expect(perpBar.getByText("周期 推定 4h")).toBeTruthy();
+    expect(perpBar.getByText("推定 4h（未获取官方周期）")).toBeTruthy();
+
+    const parityList = within(screen.getByRole("region", { name: "平价合成永续套利列表" }));
+    expect(parityList.getByText("1.00015 币永续 / 1 币期权")).toBeTruthy();
+    expect(parityList.getByText("反向缩放 q≠1")).toBeTruthy();
+    expect(parityList.getByText("1-tick 敏感度 —")).toBeTruthy();
+
+    await user.click(parityList.getByRole("button", { name: /展开三腿明细/ }));
+    const legsPanel = within(await screen.findByRole("generic", { name: `三腿明细 ${nearCallSymbol}` }));
+    expect(legsPanel.queryByText("BTC-USDT")).toBeNull();
+    const perpSymbolLabel = legsPanel.getByText("永续合约");
+    expect(perpSymbolLabel.nextElementSibling?.textContent?.trim()).toBe("—");
+
+    // 4. 平价与日历费率手改和恢复默认互相隔离
+    await user.click(screen.getByRole("button", { name: /平价高级筛选/ }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "期权交易费率（%）" }), { target: { value: "0.05" } });
+    await user.click(screen.getByRole("button", { name: "应用筛选" }));
+    await waitFor(() => expect(lastParams(parityArbCalls).fee_rate).toBe("0.0005"));
+
+    // 切到日历：日历保持 Binance 默认 0.024%（0.00024），不受平价手改影响
+    await user.click(screen.getByRole("radio", { name: "日历倒挂" }));
+    await waitFor(() => expect(calendarArbCalls).toHaveLength(1));
+    expect(lastParams(calendarArbCalls).fee_rate).toBe("0.00024");
+
+    // 日历手改费率后点击“恢复默认”，仅重置日历本身，再切回平价仍保留 0.05%（0.0005）
+    await user.click(screen.getByRole("button", { name: /日历高级筛选/ }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "期权交易费率（%）" }), { target: { value: "0.08" } });
+    await user.click(screen.getByRole("button", { name: "应用筛选" }));
+    await waitFor(() => expect(lastParams(calendarArbCalls).fee_rate).toBe("0.0008"));
+
+    await user.click(screen.getByRole("button", { name: "恢复默认" }));
+    await waitFor(() => expect(lastParams(calendarArbCalls).fee_rate).toBe("0.00024"));
+
+    const parityCallsBeforeBack = parityArbCalls.length;
+    await user.click(screen.getByRole("radio", { name: "平价合成永续" }));
+    await waitFor(() => expect(parityArbCalls).toHaveLength(parityCallsBeforeBack + 1));
+    expect(lastParams(parityArbCalls).fee_rate).toBe("0.0005");
+  }, 15_000);
+
+  it("同键在途强刷复用请求不中止重发，且顶部刷新按钮在套利加载期间展示 loading 并防重点击", async () => {
+    const user = userEvent.setup();
+    interface PendingFetch {
+      signal?: AbortSignal;
+      resolve: (res: Response) => void;
+    }
+    const pendingCross: PendingFetch[] = [];
+    let deferCross = false;
+
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(input, "http://localhost");
+      if (url.pathname === "/api/options/radar/regime") {
+        regimeCalls.push(url);
+        return Promise.resolve(Response.json(regimeResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/sell-put") {
+        sellPutCalls.push(url);
+        return Promise.resolve(Response.json(sellPutResponse(url.searchParams)));
+      }
+      if (url.pathname === "/api/options/radar/arb/cross-exchange") {
+        crossArbCalls.push(url);
+        if (deferCross) {
+          return new Promise<Response>((resolve) => {
+            pendingCross.push({ signal: init?.signal ?? undefined, resolve });
+          });
+        }
+        return Promise.resolve(Response.json(crossArbResponse(url.searchParams)));
+      }
+      throw new Error(`意外请求 ${url.pathname}`);
+    }));
+
+    // 1. 页面级：刷新中按钮 disabled 且不重复发请求
+    const { unmount } = render(<OptionsPutPage />);
+    await screen.findByText("60,000 USDT");
+    await user.click(screen.getByRole("tab", { name: "套利扫描" }));
+    await screen.findByRole("region", { name: "跨所套利汇总" });
+    expect(crossArbCalls).toHaveLength(1);
+
+    deferCross = true;
+    const refreshBtn = screen.getByRole("button", { name: "立即刷新" }) as HTMLButtonElement;
+    await user.click(refreshBtn);
+    await waitFor(() => expect(pendingCross).toHaveLength(1));
+    expect(refreshBtn.disabled).toBe(true);
+    fireEvent.click(refreshBtn);
+    expect(crossArbCalls).toHaveLength(2);
+    expect(pendingCross[0].signal?.aborted).toBe(false);
+
+    await act(async () => {
+      pendingCross[0].resolve(Response.json(crossArbResponse(new URLSearchParams("underlying=BTC"))));
+    });
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+    unmount();
+
+    // 2. 组件级：连续递增 forceRefreshNonce 触发同键在途强刷，复用在途请求而不 abort 重发
+    crossArbCalls = [];
+    pendingCross.length = 0;
+    const { rerender } = render(
+      <ArbitrageTab
+        exchange="binance"
+        underlying="BTC"
+        active
+        mode="cross_exchange"
+        onModeChange={vi.fn()}
+        forceRefreshNonce={0}
+        autoRefreshNonce={0}
+        onOpenDepth={vi.fn()}
+      />
+    );
+    await waitFor(() => expect(pendingCross).toHaveLength(1));
+    rerender(
+      <ArbitrageTab
+        exchange="binance"
+        underlying="BTC"
+        active
+        mode="cross_exchange"
+        onModeChange={vi.fn()}
+        forceRefreshNonce={1}
+        autoRefreshNonce={0}
+        onOpenDepth={vi.fn()}
+      />
+    );
+    rerender(
+      <ArbitrageTab
+        exchange="binance"
+        underlying="BTC"
+        active
+        mode="cross_exchange"
+        onModeChange={vi.fn()}
+        forceRefreshNonce={2}
+        autoRefreshNonce={0}
+        onOpenDepth={vi.fn()}
+      />
+    );
+    expect(crossArbCalls).toHaveLength(1);
+    expect(pendingCross[0].signal?.aborted).toBe(false);
   });
 });
