@@ -56,7 +56,9 @@ def _topic(ex, raw, *, market_ids=None):
     if ex == "bybit":
         return "orderbook.50." + raw
     if ex == "hyperliquid":
-        return {"type": "l2Book", "coin": raw}
+        # 实盘验证 HL 默认 l2Book (fast=false) 节流至 ~6-10s/次导致 1s 新鲜度门禁持续判陈旧；
+        # 显式开启 fast=True 推送 5 档 ~500ms/次（2Hz），与本系统 5 档盘口与 1s 新鲜度口径精确匹配。
+        return {"type": "l2Book", "coin": raw, "fast": True}
     if ex == "lighter":
         mid = (market_ids or {}).get(raw)
         if type(mid) is not int or mid < 0:

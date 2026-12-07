@@ -303,7 +303,7 @@ class HlWsProtocolTests(unittest.TestCase):
         engine = ws.WsBooks([eth])
         feed = feed_for(engine, eth)
         sub_cmd, = feed.wire.commands()
-        self.assertEqual(sub_cmd, {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "ETH"}})
+        self.assertEqual(sub_cmd, {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "ETH", "fast": True}})
 
         now = time.time()
         stamp = int(now * 1000)
@@ -335,7 +335,7 @@ class HlWsProtocolTests(unittest.TestCase):
         engine.unsubscribe(eth.market.key)
         feed.sync()
         unsub_cmd = feed.wire.commands()[-1]
-        self.assertEqual(unsub_cmd, {"method": "unsubscribe", "subscription": {"type": "l2Book", "coin": "ETH"}})
+        self.assertEqual(unsub_cmd, {"method": "unsubscribe", "subscription": {"type": "l2Book", "coin": "ETH", "fast": True}})
         deliver(feed, self._l2_frame("ETH", stamp + 50), now + 0.4)
         self.assertEqual(engine.read_books([eth], now + 0.4), (None, "inactive_book"))
         deliver(feed, {"channel": "subscriptionResponse", "data": unsub_cmd}, now + 0.5)
