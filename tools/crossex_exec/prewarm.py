@@ -85,6 +85,7 @@ class Prewarmer:
             self._active_insts[k] = inst
         self.hot = {}
         self.due, self.errors = {}, {}
+        self._private_gen = 0
         self.stop_event = threading.Event()
         self.threads = []
 
@@ -113,6 +114,8 @@ class Prewarmer:
             self._active_insts = new_insts
             self.instruments = new_instruments
             self.groups = new_groups
+            if reset_keys:
+                self._private_gen += 1
             for cache in (self.current, self.history, self.oi, self.oi_at, self.hot):
                 for key in list(cache):
                     if key not in allowed_keys or key in reset_keys:
@@ -564,9 +567,8 @@ class Prewarmer:
     def _private_loop(self):
         due = {}
         warmed = set()
-        bitget = next(iter(self.groups.get('bitget', {}).values()), None)
+        seen_private_gen = -1
         while not self.stop_event.is_set():
-            now = time.monotonic()
             for venue, count in ((self.accounts.cross, 2), (self.accounts.bitget, 1)):
                 try:
                     if venue not in warmed:
@@ -576,19 +578,41 @@ class Prewarmer:
                         venue.http.maintain_pool()
                 except Exception:
                     continue
-            for name, interval, action in (
-                    ('fees', 2700, lambda: self.accounts.fees(self.instruments, bulk_bitget=True, refresh_leverage=False)),
-                    ('cross', 45, lambda: self.accounts.refresh_cross_leverage(prune=True)),
-                    ('bitget', 45, lambda: self.accounts.prewarm_bitget_settings(bitget.symbol)
-                     if bitget else None)):
-                if now >= due.get(name, 0) and not self.stop_event.is_set():
-                    try:
-                        value = action()
-                        failed = name == 'fees' and len(value) < len(self.instruments)
-                        due[name] = now + (30 if failed else interval)
-                    except Exception:
-                        due[name] = now + 30
-            self.stop_event.wait(2)
+            for name, interval in (('fees', 2700), ('cross', 45), ('bitget', 45)):
+                if self.stop_event.is_set():
+                    break
+                with self.lock:
+                    cur_gen = self._private_gen
+                    cur_instruments = self.instruments
+                    cur_bitget = next(iter(self.groups.get('bitget', {}).values()), None)
+                if cur_gen != seen_private_gen:
+                    seen_private_gen = cur_gen
+                    due['fees'] = 0
+                    if cur_bitget is not None:
+                        due['bitget'] = 0
+                if (name == 'fees' and not cur_instruments) or (name == 'bitget' and cur_bitget is None):
+                    continue
+                if time.monotonic() < due.get(name, 0):
+                    continue
+                try:
+                    if name == 'fees':
+                        value = self.accounts.fees(cur_instruments, bulk_bitget=True, refresh_leverage=False)
+                        failed = not isinstance(value, dict) or len(value) < len(cur_instruments)
+                    elif name == 'cross':
+                        self.accounts.refresh_cross_leverage(prune=True)
+                        failed = False
+                    else:
+                        self.accounts.prewarm_bitget_settings(cur_bitget.symbol)
+                        failed = False
+                    due[name] = time.monotonic() + (30 if failed else interval)
+                except Exception:
+                    due[name] = time.monotonic() + 30
+            with self.lock:
+                dirty = self._private_gen != seen_private_gen or (
+                    bool(self.instruments) and due.get('fees', 0) == 0
+                )
+            if not dirty:
+                self.stop_event.wait(2)
 
     def start(self):
         for target, name in ((self._public_loop, 'exec-prewarm'), (self._private_loop, 'exec-prewarm-private')):

@@ -1,4 +1,5 @@
 """WP1.2 验收：192 槽差量调度、安全腿固定、三态槽位不变量、滞回防抖与无重连热更新。"""
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -587,6 +588,62 @@ class IncrementalWsAndPrewarmerTests(unittest.TestCase):
         got_pinned, ok = coord2._pinned_instruments()
         self.assertFalse(ok)
         self.assertEqual(set(got_pinned), {a.market.key, p.market.key})
+
+    def test_prewarmer_private_loop_warms_fees_and_bitget_after_empty_start_reconcile(self):
+        """回归测试：空集合启动的 Prewarmer 在 reconcile 注入标的与 Bitget 腿后，必须立即预热费率与 Bitget 设置，不得锁死 2700s 或永久跳过 Bitget。"""
+        bn = instrument("binance", "BTC")
+        aster = instrument("aster", "BTC")
+        bg = instrument("bitget", "BTC")
+        hl = instrument("hyperliquid", "ETH")
+        fee_calls = []
+        bg_calls = []
+        lev_calls = []
+        dummy_http = SimpleNamespace(warm_pool=lambda **kw: None, maintain_pool=lambda: None)
+
+        def fake_fees(insts, **kw):
+            keys = tuple(i.market.key for i in insts)
+            fee_calls.append(keys)
+            return {k: "0.00035" for k in keys}
+
+        accounts = SimpleNamespace(
+            cross=SimpleNamespace(http=dummy_http),
+            bitget=SimpleNamespace(http=dummy_http),
+            fees=fake_fees,
+            refresh_cross_leverage=lambda **kw: lev_calls.append(kw),
+            prewarm_bitget_settings=lambda sym: bg_calls.append(sym),
+        )
+        market = SimpleNamespace(clock=lambda: 1000.0)
+        warmer = Prewarmer(market, accounts, ())
+        t = threading.Thread(target=warmer._private_loop, daemon=True)
+        t.start()
+        try:
+            # 1. 空集合启动阶段不应误把 fees 设为 2700s 冷却或跳过后续 Bitget
+            deadline = time.monotonic() + 2.0
+            while not lev_calls and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(fee_calls, [])
+            self.assertEqual(bg_calls, [])
+
+            # 2. reconcile 注入首批量合约（含 Aster 与 Bitget）后，2.5s 内必须触发全量费率与 Bitget 预热
+            warmer.reconcile([bn, aster, bg])
+            deadline = time.monotonic() + 3.5
+            while (len(fee_calls) < 1 or len(bg_calls) < 1) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(fee_calls), 1)
+            self.assertEqual(set(fee_calls[-1]), {bn.market.key, aster.market.key, bg.market.key})
+            self.assertIn(bg.symbol, bg_calls)
+
+            # 3. 再次 reconcile 轮换加入新腿（hl）时，必须立即触发新一轮费率预热（不等 2700s）
+            before_n = len(fee_calls)
+            warmer.reconcile([bn, aster, bg, hl])
+            deadline = time.monotonic() + 3.5
+            while len(fee_calls) <= before_n and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreater(len(fee_calls), before_n)
+            self.assertEqual(set(fee_calls[-1]), {bn.market.key, aster.market.key, bg.market.key, hl.market.key})
+        finally:
+            warmer.request_stop()
+            t.join(timeout=3.0)
 
 
 if __name__ == "__main__":
