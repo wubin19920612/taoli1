@@ -57,6 +57,7 @@ PositionStatus = Literal["open", "closed", "expired"]
 PositionSide = Literal["short", "long"]
 DeliveryStatus = Literal["shadow", "delivery_unknown", "sent", "failed"]
 AlertSeverity = Literal["info", "warn", "critical"]
+StateLevel = Literal["", "info", "warn", "critical"]
 AlertSourceType = Literal["rule", "position", "test"]
 AlertChannel = Literal["live", "shadow"]
 FeeCurrency = Literal["USDT", "BTC", "ETH"]
@@ -936,7 +937,7 @@ class OptionsMonitorStateRecord(BaseModel):
     state_key: str
     hit_streak: int = Field(default=0, ge=0)
     last_obs_key: str = ""
-    last_level: Literal["", "info", "warn", "critical"] = ""
+    last_level: StateLevel = ""
     last_digest: str = ""
     last_live_at_ms: NonNegTimestampMs = 0
     live_cooldown_until_ms: NonNegTimestampMs = 0
