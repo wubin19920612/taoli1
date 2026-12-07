@@ -8,7 +8,7 @@ import threading
 import uuid
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from functools import lru_cache
 from itertools import chain
@@ -25,7 +25,10 @@ from .limits import HardLimits, DEFAULT_VAR
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details)
 from .stops import StopLocks
-from .baseline import BATCH_URLS, FRESH_SECONDS, Baseline, pair_key_v2, supported_base
+from .storage import Store
+from .baseline import (BATCH_URLS, FRESH_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
+                       instrument_cooldown_active, normalize_stored_instrument_cooldowns,
+                       pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import Settings, aster_volume_bucket, check_dex_open_switches, risk_settings, volume_floor
@@ -291,6 +294,8 @@ class Engine:
         self._alert_lock=self._lifecycle_lock=store.lock
         self._coordinator_lock=threading.RLock()
         self._maker_step_lock=threading.Lock()
+        self._open_inflight_lock=threading.Lock()
+        self._open_in_flight=0
         self._review_cache_lock = threading.Lock()
         self._funding_review_cache = {}
         self._oi_payload_cache = {}
@@ -562,6 +567,7 @@ class Engine:
         config=pair.get('config_at_open')
         limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
         self.check_send_config(pair,instruments)
+        self._check_instrument_cooldowns(instruments)
         self._check_watch_epoch(pair)
         if config:
             if 'watch_pause_epoch' in pair or 'ws_epochs' in pair:
@@ -631,6 +637,7 @@ class Engine:
             try:
                 instruments=[Instrument.load(i) for i in pair['instruments']]
                 self.check_send_config(pair,instruments)
+                self._check_instrument_cooldowns(instruments)
                 ordered = sorted(intents, key=lambda o: o['leg'])
                 config = pair.get('config_at_open')
                 limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
@@ -735,6 +742,54 @@ class Engine:
         if reason in ('send_size_changed', 'send_spread_or_limit_changed', 'too_thin', 'size_too_small'):
             return 'review_rejected'
         return reason
+
+    @contextmanager
+    def _opening_inflight(self):
+        """在途开仓礼让信号（仅短锁计数，绝不跨 I/O/SQLite/sleep 持锁）。"""
+        with self._open_inflight_lock:
+            self._open_in_flight += 1
+        try:
+            yield
+        finally:
+            with self._open_inflight_lock:
+                self._open_in_flight -= 1
+
+    def _has_inflight_open(self):
+        with self._open_inflight_lock:
+            in_flight = self._open_in_flight > 0
+        return in_flight or bool(self.executor.owned)
+
+    def _check_instrument_cooldowns(self, instruments, now=None, *, allow_replay=True):
+        """新开仓单合约拒单冷却闸门（表损坏/不可核实拒单/读取异常/持锁未命中缓存一律 fail-closed；绝不用于减仓/平仓/已成交对冲）。"""
+        at = self.clock() if now is None else now
+        if (isinstance(self.store, Store)
+                and type(self.store).instrument_cooldowns is Store.instrument_cooldowns
+                and 'instrument_cooldowns' not in vars(self.store)):
+            try:
+                blocked = self.store.is_instrument_cooldown_blocked(
+                    tuple(inst.market.key for inst in instruments), at, allow_replay=allow_replay,
+                )
+            except Exception:
+                raise ValueError('instrument_cooldown')
+            if blocked:
+                raise ValueError('instrument_cooldown')
+            return
+        if isinstance(self.store, Store):
+            try:
+                raw = self.store.instrument_cooldowns()
+            except Exception:
+                raise ValueError('instrument_cooldown')
+        else:
+            try:
+                raw = self.store.meta('instrument_cooldowns', INSTRUMENT_COOLDOWN_MISSING)
+            except Exception:
+                raise ValueError('instrument_cooldown')
+        cooldowns = normalize_stored_instrument_cooldowns(raw)
+        if cooldowns is False:
+            raise ValueError('instrument_cooldown')
+        for inst in instruments:
+            if instrument_cooldown_active(cooldowns, inst.market.key, at):
+                raise ValueError('instrument_cooldown')
 
     def check_send_config(self,pair,instruments):
         if not self._runtime_current():
@@ -1477,12 +1532,12 @@ class Engine:
             read_s = max(0.0, time.monotonic() - read_t0)
             self._account_read_durations.append(read_s)
             timing['read_ms'] = round(read_s * 1000, 1)
-            if self.limits.program_scope and self.risk == 'RUN' and bool(self.executor.owned):
+            if self.limits.program_scope and self.risk == 'RUN' and self._has_inflight_open():
                 budget = self._yield_budget_for_publish(started)
                 if budget > 0:
                     t_wait = time.monotonic()
                     deadline = t_wait + budget
-                    while bool(self.executor.owned) and not self._closed and time.monotonic() < deadline:
+                    while self._has_inflight_open() and not self._closed and time.monotonic() < deadline:
                         time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
                     waited_ms = round((time.monotonic() - t_wait) * 1000, 1)
                     timing['yield_wait_ms'] = waited_ms
@@ -1490,7 +1545,7 @@ class Engine:
                         if not self._closed:
                             self.store.event('ACCOUNT_PUBLISH_YIELDED', dict(
                                 waited_ms=waited_ms, budget_ms=round(budget * 1000, 1),
-                                cleared=not bool(self.executor.owned)))
+                                cleared=not self._has_inflight_open()))
             publish_t0 = time.monotonic()
             with self._lifecycle_lock:
                 if not self._closed:
@@ -2895,6 +2950,11 @@ class Engine:
             return books, quote, evidence, True
 
     def _review_claimed(self, payload, claimed_at, *, item=None, candidate=None):
+        with ExitStack() as open_stack:
+            return self._review_claimed_with_stack(
+                payload, claimed_at, item=item, candidate=candidate, open_stack=open_stack)
+
+    def _review_claimed_with_stack(self, payload, claimed_at, *, item=None, candidate=None, open_stack):
         identity = payload['id'] if candidate is None else 'ws-' + uuid.uuid4().hex
         observed = candidate is not None and self.phase3_mode == 1
         claimed = False
@@ -2945,6 +3005,7 @@ class Engine:
             instruments=self.universe.resolve(instruments)
             if not observed:
                 check_dex_open_switches(instruments, values, maker_open=False)
+                self._check_instrument_cooldowns(instruments, now)
             covered = self.phase3_mode > 0 and self.ws_covered(instruments)
             if candidate is None and covered and self.phase3_mode == 3:
                 if item:
@@ -3151,6 +3212,7 @@ class Engine:
                     raise AdmissionError('open_gate_changed')
                 return self._open_maker_pair(identity, base, instruments, books, fill, funding, turnovers,
                                              evidence, config, item=item, context=context)
+            open_stack.enter_context(self._opening_inflight())
             allowed = self.can_open()
             if not allowed and self._certify_refresh_pending_locally() and self.can_open():
                 self._check_review_risk(values)
@@ -3267,6 +3329,7 @@ class Engine:
                 self._watch.pop(item.key)
             self.store.event('REVIEW', audit)
         results=self.executor.execute_pair(intents)
+        open_stack.close()
         self._record_ws_write(pair, results)
         # The shared gate may have refreshed and committed the opening snapshot.
         pair=self.store.get_pair(pair['id'])
@@ -3362,81 +3425,86 @@ class Engine:
         fees = quote['taker_fees']
         fill = dict(quote, buy=dict(vwap=quote['limits'][0]), sell=dict(vwap=quote['limits'][1]),
                     fee_a=fees[0], fee_b=fees[1], convergence_fraction=values['convergence_fraction'])
-        with self.executor.lock, self.store.transaction():
-            now = self.clock()
-            active = self.store.pairs(active=True)
-            if (not self.can_open() or self.settings.read() != config or len(active) >= min(3, values['max_open_pairs'])
-                    or any(p['base'] == base for p in active)):
-                raise ValueError('open_gate_changed')
-            epoch = self._current_pause_epoch()
-            if item and (epoch != item.pause_epoch or now >= item.expires_at):
-                raise ValueError('open_gate_changed')
-            anchor = require_program_proof(self.store, self.account_cache.read(), now) if self.live else self.store.meta('external_income')
-            pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
-                        entry_mode='maker_taker', maker_phase='RESERVED', maker_reservation=reservation,
-                        certified_proof_anchor=deepcopy(anchor), expires_at=now+float(values['maker_ttl_seconds']),
-                        watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
-                        open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
-                        instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
-                        funding_exit_deadline=float(earliest_exit_deadline(funding)), turnovers=turnovers,
-                        config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
-                        remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
-                        next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
-                        **(context or {}))
-            maker_aster_bucket = self._aster_bucket(instruments, turnovers)
-            if maker_aster_bucket is not None:
-                self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
-            intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
-                          role='maker_open', time_in_force='POC')
-            pair['maker_cid'] = intent['cid']
-            self.store.pair(pair)
-            self.executor.prepare(intent)
+        with self._opening_inflight():
+            # 在持有 executor.lock 与写事务之前预热并先验单合约冷却，确保事务内复查命中 O(1) 缓存且锁外完成潜在重放。
+            self._check_instrument_cooldowns(instruments)
+            with self.executor.lock, self.store.transaction():
+                now = self.clock()
+                active = self.store.pairs(active=True)
+                if (not self.can_open() or self.settings.read() != config or len(active) >= min(3, values['max_open_pairs'])
+                        or any(p['base'] == base for p in active)):
+                    raise ValueError('open_gate_changed')
+                self._check_instrument_cooldowns(instruments, now, allow_replay=False)
+                epoch = self._current_pause_epoch()
+                if item and (epoch != item.pause_epoch or now >= item.expires_at):
+                    raise ValueError('open_gate_changed')
+                anchor = require_program_proof(self.store, self.account_cache.read(), now) if self.live else self.store.meta('external_income')
+                pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
+                            entry_mode='maker_taker', maker_phase='RESERVED', maker_reservation=reservation,
+                            certified_proof_anchor=deepcopy(anchor), expires_at=now+float(values['maker_ttl_seconds']),
+                            watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
+                            open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
+                            instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
+                            funding_exit_deadline=float(earliest_exit_deadline(funding)), turnovers=turnovers,
+                            config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
+                            remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
+                            next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
+                            **(context or {}))
+                maker_aster_bucket = self._aster_bucket(instruments, turnovers)
+                if maker_aster_bucket is not None:
+                    self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
+                intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
+                              role='maker_open', time_in_force='POC')
+                pair['maker_cid'] = intent['cid']
+                self.store.pair(pair)
+                self.executor.prepare(intent)
+                if item:
+                    self.store.complete_watch_open(identity, pair['id'])
             if item:
-                self.store.complete_watch_open(identity, pair['id'])
-        if item:
-            self._watch.pop(item.key, None)
-        maker_reject = {}
-        _reject_reason = self._sanitize_reject_reason
-        def authorize(order):
-            try:
-                current = self.store.get_pair(pair['id']) or {}
-                if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
-                        or current.get('maker_cid') != order['cid'] or current.get('maker_reservation') != reservation):
-                    raise ValueError('open_gate_changed')
-                self._check_watch_epoch(pair)
-                self.check_send_config(pair, instruments)
-                self.check_cached_volumes(instruments, values)
-                self.check_order(order)
-                now_oi = self.clock()
-                check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
-                stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if is_oi_routed(inst.market)}
-                            | set(pair['sizing']['oi_legs_used'])
-                            if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
-                if stale_oi:
-                    raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
-                if not self._can_open({order['cid']}, reserved_pair=pair['id']):
-                    raise ValueError('open_gate_changed')
-                def release():
-                    try:
-                        self.check_order(order)
-                        if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
-                            raise ValueError('open_gate_changed')
-                        self._maker_release(pair, order, instruments, books)
-                        if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
-                            raise ValueError('open_gate_changed')
-                    except Exception as error:
-                        maker_reject['stage'] = 'release'
+                self._watch.pop(item.key, None)
+            maker_reject = {}
+            _reject_reason = self._sanitize_reject_reason
+            def authorize(order):
+                try:
+                    current = self.store.get_pair(pair['id']) or {}
+                    if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
+                            or current.get('maker_cid') != order['cid'] or current.get('maker_reservation') != reservation):
+                        raise ValueError('open_gate_changed')
+                    self._check_watch_epoch(pair)
+                    self.check_send_config(pair, instruments)
+                    self._check_instrument_cooldowns(instruments, allow_replay=False)
+                    self.check_cached_volumes(instruments, values)
+                    self.check_order(order)
+                    now_oi = self.clock()
+                    check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
+                    stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if is_oi_routed(inst.market)}
+                                | set(pair['sizing']['oi_legs_used'])
+                                if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
+                    if stale_oi:
+                        raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
+                    if not self._can_open({order['cid']}, reserved_pair=pair['id']):
+                        raise ValueError('open_gate_changed')
+                    def release():
+                        try:
+                            self.check_order(order)
+                            if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                raise ValueError('open_gate_changed')
+                            self._maker_release(pair, order, instruments, books)
+                            if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                raise ValueError('open_gate_changed')
+                        except Exception as error:
+                            maker_reject['stage'] = 'release'
+                            maker_reject['reason'] = _reject_reason(error)
+                            raise
+                    return release
+                except Exception as error:
+                    if 'reason' not in maker_reject:
+                        maker_reject['stage'] = 'send'
                         maker_reject['reason'] = _reject_reason(error)
-                        raise
-                return release
-            except Exception as error:
-                if 'reason' not in maker_reject:
-                    maker_reject['stage'] = 'send'
-                    maker_reject['reason'] = _reject_reason(error)
-                raise
-        pair['maker_phase'] = 'POST_SENT'
-        self.store.pair(pair)
-        order = self.executor.execute_maker_open(intent, authorize_send=authorize)
+                    raise
+            pair['maker_phase'] = 'POST_SENT'
+            self.store.pair(pair)
+            order = self.executor.execute_maker_open(intent, authorize_send=authorize)
         self._record_ws_write(pair, [order])
         if order['state'] in ('UNSENT','REJECTED','SHADOW'):
             pair.update(maker_phase='DONE', state={'UNSENT':'SKIPPED','REJECTED':'CLOSED','SHADOW':'SHADOW'}[order['state']])
@@ -3465,6 +3533,7 @@ class Engine:
         limits = self.opening_limits.restricted(values)
         baseline = dec(pair['baseline_at_open'])
         if posting:
+            self._check_instrument_cooldowns(instruments, allow_replay=False)
             state = self._require_pair_baseline(pair['base'], instruments, persist_unchanged=False)
             limits.flat(state)
         latest = self._ws_pair_books(pair, instruments, limits, hedge_leg=None if posting else reservation['hedge_leg'])
@@ -3757,105 +3826,185 @@ class Engine:
             elif self._maker_stopped(pair) or quantity < minimum or pair['hedge_attempts'] >= 2:
                 pair['maker_phase'] = 'REDUCING'
             else:
-                release_books = [Book(**b) for b in pair['last_books']]
-                ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 else []
-                if self.phase3_mode >= 2:
-                    other = [n for n, i in enumerate(instruments) if i not in ws_legs]
-                    if other:
-                        fallback = self.fetch_opening_books([instruments[n] for n in other], timeout_seconds=.6)
-                        for n, book in zip(other, fallback):
-                            release_books[n] = book
-                            if book is not None:
-                                pair['last_books'][n] = book.to_dict()
-                    if instruments[hedge_leg] in ws_legs:
-                        ws_hedge = fetch_book()
-                        if ws_hedge is not None:
-                            release_books[hedge_leg] = ws_hedge
-                            pair['last_books'][hedge_leg] = ws_hedge.to_dict()
-                    if instruments[maker_leg] in ws_legs and self.ws_books is not None:
+                def _load_release_books():
+                    loaded = [None, None]
+                    ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 else []
+                    if self.phase3_mode >= 2:
+                        other = [n for n, i in enumerate(instruments) if i not in ws_legs]
+                        if other:
+                            fallback = self.fetch_opening_books([instruments[n] for n in other], timeout_seconds=.6)
+                            for n, book in zip(other, fallback):
+                                loaded[n] = book
+                                if book is not None:
+                                    pair['last_books'][n] = book.to_dict()
+                        if instruments[hedge_leg] in ws_legs:
+                            ws_hedge = fetch_book()
+                            loaded[hedge_leg] = ws_hedge
+                            if ws_hedge is not None:
+                                pair['last_books'][hedge_leg] = ws_hedge.to_dict()
+                        if instruments[maker_leg] in ws_legs and self.ws_books is not None:
+                            try:
+                                lim_m = self.opening_limits.restricted(pair['config_at_open']['values'])
+                                m_books, _ = self.ws_books.read_books(
+                                    [instruments[maker_leg]], self.clock(),
+                                    max_age=float(lim_m.book_age_seconds), max_skew_ms=float(lim_m.book_skew_ms))
+                                if m_books and m_books[0] is not None:
+                                    loaded[maker_leg] = m_books[0]
+                                    pair['last_books'][maker_leg] = m_books[0].to_dict()
+                            except Exception:
+                                loaded[maker_leg] = None
+                    else:
+                        loaded[hedge_leg] = fetch_book()
+                        if loaded[hedge_leg] is not None:
+                            pair['last_books'][hedge_leg] = loaded[hedge_leg].to_dict()
                         try:
-                            lim_m = self.opening_limits.restricted(pair['config_at_open']['values'])
-                            m_books, _ = self.ws_books.read_books(
-                                [instruments[maker_leg]], self.clock(),
-                                max_age=float(lim_m.book_age_seconds), max_skew_ms=float(lim_m.book_skew_ms))
-                            if m_books and m_books[0] is not None:
-                                release_books[maker_leg] = m_books[0]
+                            m_fresh = self.fetch_opening_books([instruments[maker_leg]], timeout_seconds=.6)
+                            loaded[maker_leg] = m_fresh[0] if m_fresh else None
+                            if loaded[maker_leg] is not None:
+                                pair['last_books'][maker_leg] = loaded[maker_leg].to_dict()
                         except Exception:
-                            pass
-                else:
-                    release_books[hedge_leg] = fetch_book()
-                hedge_price = reservation['hedge_limit_price']
-                select_note = None
-                if release_books[hedge_leg] is not None and 'hedge_emergency_limit_price' in reservation:
+                            loaded[maker_leg] = None
+                    return loaded
+
+                def _claim_reprice_after_release_reject(sent_cid, hedge_reject):
+                    if (hedge_reject != {'stage': 'release', 'reason': 'maker_adverse_book'}
+                            or 'hedge_emergency_limit_price' not in reservation):
+                        return None
+                    with self.executor.lock, self.store.transaction():
+                        persisted = self.executor.order(sent_cid)
+                        if (persisted is None or persisted.get('state') != 'UNSENT'
+                                or persisted.get('oid') is not None
+                                or 'filled' not in persisted or persisted['filled'] is None
+                                or isinstance(persisted['filled'], bool)):
+                            return None
+                        try:
+                            if dec(persisted['filled']) != 0:
+                                return None
+                        except (ValueError, TypeError, ArithmeticError):
+                            return None
+                        current = self.store.get_pair(pair['id'])
+                        if (not current or current.get('maker_phase') != 'HEDGE_PENDING'
+                                or current.get('pending_hedge_cid')
+                                or current.get('hedge_release_repriced')
+                                or current.get('hedge_attempts', 0) >= 2
+                                or self._maker_stopped(current)):
+                            return None
+                        orders = self.executor.orders(pair_id=pair['id'], exclude_states=('SHADOW', 'UNSENT'))
+                        if any(o['state'] in (*NONTERMINAL, 'INTENT') for o in orders):
+                            return None
+                        cur_gap = dec(current['M_final']) - dec(current['H_filled'])
+                        cur_qty = maker.floor_step(cur_gap, instruments[hedge_leg].common().spec.qty_step) if cur_gap > 0 else dec(0)
+                        if cur_gap <= 0 or cur_qty < minimum:
+                            return None
+                        current['hedge_release_repriced'] = True
+                        self.store.pair(current)
+                        self.store.event('HEDGE_REJECTED', dict(
+                            pair_id=pair['id'], cid=sent_cid, retry=True, **hedge_reject))
+                        pair.clear()
+                        pair.update(current)
+                        return cur_qty
+
+                cur_quantity = quantity
+                for attempt_idx in range(2):
+                    release_books = _load_release_books()
+                    hedge_price = reservation['hedge_limit_price']
+                    select_note = None
+                    if 'hedge_emergency_limit_price' in reservation:
+                        if release_books[hedge_leg] is None:
+                            pair['hedge_rejection'] = dict(stage='select', reason='maker_hedge_book_stale')
+                            self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], stage='select',
+                                                                    reason='maker_hedge_book_stale'))
+                            pair['maker_phase'] = 'REDUCING'
+                            return
+                        try:
+                            maker_row = self.executor.order(pair['maker_cid']) or {}
+                            raw_fill_px = maker_row.get('vwap') or maker_row.get('average_price')
+                            maker_fill_px = None
+                            if raw_fill_px is not None and not isinstance(raw_fill_px, bool):
+                                try:
+                                    maker_fill_px = dec(raw_fill_px) / instruments[maker_leg].multiplier
+                                except (TypeError, ValueError, ArithmeticError):
+                                    maker_fill_px = None
+                            hedge_fees = self.fees_for(instruments, self.clock())
+                            select_now = self.clock()
+                            chosen, select_note = maker.select_hedge_price(
+                                reservation, pair, release_books[hedge_leg], release_books[maker_leg],
+                                cur_quantity, instruments, hedge_fees, select_now,
+                                pair['config_at_open']['values'].get('max_book_age_seconds', 1),
+                                maker_fill_price=maker_fill_px)
+                        except Exception as error:
+                            chosen, select_note = None, self._sanitize_reject_reason(error)
+                        if chosen is None:
+                            pair['hedge_rejection'] = dict(stage='select', reason=select_note or 'maker_adverse_book')
+                            self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], stage='select',
+                                                                    reason=select_note or 'maker_adverse_book'))
+                            pair['maker_phase'] = 'REDUCING'
+                            return
+                        hedge_price = str(chosen)
+                        if select_note == 'emergency_hedge':
+                            self.store.event('HEDGE_EMERGENCY_PRICED', dict(
+                                pair_id=pair['id'], limit=reservation['hedge_limit_price'],
+                                selected=hedge_price, emergency_cap=reservation['hedge_emergency_limit_price']))
+                    intent = dict(self.new_intent(pair, hedge_leg, cur_quantity, hedge_price, False),
+                                  role='hedge_open', time_in_force='IOC', reserved_hedge_authorized=True)
+                    hedge_reject = {}
+                    def authorize(order):
+                        try:
+                            if self._maker_stopped(pair):
+                                raise ValueError('reserved_hedge_stopped')
+                            self.external.check_order(order)
+                            self.limits.check_order(order)
+                            def release():
+                                try:
+                                    if release_books[hedge_leg] is None:
+                                        raise ValueError('maker_hedge_book_stale')
+                                    self._maker_release(pair, order, instruments, release_books)
+                                    # The SENT commit and release checks can exhaust the
+                                    # ten seconds certified by authorize_reserved_hedge.
+                                    self.account_cache.read()
+                                    if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                        raise ValueError('reserved_hedge_stopped')
+                                except Exception as error:
+                                    hedge_reject['stage'] = 'release'
+                                    hedge_reject['reason'] = self._sanitize_reject_reason(error)
+                                    raise
+                            return release
+                        except Exception as error:
+                            if 'reason' not in hedge_reject:
+                                hedge_reject['stage'] = 'send'
+                                hedge_reject['reason'] = self._sanitize_reject_reason(error)
+                            raise
+                    exec_failed = False
                     try:
-                        maker_row = self.executor.order(pair['maker_cid']) or {}
-                        raw_fill_px = maker_row.get('vwap') or maker_row.get('average_price')
-                        maker_fill_px = (dec(raw_fill_px) / instruments[maker_leg].multiplier
-                                         if raw_fill_px is not None else None)
-                        hedge_fees = self.fees_for(instruments, self.clock())
-                        chosen, select_note = maker.select_hedge_price(
-                            reservation, pair, release_books[hedge_leg], release_books[maker_leg],
-                            quantity, instruments, hedge_fees, self.clock(),
-                            pair['config_at_open']['values'].get('max_book_age_seconds', 1),
-                            maker_fill_price=maker_fill_px)
-                    except Exception:
-                        chosen, select_note = dec(reservation['hedge_limit_price']), None
-                    if chosen is None:
-                        pair['hedge_rejection'] = dict(stage='select', reason=select_note or 'maker_adverse_book')
-                        self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], stage='select',
-                                                                reason=select_note or 'maker_adverse_book'))
+                        row = self.executor.execute_reserved_hedge(intent, authorize_send=authorize)
+                    except Exception as error:
+                        exec_failed = True
+                        if 'reason' not in hedge_reject:
+                            hedge_reject['stage'] = 'execute'
+                            hedge_reject['reason'] = self._sanitize_reject_reason(error)
+                        row = self.executor.order(intent['cid'])
+                    if row is None or (exec_failed and row.get('state') not in ('UNSENT', 'REJECTED')):
+                        if hedge_reject:
+                            pair['hedge_rejection'] = dict(hedge_reject)
+                            self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], cid=intent['cid'], **hedge_reject))
+                        pair['maker_phase'] = 'RECOVERY'
+                        self.alert('unknown_order')
+                        return
+                    if row['state'] in ('UNSENT', 'REJECTED'):
+                        if attempt_idx == 0:
+                            retry_qty = _claim_reprice_after_release_reject(intent['cid'], hedge_reject)
+                            if retry_qty is not None:
+                                cur_quantity = retry_qty
+                                continue
+                        if hedge_reject:
+                            pair['hedge_rejection'] = dict(hedge_reject)
+                            self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], cid=intent['cid'], **hedge_reject))
                         pair['maker_phase'] = 'REDUCING'
                         return
-                    hedge_price = str(chosen)
-                    if select_note == 'emergency_hedge':
-                        self.store.event('HEDGE_EMERGENCY_PRICED', dict(
-                            pair_id=pair['id'], limit=reservation['hedge_limit_price'],
-                            selected=hedge_price, emergency_cap=reservation['hedge_emergency_limit_price']))
-                intent = dict(self.new_intent(pair,hedge_leg,quantity,hedge_price,False),
-                              role='hedge_open', time_in_force='IOC', reserved_hedge_authorized=True)
-                hedge_reject = {}
-                def authorize(order):
-                    try:
-                        if self._maker_stopped(pair):
-                            raise ValueError('reserved_hedge_stopped')
-                        self.external.check_order(order)
-                        self.limits.check_order(order)
-                        def release():
-                            try:
-                                if any(b is None for b in release_books):
-                                    raise ValueError('maker_hedge_book_stale')
-                                self._maker_release(pair, order, instruments, release_books)
-                                # The SENT commit and release checks can exhaust the
-                                # ten seconds certified by authorize_reserved_hedge.
-                                self.account_cache.read()
-                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
-                                    raise ValueError('reserved_hedge_stopped')
-                            except Exception as error:
-                                hedge_reject['stage'] = 'release'
-                                hedge_reject['reason'] = self._sanitize_reject_reason(error)
-                                raise
-                        return release
-                    except Exception as error:
-                        if 'reason' not in hedge_reject:
-                            hedge_reject['stage'] = 'send'
-                            hedge_reject['reason'] = self._sanitize_reject_reason(error)
-                        raise
-                try:
-                    row = self.executor.execute_reserved_hedge(intent, authorize_send=authorize)
-                except Exception as error:
-                    if 'reason' not in hedge_reject:
-                        hedge_reject['stage'] = 'execute'
-                        hedge_reject['reason'] = self._sanitize_reject_reason(error)
-                    row = self.executor.order(intent['cid']) or {'state':'UNSENT'}
-                if row['state'] in ('UNSENT','REJECTED'):
-                    if hedge_reject:
-                        pair['hedge_rejection'] = dict(hedge_reject)
-                        self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], cid=intent['cid'], **hedge_reject))
-                    pair['maker_phase'] = 'REDUCING'
-                elif row['state'] == 'UNKNOWN':
-                    pair['maker_phase'] = 'RECOVERY'
-                    self.alert('unknown_order')
-                else:
+                    if row['state'] == 'UNKNOWN':
+                        pair['maker_phase'] = 'RECOVERY'
+                        self.alert('unknown_order')
+                        return
                     pair.update(pending_hedge_cid=row['cid'], pending_hedge_deadline=self.clock()+self.executor.confirm_timeout)
                     return [row]
             return

@@ -69,8 +69,85 @@ def bitget_sign(secret, method, path, query, body, timestamp):
     return base64.b64encode(hmac.new(secret.encode(), pre.encode(), hashlib.sha256).digest()).decode()
 
 
+_VENUE_REJECT_CODE_ALLOWLIST = frozenset(('-5018',))
+
+
+def _extract_codes_from_json_pairs(raw_json, *, top_keys, depth=0):
+    """解析 JSON 对象并保留全部重复键（含多层嵌套对象与嵌套 JSON 字符串），杜绝前置白名单拒单码被覆盖。"""
+    if depth > 4:
+        return None
+    class _Obj(list):
+        pass
+    try:
+        loaded = json.loads(raw_json, object_pairs_hook=_Obj)
+    except Exception:
+        return None
+    def _scan(obj, keys, d):
+        if d > 4 or not isinstance(obj, _Obj):
+            return None
+        for k, v in obj:
+            if k not in keys:
+                continue
+            if type(v) in (int, str) and str(v).strip() in _VENUE_REJECT_CODE_ALLOWLIST:
+                return str(v).strip()
+            if isinstance(v, _Obj):
+                hit = _scan(v, ('code', 'label', 'message', 'reason', 'msg', 'error', 'data'), d + 1)
+                if hit is not None:
+                    return hit
+            elif isinstance(v, str):
+                text = v.strip()
+                if text.startswith('{') and len(text) <= 4096:
+                    hit = _extract_codes_from_json_pairs(
+                        text, top_keys=('code', 'label', 'message', 'reason', 'msg', 'error', 'data'), depth=d + 1,
+                    )
+                    if hit is not None:
+                        return hit
+        return None
+    return _scan(loaded, top_keys, depth)
+
+
+def _match_allowlisted_reject_value(raw, depth=0):
+    if depth > 4:
+        return None
+    if type(raw) is int and str(raw) in _VENUE_REJECT_CODE_ALLOWLIST:
+        return str(raw)
+    if isinstance(raw, dict):
+        for k in ('code', 'label', 'message', 'reason', 'msg', 'error', 'data'):
+            if k in raw:
+                hit = _match_allowlisted_reject_value(raw[k], depth + 1)
+                if hit is not None:
+                    return hit
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if text in _VENUE_REJECT_CODE_ALLOWLIST:
+            return text
+        if text.startswith('{') and len(text) <= 4096:
+            return _extract_codes_from_json_pairs(
+                text, top_keys=('code', 'label', 'message', 'reason', 'msg', 'error', 'data'), depth=depth + 1,
+            )
+    return None
+
+
+def _extract_allowlisted_venue_reject_code(data, code, gateway_code, *, raw_body=None):
+    """仅从已公开错误码白名单提取同步下单上游拒单码（保留重复键检查，绝不保留任意交易所消息正文）。"""
+    for cand in (code, gateway_code):
+        if isinstance(cand, str) and cand in _VENUE_REJECT_CODE_ALLOWLIST:
+            return cand
+    if raw_body:
+        hit = _extract_codes_from_json_pairs(raw_body, top_keys=('code', 'label', 'message', 'reason', 'msg'))
+        if hit is not None:
+            return hit
+    if not isinstance(data, dict):
+        return None
+    for field in ('message', 'reason', 'msg'):
+        hit = _match_allowlisted_reject_value(data.get(field))
+        if hit is not None:
+            return hit
+    return None
+
+
 class APIError(Exception):
-    def __init__(self, kind='unknown', *, http_status=None, api_code=None):
+    def __init__(self, kind='unknown', *, http_status=None, api_code=None, venue_reject_code=None):
         # Never retain response body, request, headers, URL, or original exception.
         self.kind = kind if kind in {'unknown','not_found','duplicate','rejected','rate_limited',
                                     'shadow_write','credentials_missing','invalid_response','forbidden_endpoint'} else 'unknown'
@@ -81,6 +158,8 @@ class APIError(Exception):
             '40017','40762','40757','429','429000','TOO_MANY_REQUESTS',
             'INVALID_KEY','INVALID_SIGNATURE','IP_FORBIDDEN','FORBIDDEN','READ_ONLY',
             'INVALID_PARAM_VALUE','MISSING_REQUIRED_PARAM','INVALID_REQUEST_BODY'} else None
+        self.venue_reject_code = (venue_reject_code if isinstance(venue_reject_code, str)
+                                  and venue_reject_code in _VENUE_REJECT_CODE_ALLOWLIST else None)
         super().__init__(self.kind)
 
 
@@ -603,7 +682,9 @@ class Transport:
             elif code in ('TRADE_INVALID_ORDER_QTY','TRADE_INVALID_LIMIT_PRICE','TRADE_INSUFFICIENT_AVAILABLE_ERROR',
                           '40017','40762','40757'):
                 kind = 'rejected'
-            raise APIError(kind, http_status=status, api_code=code)
+            venue_reject_code = (_extract_allowlisted_venue_reject_code(data, code, gateway_code, raw_body=raw)
+                                 if kind == 'rejected' and self.venue == 'gate' else None)
+            raise APIError(kind, http_status=status, api_code=code, venue_reject_code=venue_reject_code)
         return data if self.venue=='gate' else data['data']
 
     def request(self, method, path, params=None, body=None, before_send=None, group='query', deadline=None,
@@ -670,7 +751,8 @@ class Transport:
                     finally:
                         owner.release(keep, used=True)
         except APIError as exc:
-            error = APIError(exc.kind, http_status=exc.http_status or status, api_code=exc.api_code)
+            error = APIError(exc.kind, http_status=exc.http_status or status, api_code=exc.api_code,
+                             venue_reject_code=exc.venue_reject_code)
         except Exception:
             error = APIError('unknown', http_status=status)
         finally:

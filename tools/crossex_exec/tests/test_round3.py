@@ -122,7 +122,9 @@ class Round3Tests(unittest.TestCase):
             order = self.engine.new_intent(pair, n, qty, '100' if n == 0 else '102', False)
             order.update(state='UNKNOWN' if unknown and n == 0 else 'TERMINAL', oid='entry-'+str(n),
                          filled='0' if unknown and n == 0 else qty, fee='0',
-                         vwap=None if unknown and n == 0 else ('100' if n == 0 else '102'), accounting_pending=unknown and n == 0)
+                         vwap=None if unknown and n == 0 else ('100' if n == 0 else '102'),
+                         accounting_pending=unknown and n == 0,
+                         **({} if unknown and n == 0 else dict(rejected=False)))
             self.store.save_order(order)
         self.venues[0].unresolved = unknown
         self.store.pair(pair)

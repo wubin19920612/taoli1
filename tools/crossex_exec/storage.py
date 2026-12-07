@@ -1,5 +1,7 @@
 """Crash-durable SQLite journal; a lock serializes commits from both IOC workers."""
+import hashlib
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -11,7 +13,19 @@ from types import MappingProxyType
 from weakref import WeakValueDictionary
 from contextlib import contextmanager
 from .security import REDACTOR
-from .baseline import cooldown_for, RETENTION_SECONDS, SAMPLE_SECONDS, active_transaction
+from .baseline import (
+    INSTRUMENT_COOLDOWN_MISSING,
+    RETENTION_SECONDS,
+    SAMPLE_SECONDS,
+    _entry_until_or_corrupt,
+    _finite_nonneg_float,
+    _parse_order_filled,
+    _valid_market_key,
+    active_transaction,
+    cooldown_for,
+    derive_instrument_cooldowns,
+    instrument_cooldown_active,
+)
 from .public_store import PublicStore, PUBLIC_KEYS
 from .policy import Instrument
 
@@ -32,6 +46,20 @@ def path_lock(path):
 
 def encode(value):
     return json.dumps(REDACTOR.clean(value), separators=(',',':'), allow_nan=False)
+
+
+def _strict_json_loads(raw):
+    """严格 JSON 解码：仅接受字符串且发现重复键立即抛错，杜绝 SQLite BLOB 及取首键/尾键语义分歧。"""
+    if not isinstance(raw, str):
+        raise TypeError('non_str_json')
+    def _no_dup_pairs(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError('duplicate_json_key')
+            out[k] = v
+        return out
+    return json.loads(raw, object_pairs_hook=_no_dup_pairs)
 
 
 def matches_order(order, *, pair_id=None, states=None, exclude_states=(), sent_since=None,
@@ -139,6 +167,9 @@ class Store(PublicStore):
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
         self._ro_cache = {}
+        self._inst_cd_cache = None
+        self._inst_cd_active_cache = None
+        self._inst_cd_safe_changes = 0
         self._txn_baseline_dirty = False
         self._txn_meta_dirty = set()
         self._txn_start_changes = 0
@@ -216,6 +247,8 @@ class Store(PublicStore):
     def close(self):
         with self.lock:
             self._ro_cache.clear()
+            self._inst_cd_cache = None
+            self._inst_cd_active_cache = None
             self.db.close()
             self.closed = True
 
@@ -236,6 +269,8 @@ class Store(PublicStore):
                 self.db.execute('COMMIT')
             except BaseException:
                 self._ro_cache.clear()
+                self._inst_cd_cache = None
+                self._inst_cd_active_cache = None
                 if self.db.in_transaction:
                     self.db.execute('ROLLBACK')
                 raise
@@ -299,13 +334,22 @@ class Store(PublicStore):
         if key in PUBLIC_KEYS:
             with self.lock:
                 if self.db.in_transaction:
-                    return self.write_public(key,value)
+                    before = self.db.total_changes
+                    out = self.write_public(key,value)
+                    self._inst_cd_safe_changes += self.db.total_changes - before
+                    return out
                 with self.transaction():
-                    return self.write_public(key,value)
+                    before = self.db.total_changes
+                    out = self.write_public(key,value)
+                    self._inst_cd_safe_changes += self.db.total_changes - before
+                    return out
         with self.lock:
             if self.db.in_transaction:
                 self._txn_meta_dirty.add(key)
+            before = self.db.total_changes
             self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+            if key != 'instrument_cooldowns':
+                self._inst_cd_safe_changes += self.db.total_changes - before
             for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
                 del self._ro_cache[cache_key]
 
@@ -315,8 +359,10 @@ class Store(PublicStore):
 
     def event(self, kind, value=None, cid=None):
         with self.lock:
+            before = self.db.total_changes
             self.db.execute('INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
                             (time.time(), cid, kind, encode(value or {})))
+            self._inst_cd_safe_changes += self.db.total_changes - before
 
     def events(self):
         with self.lock:
@@ -331,11 +377,284 @@ class Store(PublicStore):
             row = self.db.execute('SELECT value FROM orders WHERE cid=?',(cid,)).fetchone()
             return json.loads(row[0]) if row else None
 
+    def raw_order(self, cid):
+        with self.lock:
+            row = self.db.execute('SELECT value FROM orders WHERE cid=?', (cid,)).fetchone()
+            return row[0] if row else None
+
+    def _inst_cd_ver_locked(self):
+        dv = self.db.execute('PRAGMA data_version').fetchone()[0]
+        return (dv, self.db.total_changes - self._inst_cd_safe_changes)
+
+    @staticmethod
+    def _inst_cd_fetch_raw(conn):
+        meta_row = conn.execute("SELECT value FROM meta WHERE key='instrument_cooldowns'").fetchone()
+        raw_meta = meta_row[0] if meta_row is not None else None
+        rows = tuple((row[0], row[1]) for row in conn.execute("SELECT cid, value FROM orders ORDER BY cid").fetchall())
+        return raw_meta, rows
+
+    @staticmethod
+    def _digest_cell(h, val):
+        if val is None:
+            h.update(b'N')
+        elif isinstance(val, str):
+            b = val.encode('utf-8', 'surrogatepass')
+            h.update(b'S' + len(b).to_bytes(8, 'big') + b)
+        elif isinstance(val, (bytes, bytearray, memoryview)):
+            b = bytes(val)
+            h.update(b'B' + len(b).to_bytes(8, 'big') + b)
+        else:
+            b = repr(val).encode('utf-8', 'surrogatepass')
+            h.update(b'O' + len(b).to_bytes(8, 'big') + b)
+
+    @classmethod
+    def _inst_cd_snapshot_digest(cls, raw_meta, raw_rows):
+        h = hashlib.sha256()
+        cls._digest_cell(h, raw_meta)
+        for cid, val in raw_rows:
+            cls._digest_cell(h, cid)
+            cls._digest_cell(h, val)
+        return h.digest()
+
+    @staticmethod
+    def _inst_cd_order_is_safe_shape(order, row_cid=None):
+        if not isinstance(order, dict):
+            return False
+        cid = order.get('cid')
+        if not isinstance(cid, str) or not cid.strip():
+            return False
+        if row_cid is not None and cid != row_cid:
+            return False
+        state = order.get('state')
+        if not isinstance(state, str) or state not in ('INTENT', 'SENT', 'ACK', 'UNKNOWN', 'UNSENT', 'SHADOW', 'TERMINAL'):
+            return False
+        if 'rejected' in order and order['rejected'] is not False:
+            return False
+        if state == 'TERMINAL' and order.get('reduce_only') is not True:
+            if order.get('rejected') is not False or _parse_order_filled(order) is None:
+                return False
+        return True
+
+    def _inst_cd_order_harmless(self, order):
+        """写前只读校验当前缓存属于主库最新版本且该订单写入绝不改变冷却派生结果；任一不满足或异常返回 False 以触发安全失效。"""
+        try:
+            cache = self._inst_cd_cache
+            if cache is None or not self._inst_cd_order_is_safe_shape(order):
+                return False
+            cid = order.get('cid')
+            if not isinstance(cid, str) or cid in cache[3]:
+                return False
+            if (self.db.total_changes - self._inst_cd_safe_changes) != cache[0][1]:
+                return False
+            dv = self.db.execute('PRAGMA data_version').fetchone()[0]
+            return dv == cache[0][0]
+        except Exception:
+            return False
+
+    @staticmethod
+    def _clone_cooldown_table(result):
+        if result is False:
+            return False
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in result.items()}
+
+    @staticmethod
+    def _build_sorted_cooldown_entries(result):
+        """按到期时间降序预排冷却项，使活跃集裁剪严格 O(活跃数)，不再随历史过期数增长。"""
+        if not isinstance(result, dict):
+            return ()
+        items = []
+        for key, entry in result.items():
+            if not _valid_market_key(key):
+                return None
+            until = _entry_until_or_corrupt(entry)
+            items.append((float('inf') if until is None else until, key, entry))
+        items.sort(key=lambda item: item[0], reverse=True)
+        return tuple(items)
+
+    def _resolve_instrument_cooldowns(self, *, allow_replay=True, allow_in_txn_replay=True, max_attempts=3):
+        """内部共享单合约冷却读取器：命中缓存零拷贝，事务内或禁重放未命中立即 fail-closed，锁外用严格 JSON 解析全量校验订单。"""
+        try:
+            for _ in range(max_attempts):
+                with self.lock:
+                    if self.closed:
+                        return False
+                    in_txn = self.db.in_transaction
+                    cache = self._inst_cd_cache
+                    ver_before = self._inst_cd_ver_locked()
+                    if cache is not None and cache[0] == ver_before:
+                        return cache[2]
+                    if not allow_replay or (in_txn and not allow_in_txn_replay):
+                        return False
+                    use_ro = (not in_txn) and (self._baseline_path is not None)
+                    if not use_ro:
+                        raw_meta, raw_rows = self._inst_cd_fetch_raw(self.db)
+                    else:
+                        raw_meta = raw_rows = None
+
+                if use_ro:
+                    conn = sqlite3.connect(
+                        self._baseline_path.as_uri() + '?mode=ro',
+                        uri=True, isolation_level=None, timeout=1.0,
+                    )
+                    try:
+                        conn.execute('PRAGMA query_only=ON')
+                        conn.execute('PRAGMA cache_size=-4096')
+                        conn.execute('PRAGMA busy_timeout=1000')
+                        conn.execute('BEGIN')
+                        try:
+                            raw_meta, raw_rows = self._inst_cd_fetch_raw(conn)
+                        finally:
+                            if conn.in_transaction:
+                                conn.execute('ROLLBACK')
+                    finally:
+                        conn.close()
+
+                # 锁外摘要比对：仅当 orders 或 meta 人工表确实变化时才执行严格 JSON 解码与全量重放；
+                # 确定性数据/JSON 损坏（如重复键、语法错、过深递归）按 False 缓存至当前版本，防止协调器每轮反复重扫损坏历史。
+                snap_digest = self._inst_cd_snapshot_digest(raw_meta, raw_rows)
+                if cache is not None and cache[1] == snap_digest:
+                    result = cache[2]
+                    tracked_cids = cache[3]
+                    sorted_entries = cache[4]
+                else:
+                    try:
+                        manual = INSTRUMENT_COOLDOWN_MISSING if raw_meta is None else _strict_json_loads(raw_meta)
+                        decoded = [(cid, _strict_json_loads(val)) for cid, val in raw_rows]
+                        result = derive_instrument_cooldowns(decoded, manual_override=manual)
+                        sorted_entries = self._build_sorted_cooldown_entries(result)
+                        if sorted_entries is None:
+                            result = False
+                            sorted_entries = ()
+                        tracked_cids = frozenset(
+                            cid for cid, order in decoded if not self._inst_cd_order_is_safe_shape(order, cid)
+                        )
+                    except (ValueError, TypeError, RecursionError):
+                        result = False
+                        sorted_entries = ()
+                        tracked_cids = frozenset(cid for cid, _ in raw_rows)
+
+                if in_txn:
+                    return result
+                with self.lock:
+                    if self.closed:
+                        return False
+                    if not self.db.in_transaction and self._inst_cd_ver_locked() == ver_before:
+                        self._inst_cd_cache = (ver_before, snap_digest, result, tracked_cids, sorted_entries)
+                        self._inst_cd_active_cache = None
+                        return result
+            return False
+        except Exception:
+            try:
+                with self.lock:
+                    self._inst_cd_cache = None
+                    self._inst_cd_active_cache = None
+            except Exception:
+                pass
+            return False
+
+    def _active_cooldown_bundle(self, now, *, allow_replay=True, max_attempts=1):
+        """内部 O(活跃数) 活跃冷却快照：版本与 [cached_at, next_expiry) 命中时零遍历；到期时沿降序表早停切片，版本冲突一律 fail-closed 不返旧集。"""
+        now_f = _finite_nonneg_float(now)
+        if now_f is None:
+            return False, None
+        try:
+            for _ in range(max_attempts):
+                with self.lock:
+                    if self.closed:
+                        return False, None
+                    in_txn = self.db.in_transaction
+                    cache = self._inst_cd_cache
+                    active_cache = self._inst_cd_active_cache
+                    ver = self._inst_cd_ver_locked()
+                    if cache is not None and cache[0] == ver:
+                        if cache[2] is False:
+                            return False, None
+                        if (not in_txn and active_cache is not None and active_cache[0] == ver
+                                and active_cache[1] <= now_f < active_cache[2]):
+                            return active_cache[3], active_cache[4]
+                        snap_ver, sorted_entries = cache[0], cache[4]
+                    else:
+                        snap_ver = sorted_entries = None
+
+                if sorted_entries is None:
+                    if not allow_replay or in_txn:
+                        return False, None
+                    res = self._resolve_instrument_cooldowns(
+                        allow_replay=True, allow_in_txn_replay=False, max_attempts=1,
+                    )
+                    if not isinstance(res, dict):
+                        return False, None
+                    with self.lock:
+                        if self.closed or self.db.in_transaction:
+                            return False, None
+                        cache = self._inst_cd_cache
+                        ver = self._inst_cd_ver_locked()
+                        if cache is None or cache[0] != ver or not isinstance(cache[2], dict):
+                            continue
+                        snap_ver, sorted_entries = cache[0], cache[4]
+
+                active_dict = {}
+                next_expiry = float('inf')
+                for until_key, key, entry in sorted_entries:
+                    if until_key <= now_f:
+                        break
+                    active_dict[key] = entry
+                    if math.isfinite(until_key):
+                        next_expiry = until_key
+                frozen = frozenset(active_dict)
+                with self.lock:
+                    if self.closed:
+                        return False, None
+                    cur_in_txn = self.db.in_transaction
+                    if (self._inst_cd_cache is not None
+                            and self._inst_cd_cache[0] == snap_ver
+                            and self._inst_cd_ver_locked() == snap_ver):
+                        if not cur_in_txn:
+                            self._inst_cd_active_cache = (snap_ver, now_f, next_expiry, active_dict, frozen)
+                        return active_dict, frozen
+                if not allow_replay or in_txn:
+                    return False, None
+            return False, None
+        except Exception:
+            return False, None
+
+    def active_instrument_cooldown_keys(self, now, *, allow_replay=True, max_attempts=1):
+        """O(1) 活跃冷却键查询：版本未变且未跨过下次到期时间时直接返回缓存 frozenset（零拷贝、零遍历过期历史）；异常或损坏返回 None。"""
+        _, frozen = self._active_cooldown_bundle(now, allow_replay=allow_replay, max_attempts=max_attempts)
+        return frozen
+
+    def active_instrument_cooldowns_snapshot(self, now, *, allow_replay=True, max_attempts=1):
+        """仅返回当前仍处于活跃期的冷却表浅拷贝与键集合（复杂度 O(活跃数)，不随过期历史增长）；损坏/未命中返回 (False, None)。"""
+        active_dict, frozen = self._active_cooldown_bundle(now, allow_replay=allow_replay, max_attempts=max_attempts)
+        if active_dict is False or frozen is None:
+            return False, None
+        return self._clone_cooldown_table(active_dict), frozen
+
+    def is_instrument_cooldown_blocked(self, market_keys, now, *, allow_replay=True):
+        """O(1) 零拷贝判定指定市场键是否命中单合约冷却或 fail-closed；在写事务或禁重放上下文未命中缓存时立即 fail-closed，绝不持执行锁全量重放。"""
+        result = self._resolve_instrument_cooldowns(allow_replay=allow_replay, allow_in_txn_replay=False)
+        if result is False:
+            return True
+        for mk in market_keys:
+            if instrument_cooldown_active(result, mk, now):
+                return True
+        return False
+
+    def instrument_cooldowns(self, *, allow_replay=True, max_attempts=3):
+        """以 orders 终态拒单为单一事实源只读派生单合约冷却表（O(1) 版本检测 + 锁外 WAL 快照/严格 JSON 解码重放）；任何异常或持续版本冲突 fail-closed 返回 False。"""
+        return self._clone_cooldown_table(self._resolve_instrument_cooldowns(
+            allow_replay=allow_replay, allow_in_txn_replay=allow_replay, max_attempts=max_attempts,
+        ))
+
     def save_order(self, order, kind=None):
         with self.transaction():
             encoded = encode(order)
+            harmless = self._inst_cd_order_harmless(order)
+            before = self.db.total_changes
             self.db.execute('INSERT INTO orders VALUES (?,?) ON CONFLICT(cid) DO UPDATE SET value=excluded.value',
                             (order['cid'], encoded))
+            if harmless:
+                self._inst_cd_safe_changes += self.db.total_changes - before
             if kind:
                 self.event(kind, order, order['cid'])
 
@@ -413,7 +732,9 @@ class Store(PublicStore):
 
     def pair(self, value):
         with self.transaction():
+            before = self.db.total_changes
             self.db.execute('INSERT INTO pairs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',(value['id'],encode(value)))
+            self._inst_cd_safe_changes += self.db.total_changes - before
             cooldown = cooldown_for(value)
             if cooldown:
                 key, until = cooldown
@@ -432,7 +753,9 @@ class Store(PublicStore):
                 if not accepted:
                     return False
                 self._txn_baseline_dirty = True
+                before = self.db.total_changes
                 self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
+                self._inst_cd_safe_changes += self.db.total_changes - before
         # A restart can leave millions of expired rows. Never delete them in a
         # single account-blocking transaction. Tombstone revisions prevent ABA.
         while True:
@@ -440,9 +763,11 @@ class Store(PublicStore):
                 if not accepted:
                     return False
                 self._txn_baseline_dirty = True
+                before = self.db.total_changes
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
                     '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT 128)',
                     (now-RETENTION_SECONDS,)).rowcount
+                self._inst_cd_safe_changes += self.db.total_changes - before
             if removed < 128:
                 return True
 
@@ -604,7 +929,9 @@ class Store(PublicStore):
 
     def claim(self, identity, value):
         with self.lock:
+            before = self.db.total_changes
             cur = self.db.execute('INSERT OR IGNORE INTO triggers VALUES (?,?)',(identity,encode(value)))
+            self._inst_cd_safe_changes += self.db.total_changes - before
             return cur.rowcount == 1
 
     def skip(self, identity, reason, **details):
@@ -619,14 +946,18 @@ class Store(PublicStore):
             if pair_id:
                 if next(self.iter_orders(pair_id=pair_id, exclude_states=('INTENT', 'UNSENT', 'SHADOW')), None):
                     return
+                before = self.db.total_changes
                 self.db.execute("""UPDATE pairs SET value=json_set(value,'$.state','SKIPPED')
                                    WHERE id=? AND json_extract(value,'$.state')='OPENING'""", (pair_id,))
+                self._inst_cd_safe_changes += self.db.total_changes - before
                 trigger['abandoned_pair_id'] = trigger.pop('pair_id')
             if trigger.get('watching'):
                 trigger['watching'] = False
             trigger['skip_reason'] = reason
+            before = self.db.total_changes
             self.db.execute('INSERT INTO triggers VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
                             (identity, encode(trigger)))
+            self._inst_cd_safe_changes += self.db.total_changes - before
             if reason in SKIP_REASONS:
                 counts = self.meta('opening_skip_counts', {})
                 counts[reason] = counts.get(reason, 0)+1
@@ -635,9 +966,11 @@ class Store(PublicStore):
 
     def mark_watching(self, identity):
         with self.transaction():
+            before = self.db.total_changes
             updated = self.db.execute("""UPDATE triggers SET value=json_set(value,'$.watching',json('true'))
                 WHERE id=? AND json_extract(value,'$.skip_reason') IS NULL
                 AND json_extract(value,'$.pair_id') IS NULL""", (identity,))
+            self._inst_cd_safe_changes += self.db.total_changes - before
             if updated.rowcount != 1:
                 raise ValueError('watch_claim_changed')
 
@@ -649,9 +982,11 @@ class Store(PublicStore):
 
     def complete_watch_open(self, identity, pair_id):
         with self.transaction():
+            before = self.db.total_changes
             updated = self.db.execute("""UPDATE triggers SET value=json_set(value,'$.watching',json('false'),'$.pair_id',?)
                 WHERE id=? AND json_extract(value,'$.watching')=1 AND json_extract(value,'$.skip_reason') IS NULL""",
                 (pair_id, identity))
+            self._inst_cd_safe_changes += self.db.total_changes - before
             if updated.rowcount != 1:
                 raise ValueError('watch_claim_changed')
 

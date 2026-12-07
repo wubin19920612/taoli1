@@ -175,26 +175,23 @@ def select_hedge_price(reservation, pair, hedge_book, maker_book, quantity, inst
     emerg = dec(reservation['hedge_emergency_limit_price'])
     if (deepest < emerg if h else deepest > emerg):
         return None, 'maker_adverse_book'
-    common_h = instruments[h].common()
-    tick_h = common_h.tick
-    cushion = dec(2) / 10000
-    if h == 0:
-        target_px = min(emerg, max(limit, ceil_tick(deepest * (1 + cushion), tick_h)))
-    else:
-        target_px = max(emerg, min(limit, floor_tick(deepest * (1 - cushion), tick_h)))
-    if target_px <= 0:
-        return None, 'maker_adverse_book'
-    native_qty = qty / instruments[h].multiplier
-    native_px = target_px * instruments[h].multiplier
-    if not (dec(instruments[h].spec.min_notional) <= native_qty * native_px <= dec(reservation['hedge_max_usd'])):
-        return None, 'maker_adverse_book'
-    p_m = dec(maker_fill_price) if maker_fill_price is not None and dec(maker_fill_price) > 0 else dec(reservation['maker_price'])
+    if maker_fill_price is None or isinstance(maker_fill_price, bool):
+        return None, 'hedge_worse_than_reduce'
+    try:
+        p_m = dec(maker_fill_price)
+    except (TypeError, ValueError, ArithmeticError):
+        return None, 'hedge_worse_than_reduce'
+    if not p_m.is_finite() or p_m <= 0:
+        return None, 'hedge_worse_than_reduce'
     baseline = dec(pair.get('baseline_at_open', 0))
     f_h = dec(fees[h]) * 10000
     f_close = (dec(fees[0]) + dec(fees[1])) * 10000
     f_m = dec(fees[m]) * 10000
-    s_h = (p_m / vwap_h - 1) * 10000 if m == 1 else (vwap_h / p_m - 1) * 10000
-    loss_hedge = max(dec(0), baseline + f_h + f_close - s_h)
+
+    def _hedge_loss(px):
+        s = (p_m / px - 1) * 10000 if m == 1 else (px / p_m - 1) * 10000
+        return max(dec(0), baseline + f_h + f_close - s)
+
     loss_reduce = None
     if maker_book is not None:
         try:
@@ -210,10 +207,74 @@ def select_hedge_price(reservation, pair, hedge_book, maker_book, quantity, inst
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             loss_reduce = None
     if loss_reduce is None:
-        loss_reduce = dec(max(REDUCTION_BPS)) + f_m
-    if loss_hedge < loss_reduce:
-        return target_px, 'emergency_hedge'
-    return None, 'hedge_worse_than_reduce'
+        return None, 'hedge_worse_than_reduce'
+    if loss_reduce <= 0 or _hedge_loss(vwap_h) >= loss_reduce:
+        return None, 'hedge_worse_than_reduce'
+
+    common_h = instruments[h].common()
+    tick_h = dec(common_h.tick)
+    max_notional = min(dec(reservation['hedge_max_usd']), dec(150))
+    cfg_vals = (pair.get('config_at_open') or {}).get('values')
+    if isinstance(cfg_vals, dict) and 'order_usd_max' in cfg_vals:
+        max_notional = min(max_notional, dec(cfg_vals['order_usd_max']))
+    min_notional = dec(instruments[h].spec.min_notional)
+    if max_notional <= 0 or min_notional > max_notional:
+        return None, 'maker_adverse_book'
+    notional_ceil = floor_tick(max_notional / qty, tick_h)
+    notional_floor = ceil_tick(min_notional / qty, tick_h)
+
+    s_min = baseline + f_h + f_close - loss_reduce
+    denom = dec(1) + s_min / 10000
+    cushion = max(dec(8) / 10000, 2 * tick_h / deepest)
+    if h == 0:
+        low = max(limit, ceil_tick(deepest, tick_h))
+        if denom > 0:
+            p_indiff = p_m / denom
+            t_ceil = floor_tick(p_indiff, tick_h)
+            if t_ceil >= p_indiff:
+                t_ceil -= tick_h
+            indiff_high = min(emerg, t_ceil)
+        else:
+            indiff_high = emerg
+        if low <= 0 or low > indiff_high:
+            return None, 'hedge_worse_than_reduce'
+        low = max(low, notional_floor)
+        high = min(indiff_high, notional_ceil)
+        if low > high:
+            return None, 'maker_adverse_book'
+        cand = ceil_tick(deepest * (1 + cushion), tick_h)
+        target_px = min(high, max(low, cand))
+    else:
+        high = min(limit, floor_tick(deepest, tick_h))
+        if denom <= 0:
+            t_floor = tick_h
+        else:
+            p_indiff = p_m * denom
+            t_floor = ceil_tick(p_indiff, tick_h)
+            if t_floor <= p_indiff:
+                t_floor += tick_h
+        indiff_low = max(emerg, t_floor)
+        if high <= 0 or indiff_low > high:
+            return None, 'hedge_worse_than_reduce'
+        low = max(indiff_low, notional_floor)
+        high = min(high, notional_ceil)
+        if low > high:
+            return None, 'maker_adverse_book'
+        raw_cand = deepest * (1 - cushion)
+        cand = floor_tick(raw_cand, tick_h) if raw_cand > 0 else low
+        target_px = max(low, min(high, cand))
+
+    if target_px <= 0 or not _hedge_price_allowed(reservation, target_px):
+        return None, 'maker_adverse_book'
+    if (target_px > deepest if h else target_px < deepest):
+        return None, 'maker_adverse_book'
+    if _hedge_loss(target_px) >= loss_reduce:
+        return None, 'hedge_worse_than_reduce'
+    native_qty = qty / instruments[h].multiplier
+    native_px = target_px * instruments[h].multiplier
+    if not (min_notional <= native_qty * native_px <= max_notional):
+        return None, 'maker_adverse_book'
+    return target_px, 'emergency_hedge'
 
 
 def release_edge(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now):

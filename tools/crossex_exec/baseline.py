@@ -9,6 +9,7 @@ from bisect import bisect_left, bisect_right
 import ctypes
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
 import inspect
+import math
 import re
 from statistics import median
 import threading
@@ -41,6 +42,12 @@ COOLDOWN_REASONS = frozenset((
     'pre_funding', 'funding_exit', 'funding_unknown', 'stale', 'stale_exit',
     'one_leg', 'unhedged_position', 'repair_failed', 'unknown_order',
 ))
+INSTRUMENT_COOLDOWN_ESCALATION_SECONDS = (3600.0, 14400.0, 43200.0)
+INSTRUMENT_COOLDOWN_HARD_CAP_SECONDS = (21600.0, 86400.0)
+INSTRUMENT_COOLDOWN_HISTORY_SECONDS = 86400.0
+INSTRUMENT_COOLDOWN_MISSING = object()
+_OPENING_COOLDOWN_ROLES = (None, 'maker_open')
+_EXCLUDED_COOLDOWN_ROLES = ('hedge_open',)
 
 
 def supported_base(base):
@@ -189,6 +196,292 @@ def cooldown_for(pair):
     else:
         key = pair_key(pair['base'], *exchanges)
     return key, float(dec(pair['closed_at'])+RETENTION_SECONDS)
+
+
+def _finite_nonneg_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def _parse_order_filled(order):
+    if 'filled' not in order or order['filled'] is None or isinstance(order['filled'], bool):
+        return None
+    filled = order['filled']
+    if not isinstance(filled, (int, float, str, Decimal)):
+        return None
+    try:
+        val = dec(filled)
+    except (ValueError, TypeError, ArithmeticError):
+        return None
+    return val if val >= 0 else None
+
+
+_VALID_ORDER_STATES = frozenset(('INTENT', 'SENT', 'ACK', 'UNKNOWN', 'UNSENT', 'SHADOW', 'TERMINAL', 'REJECTED'))
+
+
+def classify_opening_rejection_order(order):
+    """三态分类订单：'confirmed_reject'（已确认零成交开仓终态拒单）、'confirmed_excluded'（已确认排除）、'insufficient'（证据不足）。"""
+    if not isinstance(order, dict):
+        return 'insufficient'
+    state = order.get('state')
+    if not isinstance(state, str) or state not in _VALID_ORDER_STATES:
+        return 'insufficient'
+    has_rejected = 'rejected' in order
+    if has_rejected and type(order['rejected']) is not bool:
+        return 'insufficient'
+    rej = order['rejected'] if has_rejected else None
+    rej_not_flagged = (not has_rejected) or (rej is False)
+    reduce_only = order.get('reduce_only')
+    if reduce_only is True:
+        return 'confirmed_excluded'
+    role = order.get('role')
+    if isinstance(role, str) and role in _EXCLUDED_COOLDOWN_ROLES:
+        return 'confirmed_excluded'
+    filled_val = _parse_order_filled(order)
+    if (order.get('post_only_cancelled') is True
+            and ((state == 'TERMINAL' and rej is False) or (state == 'REJECTED' and not has_rejected))
+            and order.get('time_in_force') in ('POC', 'post_only')
+            and filled_val is not None and filled_val == 0):
+        return 'confirmed_excluded'
+    if state in ('INTENT', 'SENT', 'ACK', 'UNKNOWN', 'UNSENT', 'SHADOW') and rej_not_flagged:
+        return 'confirmed_excluded'
+    if filled_val is not None and filled_val > 0 and (state != 'TERMINAL' or has_rejected):
+        return 'confirmed_excluded'
+    if state == 'TERMINAL' and rej is False and filled_val is not None:
+        return 'confirmed_excluded'
+    if reduce_only is not False:
+        return 'insufficient'
+    if role is not None and (not isinstance(role, str) or role not in _OPENING_COOLDOWN_ROLES):
+        return 'insufficient'
+    if state == 'REJECTED':
+        pass
+    elif state == 'TERMINAL' and rej is True:
+        pass
+    else:
+        return 'insufficient'
+    if filled_val is None or filled_val != 0:
+        return 'insufficient'
+    cid = order.get('cid')
+    if not isinstance(cid, str) or not cid.strip():
+        return 'insufficient'
+    return 'confirmed_reject'
+
+
+def is_opening_rejection_order(order):
+    """严格白名单判定显式零成交新开仓终态拒单；绝不包含缺失 filled、减仓单、已成交对冲单、POC 撤单或 UNKNOWN。"""
+    return classify_opening_rejection_order(order) == 'confirmed_reject'
+
+
+_VALID_MARKET_TYPES = ('spot', 'future')
+
+
+def _order_market_key_and_exchange(order):
+    if not isinstance(order, dict):
+        return None, None
+    inst = order.get('instrument')
+    if not isinstance(inst, dict):
+        return None, None
+    market = inst.get('market')
+    if not isinstance(market, dict):
+        return None, None
+    ex = market.get('exchange')
+    mtype = market.get('market_type')
+    raw_symbol = market.get('raw_symbol')
+    if (not isinstance(ex, str) or ex not in V2_EXCHANGES
+            or not isinstance(mtype, str) or mtype not in _VALID_MARKET_TYPES
+            or not _valid_v2_raw(raw_symbol)):
+        return None, None
+    return f'{ex}|{mtype}|{raw_symbol}', ex
+
+
+def _valid_market_key(key):
+    if not isinstance(key, str):
+        return False
+    parts = key.split('|')
+    if len(parts) != 3:
+        return False
+    ex, mtype, raw_symbol = parts
+    return ex in V2_EXCHANGES and mtype in _VALID_MARKET_TYPES and _valid_v2_raw(raw_symbol)
+
+
+def order_market_key(order):
+    mk, _ = _order_market_key_and_exchange(order)
+    return mk
+
+
+def order_rejection_wall_time(order):
+    """严格使用可核实的拒单终态确认时间 terminal_ms；缺失、损坏或早于发送/创建时间均返回 None（fail-closed，绝不回退发送时间）。"""
+    val = _finite_nonneg_float(order.get('terminal_ms'))
+    if val is None or val <= 0.0:
+        return None
+    for ref_key in ('sent_ms', 'sent_persisted_ms', 'ack_ms'):
+        raw_ref = order.get(ref_key)
+        if raw_ref is not None:
+            ref_ms = _finite_nonneg_float(raw_ref)
+            if ref_ms is None or val < ref_ms:
+                return None
+    raw_created = order.get('created_at')
+    if raw_created is not None:
+        created_s = _finite_nonneg_float(raw_created)
+        created_ms = _finite_nonneg_float(created_s * 1000.0) if created_s is not None else None
+        if created_ms is None or val < created_ms:
+            return None
+    return val / 1000.0
+
+
+def normalize_stored_instrument_cooldowns(raw):
+    """区分缺失键（允许空表）与显式 JSON null/非 dict/含非法市场键（返回 False 触发整表 fail-closed）。"""
+    if raw is INSTRUMENT_COOLDOWN_MISSING:
+        return {}
+    if isinstance(raw, dict) and all(_valid_market_key(k) for k in raw):
+        return raw
+    return False
+
+
+def _entry_until_or_corrupt(entry):
+    raw_u = entry.get('until') if isinstance(entry, dict) else entry
+    return _finite_nonneg_float(raw_u)
+
+
+def instrument_cooldown_expiry(cooldowns, market_key, now):
+    """共享单合约冷却解析器：未传返回 0.0；非 dict 或损坏条目一律 fail-closed 返回 +inf。"""
+    if cooldowns is None or cooldowns is INSTRUMENT_COOLDOWN_MISSING:
+        return 0.0
+    if not isinstance(cooldowns, dict):
+        return float('inf')
+    if market_key not in cooldowns:
+        return 0.0
+    until = _entry_until_or_corrupt(cooldowns[market_key])
+    if until is None:
+        return float('inf')
+    return until
+
+
+def instrument_cooldown_active(cooldowns, market_key, now):
+    """判断单合约开仓冷却是否处于激活态；时间非法或表损坏均 fail-closed 返回 True。"""
+    if cooldowns is None or cooldowns is INSTRUMENT_COOLDOWN_MISSING:
+        return False
+    now_f = _finite_nonneg_float(now)
+    if now_f is None:
+        return True
+    return instrument_cooldown_expiry(cooldowns, market_key, now_f) > now_f
+
+
+def active_instrument_cooldown_keys(cooldowns, now):
+    """返回当前活跃单合约冷却键集合；冷却表或时间非法返回 None（供 WS 刷新判断变化/恢复）。"""
+    now_f = _finite_nonneg_float(now)
+    if not isinstance(cooldowns, dict) or now_f is None:
+        return None
+    active = set()
+    for key in cooldowns:
+        if not _valid_market_key(key):
+            return None
+        if instrument_cooldown_expiry(cooldowns, key, now_f) > now_f:
+            active.add(key)
+    return frozenset(active)
+
+
+def _replay_ladder(timestamps, ladder):
+    """对同轨有序时间戳确定性重放 24h 链式升档，严格排列不变。"""
+    if not timestamps:
+        return 0, 0.0, None
+    count = 0
+    last_at = None
+    until = 0.0
+    for ts in sorted(timestamps):
+        if last_at is not None and (ts - last_at) <= INSTRUMENT_COOLDOWN_HISTORY_SECONDS:
+            count += 1
+        else:
+            count = 1
+        dur = ladder[min(count - 1, len(ladder) - 1)]
+        cand = ts + dur
+        if cand > until:
+            until = cand
+        last_at = ts
+    return count, last_at, until
+
+
+def derive_instrument_cooldowns(order_rows, manual_override=INSTRUMENT_COOLDOWN_MISSING):
+    """以 orders 终态拒单为单一事实源确定性派生单合约冷却表；任何不可核实/损坏拒单或损坏手动表均 fail-closed 返回 False。"""
+    manual = normalize_stored_instrument_cooldowns(manual_override)
+    if manual is False:
+        return False
+    default_tracks = {}
+    hard_tracks = {}
+    latest_code = {}
+    seen_cids = set()
+    for row_cid, order in order_rows:
+        if not isinstance(row_cid, str) or not row_cid.strip():
+            return False
+        if not isinstance(order, dict) or order.get('cid') != row_cid:
+            return False
+        if row_cid in seen_cids:
+            return False
+        seen_cids.add(row_cid)
+        verdict = classify_opening_rejection_order(order)
+        if verdict == 'confirmed_excluded':
+            continue
+        if verdict != 'confirmed_reject':
+            return False
+        mk, exchange = _order_market_key_and_exchange(order)
+        at = order_rejection_wall_time(order)
+        if mk is None or at is None:
+            return False
+        code = order.get('venue_reject_code')
+        if isinstance(code, str):
+            code_str = code.strip() or None
+        elif type(code) is int:
+            code_str = str(code)
+        else:
+            code_str = None
+        if exchange == 'aster' and code_str == '-5018':
+            hard_tracks.setdefault(mk, []).append(at)
+        else:
+            default_tracks.setdefault(mk, []).append(at)
+        if code_str is not None:
+            cand_code = (at, code_str)
+            prev = latest_code.get(mk)
+            if prev is None or cand_code > prev:
+                latest_code[mk] = cand_code
+
+    result = {}
+    for mk in set(default_tracks) | set(hard_tracks):
+        d_hits, d_last, d_until = _replay_ladder(default_tracks.get(mk, ()), INSTRUMENT_COOLDOWN_ESCALATION_SECONDS)
+        h_hits, h_last, h_until = _replay_ladder(hard_tracks.get(mk, ()), INSTRUMENT_COOLDOWN_HARD_CAP_SECONDS)
+        until = max(d_until or 0.0, h_until or 0.0)
+        last_at = max(d_last, h_last)
+        hits = h_hits if h_hits > 0 and (h_until or 0.0) >= (d_until or 0.0) else d_hits
+        code_info = latest_code.get(mk)
+        result[mk] = dict(
+            until=until,
+            hits=hits,
+            last_at=last_at,
+            default_hits=d_hits,
+            default_last_at=d_last,
+            hard_hits=h_hits,
+            hard_last_at=h_last,
+            code=code_info[1] if code_info is not None else None,
+        )
+
+    for mk, entry in manual.items():
+        if not _valid_market_key(mk):
+            return False
+        u = _entry_until_or_corrupt(entry)
+        if u is None:
+            # 损坏的手动条目按永久禁开保留，绝不被有限冷却覆写。
+            result[mk] = entry
+        elif mk not in result:
+            result[mk] = entry
+        elif u > result[mk]['until']:
+            merged = dict(result[mk])
+            merged['until'] = u
+            result[mk] = merged
+    return result
 
 
 @contextmanager

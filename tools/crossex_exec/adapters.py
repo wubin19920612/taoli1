@@ -1,11 +1,82 @@
 """Documented private routes. These are exercised ONLY against localhost in tests."""
 from collections import defaultdict
+import json
 import re
 import time
 from urllib.parse import quote
 from tools.fill_sim.core import dec
-from .transport import APIError
+from .transport import APIError, REDACTOR
 from .history import history, page_rows
+
+
+def _extract_venue_rejection(raw_reason):
+    """安全提取上游拒单码与脱敏说明；清洗失败仅丢诊断，绝不丢弃终态。"""
+    try:
+        if raw_reason is None or isinstance(raw_reason, bool):
+            return None, None
+        code = None
+        msg = None
+        parsed = None
+        root_pairs = None
+        if isinstance(raw_reason, dict):
+            parsed = raw_reason
+        elif isinstance(raw_reason, str):
+            text = raw_reason.strip()
+            if not text:
+                return None, None
+            if text.startswith('{') and len(text) <= 4096:
+                try:
+                    last_pairs = [None]
+                    def _keep_pairs(pairs):
+                        last_pairs[0] = pairs
+                        return dict(pairs)
+                    loaded = json.loads(text, object_pairs_hook=_keep_pairs)
+                    if isinstance(loaded, dict):
+                        parsed = loaded
+                        root_pairs = last_pairs[0]
+                except Exception:
+                    parsed = None
+            if parsed is None:
+                msg = text
+                if re.fullmatch(r'-?[0-9]{1,10}', text) and str(REDACTOR.clean(text)) == text:
+                    code = text
+        elif type(raw_reason) is int:
+            cand = str(raw_reason)
+            msg = cand
+            if re.fullmatch(r'-?[0-9]{1,10}', cand) and str(REDACTOR.clean(cand)) == cand:
+                code = cand
+        elif isinstance(raw_reason, float):
+            msg = str(raw_reason)
+        else:
+            return None, None
+        if parsed is not None:
+            raw_codes = [v for k, v in root_pairs if k == 'code'] if root_pairs is not None else [parsed.get('code')]
+            for raw_code in raw_codes:
+                if type(raw_code) in (int, str):
+                    cleaned_code = str(raw_code).strip()
+                    if (cleaned_code and cleaned_code.isascii() and len(cleaned_code) <= 32
+                            and re.fullmatch(r'[A-Za-z0-9_.:-]+', cleaned_code)
+                            and str(REDACTOR.clean(cleaned_code)) == cleaned_code):
+                        if cleaned_code == '-5018':
+                            code = '-5018'
+                            break
+                        code = cleaned_code
+            for field in ('msg', 'message', 'label', 'reason'):
+                val = parsed.get(field)
+                if type(val) in (str, int, float):
+                    msg = str(val)
+                    break
+            if msg is None and code is None:
+                return None, None
+        if msg is not None:
+            msg = str(REDACTOR.clean(msg))
+            msg = msg.replace('\u2018', "'").replace('\u2019', "'").replace('\u201c', '"').replace('\u201d', '"')
+            msg = ' '.join(msg.split())
+            msg = ''.join(ch if 32 <= ord(ch) < 127 else '?' for ch in msg)
+            msg = msg[:160].strip() or None
+        return code, msg
+    except Exception:
+        return None, None
 
 
 def identifier(value):
@@ -51,6 +122,12 @@ def checked_status(data, i, *, gate):
     if i.get('time_in_force') in ('POC', 'post_only') and not filled and (
             state in ('CANCELLED', 'cancelled') or status['rejected'] and data.get('finish_as') == 'POC'):
         status.update(post_only_cancelled=True, rejected=False)
+    if gate and status['rejected'] and status.get('post_only_cancelled') is not True:
+        reject_code, reject_reason = _extract_venue_rejection(data.get('reason'))
+        if reject_code is not None:
+            status['venue_reject_code'] = reject_code
+        if reject_reason is not None:
+            status['venue_reject_reason'] = reject_reason
     return status
 
 

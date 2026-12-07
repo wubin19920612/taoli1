@@ -3,7 +3,14 @@ from dataclasses import dataclass
 from itertools import combinations
 import math
 
-from .baseline import BATCH_URLS, pair_key, pair_key_v2, supported_base
+from .baseline import (
+    BATCH_URLS,
+    instrument_cooldown_active,
+    normalize_stored_instrument_cooldowns,
+    pair_key,
+    pair_key_v2,
+    supported_base,
+)
 
 DEX_VENUES = frozenset(("aster", "hyperliquid", "lighter"))
 CROSSEX_LOW_FEE_CEX = frozenset(("binance", "okx", "bybit", "gate"))
@@ -207,10 +214,14 @@ def _evaluate_edge(
     baseline_limits=DEFAULT_BASELINE_LIMITS,
     fx_rates=None,
     cooldowns=None,
+    instrument_cooldowns=None,
     now=0.0,
     unknown_baseline_ineligible=False,
 ):
     if inst_a.market.exchange == inst_b.market.exchange:
+        return _EdgeEval(False, False, False, 0.0)
+    if (instrument_cooldown_active(instrument_cooldowns, inst_a.market.key, now)
+            or instrument_cooldown_active(instrument_cooldowns, inst_b.market.key, now)):
         return _EdgeEval(False, False, False, 0.0)
 
     adj_a, adj_b = _adjusted_mids(inst_a, inst_b, quotes, fx_rates)
@@ -353,6 +364,7 @@ def _make_edge_cache(
     baseline_limits,
     fx_rates,
     cooldowns,
+    instrument_cooldowns=None,
     now,
     unknown_baseline_ineligible=False,
 ):
@@ -375,6 +387,7 @@ def _make_edge_cache(
                     baseline_limits=norm_limits,
                     fx_rates=fx_rates,
                     cooldowns=cooldowns,
+                    instrument_cooldowns=instrument_cooldowns,
                     now=now,
                     unknown_baseline_ineligible=unknown_baseline_ineligible,
                 )
@@ -389,6 +402,7 @@ def _make_edge_cache(
                 baseline_limits=norm_limits,
                 fx_rates=fx_rates,
                 cooldowns=cooldowns,
+                instrument_cooldowns=instrument_cooldowns,
                 now=now,
                 unknown_baseline_ineligible=unknown_baseline_ineligible,
             )
@@ -738,11 +752,14 @@ class ResidencyPlanner:
         baseline_limits=DEFAULT_BASELINE_LIMITS,
         fx_rates=None,
         cooldowns=None,
+        instrument_cooldowns=None,
         dex_live_exchanges=None,
         shadow_dex_slot_cap=None,
         unknown_baseline_ineligible=False,
     ):
         self._prune_rotations(now)
+        if instrument_cooldowns is not None:
+            instrument_cooldowns = normalize_stored_instrument_cooldowns(instrument_cooldowns)
         pinned_set = frozenset(pinned_keys)
         eff_shadow_cap = self.shadow_dex_slot_cap if shadow_dex_slot_cap is None else max(0, int(shadow_dex_slot_cap))
         edge_fn = _make_edge_cache(
@@ -751,6 +768,7 @@ class ResidencyPlanner:
             baseline_limits=baseline_limits,
             fx_rates=fx_rates,
             cooldowns=cooldowns,
+            instrument_cooldowns=instrument_cooldowns,
             now=now,
             unknown_baseline_ineligible=unknown_baseline_ineligible,
         )
@@ -779,7 +797,8 @@ class ResidencyPlanner:
             active_pinned.add(key)
 
         def _leg_open_ok(inst):
-            return _leg_passes_volume(inst, quotes, volume_floors, is_resident=False, allow_empty_quotes=False)
+            return (not instrument_cooldown_active(instrument_cooldowns, inst.market.key, now)
+                    and _leg_passes_volume(inst, quotes, volume_floors, is_resident=False, allow_empty_quotes=False))
 
         pinned_overflow = len(markets) > self.capacity
         if pinned_overflow:
@@ -816,12 +835,13 @@ class ResidencyPlanner:
             prev_keys = set(prev_res["keys"]) if prev_res is not None else set()
             filtered_group = tuple(
                 inst for inst in group
-                if _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys))
+                if (not instrument_cooldown_active(instrument_cooldowns, inst.market.key, now)
+                    and _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys)))
             )
             if len(filtered_group) < 2:
                 continue
             strict_group = (
-                tuple(inst for inst in group if _leg_passes_volume(inst, quotes, volume_floors, is_resident=False))
+                tuple(inst for inst in filtered_group if _leg_passes_volume(inst, quotes, volume_floors, is_resident=False))
                 if prev_res is not None else filtered_group
             )
             if dex_live_exchanges is not None:

@@ -6,12 +6,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from tools.fill_sim.core import dec
-from .adapters import validate_intent
+from .adapters import _extract_venue_rejection, validate_intent
 from .transport import APIError, Transport, try_reserve_batch
 from .stops import StopLocks
 from .storage import matches_order
 from .external import ExternalRegistry
-from .rejection import zero_rejection, legacy_rejection
+from .rejection import zero_rejection, legacy_rejection, legacy_rejection_terminal_time
 
 
 NONTERMINAL = frozenset(('SENT', 'ACK', 'UNKNOWN'))
@@ -205,6 +205,9 @@ class Executor:
                         timing['leases_reused'] = [bool(getattr(l, 'reused', False)) for l in leases]
             if gate:
                 timing['leases_ms'] = round((time.monotonic() - t0) * 1000, 2)
+            if gate and hasattr(self.store, 'is_instrument_cooldown_blocked'):
+                # 锁外预热/刷新冷却缓存（命中为 O(1)），避免双腿屏障事务内复查触发全量重放或冷启动误拒。
+                self.store.is_instrument_cooldown_blocked((), 0.0, allow_replay=True)
             # Keep both peers adjacent on the reusable two-worker pool.
             with self.lock:
                 jobs=[pool.submit(self.execute,i,send_gate=gate,defer_confirm=True) for i in intents]
@@ -329,11 +332,17 @@ class Executor:
                     self.save(i,'UNSENT')
                     return i
                 if kind=='rejected':
-                    i.update(state='REJECTED',accounting_pending=False,reason=kind)
+                    i.update(state='REJECTED',terminal_ms=self.clock()*1000,accounting_pending=False,reason=kind)
                     i=zero_rejection(i,'placement_rejection')
-                    if i.get('time_in_force') == 'POC' and (getattr(error, 'post_only_cancelled', False)
+                    if i.get('time_in_force') in ('POC', 'post_only') and (getattr(error, 'post_only_cancelled', False)
                             or getattr(error, 'api_code', None) == 'POC'):
                         i['post_only_cancelled'] = True
+                    else:
+                        raw_code = getattr(error, 'venue_reject_code', None) or getattr(error, 'api_code', None)
+                        if isinstance(raw_code, str) and raw_code.strip():
+                            cleaned_code, _ = _extract_venue_rejection({'code': raw_code})
+                            if cleaned_code is not None:
+                                i['venue_reject_code'] = cleaned_code
                     self.save(i,'REJECTED')
                     return i
                 i.update(state='UNKNOWN',reason=kind)
@@ -361,7 +370,8 @@ class Executor:
                     row['fill_observed_at'] = self.clock()
                     row['average_price'] = status.get('average_price')
                 row.update({key: status[key] for key in ('oid', 'venue_state', 'filled', 'rejected',
-                           'post_only_cancelled', 'average_price') if status.get(key) is not None})
+                           'post_only_cancelled', 'average_price', 'venue_reject_code', 'venue_reject_reason')
+                           if status.get(key) is not None})
                 if status['terminal']:
                     row.update(state='TERMINAL', terminal_ms=self.clock()*1000, accounting_pending=True)
                     self.save(row, 'TERMINAL')
@@ -388,6 +398,9 @@ class Executor:
                 i.update(venue_state=status['venue_state'],filled=status['filled'],rejected=status['rejected'])
                 if status.get('post_only_cancelled'):
                     i['post_only_cancelled'] = True
+                for diag_key in ('venue_reject_code', 'venue_reject_reason'):
+                    if status.get(diag_key) is not None:
+                        i[diag_key] = status[diag_key]
                 # Persist partial/late fill observation even if confirmation times out.
                 self.save(i)
                 if status.get('average_price') is not None:
@@ -434,16 +447,23 @@ class Executor:
     def recover(self,*,startup=True,pair_id=None,skip_cids=frozenset(),managed_pair_id=None,retry_accounting=True):
         self.flush()
         for row in self.iter_orders(pair_id=pair_id,states=('REJECTED',)):
-            if row.get('fee') is not None:
+            needs_fee = row.get('fee') is None
+            needs_terminal_ms = row.get('terminal_ms') is None
+            if not needs_fee and not needs_terminal_ms:
                 continue
             with self.lock, self.store.transaction():
                 if row['cid'] in self.owned or self.order(row['cid'])!=row:
                     continue
-                repaired=legacy_rejection(self.store,row)
+                if needs_fee:
+                    repaired = legacy_rejection(self.store, row)
+                    event_kind = 'REJECTION_ACCOUNTING_RECOVERED'
+                else:
+                    repaired = legacy_rejection_terminal_time(self.store, row)
+                    event_kind = 'REJECTION_TERMINAL_TIME_RECOVERED'
                 if repaired is not None:
                     # Keep the original rejection event. Repair and audit commit
                     # atomically and a failed commit leaves the old proof invalid.
-                    self.store.save_order(repaired,'REJECTION_ACCOUNTING_RECOVERED')
+                    self.store.save_order(repaired, event_kind)
         for i in chain(self.iter_orders(pair_id=pair_id, states=(*NONTERMINAL,'INTENT')),
                        self.iter_orders(pair_id=pair_id, states=('TERMINAL',), accounting_pending=True) if retry_accounting else ()):
             with self.lock:

@@ -19,7 +19,12 @@ from .transport import Transport
 from .adapters import CrossEx, Bitget
 from .accounts import Accounts
 from .market import MarketData
-from .baseline import supported_base
+from .baseline import (
+    INSTRUMENT_COOLDOWN_MISSING,
+    active_instrument_cooldown_keys,
+    normalize_stored_instrument_cooldowns,
+    supported_base,
+)
 from .engine import Engine
 from .background import exception_details
 from .limits import DEFAULT_VAR, DEFAULT_ENV
@@ -38,6 +43,7 @@ from .ws_residency import MAX_SLOTS, ResidencyPlanner, _leg_passes_volume, colle
 
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
+_UNSET = object()
 
 
 def emit(kind,**fields):
@@ -370,8 +376,59 @@ class Phase3Coordinator:
         self._retire_count = 0
         self._last_baseline_states = None
         self._last_cooldowns = None
+        self._last_instrument_cooldowns = None
+        self._last_instrument_cooldown_active = _UNSET
+        self._inst_cooldown_degraded = False
         self._last_plan_vals = None
         self._settings_read_failed = False
+
+    def _has_active_maker(self):
+        active_maker_fn = getattr(self.engine, 'active_maker_pair', None)
+        if not callable(active_maker_fn):
+            return False
+        try:
+            return active_maker_fn() is not None
+        except Exception:
+            return True
+
+    def _read_instrument_cooldowns(self, wall_now, *, allow_replay=True, max_attempts=1):
+        """独立读取单合约开仓冷却表（默认走仅含活跃项的 O(活跃数) 缓存快照）；表损坏/不可核实拒单或读失败一律 fail-closed。"""
+        if isinstance(self.store, Store):
+            try:
+                if (type(self.store).instrument_cooldowns is Store.instrument_cooldowns
+                        and 'instrument_cooldowns' not in vars(self.store)):
+                    active_map, active = self.store.active_instrument_cooldowns_snapshot(
+                        wall_now, allow_replay=allow_replay, max_attempts=max_attempts,
+                    )
+                    if active_map is False or active is None:
+                        self._inst_cooldown_degraded = True
+                        return False, None, True
+                    self._last_instrument_cooldowns = active_map
+                    self._inst_cooldown_degraded = False
+                    return active_map, active, False
+                normalized = self.store.instrument_cooldowns()
+            except Exception:
+                self._inst_cooldown_degraded = True
+                return False, None, True
+        elif hasattr(self.store, 'meta'):
+            try:
+                raw = self.store.meta('instrument_cooldowns', INSTRUMENT_COOLDOWN_MISSING)
+            except Exception:
+                self._inst_cooldown_degraded = True
+                return False, None, True
+            normalized = normalize_stored_instrument_cooldowns(raw)
+        else:
+            return {}, frozenset(), False
+        if normalized is False:
+            self._inst_cooldown_degraded = True
+            return False, None, True
+        active = active_instrument_cooldown_keys(normalized, wall_now)
+        if active is None:
+            self._inst_cooldown_degraded = True
+            return False, None, True
+        self._last_instrument_cooldowns = dict(normalized)
+        self._inst_cooldown_degraded = False
+        return normalized, active, False
 
     def _safe_alert(self, reason, **details):
         """隔离告警存储/回调异常，绝不因告警失败中断安全腿维护。"""
@@ -392,6 +449,8 @@ class Phase3Coordinator:
         """合并目录最新 Lighter 路由与持久化活跃固定腿路由；冲突即停用并告警，写盘失败标记脏态持续重试。"""
         current = (self.engine.market.lighter_routing()
                    if hasattr(self.engine.market, 'lighter_routing') else {})
+        if not isinstance(current, dict):
+            current = {}
         cache = getattr(self, '_pinned_lighter_routing', None)
         if cache is None:
             raw_saved = self.store.meta('pinned_lighter_routing', {}) if hasattr(self.store, 'meta') else {}
@@ -772,6 +831,10 @@ class Phase3Coordinator:
             cooldowns = {}
         elif cooldowns is None:
             cooldowns = {}
+        allow_cd_replay = getattr(self, '_round_allow_cd_replay', True)
+        inst_cooldowns, active_inst_cd, _ = self._read_instrument_cooldowns(
+            now, allow_replay=allow_cd_replay, max_attempts=1,
+        )
         fx_rates = self._current_fx_rates(now) if (hl_data or lighter_data) else {}
         plan = self.planner.plan(
             eligible_groups,
@@ -784,9 +847,11 @@ class Phase3Coordinator:
             baseline_limits=baseline_limits,
             fx_rates=fx_rates,
             cooldowns=cooldowns,
+            instrument_cooldowns=inst_cooldowns,
             dex_live_exchanges=dex_live_exchanges,
             unknown_baseline_ineligible=unknown_baseline_ineligible,
         )
+        self._last_instrument_cooldown_active = active_inst_cd
         self._known_pinned_keys = plan.pinned_keys
         self._last_plan = plan
         return plan.markets, plan.classes
@@ -813,8 +878,28 @@ class Phase3Coordinator:
                 and lighter_routing != getattr(self, '_last_lighter_routing', {})):
             self.ws.set_lighter_market_ids(lighter_routing)
             self._last_lighter_routing = dict(lighter_routing)
+        inst_cd_changed = False
+        has_active_maker = self._has_active_maker() if mode > 0 else False
+        if mode > 0:
+            wall_now = getattr(self.engine, 'clock', time.time)()
+            if (isinstance(self.store, Store)
+                    and type(self.store).instrument_cooldowns is Store.instrument_cooldowns
+                    and 'instrument_cooldowns' not in vars(self.store)):
+                # 高频轮询走 O(1) 活跃集合缓存（零整表复制/零遍历过期历史）；存在活跃 maker 对时禁同步重放，绝不延迟后续 step_maker()。
+                if not has_active_maker:
+                    active_inst_cd = self.store.active_instrument_cooldown_keys(
+                        wall_now, allow_replay=True, max_attempts=1,
+                    )
+                    if (self._last_instrument_cooldown_active is not _UNSET
+                            and active_inst_cd != self._last_instrument_cooldown_active):
+                        inst_cd_changed = True
+            else:
+                _, active_inst_cd, _ = self._read_instrument_cooldowns(wall_now)
+                if (self._last_instrument_cooldown_active is not _UNSET
+                        and active_inst_cd != self._last_instrument_cooldown_active):
+                    inst_cd_changed = True
         plan_due = (recovered or row['version'] != self.version or disable_needed or plan_flags_changed
-                    or (mode > 0 and (now >= self.next_catalog or self.ws is None)))
+                    or inst_cd_changed or (mode > 0 and (now >= self.next_catalog or self.ws is None)))
         if not plan_due:
             # 1) 若 WS 线程刚因退订 ACK 自动接纳了新腿（拓扑版本推进）或仍有待排空队列，立即同步引擎与预热器而不重跑 planner。
             if mode and self.ws is not None:
@@ -847,10 +932,12 @@ class Phase3Coordinator:
         self._last_maker_pair = None
         self._last_maker_pair_ok = False
         self._round_plan_vals = round_vals
+        self._round_allow_cd_replay = not has_active_maker
         try:
             markets, classes = self._select() if mode else ({}, {})
         finally:
             self._round_plan_vals = None
+            self._round_allow_cd_replay = True
         plan = self._last_plan
         pinned_overflow = bool(plan and plan.pinned_overflow)
         if pinned_overflow and not self._pinned_overflow_alerted:
@@ -877,6 +964,9 @@ class Phase3Coordinator:
             self._resting_register_retry = False
             self._last_baseline_states = None
             self._last_cooldowns = None
+            self._last_instrument_cooldowns = None
+            self._last_instrument_cooldown_active = _UNSET
+            self._inst_cooldown_degraded = False
             self._last_plan_vals = None
             self._settings_read_failed = False
         enabled = mode > 0 and os.environ.get('CROSSEX_KEEPALIVE_ENABLED', '1') != '0'
@@ -976,6 +1066,17 @@ class Phase3Coordinator:
         mono = getattr(time, 'monotonic', time.time)
         seq = next_tick = 0
         more = shadow_due = account_refresh_due = False
+        last_pending_reconcile_ver = None
+        def _certify_new_pending():
+            nonlocal last_pending_reconcile_ver
+            ext = store.meta('external_income')
+            if not isinstance(ext, dict) or ext.get('reason') != 'external_refresh_pending':
+                return
+            ver = store.meta('account_snapshot_version')
+            if ver is None or ver == last_pending_reconcile_ver:
+                return
+            last_pending_reconcile_ver = ver
+            engine.reconcile_if_refresh_pending()
         while not stopped() and store.meta('state')!='HALTED':
             try:
                 self.urgent()
@@ -989,9 +1090,25 @@ class Phase3Coordinator:
                 maker_busy = tick_due and engine.step_maker() is True
                 if (tick_due or account_refresh_due) and not maker_busy:
                     account_refresh_due = False
+                    ext_before = store.meta('external_income')
+                    ver_before = (
+                        store.meta('account_snapshot_version')
+                        if isinstance(ext_before, dict) and ext_before.get('reason') == 'external_refresh_pending'
+                        else None
+                    )
                     engine.reconcile_if_refresh_pending()
+                    ext_after = store.meta('external_income')
+                    last_pending_reconcile_ver = (
+                        ver_before
+                        if (ver_before is not None
+                            and isinstance(ext_after, dict)
+                            and ext_after.get('reason') == 'external_refresh_pending')
+                        else None
+                    )
                 now=time.time()
                 watched=tick_due and not maker_busy and engine.step_watch()
+                if not maker_busy:
+                    _certify_new_pending()
                 more = self.dispatch()
                 if (not more or shadow_due) and not maker_busy and not watched and self.ws:
                     consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001,seen_ids=self.seen_triggers)
@@ -999,6 +1116,8 @@ class Phase3Coordinator:
                 elif not maker_busy and not watched and not self.ws:
                     consume_triggers(engine,store,poller,pending_rows,seen_ids=self.seen_triggers)
                     shadow_due = False
+                if not maker_busy:
+                    _certify_new_pending()
                 if now-last_status>=300:
                     metrics_fn = getattr(engine, 'account_refresh_metrics', None)
                     try:
