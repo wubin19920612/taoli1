@@ -103,7 +103,8 @@ def _commit_on_error(store, stops=None):
 def _external_liability_prior(store):
     """Warning history is optional; corrupt history must never stop risk checks."""
     try:
-        active=store.meta('external_liability_active',False)
+        meta = getattr(store, 'cached_meta', store.meta)
+        active = meta('external_liability_active', False)
         if type(active) is not bool:
             raise ValueError('invalid_external_liability_active')
         prior=store.meta('external_liability_status',[]) if active else []
@@ -132,6 +133,7 @@ class HardLimits:
         self.stops=stops if stops is not None else (None if alert else StopLocks(store))
         self.lock=store.lock
         self._last_equity_halt=None
+        self._program_scope_cache=None
         self._usdc_order_ms_cache=None
         self._exposure_order_cache=None
         self._active_fx_coins=None
@@ -158,8 +160,20 @@ class HardLimits:
     def program_scope(self):
         # Explicit legacy dedicated-account mode is stricter and only applicable
         # without an external registry. It cannot disable shared-account proof.
+        if self.scope == 'program':
+            return True
+        if hasattr(self.store, 'meta_if_changed'):
+            cached = self._program_scope_cache
+            known_rev = cached[1] if cached is not None and cached[0] is self.store else None
+            rev, rows, changed = self.store.meta_if_changed('external_contracts', known_rev, {})
+            if rev is not None and not changed:
+                return cached[2]
+            present = bool(rows)
+            if rev is not None:
+                self._program_scope_cache = (self.store, rev, present)
+            return present
         meta = getattr(self.store, 'cached_meta', self.store.meta)
-        return self.scope=='program' or bool(meta('external_contracts',{}))
+        return bool(meta('external_contracts',{}))
 
     def liabilities(self,snapshot):
         return (debt_attribution(self.store,snapshot,self.clock()) if self.program_scope

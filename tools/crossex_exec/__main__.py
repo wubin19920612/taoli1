@@ -1,11 +1,13 @@
 """python -m tools.crossex_exec run --env-file /private/path (shadow by default)."""
 import argparse
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import replace
 from contextlib import contextmanager, nullcontext
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -15,7 +17,8 @@ import time
 import uuid
 from .security import Credentials, REDACTOR, load_env
 from ._parse import method_unhooked
-from .storage import Store, _ORIG_STORE_INST_COOLDOWNS
+from .storage import Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META
+from .stops import StopLocks
 from .transport import Transport
 from .adapters import CrossEx, Bitget
 from .accounts import Accounts
@@ -26,7 +29,7 @@ from .baseline import (
     normalize_stored_instrument_cooldowns,
     supported_base,
 )
-from .engine import Engine
+from .engine import Engine, _shutdown_pool, _supported_options
 from .background import exception_details
 from .limits import DEFAULT_VAR, DEFAULT_ENV
 from .reporting import report
@@ -45,6 +48,113 @@ from .ws_residency import MAX_SLOTS, ResidencyPlanner, _leg_passes_volume, colle
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
 _UNSET = object()
+_MONOTONIC = time.monotonic
+
+
+def _apply_optw_env_overrides(config):
+    os.environ.update((key, value) for key, value in config.items()
+                      if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_BASELINE_')))
+
+
+def _apply_gil_switch_interval(raw):
+    """Return the applied CPython switch interval in seconds."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        ms = float(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if 0.5 <= ms <= 5.0:
+        seconds = ms / 1000
+        sys.setswitchinterval(seconds)
+        return seconds
+    return None
+
+
+class _ColdPrefetch:
+    """The coordinator owns both indexes. Workers warm the caches and notify."""
+    def __init__(self, engine, hub):
+        self.engine, self.hub = engine, hub
+        self.pool = ThreadPoolExecutor(2, thread_name_prefix='cold-prefetch')
+        self.jobs = {}
+        self.rows = {}
+        raw_mode = getattr(engine, 'phase3_mode', 0)
+        raw_gen = getattr(engine, 'cold_generation', 0)
+        self.runtime = (raw_mode if type(raw_mode) is int else 0, False)
+        self.generation = raw_gen if type(raw_gen) is int else 0
+
+    def invalidate(self, deadline=None):
+        self.generation += 1
+        result = True
+        if hasattr(self.engine, 'invalidate_cold_prefetch'):
+            invalidate = self.engine.invalidate_cold_prefetch
+            result = invalidate(**_supported_options(invalidate, deadline=deadline))
+            eng_gen = getattr(self.engine, 'cold_generation', None)
+            if type(eng_gen) is int:
+                self.generation = eng_gen
+        for _, future in self.jobs.values():
+            future.cancel()
+        self.jobs.clear()
+        self.rows.clear()
+        return result is not False
+
+    def set_runtime(self, mode, stopping):
+        if (mode, stopping) != self.runtime:
+            self.invalidate()
+            self.runtime = (mode, stopping)
+
+    def defer(self, row, mono):
+        identity = row.get('id') if isinstance(row, dict) else None
+        if not isinstance(identity, str) or self.runtime != (3, False):
+            return False
+        now = mono()
+        previous = self.rows.get(identity)
+        if previous is not None:
+            return self.waiting(previous, now)
+        try:
+            spec = self.engine.cold_shadow_prefetch_spec(row)
+            deadline = now + .75
+            if spec is None or mono() >= deadline or len(self.rows) >= 600:
+                return False
+            key, instruments = spec
+            self.jobs = {k: job for k, job in self.jobs.items() if not job[1].done()}
+            job = self.jobs.get(key)
+            if job is None:
+                if len(self.jobs) >= 8:
+                    return False
+                future = self.pool.submit(self.engine.prefetch_cold_instruments, instruments,
+                                          deadline=deadline, generation=self.generation, monotonic=mono)
+                job = self.jobs[key] = (deadline, future)
+                future.add_done_callback(lambda _: self.hub.notify('shadow'))
+            if mono() >= job[0]:
+                job[1].cancel()
+                return False
+            self.rows[identity] = job
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def waiting(previous, now):
+        deadline, future = previous
+        if now >= deadline:
+            future.cancel()
+            return False
+        return not future.done()
+
+    def merge_deferred(self, pending, polled, merged, now):
+        # The ordinary page cap may evict an unclaimed cold row. Retain rows
+        # already in service, including newer payloads for the same identity.
+        deferred = {r['id']: r for r in pending if isinstance(r, dict) and r.get('id') in self.rows}
+        deferred.update((r['id'], r) for r in polled if isinstance(r, dict) and r.get('id') in deferred)
+        ready, waiting = [], []
+        for identity, row in deferred.items():
+            target = waiting if self.waiting(self.rows[identity], now) else ready
+            target.append(row)
+        return ready + [r for r in merged if not isinstance(r, dict) or r.get('id') not in deferred] + waiting
+
+    def stop(self, deadline):
+        return self.invalidate(deadline=deadline) and _shutdown_pool(self.pool, deadline, cancel=True)
 
 
 def emit(kind,**fields):
@@ -242,10 +352,14 @@ def _trigger_exists(store, row_id):
     return exists, committed
 
 
-def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0, seen_ids=None):
+def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0, seen_ids=None,
+                     cold_prefetch=None):
     """单线程页内快扫：纯本地跳过在预算内连续推进，进入重度阶段立即让权回 tick。"""
+    if not pending_rows and hasattr(source, 'has_pending') and not source.has_pending():
+        return
     if not engine.can_open():
         return
+    mono = monotonic or getattr(time, 'monotonic', time.time)
     polled = source.poll()
     can_open_ok = False
     if polled and seen_ids is not None:
@@ -255,24 +369,36 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
         tail = [r for r in pending_rows if not (isinstance(r, dict) and r.get('id') in polled_ids)]
         merged = list(polled) + tail[:max(0, 600 - len(polled))]
         merged.sort(key=_trigger_priority, reverse=True)
+    else:
+        merged = pending_rows
+    if cold_prefetch is not None and cold_prefetch.rows:
+        merged = cold_prefetch.merge_deferred(pending_rows, polled or (), merged, mono())
+    if merged is not pending_rows:
         pending_rows.clear()
         pending_rows.extend(merged)
     if not pending_rows:
         return
-    mono = monotonic or getattr(time, 'monotonic', time.time)
     batch_started = mono()
     checked = False
-    while pending_rows:
+    for _ in range(len(pending_rows)):
         if checked and mono() - batch_started >= budget_seconds:
             break
         row = pending_rows.popleft()
         checked = True
         row_id = row.get('id') if isinstance(row, dict) else None
         if seen_ids is not None and seen_ids.contains(row_id):
+            if cold_prefetch is not None:
+                cold_prefetch.rows.pop(row_id, None)
             continue
         if row_id is not None:
-            exists, committed = _trigger_exists(store, row_id)
+            try:
+                exists, committed = _trigger_exists(store, row_id)
+            except Exception:
+                pending_rows.appendleft(row)
+                raise
             if exists:
+                if cold_prefetch is not None:
+                    cold_prefetch.rows.pop(row_id, None)
                 if seen_ids is not None and committed:
                     seen_ids.add(row_id)
                 continue
@@ -285,6 +411,10 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
             if not can_open_ok:
                 pending_rows.appendleft(row)
                 break
+        if (cold_prefetch is not None and engine.phase3_mode == 3
+                and cold_prefetch.defer(row, mono)):
+            pending_rows.append(row)
+            continue
         try:
             engine.ingest(row)
         except Exception:
@@ -294,7 +424,11 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
                 claimed = False
             if not claimed:
                 pending_rows.appendleft(row)
+            elif cold_prefetch is not None:
+                cold_prefetch.rows.pop(row_id, None)
             raise
+        if cold_prefetch is not None:
+            cold_prefetch.rows.pop(row_id, None)
         can_open_ok = False
         if bool(getattr(engine, 'last_ingest_yielded', True)) or mono() - batch_started >= budget_seconds:
             break
@@ -333,6 +467,10 @@ class ShadowPoller:
             except Exception:
                 delay = 1.25
             self.done.wait(delay)
+
+    def has_pending(self):
+        with self.lock:
+            return bool(self.rows)
 
     def poll(self):
         with self.lock:
@@ -385,6 +523,27 @@ class Phase3Coordinator:
         self._inst_cooldown_degraded = False
         self._last_plan_vals = None
         self._settings_read_failed = False
+        def option(name, default):
+            return config.get(name, os.environ.get(name, default))
+
+        self._refresh_fast = option('CROSSEX_OPTW_REFRESH_FAST', '1') != '0'
+        self._projection = None
+        self._projection_wall = None
+        self._catalog_stamp = None
+        try:
+            self._burst_max = max(1, int(option('CROSSEX_OPTW_WS_BURST_MAX', '4')))
+            self._burst_seconds = float(option('CROSSEX_OPTW_WS_BURST_MS', '4')) / 1000
+            if not math.isfinite(self._burst_seconds):
+                self._burst_seconds = 0
+        except (TypeError, ValueError, OverflowError):
+            self._burst_max, self._burst_seconds = 1, 0
+        self._cold_prefetch = None
+        if (option('CROSSEX_OPTW_COLD_PREFETCH', '1') != '0'
+                and callable(getattr(engine, 'cold_shadow_prefetch_spec', None))
+                and callable(getattr(engine, 'prefetch_cold_instruments', None))):
+            self._cold_prefetch = _ColdPrefetch(engine, self.hub)
+        self._timings = {name: deque(maxlen=256) for name in
+                         ('pre_dispatch_ms', 'refresh_ms', 'tick_ms', 'shadow_ms', 'dispatch_burst')}
 
     def _has_active_maker(self):
         active_maker_fn = getattr(self.engine, 'active_maker_pair', None)
@@ -393,6 +552,7 @@ class Phase3Coordinator:
         try:
             return active_maker_fn() is not None
         except Exception:
+            self._projection_read_failed = True
             return True
 
     def _read_instrument_cooldowns(self, wall_now, *, allow_replay=True, max_attempts=1):
@@ -467,6 +627,8 @@ class Phase3Coordinator:
             return {}
         if pinned is None:
             pinned_map, complete = self._pinned_instruments()
+            if not complete:
+                self._projection_read_failed = True
         else:
             pinned_map = pinned
         pinned_lighter_raws = {
@@ -583,7 +745,10 @@ class Phase3Coordinator:
             self._settings_read_failed = False
             return None
         try:
-            vals = settings.read().get('values')
+            config = settings.read()
+            vals = config.get('values')
+            if config.get('fallback') is True:
+                self._projection_read_failed = True
             if isinstance(vals, dict):
                 self._last_plan_vals = dict(vals)
                 self._settings_read_failed = False
@@ -646,14 +811,31 @@ class Phase3Coordinator:
         if lighter_data:
             allowed_exchanges.add('lighter')
         universe_sig = (engine.universe, getattr(engine.universe, 'eligibility_details', None))
-        catalog_sig = tuple(
-            (k, inst.market, inst.spec, inst.symbol, inst.tick, inst.category, type(inst.category),
-             inst.canonical_base, inst.quantity_multiplier, inst.mapping_id, inst.rule_type,
-             inst.default_leverage, inst.sz_decimals, inst.price_grid_kind)
-            for k, inst in catalog.items()
-        )
         cached = self._select_cache
-        if (cached is not None and cached[0] == catalog_sig and cached[1] == raw_mappings
+        # MarketData.publish_mapping replaces the dict under lock. Other providers
+        # (including mutable test catalogs) retain the structural comparison.
+        stamp = None
+        if (self._refresh_fast and type(engine.market) is MarketData and type(catalog) is dict
+                and type(self.store) is Store):
+            try:
+                with self.store.lock:
+                    if not self.store.db.in_transaction:
+                        rev = self.store.db.execute("SELECT rev FROM meta_revision WHERE key='mapping'").fetchone()
+                        stamp = rev[0] if rev else None
+            except Exception:
+                pass
+        previous = self._catalog_stamp
+        if (stamp is not None and cached is not None and previous is not None
+                and previous[0] is catalog and previous[1:] == (len(catalog), stamp)):
+            catalog_sig = cached[0]
+        else:
+            catalog_sig = tuple(
+                (k, inst.market, inst.spec, inst.symbol, inst.tick, inst.category, type(inst.category),
+                 inst.canonical_base, inst.quantity_multiplier, inst.mapping_id, inst.rule_type,
+                 inst.default_leverage, inst.sz_decimals, inst.price_grid_kind)
+                for k, inst in catalog.items()
+            )
+        if (cached is not None and (cached[0] is catalog_sig or cached[0] == catalog_sig) and cached[1] == raw_mappings
                 and cached[2] == decisions and cached[3] == bases_key and cached[4] == universe_sig
                 and cached[5] == dex_flags):
             eligible_groups, eligible_keys, self.eligible_count = cached[6], cached[7], cached[8]
@@ -693,6 +875,7 @@ class Phase3Coordinator:
             self.eligible_count = len(eligible_keys)
             self._select_cache = (catalog_sig, copy.deepcopy(raw_mappings), copy.deepcopy(decisions),
                                   bases_key, universe_sig, dex_flags, eligible_groups, eligible_keys, self.eligible_count)
+        self._catalog_stamp = (catalog, len(catalog), stamp) if stamp is not None else None
         lookup = getattr(self.store, 'market_tickers', None)
         quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
         pinned, complete = self._pinned_instruments()
@@ -815,6 +998,7 @@ class Phase3Coordinator:
                     while len(merged_bs) > lru_cap:
                         merged_bs.popitem(last=False)
                     self._last_baseline_states = merged_bs
+                    self.engine._cold_baseline_states = merged_bs
                 baseline_states = merged_bs
             except Exception:
                 baseline_states = merged_bs
@@ -862,6 +1046,58 @@ class Phase3Coordinator:
         self._last_plan = plan
         return plan.markets, plan.classes
 
+    def _refresh_projection(self, mode):
+        store, engine = self.store, self.engine
+        if not self._refresh_fast or type(store) is not Store:
+            return None
+        try:
+            market = engine.market
+            if (hasattr(market, 'lighter_routing') and
+                    (type(market) is not MarketData or 'lighter_routing' in vars(market))):
+                return None
+            route = getattr(market, 'lighter_market_ids', None)
+            # Keep the previous dict alive to exclude identity reuse between calls.
+            self._projection_route = route
+            if (not method_unhooked(store, 'instrument_cooldowns', _ORIG_STORE_INST_COOLDOWNS)
+                    or 'orders_pairs_version' in vars(store) or not method_unhooked(store, 'meta', _ORIG_STORE_META)):
+                return None
+            with store.lock:
+                if store.db.in_transaction:
+                    return None
+                stops = getattr(engine, 'stops', None)
+                if type(stops) is StopLocks:
+                    if stops.dirty or stops._pending_adds or stops._uncommitted_adds or stops._reasons:
+                        return None
+                elif stops:
+                    return None
+                # One SQLite snapshot for every remaining dependency. phase3_runtime
+                # was already validated by refresh(); never probe it again here.
+                values = store.db.execute(
+                    "SELECT (SELECT value FROM meta WHERE key='state'),"
+                    " (SELECT value FROM meta WHERE key='stop_locks'),"
+                    " coalesce((SELECT rev FROM meta_revision WHERE key='instrument_cooldowns'),0),"
+                    " coalesce((SELECT rev FROM table_revision WHERE name='orders'),0),"
+                    " coalesce((SELECT rev FROM table_revision WHERE name='orders_harmless'),0),"
+                    " coalesce((SELECT rev FROM table_revision WHERE name='pairs'),0),"
+                    " (SELECT rev FROM meta_revision WHERE key='runtime_config'),"
+                    " (SELECT rev FROM meta_revision WHERE key='pinned_lighter_routing'),"
+                    " (SELECT rev FROM meta_revision WHERE key='mapping')"
+                ).fetchone()
+                state, stop_locks, cooldown_rev, orders, harmless = values[:5]
+                if (state is not None and json.loads(state) in ('STOP', 'HALTING', 'HALTED')
+                        or stop_locks is not None and json.loads(stop_locks) != {}):
+                    return None
+                now = getattr(engine, 'clock', time.time)()
+                previous, self._projection_wall = self._projection_wall, now
+                active = store._inst_cd_active_cache
+                if (active is None or active[0] != (cooldown_rev, orders - harmless)
+                        or not active[1] <= now < active[2] or previous is not None and now < previous):
+                    return None
+                return mode, tuple(values), active[4], id(route)
+        except Exception:
+            pass
+        return None
+
     def refresh(self):
         row = phase3_runtime(self.store, self.config.get('CROSSEX_PHASE3_MODE'))
         invalid = row.get('source') == 'invalid'
@@ -871,10 +1107,32 @@ class Phase3Coordinator:
         self.invalid = invalid
         mode = row['mode']
         now = getattr(time, 'monotonic', time.time)()
-        has_pending = bool(self.ws and getattr(self.ws, 'occupancy', lambda: {})().get('pending_adds'))
-        ws_topo_ver = self.ws.topology_version() if (self.ws and hasattr(self.ws, 'topology_version')) else -1
+        snapshot_ok = False
+        if self.ws is not None and hasattr(self.ws, 'status_snapshot'):
+            try:
+                ws_topo_ver, has_pending = self.ws.status_snapshot()
+                snapshot_ok = True
+            except Exception:
+                ws_topo_ver, has_pending = -1, True
+        else:
+            has_pending = bool(self.ws and getattr(self.ws, 'occupancy', lambda: {})().get('pending_adds'))
+            ws_topo_ver = self.ws.topology_version() if (self.ws and hasattr(self.ws, 'topology_version')) else -1
         topo_changed = bool(self.ws and ws_topo_ver != self._synced_ws_topology_ver)
         disable_needed = not mode and (self.ws is not None or bool(self.markets) or row['version'] != self.version or recovered)
+        mode_changed = mode != getattr(self.engine, 'phase3_mode', mode)
+        stop_file = getattr(self.engine, 'stop_file', None)
+        stopping = (getattr(self.engine, 'shutdown_requested', False) or getattr(self.engine, 'risk', None) == 'STOP'
+                    or stop_file is not None and stop_file.exists())
+        if self._cold_prefetch is not None:
+            self._cold_prefetch.set_runtime(mode, bool(stopping))
+        steady = (not stopping and snapshot_ok and mode > 0 and not mode_changed and not invalid and not recovered
+                  and row['version'] == self.version and now < self.next_catalog and not topo_changed
+                  and not (has_pending and now >= self._next_pending_drain) and not self._resting_register_retry)
+        projection = self._refresh_projection(mode) if steady else None
+        if projection is not None and projection == self._projection:
+            return
+        self._projection = None
+        self._projection_read_failed = False
         round_vals = self._read_plan_settings()
         plan_flags = self._plan_flags(round_vals)
         plan_flags_changed = getattr(self, '_last_plan_flags', None) is not None and plan_flags != self._last_plan_flags
@@ -895,6 +1153,8 @@ class Phase3Coordinator:
                     active_inst_cd = self.store.active_instrument_cooldown_keys(
                         wall_now, allow_replay=True, max_attempts=1,
                     )
+                    if active_inst_cd is None:
+                        self._projection_read_failed = True
                     if (self._last_instrument_cooldown_active is not _UNSET
                             and active_inst_cd != self._last_instrument_cooldown_active):
                         inst_cd_changed = True
@@ -903,12 +1163,12 @@ class Phase3Coordinator:
                 if (self._last_instrument_cooldown_active is not _UNSET
                         and active_inst_cd != self._last_instrument_cooldown_active):
                     inst_cd_changed = True
-        plan_due = (recovered or row['version'] != self.version or disable_needed or plan_flags_changed
+        plan_due = (recovered or mode_changed or row['version'] != self.version or disable_needed or plan_flags_changed
                     or inst_cd_changed or (mode > 0 and (now >= self.next_catalog or self.ws is None)))
         if not plan_due:
             # 1) 若 WS 线程刚因退订 ACK 自动接纳了新腿（拓扑版本推进）或仍有待排空队列，立即同步引擎与预热器而不重跑 planner。
             if mode and self.ws is not None:
-                if has_pending and now >= self._next_pending_drain:
+                if has_pending and now >= self._next_pending_drain and hasattr(self.ws, 'reconcile'):
                     self.ws.reconcile(
                         self._last_target_markets,
                         capacity=MAX_SLOTS,
@@ -932,6 +1192,10 @@ class Phase3Coordinator:
                     self._synced_ws_topology_ver = synced_ver
                 if mode >= 2 and self._resting_register_retry:
                     self._register_resting_maker()
+                if (not self._settings_read_failed and not self._projection_read_failed
+                        and not self._inst_cooldown_degraded and not self._last_freeze_evictions
+                        and not getattr(self, '_pinned_lighter_routing_dirty', False)):
+                    self._projection = projection
             return
         self._last_plan = None
         self._last_maker_pair = None
@@ -968,6 +1232,7 @@ class Phase3Coordinator:
             self._synced_ws_topology_ver = -1
             self._resting_register_retry = False
             self._last_baseline_states = None
+            self.engine._cold_baseline_states = {}
             self._last_cooldowns = None
             self._last_instrument_cooldowns = None
             self._last_instrument_cooldown_active = _UNSET
@@ -999,7 +1264,7 @@ class Phase3Coordinator:
             self.ws.start()
             self.warmer.start()
             self.engine.ws_session = uuid.uuid4().hex
-        elif mode and self.ws is not None and (changed or has_pending or freeze_evictions or topo_changed):
+        elif mode and hasattr(self.ws, 'reconcile') and (changed or has_pending or freeze_evictions or topo_changed):
             # 普通新增始终严守 MAX_SLOTS；排空期 occupied >= MAX_SLOTS 时仅按优先级等空槽，
             # 真实 Pinned 溢出（有效目标中的 Pinned > MAX_SLOTS）时允许安全腿超额接纳。
             self.ws.reconcile(markets, capacity=MAX_SLOTS, allowed_edges=allowed_edges,
@@ -1070,9 +1335,29 @@ class Phase3Coordinator:
         last_status=0
         pending_rows=deque()
         mono = getattr(time, 'monotonic', time.time)
+        burst_clock = getattr(time, 'perf_counter', mono)
         seq = next_tick = 0
         more = shadow_due = account_refresh_due = maker_step_due = False
+        shadow_before_burst = False
         last_pending_reconcile_ver = None
+
+        def service_shadow():
+            started = mono()
+            options = {'budget_seconds': .001} if self.ws else {}
+            if consume_triggers is _ORIG_CONSUME_TRIGGERS:
+                options.update(seen_ids=self.seen_triggers, cold_prefetch=self._cold_prefetch)
+            consume_triggers(engine, store, poller, pending_rows, **options)
+            self._timings['shadow_ms'].append((mono() - started) * 1000)
+
+        def safety_pending():
+            if self.urgent() or stopped() or meta('state') == 'HALTED':
+                return True
+            if self.hub.wake_seq != seq:
+                _, kinds = self.hub.wait_next(seq, 0)
+                if kinds.intersection(('account_refresh', 'maker_step', 'phase3_runtime')):
+                    return True
+            return False
+
         def _certify_new_pending():
             nonlocal last_pending_reconcile_ver
             ext = meta('external_income')
@@ -1083,15 +1368,25 @@ class Phase3Coordinator:
                 return
             last_pending_reconcile_ver = ver
             engine.reconcile_if_refresh_pending()
-        while not stopped() and meta('state')!='HALTED':
+            return True
+        while True:
+            loop_started = mono()
+            if stopped() or meta('state') == 'HALTED':
+                if self._cold_prefetch is not None:
+                    self._cold_prefetch.set_runtime(engine.phase3_mode, True)
+                break
             try:
                 self.urgent()
                 tick_due = mono() >= next_tick
                 if tick_due or not more or self.ws is None:
+                    started = mono()
                     self.refresh()
+                    self._timings['refresh_ms'].append((mono() - started) * 1000)
                 shadow_due |= tick_due
                 if tick_due:
+                    started = mono()
                     engine.tick()
+                    self._timings['tick_ms'].append((mono() - started) * 1000)
                     self.urgent()
                     next_tick = mono() + .1
                 maker_due = tick_due or maker_step_due
@@ -1118,18 +1413,49 @@ class Phase3Coordinator:
                 watched=tick_due and not maker_busy and engine.step_watch()
                 if not maker_busy:
                     _certify_new_pending()
-                more = self.dispatch()
-                if (not more or shadow_due) and not maker_busy and not watched and self.ws:
-                    if consume_triggers is _ORIG_CONSUME_TRIGGERS:
-                        consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001,seen_ids=self.seen_triggers)
-                    else:
-                        consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001)
-                    shadow_due = False
-                elif not maker_busy and not watched and not self.ws:
-                    if consume_triggers is _ORIG_CONSUME_TRIGGERS:
-                        consume_triggers(engine,store,poller,pending_rows,seen_ids=self.seen_triggers)
-                    else:
-                        consume_triggers(engine,store,poller,pending_rows)
+                serviced = False
+                if (shadow_before_burst and not maker_busy and not watched and not safety_pending()):
+                    service_shadow()
+                    serviced = True
+                    shadow_before_burst = shadow_due = False
+                started = mono()
+                burst_started = burst_clock()
+                count = 0
+                preempted = serviced and safety_pending()
+                while not preempted:
+                    if serviced and mono() >= next_tick:
+                        more = True
+                        break
+                    more = self.dispatch()
+                    if not more:
+                        break
+                    count += 1
+                    if count == 1:
+                        self._timings['pre_dispatch_ms'].append((started - loop_started) * 1000)
+                    if safety_pending():
+                        preempted = True
+                        break
+                    if mono() >= next_tick:
+                        shadow_before_burst = True
+                        break
+                    if maker_busy or count >= self._burst_max or burst_clock() - burst_started >= self._burst_seconds:
+                        break
+                    if _certify_new_pending():
+                        preempted = True
+                        break
+                    if mono() >= next_tick:
+                        shadow_before_burst = True
+                        break
+                    if burst_clock() - burst_started >= self._burst_seconds:
+                        break
+                if preempted and more:
+                    shadow_before_burst = True
+                if count:
+                    self._timings['dispatch_burst'].append(count)
+                if (not serviced and not preempted and not shadow_before_burst and not maker_busy and not watched
+                        and (not more or shadow_due or not self.ws)
+                        and not _certify_new_pending() and (not self.ws or not safety_pending())):
+                    service_shadow()
                     shadow_due = False
                 if not maker_busy:
                     _certify_new_pending()
@@ -1159,14 +1485,37 @@ class Phase3Coordinator:
                     account_refresh_due = True
                 if 'maker_step' in wake_kinds:
                     maker_step_due = True
+                if 'phase3_runtime' in wake_kinds:
+                    more = False
+                if 'shadow' in wake_kinds:
+                    shadow_due = True
 
     def metrics(self):
+        timing = {}
+        for name, samples in self._timings.items():
+            values = sorted(samples)
+            timing[name] = dict(count=len(values),
+                                p50=values[(len(values)-1)//2] if values else 0,
+                                p95=values[(95*len(values)-1)//100] if values else 0,
+                                max=values[-1] if values else 0)
+        result = dict(loop_timing=timing)
+        worker = getattr(self.engine, '_baseline_worker', None)
+        if worker is not None and callable(getattr(worker, 'stats', None)):
+            wstats = worker.stats()
+            if isinstance(wstats, dict):
+                result['baseline_worker'] = wstats
+        if callable(getattr(self.engine, 'ws_diag_metrics', None)):
+            wdiag = self.engine.ws_diag_metrics()
+            if isinstance(wdiag, dict):
+                result['ws_diag'] = wdiag
+        if callable(getattr(self.store, 'lock_metrics', None)):
+            result['store_lock'] = self.store.lock_metrics()
         if not self.ws:
-            return {}
+            return result
         now = time.time()
         checker = getattr(self.ws, 'check_books', self.ws.read_books)
         valid = sum(checker([inst], now)[0] is not None for inst in self.markets.values())
-        result = dict(mode=self.engine.phase3_mode, eligible=self.eligible_count, subscribed=len(self.markets),
+        result.update(mode=self.engine.phase3_mode, eligible=self.eligible_count, subscribed=len(self.markets),
                       valid_books=valid, candidates=dict(self.engine.ws_counts),
                       reconciles=self._reconcile_count, retires=self._retire_count)
         if hasattr(self.ws, 'occupancy'):
@@ -1201,13 +1550,16 @@ class Phase3Coordinator:
         self.engine.ws_markets = self.markets = {}
         self.engine._ws_recent = {}
 
-    def stop(self):
+    def stop(self, *, worker_timeout=1.):
+        deadline = _MONOTONIC() + max(0., float(worker_timeout))
+        cold_stopped = self._cold_prefetch is None or self._cold_prefetch.stop(deadline)
         if getattr(self.engine, 'on_account_publish', None) is self._on_account_publish:
             self.engine.on_account_publish = None
         self._retire()
         for worker in self.retired:
-            worker.join()
-        self.retired.clear()
+            worker.join(max(0., deadline - _MONOTONIC()))
+        self.retired = [worker for worker in self.retired if worker.is_alive()]
+        return cold_stopped and not self.retired
 
 
 def main(argv=None):
@@ -1247,6 +1599,7 @@ def main(argv=None):
         return 0
     # A local development machine cannot satisfy POSIX ownership/mode guarantees.
     config=load_env(args.env_file)
+    _apply_optw_env_overrides(config)
     if args.command in ('release-halt','rebaseline','external-register','external-unregister'):
         try:
             return run_maintenance(config,args)
@@ -1260,6 +1613,7 @@ def main(argv=None):
             return 1
     if config.get('CROSSEX_LIVE_ENABLED','0') not in ('0','1'):
         raise ValueError('invalid_live_switch')
+    _apply_gil_switch_interval(config.get('CROSSEX_GIL_SWITCH_MS', os.environ.get('CROSSEX_GIL_SWITCH_MS')))
     live=config.get('CROSSEX_LIVE_ENABLED','0')=='1'
     risk_confirmed=config.get('BITGET_RISK_RATE_CONFIRMED','0')=='1'
     if live and not risk_confirmed:

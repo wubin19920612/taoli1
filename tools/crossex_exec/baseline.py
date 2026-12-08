@@ -7,9 +7,10 @@ from itertools import combinations, islice
 from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
 import ctypes
-from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
+from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow, localcontext
 import inspect
 import math
+import os
 import re
 from statistics import median
 import threading
@@ -17,7 +18,7 @@ import time
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
-from ._parse import strict_nonneg_float as _finite_nonneg_float
+from ._parse import method_unhooked, strict_nonneg_float as _finite_nonneg_float
 from .baseline_cache import (WindowCache, LazySortedValues, advance_window,
                              arithmetic_context)
 
@@ -686,10 +687,38 @@ def median_deviation(values, ordered, center):
     return median((first, second))
 
 
+def _recheck_due(checked, now):
+    return checked is None or now < checked or now - checked >= RECHECK_SECONDS
+
+
+def _round_ready(stats, now):
+    latest = stats['latest_at']
+    return bool(stats['count'] >= 300 and latest-stats['first_at'] >= 10800
+                and 0 <= now-latest <= FRESH_SECONDS)
+
+
+def _round_latch(stats, previous, now, ready):
+    checked = previous.get('checked_at')
+    if ready and _recheck_due(checked, now):
+        blocked = abs(dec(stats['baseline_bps'])) >= 80 or dec(stats['mad_bps']) >= 40
+        return blocked, now
+    return previous.get('blocked', False), checked
+
+
+def _round_number(value):
+    if value is None:
+        return None
+    if type(value) is float and math.isfinite(value):
+        return value
+    if type(value) is int and -1e300 < value < 1e300:
+        return float(value)
+    return float(dec(value))
+
+
 class Baseline:
-    def __init__(self, store, clock=time.time):
+    def __init__(self, store, clock=time.time, *, cache_budget=None):
         self.store, self.clock = store, clock
-        self._cache = WindowCache()
+        self._cache = WindowCache(budget=cache_budget)
         self._zero_verified = set()
         # Only sampling rounds serialize here. Admission/status/account reads
         # never wait for this lock, nor does Engine.close().
@@ -801,7 +830,16 @@ class Baseline:
         _trim_heap()
 
     def _record_states(self, bases, now, active, reader, quotes_valid=None):
-        keys = (pair_key(base,a,b) for base in bases for a,b in combinations(sorted(BATCH_URLS), 2))
+        ex_suffixes = tuple(f'|{a}|{b}' for a, b in combinations(sorted(BATCH_URLS), 2))
+
+        def round_keys():
+            for base in bases:
+                if not supported_base(base):
+                    raise ValueError('baseline_identity_invalid')
+                for suffix in ex_suffixes:
+                    yield f'{base}{suffix}'
+
+        keys = round_keys()
         revoked = False
         while True:
             if quotes_valid is not None and not revoked and not quotes_valid():
@@ -811,6 +849,7 @@ class Baseline:
             if not batch:
                 return
             computed = []
+            ctx = arithmetic_context()
             # Bound the WAL snapshot lifetime to one batch, with only one pair
             # decoded at a time. The reader never owns the account Store lock.
             with reader.snapshot() if reader else nullcontext():
@@ -820,7 +859,7 @@ class Baseline:
                             batch, now - WINDOW_SECONDS, now, entries, active=active,
                             zero_verified=self._zero_verified):
                         result = self._calculate(
-                            key, now, active=active, reader=reader,
+                            key, now, active=active, reader=reader, context=ctx,
                             prefetched=(entries[key], revision, incremental, added),
                             allow_cache_write=True)
                         if result is None:
@@ -830,45 +869,141 @@ class Baseline:
                         return
                 else:
                     for key in batch:
-                        result = self._calculate(key, now, active=active, reader=reader, allow_cache_write=True)
+                        result = self._calculate(key, now, active=active, reader=reader,
+                                                 allow_cache_write=True, context=ctx)
                         if result is None:
                             return
                         computed.append((key, *result))
-            retry = []
-            with active_transaction(self.store, active) as accepted:
-                if not accepted:
-                    return
-                rev_keys = [key for key, _, rev, _ in computed if rev is not None]
-                revisions = (self.store.baseline_revisions(rev_keys)
-                             if rev_keys and hasattr(self.store, 'baseline_revisions') else None)
-                previous_map = (self.store.baseline_states([key for key, _, _, _ in computed])
-                                if hasattr(self.store, 'baseline_states') else None)
-                to_save = []
-                truncated = self._is_window_truncated(now - WINDOW_SECONDS)
-                for key, stats, revision, _ in computed:
-                    current_rev = (revisions[key] if revisions is not None
-                                   else self.store.baseline_revision(key)) if revision is not None else None
-                    if revision is not None and current_rev != revision:
-                        retry.append(key)
-                        continue
-                    previous = previous_map.get(key, {}) if previous_map is not None else self.store.baseline_state(key)
-                    # An on-demand check may have already published a newer
-                    # window. Do not roll its latch back with this slow round.
-                    if previous.get('at', now) > now and self.clock() >= previous['at']:
-                        continue
-                    to_save.append(self._state(key, stats, previous, now, truncated=truncated))
-                if to_save:
-                    if hasattr(self.store, 'save_baseline_states'):
-                        self.store.save_baseline_states(to_save)
-                    else:
-                        for state in to_save:
-                            self.store.save_baseline_state(state)
+            computed = self._publishable_round_states(computed, reader)
+            retry = self._save_round_states(computed, now, active, keys_validated=True)
+            if retry is None:
+                return
             for key in retry:
                 base, a, b = key.split('|')
                 self.status(base, a, b, now, active=active, preserve_newer=True)
 
+    def _publishable_round_states(self, computed, reader):
+        source = reader or self.store
+        return [row for row in computed if not self._unverified_window(source, row[2])]
+
+    @staticmethod
+    def _unverified_window(source, revision):
+        if revision is not None or not hasattr(source, 'baseline_window'):
+            return False
+        # A native writer may publish its own state within its transaction.
+        # A mismatching sample hook must never persist its admission latch.
+        from .storage import _ORIG_STORE_BASELINE_SAMPLES
+        return (getattr(source, '_baseline_snapshot', False)
+                or not getattr(getattr(source, 'db', None), 'in_transaction', False)
+                or not method_unhooked(source, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES))
+
+    def _prepare_round_rows(self, computed, now, *, keys_validated=False):
+        # PublicStore imports the baseline identity validators at module load.
+        from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES
+        from .storage import Store, _ORIG_STORE_SAVE_BASELINE_STATES
+        writer = (_ORIG_STORE_SAVE_BASELINE_STATES if isinstance(self.store, Store)
+                  else _ORIGINAL_SAVE_BASELINE_STATES)
+        if (os.environ.get('CROSSEX_OPTW_BASELINE_LOCK_TRIM', '1') == '0'
+                or PublicStore.save_baseline_states is not _ORIGINAL_SAVE_BASELINE_STATES
+                or not method_unhooked(self.store, 'save_baseline_states', writer)
+                or not method_unhooked(self.store, '_baseline_state_row', _ORIGINAL_BASELINE_STATE_ROW)
+                or not method_unhooked(self, '_state', _ORIGINAL_STATE)):
+            return None
+        rows = {}
+        # A stale revision can discard even malformed input. Keep speculative
+        # validation flags local and leave the two latch columns for the writer.
+        with localcontext() as context:
+            context.clear_flags()
+            try:
+                now_f = _round_number(now)
+                if not math.isfinite(now_f):
+                    return None
+            except (TypeError, ValueError, ArithmeticError):
+                return None
+            for key, stats, _, _ in computed:
+                try:
+                    if not keys_validated:
+                        validate_baseline_key(key)
+                    count = stats['count']
+                    center, mad = stats['baseline_bps'], stats['mad_bps']
+                    first, latest = stats['first_at'], stats['latest_at']
+                    if (type(count) is int and count == 0 and center is None and mad is None
+                            and first is None and latest is None):
+                        rows[key] = (key, None, None, 0.0, None, None, 0, 0, None, now_f)
+                    else:
+                        ready = _round_ready(stats, now)
+                        rows[key] = (key, str(dec(center)) if center is not None else None,
+                                     str(dec(mad)) if mad is not None else None, _round_number(count),
+                                     _round_number(first), _round_number(latest), int(ready), 0, None, now_f)
+                except (ValueError, TypeError, KeyError, ArithmeticError):
+                    continue
+            if any(context.flags.values()):
+                # Replay signal-producing validation only for rows the writer accepts.
+                return None
+        return rows
+
+    @staticmethod
+    def _round_row(row, stats, previous, now, truncated):
+        if row is None:
+            return None
+        checked = previous.get('checked_at')
+        blocked = previous.get('blocked', False)
+        if (type(blocked) is not bool
+                or (checked is not None and not (type(checked) is float and math.isfinite(checked)))):
+            return None  # Use the ordinary state encoder for noncanonical old fields.
+        ready = row[6] and not truncated
+        if not ready and not blocked and checked is None:
+            return row if not row[6] else (*row[:6], 0, 0, None, row[-1])
+        blocked, checked = _round_latch(stats, previous, now, ready)
+        return (*row[:6], int(ready), int(blocked), float(checked) if checked is not None else None, row[-1])
+
+    def _save_round_states(self, computed, now, active, *, keys_validated=False):
+        if keys_validated and method_unhooked(self, '_prepare_round_rows', _ORIGINAL_PREPARE_ROUND_ROWS):
+            prepared = self._prepare_round_rows(computed, now, keys_validated=True)
+        else:
+            prepared = self._prepare_round_rows(computed, now)
+        retry = []
+        with active_transaction(self.store, active) as accepted:
+            if not accepted:
+                return
+            rev_keys = [key for key, _, rev, _ in computed if rev is not None]
+            revisions = (self.store.baseline_revisions(rev_keys)
+                         if rev_keys and hasattr(self.store, 'baseline_revisions') else None)
+            previous_map = (self.store.baseline_states([key for key, _, _, _ in computed])
+                            if hasattr(self.store, 'baseline_states') else None)
+            to_save = []
+            truncated = self._is_window_truncated(now - WINDOW_SECONDS)
+            for key, stats, revision, _ in computed:
+                current_rev = (revisions[key] if revisions is not None
+                               else self.store.baseline_revision(key)) if revision is not None else None
+                if revision is not None and current_rev != revision:
+                    retry.append(key)
+                    continue
+                previous = previous_map.get(key, {}) if previous_map is not None else self.store.baseline_state(key)
+                # An on-demand check may have already published a newer
+                # window. Do not roll its latch back with this slow round.
+                if previous.get('at', now) > now and self.clock() >= previous['at']:
+                    continue
+                if prepared is None:
+                    to_save.append(self._state(key, stats, previous, now, truncated=truncated))
+                else:
+                    row = self._round_row(prepared.get(key), stats, previous, now, truncated)
+                    if row is None:
+                        state = self._state(key, stats, previous, now, truncated=truncated)
+                        row = self.store._baseline_state_row(state)
+                    to_save.append(row)
+            if to_save:
+                if prepared is not None:
+                    self.store.save_baseline_states(to_save, _encoded=True)
+                elif hasattr(self.store, 'save_baseline_states'):
+                    self.store.save_baseline_states(to_save)
+                else:
+                    for state in to_save:
+                        self.store.save_baseline_state(state)
+        return retry
+
     def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False,
-                   prefetched=None, allow_cache_write=False):
+                   prefetched=None, allow_cache_write=False, context=None):
         since = now-WINDOW_SECONDS
         if prefetched is not None:
             entry, revision, incremental, added = prefetched
@@ -885,10 +1020,12 @@ class Baseline:
                     added = source.baseline_samples(key, since, now)
         source = reader or self.store
         in_txn = bool(getattr(getattr(source, 'db', None), 'in_transaction', False)) and not getattr(source, '_baseline_snapshot', False)
-        context = arithmetic_context()
+        if context is None:
+            context = arithmetic_context()
         round_at = None if allow_cache_write else self._inflight_round_at()
-        defer_cache = in_txn or (round_at is not None and now >= round_at)
-        unchanged = (incremental and not added and entry.revision == revision and entry.context == context
+        cacheable = revision is not None and not in_txn and (round_at is None or now < round_at)
+        unchanged = (revision is not None and incremental and not added
+                     and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since)
                      and (entry.stats['latest_at'] is None or entry.stats['latest_at'] <= now))
         values = None
@@ -896,7 +1033,7 @@ class Baseline:
         if unchanged:
             stats = dict(entry.stats)
             payload = entry.payload
-            if not defer_cache and revision is not None and entry.until < now:
+            if cacheable and entry.until < now:
                 self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes)
         elif incremental:
             advanced = advance_window(entry, since, now, added)
@@ -914,7 +1051,7 @@ class Baseline:
                              first_at=stamps[0] if n else None, latest_at=stamps[-1] if n else None)
                 payload = (self._cache.put_indexed(key, since, now, revision, stamps, vb, off, ord_,
                                                    base_off, base_seq, stats, evict=evict)
-                           if not defer_cache and revision is not None else None)
+                           if cacheable else None)
             else:
                 old_stamps, old_values = entry.columns()
                 lo = bisect_left(old_stamps, since)
@@ -934,7 +1071,7 @@ class Baseline:
                              first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
                 payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats,
                                                    evict=evict, values_dec=values)
-                           if not defer_cache and revision is not None else None)
+                           if cacheable else None)
         else:
             rows = added
             values = [dec(value) for _, value in rows]
@@ -947,7 +1084,7 @@ class Baseline:
             payload = (self._cache.put_columns(key, since, now, revision,
                                                [r[0] for r in rows], [r[1] for r in rows], stats,
                                                evict=evict, values_dec=values)
-                       if not defer_cache and revision is not None else None)
+                       if cacheable else None)
         reversed_stats = None
         if reverse and stats['count']:
             if unchanged and entry.reversed_stats is not None:
@@ -971,7 +1108,7 @@ class Baseline:
                     rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
                     center = median(rev_values)
                     reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
-                if payload is not None and not defer_cache:
+                if cacheable and payload is not None:
                     self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
         return stats, revision, reversed_stats
 
@@ -985,14 +1122,8 @@ class Baseline:
 
     @staticmethod
     def _state(key, stats, previous, now, *, truncated=False):
-        latest = stats['latest_at']
-        ready = bool(not truncated and stats['count'] >= 300 and latest-stats['first_at'] >= 10800
-                     and 0 <= now-latest <= FRESH_SECONDS)
-        checked = previous.get('checked_at')
-        blocked = previous.get('blocked', False)
-        if ready and (checked is None or now < checked or now-checked >= RECHECK_SECONDS):
-            blocked = abs(dec(stats['baseline_bps'])) >= 80 or dec(stats['mad_bps']) >= 40
-            checked = now
+        ready = not truncated and _round_ready(stats, now)
+        blocked, checked = _round_latch(stats, previous, now, ready)
         return dict(stats, key=key, ready=ready, blocked=blocked, checked_at=checked, at=now)
 
     def latest(self, base):
@@ -1056,6 +1187,7 @@ class Baseline:
             if result is None:
                 return None
             stats, revision, reversed_stats = result
+            publish = not self._unverified_window(self.store, revision)
             if not persist_unchanged and revision is not None:
                 with self.store.lock:
                     if not active():
@@ -1082,14 +1214,16 @@ class Baseline:
                     return previous
                 state = self._state(key, stats, previous, now,
                                     truncated=self._is_window_truncated(now - WINDOW_SECONDS))
-                self.store.save_baseline_state(state)
+                if publish:
+                    self.store.save_baseline_state(state)
             return dict(state, **reversed_stats) if reversed_stats else state
         raise ValueError('baseline_changed')
 
     def require(self, base, buy, sell, *, persist_unchanged=True):
         now = self.clock()
         key = pair_key(base, buy, sell)
-        if self.store.meta('pair_cooldowns', {}).get(key, 0) > now:
+        meta = getattr(self.store, 'cached_meta', self.store.meta)
+        if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
         state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged)
         if not state['ready']:
@@ -1129,13 +1263,13 @@ class Baseline:
                         return 0
                     self.store.add_baseline_samples(rows, now)
             with self.store.baseline_reader() if versioned else nullcontext(None) as reader:
-                self._record_v2_states(sorted_keys, now, active, reader)
+                self._record_v2_states(sorted_keys, now, active, reader, keys_validated=True)
             if hasattr(self.store, 'checkpoint_wal'):
                 self.store.checkpoint_wal(active=active)
             _trim_heap()
         return len(rows)
 
-    def _record_v2_states(self, keys, now, active, reader):
+    def _record_v2_states(self, keys, now, active, reader, *, keys_validated=False):
         """按 512 键分批计算 V2 基线并单事务落库，开启 allow_cache_write=True 复用 WindowCache。"""
         it = iter(keys)
         while True:
@@ -1143,6 +1277,7 @@ class Baseline:
             if not batch:
                 return
             computed = []
+            ctx = arithmetic_context()
             with reader.snapshot() if reader else nullcontext():
                 if reader is not None and hasattr(reader, 'iter_baseline_windows'):
                     entries = {key: self._cache.get(key) for key in batch}
@@ -1150,7 +1285,7 @@ class Baseline:
                             batch, now - WINDOW_SECONDS, now, entries, active=active,
                             zero_verified=self._zero_verified):
                         result = self._calculate(
-                            key, now, reverse=False, active=active, reader=reader,
+                            key, now, reverse=False, active=active, reader=reader, context=ctx,
                             prefetched=(entries[key], revision, incremental, added),
                             allow_cache_write=True)
                         if result is None:
@@ -1161,38 +1296,15 @@ class Baseline:
                 else:
                     for key in batch:
                         result = self._calculate(
-                            key, now, reverse=False, active=active, reader=reader,
+                            key, now, reverse=False, active=active, reader=reader, context=ctx,
                             allow_cache_write=True)
                         if result is None:
                             return
                         computed.append((key, *result))
-            retry = []
-            with active_transaction(self.store, active) as accepted:
-                if not accepted:
-                    return
-                rev_keys = [key for key, _, rev, _ in computed if rev is not None]
-                revisions = (self.store.baseline_revisions(rev_keys)
-                             if rev_keys and hasattr(self.store, 'baseline_revisions') else None)
-                previous_map = (self.store.baseline_states([key for key, _, _, _ in computed])
-                                if hasattr(self.store, 'baseline_states') else None)
-                to_save = []
-                truncated = self._is_window_truncated(now - WINDOW_SECONDS)
-                for key, stats, revision, _ in computed:
-                    current_rev = (revisions[key] if revisions is not None
-                                   else self.store.baseline_revision(key)) if revision is not None else None
-                    if revision is not None and current_rev != revision:
-                        retry.append(key)
-                        continue
-                    previous = previous_map.get(key, {}) if previous_map is not None else self.store.baseline_state(key)
-                    if previous.get('at', now) > now and self.clock() >= previous['at']:
-                        continue
-                    to_save.append(self._state(key, stats, previous, now, truncated=truncated))
-                if to_save:
-                    if hasattr(self.store, 'save_baseline_states'):
-                        self.store.save_baseline_states(to_save)
-                    else:
-                        for state in to_save:
-                            self.store.save_baseline_state(state)
+            computed = self._publishable_round_states(computed, reader)
+            retry = self._save_round_states(computed, now, active, keys_validated=keys_validated)
+            if retry is None:
+                return
             for key in retry:
                 self._calculate_and_save_v2(
                     key, now, active=active, preserve_newer=True, allow_cache_write=True)
@@ -1206,6 +1318,7 @@ class Baseline:
             if result is None:
                 return None
             stats, revision, _ = result
+            publish = not self._unverified_window(self.store, revision)
             if not persist_unchanged and revision is not None:
                 with self.store.lock:
                     if not active():
@@ -1232,7 +1345,7 @@ class Baseline:
                     return previous
                 state = self._state(key, stats, previous, now,
                                     truncated=self._is_window_truncated(now - WINDOW_SECONDS))
-                if persist_unchanged or state != previous:
+                if publish and (persist_unchanged or state != previous):
                     self.store.save_baseline_state(state)
             return state
         raise ValueError('baseline_changed')
@@ -1246,7 +1359,8 @@ class Baseline:
     def require_v2(self, base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote, *, persist_unchanged=True):
         now = self.clock()
         key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
-        if self.store.meta('pair_cooldowns', {}).get(key, 0) > now:
+        meta = getattr(self.store, 'cached_meta', self.store.meta)
+        if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
         state = self.status_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote,
                                now, persist_unchanged=persist_unchanged)
@@ -1255,3 +1369,7 @@ class Baseline:
         if state['blocked']:
             raise ValueError('structural_spread')
         return state
+
+
+_ORIGINAL_STATE = Baseline._state
+_ORIGINAL_PREPARE_ROUND_ROWS = Baseline._prepare_round_rows

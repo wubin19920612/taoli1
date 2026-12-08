@@ -444,28 +444,55 @@ class Accounts:
         self.last_ensure_wrote = False
         self._dual_lock = threading.Lock()
         self._dual_pool = None
+        self._closing_dual_pool = None
         self._dual_closed = False
         self._dual_finalizer = None
 
-    def mark_closing(self):
+    def mark_closing(self, *, deadline=None):
         """禁止新阶段或新账户读取，允许已在途的单次请求返回后立即中止。"""
-        with self._dual_lock:
+        timeout = -1 if deadline is None else max(0., deadline - time.monotonic())
+        if not self._dual_lock.acquire(timeout=timeout):
+            return False
+        try:
             self._dual_closed = True
+            return True
+        finally:
+            self._dual_lock.release()
 
     def _check_open(self):
         with self._dual_lock:
             if self._dual_closed:
                 raise RuntimeError('accounts_closed')
 
-    def close(self, wait=True):
-        with self._dual_lock:
+    def close(self, wait=True, *, deadline=None):
+        timeout = -1 if deadline is None else max(0., deadline - time.monotonic())
+        if not self._dual_lock.acquire(timeout=timeout):
+            return False
+        try:
             self._dual_closed = True
-            pool, self._dual_pool = self._dual_pool, None
+            pool = self._dual_pool or self._closing_dual_pool
+            self._dual_pool = None
+            self._closing_dual_pool = pool
             finalizer, self._dual_finalizer = self._dual_finalizer, None
-        if finalizer is not None:
-            finalizer.detach()
+            if finalizer is not None:
+                finalizer.detach()
+        finally:
+            self._dual_lock.release()
+        if deadline is None:
+            if pool is not None:
+                pool.shutdown(wait=wait)
+            self._closing_dual_pool = None
+            return
         if pool is not None:
-            pool.shutdown(wait=wait)
+            pool.shutdown(wait=False, cancel_futures=True)
+            if wait:
+                threads = tuple(pool._threads)
+                for thread in threads:
+                    thread.join(max(0., deadline - time.monotonic()))
+                if any(thread.is_alive() for thread in threads):
+                    return False
+                self._closing_dual_pool = None
+        return True
 
     def _run_dual(self, cross_fn, bitget_fn):
         """同阶段内并发读取 CrossEx（调用线程）与 Bitget（单线程工作池），主线程汇总并确保排空。"""

@@ -94,8 +94,10 @@ class SnapshotCache:
         with self.lock:
             if self.value is None or not 0<=self.clock()-self.at<=10:
                 raise ValueError('account_snapshot_stale')
-            if self.store and self.version!=self.store.meta('account_snapshot_version'):
-                raise ValueError('account_snapshot_superseded')
+            if self.store:
+                meta = getattr(self.store, 'cached_meta', self.store.meta)
+                if self.version != meta('account_snapshot_version'):
+                    raise ValueError('account_snapshot_superseded')
             return dict(copy.deepcopy(self.value),captured_at=self.at)
 
 

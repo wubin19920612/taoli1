@@ -97,7 +97,16 @@ class ExternalRegistry:
 
     def _records_bundle(self):
         rev = None
-        if hasattr(self.store, 'meta_with_revision'):
+        if hasattr(self.store, 'meta_if_changed'):
+            try:
+                cached = self._records_cache.get(self.store)
+            except TypeError:
+                cached = None
+            known_rev = cached[0] if cached is not None else None
+            rev, rows, changed = self.store.meta_if_changed('external_contracts', known_rev, {})
+            if not changed and cached is not None:
+                return rev, cached[1], cached[2]
+        elif hasattr(self.store, 'meta_with_revision'):
             rev, rows = self.store.meta_with_revision('external_contracts', {})
             if rev is not None:
                 try:

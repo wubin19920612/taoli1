@@ -47,12 +47,17 @@ class StopLocks:
                 return False
             return None
 
+    def has_uncommitted(self):
+        with self.lock:
+            return bool(self._uncommitted_adds)
+
     def _reconcile_uncommitted(self):
         """基于连接私有事务表 temp._stop_lock_journal 精确区分回滚与提交：杜绝跨实例写入干扰，同时绝不复活已解锁项。"""
         if not self._uncommitted_adds:
             return
         db = getattr(self.store, 'db', None)
         in_tx = bool(db is not None and db.in_transaction)
+        in_review = bool(getattr(self.store, '_review_cache_depth', 0))
         still_watching = []
         rolled_back = False
         committed_seqs = []
@@ -68,8 +73,8 @@ class StopLocks:
                 for k, owners in snap.items():
                     self._pending_adds.setdefault(k, set()).update(owners)
                 rolled_back = True
-            elif in_tx:
-                # 仍处于事务内且日志行仍在，继续观察直至事务结束。
+            elif in_tx or in_review:
+                # Defer journal cleanup until both the transaction and review have ended.
                 still_watching.append((seq, snap))
             else:
                 # 已退出事务且私有日志行存活：100% 确定本连接原事务已 COMMIT，后续若库中无锁必为合法解锁。

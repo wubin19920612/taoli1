@@ -1,13 +1,14 @@
 """五所公有永续盘口。一个 selector 拥有全部行情连接，一个限时拨号工人隔离阻塞握手。"""
 from collections import defaultdict, deque
 from contextlib import suppress
-from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation, MIN_ETINY, ROUND_HALF_EVEN
+from dataclasses import dataclass, field, replace
+from decimal import Context, Decimal, InvalidOperation, MIN_ETINY, ROUND_HALF_EVEN, getcontext
 from fractions import Fraction
 from functools import partial
 import heapq
 import json
 import math
+import os
 import queue
 import selectors
 import socket
@@ -15,7 +16,7 @@ import threading
 import time
 
 from tools.fill_sim.core import Book, dec
-from ._parse import risk_decimal_context
+from ._parse import decimal_context_key, risk_decimal_context
 from .policy import Instrument, validate_spec
 from .trigger_bus import CandidateBus, fresh_book
 from . import ws_wire
@@ -126,10 +127,25 @@ class BookToken:
 
 
 @dataclass(slots=True)
+class _Snapshot:
+    key: tuple
+    context: Context
+    raw_bids: tuple
+    raw_asks: tuple
+    bids: tuple
+    asks: tuple
+
+
+@dataclass(slots=True)
 class _Slot:
     inst: Instrument
     epoch: int = 0
     enabled: bool = True
+    snapshot: _Snapshot | None = field(default=None, compare=False, repr=False)
+
+    def new_state(self, *, unsub_pending=False):
+        self.snapshot = None
+        return _State(self.epoch, self.inst, slot=self, unsub_pending=unsub_pending)
 
 
 @dataclass(eq=False, slots=True)
@@ -166,14 +182,18 @@ class _State:
     revision: int = 0
     factor: object = None
     px_cache: dict = None
+    slot: _Slot | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
+        if self.slot is None:
+            self.slot = _Slot(self.inst, self.epoch)
         if self.factor is None:
             ex = self.inst.market.exchange
             self.factor = dec(self.inst.spec.contract_size) if ex in ("okx", "gate") else 1
 
     def discard_staged(self):
         self.staged = self.bids = self.asks = None
+        self.slot.snapshot = None
         self.last_u = self.last_seq = -1
         self.stamp = 0
         if self.px_cache is not None:
@@ -309,9 +329,38 @@ def _exchange_stamp(ex, row, envelope):
     return _integer(row[{"gate": "t", "binance": "T", "aster": "T"}.get(ex, "ts")])
 
 
-def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
+def _snapshot_items(rows, limit, ex, dict_keys):
+    """Freeze only supported wire shapes, including every raw field and its scale."""
+    if type(rows) is not list or len(rows) > limit:
+        return None
+    items = []
+    for row in rows:
+        if type(row) is list and len(row) == 2 and ex not in DEX_WS_URLS:
+            p, q = row
+            if type(p) is not str or type(q) is not str:
+                return None
+            items.append((p, q))
+        elif ex == "okx" and type(row) is list and len(row) == 4 and all(type(v) is str for v in row):
+            items.append(tuple(row))
+        elif (ex == "hyperliquid" and type(row) is dict and row.keys() == {"px", "sz", "n"}
+              and all(type(v) is str for v in row.values())):
+            items.append((dict_keys, row["px"], row["sz"], row["n"]))
+        elif (type(row) is dict and ex in ("gate", "hyperliquid", "lighter") and len(row) == 2
+              and dict_keys[0] in row and dict_keys[1] in row):
+            p, q = row[dict_keys[0]], row[dict_keys[1]]
+            if type(p) is not str or type(q) is not str:
+                return None
+            items.append((dict_keys, p, q))
+        else:
+            return None
+    return tuple(items)
+
+
+def _book(ex, state, row, envelope, received_at, shard_epoch, stamp, snapshot_reuse=None):
     """先校验序列并应用整个消息，确认双边完整后才发布不可变投影。"""
     is_depth = ex in ("gate", "bybit", "lighter")
+    slot = state.slot
+    previous, slot.snapshot = slot.snapshot, None
     u = seq = -1
     delta = False
     if ex in BINANCE_LIKE:
@@ -397,19 +446,41 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     level_slice = None if is_depth else (20 if ex == "hyperliquid" else 5)
     dict_keys = ("px", "sz") if ex == "hyperliquid" else (("price", "size") if ex == "lighter" else ("p", "s"))
     max_rows = 2000 if ex == "lighter" else 100
-    bids_touched = _apply(bids, bid_levels if level_slice is None else bid_levels[:level_slice], factor, delta,
-                          top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True,
-                          px_cache=px_cache, dict_keys=dict_keys, max_rows=max_rows)
-    asks_touched = _apply(asks, ask_levels if level_slice is None else ask_levels[:level_slice], factor, delta,
-                          top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False,
-                          px_cache=px_cache, dict_keys=dict_keys, max_rows=max_rows)
-    if old_bids is not None and not bids_touched:
+    key = raw_bids = raw_asks = None
+    if snapshot_reuse is None:
+        snapshot_reuse = os.environ.get("CROSSEX_OPTW_WS_SNAPSHOT_REUSE", "0") == "1"
+    if (not delta and snapshot_reuse
+            and type(envelope) is dict and envelope.get("type") != "delta"
+            and envelope.get("action", "snapshot") == "snapshot"):
+        raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys)
+        raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys)
+        if raw_bids is not None and raw_asks is not None:
+            factor_key = factor.as_tuple() if isinstance(factor, Decimal) else factor
+            key = (ex, state.inst.spec, state.inst.quantity_multiplier, factor_key,
+                   slot.epoch, state.epoch, shard_epoch, decimal_context_key())
+    if previous is not None and (previous.key != key or previous.context.flags != getcontext().flags):
+        previous = None
+    reuse_bids = previous is not None and raw_bids == previous.raw_bids
+    reuse_asks = previous is not None and raw_asks == previous.raw_asks
+    if not reuse_bids:
+        bids_touched = _apply(bids, bid_levels if level_slice is None else bid_levels[:level_slice], factor, delta,
+                              top_limit=old_bids[4][0] if old_bids is not None else None, reverse=True,
+                              px_cache=px_cache, dict_keys=dict_keys, max_rows=max_rows)
+    if not reuse_asks:
+        asks_touched = _apply(asks, ask_levels if level_slice is None else ask_levels[:level_slice], factor, delta,
+                              top_limit=old_asks[4][0] if old_asks is not None else None, reverse=False,
+                              px_cache=px_cache, dict_keys=dict_keys, max_rows=max_rows)
+    if reuse_bids:
+        top_bids, bids = previous.bids, state.bids
+    elif old_bids is not None and not bids_touched:
         if len(bids) > 50:
             _trim(bids, True)
         top_bids = old_bids
     else:
         top_bids = _top(bids, True)
-    if old_asks is not None and not asks_touched:
+    if reuse_asks:
+        top_asks, asks = previous.asks, state.asks
+    elif old_asks is not None and not asks_touched:
         if len(asks) > 50:
             _trim(asks, False)
         top_asks = old_asks
@@ -418,14 +489,23 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     if not top_bids or not top_asks or top_bids[0][0] >= top_asks[0][0]:
         raise ValueError("empty_or_crossed_book")
     if not delta and u == state.last_u and seq == state.last_seq:
-        if is_depth and state.bids == bids and state.asks == asks:
-            return None
-        if old and not is_depth and stamp == state.stamp and old.bids == top_bids and old.asks == top_asks:
+        if is_depth:
+            duplicate = state.bids == bids and state.asks == asks
+        else:
+            duplicate = old and stamp == state.stamp and old.bids == top_bids and old.asks == top_asks
+        if duplicate:
+            if reuse_bids and reuse_asks:
+                slot.snapshot = previous
             return None
     if ex == "bybit" and u == state.last_u:
         raise ValueError("bybit_conflicting_update")
     if is_depth:
         state.bids, state.asks = bids, asks
+    if reuse_bids and reuse_asks:
+        slot.snapshot = previous
+    elif key is not None:
+        # A caller that cleared sticky Decimal flags must observe them being raised again.
+        slot.snapshot = _Snapshot(key, getcontext().copy(), raw_bids, raw_asks, top_bids, top_asks)
     state.last_u, state.last_seq, state.stamp = u, seq, stamp
     return BookView(top_bids, top_asks, received_at, stamp / 1000, shard_epoch, state.epoch, exchange_ms=stamp)
 
@@ -519,11 +599,11 @@ class _Feed:
                 if state is not None:
                     unsub.append(raw)
                     if self.ex in ID_BARRIER_EXCHANGES or self.ex in ("hyperliquid", "lighter"):
-                        self.states[raw] = _State(slot.epoch, slot.inst, unsub_pending=True)
+                        self.states[raw] = slot.new_state(unsub_pending=True)
                         self._ack_pending = True
                         continue
                 if slot.enabled:
-                    self.states[raw] = _State(slot.epoch, slot.inst)
+                    self.states[raw] = slot.new_state()
                     self._ack_pending = True
                     sub.append(raw)
                 else:
@@ -549,7 +629,7 @@ class _Feed:
         with self.engine._lock:
             slot = self.shard.slots.get(raw)
             if slot is not None and slot.enabled and raw in self._lighter_ids:
-                self.states[raw] = _State(slot.epoch, slot.inst)
+                self.states[raw] = slot.new_state()
                 self._ack_pending = True
                 subscribe.append(raw)
             else:
@@ -564,7 +644,7 @@ class _Feed:
                             if ad_slot is not None and ad_slot.enabled:
                                 ad_raw = ad_slot.inst.market.raw_symbol
                                 if ad_raw in self._lighter_ids and ad_raw not in self.states:
-                                    self.states[ad_raw] = _State(ad_slot.epoch, ad_slot.inst)
+                                    self.states[ad_raw] = ad_slot.new_state()
                                     self._ack_pending = True
                                     subscribe.append(ad_raw)
         if admitted:
@@ -605,7 +685,7 @@ class _Feed:
                 if op == "unsubscribe":
                     # Configuration may have changed again while this barrier was pending.
                     if slot is not None and slot.enabled:
-                        self.states[raw] = _State(slot.epoch, slot.inst)
+                        self.states[raw] = slot.new_state()
                         self._ack_pending = True
                         subscribe.append(raw)
                     else:
@@ -626,7 +706,7 @@ class _Feed:
                         if ad_slot is not None and ad_slot.enabled:
                             ad_raw = ad_slot.inst.market.raw_symbol
                             if ad_raw not in self.states:
-                                self.states[ad_raw] = _State(ad_slot.epoch, ad_slot.inst)
+                                self.states[ad_raw] = ad_slot.new_state()
                                 self._ack_pending = True
                                 subscribe.append(ad_raw)
         for raw, state, staged in staged_books:
@@ -701,7 +781,7 @@ class _Feed:
                             state.ack = True
                         elif op == "unsubscribe":
                             if slot is not None and slot.enabled:
-                                self.states[raw] = _State(slot.epoch, slot.inst)
+                                self.states[raw] = slot.new_state()
                                 self._ack_pending = True
                                 subscribe.append(raw)
                             else:
@@ -716,7 +796,7 @@ class _Feed:
                                             if ad_slot is not None and ad_slot.enabled:
                                                 ad_raw = ad_slot.inst.market.raw_symbol
                                                 if ad_raw not in self.states:
-                                                    self.states[ad_raw] = _State(ad_slot.epoch, ad_slot.inst)
+                                                    self.states[ad_raw] = ad_slot.new_state()
                                                     self._ack_pending = True
                                                     subscribe.append(ad_raw)
                     if admitted:
@@ -902,7 +982,10 @@ class _Feed:
             raise ws_wire.ProtocolError("topic_symbol_mismatch")
         try:
             stamp = _exchange_stamp(self.ex, row, msg)
-            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp)
+            if self.engine._snapshot_reuse is None:
+                self.engine._snapshot_reuse = os.environ.get("CROSSEX_OPTW_WS_SNAPSHOT_REUSE", "0") == "1"
+            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp,
+                         snapshot_reuse=self.engine._snapshot_reuse)
         except DATA_ERRORS:
             if not state.ack:
                 state.discard_staged()
@@ -1017,12 +1100,15 @@ class WsBooks:
         if capacity is not None and (type(capacity) is not int or capacity < 0):
             raise ValueError("invalid_capacity")
         self._budgets = budgets
+        self._snapshot_reuse = None
         self.bus = bus or CandidateBus()
         self._urls = dict(ALL_URLS, **(urls or {}))
         self._context = ssl_context
         self._lock = threading.Lock()
         self._lifecycle = threading.Lock()
         self._shards = []
+        self._has_disabled = True
+        self._reap_flag = os.getenv("CROSSEX_OPTW_WS_REAP_FLAG", "1") != "0"
         self._index = {}
         self._dirty = set()
         self._pending_adds = {}
@@ -1126,6 +1212,8 @@ class WsBooks:
             list(_groups("bitget", [inst.market.raw_symbol], "unsubscribe"))
 
     def _next_epoch_locked(self, key):
+        # Every attach, replacement and disable starts a new slot epoch.
+        self._has_disabled = True
         epoch = self._key_epoch.get(key, -1) + 1
         self._key_epoch[key] = epoch
         return epoch
@@ -1249,6 +1337,10 @@ class WsBooks:
         with self._lock:
             return self._topology_ver
 
+    def status_snapshot(self):
+        with self._lock:
+            return self._topology_ver, len(self._pending_adds)
+
     def active_markets(self):
         with self._lock:
             return {key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled}
@@ -1267,11 +1359,16 @@ class WsBooks:
             return out
 
     def _reap_disabled_locked(self):
+        if self._reap_flag and not self._has_disabled:
+            return False
         reaped = False
+        remaining_disabled = False
         for shard in self._shards:
             for raw in list(shard.slots):
                 slot = shard.slots[raw]
                 if self._slot_occupied_locked(shard, raw, slot):
+                    if slot.enabled is not True:
+                        remaining_disabled = True
                     continue
                 key = slot.inst.market.key
                 del shard.slots[raw]
@@ -1284,6 +1381,7 @@ class WsBooks:
                         if feed is not None:
                             feed.topics.pop(topic, None)
                 reaped = True
+        self._has_disabled = remaining_disabled
         return reaped
 
     def _attach_slot_locked(self, inst):
@@ -1675,11 +1773,13 @@ class WsBooks:
             active = feed is shard.active
             if active:
                 shard.epoch += 1
+                self._has_disabled = True
                 shard.active = None
                 for k in shard.keys:
                     self._invalidate_eval(k)
             elif feed is shard.warming:
                 shard.warming = None
+                self._has_disabled = True
         if active:
             self.bus.invalidate(shard.keys)
 
@@ -1711,6 +1811,7 @@ class WsBooks:
                 ready.append((slot.inst.market.key, prior.view if prior else None, v))
             old = shard.active
             shard.epoch, shard.active, shard.warming = feed.epoch, feed, None
+            self._has_disabled = True
             for k in shard.keys:
                 self._invalidate_eval(k)
         for key, prior, view in ready:
@@ -1799,6 +1900,7 @@ class WsBooks:
                     epoch = shard.epoch + int(shard.active is not None)
                     feed = _Feed(self, shard, wire, epoch)
                     with self._lock:
+                        self._has_disabled = True
                         if shard.active is None:
                             shard.active = feed
                         else:

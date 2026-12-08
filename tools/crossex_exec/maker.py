@@ -627,7 +627,14 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             pass
     oi_budget = min(valid_ois) * dec(values['oi_fraction']) if valid_ois else None
 
+    pricing_memo = {} if os.getenv('CROSSEX_OPTW_MAKER_MEMO', '1') != '0' else None
+
     def pricing(deepest):
+        if pricing_memo is not None:
+            key = deepest.as_tuple()
+            cached = pricing_memo.get(key)
+            if cached is not None:
+                return cached
         hedge = (_project_common_price(instruments[h], deepest * (1 - buffer / 10000), 'down') if h else
                  _project_common_price(instruments[h], deepest * (1 + buffer / 10000), 'up'))
         if hedge <= 0 or not _accept_common_price(instruments[h], hedge):
@@ -639,7 +646,10 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         rho = 1 + (baseline + required) / 10000
         bound = (_project_common_price(instruments[m], hedge * rho * h_0 / l_1, 'up') if m
                  else _project_common_price(instruments[m], hedge * l_1 / (rho * h_0), 'down'))
-        return hedge, fee, carry, excess, required - excess, bound
+        result = hedge, fee, carry, excess, required - excess, bound
+        if pricing_memo is not None:
+            pricing_memo[key] = result
+        return result
 
     hedge0, fee0, carry0, excess0, gap0, _ = pricing(ref)
     gaps.append(gap0)

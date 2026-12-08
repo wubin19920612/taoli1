@@ -212,8 +212,8 @@ class PublicStore:
                 'ON CONFLICT(key) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in fields)+
                 ' WHERE '+' OR '.join('baseline_state.'+k+' IS NOT excluded.'+k for k in fields),row)
 
-    def save_baseline_states(self, states):
-        rows = [self._baseline_state_row(state) for state in states]
+    def save_baseline_states(self, states, *, _encoded=False):
+        rows = states if _encoded else [self._baseline_state_row(state) for state in states]
         if not rows:
             return
         with self.lock:
@@ -252,3 +252,7 @@ class PublicStore:
             stamp = self.db.execute("SELECT at FROM public_round WHERE name='baseline_quotes'").fetchone()
             return dict(at=stamp[0] if stamp else None, mids=dict(self.db.execute(
                 'SELECT exchange,mid FROM baseline_quotes WHERE base=?',(base,))))
+
+
+_ORIGINAL_BASELINE_STATE_ROW = PublicStore._baseline_state_row
+_ORIGINAL_SAVE_BASELINE_STATES = PublicStore.save_baseline_states

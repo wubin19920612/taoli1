@@ -2,22 +2,26 @@
 import inspect
 import json
 import math
+import os
 import sys
 import time
 import threading
 import uuid
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from copy import deepcopy
+from copy import copy, deepcopy
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, count
 from decimal import ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN
 from pathlib import Path
+from types import SimpleNamespace
+from tools.fill_sim.network import PublicClient
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
                        record_leverage_outcome)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
+from .adapters import Bitget, CrossEx
 from .execution import Executor, NONTERMINAL
 from . import maker
 from .inventory import leg_inventory, replay_pair_cashflows
@@ -26,10 +30,12 @@ from ._parse import check_funding_blacklist_row, method_unhooked, risk_decimal_c
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details)
 from .stops import StopLocks
-from .storage import Store, _ORIG_STORE_INST_COOLDOWNS
+from .storage import BaselineReader, Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION
+from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES
+from .baseline_worker import BaselineWorkerClient
 from .baseline import (BATCH_URLS, FRESH_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
                        instrument_cooldown_active, normalize_stored_instrument_cooldowns,
-                       pair_key_v2, supported_base)
+                       pair_key, pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import ENTRY_MODES, Settings, aster_volume_bucket, check_dex_open_switches, risk_settings, volume_floor
@@ -59,6 +65,25 @@ from .history import ALLOWED_FILTER_KINDS, HistoryStatsCollector, collect_histor
 from .transport import AdmitWaitCollector, collect_admit_wait
 
 
+_ORIG_SIZE_PLAN = size_plan
+_ORIG_TIME = time.time
+_ORIG_CACHED_META = Store.cached_meta
+_NATIVE_BASELINE = Baseline
+_BASELINE_WRITERS = {name: getattr(Baseline, name) for name in (
+    'record', 'record_v2', '_record', '_clear_quotes', '_record_round', '_record_states',
+    '_record_v2_states', '_publishable_round_states', '_unverified_window', '_prepare_round_rows',
+    '_round_row', '_save_round_states', '_calculate', '_is_window_truncated', '_state', 'status',
+    'status_v2', '_calculate_and_save_v2', 'inflight_round', '_inflight_round_at')}
+_BASELINE_STORE_METHODS = {name: getattr(Store, name) for name in (
+    '_baseline_state_row', 'save_baseline_states', 'save_baseline_state', 'add_baseline_samples',
+    'prune_baseline_states', 'set_meta', 'write_public', 'replace_public_rows', 'transaction', 'meta',
+    'cached_meta', 'baseline_samples', 'baseline_window', '_baseline_window_snapshot', 'baseline_reader',
+    'baseline_revision', 'baseline_revisions', 'baseline_state', 'baseline_states', 'checkpoint_wal')}
+_PUBLIC_BASELINE_METHODS = {name: getattr(PublicStore, name) for name in (
+    'save_baseline_state', 'prune_baseline_states', 'write_public', 'replace_public_rows')}
+_BASELINE_READER_METHODS = {name: getattr(BaselineReader, name) for name in (
+    'iter_baseline_windows', '_incremental_samples', 'baseline_samples', 'baseline_window',
+    '_baseline_window_snapshot', 'baseline_revision', 'baseline_revisions', 'snapshot')}
 ACCOUNT_RECOVERY_SNAPSHOTS = 3
 ALLOWED_HISTORY_ENDPOINTS = frozenset((
     '/api/v4/crossex/account_book',
@@ -190,7 +215,9 @@ def _call_size_plan(common, books, interests, values, available, now, hard_leg_u
     options = {'hard_leg_usd': hard_leg_usd, 'depth_band_bps': depth_band_bps}
     if edge_check is not None:
         options['edge_check'] = edge_check
-    return size_plan(common, books, interests, values, available, now, **_supported_options(size_plan, **options))
+    if size_plan is not _ORIG_SIZE_PLAN or os.getenv('CROSSEX_OPTW_DIRECT_SIZE_PLAN', '1') == '0':
+        options = _supported_options(size_plan, **options)
+    return size_plan(common, books, interests, values, available, now, **options)
 
 
 def _taker_top_prices(books):
@@ -263,6 +290,159 @@ def _refresh_account_fees(accounts, instruments, *, max_age_seconds=None):
     return accounts.fees(instruments, **_supported_options(accounts.fees, **options))
 
 
+def _native_baseline_store(store):
+    return (type(store) is Store
+            and PublicStore._baseline_state_row is _ORIGINAL_BASELINE_STATE_ROW
+            and PublicStore.save_baseline_states is _ORIGINAL_SAVE_BASELINE_STATES
+            and all(getattr(PublicStore, name, None) is original for name, original in _PUBLIC_BASELINE_METHODS.items())
+            and all(getattr(BaselineReader, name, None) is original for name, original in _BASELINE_READER_METHODS.items())
+            and all(method_unhooked(store, name, original) for name, original in _BASELINE_STORE_METHODS.items()))
+
+
+def _shutdown_pool(pool, deadline, *, cancel):
+    pool.shutdown(wait=False, cancel_futures=cancel)
+    # ThreadPoolExecutor has no timed join. shutdown() prevents new threads.
+    threads = tuple(pool._threads)
+    for thread in threads:
+        thread.join(max(0., deadline - time.monotonic()))
+    return not any(thread.is_alive() for thread in threads)
+
+
+class _ColdPrefetchBudget:
+    """Serialize cold reads per venue, independently of periodic prewarming."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.in_flight = set()
+        self.retry_at = {}
+
+    def acquire(self, exchange, remaining, mono):
+        with self.condition:
+            while exchange in self.in_flight:
+                if not self.condition.wait(remaining()):
+                    return False
+            remaining()
+            if mono() < self.retry_at.get(exchange, -math.inf):
+                return False
+            self.in_flight.add(exchange)
+            return True
+
+    def finish(self, exchange, retry_at):
+        with self.condition:
+            self.in_flight.remove(exchange)
+            if retry_at is None:
+                self.retry_at.pop(exchange, None)
+            else:
+                self.retry_at[exchange] = retry_at
+            self.condition.notify_all()
+
+
+class _ColdFeeReads:
+    """Stage one leg's native fee refresh, including a possible revocation."""
+    def __init__(self, accounts, remaining):
+        self.accounts = accounts
+        self.fee_snapshots = {}
+        self.maker_fee_snapshots = {}
+        self._fee_refresh_times = {}
+
+        def bounded(http):
+            def request(*args, **kwargs):
+                return http.request(*args, **kwargs, deadline=time.monotonic() + remaining())
+            return SimpleNamespace(request=request)
+
+        self.cross = CrossEx(bounded(accounts.cross.http))
+        self.bitget = Bitget(bounded(accounts.bitget.http))
+
+    def __getattr__(self, name):
+        return getattr(self.accounts, name)
+
+
+class _ColdMarketReads:
+    """Run native funding parsers against private snapshots for a single leg."""
+    current_funding = MarketData.current_funding
+    _fetch_funding = MarketData._fetch_funding
+    phase3_funding = MarketData.phase3_funding
+    open_interest_payloads = MarketData.open_interest_payloads
+    _fetch_dex_funding_leg = MarketData._fetch_dex_funding_leg
+    _publish_settlements = MarketData._publish_settlements
+    _store_binance_funding_info = MarketData._store_binance_funding_info
+    _store_funding_info = MarketData._store_funding_info
+
+    def __init__(self, market, remaining, key):
+        self.market, self.remaining = market, remaining
+        self.client = PublicClient(market.client.limiter, self._read)
+        with market._funding_lock:
+            self.version = market._funding_versions.get(key, 0)
+            self._funding_versions = {key: self.version}
+            self._current_rates = {key: market._current_rates[key]} if key in market._current_rates else {}
+            self._settlements = {key: market._settlements[key]} if key in market._settlements else {}
+        self._funding_info_cache = {}
+
+    def publish(self, key):
+        # Caller holds the market lock. A foreground refresh takes precedence.
+        market = self.market
+        if market._funding_versions.get(key, 0) != self.version:
+            return
+        if self._funding_versions[key] != self.version:
+            market._current_rates[key] = self._current_rates[key]
+            market._settlements[key] = self._settlements[key]
+            market._funding_versions[key] = self._funding_versions[key]
+        for ex, entry in self._funding_info_cache.items():
+            if entry['at'] >= market._funding_info_cache.get(ex, {}).get('at', 0):
+                market._funding_info_cache[ex] = entry
+
+    def __getattr__(self, name):
+        return getattr(self.market, name)
+
+    def _read(self, url):
+        timeout = self.remaining()
+        return self.market.client.transport(url, timeout=timeout, total_timeout=timeout)
+
+    def fetch(self, ex, url, priority=1):
+        self.remaining()
+        return self.client.fetch(ex, url)
+
+    def batch(self, items, **options):
+        rows = []
+        for ex, url, convert in items:
+            data = self.fetch(ex, url)
+            rows.append(convert(data) if convert else data)
+        return rows
+
+    def fetch_hl_info(self, payload, **options):
+        return MarketData.fetch_hl_info(self, payload, timeout=self.remaining())
+
+    def _dex_data_enabled(self):
+        left = self.remaining()
+        lock = getattr(self.market.store, 'lock', None)
+        if lock is None:
+            return self.market._dex_data_enabled()
+        if not lock.acquire(timeout=left):
+            raise TimeoutError('cold_prefetch_cancelled')
+        try:
+            self.remaining()
+            return self.market._dex_data_enabled()
+        finally:
+            lock.release()
+
+    def _dex_post(self, url, payload, timeout):
+        return self.market._dex_post(url, payload, min(timeout, self.remaining()))
+
+    def fetch_lighter(self, url, **options):
+        return MarketData.fetch_lighter(self, url, timeout=self.remaining())
+
+    def _dex_get(self, url, timeout):
+        return self.market._dex_get(url, min(timeout, self.remaining()))
+
+    @property
+    def _lighter_fail_gen(self):
+        return self.market._lighter_fail_gen
+
+    @_lighter_fail_gen.setter
+    def _lighter_fail_gen(self, value):
+        self.market._lighter_fail_gen = value
+
+
 class Engine:
     def __init__(self,store,market,accounts,*,live=False,stop_file=DEFAULT_VAR+'/STOP',clock=time.time,alert_sink=None,config=None):
         self.store,self.market,self.accounts,self.live,self.clock=store,market,accounts,live,clock
@@ -277,9 +457,12 @@ class Engine:
         self.ws_session = None
         self.ws_markets = {}
         self.ws_counts = Counter()
+        self.ws_diag_counts = Counter(stale_dropped=0, dedup_skipped=0, refresh_certify_dropped=0)
+        self._ws_review_ms = deque(maxlen=256)
+        self._ws_review_by_reason = {}
         self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
-            'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review')}
+            'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review', 'first_enqueue_to_review')}
         self._ws_recent = {}
         self._watch = {}
         self._watch_recent_until: dict[tuple[str, str], float] = {}
@@ -301,6 +484,7 @@ class Engine:
         self._open_in_flight=0
         self._review_cache_lock = threading.Lock()
         self._funding_review_cache = {}
+        self._funding_request_seq = count(1)
         self._oi_payload_cache = {}
         self._account_fresh_streak=self._liability_clear_streak=0
         self._account_fresh_at=None
@@ -318,12 +502,31 @@ class Engine:
         self._ws_fail_diag_at=0.0
         self._pending_ownership=threading.local()
         self._equity_admin_active=False
+        self._cold_lock = threading.Lock()
+        self._cold_budget = _ColdPrefetchBudget()
+        self.cold_generation = 0
+        self._cold_requests = {}
+        self._cold_active_bases = None
+        self._cold_baseline_states = {}
         self._closed=False
         self.close_complete=True
         self._startup_order_lists = set()
         self.workers=[]
+        self._untimed_closes = {}
         self.bases=None
-        self.baseline=Baseline(store,clock)
+        self._baseline_worker = None
+        self._baseline_drain = threading.local()
+        self.baseline = Baseline(store, clock)
+        db_path = getattr(store, '_path', None)
+        if (os.environ.get('CROSSEX_OPTW_BASELINE_SUBPROCESS', '0') == '1'
+                and db_path and str(db_path) != ':memory:' and self._native_baseline_writer()):
+            self.baseline._cache.budget = int(os.environ.get('CROSSEX_BASELINE_PARENT_CACHE_MB', '24')) * 1024**2
+            with store.lock:
+                mode = store.db.execute('PRAGMA synchronous').fetchone()[0]
+            self._baseline_worker = BaselineWorkerClient(
+                Path(db_path).resolve(), ('OFF', 'NORMAL', 'FULL', 'EXTRA')[mode],
+                int(os.environ.get('CROSSEX_BASELINE_WORKER_CACHE_MB', '72')) * 1024**2,
+                on_fallback_event=self._baseline_fallback_event, store=store)
         self.opening_limits=OpeningLimits(config)
         self.settings=Settings(store,clock)
         self.universe=Universe(store,clock)
@@ -343,6 +546,7 @@ class Engine:
             self.external=ProgramOwnership(store,clock)
             self.external_accounting=ProgramAccounting(store,self.external,clock)
         self._ioc_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ioc')
+        self._cold_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='cold-prefetch')
         self.executor=Executor(store,{'crossex':accounts.cross,'bitget':accounts.bitget},live=live,
                                can_open=self.can_open,check_order=self.check_order,check_pair=self.check_pair,
                                check_release=self.check_release,alert=self.alert,clock=clock)
@@ -1068,52 +1272,87 @@ class Engine:
             rates.append(row)
         return rates
 
-    def _cached_or_fetch_funding(self, instruments, *, watch_enabled=False, cache_only=False):
+    def _funding_row(self, key):
+        entry = self._funding_review_cache.get(key)
+        return entry[2] if isinstance(entry, tuple) else entry
+
+    def _publish_funding(self, key, seq, row, now):
+        # Called under _review_cache_lock. Even a revocation keeps the request
+        # watermark so an older, still-running read cannot resurrect evidence.
+        current = self._funding_review_cache.get(key)
+        if isinstance(current, tuple) and seq <= current[0]:
+            return current[2] if self._funding_cacheable(current[2], now) else None
+        try:
+            stamp = float(row['captured_at'])
+            if not math.isfinite(stamp):
+                stamp = now
+        except (KeyError, ValueError, OverflowError, TypeError):
+            stamp = now
+        valid = self._funding_cacheable(row, now)
+        if isinstance(current, tuple) and stamp < current[1]:
+            self._funding_review_cache[key] = (seq, current[1], current[2])
+            return current[2] if self._funding_cacheable(current[2], now) else None
+        else:
+            self._funding_review_cache[key] = (seq, stamp, deepcopy(row) if valid else None)
+        return row  # The current request can report its own negative evidence.
+
+    def _cached_or_fetch_funding(self, instruments, *, watch_enabled=False, cache_only=False, fetch=None,
+                                 before_publish=None):
         if not (watch_enabled or cache_only or self._review_cache_enabled()):
             return self.market.funding(instruments)
-        rows = []
-        missing = []
         with self._review_cache_lock:
             now = self.clock()
-            for idx, inst in enumerate(instruments):
-                row = self._funding_review_cache.get(inst.market.key)
-                if not self._funding_cacheable(row, now):
-                    missing.append((idx, inst))
-                    row = None
-                rows.append(row)
-        if missing:
+            rows = [self._funding_row(i.market.key) for i in instruments]
+            missing = [idx for idx, row in enumerate(rows) if not self._funding_cacheable(row, now)]
+            if not missing:
+                return deepcopy(rows)
             if cache_only:
                 raise AdmissionError('funding_unavailable')
-            missing_indices = {idx for idx, _ in missing}
-            fetched = self.market.funding([inst for _, inst in missing])
-            if (not isinstance(fetched, (list, tuple)) or len(fetched) != len(missing)
+            seq = next(self._funding_request_seq)
+
+        indices = missing
+        published_seq = {}
+        own_negative = set()
+        while True:
+            fetched = (fetch or self.market.funding)([instruments[idx] for idx in indices])
+            if (not isinstance(fetched, (list, tuple)) or len(fetched) != len(indices)
                     or any(not isinstance(row, dict) or not row for row in fetched)):
                 raise ValueError('funding_unavailable')
-            expired_cached = []
             with self._review_cache_lock:
+                if before_publish is not None:
+                    before_publish()
                 now = self.clock()
-                for (idx, inst), row in zip(missing, fetched):
-                    rows[idx] = row
-                    if self._funding_cacheable(row, now):
-                        self._funding_review_cache[inst.market.key] = deepcopy(row)
-                    else:
-                        self._funding_review_cache.pop(inst.market.key, None)
-                for idx, inst in enumerate(instruments):
-                    if idx not in missing_indices and not self._funding_cacheable(rows[idx], now):
-                        self._funding_review_cache.pop(inst.market.key, None)
-                        expired_cached.append((idx, inst))
-            if expired_cached:
-                refetched = self.market.funding([inst for _, inst in expired_cached])
-                if (not isinstance(refetched, (list, tuple)) or len(refetched) != len(expired_cached)
-                        or any(not isinstance(row, dict) or not row for row in refetched)):
+                unavailable = False
+                for idx, row in zip(indices, fetched):
+                    key = instruments[idx].market.key
+                    rows[idx] = self._publish_funding(key, seq, row, now)
+                    published_seq[idx] = self._funding_review_cache[key][0]
+                    if rows[idx] is row and not self._funding_cacheable(row, now):
+                        own_negative.add(idx)
+                    unavailable |= rows[idx] is None
+                if unavailable:
                     raise ValueError('funding_unavailable')
-                with self._review_cache_lock:
-                    now = self.clock()
-                    for (idx, inst), row in zip(expired_cached, refetched):
-                        rows[idx] = row
-                        if self._funding_cacheable(row, now):
-                            self._funding_review_cache[inst.market.key] = deepcopy(row)
-        return deepcopy(rows)
+
+                expired = []
+                for idx, inst in enumerate(instruments):
+                    if idx in indices:
+                        continue
+                    current = self._funding_review_cache.get(inst.market.key)
+                    if idx not in published_seq:
+                        rows[idx] = self._funding_row(inst.market.key)
+                        published_seq[idx] = current[0] if isinstance(current, tuple) else 0
+                        if not self._funding_cacheable(rows[idx], now):
+                            expired.append(idx)
+                    elif isinstance(current, tuple) and current[0] > published_seq[idx]:
+                        if not self._funding_cacheable(current[2], now):
+                            raise ValueError('funding_unavailable')
+                        rows[idx] = current[2]
+                    elif idx not in own_negative and not self._funding_cacheable(rows[idx], now):
+                        raise ValueError('funding_unavailable')
+                if not expired:
+                    return deepcopy(rows)
+                indices = expired
+                seq = next(self._funding_request_seq)
 
     def _expected_oi_market_id(self, inst):
         if inst.market.exchange != 'lighter':
@@ -1135,12 +1374,232 @@ class Engine:
             return entry['raw']
         return None
 
-    def _has_cold_review_dependency(self, instruments):
+    def _publish_review_oi(self, inst, raw, *, before_publish=None):
+        if not isinstance(raw, list) or not raw:
+            return
+        now = self.clock()
+        try:
+            parsed = _parse_instrument_oi(inst, raw, None, now, expected_market_id=self._expected_oi_market_id(inst))
+        except OI_DATA_ERRORS:
+            return
+        with self._review_cache_lock:
+            # A slow prefetch must not overwrite a newer foreground observation.
+            current = self._oi_payload_cache.get(inst.market.key)
+            if current and current['source_at'] > parsed['at'] and self._cached_oi_raw(inst, self.clock()) is not None:
+                return
+            if before_publish is not None:
+                before_publish()
+            self._oi_payload_cache[inst.market.key] = {'at': now, 'source_at': parsed['at'], 'raw': deepcopy(raw)}
+
+    def _has_cold_review_dependency(self, instruments, *, for_prefetch=False):
+        if for_prefetch:
+            try:
+                self.fees_for(instruments)
+                self._cold_prefetch_funding(instruments, cache_only=True)
+            except ValueError:
+                return True
         with self._review_cache_lock:
             now = self.clock()
-            return any(not self._funding_cacheable(self._funding_review_cache.get(i.market.key), now)
+            return any((not for_prefetch and not self._funding_cacheable(self._funding_row(i.market.key), now))
                        or (is_oi_routed(i.market) and self._cached_oi_raw(i, now) is None)
                        for i in instruments)
+
+    def cold_shadow_prefetch_spec(self, payload):
+        """Describe cacheable reads only. The coordinator still claims and reviews the original payload."""
+        now = self.clock()
+        if self.phase3_mode != 3 or self._closed or exec_trigger_reason(payload, now) is not None:
+            return None
+        identity = payload.get('id')
+        if not isinstance(identity, str) or not 0 < len(identity) <= 128:
+            return None
+        try:
+            key = tuple(Market.from_payload(payload[k]).key for k in ('buy_market_key', 'sell_market_key'))
+            instruments = [self.market.mapping[k] for k in key]
+            base = instruments[0].base
+            if (self.bases and base not in self.bases) or self.ws_covered(instruments):
+                return None
+            # Read only published local state. A miss is decided by normal ingest.
+            with self.store.lock:
+                cooldown = self.store._inst_cd_active_cache
+                if cooldown and cooldown[1] <= now < cooldown[2] and not cooldown[4].isdisjoint(key):
+                    return None
+            active = self._cold_active_bases
+            if active is None:
+                active = {p.get('base') for p in self.store.iter_pairs(active=True)}
+            if base in active:
+                return None
+            baseline_key = (self._v2_baseline_key(base, instruments) if self._uses_v2_baseline(instruments)
+                            else pair_key(base, *(i.market.exchange for i in instruments)))
+            state = self._cold_baseline_states.get(baseline_key)
+            if state and (state.get('blocked') or not state.get('ready')):
+                return None
+            if self._has_cold_review_dependency(instruments, for_prefetch=True):
+                return key, instruments
+        except Exception:
+            pass
+        return None
+
+    def _cold_prefetch_funding(self, instruments, *, cache_only):
+        if self.phase3_mode >= 2 and (hasattr(self.market, 'phase3_funding') or self._ws_legs(instruments)):
+            return self._phase3_funding(instruments, cache_only=cache_only)
+        return self._cached_or_fetch_funding(instruments, watch_enabled=True, cache_only=cache_only)
+
+    def invalidate_cold_prefetch(self, deadline=None):
+        def acquire(lock):
+            return lock.acquire() if deadline is None else lock.acquire(timeout=max(0., deadline-time.monotonic()))
+
+        if not acquire(self._cold_lock):
+            return False
+        try:
+            if not acquire(self._review_cache_lock):
+                return False
+            try:
+                self.cold_generation += 1
+            finally:
+                self._review_cache_lock.release()
+            for future in self._cold_requests.values():
+                future.cancel()
+            self._cold_requests.clear()
+            if not acquire(self._cold_budget.condition):
+                return False
+            try:
+                self._cold_budget.condition.notify_all()
+            finally:
+                self._cold_budget.condition.release()
+            return True
+        finally:
+            self._cold_lock.release()
+
+    def _prefetch_fee(self, leg, remaining):
+        accounts, key = self.accounts, leg[0].market.key
+        if type(accounts) is Accounts:
+            staged = _ColdFeeReads(accounts, remaining)
+            Accounts.fees(staged, leg, refresh_leverage=False)
+            with accounts._fee_lock, self._review_cache_lock:
+                remaining()
+                at = staged._fee_refresh_times[key]
+                if accounts._fee_refresh_times.get(key, -math.inf) <= at:
+                    accounts._fee_refresh_times[key] = at
+                    for name in ('fee_snapshots', 'maker_fee_snapshots'):
+                        updated = Accounts._updated_fee(getattr(accounts, name), key, getattr(staged, name).get(key), at)
+                        setattr(accounts, name, updated)
+        else:
+            staged = copy(accounts)
+            names = [n for n in ('fee_snapshots', 'maker_fee_snapshots', '_fee_refresh_times') if hasattr(accounts, n)]
+            original = {n: getattr(accounts, n).get(key) for n in names}
+            for name in names:
+                setattr(staged, name, dict(getattr(accounts, name)))
+            staged.fees(leg, refresh_leverage=False, timeout=remaining())
+            with self._review_cache_lock:
+                remaining()
+                for name in names:
+                    shared, local = getattr(accounts, name), getattr(staged, name)
+                    if shared.get(key) is original[name]:
+                        if key in local:
+                            shared[key] = local[key]
+                        else:
+                            shared.pop(key, None)
+
+    def _prefetch_cold_leg(self, instrument, deadline, generation, mono):
+        def remaining():
+            left = deadline - mono()
+            if (left <= 0 or self._closed or generation != self.cold_generation or self.phase3_mode != 3
+                    or self.shutdown_requested or self.risk == 'STOP' or self.stop_file.exists()):
+                raise TimeoutError('cold_prefetch_cancelled')
+            return left
+
+        remaining()
+        leg = [instrument]
+        ex = instrument.market.exchange
+        if not self._cold_budget.acquire(ex, remaining, mono):
+            return False
+        success = False
+        try:
+            try:
+                self.fees_for(leg)
+            except ValueError:
+                self._prefetch_fee(leg, remaining)
+                self.fees_for(leg)
+            key = instrument.market.key
+            market = (_ColdMarketReads(self.market, remaining, key)
+                      if type(self.market) is MarketData else self.market)
+            remaining()
+            if self._ws_legs(leg):
+                success = True  # handed to WS coverage, no venue failure
+                return False
+            if hasattr(market, 'phase3_funding'):
+                if isinstance(market, _ColdMarketReads):
+                    market.phase3_funding(leg, self.clock(), cache_only=False)
+                    with self.market._funding_lock, self._review_cache_lock:
+                        remaining()
+                        market.publish(key)
+                else:
+                    market.phase3_funding(leg, self.clock(), cache_only=False, timeout=remaining())
+            else:
+                self._cached_or_fetch_funding(leg, watch_enabled=True,
+                                              fetch=lambda legs: market.funding(legs, timeout=remaining()),
+                                              before_publish=remaining)
+            remaining()
+            if is_oi_routed(instrument.market):
+                with self._review_cache_lock:
+                    missing = self._cached_oi_raw(instrument, self.clock()) is None
+                if missing:
+                    raw, = market.open_interest_payloads(leg, timeout=remaining())
+                    remaining()
+                    self._publish_review_oi(instrument, raw, before_publish=remaining)
+            remaining()
+            success = True
+        finally:
+            retry = not success and generation == self.cold_generation and not self._closed
+            self._cold_budget.finish(ex, mono() + .25 if retry else None)
+        remaining()
+        self.market.cached_turnovers(leg)
+        remaining()
+        ready = not self._has_cold_review_dependency(leg, for_prefetch=True)
+        remaining()
+        return ready
+
+    def prefetch_cold_instruments(self, instruments, *, deadline=None, generation=None,
+                                  monotonic=None, timeout_seconds=.75):
+        mono = monotonic or time.monotonic
+        if deadline is None:
+            deadline = mono() + float(timeout_seconds)
+        if generation is None:
+            generation = self.cold_generation
+        if (not math.isfinite(deadline) or len(instruments) != 2 or self.ws_covered(instruments)
+                or any(self.market.mapping.get(i.market.key) != i for i in instruments)):
+            return False
+        submitted = []
+        try:
+            with self._cold_lock:
+                if (self._closed or self.phase3_mode != 3 or generation != self.cold_generation
+                        or mono() >= deadline):
+                    return False
+                self._cold_requests = {k: f for k, f in self._cold_requests.items() if not f.done()}
+                futures = []
+                for inst in instruments:
+                    if self._ws_legs([inst]):
+                        continue
+                    key = inst.market.key
+                    future = self._cold_requests.get(key)
+                    if future is None:
+                        future = self._cold_prefetch_pool.submit(self._prefetch_cold_leg, inst, deadline, generation, mono)
+                        self._cold_requests[key] = future
+                        submitted.append(future)
+                    futures.append(future)
+            # Keep running futures indexed through timeout, including shared legs.
+            complete = bool(futures)
+            for future in futures:
+                try:
+                    complete = future.result(timeout=max(0., deadline - mono())) and complete
+                except Exception:
+                    complete = False
+            return complete
+        except Exception:
+            return False
+        finally:
+            for future in submitted:
+                future.cancel()
 
     def _cached_or_fetch_oi_payloads(self, instruments, *, failures=None, watch_enabled=False, cache_only=False):
         if not (watch_enabled or cache_only or self._review_cache_enabled()):
@@ -1169,15 +1628,7 @@ class Engine:
             failures.extend(dict(row, leg=missing[row['leg']][0]) for row in sub_failures)
         for (idx, inst), raw in zip(missing, fetched):
             rows[idx] = raw
-            if not isinstance(raw, list) or not raw:
-                continue
-            now = self.clock()
-            try:
-                _parse_instrument_oi(inst, raw, None, now, expected_market_id=self._expected_oi_market_id(inst))
-            except OI_DATA_ERRORS:
-                continue
-            with self._review_cache_lock:
-                self._oi_payload_cache[inst.market.key] = {'at': now, 'raw': deepcopy(raw)}
+            self._publish_review_oi(inst, raw)
         expired_cached = []
         now_after = self.clock()
         for idx, inst in enumerate(instruments):
@@ -1189,7 +1640,8 @@ class Engine:
                     )
                 except OI_DATA_ERRORS:
                     with self._review_cache_lock:
-                        self._oi_payload_cache.pop(inst.market.key, None)
+                        if self._cached_oi_raw(inst, self.clock()) is None:
+                            self._oi_payload_cache.pop(inst.market.key, None)
                     rows[idx] = []
                     expired_cached.append((idx, inst))
         if expired_cached:
@@ -1200,14 +1652,7 @@ class Engine:
                 failures.sort(key=lambda item: item['leg'])
             for (idx, inst), raw in zip(expired_cached, refetched):
                 rows[idx] = raw
-                if isinstance(raw, list) and raw:
-                    now = self.clock()
-                    try:
-                        _parse_instrument_oi(inst, raw, None, now)
-                    except OI_DATA_ERRORS:
-                        continue
-                    with self._review_cache_lock:
-                        self._oi_payload_cache[inst.market.key] = {'at': now, 'raw': deepcopy(raw)}
+                self._publish_review_oi(inst, raw)
         return rows
 
     @staticmethod
@@ -2022,6 +2467,44 @@ class Engine:
             self.next_fees = now + 30 if keys - set(rates) else min(now + 3600, max(now + 30, oldest + 3300))
             self.fee_keys=keys
 
+    def _native_baseline_writer(self):
+        return (Baseline is _NATIVE_BASELINE and type(self.baseline) is Baseline
+                and self.clock is _ORIG_TIME and time.time is _ORIG_TIME
+                and self.store is self.baseline.store and _native_baseline_store(self.store)
+                and all(method_unhooked(self.baseline, name, original) for name, original in _BASELINE_WRITERS.items()))
+
+    def _baseline_fallback_event(self, event_id, reason):
+        with self.store.transaction():
+            if not self.store.db.execute('SELECT 1 FROM events WHERE kind=? AND cid=? LIMIT 1',
+                                         ('BASELINE_WORKER_FALLBACK', event_id)).fetchone():
+                self.store.event('BASELINE_WORKER_FALLBACK', {'reason': reason}, cid=event_id)
+
+    @property
+    def _baseline_drain_deadline(self):
+        # A short concurrent close must not cancel a longer drain on another thread.
+        return getattr(self._baseline_drain, 'deadline', 0.)
+
+    def _baseline_write_active(self):
+        return (not self._closed or time.monotonic() < self._baseline_drain_deadline) and not self.store.closed
+
+    def _record_baseline(self, mids, bases, started, quotes_deadline):
+        active = self._baseline_write_active
+
+        def fallback():
+            if quotes_deadline is None and not mids:
+                self.baseline.record(mids, bases, at=started, active=active)
+            else:
+                self.baseline.record(mids, bases, at=started, active=active, quotes_valid=lambda:
+                                     quotes_deadline is not None and started <= self.clock() <= quotes_deadline)
+
+        if self._baseline_worker is not None and self._native_baseline_writer():
+            self._baseline_worker.record(mids, bases, started=started, quotes_deadline=quotes_deadline,
+                                         active=active, fallback=fallback)
+        elif self._baseline_worker is not None:
+            self._baseline_worker.replay('record', active, fallback, bases=bases, started=started)
+        else:
+            fallback()
+
     def refresh_baselines(self):
         bases=self.bases or ()
         started=self.clock()
@@ -2034,19 +2517,26 @@ class Engine:
                 mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])
             except Exception:
                 # Even a whole-round failure invalidates the old reference set.
-                self.baseline.record({},bases,at=started,active=lambda: not self._closed)
+                self._record_baseline({}, bases, started, None)
                 raise
             # Computation never owns the account/admission lock. Every bounded write
             # checks _closed under that same lock, including final quote publication.
             if not 0<=self.clock()-started<=20:
                 mids={}
-            self.baseline.record(mids,bases,at=started,active=lambda: not self._closed,
-                                 quotes_valid=lambda: 0<=self.clock()-started<=20)
             try:
-                self._sample_v2_baselines(started)
+                observations, sample_now = self._capture_v2_observations(started)
             except Exception as error:
+                observations, sample_now = (), started
                 details = exception_details(error)
                 self.background_error('exec-baseline-v2', details['error_type'], details['location'])
+            try:
+                self._record_baseline(mids, bases, started, started + 20 if mids else None)
+            finally:
+                try:
+                    self._persist_v2_observations(observations, sample_now)
+                except Exception as error:
+                    details = exception_details(error)
+                    self.background_error('exec-baseline-v2', details['error_type'], details['location'])
             prune_fn = getattr(self.store, 'prune_old_history', None)
             prune_now = self.clock()
             if callable(prune_fn) and not self._closed and prune_now - self._last_history_prune >= 300:
@@ -2057,20 +2547,20 @@ class Engine:
                     details = exception_details(error)
                     self.background_error('exec-history-prune', details['error_type'], details['location'])
 
-    def _sample_v2_baselines(self, started):
+    def _capture_v2_observations(self, started):
         """二期 V2 有向基线采样：HL 使用实时盘口 midPx，Lighter 仅使用新鲜 WS L2 盘口中价（绝不用陈旧成交价）。"""
         sample_now = self.clock()
         if self._closed or not 0 <= sample_now - started <= 20:
-            return
+            return (), sample_now
         try:
             vals = self.settings.read()['values']
             hl_on = vals.get('hl_data_enabled', 0) == 1
             lighter_on = vals.get('lighter_data_enabled', 0) == 1
             min_vol = dec(vals['sampling_min_quote_volume_usd'])
         except Exception:
-            return
+            return (), sample_now
         if not (hl_on or lighter_on):
-            return
+            return (), sample_now
         # 1. 获取采样时点新鲜未脱锚 USDC FX 证明（统一使用 sample_now，防止真实推进时钟下误判为未来时间）
         band = None
         snap = self.account_cache.value if self.account_cache.value is not None else self.snapshot
@@ -2082,24 +2572,24 @@ class Engine:
                         else require_trading_fx(raw_usdc, sample_now, coin='USDC'))
             except Exception:
                 band = None
-        if band is None and hasattr(self.market, 'spot_fx'):
+        if band is None and type(self.market) is MarketData and self.market._fx_lock.acquire(blocking=False):
             try:
-                fx_map = self.market.spot_fx(['USDC'])
-                sample_now = self.clock()
-                fx_rows = fx_map.get('USDC') if isinstance(fx_map, dict) else None
-                if fx_rows:
-                    band = trading_fx_band('USDC', fx_rows, sample_now)
+                cached = self.market._fx_cache.get('USDC')
+                if cached and 0 <= sample_now - cached['at'] < 30:
+                    band = trading_fx_band('USDC', cached['rows'], sample_now)
             except Exception:
                 band = None
+            finally:
+                self.market._fx_lock.release()
         if band is None or not 0 <= sample_now - started <= 20:
-            return
+            return (), sample_now
         fx_median = (dec(band['bid_min']) + dec(band['ask_max'])) / 2
         if fx_median <= 0:
-            return
+            return (), sample_now
         ticker_rows = self.market.last_ticker_rows() if hasattr(self.market, 'last_ticker_rows') else {}
         mapping = dict(getattr(self.market, 'mapping', None) or {})
         if not mapping:
-            return
+            return (), sample_now
         # 复用与协调器一致的歧义映射剔除规则：同一 market_key 命中多条确认映射时标为 None 并整条跳过。
         confirmed = {}
         for item in self.universe.mappings():
@@ -2192,8 +2682,22 @@ class Engine:
                         buy_leg[1], sell_leg[1], buy_leg[2], sell_leg[2],
                         str(buy_leg[3]), str(sell_leg[3]), str(fx_median),
                     ))
-        if observations:
-            self.baseline.record_v2(observations, now=sample_now, active=lambda: not self._closed)
+        return observations, sample_now
+
+    def _persist_v2_observations(self, observations, sample_now):
+        if observations and not self._closed:
+            active = self._baseline_write_active
+            def fallback():
+                self.baseline.record_v2(observations, now=sample_now, active=active)
+
+            if self._baseline_worker is not None and self._native_baseline_writer():
+                self._baseline_worker.record_v2(observations, sample_now=sample_now, active=active,
+                                                fallback=fallback)
+            elif self._baseline_worker is not None:
+                self._baseline_worker.replay('record_v2', active, fallback, observations=observations,
+                                             sample_now=sample_now)
+            else:
+                fallback()
 
     def start_background(self,bases):
         self.bases=tuple(bases)
@@ -2207,36 +2711,73 @@ class Engine:
             if not self._closed:
                 self.store.event('BACKGROUND_FAILED',dict(worker=worker,error_type=kind,location=location))
 
+    def _close_untimed(self, owner, close, deadline):
+        # Older adapters only provide a blocking close(). A retry must wait for
+        # the same call, even after the caller's first deadline expired.
+        pending = Future()
+        existing = self._untimed_closes.setdefault(id(owner), pending)
+        if existing is pending:
+            def finish():
+                try:
+                    pending.set_result(close())
+                except Exception as error:
+                    pending.set_exception(error)
+            threading.Thread(target=finish, name='exec-close', daemon=True).start()
+        try:
+            return existing.result(timeout=max(0., deadline - time.monotonic())) is not False
+        except TimeoutError:
+            return False
+
     def close(self, *, worker_timeout=10.0):
-        with self._coordinator_lock, self._lifecycle_lock:
-            self._closed=True
-            if self._watch and not self.store.closed:
-                self._abandon_watches()
-        mark_closing = getattr(self.accounts, 'mark_closing', None)
-        if callable(mark_closing):
-            mark_closing()
+        deadline = time.monotonic() + max(0.0, float(worker_timeout))
+        self._closed = True
         for worker in self.workers:
             stopped_ev = getattr(worker, 'stopped', None)
             if stopped_ev is not None:
                 stopped_ev.set()
-        deadline = time.monotonic() + max(0.0, float(worker_timeout))
-        all_stopped = True
+        if self._baseline_worker is not None:
+            self._baseline_worker.request_stop()
+        all_stopped = self.invalidate_cold_prefetch(deadline)
+        mark_closing = getattr(self.accounts, 'mark_closing', None)
+        if isinstance(self.accounts, Accounts):
+            if self.accounts.mark_closing(deadline=deadline) is False:
+                all_stopped = False
+        elif callable(mark_closing):
+            mark_closing()
+        with ExitStack() as held:
+            for lock in (self._coordinator_lock, self._lifecycle_lock):
+                if not lock.acquire(timeout=max(0., deadline - time.monotonic())):
+                    all_stopped = False
+                    break
+                held.callback(lock.release)
+            else:
+                if self._watch and not self.store.closed:
+                    self._abandon_watches()
         for worker in self.workers:
             remaining = max(0.0, deadline - time.monotonic())
-            try:
+            if _supported_options(worker.close, timeout=remaining):
                 stopped_ok = worker.close(timeout=remaining)
-            except TypeError:
-                stopped_ok = worker.close()
+            else:
+                stopped_ok = self._close_untimed(worker, worker.close, deadline)
             if stopped_ok is False:
                 all_stopped = False
-        self.close_complete = all_stopped
-        close_accounts = getattr(self.accounts, 'close', None)
-        if callable(close_accounts):
+        if self._baseline_worker is not None:
+            self._baseline_drain.deadline = deadline
             try:
-                close_accounts(wait=all_stopped)
-            except TypeError:
-                close_accounts()
-        self._ioc_pool.shutdown(wait=True)
+                remaining = max(0., deadline - time.monotonic())
+                all_stopped = self._baseline_worker.close(timeout=remaining) and all_stopped
+            finally:
+                self._baseline_drain.deadline = 0.
+        all_stopped = _shutdown_pool(self._cold_prefetch_pool, deadline, cancel=True) and all_stopped
+        all_stopped = _shutdown_pool(self._ioc_pool, deadline, cancel=False) and all_stopped
+        close_accounts = getattr(self.accounts, 'close', None)
+        if isinstance(self.accounts, Accounts):
+            if close_accounts(wait=True, deadline=deadline) is False:
+                all_stopped = False
+        elif callable(close_accounts):
+            options = _supported_options(close_accounts, wait=True)
+            all_stopped = self._close_untimed(self.accounts, lambda: close_accounts(**options), deadline) and all_stopped
+        self.close_complete = all_stopped
         return all_stopped
 
     def _observe_stop_file(self):
@@ -2272,6 +2813,7 @@ class Engine:
         if self.executor.pending_writes:
             return False
         active = self.store.pairs(active=True)
+        self._cold_active_bases = frozenset(p.get('base') for p in active)
         if any(p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') not in (None, 'DONE')
                and p['id'] != reserved_pair for p in active):
             return False
@@ -2296,14 +2838,27 @@ class Engine:
                 if order['cid'] not in ignore_cids and order.get('post_only_cancelled') is not True:
                     recent += 1
                     rejected += order['state'] == 'REJECTED' or order.get('rejected', False)
-        local_ok=(self.store.meta('single_failures',0)<3 and (not recent or dec(rejected)/recent<=dec('.3')))
-        return (local_ok and not exposed and self.risk=='RUN' and not self._equity_admin_active and not self.stops
-                and not self.executor.pending_writes and not any(o['cid'] not in ignore_cids
-                    for o in self.executor.iter_orders(states=NONTERMINAL))
-                and not self.store.meta('position_mismatch')
-                and self.store.meta('daily_loss_day')!=day(self.clock())
-                and not self.store.meta('flatten_requested')
-                and self.store.meta('state') not in ('HALTED','HALTING') and 0<=self.clock()-self.last_reconcile<60)
+        if (exposed or self.risk != 'RUN' or self._equity_admin_active or self.stops
+                or self.executor.pending_writes or (recent and dec(rejected)/recent > dec('.3'))
+                or any(o['cid'] not in ignore_cids for o in self.executor.iter_orders(states=NONTERMINAL))):
+            return False
+        store = self.store
+        if (type(store) is Store and store._review_cache_tid == threading.get_ident()
+                and method_unhooked(store, 'meta', _ORIG_STORE_META)
+                and method_unhooked(store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                and method_unhooked(store, 'cached_meta', _ORIG_CACHED_META)):
+            # Read all five opening gates at the same SQLite snapshot, including
+            # commits from other connections since the previous screening read.
+            with store.lock:
+                flags = {key: json.loads(value) for key, value in store.db.execute(
+                    "SELECT key,value FROM meta WHERE key IN "
+                    "('single_failures','position_mismatch','daily_loss_day','flatten_requested','state')")}
+            meta = flags.get
+        else:
+            meta = getattr(store, 'cached_meta', store.meta)
+        return (meta('single_failures', 0) < 3 and not meta('position_mismatch')
+                and meta('daily_loss_day') != day(self.clock()) and not meta('flatten_requested')
+                and meta('state') not in ('HALTED', 'HALTING') and 0 <= self.clock()-self.last_reconcile < 60)
 
     def startup(self,bases=()):
         recover_watches = getattr(self.store, 'recover_watches', None)
@@ -2648,7 +3203,7 @@ class Engine:
             self.risk = 'STOP'
             self.last_reconcile = 0
             try:
-                if (snapshot.get('snapshot_version') != self.store.meta('account_snapshot_version')
+                if (snapshot.get('snapshot_version') != getattr(self.store, 'cached_meta', self.store.meta)('account_snapshot_version')
                         or day(snapshot['captured_at']) != today
                         or day(snapshot.get('accounting_at', snapshot['captured_at'])) != today
                         or (self.store.meta('program_daily_upnl') or {}).get('day') != today
@@ -2992,41 +3547,74 @@ class Engine:
         with self._coordinator_lock:
             return self._ingest(payload)
 
+    def ws_diag_metrics(self):
+        def summary(samples):
+            row = self._latency_summary(samples.copy())
+            return dict(count=row.get('count', 0), p50_ms=row.get('p50_ms'),
+                        p95_ms=row.get('p95_ms'), max_ms=row.get('max_ms'))
+
+        return dict(counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
+                    first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
+                    review_by_reason={k: summary(v) for k, v in self._ws_review_by_reason.copy().items()})
+
     def ingest_ws(self, candidate: Candidate, now=None):
-        with self._coordinator_lock:
+        with self._coordinator_lock, ExitStack() as screening:
             self.last_ingest_yielded = False
             if not isinstance(candidate, Candidate) or self.phase3_mode not in (1, 3):
+                self.ws_diag_counts['inactive_or_invalid'] += 1
                 return
             now = self.clock() if now is None else now
             self.ws_counts['received'] += 1
             legs = [self.ws_markets.get(k) for k in (candidate.buy_key, candidate.sell_key)]
             if None in legs or not self.ws_covered(legs):
+                self.ws_diag_counts['coverage_dropped'] += 1
                 return
             self.prewarmer.prioritize(legs)
             try:
                 self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs, build_books=False)
             except AdmissionError:
+                self.ws_diag_counts['snapshot_dropped'] += 1
                 return
             self.ws_counts['valid'] += 1
             if not 0 <= now - candidate.received_at <= 1:
+                self.ws_diag_counts['stale_dropped'] += 1
                 return
+            review_reads = getattr(self.store, 'review_read_cache', nullcontext)
+            if hasattr(self.stops, 'flush'):
+                self.stops.flush()
+            screening.enter_context(review_reads())
             if self.phase3_mode == 3 and self.limits.program_scope and self._refresh_pending():
+                screening.close()
                 if not self._certify_refresh_pending_locally():
+                    self.ws_diag_counts['refresh_certify_dropped'] += 1
                     return
+                if hasattr(self.stops, 'flush'):
+                    self.stops.flush()
+                screening.enter_context(review_reads())
                 now = self.clock()
                 try:
                     self._ws_snapshot(legs, self.opening_limits, candidate.token.epochs, build_books=False)
                 except AdmissionError:
+                    self.ws_diag_counts['refresh_snapshot_dropped'] += 1
                     return
+            has_uncommitted = getattr(self.stops, 'has_uncommitted', None)
+            if callable(has_uncommitted) and has_uncommitted():
+                screening.close()
+                self.stops.flush()
+                screening.enter_context(review_reads())
+                now = self.clock()
             if not 0 <= now - candidate.received_at <= 1:
+                self.ws_diag_counts['stale_dropped'] += 1
                 return
             if not self.can_open():
+                self.ws_diag_counts['open_gate_dropped'] += 1
                 if self.active_maker_pair() is not None:
                     self.ws_counts['maker_exclusive_dropped'] += 1
                 return
             key = (candidate.buy_key, candidate.sell_key)
             revision = (candidate.token.epochs, candidate.token.revisions)
             if self._ws_recent.get(key) == revision:
+                self.ws_diag_counts['dedup_skipped'] += 1
                 return
             self._ws_recent[key] = revision
             total_ms = (now - candidate.received_at) * 1000
@@ -3035,7 +3623,26 @@ class Engine:
             self.ws_latency['local_receipt_to_review'].append(total_ms)
             self.ws_latency['rx_to_enqueue'].append(rx_ms)
             self.ws_latency['enqueue_to_review'].append(total_ms - rx_ms)
-            return self._review_claimed(None, now, candidate=candidate)
+            self.ws_latency['first_enqueue_to_review'].append(max(0., (now - candidate.enqueued_at) * 1000))
+            # Only the coordinator owns this call and its reason, including None-returning rejections.
+            self._ws_review_reason = 'reviewed'
+            reason = 'review_error'
+            started = time.monotonic()
+            try:
+                pair = self._review_claimed(None, now, candidate=candidate, screening=screening)
+                reason = self._ws_review_reason
+                if isinstance(pair, dict):
+                    reason = (pair.get('release_rejection') or pair.get('send_rejection') or
+                              pair.get('exit_reason') or pair.get('state') or reason)
+                return pair
+            finally:
+                elapsed = (time.monotonic() - started) * 1000
+                self._ws_review_ms.append(elapsed)
+                samples = self._ws_review_by_reason.get(reason)
+                if samples is None and len(self._ws_review_by_reason) < 16:
+                    self._ws_review_by_reason[reason] = samples = deque(maxlen=64)
+                if samples is not None:
+                    samples.append(elapsed)
 
     def _finish_watch(self, item, reason, stage, **details):
         self.store.skip(item.trigger_id, reason, stage=stage, watch_attempts=item.attempts, **details)
@@ -3151,12 +3758,18 @@ class Engine:
                 quote['fx_band'] = deepcopy(fx_band)
             return books, quote, evidence, True
 
-    def _review_claimed(self, payload, claimed_at, *, item=None, candidate=None):
+    def _review_claimed(self, payload, claimed_at, *, item=None, candidate=None, screening=None):
         with ExitStack() as open_stack:
             return self._review_claimed_with_stack(
-                payload, claimed_at, item=item, candidate=candidate, open_stack=open_stack)
+                payload, claimed_at, item=item, candidate=candidate, open_stack=open_stack, screening=screening)
 
-    def _review_claimed_with_stack(self, payload, claimed_at, *, item=None, candidate=None, open_stack):
+    def _require_current_mapping(self, now):
+        mapping_at = (self.store.meta_at('mapping') if hasattr(self.store, 'meta_at')
+                      else self.store.meta('mapping')['at'])
+        if isinstance(mapping_at, bool) or now - mapping_at > 21600:
+            raise ValueError('reference_data_stale')
+
+    def _review_claimed_with_stack(self, payload, claimed_at, *, item=None, candidate=None, open_stack, screening=None):
         identity = payload['id'] if candidate is None else 'ws-' + uuid.uuid4().hex
         observed = candidate is not None and self.phase3_mode == 1
         claimed = False
@@ -3170,28 +3783,39 @@ class Engine:
             self._observe_stop_file()
             initial_stop_epoch = self._stop_epoch
         try:
-            markets=([Market.from_payload(payload[k]) for k in ('buy_market_key','sell_market_key')]
-                     if candidate is None else [self.ws_markets[k].market for k in (candidate.buy_key, candidate.sell_key)])
-            key = tuple(m.key for m in markets)
-            if item is None:
-                # A queued trigger remains admissible for 120s after opened_at.
-                self._watch_recent_until = {k: end for k, end in self._watch_recent_until.items()
-                                            if end + 120 > now}
-                opened = timestamp(payload['opened_at']) if candidate is None else candidate.first_seen_at
-                if key in self._watch or opened < self._watch_recent_until.get(key, 0.0):
-                    if candidate is not None:
+            # The initial WS gate and both ownership checks share one read pass.
+            # Unwind it before settings diagnostics, risk certification or error audits.
+            try:
+                markets=([Market.from_payload(payload[k]) for k in ('buy_market_key','sell_market_key')]
+                         if candidate is None else [self.ws_markets[k].market for k in (candidate.buy_key, candidate.sell_key)])
+                key = tuple(m.key for m in markets)
+                if item is None:
+                    # A queued trigger remains admissible for 120s after opened_at.
+                    self._watch_recent_until = {k: end for k, end in self._watch_recent_until.items()
+                                                if end + 120 > now}
+                    opened = timestamp(payload['opened_at']) if candidate is None else candidate.first_seen_at
+                    if key in self._watch or opened < self._watch_recent_until.get(key, 0.0):
+                        if candidate is not None:
+                            self._ws_review_reason = 'watch_duplicate'
+                            return
+                        self.store.skip(identity, 'filter_or_open_gate', stage='watch_duplicate')
                         return
-                    self.store.skip(identity, 'filter_or_open_gate', stage='watch_duplicate')
+                mapping=self.market.mapping
+                unmapped=[str(m.key) for m in markets if m.key not in mapping]
+                if unmapped:
+                    if candidate is not None:
+                        self._ws_review_reason = 'market_unmapped'
+                    if screening is not None:
+                        screening.close()
+                    self.store.skip(identity,'market_unmapped',stage='review',markets=unmapped)
+                    self._watch.pop(key, None)
                     return
-            mapping=self.market.mapping
-            unmapped=[str(m.key) for m in markets if m.key not in mapping]
-            if unmapped:
-                self.store.skip(identity,'market_unmapped',stage='review',markets=unmapped)
-                self._watch.pop(key, None)
-                return
-            instruments=[mapping[m.key] for m in markets]
-            for i in instruments:
-                self.external.check_order(dict(instrument=i.dump()))
+                instruments=[mapping[m.key] for m in markets]
+                for i in instruments:
+                    self.external.check_order(dict(instrument=i.dump()))
+            finally:
+                if screening is not None:
+                    screening.close()
             config=self.settings.read()
             if config.get('fallback') is True:
                 raise ValueError('config_unreadable')
@@ -3232,94 +3856,103 @@ class Engine:
             active=self.store.pairs(active=True)
             if len(active)>=min(3,values['max_open_pairs']) or any(p['base']==base for p in active):
                 raise ValueError('position_limit')
-            mapping_at = (self.store.meta_at('mapping') if hasattr(self.store, 'meta_at')
-                          else self.store.meta('mapping')['at'])
-            if isinstance(mapping_at, bool) or now-mapping_at>21600:
-                raise ValueError('reference_data_stale')
+            if candidate is None:
+                self._require_current_mapping(now)
             baseline = self._require_pair_baseline(base, instruments, persist_unchanged=candidate is None)
-            opening_limits.flat(baseline)
-            ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
-            if ws_legs:
-                self.prewarmer.prioritize(ws_legs)
-                _, token = self._ws_snapshot(ws_legs, opening_limits, candidate.token.epochs if candidate else None,
-                                             build_books=False)
-                context.update(ws_epochs=token.epochs, phase3_version=self.phase3_version, ws_session=self.ws_session)
-            if candidate is not None:
-                context.update(first_seen_at=candidate.first_seen_at, received_at=candidate.received_at)
-            cached_turnovers=getattr(self.market,'cached_turnovers',None)
-            if cached_turnovers is not None:
+            # Baseline maintenance above can write. The WS book review below is
+            # cache-only and ends before claims, leverage changes or order gates.
+            review_reads = getattr(self.store, 'review_read_cache', nullcontext) if candidate is not None else nullcontext
+            with ExitStack() as book_screening:
+                book_screening.enter_context(review_reads())
+                opening_limits.flat(baseline)
+                ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
+                if ws_legs:
+                    self.prewarmer.prioritize(ws_legs)
+                    _, token = self._ws_snapshot(ws_legs, opening_limits, candidate.token.epochs if candidate else None,
+                                                 build_books=False)
+                    context.update(ws_epochs=token.epochs, phase3_version=self.phase3_version, ws_session=self.ws_session)
+                if candidate is not None:
+                    context.update(first_seen_at=candidate.first_seen_at, received_at=candidate.received_at)
+                cached_turnovers=getattr(self.market,'cached_turnovers',None)
+                if cached_turnovers is not None:
+                    try:
+                        self.validate_volumes(instruments,values,cached_turnovers(instruments))
+                    except ValueError as vol_error:
+                        if str(vol_error)=='volume_too_low':
+                            raise
+                # 越过全部纯本地门禁，进入可能触发公私网络 I/O 或下单执行的重度阶段
+                self.last_ingest_yielded=True
+                self.requested_markets.update(i.market.key for i in instruments)
                 try:
-                    self.validate_volumes(instruments,values,cached_turnovers(instruments))
-                except ValueError as vol_error:
-                    if str(vol_error)=='volume_too_low':
-                        raise
-            # 越过全部纯本地门禁，进入可能触发公私网络 I/O 或下单执行的重度阶段
-            self.last_ingest_yielded=True
-            self.requested_markets.update(i.market.key for i in instruments)
-            try:
-                fees=self.fees_for(instruments)
-            except ValueError:
-                if item is not None or hot:
-                    raise AdmissionError('actual_fee_missing_or_stale') from None
-                self.accounts.fees(instruments)
-                fees=self.fees_for(instruments)
-            pending_leverage = None
-            try:
-                if (item is not None or hot) and isinstance(self.accounts, Accounts):
-                    self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
-                elif (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
-                        and 'check_instruments' not in vars(self.accounts)):
-                    self.accounts.check_instruments(instruments, use_cached_settings=True)
-                else:
-                    self.accounts.check_instruments(instruments)
-            except LeverageMismatch as mismatch:
-                pending_leverage = mismatch
-            except BitgetLeverageSkipped as error:
-                outcome = 'leverage_set_skipped'
-                record_leverage_outcome(self.store, error, exchange='bitget', symbol=error.symbol,
-                                        step='check_instruments', outcome=outcome)
-                raise AdmissionError(outcome) from None
-            review_options = {}
-            if ws_legs:
-                review_options['ws_epochs'] = context['ws_epochs']
-            if item is not None and not hot:
-                if not ws_legs and self.phase3_mode < 2 and self._has_cold_review_dependency(instruments):
-                    self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
-                    return
-                review_options['timeout_seconds'] = 0.75
-            elif not ws_legs and self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
-                review_options['prefetched_book_attempt'] = self._prefetch_review_books(
-                    instruments, fees, baseline, values, opening_limits)
-            try:
-                funding=(self._phase3_funding(instruments, cache_only=item is not None) if self.phase3_mode >= 2 or hot else
-                         self._cached_or_fetch_funding(instruments, watch_enabled=values.get('watch_window_seconds', 0) > 0,
-                                                       cache_only=item is not None))
-                if (not isinstance(funding,(list,tuple)) or len(funding)!=2
-                        or any(not isinstance(row,dict) or not row for row in funding)):
-                    raise ValueError('funding_unavailable')
-            except Exception:
-                raise AdmissionError('funding_unavailable') from None
-            opening_limits.funding(funding)
-            turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot
-                       else self.check_volumes(instruments,values))
-            aster_bucket = self._aster_bucket(instruments, turnovers)
-            if aster_bucket is not None:
-                self.aster_volume_buckets['evaluated:' + aster_bucket] += 1
-            if values.get('watch_window_seconds', 0) > 0:
-                # 过期/临近结算的资费与无效费率都不能被瞬时盘口失败掩盖。
-                at = self.clock()
-                if any(not row.get('history_ok') or not 0 <= at-row['captured_at'] <= 300
-                       or dec(row['next'])-dec(at) < open_buffer_seconds(row) for row in funding):
-                    raise AdmissionError('funding_unknown_or_near')
-                if any(max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding):
-                    raise AdmissionError('funding_blacklist')
-                if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
-                    raise AdmissionError('fee_or_market_invalid')
-                watch_eligible = candidate is None
-            review_args = instruments, fees, funding, turnovers, baseline, config
-            books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
+                    fees=self.fees_for(instruments)
+                except ValueError:
+                    if item is not None or hot:
+                        raise AdmissionError('actual_fee_missing_or_stale') from None
+                    self.accounts.fees(instruments)
+                    fees=self.fees_for(instruments)
+                pending_leverage = None
+                try:
+                    if (item is not None or hot) and isinstance(self.accounts, Accounts):
+                        self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
+                    elif (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
+                            and 'check_instruments' not in vars(self.accounts)):
+                        self.accounts.check_instruments(instruments, use_cached_settings=True)
+                    else:
+                        self.accounts.check_instruments(instruments)
+                except LeverageMismatch as mismatch:
+                    pending_leverage = mismatch
+                except BitgetLeverageSkipped as error:
+                    book_screening.close()  # record_leverage_outcome writes its audit
+                    outcome = 'leverage_set_skipped'
+                    record_leverage_outcome(self.store, error, exchange='bitget', symbol=error.symbol,
+                                            step='check_instruments', outcome=outcome)
+                    raise AdmissionError(outcome) from None
+                review_options = {}
+                if ws_legs:
+                    review_options['ws_epochs'] = context['ws_epochs']
+                if item is not None and not hot:
+                    if not ws_legs and self.phase3_mode < 2 and self._has_cold_review_dependency(instruments):
+                        self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
+                        return
+                    review_options['timeout_seconds'] = 0.75
+                elif not ws_legs and self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
+                    review_options['prefetched_book_attempt'] = self._prefetch_review_books(
+                        instruments, fees, baseline, values, opening_limits)
+                try:
+                    funding=(self._phase3_funding(instruments, cache_only=item is not None) if self.phase3_mode >= 2 or hot else
+                             self._cached_or_fetch_funding(instruments, watch_enabled=values.get('watch_window_seconds', 0) > 0,
+                                                           cache_only=item is not None))
+                    if (not isinstance(funding,(list,tuple)) or len(funding)!=2
+                            or any(not isinstance(row,dict) or not row for row in funding)):
+                        raise ValueError('funding_unavailable')
+                except Exception:
+                    raise AdmissionError('funding_unavailable') from None
+                opening_limits.funding(funding)
+                turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot
+                           else self.check_volumes(instruments,values))
+                aster_bucket = self._aster_bucket(instruments, turnovers)
+                if aster_bucket is not None:
+                    self.aster_volume_buckets['evaluated:' + aster_bucket] += 1
+                if values.get('watch_window_seconds', 0) > 0:
+                    # 过期/临近结算的资费与无效费率都不能被瞬时盘口失败掩盖。
+                    at = self.clock()
+                    if any(not row.get('history_ok') or not 0 <= at-row['captured_at'] <= 300
+                           or dec(row['next'])-dec(at) < open_buffer_seconds(row) for row in funding):
+                        raise AdmissionError('funding_unknown_or_near')
+                    if any(max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding):
+                        raise AdmissionError('funding_blacklist')
+                    if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
+                        raise AdmissionError('fee_or_market_invalid')
+                    watch_eligible = candidate is None
+                review_args = instruments, fees, funding, turnovers, baseline, config
+                books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
+                if candidate is not None:
+                    # Rejected WS books need no catalog read. Verify the live
+                    # timestamp before qualification, a claim or a leverage change.
+                    self._require_current_mapping(self.clock())
             if observed:
                 self.ws_counts['qualified'] += 1
+                self._ws_review_reason = 'qualified'
                 return
             if candidate is not None and pending_leverage is not None:
                 self._claim_ws(identity, context)
@@ -3447,6 +4080,7 @@ class Engine:
                         'review_rejected', 'size_too_small', 'config_unreadable') else 'review_failed_closed')
             if candidate is not None:
                 self.ws_counts[reason] += 1
+                self._ws_review_reason = reason
                 if reason == 'review_failed_closed':
                     self._record_ws_review_failure(candidate, error)
                 if not claimed:

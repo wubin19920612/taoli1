@@ -2,9 +2,11 @@
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from copy import deepcopy
 from itertools import islice
@@ -33,8 +35,10 @@ from .policy import Instrument
 
 
 _PATH_LOCKS = WeakValueDictionary()
+_MEASURED_PATH_LOCKS = WeakValueDictionary()
 _PATH_LOCK_GUARD = threading.Lock()
 _RAW_META_CACHE = object()
+_TABLE_CACHE = object()
 _META_MISSING = object()
 _IMMUTABLE_SCALAR_TYPES = (str, int, float, bool)
 _PRUNABLE_EVENT_KINDS = frozenset((
@@ -194,6 +198,95 @@ def _sync_pair_extra_trigger_refs(conn, *, limit=None, after_pair_id='', max_ref
     return synced, has_unparseable, has_more, last_id
 
 
+class _MeasuredRLock:
+    """Measure completed outer acquisitions, including Condition.wait release/restore."""
+
+    def __init__(self, lock):
+        self._lock = lock
+        self._samples = deque(maxlen=256)
+        self._depth = 0
+        self._acquired = None
+        self._wait_ms = 0.0
+
+    def __getattr__(self, name):
+        return getattr(self._lock, name)
+
+    @staticmethod
+    def _before_acquire():
+        try:
+            return time.monotonic()
+        except Exception:
+            return None
+
+    def _start(self, before):
+        try:
+            self._acquired = time.monotonic() if before is not None else None
+            if self._acquired is not None:
+                self._wait_ms = (self._acquired - before) * 1000
+        except Exception:
+            self._acquired = None
+
+    def _finish(self):
+        acquired, self._acquired = self._acquired, None
+        if acquired is not None:
+            try:
+                self._samples.append((self._wait_ms, (time.monotonic() - acquired) * 1000))
+            except Exception:
+                pass  # A lost metric must not prevent a native unlock.
+
+    def acquire(self, *args, **kwargs):
+        if self._lock._is_owned():
+            acquired = self._lock.acquire(*args, **kwargs)
+            self._depth += 1
+            return acquired
+        before = self._before_acquire()
+        acquired = self._lock.acquire(*args, **kwargs)
+        if acquired:
+            self._depth = 1
+            self._start(before)
+        return acquired
+
+    __enter__ = acquire
+
+    def release(self):
+        try:
+            if self._lock._is_owned() and self._depth:
+                self._depth -= 1
+                if self._depth == 0:
+                    self._finish()
+        finally:
+            self._lock.release()
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def _release_save(self):
+        if self._lock._is_owned():
+            self._finish()
+            self._depth = 0
+        return self._lock._release_save()
+
+    def _acquire_restore(self, state):
+        before = self._before_acquire()
+        self._lock._acquire_restore(state)
+        self._depth = state[0]
+        self._start(before)
+
+    def samples(self):
+        return self._samples.copy()
+
+
+def _timing_summary(values):
+    values = sorted(values)
+    n = len(values)
+
+    def percentile(p):
+        return values[(n * p - 1) // 100] if n else 0.0
+
+    return dict(count=n, p50_ms=percentile(50), p95_ms=percentile(95),
+                p99_ms=percentile(99), max_ms=values[-1] if n else 0.0)
+
+
 def path_lock(path):
     with _PATH_LOCK_GUARD:
         key = str(Path(path).resolve()).casefold() if str(path) != ':memory:' else object()
@@ -201,7 +294,13 @@ def path_lock(path):
         if lock is None:
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
-        return lock
+        if os.environ.get('CROSSEX_OPTW_LOCK_METRICS', '1') == '0':
+            return lock
+        measured = _MEASURED_PATH_LOCKS.get(key)
+        if measured is None:
+            measured = _MeasuredRLock(lock)
+            _MEASURED_PATH_LOCKS[key] = measured
+        return measured
 
 
 def encode(value):
@@ -306,13 +405,163 @@ def _catalog_index(obj):
     return obj.get('at', 0), MappingProxyType(_IsolatedIndex(by_symbol))
 
 
+def _baseline_edit_clean(revision, previous):
+    return (revision[1] == previous.revision[1]
+            or (revision[2] is not None and revision[2] < previous.since))
+
+
+def _window_proven(proofs, key, previous):
+    since = proofs.get(key, {}).get((previous.revision, previous.until))
+    return since is not None and since <= previous.since
+
+
+def _remember_window_proof(proofs, key, revision, since, until):
+    # Keep a few exact bounds: an in-flight round and an on-demand read may
+    # advance independently. A narrow read cannot certify a wider entry.
+    proof = (revision, until)
+    recent = proofs.get(key, {})
+    if proof not in recent or since < recent[proof]:
+        if len(proofs) >= 4096 and not recent:
+            proofs.clear()
+        proofs[key] = {**dict(list(recent.items())[-3:]), proof: since}
+
+
+def _keys_without_future(db, proofs, revisions, until):
+    """Rule out both kinds of rows that a later right boundary could admit."""
+    clear = set(revisions)
+    keys = [key for key, rev in revisions.items() if (rev, until) not in proofs.get(key, {})]
+    for start in range(0, len(keys), 500):
+        chunk = keys[start:start+500]
+        params = ','.join('?' for _ in chunk)
+        clear.difference_update(row[0] for row in db.execute(
+            'SELECT pair_key FROM baseline_samples INDEXED BY baseline_samples_at '
+            f'WHERE at > ? AND pair_key IN ({params})', [until, *chunk]))
+        clear.difference_update(row[0] for row in db.execute(
+            f'SELECT DISTINCT pair_key FROM baseline_samples WHERE pair_key IN ({params}) AND bucket > ?',
+            [*chunk, int(until // SAMPLE_SECONDS)]))
+    return clear
+
+
+def _bucket_range_safe(db, key, since, until, *, reject_future=False):
+    lo, hi = int(since // SAMPLE_SECONDS), int(until // SAMPLE_SECONDS)
+    mismatch = '(at < bucket * ? OR at >= (bucket + 1) * ?)'
+    condition = f'(bucket > ? OR {mismatch})' if reject_future else f'bucket <= ? AND {mismatch}'
+    return db.execute(
+        f'SELECT 1 FROM baseline_samples WHERE pair_key=? AND bucket>=? AND {condition} LIMIT 1',
+        (key, lo, hi, SAMPLE_SECONDS, SAMPLE_SECONDS)).fetchone() is None
+
+
+def _window_samples(db, key, since, until):
+    return db.execute(
+        'SELECT bucket,at,bps FROM baseline_samples WHERE pair_key=? AND bucket>=? AND bucket<=? '
+        'AND at>=? AND at<=? ORDER BY bucket',
+        (key, int(since // SAMPLE_SECONDS), int(until // SAMPLE_SECONDS), since, until))
+
+
+def _aligned_samples(records):
+    rows = []
+    aligned = True
+    for bucket, at, bps in records:
+        if not bucket * SAMPLE_SECONDS <= at < (bucket + 1) * SAMPLE_SECONDS:
+            aligned = False
+        rows.append((at, bps))
+    return rows, aligned
+
+
+class _DeadlineLock:
+    """Thread-local view of the Store RLock during a fallback attempt."""
+    def __init__(self, lock, deadline=None, max_wait=None):
+        self.lock = lock
+        self.deadline = deadline
+        self.max_wait = max_wait
+
+    def __getattr__(self, name):
+        return getattr(self.lock, name)
+
+    def acquire(self, blocking=True, timeout=-1):
+        if not blocking:
+            return self.lock.acquire(False)
+        cap = None if timeout < 0 else timeout
+        if self.max_wait is not None:
+            cap = self.max_wait if cap is None else min(cap, self.max_wait)
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            cap = remaining if cap is None else min(cap, remaining)
+        return self.lock.acquire(timeout=-1 if cap is None else cap)
+
+    def __enter__(self):
+        if not self.acquire():
+            raise sqlite3.OperationalError('database is locked')
+        return self
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
 class Store(PublicStore):
     _baseline_snapshot = False
 
+    @property
+    def lock(self):
+        # active_transaction and other baseline reads take this lock before
+        # entering transaction(). Bound those acquisitions on the replay thread too.
+        return getattr(self._write_budget, 'lock', self._lock)
+
+    @lock.setter
+    def lock(self, lock):
+        self._lock = lock
+
+    @contextmanager
+    def bounded_write_budget(self, deadline=None, *, max_wait=None):
+        previous = getattr(self._write_budget, 'lock', None)
+        if previous is not None:
+            if previous.deadline is not None:
+                deadline = previous.deadline if deadline is None else min(previous.deadline, deadline)
+            if previous.max_wait is not None:
+                max_wait = previous.max_wait if max_wait is None else min(previous.max_wait, max_wait)
+        self._write_budget.lock = _DeadlineLock(self._lock, deadline, max_wait)
+        try:
+            yield
+        finally:
+            if previous is None:
+                del self._write_budget.lock
+            else:
+                self._write_budget.lock = previous
+
+    @contextmanager
+    def _nonblocking_transaction_lock(self):
+        with self.lock:
+            if self.db.in_transaction:
+                yield
+                return
+            prev_busy = self.db.execute('PRAGMA busy_timeout').fetchone()[0]
+            try:
+                self.db.execute('PRAGMA busy_timeout=0')
+                yield
+            finally:
+                self.db.execute(f'PRAGMA busy_timeout={int(prev_busy)}')
+
+    def lock_metrics(self):
+        """Nearest-rank timings of the last 256 completed outer lock intervals."""
+        samples = self.lock.samples() if isinstance(self.lock, _MeasuredRLock) else ()
+        return dict(wait_ms=_timing_summary(w for w, _ in samples),
+                    hold_ms=_timing_summary(h for _, h in samples))
+
     def __init__(self, path):
+        self._write_budget = threading.local()
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
         self._ro_cache = {}
+        self._no_future_after = {}
+        self._review_cache_depth = 0
+        self._review_cache_epoch = None
+        self._review_cache_tid = None
+        self._review_reads = {}
+        self._review_reads_epoch = None
+        self._last_data_version = None
+        self._local_write_seq = 0
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
         self._path = str(path)
@@ -488,6 +737,8 @@ class Store(PublicStore):
                     # 待落库审计告警（含尚未退出的外层事务或只读快照队列）未持久化时绝不静默关库丢弃。
                     raise sqlite3.OperationalError('pending_audit_events_unflushed')
             self._ro_cache.clear()
+            self._no_future_after.clear()
+            self._invalidate_review_on_write_locked()
             self._inst_cd_cache = None
             self._inst_cd_active_cache = None
             self.db.close()
@@ -500,6 +751,60 @@ class Store(PublicStore):
             and self.db.in_transaction
             and self.db.total_changes == self._read_snap_start_changes
         )
+
+    def _invalidate_review_on_write_locked(self):
+        self._local_write_seq += 1
+        self._review_reads.clear()
+        self._review_reads_epoch = None
+        self._review_cache_epoch = None
+
+    def _review_epoch_locked(self):
+        dv = self.db.execute('PRAGMA data_version').fetchone()[0]
+        if dv != self._last_data_version:
+            self._ro_cache.clear()
+            self._no_future_after.clear()
+            self._review_reads.clear()
+            self._last_data_version = dv
+        return dv, self.db.total_changes, self._local_write_seq
+
+    @contextmanager
+    def review_read_cache(self):
+        """Reuse verified reads across screening passes until the database changes."""
+        tid = threading.get_ident()
+        with self.lock:
+            entered = (os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
+                       and not self.closed and not self.db.in_transaction
+                       and self._review_cache_tid in (None, tid))
+            if entered:
+                if self._review_cache_depth == 0:
+                    epoch = self._review_epoch_locked()
+                    if epoch != self._review_reads_epoch or len(self._review_reads) > 2048:
+                        self._review_reads.clear()
+                    self._review_reads_epoch = self._review_cache_epoch = epoch
+                    self._review_cache_tid = tid
+                self._review_cache_depth += 1
+        try:
+            yield
+        finally:
+            if entered:
+                with self.lock:
+                    self._review_cache_depth -= 1
+                    if not self._review_cache_depth:
+                        epoch = self._review_cache_epoch
+                        if (epoch is None or self.db.total_changes != epoch[1]
+                                or self._local_write_seq != epoch[2]):
+                            self._review_reads.clear()
+                            self._review_reads_epoch = None
+                        self._review_cache_tid = self._review_cache_epoch = None
+
+    def _review_cache_valid_locked(self):
+        epoch = self._review_cache_epoch
+        if (epoch is None or self._review_cache_tid != threading.get_ident()
+                or self.closed or self.db.in_transaction or epoch[1] != self.db.total_changes
+                or epoch[2] != self._local_write_seq):
+            return False
+        self._review_reads_epoch = self._review_cache_epoch = self._review_epoch_locked()
+        return True
 
     def register_rollback_hook(self, fn):
         """在外层 SQLite 写事务内登记回滚恢复回调（回滚后按 LIFO 执行）。"""
@@ -541,6 +846,7 @@ class Store(PublicStore):
             # 仅内存库（无独立连接可用）且当前无活跃事务时使用受保护 PRAGMA 短切，并以单事务原子写入避免半写重放。
             if self.db.in_transaction:
                 return False
+            self._invalidate_review_on_write_locked()
             try:
                 self.db.execute('PRAGMA query_only=OFF')
                 self.db.execute('BEGIN IMMEDIATE')
@@ -565,6 +871,7 @@ class Store(PublicStore):
                     pass
         if self.db.in_transaction:
             return False
+        self._invalidate_review_on_write_locked()
         try:
             self.db.execute('BEGIN IMMEDIATE')
             for kind, value, cid in events:
@@ -668,11 +975,13 @@ class Store(PublicStore):
 
     @contextmanager
     def transaction(self):
-        with self.lock:
+        lock = self.lock
+        with self._nonblocking_transaction_lock() if isinstance(lock, _DeadlineLock) else lock:
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
             # Nested journal writes participate in the outer atomic batch. The
             # RLock prevents another thread from borrowing this transaction.
+            self._invalidate_review_on_write_locked()
             if self.db.in_transaction:
                 yield
                 return
@@ -690,7 +999,9 @@ class Store(PublicStore):
                 self.db.execute('COMMIT')
                 committed = True
             except BaseException:
+                self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
+                self._no_future_after.clear()
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
                 if self.db.in_transaction:
@@ -726,11 +1037,17 @@ class Store(PublicStore):
     def _read_projection(self, key, project):
         with self.lock:
             in_txn = self.db.in_transaction
+            cache_key = (key, project)
+            review = self._review_cache_valid_locked()
+            if review and cache_key in self._review_reads:
+                return self._review_reads[cache_key]
             if not in_txn or key not in self._txn_meta_dirty:
                 rev_row = self.db.execute('SELECT rev FROM meta_revision WHERE key=?', (key,)).fetchone()
                 version = rev_row[0] if rev_row else 0
                 cached = self._ro_cache.get((key, project))
                 if cached is not None and cached[0] == version:
+                    if review:
+                        self._review_reads[cache_key] = cached[1]
                     return cached[1]
             if not in_txn:
                 row = self.db.execute(
@@ -742,6 +1059,8 @@ class Store(PublicStore):
                 obj = json.loads(raw) if raw is not None else None
                 result = project(obj if isinstance(obj, dict) else {})
                 self._ro_cache[key, project] = (version, result)
+                if review:
+                    self._review_reads[cache_key] = result
                 return result
             row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
             obj = json.loads(row[0]) if row else None
@@ -778,18 +1097,37 @@ class Store(PublicStore):
         with self.lock:
             if self.closed or (self.db.in_transaction and not self._in_clean_read_snapshot()):
                 return None
+            return self._table_version_locked('orders')
+
+    def _table_version_locked(self, name):
+        if self._review_cache_valid_locked():
+            versions = self._orders_pairs_versions_locked(review=True)
+            return versions[0] if name == 'orders' else versions[1]
+        if name == 'orders':
             return self._orders_rev_locked()
+        row = self.db.execute('SELECT rev FROM table_revision WHERE name=?', (name,)).fetchone()
+        return row[0] if row else 0
+
+    def _orders_pairs_versions_locked(self, review):
+        # Screening asks for both revisions. One statement verifies them at
+        # the same instant even if an independent connection is writing.
+        key = ('table_revision', 'orders+pairs')
+        if review and key in self._review_reads:
+            return self._review_reads[key]
+        versions = tuple(self.db.execute(
+            "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0),"
+            " coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0)"
+        ).fetchone())
+        if review:
+            self._review_reads[key] = versions
+        return versions
 
     def orders_pairs_version(self):
         """返回基于 orders+pairs 表触发器的联合精确只读缓存版本；处于未提交写事务内或已关闭时返回 None。"""
         with self.lock:
             if self.closed or (self.db.in_transaction and not self._in_clean_read_snapshot()):
                 return None
-            row = self.db.execute(
-                "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0),"
-                " coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0)"
-            ).fetchone()
-            return (row[0], row[1])
+            return self._orders_pairs_versions_locked(self._review_cache_valid_locked())
 
     def meta_with_revision(self, key, default=None):
         """基于 meta_revision 触发器的只读缓存读；写事务内或 store.meta 被类级/实例级 hook 时始终直读并返回 rev=None。"""
@@ -797,18 +1135,37 @@ class Store(PublicStore):
             return None, self.read_public(key, default)
         if not method_unhooked(self, 'meta', _ORIG_STORE_META):
             return None, self.meta(key, default)
+        version, value, _ = self._read_meta_revision(key, None, default)
+        return version, value
+
+    def meta_if_changed(self, key, known_rev, default=None):
+        """Return a detached value only when the caller's revision is obsolete."""
+        if key in PUBLIC_KEYS or not method_unhooked(self, 'meta', _ORIG_STORE_META):
+            return None, self.meta(key, default), True
+        return self._read_meta_revision(key, known_rev, default)
+
+    def _read_meta_revision(self, key, known_rev, default):
         with self.lock:
             in_ro_snap = self._in_clean_read_snapshot()
             if self.db.in_transaction and not in_ro_snap:
                 row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
-                return None, (json.loads(row[0]) if row else default)
-            probe = self.db.execute(
-                'SELECT coalesce((SELECT rev FROM meta_revision WHERE key=?), 0),'
-                ' (SELECT 1 FROM meta WHERE key=?)',
-                (key, key),
-            ).fetchone()
-            version = (probe[0], probe[1] is not None)
+                return None, (json.loads(row[0]) if row else default), True
             cache_key = (key, _RAW_META_CACHE)
+            review = (self._review_cache_valid_locked()
+                      and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION))
+            if review and cache_key in self._review_reads:
+                version = self._review_reads[cache_key]
+            else:
+                probe = self.db.execute(
+                    'SELECT coalesce((SELECT rev FROM meta_revision WHERE key=?), 0),'
+                    ' (SELECT 1 FROM meta WHERE key=?)',
+                    (key, key),
+                ).fetchone()
+                version = (probe[0], probe[1] is not None)
+                if review:
+                    self._review_reads[cache_key] = version
+            if version == known_rev:
+                return version, None, False
             cached = self._ro_cache.get(cache_key)
             if cached is not None and cached[0] == version:
                 val = cached[1]
@@ -820,14 +1177,18 @@ class Store(PublicStore):
                 ).fetchone()
                 raw, rev_num = row[0], row[1]
                 version = (rev_num, raw is not None)
+                if review:
+                    self._review_reads[cache_key] = version
+                if version == known_rev:
+                    return version, None, False
                 val = _META_MISSING if raw is None else json.loads(raw)
                 if not in_ro_snap or cached is None or version[0] > cached[0][0]:
                     self._ro_cache[cache_key] = (version, val)
             if val is _META_MISSING:
-                return version, default
+                return version, default, True
             if val is None or type(val) in _IMMUTABLE_SCALAR_TYPES:
-                return version, val
-            return version, deepcopy(val)
+                return version, val, True
+            return version, deepcopy(val), True
 
     def cached_meta(self, key, default=None):
         return self.meta_with_revision(key, default)[1]
@@ -853,9 +1214,37 @@ class Store(PublicStore):
                 raise RuntimeError('write_inside_read_snapshot')
             if self.db.in_transaction:
                 self._txn_meta_dirty.add(key)
+            self._invalidate_review_on_write_locked()
             self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
             for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
                 del self._ro_cache[cache_key]
+
+    def write_public(self, key, value):
+        with self.lock:
+            self._invalidate_review_on_write_locked()
+            return super().write_public(key, value)
+
+    def replace_public_rows(self, table, columns, key_count, rows):
+        with self.lock:
+            self._invalidate_review_on_write_locked()
+            return super().replace_public_rows(table, columns, key_count, rows)
+
+    def save_baseline_state(self, state):
+        try:
+            super().save_baseline_state(state)
+        finally:
+            with self.lock:
+                self._invalidate_review_on_write_locked()
+
+    def save_baseline_states(self, states, *, _encoded=False):
+        try:
+            if _encoded:
+                super().save_baseline_states(states, _encoded=True)
+            else:
+                super().save_baseline_states(states)
+        finally:
+            with self.lock:
+                self._invalidate_review_on_write_locked()
 
     def assert_startable(self):
         if self.meta('state') == 'HALTED':
@@ -866,6 +1255,7 @@ class Store(PublicStore):
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
             self._drain_pending_audit_events()
+            self._invalidate_review_on_write_locked()
             self.db.execute('INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
                             (time.time(), cid, kind, encode(value or {})))
 
@@ -1221,7 +1611,27 @@ class Store(PublicStore):
             if value is not None:
                 terms.append("coalesce(json_extract(value,'$."+field+"'),0)=?")
                 params.append(int(value))
-        yield from self._pages('orders', ' AND '.join(terms) or '1', params, page_size)
+        where = ' AND '.join(terms) or '1'
+        if (pair_id is None and isinstance(states, (tuple, list, set, frozenset))
+                and not exclude_states and sent_since is None and accounting_pending is None
+                and reduce_only is None and 1 <= page_size <= 512
+                and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
+                and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
+            from .execution import NONTERMINAL
+            if frozenset(states) == NONTERMINAL:
+                with self.lock:
+                    if not self.db.in_transaction:
+                        version = self._table_version_locked('orders')
+                        cache_key = (_TABLE_CACHE, 'nonterminal')
+                        cached = self._ro_cache.get(cache_key)
+                        if cached is None or cached[0] != version:
+                            exists = self.db.execute('SELECT 1 FROM orders WHERE ' + where + ' LIMIT 1',
+                                                     params).fetchone() is not None
+                            cached = self._ro_cache[cache_key] = (version, exists)
+                        if not cached[1]:
+                            return
+        yield from self._pages('orders', where, params, page_size)
 
     def recent_rejections(self, since, ignore_cids):
         sql = """SELECT count(*), count(CASE WHEN json_extract(value,'$.state')='REJECTED'
@@ -1236,6 +1646,22 @@ class Store(PublicStore):
             sql += ' AND cid NOT IN (' + ','.join('?' for _ in ignore_cids) + ')'
             args.extend(ignore_cids)
         with self.lock:
+            if (not ignore_cids and not self.db.in_transaction
+                    and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
+                    and method_unhooked(self, 'recent_rejections', _ORIG_STORE_RECENT_REJECTIONS)):
+                version = self._table_version_locked('orders')
+                key = (_TABLE_CACHE, 'max_send_activity_ms')
+                cached = self._ro_cache.get(key)
+                if cached is None or cached[0] != version:
+                    maximum = self.db.execute(
+                        "SELECT coalesce(max(coalesce(json_extract(value,'$.sent_ms'),"
+                        "json_extract(value,'$.sent_persisted_ms'),0)),0) FROM orders"
+                    ).fetchone()[0]
+                    cached = self._ro_cache[key] = (version, maximum)
+                # SQLite also admits text-valued JSON timestamps. Keep its native
+                # comparison rules for such rows, including malformed legacy data.
+                if type(cached[1]) in (int, float) and type(since) in (int, float) and cached[1] < since:
+                    return 0, 0
             return tuple(self.db.execute(sql, args).fetchone())
 
     def all_orders(self, **filters):
@@ -1319,48 +1745,112 @@ class Store(PublicStore):
         to a complete exact window. No migration scan of historical samples.
         """
         with self.lock:
+            unhooked = method_unhooked(self, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
             own = not self.db.in_transaction
-            if not own and not self._baseline_snapshot:
-                # 事务内严禁写缓存；仅当本事务未修改 baseline_samples 且触发器 revision 证明无未提交变动时只读复用已提交缓存。
-                if not self._txn_baseline_dirty and previous is not None:
+            if not own or self._baseline_snapshot:
+                return self._baseline_window_snapshot(key, since, until, previous, own, unhooked=unhooked)
+
+            review = unhooked and self._review_cache_valid_locked()
+            if review:
+                rev_key = ('baseline_rev', key)
+                window_key = ('baseline_window', key)
+                bounds = (since, until, (previous.since, previous.until, previous.revision)
+                          if previous is not None else None)
+                cached = self._review_reads.get(window_key)
+                if cached is not None and cached[0] == bounds:
+                    return cached[1], cached[2], list(cached[3])
+            if unhooked and previous is not None:
+                revision = self._review_reads.get(rev_key) if review else None
+                if revision is None:
                     revision = self.baseline_revision(key)
-                    unhooked = method_unhooked(self, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
-                    edit_clean = (revision[1] == previous.revision[1]
-                                  or (revision[2] is not None and revision[2] < previous.since))
-                    # Case A：触发器证明该 key 无任何新增（inserted 相等）且历史窗口内无编辑，即使 until 超过 previous.until 也不存在新样本。
-                    if (unhooked and edit_clean and previous.since <= since <= until
-                            and revision[0] == previous.revision[0]):
+                    if review:
+                        self._review_reads[rev_key] = revision
+                if (revision == previous.revision and _window_proven(self._no_future_after, key, previous)
+                        and previous.since <= since <= until):
+                    if until <= previous.until:
                         return revision, True, []
-                    if (edit_clean and self.db.total_changes == self._txn_start_changes
-                            and previous.since <= since <= previous.until <= until
-                            and revision[0] >= previous.revision[0]):
-                        rows = [r for r in self.baseline_samples(key, previous.until, until) if r[0] > previous.until]
-                        if len(rows) == revision[0] - previous.revision[0]:
-                            return revision, True, rows
-                # Never cache uncommitted data: rollback can reuse the same
-                # revision number with different rows (including in send gates).
-                return None, False, self.baseline_samples(key, since, until)
-            if own:
-                self.db.execute('BEGIN')
-            try:
-                revision = self.baseline_revision(key)
-                unhooked = method_unhooked(self, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
-                if (unhooked and previous is not None and previous.since <= since <= until <= previous.until
-                        and revision[0] == previous.revision[0]
-                        and (revision[1] == previous.revision[1]
-                             or (revision[2] is not None and revision[2] < previous.since))):
-                    return revision, True, []
-                if (previous is not None and previous.since <= since <= previous.until <= until
-                        and revision[0] >= previous.revision[0]
-                        and (revision[1] == previous.revision[1]
-                             or (revision[2] is not None and revision[2] < previous.since))):
-                    rows = [r for r in self.baseline_samples(key, previous.until, until) if r[0] > previous.until]
-                    if len(rows) == revision[0]-previous.revision[0]:
+                    if since <= previous.until:
+                        _remember_window_proof(self._no_future_after, key, revision, previous.since, until)
+                        return revision, True, []
+
+            # A writer may have committed since the standalone revision probe.
+            # Read both the revision and the evidence again in one SQLite snapshot.
+            revision, incremental, rows = self._baseline_window_snapshot(
+                key, since, until, previous, own, unhooked=unhooked)
+            if review:
+                self._review_reads[rev_key] = revision
+                self._review_reads[window_key] = (bounds, revision, incremental, tuple(rows))
+            return revision, incremental, rows
+
+    def _baseline_window_snapshot(self, key, since, until, previous, own, *, unhooked=True):
+        """Caller holds the connection lock."""
+        writer = not own and not self._baseline_snapshot
+        if own:
+            self.db.execute('BEGIN')
+
+        def read(start, *, delta=False):
+            if unhooked:
+                rows, aligned = _aligned_samples(_window_samples(self.db, key, start, until))
+                if delta:
+                    rows = [r for r in rows if r[0] > start]
+                return rows, len(rows), aligned, True
+            rows = self.baseline_samples(key, start, until)
+            native = _ORIG_STORE_BASELINE_SAMPLES(self, key, start, until)
+            if delta:
+                rows = [r for r in rows if r[0] > start]
+                native = [r for r in native if r[0] > start]
+            aligned = _bucket_range_safe(self.db, key, start, until)
+            return rows, len(native), aligned, rows == native
+
+        try:
+            if writer and (self._txn_baseline_dirty or previous is None):
+                return None, False, read(since)[0]
+            revision = self.baseline_revision(key)
+            if previous is not None and _baseline_edit_clean(revision, previous):
+                unchanged = revision[0] == previous.revision[0]
+                proven = _window_proven(self._no_future_after, key, previous)
+                safe_delta = proven
+                overlaps = previous.since <= since <= previous.until <= until
+                if unchanged and previous.since <= since <= until:
+                    if unhooked and proven and until <= previous.until:
+                        return revision, True, []
+                    if overlaps and not proven:
+                        future = self.db.execute(
+                            'SELECT 1 FROM baseline_samples INDEXED BY baseline_samples_at '
+                            'WHERE pair_key=? AND at>? LIMIT 1', (key, previous.until)).fetchone()
+                        if future is None:
+                            proven = _bucket_range_safe(self.db, key, previous.since, previous.until,
+                                                        reject_future=True)
+                            safe_delta = proven
+                            if proven and unhooked and not writer:
+                                _remember_window_proof(self._no_future_after, key, revision,
+                                                       previous.since, previous.until)
+                        else:
+                            # A later sample prevents certification. Check this delta's bucket range.
+                            safe_delta = _bucket_range_safe(self.db, key, previous.since, until)
+                    if unhooked and proven and overlaps and revision == previous.revision:
+                        if not writer:
+                            _remember_window_proof(self._no_future_after, key, revision, previous.since, until)
+                        return revision, True, []
+                if (overlaps and safe_delta and revision[0] >= previous.revision[0]
+                        and (not writer or self.db.total_changes == self._txn_start_changes)):
+                    rows, count, aligned, matches = read(previous.until, delta=True)
+                    if count == revision[0] - previous.revision[0]:
+                        if not matches or writer:
+                            return None, True, rows
+                        if aligned and _keys_without_future(self.db, self._no_future_after, {key: revision}, until):
+                            _remember_window_proof(self._no_future_after, key, revision, since, until)
                         return revision, True, rows
-                return revision, False, self.baseline_samples(key, since, until)
-            finally:
-                if own:
-                    self.db.execute('ROLLBACK')
+            # Never publish uncommitted rows under a reusable revision number.
+            rows, _, aligned, matches = read(since)
+            if writer or not matches:
+                return None, False, rows
+            if aligned and _keys_without_future(self.db, self._no_future_after, {key: revision}, until):
+                _remember_window_proof(self._no_future_after, key, revision, since, until)
+            return revision, False, rows
+        finally:
+            if own:
+                self.db.execute('ROLLBACK')
 
     def checkpoint_wal(self, active=lambda: True):
         """无阻塞排空并截断 WAL，避免超大 WAL 长期挤占 cgroup 文件页缓存。"""
@@ -1411,16 +1901,16 @@ class Store(PublicStore):
         try:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA cache_size=-4096')
-            yield BaselineReader(conn)
+            yield BaselineReader(conn, self._no_future_after)
         finally:
             conn.close()
 
     def baseline_samples(self, key, since, until):
         with self.lock:
-            return [(r[0],r[1]) for r in self.db.execute(
+            return [(at, bps) for at, bps in self.db.execute(
                 'SELECT at,bps FROM baseline_samples WHERE pair_key=? AND bucket>=? AND bucket<=? '
                 'AND at>=? AND at<=? ORDER BY bucket',
-                (key,int(since//SAMPLE_SECONDS),int(until//SAMPLE_SECONDS),since,until))]
+                (key, int(since // SAMPLE_SECONDS), int(until // SAMPLE_SECONDS), since, until))]
 
     def get_pair(self, pair_id):
         with self.lock:
@@ -1437,12 +1927,29 @@ class Store(PublicStore):
         yield from self._pages('pairs', where, excluded, page_size)
 
     def pairs(self, active=False):
+        if (active and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
+                and method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
+                and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+                and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
+            with self.lock:
+                if not self.db.in_transaction:
+                    version = self._table_version_locked('pairs')
+                    key = (_TABLE_CACHE, 'active_pairs')
+                    cached = self._ro_cache.get(key)
+                    if cached is None or cached[0] != version:
+                        rows = self.db.execute(
+                            "SELECT value FROM pairs INDEXED BY pairs_open WHERE "
+                            "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
+                            "ORDER BY rowid")
+                        cached = self._ro_cache[key] = (version, tuple(_safe_json_loads(r[0]) for r in rows))
+                    return deepcopy(list(cached[1])) if cached[1] else []
         return list(self.iter_pairs(active))
 
     def claim(self, identity, value):
         with self.lock:
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
+            self._invalidate_review_on_write_locked()
             cur = self.db.execute('INSERT OR IGNORE INTO triggers VALUES (?,?)',(identity,encode(value)))
             return cur.rowcount == 1
 
@@ -1732,8 +2239,13 @@ class Store(PublicStore):
 
 
 _ORIG_STORE_META = Store.meta
+_ORIG_STORE_SAVE_BASELINE_STATES = Store.save_baseline_states
+_ORIG_STORE_META_WITH_REVISION = Store.meta_with_revision
 _ORIG_STORE_ITER_ORDERS = Store.iter_orders
 _ORIG_STORE_ITER_PAIRS = Store.iter_pairs
+_ORIG_STORE_PAIRS = Store.pairs
+_ORIG_STORE_PAGES = Store._pages
+_ORIG_STORE_RECENT_REJECTIONS = Store.recent_rejections
 _ORIG_STORE_EXPOSURE_ROWS = Store.exposure_rows
 _ORIG_STORE_BASELINE_SAMPLES = Store.baseline_samples
 _ORIG_STORE_ORDER = Store.order
@@ -1748,10 +2260,12 @@ class BaselineReader:
     baseline_revision = Store.baseline_revision
     baseline_revisions = Store.baseline_revisions
     baseline_window = Store.baseline_window
+    _baseline_window_snapshot = Store._baseline_window_snapshot
 
-    def __init__(self, conn):
+    def __init__(self, conn, no_future_after=None):
         self.db = conn
         self.lock = threading.RLock()
+        self._no_future_after = {} if no_future_after is None else no_future_after
 
     @contextmanager
     def snapshot(self):
@@ -1760,6 +2274,45 @@ class BaselineReader:
             yield
         finally:
             self.db.execute('ROLLBACK')
+
+    def _incremental_samples(self, keys, entries, until):
+        """Read each requested key's (previous until, until] rows in bucket order."""
+        b_hi = int(until // SAMPLE_SECONDS)
+        bounds = {k: (int(entries[k].until // SAMPLE_SECONDS), entries[k].until) for k in keys}
+        earliest = min(prev for _, prev in bounds.values())
+        sql = 'SELECT pair_key, bucket, at, bps FROM baseline_samples WHERE at>? AND at<=?'
+        dense = False
+        if os.environ.get('CROSSEX_OPTW_BASELINE_KEYED', '1') != '0':
+            limit = max(256, 2 * len(bounds))
+            rows = self.db.execute(sql + ' LIMIT ?', (earliest, until, limit)).fetchall()
+            dense = len(rows) == limit
+        else:
+            rows = self.db.execute(sql, (earliest, until))
+
+        grouped = {}
+        if dense:
+            del rows
+            requests = iter(bounds.items())
+            while chunk := list(islice(requests, 300)):
+                values = ','.join(['(?,?,?)'] * len(chunk))
+                params = [v for key, (lo, prev) in chunk for v in (key, lo, prev)]
+                # CROSS JOIN keeps the small VALUES table on the outside of the PK range seek.
+                sql = (f'WITH req(pair_key, b_lo, prev_until) AS (VALUES {values}) '
+                       'SELECT s.pair_key, s.bucket, s.at, s.bps FROM req CROSS JOIN baseline_samples AS s '
+                       'WHERE s.pair_key=req.pair_key AND s.bucket>=req.b_lo AND s.bucket<=? '
+                       'AND s.at>req.prev_until AND s.at<=?')
+                for key, bucket, at, bps in self.db.execute(sql, [*params, b_hi, until]):
+                    grouped.setdefault(key, []).append((bucket, at, bps))
+        else:
+            for key, bucket, at, bps in rows:
+                bound = bounds.get(key)
+                if bound is not None and bound[0] <= bucket <= b_hi and at > bound[1]:
+                    grouped.setdefault(key, []).append((bucket, at, bps))
+        for key, matches in grouped.items():
+            if len(matches) > 1:
+                matches.sort()
+            grouped[key] = _aligned_samples(matches)
+        return grouped
 
     def iter_baseline_windows(self, keys, since, until, entries, active=lambda: True, zero_verified=None):
         """单次 WAL 快照内批量取 revision 与增量样本；全量回退逐 key 流式返回，维持有界内存。"""
@@ -1777,7 +2330,7 @@ class BaselineReader:
                 return
             revisions = self.baseline_revisions(keys)
             sub_set = set()
-            inc_keys = []
+            inc_keys = set()
             zero_keys = []
             zero_empty = set()
             for key in keys:
@@ -1785,12 +2338,16 @@ class BaselineReader:
                 entry = entries.get(key)
                 if rev != (0, 0, None) and zero_verified is not None:
                     zero_verified.discard(key)
-                if entry is not None and (rev[1] == entry.revision[1] or (rev[2] is not None and rev[2] < entry.since)):
-                    if entry.since <= since <= until <= entry.until and rev[0] == entry.revision[0]:
+                if entry is not None and _baseline_edit_clean(rev, entry):
+                    proven = _window_proven(self._no_future_after, key, entry)
+                    unchanged = rev[0] == entry.revision[0]
+                    if proven and unchanged and entry.since <= since <= until <= entry.until:
                         sub_set.add(key)
                         continue
-                    if entry.since <= since <= entry.until <= until and rev[0] >= entry.revision[0]:
-                        inc_keys.append(key)
+                    if (entry.since <= since <= entry.until <= until and rev[0] >= entry.revision[0]
+                            and (proven or (unchanged and _bucket_range_safe(
+                                self.db, key, entry.since, until)))):
+                        inc_keys.add(key)
                         continue
                 if rev == (0, 0, None):
                     if zero_verified is not None and key in zero_verified:
@@ -1798,32 +2355,17 @@ class BaselineReader:
                     else:
                         zero_keys.append(key)
             inc_ready = {}
-            batch_inc = [k for k in inc_keys if 0 <= until - entries[k].until <= 90]
+            inc_aligned = {}
+            batch_inc = [k for k in keys if k in inc_keys and until - entries[k].until <= 90]
             if batch_inc:
-                min_prev_until = min(entries[k].until for k in batch_inc)
-                inc_set = set(batch_inc)
-                grouped = {}
-                for pk, bkt, at_val, bps_val in self.db.execute(
-                    'SELECT pair_key, bucket, at, bps FROM baseline_samples WHERE at>? AND at<=?',
-                    (min_prev_until, until),
-                ):
-                    if pk in inc_set:
-                        grouped.setdefault(pk, []).append((bkt, at_val, bps_val))
-                b_hi = int(until // SAMPLE_SECONDS)
+                grouped = self._incremental_samples(batch_inc, entries, until)
                 for key in batch_inc:
                     entry = entries[key]
                     rev = revisions[key]
-                    b_lo = int(entry.until // SAMPLE_SECONDS)
-                    matched = grouped.get(key)
-                    if matched:
-                        if len(matched) > 1:
-                            matched.sort()
-                        rows = [(at_val, bps_val) for bkt, at_val, bps_val in matched
-                                if b_lo <= bkt <= b_hi and at_val > entry.until]
-                    else:
-                        rows = []
+                    rows, aligned = grouped.get(key, ([], True))
                     if len(rows) == rev[0] - entry.revision[0]:
                         inc_ready[key] = rows
+                        inc_aligned[key] = aligned
             if zero_keys:
                 nonempty = set()
                 if zero_verified is not None:
@@ -1851,6 +2393,15 @@ class BaselineReader:
                         ):
                             nonempty.add(row[0])
                     zero_empty.update(key for key in zero_keys if key not in nonempty)
+            # Probe future bounds in bulk; publish only after validating the returned rows.
+            if zero_verified is not None:
+                for key in zero_empty:
+                    _remember_window_proof(self._no_future_after, key, revisions[key], since, until)
+            candidates = revisions.keys() - sub_set
+            if zero_verified is not None:
+                candidates -= zero_empty
+            no_future = _keys_without_future(self.db, self._no_future_after,
+                                             {key: revisions[key] for key in candidates}, until)
         for key in keys:
             with self.lock:
                 if not active():
@@ -1858,18 +2409,23 @@ class BaselineReader:
                 rev = revisions[key]
                 if key in sub_set:
                     yield key, rev, True, []
-                elif key in inc_ready:
-                    yield key, rev, True, inc_ready.pop(key)
+                    continue
+                if key in inc_keys and until - entries[key].until > 90:
+                    entry = entries[key]
+                    rows, aligned = _aligned_samples(_window_samples(self.db, key, entry.until, until))
+                    rows = [r for r in rows if r[0] > entry.until]
+                    if len(rows) == rev[0] - entry.revision[0]:
+                        inc_ready[key] = rows
+                        inc_aligned[key] = aligned
+                incremental = key in inc_ready
+                aligned = True
+                if incremental:
+                    rows = inc_ready.pop(key)
+                    aligned = inc_aligned.pop(key)
                 elif key in zero_empty:
-                    yield key, rev, False, []
+                    rows = []
                 else:
-                    entry = entries.get(key)
-                    if (entry is not None and entry.since <= since <= entry.until <= until
-                            and rev[0] >= entry.revision[0]
-                            and (rev[1] == entry.revision[1]
-                                 or (rev[2] is not None and rev[2] < entry.since))):
-                        rows = [r for r in self.baseline_samples(key, entry.until, until) if r[0] > entry.until]
-                        if len(rows) == rev[0] - entry.revision[0]:
-                            yield key, rev, True, rows
-                            continue
-                    yield key, rev, False, self.baseline_samples(key, since, until)
+                    rows, aligned = _aligned_samples(_window_samples(self.db, key, since, until))
+                if aligned and key in no_future:
+                    _remember_window_proof(self._no_future_after, key, rev, since, until)
+                yield key, rev, incremental, rows
