@@ -258,8 +258,11 @@ async def test_source_diagnostics_api_and_bounded_history():
             assert latest[0]["latest"]["articles"] == {"121": NOW.isoformat()}
             assert "history" not in latest[0]
             full = (await client.get("/api/announcements/sources?include_history=true")).json()
-            assert len(full[0]["history"]) == 120
-            assert full[0]["history"][0]["result"]["articles"] == {"2": NOW.isoformat()}
+            assert len(full[0]["history"]) == 30
+            first_result = full[0]["history"][0]["result"]
+            assert "articles" not in first_result
+            assert first_result["article_count"] == 1
+            assert isinstance(first_result["articles_digest"], str) and len(first_result["articles_digest"]) == 16
             assert (await client.get("/api/announcements/sources?exchange=gate")).json() == []
     finally:
         await db.close()

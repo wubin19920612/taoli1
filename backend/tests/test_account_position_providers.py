@@ -187,3 +187,32 @@ async def test_hyperliquid_public_address_preserves_dex_identity(
         "dex" not in payload for payload in requests
     )
     await client.aclose()
+
+
+def test_importing_account_position_providers_does_not_eagerly_import_ccxt() -> None:
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    env = os.environ.copy()
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(backend_dir) if not existing else f"{backend_dir}{os.pathsep}{existing}"
+    code = (
+        "import sys; "
+        "import app.services.account_position_providers as mod; "
+        "assert 'ccxt' not in sys.modules and 'ccxt.async_support' not in sys.modules; "
+        "err = mod._ccxt_error(RuntimeError('boom'), 'binance', mod.MarketType.FUTURE); "
+        "assert type(err).__name__ == 'AccountPositionQueryError'; "
+        "assert 'ccxt' not in sys.modules and 'ccxt.async_support' not in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=backend_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

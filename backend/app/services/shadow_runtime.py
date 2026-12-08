@@ -99,8 +99,9 @@ class ShadowRuntime:
         self._stop = None
         # Whitelist configuration: credentials and unrelated app config never cross IPC.
         config = {name: getattr(self.settings, name) for name in (
-            "shadow_enabled", "shadow_min_open_pct", "shadow_max_open", "shadow_slippage_bps",
-            "shadow_min_liquidity_usd", "native_route_exchanges", "crossex_catalog_refresh_seconds", "sqlite_path")}
+            "shadow_enabled", "shadow_min_open_pct", "shadow_max_open", "shadow_retention_days",
+            "shadow_slippage_bps", "shadow_min_liquidity_usd", "native_route_exchanges",
+            "crossex_catalog_refresh_seconds", "sqlite_path")}
         if config["sqlite_path"] == ":memory:":
             raise ValueError("spawn shadow requires a file-backed SQLite database")
         self._process = ctx.Process(target=child_entry, args=(config, self._incoming, self._outgoing, self._stop),

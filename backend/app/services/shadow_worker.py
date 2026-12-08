@@ -89,7 +89,8 @@ class ShadowWorker:
         try:
             if self.repo is not None:
                 if monotonic() >= self.prune_at:
-                    await self.repo.prune(snapshot.published_at)
+                    retention_days = getattr(self.settings, "shadow_retention_days", 30)
+                    await self.repo.prune(snapshot.published_at, retention_days=retention_days)
                     self.prune_at = monotonic() + 3600
                 if self.ledger.enabled:
                     if not self.restored:

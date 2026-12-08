@@ -158,14 +158,14 @@ async def test_api_reader_connection_is_read_only_and_off_event_loop(tmp_path, m
     await seed_sessions(app.state.auth_store)
     runtime = app.state.shadow_runtime
     await runtime.initialize(None)
-    original = routes.aiosqlite.connect
+    original = routes.sqlite3.connect
     connections = []
 
     def connect(database, **kwargs):
         connections.append((database, kwargs, threading.get_ident()))
         return original(database, **kwargs)
 
-    monkeypatch.setattr(routes.aiosqlite, "connect", connect)
+    monkeypatch.setattr(routes.sqlite3, "connect", connect)
     try:
         await seed_trades(runtime.db)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",

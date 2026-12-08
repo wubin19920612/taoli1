@@ -1,9 +1,9 @@
 import logging
 import math
+import sys
 from datetime import UTC, datetime
 from typing import Any
 
-import ccxt.async_support as ccxt
 import httpx
 
 from app.exchanges.base import parse_float
@@ -59,9 +59,28 @@ def _normalized_symbol(base: str, quote: str = "USDT") -> str:
     return f"{normalized_base}{normalized_quote or 'USDT'}"
 
 
+def _load_ccxt() -> Any:
+    import ccxt.async_support as ccxt
+
+    return ccxt
+
+
 def _ccxt_error(exc: Exception, exchange: str, market_type: MarketType) -> Exception:
-    if isinstance(exc, (ccxt.AuthenticationError, ccxt.PermissionDenied, ccxt.AccountSuspended)):
-        return AccountPositionPermissionError("凭据无持仓读取权限或已失效")
+    # 仅在 ccxt 已加载时按类型判定权限错误，避免无 CCXT 连接时触发 ~69 MiB 顶层导入。
+    ccxt = (
+        sys.modules.get("ccxt.base.errors")
+        or sys.modules.get("ccxt.async_support")
+        or sys.modules.get("ccxt")
+    )
+    if ccxt is not None:
+        perm_types = tuple(
+            cls
+            for name in ("AuthenticationError", "PermissionDenied", "AccountSuspended")
+            if isinstance((cls := getattr(ccxt, name, None)), type)
+            and issubclass(cls, BaseException)
+        )
+        if perm_types and isinstance(exc, perm_types):
+            return AccountPositionPermissionError("凭据无持仓读取权限或已失效")
     logger.warning(
         "CCXT account query failed exchange=%s market_type=%s failure_type=%s",
         exchange,
@@ -76,6 +95,7 @@ def create_ccxt_client(
     market_type: MarketType,
     credentials: dict[str, str],
 ) -> Any:
+    ccxt = _load_ccxt()
     class_name = CCXT_CLIENTS[(exchange, market_type)]
     exchange_class = getattr(ccxt, class_name)
     config: dict[str, Any] = {

@@ -19,6 +19,7 @@ services:
       SERVICE_CONTROL_RESTART_DELAY_SECONDS: ${SERVICE_CONTROL_RESTART_DELAY_SECONDS:-1}
       SERVICE_CONTROL_DOCKER_SOCKET_PATH: ${SERVICE_CONTROL_DOCKER_SOCKET_PATH:-/var/run/docker.sock}
       COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-taoli1}
+      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-2}
     volumes:
       - radar-data:/data
     ports:
@@ -27,11 +28,13 @@ services:
       test:
         [
           "CMD",
-          "python",
+          "timeout",
+          "5",
+          "bash",
           "-c",
-          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).read()",
+          "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /api/health HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '",
         ]
-      interval: 30s
+      interval: 45s
       timeout: 10s
       retries: 3
       start_period: 20s

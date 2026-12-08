@@ -53,6 +53,8 @@ def validate_shadow_settings(settings):
         raise ValueError("SHADOW_MIN_OPEN_PCT must be finite and nonnegative")
     if type(settings.shadow_max_open) is not int or not 2 <= settings.shadow_max_open <= 3000:
         raise ValueError("SHADOW_MAX_OPEN must be between 2 and 3000 (variant rows)")
+    if type(settings.shadow_retention_days) is not int or not 1 <= settings.shadow_retention_days <= 365:
+        raise ValueError("SHADOW_RETENTION_DAYS must be an integer between 1 and 365")
     if type(settings.crossex_catalog_refresh_seconds) is not int or settings.crossex_catalog_refresh_seconds <= 0:
         raise ValueError("CROSSEX_CATALOG_REFRESH_SECONDS must be positive")
     values = json.loads(settings.shadow_slippage_bps)

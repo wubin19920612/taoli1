@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep only the three most recently modified eligible SQLite backups by default."""
+"""Keep only the two most recently modified eligible SQLite backups by default."""
 
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-KEEP_LATEST = 3
-AUTOMATIC_NAME = re.compile(r"radar-before-[0-9a-f]{12}-\d{8}T\d{6}Z\.db\Z")
+KEEP_LATEST = 2
+AUTOMATIC_NAME = re.compile(r"radar-before-[0-9a-f]{12}-\d{8}T\d{6}Z\.db(?:\.zst)?\Z")
 SQUEEZE_ROUTE_AUTOMATIC_NAME = re.compile(
-    r"squeeze-route-before-[0-9a-f]{12}-\d{8}T\d{6}Z\.db\Z"
+    r"squeeze-route-before-[0-9a-f]{12}-\d{8}T\d{6}Z\.db(?:\.zst)?\Z"
 )
-LEGACY_NAME = re.compile(r"radar-[A-Za-z0-9._-]+\.db\Z")
+LEGACY_NAME = re.compile(r"radar-[A-Za-z0-9._-]+\.db(?:\.zst)?\Z")
 
 
 @dataclass(frozen=True)
@@ -51,11 +51,15 @@ def list_backups(
                     modified_ns=file_stat.st_mtime_ns,
                 )
             )
-    return sorted(backups, key=lambda backup: (backup.modified_at, backup.path.name), reverse=True)
+    return sorted(backups, key=lambda backup: (backup.modified_ns, backup.path.name), reverse=True)
 
 
-def select_retained(backups: list[BackupFile], now: datetime) -> set[Path]:
-    return {backup.path for backup in backups[:KEEP_LATEST]}
+def select_retained(
+    backups: list[BackupFile], now: datetime, keep: int = KEEP_LATEST,
+) -> set[Path]:
+    if keep < 1:
+        raise ValueError("keep must be at least 1")
+    return {backup.path for backup in backups[:keep]}
 
 
 def main() -> int:
@@ -65,8 +69,11 @@ def main() -> int:
     parser.add_argument("--include-legacy", action="store_true")
     parser.add_argument("--protect", action="append", default=[], metavar="BASENAME")
     parser.add_argument("--expect-delete-count", type=int)
+    parser.add_argument("--keep", type=int, default=KEEP_LATEST, help="Number of latest backups to keep")
     parser.add_argument("--apply", action="store_true", help="Delete selected files; default is a preview")
     args = parser.parse_args()
+    if args.keep < 1:
+        parser.error("--keep must be at least 1")
     if args.prefix == "squeeze-route" and args.include_legacy:
         parser.error("--include-legacy is only available for radar backups")
 
@@ -74,7 +81,7 @@ def main() -> int:
     if directory.is_symlink() or not directory.is_dir():
         parser.error("backup directory must be an existing non-symlink directory")
     backups = list_backups(directory, args.include_legacy, args.prefix)
-    retained = select_retained(backups, datetime.now(timezone.utc))
+    retained = select_retained(backups, datetime.now(timezone.utc), keep=args.keep)
     protected = set(args.protect)
     unknown = protected - {backup.path.name for backup in backups}
     if unknown:

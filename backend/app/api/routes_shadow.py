@@ -1,9 +1,10 @@
 import asyncio
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import sqlite3
 from typing import Literal
 
-import aiosqlite
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.db.repositories import ShadowTradeRepository
@@ -11,6 +12,38 @@ from app.services.shadow_stats import DIMENSIONS, buckets
 from app.services.shadow_ledger import STRATEGY_VERSION
 
 router = APIRouter(prefix="/shadow", tags=["shadow"])
+
+
+class _SyncCursor:
+    def __init__(self, rows: list[sqlite3.Row]):
+        self._rows = rows
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def fetchall(self):
+        return self._rows
+
+    async def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _SyncReadOnlyDb:
+    """将同步只读 sqlite3 适配为 ShadowTradeRepository 只读接口，消除每请求建事件循环与 aiosqlite 线程。"""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+
+    def execute(self, sql: str, parameters=()):
+        cursor = self._conn.execute(sql, parameters)
+        try:
+            rows = cursor.fetchall()
+        finally:
+            cursor.close()
+        return _SyncCursor(rows)
 
 
 def runtime(request):
@@ -27,15 +60,24 @@ async def read_committed(request, method, *args):
     repository(request)  # Keep the existing not-ready response.
     uri = Path(runtime(request).settings.sqlite_path).resolve().as_uri() + "?mode=ro"
 
-    async def read():
-        # Each request owns its reader and closes its SQLite worker before the
-        # temporary event loop exits. Never borrow the ledger's writer connection.
-        async with aiosqlite.connect(uri, uri=True) as db:
-            db.row_factory = aiosqlite.Row
-            return await getattr(ShadowTradeRepository(db), method)(*args)
+    def read():
+        # Each request owns its read-only connection on the worker thread and closes it before returning.
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA cache_size=-512")
+            db.execute("PRAGMA busy_timeout=5000")
+            coro = getattr(ShadowTradeRepository(_SyncReadOnlyDb(db)), method)(*args)
+            try:
+                coro.send(None)
+            except StopIteration as done:
+                return done.value
+            finally:
+                coro.close()
+            raise RuntimeError("Shadow read unexpectedly suspended")
 
     try:
-        return await asyncio.to_thread(lambda: asyncio.run(read()))
+        return await asyncio.to_thread(read)
     except Exception:
         runtime(request).error("read_" + method)
         raise HTTPException(503, "影子账本读取暂不可用") from None

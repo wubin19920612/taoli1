@@ -83,10 +83,16 @@ def test_config_defaults_and_environment(monkeypatch):
         assert get_settings().shadow_enabled is False
         monkeypatch.setenv("SHADOW_ENABLED", "1")
         monkeypatch.setenv("SHADOW_MAX_OPEN", "100")
+        monkeypatch.setenv("SHADOW_RETENTION_DAYS", "14")
         get_settings.cache_clear()
         assert get_settings().shadow_enabled
         assert get_settings().shadow_max_open == 100
+        assert get_settings().shadow_retention_days == 14
     finally:
         get_settings.cache_clear()
+    with pytest.raises(ValueError):
+        Settings(shadow_retention_days=0)
+    with pytest.raises(ValueError):
+        Settings(shadow_retention_days=366)
     with pytest.raises(ValueError):
         Settings(shadow_slippage_bps='{"unknown": -1}')

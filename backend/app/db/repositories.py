@@ -148,10 +148,10 @@ class ShadowTradeRepository:
             row["executable"] = bool(row["executable"])
         return rows
 
-    async def prune(self, now):
+    async def prune(self, now, retention_days: int = 30):
         async with self.lock:
             await self.db.execute("DELETE FROM shadow_trades WHERE closed_at < ?",
-                                  ((now - timedelta(days=30)).isoformat(),))
+                                  ((now - timedelta(days=retention_days)).isoformat(),))
             await self.db.commit()
 
 

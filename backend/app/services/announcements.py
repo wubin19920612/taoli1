@@ -2808,10 +2808,12 @@ async def run_announcement_loop(
     stop_event: asyncio.Event,
     *,
     min_interval_seconds: float = 30.0,
+    unchanged_flush_seconds: float = 120.0,
 ) -> None:
     await run_announcement_sources(
         provider.providers, monitor, settings_loader, stop_event,
         min_interval_seconds=min_interval_seconds,
+        unchanged_flush_seconds=unchanged_flush_seconds,
     )
 
 
