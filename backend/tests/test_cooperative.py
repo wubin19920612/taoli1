@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import time
 from datetime import timedelta
 from itertools import pairwise
@@ -443,6 +444,8 @@ async def test_prepare_build_heartbeat_under_150ms(fixed_clock, monkeypatch):
         prepared = await service.prepare(rows, risk)
         return await build_all_opportunities_async(prepared, now=NOW)
 
+    # 清理前序 pytest 用例累积的代际垃圾，避免继承的 Gen-2 STW GC 落在 150ms 协同让出测量窗口内
+    gc.collect()
     elapsed, gap, beats, result = await measure_heartbeat(operation)
     assert result
     assert beats > 2
