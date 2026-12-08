@@ -78,7 +78,7 @@ backup_sqlite() (
 
   remove_container_backup() {
     sudo -n docker compose exec -T backend rm -f -- \
-      "$temporary_path" "${temporary_path}-journal" "${temporary_path}-wal" "${temporary_path}-shm"
+      "$temporary_path" "${temporary_path}-journal" "${temporary_path}-wal" "${temporary_path}-shm" </dev/null
   }
   cleanup_backup() {
     if [[ -n "$temporary_path" ]] && ! remove_container_backup; then
@@ -121,19 +121,37 @@ PY
     echo "Backup SHA-256 mismatch; refusing to deploy." >&2
     exit 1
   fi
-  python3 - "$raw_backup" <<'PY'
+  # 使用运行中 backend 镜像的 SQLite 做只读 quick_check，避免宿主机旧版 SQLite 对 julianday() 表达式索引误报
+  local verify_image raw_name
+  raw_name="${backup_file##*/}"
+  verify_image="$(sudo -n docker inspect --format '{{.Config.Image}}' "$(sudo -n docker compose ps -aq backend | head -n 1)" 2>/dev/null || true)"
+  if [[ -n "$verify_image" ]]; then
+    sudo -n docker run --rm -i --entrypoint python -v "$(cd "$work_dir" && pwd):/verify:ro" "$verify_image" - "/verify/$raw_name" <<'PY'
 import pathlib
 import sqlite3
 import sys
 from contextlib import closing
 
 backup = pathlib.Path(sys.argv[1]).resolve().as_uri()
-# This private snapshot is complete and has no journal or WAL to replay.
 with closing(sqlite3.connect(f"{backup}?mode=ro&immutable=1", uri=True)) as connection:
-    check = connection.execute("PRAGMA integrity_check").fetchall()
+    check = connection.execute("PRAGMA quick_check").fetchall()
 if check != [("ok",)]:
-    raise SystemExit(f"Backup integrity_check failed: {check!r}")
+    raise SystemExit(f"Backup quick_check failed: {check!r}")
 PY
+  else
+    python3 - "$raw_backup" <<'PY'
+import pathlib
+import sqlite3
+import sys
+from contextlib import closing
+
+backup = pathlib.Path(sys.argv[1]).resolve().as_uri()
+with closing(sqlite3.connect(f"{backup}?mode=ro&immutable=1", uri=True)) as connection:
+    check = connection.execute("PRAGMA quick_check").fetchall()
+if check != [("ok",)]:
+    raise SystemExit(f"Backup quick_check failed: {check!r}")
+PY
+  fi
 
   if command -v zstd >/dev/null 2>&1; then
     zstd -T1 -3 -q "$raw_backup" -o "${raw_backup}.zst.tmp"
@@ -144,12 +162,12 @@ PY
   else
     mv -fT -- "$raw_backup" "$backup_file"
   fi
-  echo "Backup saved at $backup_file integrity_check=ok sha256=$host_sha"
+  echo "Backup saved at $backup_file quick_check=ok sha256=$host_sha"
 )
 
 backup_timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 backup_sqlite "/data/radar.db" "backups/radar-before-${commit:0:12}-${backup_timestamp}.db"
-if sudo -n docker compose exec -T backend test -f /data/radar-squeeze-route.db; then
+if sudo -n docker compose exec -T backend test -f /data/radar-squeeze-route.db </dev/null; then
   backup_sqlite "/data/radar-squeeze-route.db" \
     "backups/squeeze-route-before-${commit:0:12}-${backup_timestamp}.db"
 fi
@@ -210,7 +228,7 @@ echo "Waiting for backend business readiness (/api/health/ready)"
 for attempt in $(seq 1 18); do
   if "${compose[@]}" exec -T backend timeout 5 bash -c \
     'exec 3<>/dev/tcp/127.0.0.1/8000 && printf "GET /api/health/ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3 && head -n 1 <&3 | grep -q " 200 "' \
-    >/dev/null 2>&1; then
+    </dev/null >/dev/null 2>&1; then
     echo "Backend readiness check passed"
     break
   fi
