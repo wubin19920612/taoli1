@@ -2,7 +2,7 @@
 from collections import defaultdict, deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation, MIN_ETINY
+from decimal import Decimal, InvalidOperation, MIN_ETINY, ROUND_HALF_EVEN
 from fractions import Fraction
 from functools import partial
 import heapq
@@ -15,6 +15,7 @@ import threading
 import time
 
 from tools.fill_sim.core import Book, dec
+from ._parse import risk_decimal_context
 from .policy import Instrument, validate_spec
 from .trigger_bus import CandidateBus, fresh_book
 from . import ws_wire
@@ -1189,27 +1190,28 @@ class WsBooks:
         if not build_books:
             return True, token
         books = []
-        for inst, view in zip(specs, views):
-            if top_cache is None:
-                if inst.quantity_multiplier == "1":
-                    books.append(Book([[str(+p), str(+q)] for p, q in view.bids],
-                                      [[str(+p), str(+q)] for p, q in view.asks],
-                                      view.received_at, view.exchange_at))
-                else:
-                    books.append(inst.common_book(Book(view.bids, view.asks, view.received_at, view.exchange_at)))
-            else:
-                # 同一次行情推送的所有有向边共享顶档换算；缓存生命周期限于本帧。
-                key = id(view)
-                if key not in top_cache:
-                    if inst.quantity_multiplier == "1" or inst.multiplier == 1:
-                        top_cache[key] = Book((view.bids[0],), (view.asks[0],), view.received_at, view.exchange_at)
+        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+            for inst, view in zip(specs, views):
+                if top_cache is None:
+                    if inst.quantity_multiplier == "1":
+                        books.append(Book([[str(p), str(q)] for p, q in view.bids],
+                                          [[str(p), str(q)] for p, q in view.asks],
+                                          view.received_at, view.exchange_at))
                     else:
-                        # Preserve exact ratios before tick rounding, including mapped markets.
-                        m = Fraction(inst.multiplier)
-                        sides = [((Fraction(p) / m, Fraction(q) * m),)
-                                 for p, q in (view.bids[0], view.asks[0])]
-                        top_cache[key] = Book(*sides, view.received_at, view.exchange_at)
-                books.append(top_cache[key])
+                        books.append(inst.common_book(Book(view.bids, view.asks, view.received_at, view.exchange_at)))
+                else:
+                    # 同一次行情推送的所有有向边共享顶档换算；缓存生命周期限于本帧。
+                    key = id(view)
+                    if key not in top_cache:
+                        if inst.quantity_multiplier == "1" or inst.multiplier == 1:
+                            top_cache[key] = Book((view.bids[0],), (view.asks[0],), view.received_at, view.exchange_at)
+                        else:
+                            # Preserve exact ratios before tick rounding, including mapped markets.
+                            m = Fraction(inst.multiplier)
+                            sides = [((Fraction(p) / m, Fraction(q) * m),)
+                                     for p, q in (view.bids[0], view.asks[0])]
+                            top_cache[key] = Book(*sides, view.received_at, view.exchange_at)
+                    books.append(top_cache[key])
         return books, token
 
     @staticmethod

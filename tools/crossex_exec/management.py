@@ -22,7 +22,8 @@ def phase3_runtime(store, env_mode=None):
     """显式管理写入优先，其次为启动配置，最后使用模式零。"""
     missing = ...
     try:
-        row = store.meta('phase3_runtime', missing)
+        meta = getattr(store, 'cached_meta', store.meta)
+        row = meta('phase3_runtime', missing)
     except (ValueError, TypeError, RecursionError):
         row = None
     if row is not missing:

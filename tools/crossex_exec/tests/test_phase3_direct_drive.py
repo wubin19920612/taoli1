@@ -1,12 +1,13 @@
 """WP4 离线验收。使用真实 SQLite、WS 帧、写前屏障及回环私有 HTTP。"""
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import replace
 import http.client
 import json
 import math
 import queue
 import socket
+import sqlite3
 import statistics
 import threading
 import time
@@ -1186,7 +1187,13 @@ def test_sqlite_commit_precedes_last_ws_read(sim):
             trace.append('READ_WS')
             return read_books(*args, **options)
         def release(intents):
-            assert all(sim.store.order(i['cid'])['state'] == 'SENT' for i in intents)
+            # 用独立只读连接核验两笔 CID 的 SENT 行与 SENT 审计事件在进入 RELEASE / 最终 WS 读前已持久提交。
+            with closing(sqlite3.connect(sim.store._baseline_path.as_uri() + '?mode=ro', uri=True)) as ro:
+                for i in intents:
+                    row = ro.execute('SELECT value FROM orders WHERE cid=?', (i['cid'],)).fetchone()
+                    assert row is not None and json.loads(row[0])['state'] == 'SENT'
+                    ev = ro.execute("SELECT 1 FROM events WHERE cid=? AND kind='SENT'", (i['cid'],)).fetchone()
+                    assert ev is not None
             trace.append('RELEASE')
             with patch.object(ws, 'read_books', side_effect=read):
                 original(intents)
@@ -1236,17 +1243,44 @@ def test_sqlite_commit_precedes_last_ws_read(sim):
                         assert second_received.is_set() and not sim.store.db.in_transaction
                         trace.append('ACK_' + str(row['leg']))
             stack.enter_context(patch.object(sim.store, 'save_order', side_effect=save_order))
-            sim.store.db.set_trace_callback(lambda sql: trace.append(sql.split()[0].upper()))
+            sim.store.db.set_trace_callback(lambda sql: trace.append(' '.join(sql.split()).upper()))
             stack.callback(sim.store.db.set_trace_callback, None)
             pair = engine.ingest_ws(ws.bus.pop())
             assert all(len(requests) == 1 and requests[0][0] == 'POST' for requests in received)
         assert pair['state'] == 'OPEN'
         last = max(i for i, event in enumerate(trace) if event == 'READ_WS')
-        preceding = trace[trace.index('RELEASE'):last]
-        assert 'COMMIT' in preceding and 'INSERT' in preceding
+        rel_idx = trace.index('RELEASE')
+        # 持久化 SENT 写入（INSERT+COMMIT）必在 RELEASE 与最终 WS 读之前完成（且已在上方由独立只读连接实证），
+        # 同时按顺序状态机核验完整 SQL 序列：拒绝孤立的 PRAGMA QUERY_ONLY=OFF 及任何写语句/写 PRAGMA。
+        assert any(isinstance(e, str) and e == 'COMMIT' for e in trace[:rel_idx])
+        assert any(isinstance(e, str) and e.startswith('INSERT ') for e in trace[:rel_idx])
+        def _assert_ro_sequence(events):
+            qo_depth = 0
+            tx_depth = 0
+            for e in events:
+                if not isinstance(e, str):
+                    continue
+                if e == 'PRAGMA QUERY_ONLY=ON':
+                    assert qo_depth == 0 and tx_depth == 0, f'unexpected {e} (qo={qo_depth}, tx={tx_depth})'
+                    qo_depth += 1
+                elif e == 'BEGIN':
+                    assert qo_depth > 0 and tx_depth == 0, f'unexpected {e} (qo={qo_depth}, tx={tx_depth})'
+                    tx_depth += 1
+                elif e == 'ROLLBACK':
+                    assert tx_depth == 1, f'unexpected {e} (qo={qo_depth}, tx={tx_depth})'
+                    tx_depth -= 1
+                elif e == 'PRAGMA QUERY_ONLY=OFF':
+                    assert qo_depth == 1 and tx_depth == 0, f'isolated/unmatched {e} (qo={qo_depth}, tx={tx_depth})'
+                    qo_depth -= 1
+                elif e in ('RELEASE', 'PRAGMA QUERY_ONLY', 'PRAGMA DATA_VERSION') or e.startswith('SELECT '):
+                    continue
+                else:
+                    raise AssertionError(f'non-readonly SQL in release window: {e}')
+            assert qo_depth == 0 and tx_depth == 0, f'unclosed read snapshot (qo={qo_depth}, tx={tx_depth})'
+        _assert_ro_sequence(trace[rel_idx:last])
         writes = [i for i, event in enumerate(trace) if isinstance(event, tuple)]
         assert len(writes) == 2 and {trace[i][1] for i in writes} == ports and last < min(writes)
-        assert {event for event in trace[last+1:max(writes)] if isinstance(event, str)} <= {'SELECT'}
+        _assert_ro_sequence(trace[last+1:max(writes)])
         assert all(trace.index('ACK_' + str(leg)) > max(writes) for leg in (0, 1))
 
 

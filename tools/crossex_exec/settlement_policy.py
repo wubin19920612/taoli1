@@ -10,6 +10,7 @@
 from decimal import Decimal
 
 from tools.fill_sim.core import dec
+from ._parse import finite_dec as _shared_finite_dec
 
 
 STANDARD_OPEN_BUFFER_SECONDS = 1800
@@ -21,15 +22,7 @@ HOURLY_EXIT_BUFFER_SECONDS = 180
 
 
 def _finite_dec(value, *, label="funding_unknown_or_near") -> Decimal:
-    if value is None or isinstance(value, bool):
-        raise ValueError(label)
-    try:
-        d = dec(value)
-    except Exception:
-        raise ValueError(label) from None
-    if not d.is_finite():
-        raise ValueError(label)
-    return d
+    return _shared_finite_dec(value, label=label)
 
 
 def _is_low_rate_hourly(schedule, *, require_history_ok: bool) -> bool:

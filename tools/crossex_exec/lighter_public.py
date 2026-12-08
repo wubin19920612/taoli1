@@ -14,6 +14,7 @@ from decimal import Decimal
 import math
 
 from tools.fill_sim.core import Market, Spec, dec
+from ._parse import finite_dec as _shared_finite_dec
 from .baseline import supported_base
 from .policy import mapped_instrument
 
@@ -43,15 +44,7 @@ def _strict_int(value, *, label="invalid_lighter_int") -> int:
 
 
 def _finite_dec(value, *, label="invalid_lighter_number") -> Decimal:
-    if value is None or isinstance(value, bool):
-        raise ValueError(label)
-    try:
-        d = dec(value)
-    except Exception:
-        raise ValueError(label) from None
-    if not d.is_finite():
-        raise ValueError(label)
-    return d
+    return _shared_finite_dec(value, label=label)
 
 
 def _finite_time_s(now, *, label="lighter_time_invalid") -> tuple[Decimal, float]:

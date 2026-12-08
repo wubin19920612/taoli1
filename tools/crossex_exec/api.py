@@ -8,6 +8,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 from .api_data import JournalView, query_options
+from ._parse import strict_object
 from .security import REDACTOR, Redactor
 from .management import Management, READS, WriteConflict, write_route
 
@@ -16,15 +17,6 @@ PORT = 8795
 HOSTS = ('127.0.0.1', '172.18.0.1')
 ENDPOINTS = {f'/api/v1/{name}': name for name in ('summary', 'positions', 'trades', 'stats', 'remote-positions')}
 ENDPOINTS.update({f'/api/v1/{name}': name for name in READS})
-
-
-def strict_object(items):
-    value = {}
-    for key, item in items:
-        if key in value:
-            raise ValueError('duplicate_json_key')
-        value[key] = item
-    return value
 
 
 def reject_constant(value):

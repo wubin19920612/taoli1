@@ -1,10 +1,15 @@
 """Program-only risk evidence and exact native-coin external debt attribution."""
 from collections import defaultdict
+from contextlib import nullcontext
+import math
+from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec, day
+from ._parse import MISSING, method_unhooked
 from .external import digest, route_symbol
 from .inventory import replay_pair_cashflows
 from .external_fx import require_fresh_fx
 from .position_values import key_currency, usd_value
+from .storage import _ORIG_STORE_ITER_ORDERS
 
 
 # Independent account/position reads may straddle a mark-price update. Use the
@@ -18,11 +23,76 @@ PROGRAM_USDC_DEFICIT_MAX = dec('100')
 USDC_LIABILITY_ZERO_KEY = 'usdc_liability_zero_at'
 
 
+_JOURNAL_FP_CACHE = WeakKeyDictionary()
+_MISSING = MISSING
+
+
+def valid_order_timestamp_ms(order):
+    """统一校验 USDC 订单毫秒戳（优先 fill_ms，缺失回退 created_at*1000，并纳入 fills_detail 最大 ts_ms）；双字段皆缺或无效/负值/bool/NaN/Inf 返回 None。"""
+    raw_fill = order.get('fill_ms')
+    if raw_fill is not None:
+        if isinstance(raw_fill, bool):
+            return None
+        try:
+            ts = float(raw_fill)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (math.isfinite(ts) and ts >= 0):
+            return None
+    else:
+        raw_created = order.get('created_at')
+        if isinstance(raw_created, bool) or raw_created is None:
+            return None
+        try:
+            ts = float(raw_created) * 1000.0
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (math.isfinite(ts) and ts >= 0):
+            return None
+    details = order.get('fills_detail')
+    if details:
+        if not isinstance(details, list):
+            return None
+        for d in details:
+            if not isinstance(d, dict):
+                return None
+            raw_dts = d.get('ts_ms')
+            if isinstance(raw_dts, bool) or raw_dts is None:
+                return None
+            try:
+                dts = float(raw_dts)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not (math.isfinite(dts) and dts >= 0):
+                return None
+            if dts > ts:
+                ts = dts
+    return ts
+
+
 def journal_fingerprint(store):
     # New unfilled INTENT/SENT rows are admitted by the existing shared barrier.
     # Any subsequent fill/accounting change revokes the old income proof.
-    return digest([r for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
-                   if dec(r.get('filled',0)) or r['state'] in ('TERMINAL','REJECTED')])
+    ver = (store.orders_version()
+           if hasattr(store, 'orders_version')
+           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           else None)
+    if ver is not None:
+        try:
+            cached = _JOURNAL_FP_CACHE.get(store)
+        except TypeError:
+            cached = None
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+    fp = digest([r for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
+                 if dec(r.get('filled',0)) or r['state'] in ('TERMINAL','REJECTED')])
+    if ver is not None:
+        try:
+            if store.orders_version() == ver:
+                _JOURNAL_FP_CACHE[store] = (ver, fp)
+        except TypeError:
+            pass
+    return fp
 
 
 def journal_pnl(store, now, *, fx=None):
@@ -52,22 +122,47 @@ def journal_pnl(store, now, *, fx=None):
 
 
 def require_program_proof(store,snapshot,now):
-    value=store.meta('external_income',{})
-    if (value.get('verified') is not True or value.get('scope')!='program' or value.get('funding_verified') is not True
-            or value.get('funding_daily_verified') is not True
-            or value.get('snapshot_version')!=snapshot.get('snapshot_version')
-            or value.get('snapshot_version')!=store.meta('account_snapshot_version')
-            or store.meta('account_snapshot_error')
-            or value.get('revision')!=store.meta('external_attribution_revision',0)
-            or value.get('equity_revision')!=store.meta('equity_baseline_revision',0)
-            or value.get('funding_ownership_revision',0)!=store.meta('program_funding_ownership',{}).get('revision',0)
-            or value.get('day')!=day(now) or not 0<=now-value.get('captured_at',0)<=10
-            or value.get('program_journal')!=journal_fingerprint(store)):
-        raise ValueError('external_income_unverifiable')
-    require_fresh_fx(value.get('external_fx',{}),now)
-    # Decimal rejects missing, NaN and infinities. Never default a loss to zero.
-    dec(value['program_daily']); dec(value['program_total'])
-    return value
+    # 在同一只读 SQLite 快照内读取证明、错误标记、各项 revision 与订单指纹，杜绝跨连接撕裂读。
+    snap_ctx = store.read_snapshot() if hasattr(store, 'read_snapshot') else nullcontext()
+    with snap_ctx:
+        meta = getattr(store, 'cached_meta', store.meta)
+        value=meta('external_income',_MISSING)
+        if not isinstance(value, dict):
+            raise ValueError('external_income_unverifiable')
+        sv=value.get('snapshot_version')
+        snap_sv=snapshot.get('snapshot_version')
+        store_sv=meta('account_snapshot_version')
+        val_rev=value.get('revision')
+        store_rev=meta('external_attribution_revision',0)
+        val_eq_rev=value.get('equity_revision')
+        store_eq_rev=meta('equity_baseline_revision',0)
+        val_fund_rev=value.get('funding_ownership_revision',0)
+        raw_ownership=meta('program_funding_ownership',_MISSING)
+        if raw_ownership is _MISSING:
+            store_fund_rev = 0
+        elif not isinstance(raw_ownership, dict):
+            raise ValueError('external_income_unverifiable')
+        elif 'revision' in raw_ownership:
+            store_fund_rev = raw_ownership['revision']
+        else:
+            store_fund_rev = 0 if not raw_ownership else None
+        cap_at = value.get('captured_at', _MISSING)
+        if (value.get('verified') is not True or value.get('scope')!='program' or value.get('funding_verified') is not True
+                or value.get('funding_daily_verified') is not True
+                or type(sv) is not int or type(snap_sv) is not int or type(store_sv) is not int
+                or sv!=snap_sv or sv!=store_sv
+                or meta('account_snapshot_error')
+                or type(val_rev) is not int or type(store_rev) is not int or val_rev!=store_rev
+                or type(val_eq_rev) is not int or type(store_eq_rev) is not int or val_eq_rev!=store_eq_rev
+                or type(val_fund_rev) is not int or type(store_fund_rev) is not int or val_fund_rev!=store_fund_rev
+                or cap_at is _MISSING or isinstance(cap_at, bool)
+                or value.get('day')!=day(now) or not 0<=now-cap_at<=10
+                or value.get('program_journal')!=journal_fingerprint(store)):
+            raise ValueError('external_income_unverifiable')
+        require_fresh_fx(value.get('external_fx',{}),now)
+        # Decimal rejects missing, NaN and infinities. Never default a loss to zero.
+        dec(value['program_daily']); dec(value['program_total'])
+        return value
 
 
 def program_notionals(store,snapshot,now):
@@ -195,6 +290,9 @@ def _program_usdc_debt_attribution(store, snapshot, now, prior):
             if grp not in active_groups:
                 continue
             if order['state'] not in ('TERMINAL', 'REJECTED') or order.get('accounting_pending'):
+                deficit_blocked_groups.add(grp)
+                continue
+            if valid_order_timestamp_ms(order) is None:
                 deficit_blocked_groups.add(grp)
                 continue
             completed_pairs[order['pair_id']].append(order)

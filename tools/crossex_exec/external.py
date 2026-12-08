@@ -9,10 +9,13 @@ import json
 import re
 import time
 from decimal import Decimal
+from weakref import WeakKeyDictionary
 
 from tools.fill_sim.core import dec
+from ._parse import method_unhooked
 from .accounts import remote_positions, position_attributes
 from .position_values import verify_external_rows
+from .storage import _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_PAIRS
 
 
 IDENTITY_FIELDS = frozenset(('route','exchange_type','business','symbol','quote','dex'))
@@ -86,21 +89,48 @@ def route_symbol(raw):
 
 
 class ExternalRegistry:
+    _records_cache = WeakKeyDictionary()
+    _no_owner_cache = WeakKeyDictionary()
+
     def __init__(self,store,clock=time.time):
         self.store,self.clock=store,clock
 
-    def records(self):
-        rows=self.store.meta('external_contracts',{})
+    def _records_bundle(self):
+        rev = None
+        if hasattr(self.store, 'meta_with_revision'):
+            rev, rows = self.store.meta_with_revision('external_contracts', {})
+            if rev is not None:
+                try:
+                    cached = self._records_cache.get(self.store)
+                except TypeError:
+                    cached = None
+                if cached is not None and cached[0] == rev:
+                    return rev, cached[1], cached[2]
+        else:
+            rows = self.store.meta('external_contracts', {})
         if not isinstance(rows,dict):
             raise ExternalUnverifiable('external_identity_unverifiable')
         try:
+            forbidden_set = set()
             for key,row in rows.items():
-                if (key!=digest(checked_identity(row['identity'])) or row['forbidden'] is not True
+                ident = checked_identity(row['identity'])
+                if (key!=digest(ident) or row['forbidden'] is not True
                         or type(row['registered']) is not bool):
                     raise ValueError('invalid_registry')
+                forbidden_set.add((ident['route'], ident['symbol']))
         except (ValueError,KeyError,TypeError):
             raise ExternalUnverifiable('external_identity_unverifiable') from None
-        return rows
+        frozen = frozenset(forbidden_set)
+        if rev is not None:
+            try:
+                self._records_cache[self.store] = (rev, copy.deepcopy(rows), frozen)
+            except TypeError:
+                pass
+        return rev, rows, frozen
+
+    def records(self):
+        _, rows, _ = self._records_bundle()
+        return copy.deepcopy(rows)
 
     def status(self):
         catalog=self.store.meta('external_catalog',{})
@@ -113,6 +143,9 @@ class ExternalRegistry:
     def forbidden(self,route,symbol):
         # Check the transport identity before looking at canonical tickers,
         # direction, mappings, categories, current catalog or registry status.
+        if method_unhooked(self, 'records', _ORIG_EXT_RECORDS):
+            _, _, frozen = self._records_bundle()
+            return (route, symbol) in frozen
         return any((r['identity']['route'],r['identity']['symbol'])==(route,symbol)
                    for r in self.records().values())
 
@@ -164,7 +197,12 @@ class ExternalRegistry:
             raise ExternalUnverifiable('program_ownership_unknown') from None
 
     def split(self,snapshot,*,pnl=True):
-        rows=self.records()
+        ext_rev = None
+        if method_unhooked(self, 'records', _ORIG_EXT_RECORDS):
+            ext_rev, rows, forbidden_set = self._records_bundle()
+        else:
+            rows = self.records()
+            forbidden_set = None
         if not rows:
             return dict(snapshot,external_positions={},external_upnl='0',external_upnl_by_position={})
         try:
@@ -172,7 +210,25 @@ class ExternalRegistry:
                 i=record['identity']
                 if self.rule(i)!=record['rule']:
                     raise ValueError('catalog_changed')
-                self.no_program_owner(i)
+            op_ver = (self.store.orders_pairs_version()
+                      if ext_rev is not None and hasattr(self.store, 'orders_pairs_version')
+                      and method_unhooked(self, 'no_program_owner', _ORIG_EXT_NO_OWNER)
+                      and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                      and method_unhooked(self.store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+                      else None)
+            owner_key = (ext_rev, op_ver) if op_ver is not None else None
+            try:
+                owner_ok = owner_key is not None and self._no_owner_cache.get(self.store) == owner_key
+            except TypeError:
+                owner_ok = False
+            if not owner_ok:
+                for record in rows.values():
+                    self.no_program_owner(record['identity'])
+                if owner_key is not None and self.store.orders_pairs_version() == op_ver:
+                    try:
+                        self._no_owner_cache[self.store] = owner_key
+                    except TypeError:
+                        pass
             positions=snapshot['positions']
             raw=snapshot['raw_positions']
             normalized=remote_positions(raw['crossex'],raw['bitget'])
@@ -185,7 +241,10 @@ class ExternalRegistry:
                 route,symbol,side=key.split('|')
                 if side not in ('long','short'):
                     raise ValueError('side_unknown')
-                if route=='crossex' and self.forbidden(route,symbol):
+                is_forbidden = ((route, symbol) in forbidden_set
+                                if forbidden_set is not None and method_unhooked(self, 'forbidden', _ORIG_EXT_FORBIDDEN)
+                                else self.forbidden(route, symbol))
+                if route=='crossex' and is_forbidden:
                     if symbol not in active:
                         raise ValueError('external_not_registered')
                     external[key]=qty
@@ -287,3 +346,8 @@ class ExternalAdmin:
             engine.risk='STOP'
             engine.last_reconcile=0
         return result
+
+
+_ORIG_EXT_RECORDS = ExternalRegistry.records
+_ORIG_EXT_NO_OWNER = ExternalRegistry.no_program_owner
+_ORIG_EXT_FORBIDDEN = ExternalRegistry.forbidden

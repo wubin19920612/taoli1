@@ -3,6 +3,7 @@ import copy
 import json
 import math
 import time
+from weakref import WeakKeyDictionary
 
 from tools.fill_sim.core import dec
 
@@ -55,6 +56,7 @@ SCHEMA = {
 }
 
 RISK_NAMES = ('max_equity_drop_usd', 'daily_loss_stop_usd', 'total_loss_stop_usd')
+ENTRY_MODES = frozenset(('maker_taker', 'taker_taker'))
 
 
 def checked_volume_floor(raw):
@@ -144,28 +146,55 @@ def validate(changes):
     return dict(changes)
 
 
+_DEFAULTS = {k: r['default'] for k, r in SCHEMA.items()}
+
+
 class Settings:
+    _cache = WeakKeyDictionary()
+
     def __init__(self, store, clock=time.time):
         self.store, self.clock = store, clock
 
     def read(self):
-        defaults = {k: r['default'] for k, r in SCHEMA.items()}
         try:
-            record = self.store.meta('runtime_config')
+            rev = None
+            if hasattr(self.store, 'meta_with_revision'):
+                rev, record = self.store.meta_with_revision('runtime_config')
+                if rev is not None:
+                    try:
+                        cached = self._cache.get(self.store)
+                    except TypeError:
+                        cached = None
+                    if cached is not None and cached[0] == rev:
+                        ver, vals = cached[1]
+                        return dict(version=ver, values=dict(vals), fallback=False)
+            else:
+                record = self.store.meta('runtime_config')
             if record is None:
-                return dict(version=0, values=defaults, fallback=False)
+                if rev is not None:
+                    try:
+                        self._cache[self.store] = (rev, (0, _DEFAULTS))
+                    except TypeError:
+                        pass
+                return dict(version=0, values=dict(_DEFAULTS), fallback=False)
             if (type(record['version']) is not int or record['version'] < 1
                     or set(record['values'])-set(SCHEMA)):
                 raise ValueError('invalid_config_record')
-            values = defaults | validate(record['values'])
-            return dict(version=record['version'], values=values, fallback=False)
+            values = _DEFAULTS | validate(record['values'])
+            if rev is not None:
+                try:
+                    self._cache[self.store] = (rev, (record['version'], values))
+                except TypeError:
+                    pass
+            return dict(version=record['version'], values=dict(values), fallback=False)
         except Exception:
             # This is an operational alert, not a removable trading stop lock.
             try:
-                self.store.event('CONFIG_DEFAULTS_ALERT', dict(reason='config_unreadable', at=self.clock()))
+                emit_ev = getattr(self.store, 'defer_event', self.store.event)
+                emit_ev('CONFIG_DEFAULTS_ALERT', dict(reason='config_unreadable', at=self.clock()))
             except Exception:
                 pass
-            return dict(version=0, values=defaults, fallback=True)
+            return dict(version=0, values=dict(_DEFAULTS), fallback=True)
 
     def describe(self):
         return dict(self.read(), schema=copy.deepcopy(SCHEMA))

@@ -1,20 +1,27 @@
 """Non-overridable ceilings and a single admission check for every opening send."""
 from contextlib import contextmanager, nullcontext
-from decimal import localcontext, MAX_EMAX, MIN_EMIN
-from itertools import chain
+from decimal import localcontext, MAX_EMAX, MIN_EMIN, ROUND_CEILING
 from functools import lru_cache
 import json
 import math
 import time
-from tools.fill_sim.core import dec
+from tools.fill_sim.core import day, dec, walk
+from ._parse import (MISSING, decimal_context_key, has_fill_evidence, method_unhooked,
+                     risk_decimal_context, strict_json_eq, validate_pair_books_sides)
+from .external_fx import NATIVE_USD, require_fresh_fx
 from .stops import StopLocks
 from .settings import risk_settings
 from .position_values import notional_values, key_currency, usd_value
 from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS,
                            USDC_LIABILITY_ZERO_KEY, debt_attribution,
-                           program_notionals, require_program_proof)
+                           program_notionals, require_program_proof,
+                           valid_order_timestamp_ms)
 from .external import route_symbol
 from .ownership import MAKER_RESERVED_PHASES
+from .storage import (_EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
+                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_PAIRS,
+                      _ORIG_STORE_ORDER, _ORIG_STORE_ORDERS_VERSION,
+                      _SUSPECT_DUP_STATE_SQL)
 
 
 def _exposure_fields(order):
@@ -26,12 +33,24 @@ def _exposure_fields(order):
     limit = dec(order['price']) if opening else dec(0)
     upper = max(limit, dec(order.get('vwap') or 0)) if opening else dec(0)
     planned = dec(order['quantity']) if pending else filled
-    return key, filled if opening else -filled, upper, pending, planned, filled, limit, order.get('pair_id'), order.get('leg'), opening
+    return key, filled if opening else filled.copy_negate(), upper, pending, planned, filled, limit, order.get('pair_id'), order.get('leg'), opening, order.get('cid')
+
+
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError('duplicate_json_key')
+        out[k] = v
+    return out
 
 
 @lru_cache(maxsize=512)
 def _journal_exposure(raw):
-    return _exposure_fields(json.loads(raw))
+    order = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_float=str)
+    if order.get('state') in ('SHADOW', 'UNSENT'):
+        return None
+    return _exposure_fields(order)
 
 
 MAX_LEG_USD = dec('150')
@@ -39,7 +58,25 @@ MAX_TOTAL_USD = dec('600')
 MAX_EQUITY_DROP_USD = dec('150')
 DEFAULT_VAR = '/home/ubuntu/wubin/crossex-exec/var'
 DEFAULT_ENV = '/home/ubuntu/wubin/crossex-exec/crossex-exec.env'
-_MISSING = object()
+_MISSING = MISSING
+_PROOF_META_KEYS = (
+    'account_snapshot_version',
+    'external_attribution_revision',
+    'equity_baseline_revision',
+    'external_income',
+    'program_funding_ownership',
+)
+_CERT_META_KEYS = _PROOF_META_KEYS + (
+    'external_liability_allowances',
+    'account_equity_baseline',
+    'runtime_config',
+    'program_crash_claims',
+    USDC_LIABILITY_ZERO_KEY,
+    'external_contracts',
+    'program_funding_baseline',
+    'program_verified_history',
+    'risk_pnl_baseline',
+)
 
 
 @contextmanager
@@ -88,13 +125,22 @@ def _external_liability_prior(store):
 
 
 class HardLimits:
-    def __init__(self,store,snapshot,config=None,alert=None,clock=time.time):
+    def __init__(self,store,snapshot,config=None,alert=None,clock=time.time,*,stops=None):
         self.store,self.snapshot=store,snapshot
         self.clock=clock
         self.alert=alert
-        self.stops=None if alert else StopLocks(store)
+        self.stops=stops if stops is not None else (None if alert else StopLocks(store))
         self.lock=store.lock
         self._last_equity_halt=None
+        self._usdc_order_ms_cache=None
+        self._exposure_order_cache=None
+        self._active_fx_coins=None
+        self._last_reserved_proof=None
+        self._open_certs={}
+        self._orders_clean_ver=None
+        self._pairs_clean_ver=None
+        self._active_pairs_res_cache=None
+        self._override_books=None
         config=config or {}
         self.scope=config.get('CROSSEX_RISK_SCOPE','program')
         if self.scope not in ('program','dedicated_account'):
@@ -112,7 +158,8 @@ class HardLimits:
     def program_scope(self):
         # Explicit legacy dedicated-account mode is stricter and only applicable
         # without an external registry. It cannot disable shared-account proof.
-        return self.scope=='program' or bool(self.store.meta('external_contracts',{}))
+        meta = getattr(self.store, 'cached_meta', self.store.meta)
+        return self.scope=='program' or bool(meta('external_contracts',{}))
 
     def liabilities(self,snapshot):
         return (debt_attribution(self.store,snapshot,self.clock()) if self.program_scope
@@ -130,8 +177,37 @@ class HardLimits:
         self.store.event('STARTUP_EQUITY',dict(current=equities,baseline=self.store.meta('account_equity_baseline')))
         self.check_equity(snapshot)
 
+    def _usdc_max_order_ms(self):
+        """单趟统计各白名单 USDC 域最新非影子订单毫秒戳，按 (exchange, quote) 隔离损坏时间戳，绝不因单市场坏数据阻塞另一市场锚点推进。"""
+        ver = (self.store.orders_version()
+               if hasattr(self.store, 'orders_version')
+               and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+               else None)
+        if ver is not None and self._usdc_order_ms_cache is not None and self._usdc_order_ms_cache[0] == ver:
+            return self._usdc_order_ms_cache[1], self._usdc_order_ms_cache[2]
+        max_ms = {}
+        bad_groups = set()
+        for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
+            try:
+                grp = (o['instrument']['market']['exchange'].upper(), o['instrument'].get('spec', {}).get('quote'))
+            except Exception:
+                continue
+            if grp not in PROGRAM_USDC_LIABILITY_GROUPS:
+                continue
+            ts = valid_order_timestamp_ms(o)
+            if ts is None:
+                bad_groups.add(grp)
+                continue
+            prev_ts = max_ms.get(grp)
+            if prev_ts is None or ts > prev_ts:
+                max_ms[grp] = ts
+        frozen_bad = frozenset(bad_groups)
+        if ver is not None and self.store.orders_version() == ver:
+            self._usdc_order_ms_cache = (ver, max_ms, frozen_bad)
+        return max_ms, frozen_bad
+
     def _record_zero_usdc_liabilities(self, snapshot):
-        """当白名单 USDC 域被明确观测到零负债时，推进其零负债锚点时间戳，防已还清的历史亏损被后续无关借款复用。"""
+        """当白名单 USDC 域被明确观测到零负债时，按组隔离并在短写事务内单调合并锚点，绝不覆盖另一连接的并发推进。"""
         if not self.program_scope:
             return
         try:
@@ -145,29 +221,48 @@ class HardLimits:
                 for d in snapshot.get('liabilities', ())
                 if d.get('route') == 'crossex'
             }
-            anchors = dict(self.store.meta(USDC_LIABILITY_ZERO_KEY, {}) or {})
-            changed = False
-            for grp in PROGRAM_USDC_LIABILITY_GROUPS:
-                if grp in liab_groups:
-                    continue
+            meta = getattr(self.store, 'cached_meta', self.store.meta)
+            anchors = dict(meta(USDC_LIABILITY_ZERO_KEY, {}) or {})
+        except Exception:
+            return
+        max_ms = bad_groups = None
+        updates = {}
+        for grp in PROGRAM_USDC_LIABILITY_GROUPS:
+            if grp in liab_groups:
+                continue
+            try:
                 matched = [a for a in assets if (a.get('exchange_type'), a.get('coin')) == grp]
                 if len(matched) == 1 and dec(matched[0].get('liability', 0)) == 0:
                     key = f"{grp[0]}|{grp[1]}"
                     prev = anchors.get(key)
-                    if prev is None or prev < stamp:
-                        has_newer_order = any(
-                            o['instrument']['market']['exchange'].upper() == grp[0]
-                            and o['instrument'].get('spec', {}).get('quote') == grp[1]
-                            and (prev is None or float(o.get('fill_ms') or (o.get('created_at', 0) * 1000)) > prev * 1000)
-                            for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
-                        )
-                        if prev is None or has_newer_order:
-                            anchors[key] = stamp
-                            changed = True
-            if changed:
-                self.store.set_meta(USDC_LIABILITY_ZERO_KEY, anchors)
-        except Exception:
-            pass
+                    if prev is None:
+                        updates[key] = stamp
+                    elif prev < stamp:
+                        if max_ms is None:
+                            max_ms, bad_groups = self._usdc_max_order_ms()
+                        if grp in bad_groups:
+                            updates[key] = stamp
+                        else:
+                            latest = max_ms.get(grp)
+                            if latest is not None and latest > prev * 1000:
+                                updates[key] = stamp
+            except Exception:
+                continue
+        if updates:
+            try:
+                tx = self.store.transaction() if hasattr(self.store, 'transaction') else nullcontext()
+                with tx:
+                    fresh = dict(self.store.meta(USDC_LIABILITY_ZERO_KEY, {}) or {})
+                    wrote = False
+                    for key, new_stamp in updates.items():
+                        cur = fresh.get(key)
+                        if cur is None or new_stamp > cur:
+                            fresh[key] = new_stamp
+                            wrote = True
+                    if wrote:
+                        self.store.set_meta(USDC_LIABILITY_ZERO_KEY, fresh)
+            except Exception:
+                pass
 
     def _stops_owner(self):
         return (self.stops if self.stops is not None
@@ -177,9 +272,35 @@ class HardLimits:
         with self.lock:
             return self._check_equity(snapshot,persist_unchanged=persist_unchanged)
 
-    def _check_equity(self,snapshot,*,persist_unchanged=True):
+    def _persist_equity_halt(self, snapshot, breached, *, equities=None, baseline=None, loss=None, persist_unchanged=True):
+        meta = getattr(self.store, 'cached_meta', self.store.meta)
+        if equities is None:
+            equities = self.equities(snapshot)
+        if baseline is None:
+            baseline = meta('account_equity_baseline')
+        tx = _commit_on_error(self.store, self._stops_owner()) if not persist_unchanged else nullcontext()
+        new_halt = None
+        with tx:
+            if self.store.meta('state') != 'HALTED':
+                self.store.set_meta('state', 'HALTING')
+                self.store.set_meta('halt_reason', 'account_equity_drop')
+            values = dict(venues=breached, current=equities, baseline=baseline)
+            if loss:
+                values.update(scope='program', program_total=loss['program_total'], snapshot_version=loss['snapshot_version'])
+            if self.alert:
+                self.alert('account_equity_drop', details=values, event_kind='EQUITY_HALT')
+            else:
+                if values != self._last_equity_halt:
+                    self.store.event('EQUITY_HALT', values)
+                    new_halt = values
+                self.stops.add('account_equity_drop')
+        if new_halt is not None:
+            self._last_equity_halt = new_halt
+
+    def _check_equity(self,snapshot,*,persist_unchanged=True,return_details=False):
+        meta = getattr(self.store, 'cached_meta', self.store.meta)
         equities=self.equities(snapshot)
-        baseline=self.store.meta('account_equity_baseline')
+        baseline=meta('account_equity_baseline')
         if baseline is None:
             raise ValueError('account_baseline_missing')
         snap_liabs=snapshot['liabilities']
@@ -192,8 +313,8 @@ class HardLimits:
             self.store.set_meta('liability_attribution',dict(debts,snapshot_version=snap_ver,at=self.clock()))
         else:
             self._record_zero_usdc_liabilities(snapshot)
-            cur_eq=self.store.meta('account_equity_current',_MISSING)
-            cur_liab=self.store.meta('liabilities',_MISSING)
+            cur_eq=meta('account_equity_current',_MISSING)
+            cur_liab=meta('liabilities',_MISSING)
             eq_changed=cur_eq!=equities
             liab_changed=cur_liab!=snap_liabs
             try:
@@ -206,7 +327,7 @@ class HardLimits:
                         if liab_changed:
                             self.store.set_meta('liabilities',snap_liabs)
                 raise
-            cur_attr=self.store.meta('liability_attribution',_MISSING)
+            cur_attr=meta('liability_attribution',_MISSING)
             expected_attr=dict(debts,snapshot_version=snap_ver)
             attr_same=(isinstance(cur_attr,dict)
                        and set(cur_attr.keys())==set(expected_attr.keys())|{'at'}
@@ -277,87 +398,254 @@ class HardLimits:
                     if 'account_liability' not in self.stops.reasons:
                         self.store.event('ACCOUNT_LIABILITY',{'assets':snapshot['liabilities']})
                     self.stops.add('account_liability')
-        threshold=min(self.drop,MAX_EQUITY_DROP_USD,dec(risk_settings(self.store)['max_equity_drop_usd']))
-        loss=None
-        if self.program_scope:
-            try:
-                loss=require_program_proof(self.store,snapshot,self.clock())
-            except (KeyError,TypeError,ValueError,ArithmeticError):
-                # Unknown is not zero. Opening checks require the proof; this
-                # observation may still enforce liability and margin protection.
-                return False
-            breached=['program'] if dec(loss['program_total'])<=-threshold else []
-        else:
-            breached=[v for v in equities if dec(baseline[v])-dec(equities[v])>=threshold]
+        with risk_decimal_context(rounding=ROUND_CEILING):
+            threshold=min(self.drop,MAX_EQUITY_DROP_USD,dec(risk_settings(self.store)['max_equity_drop_usd']))
+            loss=None
+            if self.program_scope:
+                try:
+                    loss=require_program_proof(self.store,snapshot,self.clock())
+                except (KeyError,TypeError,ValueError,ArithmeticError):
+                    # Unknown is not zero. Opening checks require the proof; this
+                    # observation may still enforce liability and margin protection.
+                    return (False, debts, None) if return_details else False
+                breached=['program'] if dec(loss['program_total'])<=-threshold else []
+            else:
+                breached=[v for v in equities if dec(baseline[v])-dec(equities[v])>=threshold]
         if breached:
             # The coordinator flattens AFTER concurrent IOC workers join. Never
             # close an in-flight pair recursively from inside a send callback.
-            tx=_commit_on_error(self.store,self._stops_owner()) if not persist_unchanged else nullcontext()
-            new_halt=None
-            with tx:
-                if self.store.meta('state')!='HALTED':
-                    self.store.set_meta('state','HALTING')
-                    self.store.set_meta('halt_reason','account_equity_drop')
-                values=dict(venues=breached,current=equities,baseline=baseline)
-                if loss:
-                    values.update(scope='program',program_total=loss['program_total'],snapshot_version=loss['snapshot_version'])
-                if self.alert:
-                    self.alert('account_equity_drop',details=values,event_kind='EQUITY_HALT')
-                else:
-                    if values!=self._last_equity_halt:
-                        self.store.event('EQUITY_HALT',values)
-                        new_halt=values
-                    self.stops.add('account_equity_drop')
-            if new_halt is not None:
-                self._last_equity_halt=new_halt
-        return bool(breached)
+            self._persist_equity_halt(snapshot, breached, equities=equities, baseline=baseline,
+                                      loss=loss, persist_unchanged=persist_unchanged)
+        return (bool(breached), debts, loss) if return_details else bool(breached)
 
     def exposure(self,snapshot,intent=None):
         # 父单预留与订单覆盖必须属于同一账本时点。
         with self.lock:
             return self._exposure(snapshot, intent)
 
-    def _exposure(self,snapshot,intent):
-        orders = (self.store.exposure_rows(_journal_exposure) if hasattr(self.store, 'exposure_rows')
-                  else map(_exposure_fields, self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))))
-        if intent is not None and self.store.order(intent['cid']) is None:
-            orders = chain(orders, [_exposure_fields(dict(intent, state='INTENT', filled='0'))])
-        positions,pending={},dec(0)
-        reservations = {p['id']: p for p in self.store.iter_pairs(active=True)
-                        if p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') in MAKER_RESERVED_PHASES
-                        and p.get('maker_reservation') is not None}
-        covered = {}
-        now=self.clock()
-        def converted(key,amount):
-            return usd_value(amount,key_currency(key),snapshot.get('external_fx',{}),now,upper=True)
-        zero = dec(0)
-        for key, delta, upper, is_pending, planned, filled, limit, pair_id, leg, opening in orders:
-            qty, price = positions.get(key, (zero, zero))
-            positions[key] = (qty + delta, max(price, upper))
-            if opening and pair_id in reservations:
-                allocation = (pair_id, leg)
-                covered[allocation] = covered.get(allocation, zero) + planned
-            if is_pending:
-                pending += converted(key, max(zero, planned-filled) * limit)
-        for pair_id, pair in reservations.items():
-            reservation = pair['maker_reservation']
-            for leg, side in enumerate(('long', 'short')):
-                quantity = dec(reservation['reserved_leg_native_qty'][leg])
-                upper = dec(reservation['reserved_upper_price'][leg])
-                if min(quantity, upper) <= 0:
-                    raise ValueError('invalid_maker_reservation')
-                key = '|'.join((*route_symbol(pair['instruments'][leg]), side))
-                remainder = max(dec(0), quantity - covered.get((pair_id, leg), dec(0)))
-                pending += converted(key, remainder * upper)
-        view=program_notionals(self.store,snapshot,now) if self.program_scope else snapshot
-        notionals={k:dec(v) for k,v in notional_values(view,now).items()}
-        if any(v<0 for v in notionals.values()):
-            raise ValueError('negative_notional')
-        for key,(qty,price) in positions.items():
-            notionals[key]=max(notionals.get(key,dec(0)),converted(key,max(qty,dec(0))*price))
-        return sum(notionals.values(),dec(0))+pending
+    def _ensure_table_states_clean(self, table, excluded_states):
+        """按 table_revision 版本缓存 + 精准 SQL 筛选阻断被排除状态行藏匿重复 state 键，同时避免历史 SHADOW 冲刷 512 LRU。"""
+        db = getattr(self.store, 'db', None)
+        if db is None:
+            return
+        cur_ver = db.execute(
+            "SELECT coalesce((SELECT rev FROM table_revision WHERE name=?), 0)", (table,),
+        ).fetchone()[0]
+        cached_ver = self._orders_clean_ver if table == 'orders' else self._pairs_clean_ver
+        # 已提交版本仅在非写事务/只读快照下写入缓存；写事务内表未改动时 rev 必与已提交版本一致，只读命中严格等价且无回滚污染风险。
+        if cached_ver == cur_ver:
+            return
+        can_cache = (not db.in_transaction) or (
+            hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
+        )
+        idx_spec = _EXCLUDED_STATE_INDEXES.get((table, tuple(excluded_states)))
+        if idx_spec is not None:
+            idx_name, idx_where = idx_spec
+            suspects = db.execute(
+                f"SELECT value FROM {table} INDEXED BY {idx_name} WHERE {idx_where}"
+            ).fetchall()
+        else:
+            placeholders = ','.join('?' for _ in excluded_states)
+            suspects = db.execute(
+                f"SELECT value FROM {table} "
+                f"WHERE json_extract(value,'$.state') IN ({placeholders}) "
+                f"AND {_SUSPECT_DUP_STATE_SQL}",
+                excluded_states,
+            ).fetchall()
+        for (raw_val,) in suspects:
+            json.loads(raw_val, object_pairs_hook=_no_dup_pairs)
+        if can_cache:
+            if table == 'orders':
+                self._orders_clean_ver = cur_ver
+            else:
+                self._pairs_clean_ver = cur_ver
 
-    def check_order(self,intent):
+    def _exposure(self,snapshot,intent,*,used_fx_coins=None,price_overrides=None):
+        # 整条敞口链路（父单预留 + 订单折叠 + intent 覆盖 + program_notionals 归属估值）均置于同一只读 SQLite MVCC 快照
+        # 与高安全精度上下文内，既彻底消除跨连接撕裂读与低 prec 向下舍入，又在无 hook 时保持 O(1) 缓存命中。
+        unhooked_iter_orders = method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+        unhooked_exp_rows = method_unhooked(self.store, 'exposure_rows', _ORIG_STORE_EXPOSURE_ROWS)
+        unhooked_iter_pairs = method_unhooked(self.store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+        unhooked_orders = hasattr(self.store, 'orders_version') and unhooked_exp_rows and unhooked_iter_orders
+        use_exposure_rows = hasattr(self.store, 'exposure_rows') and unhooked_iter_orders
+        snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
+        with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
+            if unhooked_iter_orders:
+                self._ensure_table_states_clean('orders', ('SHADOW', 'UNSENT'))
+            if unhooked_iter_pairs:
+                self._ensure_table_states_clean('pairs', ('CLOSED', 'SHADOW', 'SKIPPED'))
+            zero = dec(0)
+            dec_ctx = decimal_context_key()
+            db = getattr(self.store, 'db', None)
+            if db is not None and unhooked_iter_pairs:
+                pairs_ver = db.execute(
+                    "SELECT coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0)"
+                ).fetchone()[0]
+                can_cache_pairs = (not db.in_transaction) or (
+                    hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
+                )
+                if (self._active_pairs_res_cache is not None
+                        and self._active_pairs_res_cache[0] == pairs_ver):
+                    reservations = self._active_pairs_res_cache[1]
+                else:
+                    reservations = {}
+                    for (raw_pval,) in db.execute(
+                        "SELECT value FROM pairs INDEXED BY pairs_open "
+                        "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
+                        "ORDER BY rowid"
+                    ).fetchall():
+                        p = json.loads(raw_pval, object_pairs_hook=_no_dup_pairs, parse_float=str)
+                        if (p.get('state') not in ('CLOSED', 'SHADOW', 'SKIPPED')
+                                and p.get('entry_mode') == 'maker_taker'
+                                and p.get('maker_phase') in MAKER_RESERVED_PHASES
+                                and p.get('maker_reservation') is not None):
+                            reservations[p['id']] = p
+                    if can_cache_pairs and (self._active_pairs_res_cache is None
+                                            or pairs_ver >= self._active_pairs_res_cache[0]):
+                        self._active_pairs_res_cache = (pairs_ver, reservations)
+            else:
+                reservations = {p['id']: p for p in self.store.iter_pairs(active=True)
+                                if p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') in MAKER_RESERVED_PHASES
+                                and p.get('maker_reservation') is not None}
+            res_ids = tuple(sorted(reservations))
+            fast_override = None
+            if price_overrides and len(price_overrides) == 1 and unhooked_orders:
+                ov_cid, ov_px = next(iter(price_overrides.items()))
+                cur_ov = self.store.order(ov_cid)
+                if cur_ov is None:
+                    # 尚未落库的 intent 由下方 exp_intent 分支直接计入，无需绕过缓存。
+                    price_overrides = None
+                elif (cur_ov.get('cid') == ov_cid and not cur_ov.get('reduce_only')
+                        and cur_ov.get('state') in ('INTENT', 'SENT', 'ACK', 'UNKNOWN')
+                        and dec(cur_ov.get('filled', '0')) == 0):
+                    ov_fields = _exposure_fields(dict(cur_ov, price=str(max(dec(cur_ov['price']), ov_px))))
+                    fast_override = (ov_cid, ov_fields[0], ov_fields[2], ov_fields[4] * ov_fields[6])
+                    price_overrides = None
+            unhooked_orders_ver = method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+            can_cache_orders = False
+            if db is not None and unhooked_orders and unhooked_orders_ver and not price_overrides:
+                ver = db.execute(
+                    "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0)"
+                ).fetchone()[0]
+                can_cache_orders = (not db.in_transaction) or (
+                    hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
+                )
+            elif unhooked_orders and not price_overrides:
+                ver = self.store.orders_version()
+                can_cache_orders = ver is not None
+            else:
+                ver = None
+            cache_key = (ver, res_ids, dec_ctx) if ver is not None else None
+            if (cache_key is not None and self._exposure_order_cache is not None
+                    and self._exposure_order_cache[0] == cache_key):
+                positions = dict(self._exposure_order_cache[1])
+                pending_items = list(self._exposure_order_cache[2])
+                covered = dict(self._exposure_order_cache[3])
+            else:
+                if price_overrides:
+                    db = getattr(self.store, 'db', None)
+                    def _iter_overridden():
+                        if db is not None and unhooked_iter_orders:
+                            rows = db.execute(
+                                "SELECT cid, value FROM orders "
+                                "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') "
+                                "ORDER BY rowid"
+                            ).fetchall()
+                            for row_cid, raw_val in rows:
+                                o = json.loads(raw_val, object_pairs_hook=_no_dup_pairs, parse_float=str)
+                                if o.get('state') in ('SHADOW', 'UNSENT'):
+                                    continue
+                                ov = price_overrides.get(row_cid)
+                                if ov is None:
+                                    ov = price_overrides.get(o.get('cid'))
+                                if ov is not None:
+                                    o = dict(o, price=str(max(dec(o['price']), ov)))
+                                yield _exposure_fields(o)
+                        else:
+                            for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
+                                ov = price_overrides.get(o.get('cid'))
+                                if ov is not None:
+                                    o = dict(o, price=str(max(dec(o['price']), ov)))
+                                yield _exposure_fields(o)
+                    orders = _iter_overridden()
+                else:
+                    if use_exposure_rows:
+                        orders = (row for row in self.store.exposure_rows(_journal_exposure) if row is not None)
+                    else:
+                        orders = map(_exposure_fields, self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                positions, pending_items, covered = {}, [], {}
+                for key, delta, upper, is_pending, planned, filled, limit, pair_id, leg, opening, ocid in orders:
+                    qty, price = positions.get(key, (zero, zero))
+                    positions[key] = (qty + delta, max(price, upper))
+                    if opening and pair_id in reservations:
+                        allocation = (pair_id, leg)
+                        covered[allocation] = covered.get(allocation, zero) + planned
+                    if is_pending:
+                        rem = max(zero, planned - filled) * limit
+                        if rem:
+                            pending_items.append((ocid, key, rem))
+                if can_cache_orders and cache_key is not None and self.store.orders_version() == ver:
+                    prev = self._exposure_order_cache
+                    if prev is None or ver >= prev[0][0]:
+                        self._exposure_order_cache = (cache_key, dict(positions), tuple(pending_items), dict(covered))
+            if fast_override is not None:
+                ov_cid, ov_key, ov_upper, ov_rem = fast_override
+                qty_ov, px_ov = positions.get(ov_key, (zero, zero))
+                positions[ov_key] = (qty_ov, max(px_ov, ov_upper))
+                replaced = False
+                for idx, (pcid, pkey, _) in enumerate(pending_items):
+                    if pcid == ov_cid:
+                        pending_items[idx] = (ov_cid, ov_key, ov_rem)
+                        replaced = True
+                        break
+                if not replaced and ov_rem:
+                    pending_items.append((ov_cid, ov_key, ov_rem))
+            if intent is not None and self.store.order(intent['cid']) is None:
+                key, delta, upper, is_pending, planned, filled, limit, pair_id, leg, opening, ocid = _exposure_fields(
+                    dict(intent, state='INTENT', filled='0'))
+                qty, price = positions.get(key, (zero, zero))
+                positions[key] = (qty + delta, max(price, upper))
+                if opening and pair_id in reservations:
+                    allocation = (pair_id, leg)
+                    covered[allocation] = covered.get(allocation, zero) + planned
+                if is_pending:
+                    rem = max(zero, planned - filled) * limit
+                    if rem:
+                        pending_items.append((ocid, key, rem))
+            now = self.clock()
+            fx_sink = used_fx_coins if used_fx_coins is not None else self._active_fx_coins
+            def converted(key, amount):
+                coin = key_currency(key)
+                if fx_sink is not None and coin not in NATIVE_USD:
+                    fx_sink.add(coin)
+                return usd_value(amount, coin, snapshot.get('external_fx', {}), now, upper=True)
+            pending = dec(0)
+            for _, key, amount in pending_items:
+                pending += converted(key, amount)
+            for pair_id, pair in reservations.items():
+                reservation = pair['maker_reservation']
+                for leg, side in enumerate(('long', 'short')):
+                    quantity = dec(reservation['reserved_leg_native_qty'][leg])
+                    upper = dec(reservation['reserved_upper_price'][leg])
+                    if min(quantity, upper) <= 0:
+                        raise ValueError('invalid_maker_reservation')
+                    key = '|'.join((*route_symbol(pair['instruments'][leg]), side))
+                    remainder = max(dec(0), quantity - covered.get((pair_id, leg), dec(0)))
+                    pending += converted(key, remainder * upper)
+            view = program_notionals(self.store, snapshot, now) if self.program_scope else snapshot
+            if fx_sink is not None:
+                for k in (view.get('notionals') or ()):
+                    coin = key_currency(k)
+                    if coin not in NATIVE_USD:
+                        fx_sink.add(coin)
+            notionals = {k: dec(v) for k, v in notional_values(view, now).items()}
+            if any(v < 0 for v in notionals.values()):
+                raise ValueError('negative_notional')
+            for key, (qty, price) in positions.items():
+                notionals[key] = max(notionals.get(key, dec(0)), converted(key, max(qty, dec(0)) * price))
+            return sum(notionals.values(), dec(0)) + pending
+
+    def check_order(self,intent,*,books=None):
         # Closing intents do not require risk-read availability or notional room.
         if intent['reduce_only']:
             return
@@ -365,38 +653,526 @@ class HardLimits:
             snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
             reserved = intent.get('role') == 'hedge_open' and intent.get('reserved_hedge_authorized') is True
             pair=self.store.get_pair(intent['pair_id']) or {}
+            stops_owner = self._stops_owner()
             if reserved:
-                from .maker import authorize_reserved_hedge
-                # 每次发送前绑定当前快照与原始委托，布尔标记本身不授予权限。
-                authorize_reserved_hedge(self.store, self, snapshot, pair, intent, self.clock())
-            breached=False if reserved else self.check_equity(snapshot)
+                self._last_reserved_proof = None
+                from .maker import (authorize_reserved_hedge, _recheck_reserved_hedge_ttl,
+                                    _verify_reserved_hedge_in_snapshot)
+                # 预检并持久化必要停机/平仓/负债侧效应；最终全部只读判断随后在单次只读快照内复核。
+                authorize_reserved_hedge(
+                    self.store, self, snapshot, pair, intent, self.clock(),
+                    stop_active=(stops_owner is not None and bool(stops_owner)),
+                )
+            debts = None
+            if reserved:
+                breached = False
+            elif method_unhooked(self, 'check_equity', _ORIG_CHECK_EQUITY):
+                breached, debts, _ = self._check_equity(snapshot, persist_unchanged=False, return_details=True)
+            else:
+                breached = self.check_equity(snapshot)
             venue='bitget' if intent['instrument']['market']['exchange']=='bitget' else 'crossex'
             key='|'.join((venue,intent['instrument']['symbol'],intent['position_side']))
-            notional=usd_value(dec(intent['quantity'])*dec(intent['price']),key_currency(key),
-                               snapshot.get('external_fx',{}),self.clock(),upper=True)
-            total=self.exposure(snapshot,intent)
-            values=pair.get('config_at_open',{}).get('values',{})
-            if breached or self.store.meta('state') in ('HALTING','HALTED'):
+            meta = getattr(self.store, 'cached_meta', self.store.meta)
+            margin_low2 = any(m is not None and dec(m) < 2 for m in snapshot['margins'])
+            margin_bad = len(snapshot['margins']) != 2 or any(m is None or dec(m) < 3 for m in snapshot['margins'])
+            final_equity_breach = None
+            final_dedicated_breach = None
+            final_loss_breach = False
+            need_margin_reject = False
+            stop_gate_blocked = False
+            used_fx_coins = set()
+            snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
+            prev_fx_coins = self._active_fx_coins
+            self._active_fx_coins = used_fx_coins
+            try:
+                # 全部最终判定（停机状态、专用账户基线与阈值、预留对冲只读授权、负债、敞口、单腿/总上限、
+                # program_scope、资金证明与运行设置）在单次只读 MVCC 快照内完成；
+                # 全部账本读完后再统一取时复核日期、TTL、锚点有效期及本单/敞口/包装路径实际使用的全部币种 FX 新鲜度。
+                with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
+                    pair = self.store.get_pair(intent['pair_id']) or {}
+                    values = pair.get('config_at_open', {}).get('values', {})
+                    if breached or meta('state') in ('HALTING', 'HALTED'):
+                        raise ValueError('account_equity_halt')
+                    if (debts is None or snapshot.get('liabilities')
+                            or not method_unhooked(self, 'liabilities', _ORIG_LIABILITIES)):
+                        debts = self.liabilities(snapshot)
+                    if debts['blocking']:
+                        raise ValueError('account_liability')
+                    is_program_scope = self.program_scope
+                    settings = None
+                    if not is_program_scope:
+                        # 专用账户（含预留对冲）在最终快照内一律重读基线与生效阈值并重判权益跌幅，退出快照后持久化停机。
+                        baseline = meta('account_equity_baseline')
+                        if baseline is None:
+                            if method_unhooked(self, 'check_equity', _ORIG_CHECK_EQUITY):
+                                raise ValueError('account_baseline_missing')
+                        else:
+                            equities = self.equities(snapshot)
+                            settings = risk_settings(self.store)
+                            threshold = min(self.drop, MAX_EQUITY_DROP_USD, dec(settings['max_equity_drop_usd']))
+                            breached_venues = [v for v in equities if dec(baseline[v]) - dec(equities[v]) >= threshold]
+                            if breached_venues:
+                                final_dedicated_breach = (breached_venues, equities, baseline)
+                    reserved_check = None
+                    certified_meta = None
+                    certified_ledger = None
+                    cert_leg_cap = None
+                    cert_hard_leg_cap = None
+                    cert_intent_coin = None
+                    if reserved and final_dedicated_breach is None:
+                        reserved_check = _verify_reserved_hedge_in_snapshot(
+                            self.store, self, snapshot, pair, intent, self.clock(),
+                            stop_active=(stops_owner is not None and bool(stops_owner)),
+                            debts=debts, used_fx_coins=used_fx_coins,
+                        )
+                        res_sl = meta('stop_locks', {})
+                        if (not isinstance(res_sl, dict) or bool(res_sl) or bool(meta('stop_reason'))
+                                or (stops_owner is not None and bool(stops_owner))):
+                            raise ValueError('reserved_hedge_stopped')
+                        raw_own = meta('program_funding_ownership', _MISSING)
+                        if raw_own is _MISSING:
+                            cert_own_rev = 0
+                        elif isinstance(raw_own, dict):
+                            cert_own_rev = raw_own['revision'] if 'revision' in raw_own else (0 if not raw_own else None)
+                        else:
+                            raise ValueError('reserved_hedge_funding_unverifiable')
+                        certified_meta = (
+                            meta('account_snapshot_version'),
+                            meta('external_attribution_revision', 0),
+                            meta('equity_baseline_revision', 0),
+                            meta('external_income'),
+                            cert_own_rev,
+                            self._snapshot_raw_meta(),
+                        )
+                        self_id_fields = (
+                            'cid', 'pair_id', 'leg', 'instrument', 'side', 'position_side',
+                            'quantity', 'price', 'role', 'reduce_only', 'time_in_force',
+                        )
+                        raw_other_orders, raw_active_pairs, raw_cur_pair = self._snapshot_raw_ledger(
+                            intent['cid'], pair.get('id'), pair,
+                        )
+                        certified_ledger = (
+                            pair.get('id'),
+                            raw_other_orders,
+                            raw_active_pairs,
+                            raw_cur_pair,
+                            tuple((k, intent.get(k)) for k in self_id_fields),
+                            dict(intent),
+                            min(self.total, MAX_TOTAL_USD, dec(values.get('max_total_open_usd', MAX_TOTAL_USD))),
+                        )
+                    if final_dedicated_breach is None:
+                        store_snap_ver = meta('account_snapshot_version')
+                        snap_ver = snapshot.get('snapshot_version')
+                        from_snap_cache = hasattr(getattr(self.snapshot, '__self__', None), 'publish')
+                        require_snap_ver = (
+                            from_snap_cache
+                            or 'snapshot_version' in snapshot
+                            or store_snap_ver is not None
+                        )
+                        if not is_program_scope and not reserved:
+                            if meta('account_snapshot_error'):
+                                raise ValueError('account_snapshot_stale')
+                            if require_snap_ver and (
+                                    type(store_snap_ver) is not int
+                                    or type(snap_ver) is not int
+                                    or snap_ver != store_snap_ver):
+                                raise ValueError('account_snapshot_superseded')
+                        intent_coin = key_currency(key)
+                        if intent_coin not in NATIVE_USD:
+                            used_fx_coins.add(intent_coin)
+                        maker = pair.get('entry_mode') == 'maker_taker' or intent.get('role') in ('maker_open', 'hedge_open')
+                        intent_qty = dec(intent['quantity'])
+                        intent_px = dec(intent['price'])
+                        exec_native_notional = intent_qty * intent_px
+                        taker_price_override = None
+                        if books is not None:
+                            eff_books = books
+                        elif self._override_books is not None and self._override_books[0] == intent.get('pair_id'):
+                            eff_books = self._override_books[1]
+                        else:
+                            eff_books = pair.get('last_books', _MISSING)
+                        if not reserved and not maker and eff_books is not _MISSING:
+                            parsed_books = validate_pair_books_sides(eff_books)
+                            if intent.get('leg') == 1:
+                                raw_mult1 = intent['instrument'].get(
+                                    'quantity_multiplier', intent['instrument'].get('multiplier', '1'),
+                                )
+                                if isinstance(raw_mult1, bool) or raw_mult1 is None:
+                                    raise ValueError('leg_notional_limit')
+                                mult1 = dec(raw_mult1)
+                                if not mult1.is_finite() or mult1 <= 0:
+                                    raise ValueError('leg_notional_limit')
+                                common_qty1 = intent_qty * mult1
+                                limit_common_px = intent_px / mult1
+                                bids1 = sorted(parsed_books[1]['bids'], reverse=True)
+                                rem1 = common_qty1
+                                walk_notional1 = dec(0)
+                                for p_lvl, q_lvl in bids1:
+                                    if rem1 <= 0 or p_lvl < limit_common_px:
+                                        break
+                                    take1 = min(rem1, q_lvl)
+                                    walk_notional1 += take1 * p_lvl
+                                    rem1 -= take1
+                                exec_cand1 = walk_notional1 + rem1 * limit_common_px
+                                if exec_cand1 > exec_native_notional:
+                                    exec_native_notional = exec_cand1
+                                    taker_price_override = {intent['cid']: exec_native_notional / intent_qty}
+                        notional = usd_value(exec_native_notional, intent_coin,
+                                             snapshot.get('external_fx', {}), self.clock(), upper=True)
+                        exp_intent = (dict(intent, price=str(taker_price_override[intent['cid']]))
+                                      if taker_price_override else intent)
+                        if method_unhooked(self, 'exposure', _ORIG_EXPOSURE):
+                            total = self._exposure(
+                                snapshot, exp_intent, used_fx_coins=used_fx_coins,
+                                price_overrides=taker_price_override,
+                            )
+                        else:
+                            total = self.exposure(snapshot, exp_intent)
+                            if taker_price_override:
+                                exact_total = self._exposure(
+                                    snapshot, exp_intent, used_fx_coins=used_fx_coins,
+                                    price_overrides=taker_price_override,
+                                )
+                                if exact_total > total:
+                                    total = exact_total
+                        cap = min(self.leg, MAX_LEG_USD, dec(values.get('order_usd_max', MAX_LEG_USD)))
+                        cert_hard_leg_cap = cap
+                        if intent.get('role') == 'hedge_open':
+                            res = pair.get('maker_reservation') or {}
+                            res_cap = dec(res.get('hedge_max_usd', 0))
+                            if 'hedge_max_native_notional' not in res and intent_coin not in NATIVE_USD:
+                                # 兼容历史旧预留：缺少 hedge_max_native_notional 时，hedge_max_usd 存的是原生币名义额。
+                                res_cap = usd_value(res_cap, intent_coin, snapshot.get('external_fx', {}),
+                                                    self.clock(), upper=True)
+                            exec_res_cap = dec(res['hedge_exec_max_usd']) if 'hedge_exec_max_usd' in res else res_cap
+                            cert_hard_leg_cap = min(cert_hard_leg_cap, exec_res_cap)
+                            cap = min(cap, res_cap)
+                        elif maker:
+                            cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
+                        cert_leg_cap = cap
+                        cert_intent_coin = intent_coin
+                        if notional > cap:
+                            raise ValueError('leg_notional_limit')
+                        if total > min(self.total, MAX_TOTAL_USD, dec(values.get('max_total_open_usd', MAX_TOTAL_USD))):
+                            raise ValueError('total_notional_limit')
+                        if margin_bad:
+                            need_margin_reject = True
+                        else:
+                            proof = None
+                            if (is_program_scope or maker) and not reserved:
+                                proof = require_program_proof(self.store, snapshot, self.clock())
+                                settings = risk_settings(self.store) if settings is None else settings
+                            # 所有账本读取结束后再统一取时，复核账户快照 10s TTL、证明/锚点/资费窗口与全部使用币种 FX 新鲜度。
+                            now_after = self.clock()
+                            for coin in used_fx_coins:
+                                usd_value(dec(1), coin, snapshot.get('external_fx', {}), now_after, upper=True)
+                            if reserved_check is not None:
+                                _recheck_reserved_hedge_ttl(reserved_check, snapshot, now_after)
+                            else:
+                                captured_at = snapshot.get('captured_at')
+                                if require_snap_ver or 'captured_at' in snapshot:
+                                    if (captured_at is None or isinstance(captured_at, bool)
+                                            or not (0 <= dec(now_after) - dec(captured_at) <= 10)):
+                                        raise ValueError('account_snapshot_stale')
+                            if proof is not None:
+                                if proof.get('day') != day(now_after) or not 0 <= now_after - proof.get('captured_at', 0) <= 10:
+                                    raise ValueError('external_income_unverifiable')
+                                require_fresh_fx(proof.get('external_fx', {}), now_after)
+                                if is_program_scope:
+                                    threshold = min(self.drop, MAX_EQUITY_DROP_USD, dec(settings['max_equity_drop_usd']))
+                                    if dec(proof['program_total']) <= -threshold:
+                                        final_equity_breach = proof
+                                if final_equity_breach is None and (
+                                        dec(proof['program_daily']) <= -dec(settings['daily_loss_stop_usd'])
+                                        or dec(proof['program_total']) <= -dec(settings['total_loss_stop_usd'])):
+                                    final_loss_breach = True
+                            if not reserved and final_equity_breach is None and not final_loss_breach:
+                                sl = meta('stop_locks', {})
+                                if (meta('flatten_requested') or meta('position_mismatch')
+                                        or not isinstance(sl, dict) or bool(sl) or bool(meta('stop_reason'))
+                                        or (stops_owner is not None and bool(stops_owner))):
+                                    stop_gate_blocked = True
+            finally:
+                self._active_fx_coins = prev_fx_coins
+            if final_dedicated_breach is not None:
+                breached_venues, eq_snap, base_snap = final_dedicated_breach
+                self._persist_equity_halt(snapshot, breached_venues, equities=eq_snap, baseline=base_snap, persist_unchanged=False)
                 raise ValueError('account_equity_halt')
-            if self.liabilities(snapshot)['blocking']:
-                raise ValueError('account_liability')
-            cap = min(self.leg, MAX_LEG_USD, dec(values.get('order_usd_max', MAX_LEG_USD)))
-            maker = pair.get('entry_mode') == 'maker_taker' or intent.get('role') in ('maker_open', 'hedge_open')
-            if intent.get('role') == 'hedge_open':
-                cap = min(cap, dec((pair.get('maker_reservation') or {}).get('hedge_max_usd', 0)))
-            elif maker:
-                cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
-            if notional>cap:
-                raise ValueError('leg_notional_limit')
-            if total>min(self.total,MAX_TOTAL_USD,dec(values.get('max_total_open_usd',MAX_TOTAL_USD))):
-                raise ValueError('total_notional_limit')
-            if any(m is not None and dec(m)<2 for m in snapshot['margins']):
-                self.store.set_meta('flatten_requested',True)
-            if len(snapshot['margins'])!=2 or any(m is None or dec(m)<3 for m in snapshot['margins']):
+            if need_margin_reject:
+                if margin_low2:
+                    self.store.set_meta('flatten_requested', True)
                 raise ValueError('margin_open_limit')
-            if (self.program_scope or maker) and not reserved:
-                proof=require_program_proof(self.store,snapshot,self.clock())
-                settings=risk_settings(self.store)
-                if (dec(proof['program_daily'])<=-dec(settings['daily_loss_stop_usd'])
-                        or dec(proof['program_total'])<=-dec(settings['total_loss_stop_usd'])):
-                    raise ValueError('runtime_loss_limit')
+            if final_equity_breach is not None:
+                self._persist_equity_halt(snapshot, ['program'], loss=final_equity_breach, persist_unchanged=False)
+                raise ValueError('account_equity_halt')
+            if final_loss_breach:
+                raise ValueError('runtime_loss_limit')
+            if stop_gate_blocked:
+                raise ValueError('open_gate_changed')
+            if reserved and reserved_check is not None:
+                self._last_reserved_proof = (
+                    intent['cid'], reserved_check, frozenset(used_fx_coins), snapshot, certified_meta,
+                    (*certified_ledger, cert_leg_cap, cert_hard_leg_cap, cert_intent_coin),
+                )
+            elif not reserved:
+                if len(self._open_certs) >= 16:
+                    self._open_certs.pop(next(iter(self._open_certs)))
+                self._open_certs[intent['cid']] = (
+                    snapshot, proof, frozenset(used_fx_coins),
+                    bool(require_snap_ver or 'captured_at' in snapshot),
+                )
+
+    def _snapshot_raw_meta(self):
+        """在当前只读快照内读取关键证明 meta 的 SQLite 原文（杜绝 true == 1 或子 ULP 浮点折叠绕过）。"""
+        db = getattr(self.store, 'db', None)
+        if db is None:
+            return None
+        placeholders = ','.join('?' for _ in _CERT_META_KEYS)
+        rows = dict(db.execute(
+            f"SELECT key, value FROM meta WHERE key IN ({placeholders})", _CERT_META_KEYS,
+        ).fetchall())
+        default_zero = {'external_attribution_revision', 'equity_baseline_revision'}
+        return tuple(
+            (k, rows.get(k, '0') if k in default_zero else rows.get(k))
+            for k in _CERT_META_KEYS
+        )
+
+    def _snapshot_raw_ledger(self, exclude_cid, pair_id, pair_obj=None):
+        """在当前只读快照内采集非排除订单与活跃父单的字节级原文，并按版本精准筛查被排除行的重复 state 键（零 LRU 冲刷）。"""
+        db = getattr(self.store, 'db', None)
+        if (db is not None
+                and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                and method_unhooked(self.store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)):
+            self._ensure_table_states_clean('orders', ('SHADOW', 'UNSENT'))
+            self._ensure_table_states_clean('pairs', ('CLOSED', 'SHADOW', 'SKIPPED'))
+            other_orders = []
+            for row_cid, raw_val in db.execute(
+                "SELECT cid, value FROM orders "
+                "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') AND cid != ? "
+                "ORDER BY cid",
+                (exclude_cid,),
+            ).fetchall():
+                if _journal_exposure(raw_val) is None:
+                    continue
+                other_orders.append((row_cid, raw_val))
+            active_pairs = []
+            for row_pid, raw_pval in db.execute(
+                "SELECT id, value FROM pairs "
+                "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
+                "ORDER BY id"
+            ).fetchall():
+                json.loads(raw_pval, object_pairs_hook=_no_dup_pairs)
+                active_pairs.append((row_pid, raw_pval))
+            row = db.execute("SELECT value FROM pairs WHERE id=?", (pair_id,)).fetchone()
+            cur_pair_raw = row[0] if row is not None else None
+            return tuple(other_orders), tuple(active_pairs), cur_pair_raw
+        other_orders = tuple(sorted(
+            (o['cid'], json.dumps(o, sort_keys=True, separators=(',', ':')))
+            for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
+            if o['cid'] != exclude_cid
+        ))
+        active_pairs = tuple(sorted(
+            (p['id'], json.dumps(p, sort_keys=True, separators=(',', ':')))
+            for p in self.store.iter_pairs(active=True)
+        ))
+        cur_pair = self.store.get_pair(pair_id) if pair_obj is None else pair_obj
+        cur_pair_raw = json.dumps(cur_pair, sort_keys=True, separators=(',', ':')) if cur_pair is not None else None
+        return other_orders, active_pairs, cur_pair_raw
+
+    def recheck_open_ttl(self, cid, now_after):
+        """在退出 SQLite 快照后，按最终时钟 now_after 纯内存复核账户快照 10s TTL、证明及已用 FX 新鲜度。"""
+        with self.lock:
+            rec = self._open_certs.get(cid)
+            if rec is None:
+                if not method_unhooked(self, 'check_order', _ORIG_CHECK_ORDER):
+                    return
+                raise ValueError('account_snapshot_stale')
+            snap, proof, fx_coins, check_cap = rec
+            with risk_decimal_context(rounding=ROUND_CEILING):
+                if check_cap:
+                    cap_at = snap.get('captured_at')
+                    if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(now_after) - dec(cap_at) <= 10):
+                        raise ValueError('account_snapshot_stale')
+                if proof is not None:
+                    if proof.get('day') != day(now_after) or not 0 <= now_after - proof.get('captured_at', 0) <= 10:
+                        raise ValueError('external_income_unverifiable')
+                    require_fresh_fx(proof.get('external_fx', {}), now_after)
+                for coin in fx_coins:
+                    usd_value(dec(1), coin, snap.get('external_fx', {}), now_after, upper=True)
+
+    def recheck_reserved_release(self, cid, live_snapshot, *, hedge_exec_price=None, funding_ttl=None, pair_funding=None):
+        """在 SENT 落盘后、发单上链前，在单次只读快照内复核全部停机锁、版本/归属原文、父单原文、本单与他单原文、可执行敞口，最后统一取时复核 TTL、FX 与避让窗口。"""
+        with self.lock:
+            proof_rec = self._last_reserved_proof
+            if proof_rec is None:
+                if not method_unhooked(self, 'check_order', _ORIG_CHECK_ORDER):
+                    return
+                raise ValueError('reserved_hedge_unverifiable')
+            proof_cid, reserved_check, used_fx_coins, certified_snap, certified_meta, certified_ledger = proof_rec
+            if proof_cid != cid:
+                raise ValueError('reserved_hedge_unverifiable')
+            permit, path, proof, min_next_funding = reserved_check
+            cert_ver, cert_attr_rev, cert_eq_rev, cert_ext_inc, cert_fund_rev, cert_meta_raw = certified_meta
+            (cert_pair_id, cert_others, cert_active_pairs, cert_pair_raw,
+             cert_self_spec, cert_intent, cert_total_cap, cert_leg_cap, cert_hard_leg_cap, cert_intent_coin) = certified_ledger
+            from .maker import _active_pairs_min_next_funding, _recheck_reserved_hedge_ttl
+            snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
+            meta = getattr(self.store, 'cached_meta', self.store.meta)
+            stops_owner = self._stops_owner()
+            with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
+                stop_locks = meta('stop_locks', {})
+                if (meta('state') in ('HALTING', 'HALTED') or meta('flatten_requested')
+                        or meta('account_snapshot_error') or meta('position_mismatch')
+                        or not isinstance(stop_locks, dict) or bool(stop_locks)
+                        or bool(meta('stop_reason'))
+                        or (stops_owner is not None and bool(stops_owner))):
+                    raise ValueError('reserved_hedge_stopped')
+                store_ver = meta('account_snapshot_version')
+                if type(store_ver) is not int or store_ver != cert_ver:
+                    raise ValueError('account_snapshot_stale')
+                if live_snapshot is not None:
+                    live_ver = live_snapshot.get('snapshot_version')
+                    if type(live_ver) is not int or live_ver != cert_ver:
+                        raise ValueError('account_snapshot_stale')
+                cur_meta_raw = self._snapshot_raw_meta()
+                cur_own = meta('program_funding_ownership', _MISSING)
+                if cur_own is _MISSING:
+                    cur_own_rev = 0
+                elif isinstance(cur_own, dict):
+                    cur_own_rev = cur_own['revision'] if 'revision' in cur_own else (0 if not cur_own else None)
+                else:
+                    cur_own_rev = _MISSING
+                cur_attr_rev = meta('external_attribution_revision', 0)
+                cur_eq_rev = meta('equity_baseline_revision', 0)
+                if (type(cur_attr_rev) is not int or cur_attr_rev != cert_attr_rev
+                        or type(cur_eq_rev) is not int or cur_eq_rev != cert_eq_rev
+                        or not strict_json_eq(meta('external_income'), cert_ext_inc)
+                        or type(cur_own_rev) is not int or cur_own_rev != cert_fund_rev):
+                    raise ValueError('external_income_unverifiable' if path == 'current' else 'reserved_hedge_anchor_invalid')
+                if cert_meta_raw is not None and cur_meta_raw != cert_meta_raw:
+                    cert_map = dict(cert_meta_raw)
+                    cur_map = dict(cur_meta_raw)
+                    if (cur_map.get('external_liability_allowances') != cert_map.get('external_liability_allowances')
+                            or cur_map.get('program_crash_claims') != cert_map.get('program_crash_claims')
+                            or cur_map.get(USDC_LIABILITY_ZERO_KEY) != cert_map.get(USDC_LIABILITY_ZERO_KEY)):
+                        raise ValueError('account_liability')
+                    if cur_map.get('account_equity_baseline') != cert_map.get('account_equity_baseline'):
+                        raise ValueError('account_equity_halt')
+                    if cur_map.get('runtime_config') != cert_map.get('runtime_config'):
+                        raise ValueError('open_gate_changed')
+                    raise ValueError('external_income_unverifiable' if path == 'current' else 'reserved_hedge_anchor_invalid')
+                cur_pair = self.store.get_pair(cert_pair_id)
+                if (not cur_pair or cur_pair['state'] in ('CLOSED', 'SKIPPED', 'SHADOW')
+                        or cur_pair.get('entry_mode') != 'maker_taker'
+                        or cur_pair.get('maker_phase') != 'HEDGE_PENDING'):
+                    raise ValueError('reserved_hedge_inactive')
+                cur_others, cur_active_pairs, cur_pair_raw = self._snapshot_raw_ledger(cid, cert_pair_id, cur_pair)
+                if cur_pair_raw != cert_pair_raw:
+                    raise ValueError('reserved_hedge_inactive')
+                db = getattr(self.store, 'db', None)
+                if db is not None and method_unhooked(self.store, 'order', _ORIG_STORE_ORDER):
+                    raw_self_row = db.execute(
+                        "SELECT value, json_extract(value,'$.state') FROM orders WHERE cid=?", (cid,),
+                    ).fetchone()
+                    if raw_self_row is None or raw_self_row[1] != 'SENT':
+                        raise ValueError('reserved_hedge_cid_conflict')
+                    try:
+                        cur_self = json.loads(raw_self_row[0], object_pairs_hook=_no_dup_pairs)
+                        cur_self_exact = json.loads(
+                            raw_self_row[0], object_pairs_hook=_no_dup_pairs, parse_float=str,
+                        )
+                    except (TypeError, ValueError):
+                        raise ValueError('reserved_hedge_cid_conflict') from None
+                else:
+                    cur_self = self.store.order(cid)
+                    cur_self_exact = cur_self
+                if (not isinstance(cur_self, dict) or not isinstance(cur_self_exact, dict)
+                        or cur_self.get('state') != 'SENT'
+                        or 'filled' not in cur_self_exact or cur_self_exact['filled'] is None
+                        or isinstance(cur_self_exact['filled'], bool)
+                        or any((k in cur_self) != (k in cert_intent) or not strict_json_eq(cur_self.get(k), v)
+                               for k, v in cert_self_spec)):
+                    raise ValueError('reserved_hedge_cid_conflict')
+                try:
+                    if (dec(cur_self_exact['filled']) != 0
+                            or dec(cur_self_exact['quantity']) != dec(cert_intent['quantity'])
+                            or dec(cur_self_exact['price']) != dec(cert_intent['price'])):
+                        raise ValueError('reserved_hedge_cid_conflict')
+                except (KeyError, TypeError, ValueError, ArithmeticError):
+                    raise ValueError('reserved_hedge_cid_conflict') from None
+                if has_fill_evidence(cur_self_exact):
+                    raise ValueError('reserved_hedge_cid_conflict')
+                if cur_others != cert_others or cur_active_pairs != cert_active_pairs:
+                    raise ValueError('reserved_hedge_unverifiable')
+                # 同步复核单腿可执行上限（含 CROSSEX_MAX_LEG_USD）与总敞口（含卖出对冲盘口跳升价与活跃预留）不破硬顶。
+                rel_fx_coins = set(used_fx_coins)
+                if cert_intent_coin not in NATIVE_USD:
+                    rel_fx_coins.add(cert_intent_coin)
+                limit_px = dec(cert_intent['price'])
+                eff_px = limit_px
+                if hedge_exec_price is not None:
+                    if isinstance(hedge_exec_price, bool):
+                        raise ValueError('leg_notional_limit')
+                    try:
+                        cand_px = dec(hedge_exec_price)
+                    except (TypeError, ValueError, ArithmeticError):
+                        raise ValueError('leg_notional_limit') from None
+                    if not cand_px.is_finite() or cand_px <= 0:
+                        raise ValueError('leg_notional_limit')
+                    if cand_px > eff_px:
+                        eff_px = cand_px
+                limit_notional_usd = usd_value(
+                    dec(cert_intent['quantity']) * limit_px, cert_intent_coin,
+                    certified_snap.get('external_fx', {}), self.clock(), upper=True,
+                )
+                if limit_notional_usd > cert_leg_cap:
+                    raise ValueError('leg_notional_limit')
+                eff_notional_usd = usd_value(
+                    dec(cert_intent['quantity']) * eff_px, cert_intent_coin,
+                    certified_snap.get('external_fx', {}), self.clock(), upper=True,
+                )
+                if eff_notional_usd > cert_hard_leg_cap:
+                    raise ValueError('leg_notional_limit')
+                price_overrides = {cid: eff_px} if eff_px > limit_px else None
+                prev_fx = self._active_fx_coins
+                self._active_fx_coins = rel_fx_coins
+                try:
+                    if method_unhooked(self, 'exposure', _ORIG_EXPOSURE):
+                        cur_total = self._exposure(
+                            certified_snap, cert_intent, used_fx_coins=rel_fx_coins,
+                            price_overrides=price_overrides,
+                        )
+                    else:
+                        cur_total = self.exposure(certified_snap, cert_intent)
+                        if price_overrides:
+                            exact_cur_total = self._exposure(
+                                certified_snap, cert_intent, used_fx_coins=rel_fx_coins,
+                                price_overrides=price_overrides,
+                            )
+                            if exact_cur_total > cur_total:
+                                cur_total = exact_cur_total
+                finally:
+                    self._active_fx_coins = prev_fx
+                if cur_total > cert_total_cap:
+                    raise ValueError('total_notional_limit')
+                fresh_min_next = _active_pairs_min_next_funding(self.store, certified_snap['captured_at'])
+                if min_next_funding is None or (fresh_min_next is not None and fresh_min_next < min_next_funding):
+                    eff_min_next = fresh_min_next
+                else:
+                    eff_min_next = min_next_funding
+                # 所有数据库读取全部完成后再强制采样最终时钟（绝不接受调用方传入旧时间戳）。
+                final_now = self.clock()
+                eff_pair_funding = pair_funding if pair_funding is not None else cur_pair.get('funding')
+                _recheck_reserved_hedge_ttl(
+                    (permit, path, proof, eff_min_next), certified_snap, final_now,
+                    pair_funding=eff_pair_funding, funding_ttl=funding_ttl,
+                )
+                for coin in rel_fx_coins:
+                    usd_value(dec(1), coin, certified_snap.get('external_fx', {}), final_now, upper=True)
+                return (permit, path, proof, eff_min_next), certified_snap, frozenset(rel_fx_coins)
+
+
+_ORIG_CHECK_EQUITY = HardLimits.check_equity
+_ORIG_LIABILITIES = HardLimits.liabilities
+_ORIG_EXPOSURE = HardLimits.exposure
+_ORIG_CHECK_ORDER = HardLimits.check_order

@@ -1,8 +1,6 @@
 """Zero-fill evidence for a definitive placement rejection, never UNKNOWN."""
-import json
-import math
-
 from tools.fill_sim.core import dec
+from ._parse import strict_json_loads as _strict_audit_loads, strict_pos_float as _finite_pos_ts
 from .baseline import order_rejection_wall_time
 from .external import digest
 
@@ -30,25 +28,6 @@ def zero_rejection(row, source):
         raise ValueError('rejection_evidence_invalid')
     return dict(row,filled='0',vwap=None,fee='0',fill_ms=None,trade_ids=[],accounting_pending=False,
                 zero_fill_evidence=dict(source=source,identity=digest(rejection_identity(row))))
-
-
-def _finite_pos_ts(val):
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    f = float(val)
-    return f if math.isfinite(f) and f > 0.0 else None
-
-
-def _strict_audit_loads(raw):
-    """严格解析审计事件 JSON：拒绝重复键，杜绝冲突 state 绕过审计校验。"""
-    def _no_dup(pairs):
-        out = {}
-        for k, v in pairs:
-            if k in out:
-                raise ValueError('duplicate_json_key')
-            out[k] = v
-        return out
-    return json.loads(raw, object_pairs_hook=_no_dup)
 
 
 def _intent_identity(row):

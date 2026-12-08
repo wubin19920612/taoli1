@@ -11,7 +11,7 @@ from .funding import funding_continuity, daily_continuity, certify_daily
 from .cash_identity import cash_identity, program_contract_identity
 from .position_values import key_currency, usd_value, position_identity
 from .external_fx import NATIVE_USD, quote_band
-from .program_funding import (ADVERSE_POLICY, OWNERSHIP_KEY, observe_funding_ownership,
+from .program_funding import (ADVERSE_POLICY, OWNERSHIP_KEY,
                               flush_funding_ownership, record_funding_ownership,
                               allocate_funding)
 

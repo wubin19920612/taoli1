@@ -3,6 +3,7 @@ from statistics import median
 from copy import copy
 
 from tools.fill_sim.core import Book, Market, dec, timestamp
+from ._parse import risk_decimal_context
 from .baseline import BATCH_URLS, FRESH_SECONDS
 from .quote_pricing import quote_usdt_bounds
 
@@ -141,19 +142,20 @@ class OpeningLimits:
 
     def funding(self, rows):
         try:
-            if len(rows) != 2:
-                raise ValueError('missing_funding')
-            hourly = []
-            for row in rows:
-                interval = dec(row['interval'])
-                if interval <= 0:
-                    raise ValueError('invalid_interval')
-                rate = dec(row['rate'])*3600/interval
-                if abs(rate)*8 > self.funding_rate_8h:
-                    raise ValueError('absolute_funding')
-                hourly.append(rate)
-            if abs(hourly[0]-hourly[1])*10000 > self.funding_diff_bps_h:
-                raise ValueError('funding_difference')
+            with risk_decimal_context():
+                if len(rows) != 2:
+                    raise ValueError('missing_funding')
+                hourly = []
+                for row in rows:
+                    interval = dec(row['interval'])
+                    if interval <= 0:
+                        raise ValueError('invalid_interval')
+                    rate = dec(row['rate'])*3600/interval
+                    if abs(rate)*8 > self.funding_rate_8h:
+                        raise ValueError('absolute_funding')
+                    hourly.append(rate)
+                if abs(hourly[0]-hourly[1])*10000 > self.funding_diff_bps_h:
+                    raise ValueError('funding_difference')
         except (KeyError, TypeError, ValueError, ArithmeticError):
             raise AdmissionError('funding_diff') from None
 

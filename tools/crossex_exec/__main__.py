@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 from .security import Credentials, REDACTOR, load_env
-from .storage import Store
+from ._parse import method_unhooked
+from .storage import Store, _ORIG_STORE_INST_COOLDOWNS
 from .transport import Transport
 from .adapters import CrossEx, Bitget
 from .accounts import Accounts
@@ -299,6 +300,9 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
             break
 
 
+_ORIG_CONSUME_TRIGGERS = consume_triggers
+
+
 class ShadowPoller:
     """后台拉取最新开放页，合并尚未被协调器取走的记录。"""
     def __init__(self, source, hub, *, is_seen=None, interval_fn=None):
@@ -395,8 +399,7 @@ class Phase3Coordinator:
         """独立读取单合约开仓冷却表（默认走仅含活跃项的 O(活跃数) 缓存快照）；表损坏/不可核实拒单或读失败一律 fail-closed。"""
         if isinstance(self.store, Store):
             try:
-                if (type(self.store).instrument_cooldowns is Store.instrument_cooldowns
-                        and 'instrument_cooldowns' not in vars(self.store)):
+                if method_unhooked(self.store, 'instrument_cooldowns', _ORIG_STORE_INST_COOLDOWNS):
                     active_map, active = self.store.active_instrument_cooldowns_snapshot(
                         wall_now, allow_replay=allow_replay, max_attempts=max_attempts,
                     )
@@ -453,12 +456,15 @@ class Phase3Coordinator:
             current = {}
         cache = getattr(self, '_pinned_lighter_routing', None)
         if cache is None:
-            raw_saved = self.store.meta('pinned_lighter_routing', {}) if hasattr(self.store, 'meta') else {}
+            meta = getattr(self.store, 'cached_meta', getattr(self.store, 'meta', None))
+            raw_saved = meta('pinned_lighter_routing', {}) if callable(meta) else {}
             cache = self._pinned_lighter_routing = (
                 {k: v for k, v in raw_saved.items() if isinstance(k, str) and type(v) is int and v >= 0}
                 if isinstance(raw_saved, dict) else {}
             )
             self._pinned_lighter_routing_dirty = False
+        if not current and not cache and not getattr(self, '_pinned_lighter_routing_dirty', False):
+            return {}
         if pinned is None:
             pinned_map, complete = self._pinned_instruments()
         else:
@@ -883,8 +889,7 @@ class Phase3Coordinator:
         if mode > 0:
             wall_now = getattr(self.engine, 'clock', time.time)()
             if (isinstance(self.store, Store)
-                    and type(self.store).instrument_cooldowns is Store.instrument_cooldowns
-                    and 'instrument_cooldowns' not in vars(self.store)):
+                    and method_unhooked(self.store, 'instrument_cooldowns', _ORIG_STORE_INST_COOLDOWNS)):
                 # 高频轮询走 O(1) 活跃集合缓存（零整表复制/零遍历过期历史）；存在活跃 maker 对时禁同步重放，绝不延迟后续 step_maker()。
                 if not has_active_maker:
                     active_inst_cd = self.store.active_instrument_cooldown_keys(
@@ -1061,43 +1066,47 @@ class Phase3Coordinator:
 
     def run(self, poller, live, stopped):
         engine, store = self.engine, self.store
+        meta = getattr(store, 'cached_meta', store.meta)
         last_status=0
         pending_rows=deque()
         mono = getattr(time, 'monotonic', time.time)
         seq = next_tick = 0
-        more = shadow_due = account_refresh_due = False
+        more = shadow_due = account_refresh_due = maker_step_due = False
         last_pending_reconcile_ver = None
         def _certify_new_pending():
             nonlocal last_pending_reconcile_ver
-            ext = store.meta('external_income')
+            ext = meta('external_income')
             if not isinstance(ext, dict) or ext.get('reason') != 'external_refresh_pending':
                 return
-            ver = store.meta('account_snapshot_version')
+            ver = meta('account_snapshot_version')
             if ver is None or ver == last_pending_reconcile_ver:
                 return
             last_pending_reconcile_ver = ver
             engine.reconcile_if_refresh_pending()
-        while not stopped() and store.meta('state')!='HALTED':
+        while not stopped() and meta('state')!='HALTED':
             try:
                 self.urgent()
-                self.refresh()
                 tick_due = mono() >= next_tick
+                if tick_due or not more or self.ws is None:
+                    self.refresh()
                 shadow_due |= tick_due
                 if tick_due:
                     engine.tick()
                     self.urgent()
                     next_tick = mono() + .1
-                maker_busy = tick_due and engine.step_maker() is True
+                maker_due = tick_due or maker_step_due
+                maker_step_due = False
+                maker_busy = maker_due and engine.step_maker() is True
                 if (tick_due or account_refresh_due) and not maker_busy:
                     account_refresh_due = False
-                    ext_before = store.meta('external_income')
+                    ext_before = meta('external_income')
                     ver_before = (
-                        store.meta('account_snapshot_version')
+                        meta('account_snapshot_version')
                         if isinstance(ext_before, dict) and ext_before.get('reason') == 'external_refresh_pending'
                         else None
                     )
                     engine.reconcile_if_refresh_pending()
-                    ext_after = store.meta('external_income')
+                    ext_after = meta('external_income')
                     last_pending_reconcile_ver = (
                         ver_before
                         if (ver_before is not None
@@ -1111,10 +1120,16 @@ class Phase3Coordinator:
                     _certify_new_pending()
                 more = self.dispatch()
                 if (not more or shadow_due) and not maker_busy and not watched and self.ws:
-                    consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001,seen_ids=self.seen_triggers)
+                    if consume_triggers is _ORIG_CONSUME_TRIGGERS:
+                        consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001,seen_ids=self.seen_triggers)
+                    else:
+                        consume_triggers(engine,store,poller,pending_rows,budget_seconds=.001)
                     shadow_due = False
                 elif not maker_busy and not watched and not self.ws:
-                    consume_triggers(engine,store,poller,pending_rows,seen_ids=self.seen_triggers)
+                    if consume_triggers is _ORIG_CONSUME_TRIGGERS:
+                        consume_triggers(engine,store,poller,pending_rows,seen_ids=self.seen_triggers)
+                    else:
+                        consume_triggers(engine,store,poller,pending_rows)
                     shadow_due = False
                 if not maker_busy:
                     _certify_new_pending()
@@ -1124,13 +1139,13 @@ class Phase3Coordinator:
                         account_refresh = metrics_fn() if callable(metrics_fn) else {}
                     except Exception:
                         account_refresh = {}
-                    emit('status',live=live,state=store.meta('state','RUNNING'),risk=engine.risk,
+                    emit('status',live=live,state=meta('state','RUNNING'),risk=engine.risk,
                          phase3=self.metrics(),
                          account_refresh=account_refresh,
-                         stop_reason=store.meta('stop_reason'),active_pairs=len(store.pairs(active=True)),
-                         liabilities=store.meta('liabilities',[]),
-                         equity_baseline=store.meta('account_equity_baseline'),
-                         equity_current=store.meta('account_equity_current'))
+                         stop_reason=meta('stop_reason'),active_pairs=len(store.pairs(active=True)),
+                         liabilities=meta('liabilities',[]),
+                         equity_baseline=meta('account_equity_baseline'),
+                         equity_current=meta('account_equity_current'))
                     last_status=now
             except Exception:
                 engine.alert('cycle_failed_closed')
@@ -1142,6 +1157,8 @@ class Phase3Coordinator:
                 seq, wake_kinds = self.hub.wait_next(seq, 0 if more else max(0, next_tick-mono()))
                 if 'account_refresh' in wake_kinds:
                     account_refresh_due = True
+                if 'maker_step' in wake_kinds:
+                    maker_step_due = True
 
     def metrics(self):
         if not self.ws:

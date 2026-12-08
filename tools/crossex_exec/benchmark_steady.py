@@ -21,7 +21,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from tools.fill_sim.core import Book, Market, Spec, dec
+from tools.fill_sim.core import Book, Market, Spec
 from tools.fill_sim.network import Limiter, PublicClient, ShadowAPI
 from .accounts import FeeSnapshot
 from .api_data import JournalView

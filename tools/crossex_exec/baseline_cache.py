@@ -5,13 +5,33 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, getcontext
 import math
+import os
 import threading
 
 
-CACHE_BYTES = 240*1024*1024
+CACHE_BYTES = 96*1024*1024
 CACHE_ENTRIES = 16384
 MAX_WINDOW_BYTES = 128*1024
 _UINT32_REBASE = 0xFFFF_0000
+
+
+def _default_cache_bytes():
+    raw = os.environ.get('CROSSEX_BASELINE_CACHE_MB')
+    if raw is not None:
+        try:
+            mb = int(raw.strip())
+            if 16 <= mb <= 240:
+                return mb * 1024 * 1024
+        except (TypeError, ValueError):
+            pass
+    return CACHE_BYTES
+
+
+def _cache_key_base(key):
+    parts = key.split('|', 2)
+    if len(parts) == 3 and parts[0] == 'v2':
+        return parts[1]
+    return parts[0]
 
 
 def arithmetic_context():
@@ -257,8 +277,8 @@ class Window:
 
 
 class WindowCache:
-    def __init__(self, budget=CACHE_BYTES):
-        self.budget = budget
+    def __init__(self, budget=None):
+        self.budget = _default_cache_bytes() if budget is None else budget
         self.bytes = 0
         self.entries = OrderedDict()
         self.lock = threading.Lock()
@@ -272,11 +292,25 @@ class WindowCache:
                 return replace(value, stats=dict(value.stats), reversed_stats=(
                     dict(value.reversed_stats) if value.reversed_stats is not None else None))
 
-    def retain(self, bases):
+    def retain(self, bases, *, include_v2=True):
         bases = set(bases)
         with self.lock:
             for key in tuple(self.entries):
-                if key.split('|', 1)[0] not in bases:
+                if not include_v2 and key.startswith('v2|'):
+                    continue
+                if _cache_key_base(key) not in bases:
+                    self.bytes -= self.entries.pop(key).charge
+                    self.admit_new = True
+
+    def prune_expired_v2(self, cutoff):
+        """回收已完全滑出 6h 窗口且不再更新的 V2 缓存项，释放字节预算并重新开放新键准入。"""
+        with self.lock:
+            for key in tuple(self.entries):
+                if not key.startswith('v2|'):
+                    continue
+                entry = self.entries[key]
+                latest = entry.stats.get('latest_at')
+                if entry.until < cutoff or (latest is not None and latest < cutoff):
                     self.bytes -= self.entries.pop(key).charge
                     self.admit_new = True
 

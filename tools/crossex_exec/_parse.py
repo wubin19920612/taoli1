@@ -1,0 +1,237 @@
+"""Shared strict JSON, finite Decimal, and bounded float parsing helpers (zero I/O)."""
+from contextlib import contextmanager
+from decimal import Decimal, MAX_EMAX, MIN_EMIN, ROUND_CEILING, getcontext, localcontext
+import json
+import math
+
+from tools.fill_sim.core import dec
+
+
+class _MissingSentinel:
+    """不可被 copy/deepcopy 复制成新实例的缺键哨兵，用于在 Store 与 FakeDatabase 上精确区分键不存在与 JSON null/false/[]。"""
+    __slots__ = ()
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+MISSING = _MissingSentinel()
+
+
+def decimal_context_key():
+    """Return a hashable snapshot of the active Decimal context for derived-value caches."""
+    ctx = getcontext()
+    return (
+        ctx.prec, ctx.rounding, ctx.Emin, ctx.Emax, ctx.capitals,
+        ctx.clamp, tuple(k for k, v in ctx.traps.items() if v),
+    )
+
+
+@contextmanager
+def risk_decimal_context(*, rounding=ROUND_CEILING):
+    """固定高安全精度（>=50位）与保守舍入方向，防止调用方低 prec 上下文绕过硬风控上限。"""
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, 50)
+        ctx.rounding = rounding
+        ctx.Emax = MAX_EMAX
+        ctx.Emin = MIN_EMIN
+        ctx.clamp = 0
+        yield ctx
+
+
+def method_unhooked(obj, name, orig):
+    """True only when neither class/subclass nor instance overrides/monkeypatches `name`."""
+    return getattr(type(obj), name, None) is orig and name not in vars(obj)
+
+
+def strict_object(items):
+    """JSON object_pairs_hook: reject duplicate keys to prevent first/last-key ambiguity."""
+    value = {}
+    for key, item in items:
+        if key in value:
+            raise ValueError('duplicate_json_key')
+        value[key] = item
+    return value
+
+
+def strict_json_loads(raw):
+    """Strict JSON decoder: requires str input, rejects duplicate keys, and preserves subnormal/lossy floats."""
+    if not isinstance(raw, str):
+        raise TypeError('non_str_json')
+    return json.loads(raw, parse_float=safe_json_float, object_pairs_hook=strict_object)
+
+
+def safe_json_float(text):
+    """保留会因 float64 转换下溢为零或丢失十进制精度的 JSON 浮点（如 1e-400）为原文字符串，常规时间戳仍返回 float。"""
+    val = float(text)
+    if str(val) == text:
+        return val
+    if not math.isfinite(val):
+        return text
+    if dec(str(val)) != dec(text):
+        return text
+    return val
+
+
+def safe_json_loads(raw):
+    """保留非零极小浮点与精度（防止 1e-400 下溢为零）的安全 JSON 解码器。"""
+    return json.loads(raw, parse_float=safe_json_float)
+
+
+def validate_pair_books_sides(raw_books, *, require_both_sides=True):
+    """校验双腿盘口（支持 dict 或 Book 对象，要求非空活跃档位、正有限价、正有限量、买降卖升单调有序；双边模式额外要求两腿双边非空且不倒挂）；非法统一抛 ValueError('invalid_book')。"""
+    if not isinstance(raw_books, (list, tuple)) or len(raw_books) != 2:
+        raise ValueError('invalid_book')
+    parsed = []
+    with risk_decimal_context(rounding=ROUND_CEILING):
+        for leg_idx, bk in enumerate(raw_books):
+            is_dict = isinstance(bk, dict)
+            if not is_dict and not (hasattr(bk, 'bids') and hasattr(bk, 'asks')):
+                raise ValueError('invalid_book')
+            required_side = 'asks' if leg_idx == 0 else 'bids'
+            sides = {}
+            for side_key in ('bids', 'asks'):
+                levels = bk.get(side_key) if is_dict else getattr(bk, side_key, None)
+                if not isinstance(levels, (list, tuple)):
+                    raise ValueError('invalid_book')
+                if not levels:
+                    if require_both_sides or side_key == required_side:
+                        raise ValueError('invalid_book')
+                    sides[side_key] = []
+                    continue
+                pos_levels = []
+                prev_p = None
+                for lvl in levels:
+                    if (not isinstance(lvl, (list, tuple)) or len(lvl) < 2
+                            or isinstance(lvl[0], bool) or isinstance(lvl[1], bool)):
+                        raise ValueError('invalid_book')
+                    try:
+                        lp, lq = dec(lvl[0]), dec(lvl[1])
+                    except (TypeError, ValueError, ArithmeticError):
+                        raise ValueError('invalid_book') from None
+                    if not (lp.is_finite() and lq.is_finite()) or lp <= 0 or lq <= 0:
+                        raise ValueError('invalid_book')
+                    if prev_p is not None:
+                        if side_key == 'bids' and lp > prev_p:
+                            raise ValueError('invalid_book')
+                        if side_key == 'asks' and lp < prev_p:
+                            raise ValueError('invalid_book')
+                    prev_p = lp
+                    pos_levels.append((lp, lq))
+                sides[side_key] = pos_levels
+            if require_both_sides and sides['bids'][0][0] > sides['asks'][0][0]:
+                raise ValueError('invalid_book')
+            parsed.append(sides)
+    return parsed
+
+
+def check_funding_blacklist_row(row):
+    """在高安全精度下校验单腿资金费率与 max_abs_24h（要求非空、非 bool、有限、max_abs_24h>=0 且 max(|rate|, max_abs_24h)<=0.005）。"""
+    if not isinstance(row, dict):
+        raise ValueError('funding_blacklist')
+    raw_rate = row.get('rate')
+    raw_m24 = row.get('max_abs_24h')
+    if (raw_rate is None or isinstance(raw_rate, bool)
+            or raw_m24 is None or isinstance(raw_m24, bool)):
+        raise ValueError('funding_blacklist')
+    with risk_decimal_context(rounding=ROUND_CEILING):
+        try:
+            r = abs(dec(raw_rate))
+            m24 = dec(raw_m24)
+        except (TypeError, ValueError, ArithmeticError):
+            raise ValueError('funding_blacklist') from None
+        if not (r.is_finite() and m24.is_finite()) or m24 < 0 or max(r, m24) > dec('.005'):
+            raise ValueError('funding_blacklist')
+
+
+def finite_dec(value, *, label='invalid_number') -> Decimal:
+    """Parse finite Decimal, rejecting None, bool, NaN, and Infinity."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(label)
+    try:
+        d = dec(value)
+    except Exception:
+        raise ValueError(label) from None
+    if not d.is_finite():
+        raise ValueError(label)
+    return d
+
+
+def strict_nonneg_float(value):
+    """Parse finite non-negative float from strict int/float only (rejects bool and str)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+def strict_pos_float(value):
+    """Parse finite strictly positive float from strict int/float only (rejects bool and str)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        val = float(value)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) and val > 0.0 else None
+
+
+def coerce_finite_float(value):
+    """Coerce int/float/numeric-str to finite float (rejects bool/None/NaN/Inf)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        val = float(value)
+        return val if math.isfinite(val) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def coerce_nonneg_float(value):
+    val = coerce_finite_float(value)
+    return val if val is not None and val >= 0.0 else None
+
+
+def strict_json_eq(a, b):
+    """严格区分类型与值的递归相等判断（阻断 Python 中 True==1 / False==0 绕过身份校验）。"""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return len(a) == len(b) and all(k in b and strict_json_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(strict_json_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def has_fill_evidence(order):
+    """检查订单是否携带任意成交证据（分笔明细、成交 ID、历史成交观测、均价、成交时间或非零手续费）。"""
+    for list_key in ('fills_detail', 'trade_ids', 'prior_fill_observations'):
+        val = order.get(list_key)
+        if val is not None and val != []:
+            return True
+    for scalar_key in ('vwap', 'average_price', 'fill_ms', 'fill_observed_at'):
+        if order.get(scalar_key) is not None:
+            return True
+    raw_fee = order.get('fee')
+    if raw_fee is not None:
+        if isinstance(raw_fee, bool):
+            return True
+        try:
+            d_fee = dec(raw_fee)
+            if not d_fee.is_finite() or d_fee != 0:
+                return True
+        except (TypeError, ValueError, ArithmeticError):
+            return True
+    return False
+
+
+
+def coerce_pos_float(value, default=0.0):
+    val = coerce_finite_float(value)
+    return val if val is not None and val > 0.0 else default

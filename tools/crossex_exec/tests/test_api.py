@@ -43,6 +43,7 @@ SUMMARY |= {'account_snapshot', 'equity_baseline_revision', 'liabilities', 'stop
 SUMMARY |= {'program_risk'}
 POSITION |= {'config_version', 'config_at_open', 'sizing', 'turnovers_usd'}
 TRADE |= {'config_version', 'config_at_open', 'sizing', 'turnovers_usd'}
+TRADE |= {'filled', 'cancel_reason', 'entry_mode'}
 
 
 class APIFixture:

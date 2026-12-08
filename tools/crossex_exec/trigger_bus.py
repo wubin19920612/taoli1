@@ -63,18 +63,6 @@ def _compatible(buy, sell):
     return _hard_edge_invariants(buy, sell) and buy.category == sell.category == "crypto"
 
 
-def _upper(numerator, denominator):
-    # 向外包围两次转换和除法的舍入误差；阈值边界留给 Decimal 精审。
-    num_f, den_f = float(numerator), float(denominator)
-    if not (math.isfinite(num_f) and math.isfinite(den_f)):
-        raise OverflowError("float_overflow")
-    high = math.nextafter(num_f, math.inf)
-    low = math.nextafter(den_f, 0.0)
-    if low <= 0:
-        return math.inf
-    return math.nextafter(high / low, math.inf) - 1.0
-
-
 def _align_tick(price, tick, *, upward):
     if isinstance(price, Decimal) and price.is_finite():
         p_num, p_den = price.as_integer_ratio()

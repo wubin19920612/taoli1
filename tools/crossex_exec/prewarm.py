@@ -9,7 +9,7 @@ from .hl_public import (hl_current_funding_snapshot, hl_funding_history_payload,
                         hl_meta_and_ctxs_payload, hl_open_interest_record,
                         parse_hl_funding_history, parse_hl_meta_and_ctxs)
 from .lighter_public import (LIGHTER_FUNDING_RATES_URL, LIGHTER_ORDER_BOOK_DETAILS_URL,
-                             lighter_open_interest_record, parse_lighter_current_funding,
+                             parse_lighter_current_funding,
                              parse_lighter_funding_history, parse_lighter_order_book_details)
 from .market import (LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi, funding_window,
                      history_url, lighter_funding_history_url, settled_history)

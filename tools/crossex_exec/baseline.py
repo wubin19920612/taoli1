@@ -17,6 +17,7 @@ import time
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
+from ._parse import strict_nonneg_float as _finite_nonneg_float
 from .baseline_cache import (WindowCache, LazySortedValues, advance_window,
                              arithmetic_context)
 
@@ -35,6 +36,7 @@ V2_QUOTES = frozenset(('USDT', 'USDC'))
 SAMPLE_SECONDS = 30
 WINDOW_SECONDS = 21600
 RETENTION_SECONDS = 86400
+BASELINE_SAMPLE_RETENTION_SECONDS = 36000  # 10h 样本留存（相对 6h 窗口多留 4h 余量，较 24h 缩减 58%）；24h 配对冷却仍严格使用 RETENTION_SECONDS。
 FRESH_SECONDS = 90
 RECHECK_SECONDS = 600
 COOLDOWN_REASONS = frozenset((
@@ -45,7 +47,15 @@ COOLDOWN_REASONS = frozenset((
 INSTRUMENT_COOLDOWN_ESCALATION_SECONDS = (3600.0, 14400.0, 43200.0)
 INSTRUMENT_COOLDOWN_HARD_CAP_SECONDS = (21600.0, 86400.0)
 INSTRUMENT_COOLDOWN_HISTORY_SECONDS = 86400.0
-INSTRUMENT_COOLDOWN_MISSING = object()
+class _MissingInstrumentCooldown:
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+INSTRUMENT_COOLDOWN_MISSING = _MissingInstrumentCooldown()
 _OPENING_COOLDOWN_ROLES = (None, 'maker_open')
 _EXCLUDED_COOLDOWN_ROLES = ('hedge_open',)
 
@@ -196,16 +206,6 @@ def cooldown_for(pair):
     else:
         key = pair_key(pair['base'], *exchanges)
     return key, float(dec(pair['closed_at'])+RETENTION_SECONDS)
-
-
-def _finite_nonneg_float(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        val = float(value)
-    except OverflowError:
-        return None
-    return val if math.isfinite(val) and val >= 0.0 else None
 
 
 def _parse_order_filled(order):
@@ -738,10 +738,14 @@ class Baseline:
         # Isolate them before quotes, samples AND empty-round status writes;
         # never normalize/rename them or abort valid pairs in the same round.
         bases = tuple(base for base in bases if supported_base(base))
-        self._cache.retain(bases)
+        self._cache.retain(bases, include_v2=False)
+        self._cache.prune_expired_v2(now - WINDOW_SECONDS)
         if self._zero_verified:
             base_set = set(bases)
-            self._zero_verified = {k for k in self._zero_verified if baseline_key_base(k) in base_set}
+            self._zero_verified = {
+                k for k in self._zero_verified
+                if k.startswith('v2|') or baseline_key_base(k) in base_set
+            }
         clean = {}
         clean_dec = {}
         for ex in BATCH_URLS:
@@ -840,6 +844,7 @@ class Baseline:
                 previous_map = (self.store.baseline_states([key for key, _, _, _ in computed])
                                 if hasattr(self.store, 'baseline_states') else None)
                 to_save = []
+                truncated = self._is_window_truncated(now - WINDOW_SECONDS)
                 for key, stats, revision, _ in computed:
                     current_rev = (revisions[key] if revisions is not None
                                    else self.store.baseline_revision(key)) if revision is not None else None
@@ -851,7 +856,7 @@ class Baseline:
                     # window. Do not roll its latch back with this slow round.
                     if previous.get('at', now) > now and self.clock() >= previous['at']:
                         continue
-                    to_save.append(self._state(key, stats, previous, now))
+                    to_save.append(self._state(key, stats, previous, now, truncated=truncated))
                 if to_save:
                     if hasattr(self.store, 'save_baseline_states'):
                         self.store.save_baseline_states(to_save)
@@ -970,10 +975,18 @@ class Baseline:
                     self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
         return stats, revision, reversed_stats
 
+    def _is_window_truncated(self, since):
+        """若 10h 样本裁剪已越过所请求的 6h 窗口起点（例如时钟大幅回拨），返回 True 强制未就绪并保留既有阻断锁存。"""
+        meta = getattr(self.store, 'cached_meta', self.store.meta)
+        pruned = meta('baseline_samples_pruned_before', None)
+        if type(pruned) in (int, float) and math.isfinite(pruned):
+            return since < pruned
+        return False
+
     @staticmethod
-    def _state(key, stats, previous, now):
+    def _state(key, stats, previous, now, *, truncated=False):
         latest = stats['latest_at']
-        ready = bool(stats['count'] >= 300 and latest-stats['first_at'] >= 10800
+        ready = bool(not truncated and stats['count'] >= 300 and latest-stats['first_at'] >= 10800
                      and 0 <= now-latest <= FRESH_SECONDS)
         checked = previous.get('checked_at')
         blocked = previous.get('blocked', False)
@@ -1020,9 +1033,9 @@ class Baseline:
         else:
             rows = self.store.baseline_samples(key, since, now)
         b6 = dec(baseline_6h_bps)
-        if len(rows) < 16 or not 0 <= now - rows[-1][0] <= 60:
+        if self._is_window_truncated(since) or len(rows) < 16 or not 0 <= now - rows[-1][0] <= 60:
             return dict(active=False, effective_baseline_bps=str(b6), b10m_bps=None,
-                        persistent=False, sample_count=len(rows))
+                        persistent=False, sample_count=0 if self._is_window_truncated(since) else len(rows))
         values = [dec(v) for _, v in rows]
         if not is_v2 and buy > sell:
             values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
@@ -1051,7 +1064,8 @@ class Baseline:
                         continue
                     previous = self.store.baseline_state(key)
                     if previous and type(previous.get('at')) in (int, float) and now >= previous['at']:
-                        state = self._state(key, stats, previous, now)
+                        state = self._state(key, stats, previous, now,
+                                            truncated=self._is_window_truncated(now - WINDOW_SECONDS))
                         if all(name in previous and state[name] == previous[name]
                                and (name not in ('ready', 'blocked') or type(previous[name]) is bool)
                                for name in (
@@ -1066,7 +1080,8 @@ class Baseline:
                 previous = self.store.baseline_state(key)
                 if preserve_newer and previous.get('at', now) > now and self.clock() >= previous['at']:
                     return previous
-                state = self._state(key, stats, previous, now)
+                state = self._state(key, stats, previous, now,
+                                    truncated=self._is_window_truncated(now - WINDOW_SECONDS))
                 self.store.save_baseline_state(state)
             return dict(state, **reversed_stats) if reversed_stats else state
         raise ValueError('baseline_changed')
@@ -1084,7 +1099,7 @@ class Baseline:
         return state
 
     def record_v2(self, observations, now=None, *, active=lambda: True):
-        """记录带采样时点 FX 折算的 V2 有向观测样本。
+        """记录带采样时点 FX 折算的 V2 有向观测样本（批量增量缓存与批量落库，对齐 V1 _record_states）。
 
         observations 元素为: (base, buy, sell, buy_raw, sell_raw, buy_q, sell_q, buy_mid, sell_mid, fx_median)。
         """
@@ -1098,27 +1113,125 @@ class Baseline:
             rows.append((key, bucket, now, str(bps)))
             keys.add(key)
         if not rows:
+            with self._record_lock:
+                self._cache.prune_expired_v2(now - WINDOW_SECONDS)
             return 0
+        sorted_keys = sorted(keys)
+        versioned = hasattr(self.store, 'baseline_window')
         with self._record_lock, self.inflight_round(now):
-            if not self.store.add_baseline_samples(rows, now, active=active):
-                return 0
-            for key in keys:
-                self._calculate_and_save_v2(key, now, active=active)
+            self._cache.prune_expired_v2(now - WINDOW_SECONDS)
+            if versioned:
+                if not self.store.add_baseline_samples(rows, now, active=active):
+                    return 0
+            else:
+                with self.store.lock:
+                    if not active():
+                        return 0
+                    self.store.add_baseline_samples(rows, now)
+            with self.store.baseline_reader() if versioned else nullcontext(None) as reader:
+                self._record_v2_states(sorted_keys, now, active, reader)
+            if hasattr(self.store, 'checkpoint_wal'):
+                self.store.checkpoint_wal(active=active)
+            _trim_heap()
         return len(rows)
 
-    def _calculate_and_save_v2(self, key, now, *, active=lambda: True, persist_unchanged=True):
+    def _record_v2_states(self, keys, now, active, reader):
+        """按 512 键分批计算 V2 基线并单事务落库，开启 allow_cache_write=True 复用 WindowCache。"""
+        it = iter(keys)
+        while True:
+            batch = list(islice(it, 512))
+            if not batch:
+                return
+            computed = []
+            with reader.snapshot() if reader else nullcontext():
+                if reader is not None and hasattr(reader, 'iter_baseline_windows'):
+                    entries = {key: self._cache.get(key) for key in batch}
+                    for key, revision, incremental, added in reader.iter_baseline_windows(
+                            batch, now - WINDOW_SECONDS, now, entries, active=active,
+                            zero_verified=self._zero_verified):
+                        result = self._calculate(
+                            key, now, reverse=False, active=active, reader=reader,
+                            prefetched=(entries[key], revision, incremental, added),
+                            allow_cache_write=True)
+                        if result is None:
+                            return
+                        computed.append((key, *result))
+                    if len(computed) != len(batch):
+                        return
+                else:
+                    for key in batch:
+                        result = self._calculate(
+                            key, now, reverse=False, active=active, reader=reader,
+                            allow_cache_write=True)
+                        if result is None:
+                            return
+                        computed.append((key, *result))
+            retry = []
+            with active_transaction(self.store, active) as accepted:
+                if not accepted:
+                    return
+                rev_keys = [key for key, _, rev, _ in computed if rev is not None]
+                revisions = (self.store.baseline_revisions(rev_keys)
+                             if rev_keys and hasattr(self.store, 'baseline_revisions') else None)
+                previous_map = (self.store.baseline_states([key for key, _, _, _ in computed])
+                                if hasattr(self.store, 'baseline_states') else None)
+                to_save = []
+                truncated = self._is_window_truncated(now - WINDOW_SECONDS)
+                for key, stats, revision, _ in computed:
+                    current_rev = (revisions[key] if revisions is not None
+                                   else self.store.baseline_revision(key)) if revision is not None else None
+                    if revision is not None and current_rev != revision:
+                        retry.append(key)
+                        continue
+                    previous = previous_map.get(key, {}) if previous_map is not None else self.store.baseline_state(key)
+                    if previous.get('at', now) > now and self.clock() >= previous['at']:
+                        continue
+                    to_save.append(self._state(key, stats, previous, now, truncated=truncated))
+                if to_save:
+                    if hasattr(self.store, 'save_baseline_states'):
+                        self.store.save_baseline_states(to_save)
+                    else:
+                        for state in to_save:
+                            self.store.save_baseline_state(state)
+            for key in retry:
+                self._calculate_and_save_v2(
+                    key, now, active=active, preserve_newer=True, allow_cache_write=True)
+
+    def _calculate_and_save_v2(self, key, now, *, active=lambda: True, persist_unchanged=True,
+                               preserve_newer=False, allow_cache_write=False):
         for _ in range(3):
-            result = self._calculate(key, now, reverse=False, active=active, evict=True)
+            result = self._calculate(
+                key, now, reverse=False, active=active, evict=True,
+                allow_cache_write=allow_cache_write)
             if result is None:
                 return None
             stats, revision, _ = result
+            if not persist_unchanged and revision is not None:
+                with self.store.lock:
+                    if not active():
+                        return None
+                    if self.store.baseline_revision(key) != revision:
+                        continue
+                    previous = self.store.baseline_state(key)
+                    if previous and type(previous.get('at')) in (int, float) and now >= previous['at']:
+                        state = self._state(key, stats, previous, now,
+                                            truncated=self._is_window_truncated(now - WINDOW_SECONDS))
+                        if all(name in previous and state[name] == previous[name]
+                               and (name not in ('ready', 'blocked') or type(previous[name]) is bool)
+                               for name in (
+                                'baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
+                                'ready', 'blocked', 'checked_at')):
+                            return state
             with active_transaction(self.store, active, revision is not None) as accepted:
                 if not accepted:
                     return None
                 if revision is not None and self.store.baseline_revision(key) != revision:
                     continue
                 previous = self.store.baseline_state(key)
-                state = self._state(key, stats, previous, now)
+                if preserve_newer and previous.get('at', now) > now and self.clock() >= previous['at']:
+                    return previous
+                state = self._state(key, stats, previous, now,
+                                    truncated=self._is_window_truncated(now - WINDOW_SECONDS))
                 if persist_unchanged or state != previous:
                     self.store.save_baseline_state(state)
             return state

@@ -173,14 +173,34 @@ class Executor:
                     # FULL commits may take longer than the entire book-age budget.
                     # No sender is released until BOTH durable writes and the final
                     # shared hard-risk/age checks succeed. No retry after this point.
-                    if self.check_order and (self.checked_order_gate != self.check_order
-                            or self.checked_release_gate is None or self.check_release != self.checked_release_gate):
-                        for i in intents:
-                            self.check_order(i)
+                    fallback_order = bool(
+                        self.check_order and (
+                            self.checked_order_gate != self.check_order
+                            or self.checked_release_gate is None
+                            or self.check_release != self.checked_release_gate
+                        )
+                    )
                     if self.check_release:
                         self.check_release(intents)
-                    elif not self.can_open():
-                        raise APIError('rejected')
+                        if fallback_order:
+                            t_before = self.clock()
+                            for i in intents:
+                                self.check_order(i)
+                            # 无论时钟是否推进，fallback check_order 都可能写入停机/平仓状态或拉长发单窗口，
+                            # 放行前必须复检最终放行门禁（若 check_release 被观测包装且时钟未动则直调原门禁避免重复计数）。
+                            if (self.checked_release_gate is not None
+                                    and self.check_release != self.checked_release_gate):
+                                self.checked_release_gate(intents)
+                                if self.clock() != t_before:
+                                    self.check_release(intents)
+                            else:
+                                self.check_release(intents)
+                    else:
+                        if fallback_order:
+                            for i in intents:
+                                self.check_order(i)
+                        if not self.can_open():
+                            raise APIError('rejected')
                     timing['release_ms'] = round((time.monotonic() - t_rel_start) * 1000, 2)
                     released_ms = self.clock() * 1000
                     gate.sent_rows = {row['cid']: dict(row, sent_committed_ms=committed_ms, released_ms=released_ms)

@@ -1,12 +1,78 @@
 """按持久化订单和活跃双腿预留认领原生合约。"""
+from contextlib import nullcontext
+from decimal import ROUND_FLOOR
+from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec
-from .external import ExternalRegistry, ExternalUnverifiable, route_symbol
+from ._parse import decimal_context_key, method_unhooked, risk_decimal_context
+from .external import ExternalRegistry, ExternalUnverifiable, _ORIG_EXT_RECORDS, route_symbol
 from .accounts import remote_positions
 from .position_values import position_identity
+from .storage import _ORIG_STORE_ITER_ORDERS
 
 
 MAKER_RESERVED_PHASES = frozenset(('RESERVED', 'POST_SENT', 'RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'))
 MAKER_ACTIVE_PHASES = MAKER_RESERVED_PHASES | frozenset(('REDUCING', 'SETTLING', 'RECOVERY'))
+_JOURNAL_POS_CACHE = WeakKeyDictionary()
+_ORDER_CONTRACTS_CACHE = WeakKeyDictionary()
+_ORDER_CROSSEX_IDS_CACHE = WeakKeyDictionary()
+
+
+def _orders_contracts_snapshot(store):
+    """在 store.lock 下按 orders_version 缓存订单派生的程序合约集合（不调用 program_contract_identity，兼容历史/关闭订单）。"""
+    ver = (store.orders_version()
+           if hasattr(store, 'orders_version')
+           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           else None)
+    if ver is not None:
+        try:
+            cached = _ORDER_CONTRACTS_CACHE.get(store)
+        except TypeError:
+            cached = None
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+    frozen_owned = frozenset(
+        route_symbol(order['instrument'])
+        for order in store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
+    )
+    if ver is not None:
+        try:
+            if store.orders_version() == ver:
+                _ORDER_CONTRACTS_CACHE[store] = (ver, frozen_owned)
+        except TypeError:
+            pass
+    return frozen_owned
+
+
+def _orders_crossex_identities_snapshot(store):
+    """在 store.lock 下按 orders_version 缓存 crossex 订单合约身份，合并 ProgramOwnership.split 重复扫描。"""
+    ver = (store.orders_version()
+           if hasattr(store, 'orders_version')
+           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           else None)
+    if ver is not None:
+        try:
+            cached = _ORDER_CROSSEX_IDS_CACHE.get(store)
+        except TypeError:
+            cached = None
+        if cached is not None and cached[0] == ver:
+            return cached[1], cached[2]
+    from .cash_identity import program_contract_identity
+    owned_orders = set()
+    crossex_ids = {}
+    for order in store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
+        rs = route_symbol(order['instrument'])
+        owned_orders.add(rs)
+        if rs[0] == 'crossex':
+            crossex_ids[rs] = program_contract_identity(order['instrument'])
+    frozen_owned = frozenset(owned_orders)
+    if ver is not None:
+        try:
+            if store.orders_version() == ver:
+                _ORDER_CROSSEX_IDS_CACHE[store] = (ver, frozen_owned, crossex_ids)
+                _ORDER_CONTRACTS_CACHE[store] = (ver, frozen_owned)
+        except TypeError:
+            pass
+    return frozen_owned, crossex_ids
 
 
 def reserved_contracts(store):
@@ -16,11 +82,12 @@ def reserved_contracts(store):
 
 
 def program_contracts(store):
-    # No cache: INTENT publication and every admission read share Store.lock.
+    # INTENT publication and every admission read share Store.lock; orders_version invalidates on any orders write.
     with store.lock:
-        claims={tuple(k) for k in store.meta('program_crash_claims',[])}
-        return claims|reserved_contracts(store)|{route_symbol(row['instrument']) for row in
-                       store.iter_orders(exclude_states=('SHADOW','UNSENT'))}
+        meta = getattr(store, 'cached_meta', store.meta)
+        claims={tuple(k) for k in meta('program_crash_claims',[])}
+        owned_orders = _orders_contracts_snapshot(store)
+        return claims|reserved_contracts(store)|set(owned_orders)
 
 
 def retain_crash_claims(store):
@@ -37,10 +104,9 @@ def retain_crash_claims(store):
             store.event('PROGRAM_CRASH_CLAIMS',dict(contracts=value))
 
 
-def journal_positions(store, *, pair_id=None):
+def _journal_positions_from_rows(rows):
     lifecycles, unresolved = {}, {}
-    for row in store.iter_orders(exclude_states=('SHADOW','UNSENT'), **(
-            {'pair_id':pair_id} if pair_id is not None else {})):
+    for row in rows:
         key = '|'.join((*route_symbol(row['instrument']),row['position_side']))
         lifecycle = (row['pair_id'],row.get('leg'),key)
         qty = dec(row.get('filled',0)) * (-1 if row['reduce_only'] else 1)
@@ -60,17 +126,50 @@ def journal_positions(store, *, pair_id=None):
     return {k:q for k,q in result.items() if q}
 
 
+def journal_positions(store, *, pair_id=None):
+    ver = (store.orders_version()
+           if pair_id is None and hasattr(store, 'orders_version')
+           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           else None)
+    with risk_decimal_context(rounding=ROUND_FLOOR):
+        cache_key = (ver, decimal_context_key()) if ver is not None else None
+        if cache_key is not None:
+            try:
+                cached = _JOURNAL_POS_CACHE.get(store)
+            except TypeError:
+                cached = None
+            if cached is not None and cached[0] == cache_key:
+                return dict(cached[1])
+        out = _journal_positions_from_rows(
+            store.iter_orders(exclude_states=('SHADOW','UNSENT'), **(
+                {'pair_id':pair_id} if pair_id is not None else {}))
+        )
+        if cache_key is not None:
+            try:
+                if store.orders_version() == ver:
+                    prev_cached = _JOURNAL_POS_CACHE.get(store)
+                    if prev_cached is None or ver >= prev_cached[0][0]:
+                        _JOURNAL_POS_CACHE[store] = (cache_key, out)
+            except TypeError:
+                pass
+        return dict(out)
+
+
 class ProgramOwnership(ExternalRegistry):
     def split(self,snapshot,*,pnl=True):
         with self.store.lock:
-            owned = program_contracts(self.store)
+            meta = getattr(self.store, 'cached_meta', self.store.meta)
+            claims = {tuple(k) for k in meta('program_crash_claims', [])}
+            owned_orders, crossex_ids = _orders_crossex_identities_snapshot(self.store)
+            owned = claims | reserved_contracts(self.store) | set(owned_orders)
             positions = snapshot['positions']
+            if method_unhooked(self, 'records', _ORIG_EXT_RECORDS):
+                _, ext_rows, _ = self._records_bundle()
+            else:
+                ext_rows = self.records()
             identities={(r['identity']['route'],r['identity']['symbol']):r['identity']
-                        for r in self.records().values()}
-            from .cash_identity import program_contract_identity
-            for order in self.store.iter_orders(exclude_states=('SHADOW','UNSENT')):
-                if route_symbol(order['instrument'])[0]=='crossex':
-                    identities[route_symbol(order['instrument'])]=program_contract_identity(order['instrument'])
+                        for r in ext_rows.values()}
+            identities.update(crossex_ids)
             raw = snapshot.get('raw_positions')
             if raw is not None:
                 if remote_positions(raw['crossex'],raw['bitget'])!={k:dec(v) for k,v in positions.items()}:
@@ -83,7 +182,7 @@ class ProgramOwnership(ExternalRegistry):
                             raise ExternalUnverifiable('external_identity_unverifiable') from None
             # Retain manual tombstones; impossible overlap must never relabel
             # durable program exposure as external.
-            for record in self.records().values():
+            for record in ext_rows.values():
                 identity = record['identity']
                 if (identity['route'],identity['symbol']) in owned:
                     raise ExternalUnverifiable('program_ownership')
@@ -120,17 +219,20 @@ class ProgramOwnership(ExternalRegistry):
 
 def bounded_pair_positions(store,pair,snapshot):
     """Only confirmed net fills authorize closes; unknown opens only need queries."""
-    rows = list(store.iter_orders(pair_id=pair['id'],exclude_states=('SHADOW','UNSENT')))
-    owned = journal_positions(store,pair_id=pair['id'])
-    for row in rows:
-        if row['reduce_only'] and row['state'] in ('INTENT','SENT','ACK','UNKNOWN'):
-            # An unresolved close may already have consumed this inventory.
-            # Reserve its unconfirmed remainder so retries cannot spend it twice.
-            key='|'.join((*route_symbol(row['instrument']),row['position_side']))
-            pending=max(dec(0),dec(row['quantity'])-dec(row.get('filled',0)))
-            owned[key]=max(dec(0),owned.get(key,dec(0))-pending)
-    return dict(snapshot,positions={k:min(dec(q),owned.get(k,dec(0)))
-                                   for k,q in snapshot['positions'].items()})
+    snap_ctx = store.read_snapshot() if hasattr(store, 'read_snapshot') else nullcontext()
+    with risk_decimal_context(rounding=ROUND_FLOOR), snap_ctx:
+        # 同一只读快照内仅扫一次订单，并用同一批行计算净成交与待确认减仓余量，杜绝跨提交幽灵减仓额度。
+        rows = list(store.iter_orders(pair_id=pair['id'],exclude_states=('SHADOW','UNSENT')))
+        owned = _journal_positions_from_rows(rows)
+        for row in rows:
+            if row['reduce_only'] and row['state'] in ('INTENT','SENT','ACK','UNKNOWN'):
+                # An unresolved close may already have consumed this inventory.
+                # Reserve its unconfirmed remainder so retries cannot spend it twice.
+                key='|'.join((*route_symbol(row['instrument']),row['position_side']))
+                pending=max(dec(0),dec(row['quantity'])-dec(row.get('filled',0)))
+                owned[key]=max(dec(0),owned.get(key,dec(0))-pending)
+        return dict(snapshot,positions={k:min(dec(q),owned.get(k,dec(0)))
+                                       for k,q in snapshot['positions'].items()})
 
 
 def require_program_observation(store,observation):

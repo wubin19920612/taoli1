@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from itertools import combinations
 import math
 
+from ._parse import (
+    coerce_finite_float as _safe_signed_float,
+    coerce_nonneg_float as _safe_nonneg_float,
+    coerce_pos_float as _safe_float,
+)
 from .baseline import (
     BATCH_URLS,
     instrument_cooldown_active,
@@ -60,36 +65,6 @@ class _EdgeEval:
     @property
     def any_allowed(self):
         return self.ab_allowed or self.ba_allowed
-
-
-def _safe_float(value):
-    if isinstance(value, bool):
-        return 0.0
-    try:
-        out = float(value)
-        return out if math.isfinite(out) and out > 0 else 0.0
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-
-
-def _safe_nonneg_float(value):
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        out = float(value)
-        return out if math.isfinite(out) and out >= 0 else None
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def _safe_signed_float(value):
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        out = float(value)
-        return out if math.isfinite(out) else None
-    except (TypeError, ValueError, OverflowError):
-        return None
 
 
 def _normalize_baseline_limits(baseline_limits):
