@@ -27,12 +27,21 @@ from .adapters import Bitget, CrossEx
 from .execution import Executor, NONTERMINAL
 from . import maker
 from .inventory import leg_inventory, replay_pair_cashflows
-from .limits import HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY
+from . import limits as limits_module
+from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
+                     _ORIG_HARD_LIMITS_CHECK_EQUITY, _ORIG_HARD_LIMITS_EQUITIES,
+                     _ORIG_HARD_LIMITS_LIABILITIES, _ORIG_HARD_LIMITS_EXPOSURE,
+                     _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
+                     _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
 from ._parse import check_funding_blacklist_row, method_unhooked, risk_decimal_context, validate_pair_books_sides
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
-                         account_failure_details, exception_details)
+                         account_failure_details, exception_details, _ORIG_SNAPSHOT_CACHE_READ,
+                         _ORIG_SNAPSHOT_CACHE_READ_READONLY, _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
 from .stops import StopLocks
-from .storage import BaselineReader, Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION
+from .storage import (BaselineReader, Store, _ORIG_STORE_CACHED_META, _ORIG_STORE_INST_COOLDOWNS,
+                      _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_READONLY,
+                      _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_MUTATION_TOKEN,
+                      _ORIG_STORE_ORDERS_VERSION)
 from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES, state_row
 from .baseline_worker import BaselineWorkerClient
 from .baseline_cache import arithmetic_context
@@ -60,7 +69,9 @@ from .external_fx import NATIVE_USD, require_fresh_fx
 from .quote_pricing import (DEFAULT_FX_DRIFT_BUFFER_BPS, entry_fx_buffer_bps,
                             entry_gross_bps, quote_usdt_bounds, require_trading_fx, trading_fx_band)
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
-from .program_risk import require_program_proof, program_notionals
+from . import program_risk as program_risk_module
+from .program_risk import (require_program_proof, program_notionals, _ORIG_REQUIRE_PROGRAM_PROOF,
+                           _ORIG_REQUIRE_FRESH_FX, _ORIG_JOURNAL_FINGERPRINT)
 from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
 from .trigger_bus import Candidate
 from .management import phase3_runtime
@@ -71,8 +82,6 @@ from .transport import AdmitWaitCollector, collect_admit_wait
 _ORIG_SIZE_PLAN = size_plan
 _ORIG_STORE_BASELINE_STATE = PublicStore.baseline_state
 _ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
-_ORIG_STORE_META_IF_CHANGED = Store.meta_if_changed
-_ORIG_STORE_CACHED_META = Store.cached_meta
 _ORIG_BASELINE_WINDOW_TRUNCATED = Baseline._is_window_truncated
 _ORIG_TIME = time.time
 _ORIG_CACHED_META = Store.cached_meta
@@ -1854,7 +1863,7 @@ class Engine:
             snap = self.account_cache.value if self.account_cache.value is not None else self.snapshot
         if not isinstance(snap, dict):
             raise ValueError('fx_unavailable')
-        raw_fx = (snap.get('external_fx') or {}).get('USDC')
+        raw_fx = deepcopy((snap.get('external_fx') or {}).get('USDC'))
         if isinstance(raw_fx, list):
             return trading_fx_band('USDC', raw_fx, now)
         if isinstance(raw_fx, dict):
@@ -2046,8 +2055,29 @@ class Engine:
                     raise oi_missing_error(instruments,missing,'value','parse_invalid',failures)
                 checkpoint='after_open_interest'
                 limits.books(books,self.clock())
-                available=max(dec(0),min(self.limits.total,dec(values['max_total_open_usd']))-
-                              self.limits.exposure(self.account_cache.read()))
+                cap = min(self.limits.total, dec(values['max_total_open_usd']))
+                if (isinstance(self.account_cache, SnapshotCache) and self.account_cache.store is not None
+                        and self.account_cache.store is not self.store):
+                    raise ValueError('account_snapshot_superseded')
+                use_fast_exposure = (
+                        os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                        and isinstance(self.account_cache, SnapshotCache)
+                        and self.account_cache.store is self.store
+                        and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                        and method_unhooked(self.account_cache, 'read_readonly_proof', _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
+                        and method_unhooked(self.account_cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                        and isinstance(self.limits, HardLimits)
+                        and self.limits.store is self.store
+                        and method_unhooked(self.limits, 'exposure_readonly', _ORIG_HARD_LIMITS_EXPOSURE_READONLY)
+                        and method_unhooked(self.limits, '_exposure', _ORIG_HARD_LIMITS__EXPOSURE)
+                        and method_unhooked(self.limits, 'exposure', _ORIG_HARD_LIMITS_EXPOSURE))
+                if use_fast_exposure:
+                    snap, proof = self.account_cache.read_readonly_proof()
+                    exposure = (self.limits.exposure_readonly(snap, _proof=proof) if proof is not None
+                                else self.limits.exposure(snap))
+                else:
+                    exposure = self.limits.exposure(self.account_cache.read())
+                available = max(dec(0), cap - exposure)
                 now = self.clock()
                 fx_band = self._trading_fx_band(instruments, now)
                 fx_buf_raw = values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS)
@@ -3465,21 +3495,24 @@ class Engine:
                 # The coordinator's next full reconcile owns diagnostics, recovery and hard exits.
                 return False
 
-    def _check_review_risk(self, values):
+    def _check_review_risk(self, values, *, return_snapshot=True):
+        options = (dict(return_snapshot=False) if not return_snapshot
+                   and method_unhooked(self, 'check_new_risk', _ORIG_ENGINE_CHECK_NEW_RISK) else {})
         try:
-            return self.check_new_risk(values)
+            snapshot = self.check_new_risk(values, **options)
+            return snapshot if return_snapshot else None
         except ValueError as error:
             if not self._refresh_pending_error(error) or not self._certify_refresh_pending_locally():
                 raise
             try:
-                snapshot = self.check_new_risk(values)
+                snapshot = self.check_new_risk(values, **options)
             except ValueError as retry:
                 if self._refresh_pending_error(retry):
                     raise AdmissionError('open_gate_changed') from retry
                 raise
             if not self.can_open():
                 raise AdmissionError('open_gate_changed')
-            return snapshot
+            return snapshot if return_snapshot else None
 
     def _open_gate_block_reason(self, watch_current, now, *, check_can_open=True, initial_stop_epoch=None):
         def stop_seen():
@@ -3696,12 +3729,75 @@ class Engine:
             scope='program' if self.limits.program_scope else 'dedicated_account',
             snapshot_version=snapshot['snapshot_version']))
 
-    def check_new_risk(self,values):
+    def _review_program_proof(self, snapshot, loss, token):
+        def token_matches():
+            try:
+                return (method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)
+                        and self.store.mutation_token() == token)
+            except Exception:
+                return False
+
+        reusable = loss is not None and token is not None and token_matches()
+        now = self.clock()
+        if reusable:
+            try:
+                if (loss.get('day') == day(now) and 0 <= now - loss['captured_at'] <= 10
+                        and loss.get('snapshot_version') == snapshot.get('snapshot_version')
+                        and not self.store.meta_readonly('account_snapshot_error')):
+                    require_fresh_fx(loss.get('external_fx', {}), now)
+                    dec(loss['program_daily'])
+                    dec(loss['program_total'])
+                    if token_matches():
+                        return loss
+            except (KeyError, ValueError, TypeError, ArithmeticError):
+                pass
+        try:
+            return require_program_proof(self.store, snapshot, now)
+        except ValueError as error:
+            error.refresh_pending = self._refresh_pending()
+            raise
+
+    def check_new_risk(self, values, *, return_snapshot=True):
         # A tighter NEW version can deny entry without liquidating older positions.
         breached = False
         with self.store.lock:
-            snapshot=self.account_cache.read()
-            if self.phase3_mode >= 2:
+            if (isinstance(self.account_cache, SnapshotCache) and self.account_cache.store is not None
+                    and self.account_cache.store is not self.store):
+                raise ValueError('account_snapshot_superseded')
+            native_reader = (isinstance(self.account_cache, SnapshotCache)
+                             and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ))
+            fast_review = (os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                           and native_reader
+                           and self.account_cache.store is self.store
+                           and method_unhooked(self.account_cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                           and isinstance(self.limits, HardLimits)
+                           and method_unhooked(self.limits, 'check_equity_details', _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS)
+                           and method_unhooked(self.limits, '_check_equity', _ORIG_HARD_LIMITS__CHECK_EQUITY)
+                           and method_unhooked(self.limits, 'check_equity', _ORIG_HARD_LIMITS_CHECK_EQUITY)
+                           and method_unhooked(self.limits, 'equities', _ORIG_HARD_LIMITS_EQUITIES)
+                           and method_unhooked(self.limits, 'liabilities', _ORIG_HARD_LIMITS_LIABILITIES)
+                           and require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+                           and limits_module.require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+                           and program_risk_module.require_fresh_fx is _ORIG_REQUIRE_FRESH_FX
+                           and program_risk_module.journal_fingerprint is _ORIG_JOURNAL_FINGERPRINT
+                           and isinstance(self.store, Store)
+                           and self.limits.store is self.store
+                           and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)
+                           and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                           and method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+                           and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
+                           and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                           and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                           and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                           and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META))
+            borrow = (fast_review and not return_snapshot
+                      and ProgramOwnership.split is limits_module._ORIG_PROGRAM_OWNERSHIP_SPLIT)
+            snapshot = self.account_cache.read_readonly() if borrow else self.account_cache.read()
+            loss = token = None
+            if self.phase3_mode >= 2 and fast_review:
+                breached, _debts, loss, token = self.limits.check_equity_details(
+                    snapshot, persist_unchanged=False, _readonly_loss=True)
+            elif self.phase3_mode >= 2:
                 breached = self.limits.check_equity(snapshot, persist_unchanged=False)
             else:
                 with self._risk_journal(False):
@@ -3711,17 +3807,13 @@ class Engine:
                     raise ValueError('account_liability')
                 if self.limits.program_scope:
                     # A later publication must not reclassify a bad journal as a refresh race.
-                    try:
-                        loss=require_program_proof(self.store,snapshot,self.clock())
-                    except ValueError as error:
-                        error.refresh_pending = self._refresh_pending()
-                        raise
+                    loss = self._review_program_proof(snapshot, loss, token)
                     if (dec(loss['program_daily'])<=-dec(values['daily_loss_stop_usd'])
                             or dec(loss['program_total'])<=-dec(values['total_loss_stop_usd'])):
                         raise ValueError('runtime_loss_limit')
                     if dec(loss['program_total'])<=-min(self.limits.drop,dec(values['max_equity_drop_usd'])):
                         raise ValueError('runtime_equity_limit')
-                    return snapshot
+                    return snapshot if return_snapshot else None
                 loss=self.store.meta('account_loss_current',{})
                 if (dec(loss.get('daily',0))<=-dec(values['daily_loss_stop_usd'])
                         or dec(loss.get('total',0))<=-dec(values['total_loss_stop_usd'])):
@@ -3730,7 +3822,7 @@ class Engine:
                 if any(dec(baseline[v])-dec(q)>=min(self.limits.drop,dec(values['max_equity_drop_usd']))
                        for v,q in self.limits.equities(snapshot).items()):
                     raise ValueError('runtime_equity_limit')
-                return snapshot
+                return snapshot if return_snapshot else None
         self.flatten_all('account_equity_drop')
         raise ValueError('account_equity_halt')
 
@@ -4404,7 +4496,11 @@ class Engine:
                 pause_epoch = item.pause_epoch if item is not None else self._current_pause_epoch()
             opening_limits=self.opening_limits.restricted(values)
             if not observed:
-                self._check_review_risk(values)
+                if method_unhooked(self, '_check_review_risk', _ORIG_ENGINE_CHECK_REVIEW_RISK):
+                    self._check_review_risk(values, return_snapshot=False)
+                else:
+                    self._check_review_risk(values)
+            review_reads = getattr(self.store, 'review_read_cache', nullcontext) if candidate is not None else nullcontext
             instruments=self.universe.resolve(instruments)
             if not observed:
                 check_dex_open_switches(instruments, values, maker_open=False)
@@ -4463,7 +4559,6 @@ class Engine:
                 next_stage('post_baseline')
             # Baseline maintenance above can write. The WS book review below is
             # cache-only and ends before claims, leverage changes or order gates.
-            review_reads = getattr(self.store, 'review_read_cache', nullcontext) if candidate is not None else nullcontext
             with ExitStack() as book_screening:
                 book_screening.enter_context(review_reads())
                 opening_limits.flat(baseline)
@@ -6648,3 +6743,7 @@ class Engine:
             self.flatten_all('margin_ratio')
             if not self.store.pairs(active=True):
                 self.store.set_meta('flatten_requested',False)
+
+
+_ORIG_ENGINE_CHECK_NEW_RISK = Engine.check_new_risk
+_ORIG_ENGINE_CHECK_REVIEW_RISK = Engine._check_review_risk

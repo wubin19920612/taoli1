@@ -15,7 +15,7 @@ from types import MappingProxyType
 from weakref import WeakValueDictionary
 from contextlib import contextmanager
 from .security import REDACTOR
-from ._parse import method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
+from ._parse import freeze_json_strict, method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
 from .baseline import (
     BASELINE_SAMPLE_RETENTION_SECONDS,
     INSTRUMENT_COOLDOWN_MISSING,
@@ -554,6 +554,7 @@ class Store(PublicStore):
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
         self.lock = path_lock(path)
         self._ro_cache = {}
+        self._ro_frozen_cache = {}
         self._no_future_after = {}
         self._review_cache_depth = 0
         self._review_cache_epoch = None
@@ -737,12 +738,25 @@ class Store(PublicStore):
                     # 待落库审计告警（含尚未退出的外层事务或只读快照队列）未持久化时绝不静默关库丢弃。
                     raise sqlite3.OperationalError('pending_audit_events_unflushed')
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             self._no_future_after.clear()
             self._invalidate_review_on_write_locked()
             self._inst_cd_cache = None
             self._inst_cd_active_cache = None
             self.db.close()
             self.closed = True
+
+    def data_version(self):
+        with self.lock:
+            if self.closed:
+                return None
+            return self.db.execute('PRAGMA data_version').fetchone()[0]
+
+    def mutation_token(self):
+        with self.lock:
+            if self.closed or self.db.in_transaction:
+                return None
+            return self.db, self.db.execute('PRAGMA data_version').fetchone()[0], self.db.total_changes
 
     def _in_clean_read_snapshot(self):
         return (
@@ -762,6 +776,7 @@ class Store(PublicStore):
         dv = self.db.execute('PRAGMA data_version').fetchone()[0]
         if dv != self._last_data_version:
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             self._no_future_after.clear()
             self._review_reads.clear()
             self._last_data_version = dv
@@ -1001,6 +1016,7 @@ class Store(PublicStore):
             except BaseException:
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
+                self._ro_frozen_cache.clear()
                 self._no_future_after.clear()
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
@@ -1144,12 +1160,17 @@ class Store(PublicStore):
             return None, self.meta(key, default), True
         return self._read_meta_revision(key, known_rev, default)
 
-    def _read_meta_revision(self, key, known_rev, default):
+    def _read_meta_revision(self, key, known_rev, default, *, copy_value=True):
         with self.lock:
             in_ro_snap = self._in_clean_read_snapshot()
             if self.db.in_transaction and not in_ro_snap:
                 row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
-                return None, (json.loads(row[0]) if row else default), True
+                val = json.loads(row[0]) if row else default
+                if not copy_value and row and val is not None and type(val) not in _IMMUTABLE_SCALAR_TYPES:
+                    frozen = freeze_json_strict(val)
+                    if frozen is not None:
+                        val = frozen
+                return None, val, True
             cache_key = (key, _RAW_META_CACHE)
             review = (self._review_cache_valid_locked()
                       and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION))
@@ -1188,10 +1209,29 @@ class Store(PublicStore):
                 return version, default, True
             if val is None or type(val) in _IMMUTABLE_SCALAR_TYPES:
                 return version, val, True
+            if not copy_value:
+                cached_view = self._ro_frozen_cache.get(cache_key)
+                if cached_view is not None and cached_view[0] == version:
+                    return version, cached_view[1], True
+                frozen = freeze_json_strict(val)
+                if frozen is not None:
+                    if not in_ro_snap or cached_view is None or version[0] > cached_view[0][0]:
+                        self._ro_frozen_cache[cache_key] = (version, frozen)
+                    return version, frozen, True
             return version, deepcopy(val), True
 
     def cached_meta(self, key, default=None):
         return self.meta_with_revision(key, default)[1]
+
+    def meta_readonly(self, key, default=None):
+        """Borrow a cached value for internal readers that never mutate it."""
+        if (os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                and key not in PUBLIC_KEYS
+                and method_unhooked(self, 'meta', _ORIG_STORE_META)
+                and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)):
+            return self._read_meta_revision(key, None, default, copy_value=False)[1]
+        return self.cached_meta(key, default)
 
     def meta(self, key, default=None):
         if key in PUBLIC_KEYS:
@@ -2310,8 +2350,12 @@ class Store(PublicStore):
 
 
 _ORIG_STORE_META = Store.meta
+_ORIG_STORE_MUTATION_TOKEN = Store.mutation_token
+_ORIG_STORE_META_IF_CHANGED = Store.meta_if_changed
+_ORIG_STORE_META_READONLY = Store.meta_readonly
 _ORIG_STORE_SAVE_BASELINE_STATES = Store.save_baseline_states
 _ORIG_STORE_META_WITH_REVISION = Store.meta_with_revision
+_ORIG_STORE_CACHED_META = Store.cached_meta
 _ORIG_STORE_ITER_ORDERS = Store.iter_orders
 _ORIG_STORE_ITER_PAIRS = Store.iter_pairs
 _ORIG_STORE_PAIRS = Store.pairs

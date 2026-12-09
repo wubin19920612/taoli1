@@ -1,6 +1,7 @@
 """Shared strict JSON, finite Decimal, and bounded float parsing helpers (zero I/O)."""
 from contextlib import contextmanager
 from decimal import Decimal, MAX_EMAX, MIN_EMIN, ROUND_CEILING, getcontext, localcontext
+import copy
 import json
 import math
 
@@ -19,6 +20,69 @@ class _MissingSentinel:
 
 
 MISSING = _MissingSentinel()
+
+
+def _readonly(*args, **kwargs):
+    raise TypeError('read-only cached value')
+
+
+class FrozenDict(dict):
+    __slots__ = ()
+    __setitem__ = __delitem__ = pop = popitem = clear = update = setdefault = __ior__ = _readonly
+
+    def __copy__(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        return {k: copy.deepcopy(v, memo) for k, v in self.items()}
+
+
+class FrozenList(list):
+    __slots__ = ()
+    __setitem__ = __delitem__ = append = extend = insert = pop = remove = clear = _readonly
+    reverse = sort = __iadd__ = __imul__ = _readonly
+
+    def __copy__(self):
+        return list(self)
+
+    def __deepcopy__(self, memo):
+        return [copy.deepcopy(v, memo) for v in self]
+
+
+_FROZEN_SCALARS = (type(None), bool, int, float, str, bytes, Decimal)
+
+
+def _freeze(value):
+    kind = type(value)
+    if kind in _FROZEN_SCALARS:
+        return value
+    if kind in (dict, FrozenDict):
+        if any(type(k) not in _FROZEN_SCALARS for k in value):
+            raise TypeError
+        return FrozenDict((k, _freeze(v)) for k, v in value.items())
+    if kind in (list, FrozenList):
+        return FrozenList(_freeze(v) for v in value)
+    if kind is tuple:
+        return tuple(_freeze(v) for v in value)
+    if kind is frozenset:
+        return frozenset(_freeze(v) for v in value)
+    raise TypeError
+
+
+def freeze_json_strict(value):
+    try:
+        return _freeze(value)
+    except (TypeError, RecursionError):
+        return None
+
+
+def _json_type(value):
+    kind = type(value)
+    if kind is FrozenDict:
+        return dict
+    if kind is FrozenList:
+        return list
+    return kind
 
 
 def decimal_context_key():
@@ -200,7 +264,7 @@ def coerce_nonneg_float(value):
 
 def strict_json_eq(a, b):
     """严格区分类型与值的递归相等判断（阻断 Python 中 True==1 / False==0 绕过身份校验）。"""
-    if type(a) is not type(b):
+    if _json_type(a) is not _json_type(b):
         return False
     if isinstance(a, dict):
         return len(a) == len(b) and all(k in b and strict_json_eq(a[k], b[k]) for k in a)

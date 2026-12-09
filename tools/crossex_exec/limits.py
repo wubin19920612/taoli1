@@ -2,26 +2,51 @@
 from contextlib import contextmanager, nullcontext
 from decimal import localcontext, MAX_EMAX, MIN_EMIN, ROUND_CEILING
 from functools import lru_cache
+import copy
 import json
 import math
+import os
 import time
 from tools.fill_sim.core import day, dec, walk
+from . import external_fx as external_fx_module
+from . import ownership as ownership_module
+from . import position_values as position_values_module
+from . import program_risk as program_risk_module
 from ._parse import (MISSING, decimal_context_key, has_fill_evidence, method_unhooked,
                      risk_decimal_context, strict_json_eq, validate_pair_books_sides)
-from .external_fx import NATIVE_USD, require_fresh_fx
+from .background import _PublishedSnapshotProof
+from .external_fx import MAX_AGE, NATIVE_USD, require_fresh_fx
 from .stops import StopLocks
 from .settings import risk_settings
 from .position_values import notional_values, key_currency, usd_value
-from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS,
+from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS, _ORIG_REQUIRE_PROGRAM_PROOF,
                            USDC_LIABILITY_ZERO_KEY, debt_attribution,
                            program_notionals, require_program_proof,
                            valid_order_timestamp_ms)
-from .external import route_symbol
-from .ownership import MAKER_RESERVED_PHASES
+from .external import ExternalRegistry, _ORIG_EXT_RECORDS, route_symbol
+from .ownership import MAKER_RESERVED_PHASES, ProgramOwnership
 from .storage import (_EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
                       _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_ORDER, _ORIG_STORE_ORDERS_VERSION,
-                      _SUSPECT_DUP_STATE_SQL)
+                      _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_PAGES, _ORIG_STORE_PAIRS,
+                      _ORIG_STORE_CACHED_META, _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION,
+                      _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL)
+
+_ORIG_PROGRAM_OWNERSHIP_SPLIT = ProgramOwnership.split
+_ORIG_JOURNAL_POSITIONS = ownership_module.journal_positions
+_ORIG_NOTIONAL_VALUES = notional_values
+_ORIG_USD_VALUE = usd_value
+_ORIG_PROGRAM_NOTIONALS = program_notionals
+_ORIG_QUOTE_BAND = position_values_module.quote_band
+_ORIG_CHECKED_QUOTE = external_fx_module.checked_quote
+_ORIG_EXT_RECORDS_BUNDLE = ExternalRegistry._records_bundle
+
+
+def _read_meta(store, *, fallback=None):
+    meta = getattr(store, 'cached_meta', store.meta)
+    if os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0':
+        return getattr(store, 'meta_readonly', meta)
+    return meta if fallback is None else fallback
 
 
 def _exposure_fields(order):
@@ -103,11 +128,11 @@ def _commit_on_error(store, stops=None):
 def _external_liability_prior(store):
     """Warning history is optional; corrupt history must never stop risk checks."""
     try:
-        meta = getattr(store, 'cached_meta', store.meta)
+        meta = _read_meta(store)
         active = meta('external_liability_active', False)
         if type(active) is not bool:
             raise ValueError('invalid_external_liability_active')
-        prior=store.meta('external_liability_status',[]) if active else []
+        prior = store.meta('external_liability_status', []) if active else []
         if not isinstance(prior,list):
             raise ValueError('invalid_external_liability_status')
         crossed=set()
@@ -128,14 +153,17 @@ def _external_liability_prior(store):
 class HardLimits:
     def __init__(self,store,snapshot,config=None,alert=None,clock=time.time,*,stops=None):
         self.store,self.snapshot=store,snapshot
+        self._store_cache_owner = (store, getattr(store, 'db', None))
         self.clock=clock
         self.alert=alert
+        self._default_stops = stops is None and not alert
         self.stops=stops if stops is not None else (None if alert else StopLocks(store))
         self.lock=store.lock
         self._last_equity_halt=None
         self._program_scope_cache=None
         self._usdc_order_ms_cache=None
         self._exposure_order_cache=None
+        self._exposure_full_cache=None
         self._active_fx_coins=None
         self._last_reserved_proof=None
         self._open_certs={}
@@ -156,8 +184,25 @@ class HardLimits:
         self.total=lowered('CROSSEX_MAX_TOTAL_USD',MAX_TOTAL_USD)
         self.drop=lowered('CROSSEX_MAX_EQUITY_DROP_USD',MAX_EQUITY_DROP_USD)
 
+    def _sync_store_caches(self):
+        owner = (self.store, getattr(self.store, 'db', None))
+        if owner != self._store_cache_owner:
+            self._program_scope_cache = self._usdc_order_ms_cache = None
+            self._exposure_order_cache = self._exposure_full_cache = None
+            self._active_pairs_res_cache = None
+            self._orders_clean_ver = self._pairs_clean_ver = None
+            self._open_certs.clear()
+            self._last_reserved_proof = None
+            self._last_equity_halt = None
+            if self.store is not self._store_cache_owner[0]:
+                self.lock = self.store.lock
+                if self._default_stops:
+                    self.stops = StopLocks(self.store)
+            self._store_cache_owner = owner
+
     @property
     def program_scope(self):
+        self._sync_store_caches()
         # Explicit legacy dedicated-account mode is stricter and only applicable
         # without an external registry. It cannot disable shared-account proof.
         if self.scope == 'program':
@@ -172,8 +217,7 @@ class HardLimits:
             if rev is not None:
                 self._program_scope_cache = (self.store, rev, present)
             return present
-        meta = getattr(self.store, 'cached_meta', self.store.meta)
-        return bool(meta('external_contracts',{}))
+        return bool(_read_meta(self.store)('external_contracts', {}))
 
     def liabilities(self,snapshot):
         return (debt_attribution(self.store,snapshot,self.clock()) if self.program_scope
@@ -222,6 +266,7 @@ class HardLimits:
 
     def _record_zero_usdc_liabilities(self, snapshot):
         """当白名单 USDC 域被明确观测到零负债时，按组隔离并在短写事务内单调合并锚点，绝不覆盖另一连接的并发推进。"""
+        self._sync_store_caches()
         if not self.program_scope:
             return
         try:
@@ -235,7 +280,7 @@ class HardLimits:
                 for d in snapshot.get('liabilities', ())
                 if d.get('route') == 'crossex'
             }
-            meta = getattr(self.store, 'cached_meta', self.store.meta)
+            meta = _read_meta(self.store)
             anchors = dict(meta(USDC_LIABILITY_ZERO_KEY, {}) or {})
         except Exception:
             return
@@ -283,8 +328,34 @@ class HardLimits:
                 else getattr(getattr(self.alert, '__self__', None), 'stops', None))
 
     def check_equity(self,snapshot,*,persist_unchanged=True):
+        self._sync_store_caches()
         with self.lock:
+            self._sync_store_caches()
             return self._check_equity(snapshot,persist_unchanged=persist_unchanged)
+
+    def check_equity_details(self, snapshot, *, persist_unchanged=True, _readonly_loss=False):
+        """Return equity evidence with a token only when the journal stayed unchanged."""
+        self._sync_store_caches()
+        with self.lock:
+            self._sync_store_caches()
+            before = None
+            try:
+                if method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN):
+                    before = self.store.mutation_token()
+            except Exception:
+                pass
+            breached, debts, loss = self._check_equity(
+                snapshot, persist_unchanged=persist_unchanged, return_details=True)
+            after = None
+            if (not breached and before is not None
+                    and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)):
+                try:
+                    after = self.store.mutation_token()
+                except Exception:
+                    pass
+            if after is None or after != before:
+                loss = after = None
+            return breached, copy.deepcopy(debts), loss if _readonly_loss else copy.deepcopy(loss), after
 
     def _persist_equity_halt(self, snapshot, breached, *, equities=None, baseline=None, loss=None, persist_unchanged=True):
         meta = getattr(self.store, 'cached_meta', self.store.meta)
@@ -298,21 +369,21 @@ class HardLimits:
             if self.store.meta('state') != 'HALTED':
                 self.store.set_meta('state', 'HALTING')
                 self.store.set_meta('halt_reason', 'account_equity_drop')
-            values = dict(venues=breached, current=equities, baseline=baseline)
+            values = dict(venues=breached, current=dict(equities), baseline=copy.deepcopy(baseline))
             if loss:
                 values.update(scope='program', program_total=loss['program_total'], snapshot_version=loss['snapshot_version'])
             if self.alert:
                 self.alert('account_equity_drop', details=values, event_kind='EQUITY_HALT')
             else:
                 if values != self._last_equity_halt:
+                    new_halt = copy.deepcopy(values)
                     self.store.event('EQUITY_HALT', values)
-                    new_halt = values
                 self.stops.add('account_equity_drop')
         if new_halt is not None:
             self._last_equity_halt = new_halt
 
     def _check_equity(self,snapshot,*,persist_unchanged=True,return_details=False):
-        meta = getattr(self.store, 'cached_meta', self.store.meta)
+        meta = _read_meta(self.store)
         equities=self.equities(snapshot)
         baseline=meta('account_equity_baseline')
         if baseline is None:
@@ -320,11 +391,11 @@ class HardLimits:
         snap_liabs=snapshot['liabilities']
         snap_ver=snapshot.get('snapshot_version')
         if persist_unchanged:
-            self.store.set_meta('account_equity_current',equities)
-            self.store.set_meta('liabilities',snap_liabs)
+            self.store.set_meta('account_equity_current',dict(equities))
+            self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
             self._record_zero_usdc_liabilities(snapshot)
             debts=self.liabilities(snapshot)
-            self.store.set_meta('liability_attribution',dict(debts,snapshot_version=snap_ver,at=self.clock()))
+            self.store.set_meta('liability_attribution',dict(copy.deepcopy(debts),snapshot_version=snap_ver,at=self.clock()))
         else:
             self._record_zero_usdc_liabilities(snapshot)
             cur_eq=meta('account_equity_current',_MISSING)
@@ -337,9 +408,9 @@ class HardLimits:
                 if eq_changed or liab_changed:
                     with _commit_on_error(self.store):
                         if eq_changed:
-                            self.store.set_meta('account_equity_current',equities)
+                            self.store.set_meta('account_equity_current',dict(equities))
                         if liab_changed:
-                            self.store.set_meta('liabilities',snap_liabs)
+                            self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
                 raise
             cur_attr=meta('liability_attribution',_MISSING)
             expected_attr=dict(debts,snapshot_version=snap_ver)
@@ -352,11 +423,11 @@ class HardLimits:
                 tx=self.store.transaction() if hasattr(self.store,'transaction') else nullcontext()
                 with tx:
                     if eq_changed:
-                        self.store.set_meta('account_equity_current',equities)
+                        self.store.set_meta('account_equity_current',dict(equities))
                     if liab_changed:
-                        self.store.set_meta('liabilities',snap_liabs)
+                        self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
                     if not attr_same:
-                        self.store.set_meta('liability_attribution',dict(expected_attr,at=self.clock()))
+                        self.store.set_meta('liability_attribution',dict(copy.deepcopy(expected_attr),at=self.clock()))
         try:
             previous,crossed=_external_liability_prior(self.store)
             if debts['external']:
@@ -384,7 +455,7 @@ class HardLimits:
                     # A failed noise-reduction calculation means warn again, never
                     # skip the blocking, equity or subsequent margin protections.
                     previous,status,allowance_only=False,None,False
-                emit(self.store,self.clock,'external_liability',{'assets':debts['external']},
+                emit(self.store,self.clock,'external_liability',{'assets':copy.deepcopy(debts['external'])},
                      event_kind='EXTERNAL_LIABILITY',status=status,new_incident=not previous,
                      active_key='external_liability_active',
                      repeat_after=None if allowance_only else 3600,status_key='external_liability_status',
@@ -407,17 +478,21 @@ class HardLimits:
             tx=_commit_on_error(self.store,self._stops_owner()) if not persist_unchanged else nullcontext()
             with tx:
                 if self.alert:
-                    self.alert('account_liability',details={'assets':debts['blocking']},event_kind='ACCOUNT_LIABILITY')
+                    self.alert('account_liability',details={'assets':copy.deepcopy(debts['blocking'])},event_kind='ACCOUNT_LIABILITY')
                 else:
                     if 'account_liability' not in self.stops.reasons:
-                        self.store.event('ACCOUNT_LIABILITY',{'assets':snapshot['liabilities']})
+                        self.store.event('ACCOUNT_LIABILITY',{'assets':copy.deepcopy(snap_liabs)})
                     self.stops.add('account_liability')
         with risk_decimal_context(rounding=ROUND_CEILING):
             threshold=min(self.drop,MAX_EQUITY_DROP_USD,dec(risk_settings(self.store)['max_equity_drop_usd']))
             loss=None
             if self.program_scope:
                 try:
-                    loss=require_program_proof(self.store,snapshot,self.clock())
+                    if (require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+                            and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'):
+                        loss=require_program_proof(self.store,snapshot,self.clock(),readonly=True)
+                    else:
+                        loss=require_program_proof(self.store,snapshot,self.clock())
                 except (KeyError,TypeError,ValueError,ArithmeticError):
                     # Unknown is not zero. Opening checks require the proof; this
                     # observation may still enforce liability and margin protection.
@@ -434,11 +509,20 @@ class HardLimits:
 
     def exposure(self,snapshot,intent=None):
         # 父单预留与订单覆盖必须属于同一账本时点。
+        self._sync_store_caches()
         with self.lock:
+            self._sync_store_caches()
             return self._exposure(snapshot, intent)
+
+    def exposure_readonly(self, snapshot, *, _proof=None):
+        self._sync_store_caches()
+        with self.lock:
+            self._sync_store_caches()
+            return self._exposure(snapshot, None, _proof=_proof)
 
     def _ensure_table_states_clean(self, table, excluded_states):
         """按 table_revision 版本缓存 + 精准 SQL 筛选阻断被排除状态行藏匿重复 state 键，同时避免历史 SHADOW 冲刷 512 LRU。"""
+        self._sync_store_caches()
         db = getattr(self.store, 'db', None)
         if db is None:
             return
@@ -474,7 +558,8 @@ class HardLimits:
             else:
                 self._pairs_clean_ver = cur_ver
 
-    def _exposure(self,snapshot,intent,*,used_fx_coins=None,price_overrides=None):
+    def _exposure(self,snapshot,intent,*,used_fx_coins=None,price_overrides=None,_proof=None):
+        self._sync_store_caches()
         # 整条敞口链路（父单预留 + 订单折叠 + intent 覆盖 + program_notionals 归属估值）均置于同一只读 SQLite MVCC 快照
         # 与高安全精度上下文内，既彻底消除跨连接撕裂读与低 prec 向下舍入，又在无 hook 时保持 O(1) 缓存命中。
         unhooked_iter_orders = method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
@@ -484,13 +569,92 @@ class HardLimits:
         use_exposure_rows = hasattr(self.store, 'exposure_rows') and unhooked_iter_orders
         snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
         with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
+            now = _MISSING
+            now_d = None
+            _immutable_snapshot = False
+            def _check_proof_ttl(sample):
+                cap_at = snapshot.get('captured_at')
+                try:
+                    if cap_at is None or isinstance(cap_at, bool):
+                        raise ValueError('account_snapshot_stale')
+                    sample_d = dec(sample)
+                    if not 0 <= sample_d - dec(cap_at) <= 10:
+                        raise ValueError('account_snapshot_stale')
+                    return sample_d
+                except (TypeError, ValueError, ArithmeticError):
+                    raise ValueError('account_snapshot_stale') from None
+            if type(_proof) is _PublishedSnapshotProof:
+                if not _proof.valid(snapshot, store=self.store):
+                    raise ValueError('account_snapshot_superseded')
+                meta = _read_meta(self.store)
+                if meta('account_snapshot_error'):
+                    raise ValueError('account_snapshot_superseded')
+                persisted_sv = meta('account_snapshot_version')
+                snap_sv = snapshot.get('snapshot_version')
+                if type(persisted_sv) is not int or type(snap_sv) is not int or persisted_sv != snap_sv:
+                    raise ValueError('account_snapshot_superseded')
+                _immutable_snapshot = True
+            db = getattr(self.store, 'db', None)
+            dec_ctx = decimal_context_key()
+            full_key = None
+            if (_immutable_snapshot is True and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                    and intent is None and price_overrides is None and used_fx_coins is None
+                    and self._active_fx_coins is None and type(snapshot.get('snapshot_version')) is int
+                    and db is not None and (not db.in_transaction or (
+                        hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()))
+                    and unhooked_iter_orders and unhooked_exp_rows and unhooked_iter_pairs
+                    and method_unhooked(self.store, '_pages', _ORIG_STORE_PAGES)
+                    and method_unhooked(self.store, 'pairs', _ORIG_STORE_PAIRS)
+                    and method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+                    and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                    and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                    and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META)
+                    and method_unhooked(self.store, 'order', _ORIG_STORE_ORDER)
+                    and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
+                    and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                    and position_values_module.usd_value is _ORIG_USD_VALUE
+                    and position_values_module.notional_values is _ORIG_NOTIONAL_VALUES
+                    and position_values_module.quote_band is _ORIG_QUOTE_BAND
+                    and external_fx_module.checked_quote is _ORIG_CHECKED_QUOTE
+                    and program_risk_module.program_notionals is _ORIG_PROGRAM_NOTIONALS
+                    and ExternalRegistry._records_bundle is _ORIG_EXT_RECORDS_BUNDLE
+                    and ProgramOwnership._records_bundle is _ORIG_EXT_RECORDS_BUNDLE
+                    and notional_values is _ORIG_NOTIONAL_VALUES and usd_value is _ORIG_USD_VALUE
+                    and program_notionals is _ORIG_PROGRAM_NOTIONALS
+                    and ownership_module.journal_positions is _ORIG_JOURNAL_POSITIONS
+                    and ProgramOwnership.split is _ORIG_PROGRAM_OWNERSHIP_SPLIT
+                    and ProgramOwnership.records is _ORIG_EXT_RECORDS
+                    and ExternalRegistry.records is _ORIG_EXT_RECORDS):
+                try:
+                    versions = db.execute("""
+                        SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0),
+                               coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0),
+                               coalesce((SELECT rev FROM meta_revision WHERE key='external_contracts'), 0),
+                               coalesce((SELECT rev FROM meta_revision WHERE key='program_crash_claims'), 0),
+                               coalesce((SELECT rev FROM meta_revision WHERE key='account_snapshot_version'), 0),
+                               data_version FROM pragma_data_version
+                    """).fetchone()
+                except Exception:
+                    full_key = None
+                else:
+                    full_key = (self.store, snapshot['snapshot_version'], *versions,
+                                db.total_changes, bool(self.program_scope), dec_ctx)
+                cached = self._exposure_full_cache
+                if full_key is not None and cached is not None and cached[0] == full_key and cached[1] is snapshot:
+                    now = self.clock()
+                    now_d = _check_proof_ttl(now)
+                    if (cached[2] <= now_d
+                            and all(at <= received <= now_d and 0 <= now_d - at <= MAX_AGE
+                                    for at, received in cached[3])):
+                        return cached[4]
+            if _immutable_snapshot and full_key is None:
+                # Hooks on the slow path may retain or mutate their arguments.
+                snapshot = copy.deepcopy(snapshot)
             if unhooked_iter_orders:
                 self._ensure_table_states_clean('orders', ('SHADOW', 'UNSENT'))
             if unhooked_iter_pairs:
                 self._ensure_table_states_clean('pairs', ('CLOSED', 'SHADOW', 'SKIPPED'))
             zero = dec(0)
-            dec_ctx = decimal_context_key()
-            db = getattr(self.store, 'db', None)
             if db is not None and unhooked_iter_pairs:
                 pairs_ver = db.execute(
                     "SELECT coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0)"
@@ -626,8 +790,13 @@ class HardLimits:
                     rem = max(zero, planned - filled) * limit
                     if rem:
                         pending_items.append((ocid, key, rem))
-            now = self.clock()
+            if now is _MISSING:
+                now = self.clock()
+                if _immutable_snapshot:
+                    now_d = _check_proof_ttl(now)
             fx_sink = used_fx_coins if used_fx_coins is not None else self._active_fx_coins
+            if full_key is not None:
+                fx_sink = set()
             def converted(key, amount):
                 coin = key_currency(key)
                 if fx_sink is not None and coin not in NATIVE_USD:
@@ -657,13 +826,25 @@ class HardLimits:
                 raise ValueError('negative_notional')
             for key, (qty, price) in positions.items():
                 notionals[key] = max(notionals.get(key, dec(0)), converted(key, max(qty, dec(0)) * price))
-            return sum(notionals.values(), dec(0)) + pending
+            result = sum(notionals.values(), dec(0)) + pending
+            if full_key is not None:
+                try:
+                    now_d = dec(now)
+                    fx = snapshot.get('external_fx', {})
+                    source_times = tuple((dec(row['at']), dec(row['received_at']))
+                                         for coin in fx_sink for row in fx[coin])
+                except (KeyError, TypeError, ValueError, ArithmeticError):
+                    return result
+                self._exposure_full_cache = (full_key, snapshot, now_d, source_times, result)
+            return result
 
     def check_order(self,intent,*,books=None):
+        self._sync_store_caches()
         # Closing intents do not require risk-read availability or notional room.
         if intent['reduce_only']:
             return
         with self.lock:
+            self._sync_store_caches()
             snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
             reserved = intent.get('role') == 'hedge_open' and intent.get('reserved_hedge_authorized') is True
             pair=self.store.get_pair(intent['pair_id']) or {}
@@ -995,7 +1176,9 @@ class HardLimits:
 
     def recheck_open_ttl(self, cid, now_after):
         """在退出 SQLite 快照后，按最终时钟 now_after 纯内存复核账户快照 10s TTL、证明及已用 FX 新鲜度。"""
+        self._sync_store_caches()
         with self.lock:
+            self._sync_store_caches()
             rec = self._open_certs.get(cid)
             if rec is None:
                 if not method_unhooked(self, 'check_order', _ORIG_CHECK_ORDER):
@@ -1186,7 +1369,12 @@ class HardLimits:
                 return (permit, path, proof, eff_min_next), certified_snap, frozenset(rel_fx_coins)
 
 
-_ORIG_CHECK_EQUITY = HardLimits.check_equity
-_ORIG_LIABILITIES = HardLimits.liabilities
-_ORIG_EXPOSURE = HardLimits.exposure
+_ORIG_HARD_LIMITS_CHECK_EQUITY = _ORIG_CHECK_EQUITY = HardLimits.check_equity
+_ORIG_HARD_LIMITS_EQUITIES = HardLimits.equities
+_ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS = HardLimits.check_equity_details
+_ORIG_HARD_LIMITS__CHECK_EQUITY = HardLimits._check_equity
+_ORIG_HARD_LIMITS_EXPOSURE_READONLY = HardLimits.exposure_readonly
+_ORIG_HARD_LIMITS__EXPOSURE = HardLimits._exposure
+_ORIG_HARD_LIMITS_LIABILITIES = _ORIG_LIABILITIES = HardLimits.liabilities
+_ORIG_HARD_LIMITS_EXPOSURE = _ORIG_EXPOSURE = HardLimits.exposure
 _ORIG_CHECK_ORDER = HardLimits.check_order

@@ -1,12 +1,15 @@
 """Program-only risk evidence and exact native-coin external debt attribution."""
 from collections import defaultdict
 from contextlib import nullcontext
+import copy
 import math
+import os
 from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec, day
 from ._parse import MISSING, method_unhooked
 from .external import digest, route_symbol
 from .inventory import replay_pair_cashflows
+from . import external_fx as external_fx_module
 from .external_fx import require_fresh_fx
 from .position_values import key_currency, usd_value
 from .storage import _ORIG_STORE_ITER_ORDERS
@@ -121,11 +124,16 @@ def journal_pnl(store, now, *, fx=None):
     return daily,total
 
 
-def require_program_proof(store,snapshot,now):
+def require_program_proof(store, snapshot, now, *, readonly=False):
     # 在同一只读 SQLite 快照内读取证明、错误标记、各项 revision 与订单指纹，杜绝跨连接撕裂读。
     snap_ctx = store.read_snapshot() if hasattr(store, 'read_snapshot') else nullcontext()
     with snap_ctx:
-        meta = getattr(store, 'cached_meta', store.meta)
+        use_readonly_meta = (os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                             and hasattr(store, 'meta_readonly')
+                             and require_fresh_fx is _ORIG_REQUIRE_FRESH_FX
+                             and external_fx_module.quote_band is _ORIG_QUOTE_BAND
+                             and external_fx_module.checked_quote is _ORIG_CHECKED_QUOTE)
+        meta = store.meta_readonly if use_readonly_meta else getattr(store, 'cached_meta', store.meta)
         value=meta('external_income',_MISSING)
         if not isinstance(value, dict):
             raise ValueError('external_income_unverifiable')
@@ -162,7 +170,16 @@ def require_program_proof(store,snapshot,now):
         require_fresh_fx(value.get('external_fx',{}),now)
         # Decimal rejects missing, NaN and infinities. Never default a loss to zero.
         dec(value['program_daily']); dec(value['program_total'])
+        if use_readonly_meta and readonly is not True:
+            return copy.deepcopy(value)
         return value
+
+
+_ORIG_REQUIRE_PROGRAM_PROOF = require_program_proof
+_ORIG_REQUIRE_FRESH_FX = require_fresh_fx
+_ORIG_QUOTE_BAND = external_fx_module.quote_band
+_ORIG_CHECKED_QUOTE = external_fx_module.checked_quote
+_ORIG_JOURNAL_FINGERPRINT = journal_fingerprint
 
 
 def program_notionals(store,snapshot,now):

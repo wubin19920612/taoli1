@@ -343,8 +343,10 @@ def _snapshot_items(rows, limit, ex, dict_keys):
         elif ex == "okx" and type(row) is list and len(row) == 4 and all(type(v) is str for v in row):
             items.append(tuple(row))
         elif (ex == "hyperliquid" and type(row) is dict and row.keys() == {"px", "sz", "n"}
-              and all(type(v) is str for v in row.values())):
-            items.append((dict_keys, row["px"], row["sz"], row["n"]))
+              and type(row["px"]) is str and type(row["sz"]) is str
+              and (type(row["n"]) is str or (type(row["n"]) is int
+                   and os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0"))):
+            items.append((dict_keys, row["px"], row["sz"], (type(row["n"]), row["n"])))
         elif (type(row) is dict and ex in ("gate", "hyperliquid", "lighter") and len(row) == 2
               and dict_keys[0] in row and dict_keys[1] in row):
             p, q = row[dict_keys[0]], row[dict_keys[1]]

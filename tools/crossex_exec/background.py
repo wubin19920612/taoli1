@@ -1,9 +1,13 @@
 """Bounded daemon refreshers; opening workers only consume an immutable cache."""
 import copy
 import logging
+import os
 import re
 import threading
 import time
+import weakref
+
+from ._parse import FrozenDict, freeze_json_strict
 
 
 def exception_location(error):
@@ -47,12 +51,38 @@ def account_failure_details(error):
     return dict(exception_details(error),reason=reason)
 
 
+class _PublishedSnapshotProof:
+    __slots__ = ('_cache', '_snapshot', '_token', '_has_store', '_store')
+
+    def __init__(self, cache, snapshot):
+        self._cache = weakref.ref(cache)
+        self._snapshot = snapshot
+        self._token = cache._publish_token
+        owner = cache._published_owner[0]
+        self._has_store = owner is not None
+        self._store = weakref.ref(owner) if self._has_store else None
+
+    def valid(self, snapshot, *, store=None):
+        if (self._token is None or self._snapshot is not snapshot
+                or (store is not None and (not self._has_store or self._store() is not store))):
+            return False
+        cache = self._cache()
+        return (isinstance(cache, SnapshotCache)
+                and cache._publish_token is self._token
+                and SnapshotCache.is_published(cache, snapshot)
+                and (store is None or (cache.store is store
+                                       and cache._published_owner == (store, getattr(store, 'db', None)))))
+
+
 class SnapshotCache:
     def __init__(self, clock=time.time, store=None):
         self.clock=clock
         self.store=store
         self.lock=store.lock if store else threading.RLock()
         self.value=None
+        self._published_value=None
+        self._published_owner = None
+        self._publish_token = None
         self.at=None
         self.version=0
 
@@ -60,6 +90,7 @@ class SnapshotCache:
         with self.lock:
             candidate=copy.deepcopy(value)
             at=self.clock() if at is None else at
+            nested_tx = bool(self.store and getattr(getattr(self.store, 'db', None), 'in_transaction', False))
             if self.store:
                 from .external import plain
                 # Publication, version allocation and revocation share the same
@@ -80,25 +111,65 @@ class SnapshotCache:
                 version=self.version+1
                 candidate.update(captured_at=at,snapshot_version=version)
             # Never make a failed durable publication visible to senders.
-            self.value,self.at,self.version=candidate,at,version
+            fast = os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+            frozen = freeze_json_strict(candidate) if fast and not nested_tx else None
+            self.value = candidate if frozen is None else frozen
+            self._published_value = frozen
+            self._published_owner = (self.store, getattr(self.store, 'db', None)) if frozen is not None else None
+            self._publish_token = object() if frozen is not None else None
+            self.at, self.version = at, version
 
     def invalidate(self):
         with self.lock:
             self.value=None
+            self._published_value=None
+            self._published_owner = None
+            self._publish_token = None
             if self.store:
                 with self.store.transaction():
                     self.store.set_meta('account_snapshot_error',dict(at=self.clock(),reason='account_snapshot_unavailable'))
                     self.store.set_meta('external_income',dict(verified=False,reason='account_snapshot_unavailable',at=self.clock()))
 
+    def _validate_locked(self, *, readonly=False):
+        if self.value is None or not 0 <= self.clock() - self.at <= 10:
+            raise ValueError('account_snapshot_stale')
+        if self.store:
+            meta = getattr(self.store, 'cached_meta', self.store.meta)
+            if readonly:
+                meta = getattr(self.store, 'meta_readonly', meta)
+            if self.version != meta('account_snapshot_version'):
+                raise ValueError('account_snapshot_superseded')
+
     def read(self):
         with self.lock:
-            if self.value is None or not 0<=self.clock()-self.at<=10:
-                raise ValueError('account_snapshot_stale')
-            if self.store:
-                meta = getattr(self.store, 'cached_meta', self.store.meta)
-                if self.version != meta('account_snapshot_version'):
-                    raise ValueError('account_snapshot_superseded')
+            self._validate_locked()
             return dict(copy.deepcopy(self.value),captured_at=self.at)
+
+    def read_readonly(self):
+        """Borrow the published snapshot for internal read-only use."""
+        if os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') == '0':
+            return self.read()
+        with self.lock:
+            self._validate_locked(readonly=True)
+            if self.is_published(self.value):
+                return self.value
+            return dict(copy.deepcopy(self.value), captured_at=self.at)
+
+    def read_readonly_proof(self):
+        with self.lock:
+            snap = self.read_readonly()
+            return snap, _PublishedSnapshotProof(self, snap) if self.is_published(snap) else None
+
+    def is_published(self, snapshot):
+        with self.lock:
+            return (isinstance(snapshot, FrozenDict) and snapshot is self.value is self._published_value
+                    and snapshot.get('captured_at') == self.at and self._publish_token is not None
+                    and self._published_owner == (self.store, getattr(self.store, 'db', None)))
+
+
+_ORIG_SNAPSHOT_CACHE_READ = SnapshotCache.read
+_ORIG_SNAPSHOT_CACHE_READ_READONLY = SnapshotCache.read_readonly
+_ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF = SnapshotCache.read_readonly_proof
 
 
 class PeriodicWorker:
