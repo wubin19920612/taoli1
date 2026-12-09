@@ -12,7 +12,7 @@ from copy import deepcopy
 from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
-from weakref import WeakValueDictionary
+from weakref import WeakSet, WeakValueDictionary
 from contextlib import contextmanager
 from .security import REDACTOR
 from ._parse import freeze_json_strict, method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
@@ -35,6 +35,7 @@ from .policy import Instrument
 
 
 _PATH_LOCKS = WeakValueDictionary()
+_PATH_FLOOR_STATES = WeakValueDictionary()
 _MEASURED_PATH_LOCKS = WeakValueDictionary()
 _PATH_LOCK_GUARD = threading.Lock()
 _RAW_META_CACHE = object()
@@ -198,6 +199,14 @@ def _sync_pair_extra_trigger_refs(conn, *, limit=None, after_pair_id='', max_ref
     return synced, has_unparseable, has_more, last_id
 
 
+class _PathFloorState:
+    def __init__(self):
+        self.stores = WeakSet()
+        self.pending = {}
+        self.listeners = 0
+        self.epoch = 0
+
+
 class _MeasuredRLock:
     """Measure completed outer acquisitions, including Condition.wait release/restore."""
 
@@ -288,19 +297,27 @@ def _timing_summary(values):
 
 
 def path_lock(path):
+    return _path_resources(path)[0]
+
+
+def _path_resources(path):
     with _PATH_LOCK_GUARD:
         key = str(Path(path).resolve()).casefold() if str(path) != ':memory:' else object()
+        state = _PATH_FLOOR_STATES.get(key)
+        if state is None:
+            state = _PathFloorState()
+            _PATH_FLOOR_STATES[key] = state
         lock = _PATH_LOCKS.get(key)
         if lock is None:
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
         if os.environ.get('CROSSEX_OPTW_LOCK_METRICS', '1') == '0':
-            return lock
+            return lock, state
         measured = _MEASURED_PATH_LOCKS.get(key)
         if measured is None:
             measured = _MeasuredRLock(lock)
             _MEASURED_PATH_LOCKS[key] = measured
-        return measured
+        return measured, state
 
 
 def encode(value):
@@ -551,8 +568,10 @@ class Store(PublicStore):
 
     def __init__(self, path):
         self._write_budget = threading.local()
+        self._floor_callbacks = []
+        self._state_revision_ready = False
         self._baseline_path = None if str(path) == ':memory:' else Path(path).resolve()
-        self.lock = path_lock(path)
+        self.lock, self._floor_state = _path_resources(path)
         self._ro_cache = {}
         self._ro_frozen_cache = {}
         self._no_future_after = {}
@@ -561,7 +580,6 @@ class Store(PublicStore):
         self._review_cache_tid = None
         self._review_reads = {}
         self._review_reads_epoch = None
-        self._last_data_version = None
         self._local_write_seq = 0
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
@@ -722,6 +740,69 @@ class Store(PublicStore):
                         "INSERT OR IGNORE INTO schema_migrations(name) VALUES ('pair_extra_refs_v1')"
                     )
             self.initialize_public()
+            self._last_data_version = self.db.execute("PRAGMA data_version").fetchone()[0]
+            self._floor_state.stores.add(self)
+            if os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0':
+                self._ensure_state_revision()
+
+    def _ensure_state_revision(self):
+        if not self._state_revision_ready:
+            self.initialize_state_revision()
+            self._state_revision_ready = True
+
+    def register_floor_invalidator(self, callback, mark_stale=None):
+        with self.lock:
+            self._floor_callbacks.append((callback, mark_stale))
+            self._floor_state.listeners += 1
+
+    def _record_floor_changes_locked(self, keys):
+        if not self._floor_state.listeners:
+            return
+        if self.db.in_transaction:
+            if self._in_store_txn:
+                self._txn_floor_keys.update(keys)
+        else:
+            self._queue_floor_changes_locked(keys)
+
+    def _queue_floor_changes_locked(self, keys):
+        if not keys:
+            return
+        self._floor_state.epoch += 1
+        affected = None if None in keys else frozenset(keys)
+        for store in self._floor_state.stores:
+            for callback, mark_stale in store._floor_callbacks:
+                if mark_stale:
+                    mark_stale(affected)
+                self._floor_state.pending.setdefault(callback, set()).update(keys)
+
+    def _drain_floor_changes(self, blocking=True):
+        state = self._floor_state
+        if not state.pending or self._in_store_txn:
+            return
+        lock = self._lock
+        is_owned = getattr(lock, '_is_owned', None)
+        if is_owned is not None and is_owned():
+            return
+        acquire = getattr(lock, 'acquire', None)
+        if acquire is None:
+            with lock:
+                pending, state.pending = state.pending, {}
+        else:
+            if not acquire(blocking):
+                return
+            try:
+                pending, state.pending = state.pending, {}
+            finally:
+                lock.release()
+        for callback, keys in pending.items():
+            callback(None if None in keys else keys)
+
+    @contextmanager
+    def _floor_delivery(self):
+        try:
+            yield
+        finally:
+            self._drain_floor_changes()
 
     def __enter__(self):
         return self
@@ -743,6 +824,9 @@ class Store(PublicStore):
             self._invalidate_review_on_write_locked()
             self._inst_cd_cache = None
             self._inst_cd_active_cache = None
+            self._floor_state.stores.discard(self)
+            self._floor_state.listeners -= len(self._floor_callbacks)
+            self._floor_callbacks.clear()
             self.db.close()
             self.closed = True
 
@@ -757,6 +841,42 @@ class Store(PublicStore):
             if self.closed or self.db.in_transaction:
                 return None
             return self.db, self.db.execute('PRAGMA data_version').fetchone()[0], self.db.total_changes
+
+    def indep_reject_key_token(self, baseline_key):
+        with self.lock:
+            if baseline_key is None or self.closed or self.db.in_transaction:
+                return None
+            if not self._state_revision_ready:
+                if os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') == '0':
+                    return None
+                trigger = self.db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='baseline_state_rev_upd'"
+                ).fetchone()
+                if trigger and 'OLD.key != NEW.key' in trigger[0]:
+                    self._state_revision_ready = True
+                elif self.db.execute('PRAGMA query_only').fetchone()[0]:
+                    return None
+                else:
+                    try:
+                        self._ensure_state_revision()
+                    except sqlite3.OperationalError as error:
+                        if 'readonly' in str(error).lower():
+                            return None
+                        raise
+            row = self.db.execute("""
+                SELECT coalesce(b.inserted, 0), coalesce(b.edited, 0), b.edited_at,
+                       coalesce(s.rev, 0),
+                       (SELECT value FROM meta WHERE key='baseline_samples_pruned_before'),
+                       coalesce((SELECT rev FROM meta_revision WHERE key='runtime_config'), 0),
+                       coalesce((SELECT rev FROM meta_revision WHERE key='stop_locks'), 0),
+                       coalesce((SELECT rev FROM meta_revision WHERE key='pair_cooldowns'), 0),
+                       (SELECT value FROM meta WHERE key='state'),
+                       (SELECT value FROM meta WHERE key='stop_reason')
+                FROM (SELECT ? AS key) AS k
+                LEFT JOIN baseline_revision AS b ON b.pair_key=k.key
+                LEFT JOIN baseline_state_revision AS s ON s.key=k.key
+            """, (baseline_key,)).fetchone()
+            return (self.db, *row)
 
     def _in_clean_read_snapshot(self):
         return (
@@ -775,6 +895,8 @@ class Store(PublicStore):
     def _review_epoch_locked(self):
         dv = self.db.execute('PRAGMA data_version').fetchone()[0]
         if dv != self._last_data_version:
+            if self._floor_state.listeners:
+                self._queue_floor_changes_locked({None})
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
             self._no_future_after.clear()
@@ -786,7 +908,7 @@ class Store(PublicStore):
     def review_read_cache(self):
         """Reuse verified reads across screening passes until the database changes."""
         tid = threading.get_ident()
-        with self.lock:
+        with self._floor_delivery(), self.lock:
             entered = (os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
                        and not self.closed and not self.db.in_transaction
                        and self._review_cache_tid in (None, tid))
@@ -802,7 +924,7 @@ class Store(PublicStore):
             yield
         finally:
             if entered:
-                with self.lock:
+                with self._floor_delivery(), self.lock:
                     self._review_cache_depth -= 1
                     if not self._review_cache_depth:
                         epoch = self._review_cache_epoch
@@ -991,7 +1113,7 @@ class Store(PublicStore):
     @contextmanager
     def transaction(self):
         lock = self.lock
-        with self._nonblocking_transaction_lock() if isinstance(lock, _DeadlineLock) else lock:
+        with self._floor_delivery(), (self._nonblocking_transaction_lock() if isinstance(lock, _DeadlineLock) else lock):
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
             # Nested journal writes participate in the outer atomic batch. The
@@ -1006,6 +1128,7 @@ class Store(PublicStore):
             self._txn_rollback_hooks = []
             self._txn_commit_hooks = []
             self._txn_post_exit_events = []
+            self._txn_floor_keys = set()
             self.db.execute('BEGIN IMMEDIATE')
             self._in_store_txn = True
             committed = False
@@ -1039,7 +1162,9 @@ class Store(PublicStore):
                 self._txn_commit_hooks = []
                 post_events = list(self._txn_post_exit_events)
                 self._txn_post_exit_events = []
+                floor_keys, self._txn_floor_keys = self._txn_floor_keys, set()
                 if committed:
+                    self._queue_floor_changes_locked(floor_keys)
                     for hook in commit_hooks:
                         try:
                             hook()
@@ -1242,30 +1367,37 @@ class Store(PublicStore):
 
     def set_meta(self, key, value):
         if key in PUBLIC_KEYS:
-            with self.lock:
+            with self._floor_delivery(), self.lock:
                 if self._read_snapshot_depth > 0:
                     raise RuntimeError('write_inside_read_snapshot')
                 if self.db.in_transaction:
                     return self.write_public(key,value)
                 with self.transaction():
                     return self.write_public(key,value)
-        with self.lock:
+        with self._floor_delivery(), self.lock:
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
             if self.db.in_transaction:
                 self._txn_meta_dirty.add(key)
             self._invalidate_review_on_write_locked()
             self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+            if key in ('runtime_config', 'baseline_samples_pruned_before'):
+                self._record_floor_changes_locked({None})
             for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
                 del self._ro_cache[cache_key]
 
     def write_public(self, key, value):
-        with self.lock:
+        with self._floor_delivery(), self.lock:
             self._invalidate_review_on_write_locked()
-            return super().write_public(key, value)
+            if key == 'baseline_status':
+                with self.transaction():
+                    super().write_public(key, value)
+                    self._record_floor_changes_locked({None})
+            else:
+                super().write_public(key, value)
 
     def replace_public_rows(self, table, columns, key_count, rows):
-        with self.lock:
+        with self._floor_delivery(), self.lock:
             self._invalidate_review_on_write_locked()
             return super().replace_public_rows(table, columns, key_count, rows)
 
@@ -1273,7 +1405,7 @@ class Store(PublicStore):
         try:
             super().save_baseline_state(state)
         finally:
-            with self.lock:
+            with self._floor_delivery(), self.lock:
                 self._invalidate_review_on_write_locked()
 
     def save_baseline_states(self, states, *, _encoded=False):
@@ -1283,7 +1415,7 @@ class Store(PublicStore):
             else:
                 super().save_baseline_states(states)
         finally:
-            with self.lock:
+            with self._floor_delivery(), self.lock:
                 self._invalidate_review_on_write_locked()
 
     def assert_startable(self):
@@ -1729,11 +1861,13 @@ class Store(PublicStore):
             batch = list(islice(rows, batch_size))
             if not batch:
                 break
-            with active_transaction(self, active) as accepted:
+            with self._floor_delivery(), active_transaction(self, active) as accepted:
                 if not accepted:
                     return False
                 self._txn_baseline_dirty = True
-                self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
+                changed = self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
+                if changed.rowcount:
+                    self._record_floor_changes_locked({row[0] for row in batch})
         if not prune:
             return True
         return self.prune_expired_baseline_samples(now, active, max_rows=None, batch_size=128) is not None
@@ -1749,13 +1883,15 @@ class Store(PublicStore):
         total = 0
         while max_rows is None or total < max_rows:
             limit = batch_size if max_rows is None else min(batch_size, max_rows - total)
-            with active_transaction(self, active) as accepted:
+            with self._floor_delivery(), active_transaction(self, active) as accepted:
                 if not accepted:
                     return None
                 self._txn_baseline_dirty = True
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
                     '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
                     (cutoff, limit)).rowcount
+                if removed:
+                    self._record_floor_changes_locked({None})
                 if removed and not total:
                     prev = self.meta('baseline_samples_pruned_before', None)
                     prev_ok = type(prev) in (int, float) and math.isfinite(prev)

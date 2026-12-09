@@ -30,7 +30,8 @@ from .baseline import (
     normalize_stored_instrument_cooldowns,
     supported_base,
 )
-from .engine import Engine, _shutdown_pool, _supported_options
+from .universe import Universe
+from .engine import Engine, _p4b_enabled, _shutdown_pool, _supported_options
 from .background import exception_details
 from .limits import DEFAULT_VAR, DEFAULT_ENV
 from .reporting import report
@@ -49,6 +50,10 @@ from .ws_residency import MAX_SLOTS, ResidencyPlanner, _leg_passes_volume, colle
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
 _UNSET = object()
+_ORIG_STORE_META_READONLY = Store.meta_readonly
+_ORIG_STORE_BASELINE_STATES = Store.baseline_states
+_ORIG_ELIGIBILITY = Universe.eligibility_details
+_ORIG_PLAN = ResidencyPlanner.plan
 _MONOTONIC = time.monotonic
 
 
@@ -861,6 +866,10 @@ class Phase3Coordinator:
         try:
             config = settings.read()
             vals = config.get('values')
+            version = config.get('version')
+            if self.ws is not None and version != getattr(self, '_floor_config_version', None):
+                self._refresh_floors()
+            self._floor_config_version = version
             if config.get('fallback') is True:
                 self._projection_read_failed = True
             if isinstance(vals, dict):
@@ -907,11 +916,21 @@ class Phase3Coordinator:
         except Exception:
             return {}
 
+    def _refresh_floors(self):
+        if isinstance(self.engine, Engine) and self.ws is not None:
+            self.engine.sync_bus_floors()
+
     def _select(self):
         engine = self.engine
         catalog = engine.market.mapping
-        raw_mappings = self.store.meta('symbol_mappings', {}) or {}
-        decisions = self.store.meta('universe_decisions', {}) or {}
+        fast = _p4b_enabled() and isinstance(self.store, Store)
+        readonly = (fast and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                    and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY))
+        meta = self.store.meta_readonly if readonly else self.store.meta
+        raw_mappings = meta('symbol_mappings', {}) or {}
+        decisions = meta('universe_decisions', {}) or {}
+        if readonly and not method_unhooked(engine.universe, 'eligibility_details', _ORIG_ELIGIBILITY):
+            decisions = copy.deepcopy(decisions)
         bases_key = tuple(engine.bases or ())
         vals = getattr(self, '_round_plan_vals', None)
         if vals is None:
@@ -1053,6 +1072,8 @@ class Phase3Coordinator:
         baseline_states = None
         unknown_baseline_ineligible = False
         bs_lookup = getattr(self.store, 'baseline_states', None)
+        if fast and method_unhooked(self.store, 'baseline_states', _ORIG_STORE_BASELINE_STATES):
+            bs_lookup = getattr(self.store, 'baseline_states_for_planner', bs_lookup)
         if bs_lookup is not None:
             unknown_baseline_ineligible = True
             pinned_set = frozenset(pinned)
@@ -1121,7 +1142,9 @@ class Phase3Coordinator:
         cooldown_read_failed = False
         if hasattr(self.store, 'meta'):
             try:
-                raw_cooldowns = self.store.meta('pair_cooldowns', {})
+                raw_cooldowns = meta('pair_cooldowns', {})
+                if readonly and not method_unhooked(self.planner, 'plan', _ORIG_PLAN):
+                    raw_cooldowns = copy.deepcopy(raw_cooldowns)
                 if isinstance(raw_cooldowns, dict):
                     cooldowns = raw_cooldowns
                     self._last_cooldowns = dict(raw_cooldowns)
@@ -1309,6 +1332,7 @@ class Phase3Coordinator:
                     self.engine.ws_markets = self.markets = active_markets
                     self.classes = {k: v for k, v in self._last_target_classes.items() if k in active_markets}
                     self._synced_ws_topology_ver = synced_ver
+                    self._refresh_floors()
                     if diagnose:
                         self._last_refresh_detail[1] = (perf_counter() - reconcile_started) * 1000
                 if mode >= 2 and self._resting_register_retry:
@@ -1407,7 +1431,7 @@ class Phase3Coordinator:
             if diagnose:
                 self._last_refresh_detail[1] = (perf_counter() - reconcile_started) * 1000
             with getattr(self.engine, '_ws_retry_lock', nullcontext()):
-                for attr in ('_ws_recent', '_ws_indep_reject'):
+                for attr in ('_ws_recent', '_ws_indep_reject', '_ws_post_gate_funding_reject'):
                     entries = getattr(self.engine, attr, {})
                     for k in list(entries):
                         if isinstance(k, tuple) and any(leg not in active_markets for leg in k[:2]):
@@ -1418,6 +1442,7 @@ class Phase3Coordinator:
                 self.engine._ws_indep_reject.clear()
         self.engine.ws_books, self.engine.prewarmer = self.ws, self.warmer
         self.engine.ws_markets = self.markets = active_markets
+        self._refresh_floors()
         self.classes = {k: v for k, v in classes.items() if k in active_markets}
         if self.ws is not None:
             self._synced_ws_topology_ver = synced_ver
@@ -1645,6 +1670,8 @@ class Phase3Coordinator:
                     account_refresh_due = True
                 if 'maker_step' in wake_kinds:
                     maker_step_due = True
+                if wake_kinds.intersection(('phase3_runtime', 'runtime_config')):
+                    self._refresh_floors()
                 if 'phase3_runtime' in wake_kinds:
                     more = False
                 if 'shadow' in wake_kinds:

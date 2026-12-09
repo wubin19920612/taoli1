@@ -1,9 +1,10 @@
 """候选只是协调器复核的提示。挂单对冲腿告警独立于候选队列。"""
-from collections import defaultdict, OrderedDict
+from collections import defaultdict, deque, OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 import math
+import os
 import threading
 import time
 
@@ -37,6 +38,7 @@ class Candidate:
     bounds: tuple  # 顺序为双 Taker、买 Maker、卖 Maker，单位是比率。
     token: object
     updated_at: float = 0.0
+    floor_ver: int = 0
 
 
 @dataclass(slots=True)
@@ -44,6 +46,8 @@ class _Crossing:
     epochs: tuple
     first_seen_at: float
     bounds: tuple
+    revisions: tuple = ()
+    received_at: tuple = ()
 
 
 def _hard_edge_invariants(buy, sell):
@@ -108,6 +112,14 @@ class CandidateBus:
         self._bounds_cache = {}
         self._fx_bounds = {}
         self._fx_version = 0
+        self._pair_floors = {}
+        self._floor_seq = 0
+        self._key_floor_meta = {}
+        self._stale_floors = deque()
+        self._invalidated_floors = {}
+        self._pair_activity_gen = {}
+        self.drain_floor_changes = None
+        self.floor_source_key = None
         self._instruments = {}
         self._reader = None
         self._checker = None
@@ -129,6 +141,139 @@ class CandidateBus:
             self._fx_bounds[coin] = (lo, hi, exp)
             self._fx_version += 1
             self._bounds_cache = {}
+            return self._fx_version
+
+    def floor_edges(self):
+        with self._lock:
+            return tuple((pair, legs) for key, adj in self._edges.items()
+                         for pair, legs, _, _ in adj if pair[0] == key)
+
+    @staticmethod
+    def _valid_floor(row, now, fx_ver):
+        return row and now < row[2] and time.monotonic() < row[8] and (not row[4] or row[5] == fx_ver)
+
+    def enqueue_floor_invalidation(self, keys):
+        self._stale_floors.append(keys)
+
+    def _index_floors_locked(self):
+        meta = {}
+        for pair, row in self._pair_floors.items():
+            for key in pair:
+                wall, mono, fx = meta.get(key, (math.inf, math.inf, None))
+                meta[key] = min(wall, row[2]), min(mono, row[8]), row[5] if row[4] else fx
+        self._key_floor_meta = meta
+
+    def _remove_floors_locked(self, pairs):
+        if pairs:
+            self._pair_floors = self._pair_floors.copy()
+            for pair in pairs:
+                del self._pair_floors[pair]
+                self._bounds_cache.pop(pair, None)
+            self._floor_seq += 1
+            self._index_floors_locked()
+
+    def _drain_stale_locked(self):
+        if not self._stale_floors:
+            return False
+        keys = set()
+        global_change = False
+        while self._stale_floors:
+            item = self._stale_floors.popleft()
+            if item is None:
+                global_change = True
+            else:
+                keys.update(item)
+        removed = {}
+        for pair, row in self._pair_floors.items():
+            legs = tuple(self._instruments[k] for k in pair)
+            if global_change or pair in keys or self.floor_source_key is None or self.floor_source_key(legs)[0] in keys:
+                removed[pair] = row
+        self._invalidated_floors.update(removed)
+        self._remove_floors_locked(removed)
+        return True
+
+    def _expire_floors_locked(self, key, now):
+        meta = self._key_floor_meta.get(key)
+        if meta is None:
+            return False
+        wall, mono, fx = meta
+        if now < wall and time.monotonic() < mono and (fx is None or fx == self._fx_version):
+            return False
+        expired = [pair for pair, *_ in self._edges.get(key, ())
+                   if pair in self._pair_floors and not self._valid_floor(self._pair_floors[pair], now, self._fx_version)]
+        self._remove_floors_locked(expired)
+        return bool(expired)
+
+    def has_expired_floor(self, key, now):
+        with self._lock:
+            drained = self._drain_stale_locked()
+            expired = self._expire_floors_locked(key, now)
+            return drained or expired
+
+    def _touch_pair_locked(self, pair):
+        self._pair_activity_gen[pair] = self._pair_activity_gen.get(pair, 0) + 1
+
+    def set_pair_floors(self, floors, *, read_books=None, now=None, fx_version=None, current=None):
+        self._replace_floors(floors, None, read_books, now, fx_version, current)
+
+    def clear_pair_floors(self, pairs=None, *, read_books=None, now=None):
+        self._replace_floors({}, None if pairs is None else set(pairs), read_books, now, None)
+
+    def _replace_floors(self, floors, remove, reader, now, fx_version, current=None):
+        now = time.time() if now is None else now
+        enabled = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+        relaxed = []
+        with self._lock:
+            self._drain_stale_locked()
+            if current is not None and not current():
+                return
+            graph, fx = self._edges, self._fx_version
+            old = self._pair_floors
+            updated = {}
+            for key, adj in graph.items():
+                for pair, legs, _, _ in adj:
+                    if pair[0] != key:
+                        continue
+                    prior = old.get(pair)
+                    if remove is not None and pair not in remove and enabled:
+                        if prior:
+                            updated[pair] = prior
+                        continue
+                    invalidated = self._invalidated_floors.pop(pair, None)
+                    prior = prior or invalidated
+                    before = prior[0] if self._valid_floor(prior, now, fx) else self.enter
+                    value = floors.get(pair) if enabled else None
+                    after = self.enter
+                    if value:
+                        level, expires, cross, version = value
+                        if (math.isfinite(level) and math.isfinite(expires) and now < expires
+                                and cross == (legs[0].spec.quote != legs[1].spec.quote)
+                                and (not cross or version == fx and fx_version in (None, fx))):
+                            after = max(after, level)
+                    if after != before or (prior and after == self.enter):
+                        self._floor_seq += 1
+                    if after > self.enter:
+                        ver = prior[3] if prior and before == after else self._floor_seq
+                        if ver == self._floor_seq:
+                            # Reserve a distinct fallback version for expiry or FX invalidation.
+                            self._floor_seq += 1
+                        _, guard, safe = self._build_enter_guard(after)
+                        mono_expires = time.monotonic() + (expires - now)
+                        if prior and expires <= prior[2]:
+                            mono_expires = min(prior[8], mono_expires)
+                        updated[pair] = (after, after - (self.enter - self.exit), expires,
+                                         ver, cross, version, guard, safe, mono_expires)
+                    if prior and after < prior[0]:
+                        self._bounds_cache.pop(pair, None)
+                        relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
+            if old != updated:
+                self._pair_floors = updated
+                self._index_floors_locked()
+            published = self._pair_floors
+            reader = reader or self._reader
+        if reader and enabled:
+            for pair, crossing, generation in relaxed:
+                self.update(pair[0], now, reader, now, _relaxed=(pair, graph, fx, published, crossing, generation))
 
     def _pair_uses_fx_coin(self, pair, coin=None):
         buy_inst = self._instruments.get(pair[0])
@@ -150,6 +295,9 @@ class CandidateBus:
                 self._fx_bounds.pop(coin, None)
             self._fx_version += 1
             self._bounds_cache = {}
+            for pair in self._pair_activity_gen:
+                if self._pair_uses_fx_coin(pair, coin):
+                    self._touch_pair_locked(pair)
             stale_pairs = [
                 pair for pair in (self._pending.keys() | self._crossings.keys())
                 if self._pair_uses_fx_coin(pair, coin)
@@ -257,6 +405,9 @@ class CandidateBus:
                 if self._versioned_mode:
                     return False
                 self._published_compile_version = (edge_ver, self._published_compile_version[1])
+            self._pair_activity_gen = {pair: self._pair_activity_gen.get(pair, 0) + 1 for pair in pairs}
+            self._remove_floors_locked(self._pair_floors.keys() - pairs)
+            self._invalidated_floors = {p: row for p, row in self._invalidated_floors.items() if p in pairs}
             self._edges = edges
             self._peers = peers
             self._align_cache = {}
@@ -307,9 +458,8 @@ class CandidateBus:
 
     def clear_key(self, key):
         with self._lock:
-            if not self._pending and not self._crossings:
-                return
             for pair, _, _, _ in self._edges.get(key, ()):
+                self._touch_pair_locked(pair)
                 self._pending.pop(pair, None)
                 self._crossings.pop(pair, None)
                 self._untrack_pair_locked(pair)
@@ -398,6 +548,9 @@ class CandidateBus:
     def invalidate(self, keys):
         """keys 支持 O(1) 成员查询，包括整个分片的市场字典。"""
         with self._lock:
+            for key in keys:
+                for pair, *_ in self._edges.get(key, ()):
+                    self._touch_pair_locked(pair)
             if self._hedge_key is None or self._hedge_key not in keys:
                 return
             self._hedge_valid = False
@@ -476,7 +629,7 @@ class CandidateBus:
         return (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi)
 
     def update(self, key, received_at, read_books, now, *, depth_changed=True, changed=True,
-               fast_snap=None, token_factory=None):
+               fast_snap=None, token_factory=None, _relaxed=None):
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
         if fast_snap is not None and token_factory is None:
             raise ValueError("token_factory_required")
@@ -489,16 +642,26 @@ class CandidateBus:
         if guard[0] != enter:
             guard = self._build_enter_guard(enter)
             self._enter_guard_cache = guard
-        use_fast_guard, enter_safe = guard[1], guard[2]
+        enabled = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
         initial_graph = None
         force_full = False
         while True:
             with self._lock:
+                self._drain_stale_locked()
+                self._expire_floors_locked(key, now)
                 if initial_graph is None:
+                    if not _relaxed:
+                        for pair, *_ in self._edges.get(key, ()):
+                            self._touch_pair_locked(pair)
                     initial_graph = self._edges
                 elif self._edges is not initial_graph:
                     return
                 graph = initial_graph
+                floors = self._pair_floors if enabled else None
+                floor_seq = self._floor_seq if enabled else 0
+                if _relaxed and (graph is not _relaxed[1] or self._fx_version != _relaxed[2]
+                                 or floors is not _relaxed[3]):
+                    return
                 align_cache = self._align_cache
                 top_cache = self._top_cache
                 bounds_cache = self._bounds_cache
@@ -519,6 +682,11 @@ class CandidateBus:
                 top_get = top_cache.get
                 bounds_get = bounds_cache.get
                 for pair, legs, buy_tick, sell_tick in adj:
+                    row = floors.get(pair) if floors else None
+                    if self._valid_floor(row, now, fx_ver):
+                        enter, use_fast_guard, enter_safe = row[0], row[6], row[7]
+                    else:
+                        enter, use_fast_guard, enter_safe = guard
                     bk, sk = pair
                     if not skew_valid:
                         if active_for_key:
@@ -604,12 +772,17 @@ class CandidateBus:
                     outcomes.append((pair, bounds, (sa, sb),
                                      sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
                 if not outcomes and not active_for_key:
-                    if graph is not self._edges or self._active_ver == start_ver:
+                    if graph is not self._edges or (self._active_ver == start_ver and
+                            (not enabled or floors is self._pair_floors and fx_ver == self._fx_version)):
                         return
                     force_full = True
+                    if enabled and floors is not self._pair_floors:
+                        fast_snap, read_books = None, self._reader or read_books
                     continue
             else:
                 for pair, legs, buy_tick, sell_tick in adj:
+                    if _relaxed and pair != _relaxed[0]:
+                        continue
                     fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
                     if fx_mult is None:
                         outcomes.append((pair, None, None, None))
@@ -662,13 +835,33 @@ class CandidateBus:
                     outcomes.append((pair, (b0, b1, b2), token, max(buy.received_at, sell.received_at)))
             notified = False
             with self._lock:
+                self._drain_stale_locked()
+                self._expire_floors_locked(key, now)
                 if graph is not self._edges:
+                    return
+                if enabled and floors is not self._pair_floors:
+                    if _relaxed:
+                        return
+                    force_full = True
+                    fast_snap, read_books = None, self._reader or read_books
+                    continue
+                if _relaxed and fx_ver != self._fx_version:
                     return
                 if fast_snap is not None and not active_for_key and self._active_ver != start_ver:
                     force_full = True
                     continue
                 fx_changed = self._fx_version != fx_ver
                 for pair, bounds, tok_or_snap, pair_first in outcomes:
+                    if _relaxed:
+                        crossing = self._crossings.get(pair)
+                        if crossing is not _relaxed[4] or self._pair_activity_gen.get(pair, 0) != _relaxed[5]:
+                            continue
+                        queued = self._pending.get(pair)
+                        if tok_or_snap is not None and any(
+                            self._newer_book(existing, tok_or_snap)
+                            for existing in (crossing, queued.token if queued else None) if existing is not None
+                        ):
+                            continue
                     is_cross_quote = self._pair_uses_fx_coin(pair)
                     if is_cross_quote:
                         buy_i = self._instruments.get(pair[0])
@@ -693,12 +886,17 @@ class CandidateBus:
                         epochs = (sa[2], sb[2])
                     else:
                         epochs = tok_or_snap.epochs
-                    if previous and (previous.epochs != epochs or best < self.exit):
+                    row = floors.get(pair) if floors else None
+                    if self._valid_floor(row, now, fx_ver):
+                        enter, exit_level, version = row[0], row[1], row[3]
+                    else:
+                        enter, exit_level, version = self.enter, self.exit, floor_seq
+                    if previous and (previous.epochs != epochs or best < exit_level):
                         self._crossings.pop(pair)
                         self._pending.pop(pair, None)
                         self._untrack_pair_locked(pair)
                         previous = None
-                    if best < self.enter:
+                    if best < enter:
                         if self._pending.pop(pair, None) is not None and pair not in self._crossings:
                             self._untrack_pair_locked(pair)
                         continue
@@ -714,8 +912,8 @@ class CandidateBus:
                     enqueued_at = queued.enqueued_at if queued else pushed_at
                     token = (token_factory(epochs, (sa[1].received_at, sb[1].received_at), (sa[3], sb[3]))
                              if fast_snap is not None else tok_or_snap)
-                    candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at)
-                    self._crossings[pair] = _Crossing(epochs, first, bounds)
+                    candidate = Candidate(*pair, first, received_at, enqueued_at, bounds, token, pushed_at, version)
+                    self._crossings[pair] = _Crossing(epochs, first, bounds, token.revisions, token.received_at)
                     if queued is None and len(self._pending) == self.capacity:
                         evicted, _ = self._pending.popitem(last=False)
                         if evicted not in self._crossings:
@@ -727,6 +925,13 @@ class CandidateBus:
             if notified:
                 self.hub.notify("candidate")
             return
+
+    @staticmethod
+    def _newer_book(current, incoming):
+        return any(old_epoch > epoch or old_epoch == epoch and old_rev > rev or old_at > at
+                   for old_epoch, epoch, old_rev, rev, old_at, at in zip(
+                       current.epochs, incoming.epochs, current.revisions, incoming.revisions,
+                       current.received_at, incoming.received_at))
 
     def pop(self, now=None):
         """FIFO 取提示，惰性丢弃已经失效的代次及 FX 已撤销/过期的异币候选。实际成交成本由消费者复核。"""

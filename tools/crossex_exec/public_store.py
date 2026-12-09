@@ -5,6 +5,7 @@ updates individual state rows; private journal/event writes still use encode().
 """
 import json
 import math
+import os
 from tools.fill_sim.core import Market, dec
 from .baseline import (BATCH_URLS, active_transaction, baseline_key_base,
                        pair_key, supported_base, validate_baseline_key)
@@ -87,6 +88,8 @@ class PublicStore:
             return public_read(self.db,key,default)
 
     def market_tickers(self, keys):
+        if os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0':
+            return self._planner_rows(keys, 'market_tickers', 'market_key', '*', ticker_row)
         with self.lock:
             keys = list(dict.fromkeys(keys))
             result = {}
@@ -103,6 +106,66 @@ class PublicStore:
             finally:
                 if own_snapshot and self.db.in_transaction:
                     self.db.execute('ROLLBACK')
+
+    def _planner_rows(self, keys, table, key_column, columns, decode):
+        with self.lock:
+            key_set = dict.fromkeys(keys)
+            own_snapshot = len(key_set) > 500 and not self.db.in_transaction
+            if own_snapshot:
+                self.db.execute('BEGIN')
+            try:
+                select = f'SELECT {columns} FROM {table}'
+                if len(key_set) >= 1000:
+                    total = self.db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+                    if total > 0 and len(key_set) >= total * 0.35:
+                        return {r[0]: decode(r) for r in self.db.execute(select) if r[0] in key_set}
+                keys = list(key_set)
+                result = {}
+                for start in range(0, len(keys), 500):
+                    batch = keys[start:start+500]
+                    params = ','.join('?' for _ in batch)
+                    rows = self.db.execute(f'{select} WHERE {key_column} IN ({params})', batch)
+                    result.update((r[0], decode(r)) for r in rows)
+                return result
+            finally:
+                if own_snapshot and self.db.in_transaction:
+                    self.db.execute('ROLLBACK')
+
+    def initialize_state_revision(self):
+        previous = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='baseline_state_rev_upd'"
+        ).fetchone()
+        upgrade = previous and 'OLD.key != NEW.key' not in previous[0]
+        prefix = 'DROP TRIGGER IF EXISTS baseline_state_rev_upd;' if upgrade else ''
+        self.db.executescript('BEGIN IMMEDIATE;' + prefix + '''
+            CREATE TABLE IF NOT EXISTS baseline_state_revision (
+                key TEXT PRIMARY KEY, rev INTEGER NOT NULL DEFAULT 0);
+            CREATE TRIGGER IF NOT EXISTS baseline_state_rev_ins AFTER INSERT ON baseline_state BEGIN
+                INSERT INTO baseline_state_revision(key, rev) VALUES (NEW.key, 1)
+                ON CONFLICT(key) DO UPDATE SET rev = rev + 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS baseline_state_rev_upd AFTER UPDATE ON baseline_state BEGIN
+                INSERT INTO baseline_state_revision(key, rev) VALUES (NEW.key, 1)
+                ON CONFLICT(key) DO UPDATE SET rev = rev + 1;
+                INSERT INTO baseline_state_revision(key, rev)
+                SELECT OLD.key, 1 WHERE OLD.key != NEW.key
+                ON CONFLICT(key) DO UPDATE SET rev = rev + 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS baseline_state_rev_del AFTER DELETE ON baseline_state BEGIN
+                INSERT INTO baseline_state_revision(key, rev) VALUES (OLD.key, 1)
+                ON CONFLICT(key) DO UPDATE SET rev = rev + 1;
+            END;
+            COMMIT;
+        ''')
+
+    def baseline_states_for_planner(self, keys):
+        def flag(v):
+            return bool(v) if type(v) is int and v in (0, 1) else v
+
+        def decode(row):
+            return dict(ready=flag(row[1]), blocked=flag(row[2]), baseline_bps=row[3], mad_bps=row[4])
+
+        return self._planner_rows(keys, 'baseline_state', 'key', 'key, ready, blocked, baseline_bps, mad_bps', decode)
 
     def write_public(self, key, value):
         # Caller holds transaction/lock. All persisted fields are allowlisted and
@@ -208,19 +271,23 @@ class PublicStore:
         row = self._baseline_state_row(state)
         with self.lock:
             fields=STATE_COLUMNS[1:]
-            self.db.execute('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?) '
+            changed = self.db.execute('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?) '
                 'ON CONFLICT(key) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in fields)+
                 ' WHERE '+' OR '.join('baseline_state.'+k+' IS NOT excluded.'+k for k in fields),row)
+            if changed.rowcount:
+                self._record_floor_changes_locked({row[0]})
 
     def save_baseline_states(self, states, *, _encoded=False):
-        rows = states if _encoded else [self._baseline_state_row(state) for state in states]
+        rows = list(states) if _encoded else [self._baseline_state_row(state) for state in states]
         if not rows:
             return
         with self.lock:
             fields=STATE_COLUMNS[1:]
-            self.db.executemany('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?) '
+            changed = self.db.executemany('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?) '
                 'ON CONFLICT(key) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in fields)+
                 ' WHERE '+' OR '.join('baseline_state.'+k+' IS NOT excluded.'+k for k in fields),rows)
+            if changed.rowcount:
+                self._record_floor_changes_locked({row[0] for row in rows})
 
     def prune_baseline_states(self, bases, active=lambda: True, *, include_v2=True):
         bases = set(bases)
@@ -239,10 +306,11 @@ class PublicStore:
                 if (include_v2 or not key.startswith('v2|')) and baseline_key_base(key) not in bases
             ]
             if stale:
-                with active_transaction(self, active) as accepted:
+                with self._floor_delivery(), active_transaction(self, active) as accepted:
                     if not accepted:
                         return
                     self.db.executemany('DELETE FROM baseline_state WHERE key=?', stale)
+                    self._record_floor_changes_locked({row[0] for row in stale})
             if len(keys) < 512:
                 return
             after = keys[-1]

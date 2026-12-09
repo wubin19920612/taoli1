@@ -1655,9 +1655,12 @@ class WsBooks:
         if not (eval_now <= now < min_fresh_until):
             return False
         ex_ms = view.exchange_ms or round(view.exchange_at * 1000)
-        return abs(ex_ms - eval_ex_ms) < half_margin
+        return (abs(ex_ms - eval_ex_ms) < half_margin
+                and not self.bus.has_expired_floor(key, now))
 
     def _publish(self, feed, raw, state, view, *, batch_updates=None):
+        if self.bus.drain_floor_changes is not None:
+            self.bus.drain_floor_changes(blocking=False)
         shard = feed.shard
         key = state.inst.market.key
         with self._lock:
@@ -1686,7 +1689,7 @@ class WsBooks:
             no_batch_pending = batch_updates is None or key not in batch_updates
             skip_clean = (not changed and not depth_changed and no_batch_pending
                           and self._can_skip_eval_locked(key, view, now, top_only=False))
-            skip_top = (not skip_clean and not top_px_changed and no_batch_pending
+            skip_top = (changed and not top_px_changed and no_batch_pending
                         and self._can_skip_eval_locked(key, view, now, top_only=True))
             if not skip_clean and not skip_top:
                 self._invalidate_eval(key)

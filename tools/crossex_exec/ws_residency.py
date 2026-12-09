@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from itertools import combinations
 import math
+import os
 
 from ._parse import (
     coerce_finite_float as _safe_signed_float,
@@ -86,15 +87,38 @@ def _quote_row(quotes, key):
 
 
 def _quote_volume(quotes, key):
+    if isinstance(quotes, _PlanQuotes):
+        return quotes.volumes.get(key) or 0.0
     return _safe_float(_quote_row(quotes, key).get("volume"))
 
 
 def _quote_mid(quotes, key):
+    if isinstance(quotes, _PlanQuotes):
+        return quotes.mids.get(key, 0.0)
     row = _quote_row(quotes, key)
     # 严禁采用 Lighter 失真的 last_trade_price 虚高价差来挤占 HL / Aster 的 WS 槽位。
     if row.get("price_basis") == "last_trade_price" or (isinstance(key, str) and key.startswith("lighter|")):
         return 0.0
     return _safe_float(row.get("mid"))
+
+
+class _PlanQuotes:
+    """Raw numeric inputs shared by the scoring and admission passes of one plan."""
+
+    def __init__(self, quotes, volume_floors):
+        self.has_quotes = bool(quotes)
+        self.volumes = {}
+        self.mids = {}
+        if isinstance(quotes, dict):
+            for key, row in quotes.items():
+                if isinstance(row, dict):
+                    self.volumes[key] = _safe_nonneg_float(row.get("volume"))
+                    self.mids[key] = _quote_mid(quotes, key)
+        self.floors = ({k: _safe_nonneg_float(v) for k, v in volume_floors.items()}
+                       if isinstance(volume_floors, dict) else {})
+
+    def __bool__(self):
+        return self.has_quotes
 
 
 def _vol_term(volume):
@@ -124,6 +148,7 @@ def _uses_v1_baseline(inst_a, inst_b):
 
 def collect_baseline_keys(eligible_groups):
     """按通过预过滤的组收集去重后的 V1/V2 基线键（跳过不参与选包的 DEX<->DEX 对，供单次批量读）。"""
+    fast = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
     keys = []
     seen = set()
 
@@ -142,6 +167,11 @@ def collect_baseline_keys(eligible_groups):
             if base != b.base or not supported_base(base):
                 continue
             if _uses_v1_baseline(a, b):
+                if fast:
+                    # Both venues and the base have already passed pair_key's checks.
+                    x, y = a.market.exchange, b.market.exchange
+                    add(f"{base}|{x}|{y}" if x < y else f"{base}|{y}|{x}")
+                    continue
                 try:
                     add(pair_key(base, a.market.exchange, b.market.exchange))
                 except ValueError:
@@ -192,6 +222,7 @@ def _evaluate_edge(
     instrument_cooldowns=None,
     now=0.0,
     unknown_baseline_ineligible=False,
+    parsed_state=None,
 ):
     if inst_a.market.exchange == inst_b.market.exchange:
         return _EdgeEval(False, False, False, 0.0)
@@ -207,7 +238,7 @@ def _evaluate_edge(
         if math.isfinite(r_ab) and math.isfinite(r_ba):
             raw_ab, raw_ba = r_ab, r_ba
 
-    norm_limits = _normalize_baseline_limits(baseline_limits)
+    norm_limits = baseline_limits if parsed_state is not None else _normalize_baseline_limits(baseline_limits)
     if norm_limits is None:
         return _EdgeEval(False, False, False, 0.0)
     if baseline_states is None and not cooldowns and not unknown_baseline_ineligible:
@@ -237,19 +268,11 @@ def _evaluate_edge(
         if k in baseline_states:
             st = baseline_states[k]
             if st is not None:
-                if (not isinstance(st, dict)
-                        or not isinstance(st.get("ready"), bool)
-                        or not isinstance(st.get("blocked"), bool)):
+                valid, ready, bbps = (parsed_state(k, st) if parsed_state is not None
+                                      else _parse_edge_state(st, max_base, max_mad))
+                if not valid:
                     return _EdgeEval(False, False, False, 0.0)
-                if st.get("blocked"):
-                    return _EdgeEval(False, False, False, 0.0)
-                if st.get("mad_bps") is not None and _safe_nonneg_float(st.get("mad_bps")) is None:
-                    return _EdgeEval(False, False, False, 0.0)
-                if st.get("ready"):
-                    bbps = _safe_signed_float(st.get("baseline_bps"))
-                    mbps = _safe_nonneg_float(st.get("mad_bps"))
-                    if bbps is None or mbps is None or abs(bbps) > max_base or mbps > max_mad:
-                        return _EdgeEval(False, False, False, 0.0)
+                if ready:
                     if raw_ab is None:
                         return _EdgeEval(True, True, True, 0.0)
                     denom = 1.0 + bbps / 10000.0
@@ -290,19 +313,11 @@ def _evaluate_edge(
         if k in baseline_states:
             st = baseline_states[k]
             if st is not None:
-                if (not isinstance(st, dict)
-                        or not isinstance(st.get("ready"), bool)
-                        or not isinstance(st.get("blocked"), bool)):
+                valid, ready, bbps = (parsed_state(k, st) if parsed_state is not None
+                                      else _parse_edge_state(st, max_base, max_mad))
+                if not valid:
                     return False, False, 0.0
-                if st.get("blocked"):
-                    return False, False, 0.0
-                if st.get("mad_bps") is not None and _safe_nonneg_float(st.get("mad_bps")) is None:
-                    return False, False, 0.0
-                if st.get("ready"):
-                    bbps = _safe_signed_float(st.get("baseline_bps"))
-                    mbps = _safe_nonneg_float(st.get("mad_bps"))
-                    if bbps is None or mbps is None or abs(bbps) > max_base or mbps > max_mad:
-                        return False, False, 0.0
+                if ready:
                     ex = max(0.0, raw_dir - bbps) if raw_dir is not None else 0.0
                     return True, True, ex
             return True, False, max(0.0, raw_dir) if raw_dir is not None else 0.0
@@ -332,6 +347,21 @@ def _evaluate_edge(
     return _EdgeEval(ab_ok, ba_ok, any_ready, min(MAX_EXCESS_BPS, best_ex))
 
 
+def _parse_edge_state(st, max_base, max_mad):
+    if (not isinstance(st, dict) or type(st.get("ready")) is not bool
+            or st.get("blocked") is not False):
+        return False, False, None
+    raw_mad = st.get("mad_bps")
+    mad = _safe_nonneg_float(raw_mad)
+    if raw_mad is not None and mad is None:
+        return False, False, None
+    if not st["ready"]:
+        return True, False, None
+    base = _safe_signed_float(st.get("baseline_bps"))
+    valid = base is not None and mad is not None and abs(base) <= max_base and mad <= max_mad
+    return valid, True, base
+
+
 def _make_edge_cache(
     quotes,
     *,
@@ -347,6 +377,36 @@ def _make_edge_cache(
     norm_limits = _normalize_baseline_limits(baseline_limits)
     if norm_limits is None:
         return lambda _a, _b: _EdgeEval(False, False, False, 0.0)
+
+    if isinstance(quotes, _PlanQuotes):
+        states = {}
+
+        def parsed_state(key, row):
+            if key not in states:
+                states[key] = _parse_edge_state(row, *norm_limits)
+            return states[key]
+
+        def fast_pair(a, b):
+            ka, kb = a.market.key, b.market.key
+            pair = ka, kb
+            ev = cache.get(pair)
+            if ev is None:
+                if ka == kb:
+                    return _EdgeEval(False, False, False, 0.0)
+                if ka > kb:
+                    a, b = b, a
+                ev = _evaluate_edge(
+                    a, b, quotes, baseline_states=baseline_states, baseline_limits=norm_limits,
+                    fx_rates=fx_rates, cooldowns=cooldowns, instrument_cooldowns=instrument_cooldowns,
+                    now=now, unknown_baseline_ineligible=unknown_baseline_ineligible, parsed_state=parsed_state,
+                )
+                reverse = ev if ev.ab_allowed == ev.ba_allowed else _EdgeEval(
+                    ev.ba_allowed, ev.ab_allowed, ev.ready, ev.excess_bps)
+                cache[(ka, kb)], cache[(kb, ka)] = (ev, reverse) if ka < kb else (reverse, ev)
+                return cache[pair]
+            return ev
+
+        return fast_pair
 
     def eval_pair(inst_a, inst_b):
         ka, kb = inst_a.market.key, inst_b.market.key
@@ -392,8 +452,11 @@ def _leg_passes_volume(inst, quotes, volume_floors, *, is_resident=False, allow_
         return True
     if not isinstance(volume_floors, dict):
         return False
-    raw_floor = volume_floors.get(inst.market.exchange, volume_floors.get("default"))
-    floor = _safe_nonneg_float(raw_floor)
+    if isinstance(quotes, _PlanQuotes):
+        floor = quotes.floors.get(inst.market.exchange, quotes.floors.get("default"))
+    else:
+        raw_floor = volume_floors.get(inst.market.exchange, volume_floors.get("default"))
+        floor = _safe_nonneg_float(raw_floor)
     # 显式传入成交额门槛但该交易所/默认门槛缺失或非法（如 inf/NaN/负值/bool）时一律 fail-closed。
     if floor is None:
         return False
@@ -401,10 +464,10 @@ def _leg_passes_volume(inst, quotes, volume_floors, *, is_resident=False, allow_
         return True
     if not quotes:
         return bool(allow_empty_quotes)
-    row = _quote_row(quotes, inst.market.key)
-    if not row:
-        return False
-    vol = _safe_nonneg_float(row.get("volume"))
+    if isinstance(quotes, _PlanQuotes):
+        vol = quotes.volumes.get(inst.market.key)
+    else:
+        vol = _safe_nonneg_float(_quote_row(quotes, inst.market.key).get("volume"))
     if vol is None:
         return False
     effective = floor * RESIDENT_VOLUME_HYSTERESIS if is_resident else floor
@@ -474,6 +537,10 @@ def _prune_resident_pack(kept_pack, quotes, edge_fn, *, is_dex=False):
     """原驻留包若仅个别非固定腿失格或断边，按单连通分量裁剪保留唯一确定性最优合法原腿子包，绝不留断裂双分量或跨类偷换。"""
     if len(kept_pack) < 2:
         return ()
+    if isinstance(quotes, _PlanQuotes) and len(kept_pack) == 2:
+        a, b = kept_pack
+        dex_count = int(a.market.exchange in DEX_VENUES) + int(b.market.exchange in DEX_VENUES)
+        return kept_pack if dex_count == int(is_dex) and edge_fn(a, b).any_allowed else ()
     valid_comps = []
     for comp in _pack_components(kept_pack, edge_fn, is_dex=is_dex):
         if is_dex:
@@ -496,19 +563,27 @@ def _pack_score(pack, quotes, edge_fn=None, *, is_dex=False, fx_rates=None):
             quotes, baseline_states=None, baseline_limits=DEFAULT_BASELINE_LIMITS,
             fx_rates=fx_rates, cooldowns=None, now=0.0,
         )
-    vols = sorted(_quote_volume(quotes, i.market.key) for i in pack)
-    weak_vol = vols[0] if vols else 0.0
-    second_vol = vols[-2] if len(vols) >= 2 else weak_vol
-    vol_term = _vol_term(weak_vol if is_dex else second_vol)
-    edges = _pack_edges(pack, edge_fn, is_dex=is_dex)
-    if not edges:
-        return 0.0, False
-    any_ready = any(ev.ready for _, _, ev in edges)
+    if isinstance(quotes, _PlanQuotes) and len(pack) == 2:
+        a, b = pack
+        ev = edge_fn(a, b)
+        if not ev.any_allowed or (is_dex and (a.market.exchange in DEX_VENUES) == (b.market.exchange in DEX_VENUES)):
+            return 0.0, False
+        vol_term = _vol_term(min(quotes.volumes.get(a.market.key) or 0.0,
+                                 quotes.volumes.get(b.market.key) or 0.0))
+        any_ready, best_excess = ev.ready, ev.excess_bps
+    else:
+        vols = sorted(_quote_volume(quotes, i.market.key) for i in pack)
+        weak_vol = vols[0] if vols else 0.0
+        second_vol = vols[-2] if len(vols) >= 2 else weak_vol
+        vol_term = _vol_term(weak_vol if is_dex else second_vol)
+        edges = _pack_edges(pack, edge_fn, is_dex=is_dex)
+        if not edges:
+            return 0.0, False
+        any_ready = any(ev.ready for _, _, ev in edges)
+        best_excess = max(ev.excess_bps for _, _, ev in edges if ev.ready or not any_ready)
     if any_ready:
-        best_excess = max(ev.excess_bps for _, _, ev in edges if ev.ready)
         score = READY_BASE_SCORE + min(MAX_EXCESS_BPS, best_excess) * EXCESS_WEIGHT + vol_term
         return score, True
-    best_excess = max(ev.excess_bps for _, _, ev in edges)
     max_norm = MAX_EXCESS_BPS * EXCESS_WEIGHT + VOL_LOG_CAP * VOL_WEIGHT
     raw_norm = min(1.0, (min(MAX_EXCESS_BPS, best_excess) * EXCESS_WEIGHT + vol_term) / max_norm)
     return WARMING_BASE_SCORE + raw_norm * WARMING_MAX_SPAN, False
@@ -733,6 +808,9 @@ class ResidencyPlanner:
         unknown_baseline_ineligible=False,
     ):
         self._prune_rotations(now)
+        fast = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+        if fast:
+            quotes = _PlanQuotes(quotes, volume_floors)
         if instrument_cooldowns is not None:
             instrument_cooldowns = normalize_stored_instrument_cooldowns(instrument_cooldowns)
         pinned_set = frozenset(pinned_keys)
@@ -826,10 +904,8 @@ class ResidencyPlanner:
                 )
                 if s_dex:
                     group_shadow_dex[identity] = s_dex
-            group_by_key = {i.market.key: i for i in filtered_group}
-            strict_by_key = {i.market.key: i for i in strict_group}
-
             if prev_res is not None and len(prev_res["keys"]) >= 2:
+                group_by_key = {i.market.key: i for i in filtered_group}
                 is_dex = bool(prev_res.get("is_dex"))
                 kept_orig = tuple(group_by_key[k] for k in prev_res["keys"] if k in group_by_key)
                 surviving = _prune_resident_pack(kept_orig, quotes, edge_fn, is_dex=is_dex)
@@ -841,6 +917,7 @@ class ResidencyPlanner:
                     if not is_dex:
                         prev_extra_key = self._live_extras.get(identity) or self._shadow_extras.get(identity)
                         if prev_extra_key is not None:
+                            strict_by_key = {i.market.key: i for i in strict_group}
                             cand_d = strict_by_key.get(prev_extra_key)
                             if (cand_d is not None
                                     and cand_d.market.exchange in DEX_VENUES
@@ -883,6 +960,24 @@ class ResidencyPlanner:
             # 对新组合严格按新挑战者门槛（非 85% 滞回）过滤，防止失格残腿借重选钻空子。
             challenger_group = strict_group
             if len(challenger_group) < 2:
+                continue
+            if fast and len(challenger_group) == 2:
+                a, b = challenger_group
+                a_dex = a.market.exchange in DEX_VENUES
+                b_dex = b.market.exchange in DEX_VENUES
+                if a_dex and b_dex:
+                    continue
+                is_dex = a_dex or b_dex
+                pack = (b, a) if b_dex else (a, b)
+                if not edge_fn(*pack).any_allowed:
+                    continue
+                shadow = is_dex and _pack_is_shadow_dex(pack, dex_live_exchanges)
+                if shadow and sum(i.market.key not in active_pinned for i in pack) > eff_shadow_cap:
+                    continue
+                score, _ = _pack_score(pack, quotes, edge_fn, is_dex=is_dex)
+                pool = dex_challengers if is_dex else cex_challengers
+                pool.append((identity, pack, score, is_dex, shadow))
+                eligible_identities.add(identity)
                 continue
             dpack = _select_dex_pack(
                 challenger_group,
@@ -1150,14 +1245,21 @@ class ResidencyPlanner:
             fixed_entries = [e for e in chosen_entries if e[0] not in mature_ids]
             active_mature = list(kept_mature)
             swapped = False
+            base_keys = None
+            victims = None
+            without_victim = {}
 
             def current_base_keys():
+                nonlocal base_keys
+                if fast and base_keys is not None:
+                    return base_keys
                 bkeys = set(active_pinned)
                 for _, _, fkeys, _, _ in fixed_entries:
                     bkeys.update(fkeys)
                 for _, _, mpack, _, _, _ in active_mature:
                     for inst in mpack:
                         bkeys.add(inst.market.key)
+                base_keys = bkeys
                 return bkeys
 
             def admit_free_live():
@@ -1168,6 +1270,9 @@ class ResidencyPlanner:
                     lkeys = tuple(i.market.key for i in lpack)
                     if len(current_base_keys() | set(lkeys)) <= self.capacity:
                         fixed_entries.append((lident, lbucket, lkeys, lis_dex, False))
+                        if fast:
+                            current_base_keys().update(lkeys)
+                            without_victim.clear()
                         round_promoted_challengers.add(lident)
                         swapped = True
 
@@ -1209,6 +1314,9 @@ class ResidencyPlanner:
                         not cis_shadow or trial_shadow_count(extra_pack=cpack) <= eff_shadow_cap
                     ):
                         fixed_entries.append((cident, cbucket, ckeys, cis_dex, cis_shadow))
+                        if fast:
+                            current_base_keys().update(ckeys)
+                            without_victim.clear()
                         round_promoted_challengers.add(cident)
                         swapped = True
                         continue
@@ -1216,9 +1324,10 @@ class ResidencyPlanner:
                     continue
                 if not cis_shadow:
                     evaluated_live_ids.add(cident)
-                ordered_victims = sorted(range(len(active_mature)), key=lambda i: (active_mature[i][3], active_mature[i][0]))
+                if victims is None or not fast:
+                    victims = sorted(range(len(active_mature)), key=lambda i: (active_mature[i][3], active_mature[i][0]))
                 evict_pos = None
-                for idx in ordered_victims:
+                for idx in victims:
                     vident, _, vpack, vscore, _, vshadow = active_mature[idx]
                     if cis_shadow and not vshadow:
                         continue
@@ -1227,21 +1336,23 @@ class ResidencyPlanner:
                         continue
                     threshold = max(vscore * self.challenger_margin, vscore + 1.0)
                     if cscore < threshold:
+                        if fast:
+                            break
                         continue
                     if cis_shadow and trial_shadow_count(extra_pack=cpack, skip_mature_idx=idx) > eff_shadow_cap:
                         continue
-                    trial_keys = set(active_pinned)
-                    for _, _, fkeys, _, _ in fixed_entries:
-                        trial_keys.update(fkeys)
-                    for j, (_, _, mpack, _, _, _) in enumerate(active_mature):
-                        if j != idx:
-                            for inst in mpack:
-                                trial_keys.add(inst.market.key)
-                    for inst in cpack:
-                        trial_keys.add(inst.market.key)
-                    if cis_shadow and _has_pending_live_challenge() and len(trial_keys) > len(current_base_keys()):
+                    if not fast or idx not in without_victim:
+                        trial_keys = set(active_pinned)
+                        for _, _, fkeys, _, _ in fixed_entries:
+                            trial_keys.update(fkeys)
+                        for j, (_, _, mpack, _, _, _) in enumerate(active_mature):
+                            if j != idx:
+                                trial_keys.update(inst.market.key for inst in mpack)
+                        without_victim[idx] = trial_keys
+                    size = len(without_victim[idx].union(ckeys))
+                    if cis_shadow and _has_pending_live_challenge() and size > len(current_base_keys()):
                         continue
-                    if len(trial_keys) <= self.capacity:
+                    if size <= self.capacity:
                         evict_pos = idx
                         break
                 if evict_pos is None:
@@ -1250,6 +1361,8 @@ class ResidencyPlanner:
                 next_streak = current_streak_for(cident, ckey_sig, cis_shadow) + 1
                 if next_streak >= self.challenger_streak:
                     active_mature.pop(evict_pos)
+                    base_keys = victims = None
+                    without_victim.clear()
                     fixed_entries.append((cident, cbucket, ckeys, cis_dex, cis_shadow))
                     self._rotations.append(now)
                     rotations_left -= 1
@@ -1296,7 +1409,9 @@ class ResidencyPlanner:
         new_shadow_extras = {}
         pending_ids = _pending_live_ids()
         reserved_for_pending = 0
-        if pending_ids and kept_mature:
+        # A feasible swap can reserve at most the number of currently empty slots.
+        if pending_ids and kept_mature and (not fast or len(markets) < self.capacity):
+            remaining_keys = {}
             cur_market_keys = set(markets)
             mature_ids_now = {m[0] for m in kept_mature}
             fixed_keys_now = set(active_pinned)
@@ -1314,13 +1429,15 @@ class ResidencyPlanner:
                         continue
                     if lscore < max(vscore * self.challenger_margin, vscore + 1.0):
                         continue
-                    trial_keys = set(fixed_keys_now) | lkeys
-                    for j, (_, _, mpack, _, _, _) in enumerate(kept_mature):
-                        if j != idx:
-                            for inst in mpack:
-                                trial_keys.add(inst.market.key)
-                    if len(trial_keys) <= self.capacity:
-                        need = max(0, len(trial_keys) - len(cur_market_keys))
+                    if not fast or idx not in remaining_keys:
+                        rkeys = set(fixed_keys_now)
+                        for j, (_, _, mpack, _, _, _) in enumerate(kept_mature):
+                            if j != idx:
+                                rkeys.update(inst.market.key for inst in mpack)
+                        remaining_keys[idx] = rkeys
+                    size = len(remaining_keys[idx] | lkeys)
+                    if size <= self.capacity:
+                        need = max(0, size - len(cur_market_keys))
                         if best_need is None or need < best_need:
                             best_need = need
                 if best_need is not None and best_need > reserved_for_pending:

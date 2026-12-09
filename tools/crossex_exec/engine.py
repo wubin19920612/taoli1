@@ -82,6 +82,10 @@ from .history import ALLOWED_FILTER_KINDS, HistoryStatsCollector, collect_histor
 from .transport import AdmitWaitCollector, collect_admit_wait
 
 
+def _p4b_enabled():
+    return os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+
+
 def _p4a_enabled():
     return os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
 
@@ -271,6 +275,7 @@ def _reject_matches(rec, warmer, ws, epochs, versions, config, stop, token, ctx,
         return False
 
 
+_ORIG_KEY_TOKEN = Store.indep_reject_key_token
 _ORIG_STORE_BASELINE_STATE = PublicStore.baseline_state
 _ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
 _ORIG_BASELINE_WINDOW_TRUNCATED = Baseline._is_window_truncated
@@ -709,6 +714,11 @@ class Engine:
         self._ws_preflight_retry = OrderedDict()
         self._ws_retry_ready = set()
         self._ws_indep_reject = OrderedDict()
+        self._ws_post_gate_funding_reject = OrderedDict()
+        self._bus_fx_alignment = None
+        self._floor_sync_lock = threading.RLock()
+        if isinstance(store, Store):
+            store.register_floor_invalidator(self._invalidate_bus_floors, self._mark_bus_floors_stale)
         self._risk_pass_cache = None
         self._ws_retry_lock = threading.Lock()
         self._ws_pair_cooldowns = (None, {})
@@ -2112,20 +2122,142 @@ class Engine:
             expected_keys=tuple(i.market.key for i in instruments),
         )
 
+    def _floor_edge_key(self, legs):
+        if self._uses_v2_baseline(legs):
+            return self._v2_baseline_key(legs[0].base, legs), False
+        a, b = (i.market.exchange for i in legs)
+        return pair_key(legs[0].base, a, b), a > b
+
+    def _mark_bus_floors_stale(self, keys):
+        bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
+        if hasattr(bus, 'enqueue_floor_invalidation'):
+            bus.drain_floor_changes = self.store._drain_floor_changes
+            bus.floor_source_key = self._floor_edge_key
+            bus.enqueue_floor_invalidation(keys)
+
+    def _invalidate_bus_floors(self, keys):
+        with self._floor_sync_lock:
+            bus = getattr(self.ws_books, 'bus', None)
+            if hasattr(bus, 'clear_pair_floors'):
+                pairs = None if keys is None else [
+                    pair for pair, legs in bus.floor_edges() if self._floor_edge_key(legs)[0] in keys]
+                bus.clear_pair_floors(pairs=pairs, now=self.clock())
+                if _p4b_enabled():
+                    bus.hub.notify('runtime_config')
+
+    def refresh_pair_floors(self):
+        self.sync_bus_floors()
+
+    def sync_bus_floors(self):
+        with self._floor_sync_lock:
+            self._sync_bus_floors()
+
+    def _sync_bus_floors(self):
+        bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
+        if not hasattr(bus, 'floor_edges'):
+            return
+        now = self.clock()
+        if not _p4b_enabled():
+            if bus._pair_floors:
+                bus.clear_pair_floors(now=now)
+            return
+        raw_edges = bus.floor_edges()
+        with self.store._floor_delivery(), self.store.lock:
+            floor_epoch = self.store._floor_state.epoch
+            config = self.settings.read()
+            disable = config.get('fallback') or self.baseline._is_window_truncated(now - WINDOW_SECONDS)
+            floors, fx_ver = ({}, None) if disable else self._floor_snapshot(bus, now, config, raw_edges)
+        bus.set_pair_floors(floors, now=now, fx_version=fx_ver,
+                            current=lambda: self.store._floor_state.epoch == floor_epoch)
+
+    def _floor_snapshot(self, bus, now, config, raw_edges):
+        values = config['values']
+        edges = {}
+        for pair, legs in raw_edges:
+            key, reverse = self._floor_edge_key(legs)
+            edges[pair] = (legs, key, reverse)
+        keys = {key for _, key, _ in edges.values()}
+        entries = {key: self.baseline._cache.get(key) for key in keys}
+        keys = [key for key, entry in entries.items() if entry is not None]
+        revisions = self.store.baseline_revisions(keys)
+        states = self.store.baseline_states_for_planner(keys)
+        aligned = self._bus_fx_alignment
+        fx_ver = aligned[1] if aligned and aligned[0] is bus and aligned[2] is self.account_cache.value else None
+        floors = {}
+        for pair, (legs, key, reverse) in edges.items():
+            entry = entries[key]
+            if (not entry or entry.revision != revisions.get(key)
+                    or entry.context != arithmetic_context() or entry.since > now - WINDOW_SECONDS
+                    or not entry.no_future and now > entry.until or reverse and not entry.reversed_stats):
+                continue
+            stats = entry.stats
+            state = states.get(key) or {}
+            if (stats.get('ready', state.get('ready')) is not True
+                    or stats.get('blocked', state.get('blocked')) is not False):
+                continue
+            try:
+                first = float(stats['first_at'])
+                valid = min(first + WINDOW_SECONDS, now + 15.)
+                if not entry.no_future:
+                    valid = min(valid, entry.until)
+                bps = dec((entry.reversed_stats if reverse else stats)['baseline_bps'])
+                if (not math.isfinite(first) or not bps.is_finite() or valid <= now
+                        or not first <= stats['latest_at'] <= now):
+                    continue
+                bq, sq = (i.spec.quote for i in legs)
+                if bq != sq and fx_ver is None:
+                    continue
+                fx = entry_fx_buffer_bps(bq, sq, values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
+                frac = dec(values['convergence_fraction'])
+                req = bps + max(dec(values['min_excess_bps']) + fx,
+                                (dec(values['min_target_net_bps']) + fx) / frac) - dec(1)
+                floors[pair] = (max(bus.enter, math.nextafter(float(req / dec(10000)), -math.inf)),
+                                valid, bq != sq, fx_ver if bq != sq else None)
+            except (TypeError, KeyError, ValueError, ArithmeticError):
+                continue
+        return floors, fx_ver
+
     def sync_bus_fx(self, bus=None, now=None, *, snapshot=None):
-        target = bus if bus is not None else getattr(self.ws_books, 'bus', None)
+        target = bus if bus is not None else getattr(getattr(self, 'ws_books', None), 'bus', None)
         if target is None:
+            return
+        if _p4b_enabled():
+            with self.store.lock:
+                self._sync_committed_fx(target, now)
             return
         snap = snapshot
         if snap is None:
             snap = self.account_cache.value if self.account_cache.value is not None else self.snapshot
+        self._publish_bus_fx(target, now, snap)
+
+    def _sync_committed_fx(self, target, now):
+        committed = False
+        has_error = False
+        snap = None
+        if not self.store.closed and not self.store.db.in_transaction:
+            try:
+                if self.account_cache.store is not self.store:
+                    raise ValueError('account_snapshot_unavailable')
+                if self.store.meta('account_snapshot_error') is not None:
+                    has_error = True
+                    raise ValueError('account_snapshot_unavailable')
+                snap = self.account_cache.read_readonly()
+                committed = True
+            except ValueError:
+                snap = None
+        if (not committed and not has_error and self.account_cache.value is None
+                and self.account_cache.version == 0 and self.snapshot is not None):
+            snap = self.snapshot
+        version = self._publish_bus_fx(target, now, snap)
+        self._bus_fx_alignment = (target, version, self.account_cache.value) if (committed and version is not None) else None
+
+    def _publish_bus_fx(self, target, now, snap):
         raw_usdc = ((snap or {}).get('external_fx') or {}).get('USDC') if isinstance(snap, dict) else None
         if raw_usdc:
             try:
                 at = self.clock() if now is None else now
                 band = trading_fx_band('USDC', raw_usdc, at) if isinstance(raw_usdc, list) else require_trading_fx(raw_usdc, at, coin='USDC')
-                target.set_fx_bounds('USDC', band['bid_min'], band['ask_max'], band['expires_at'])
-                return
+                return target.set_fx_bounds('USDC', band['bid_min'], band['ask_max'], band['expires_at'])
             except Exception:
                 pass
         target.clear_fx_bounds('USDC')
@@ -2197,7 +2329,7 @@ class Engine:
 
     def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None,
                        timeout_seconds=None, ws_epochs=None, nonblocking_shadow=False, prefetched_cold_books=None,
-                       ws_fast_reject=False):
+                       ws_fast_reject=False, allow_snapshot_retry=False):
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -2299,8 +2431,32 @@ class Engine:
                         and method_unhooked(self.limits, 'exposure', _ORIG_HARD_LIMITS_EXPOSURE))
                 if use_fast_exposure:
                     snap, proof = self.account_cache.read_readonly_proof()
-                    exposure = (self.limits.exposure_readonly(snap, _proof=proof) if proof is not None
-                                else self.limits.exposure(snap))
+                    if proof is None:
+                        exposure = self.limits.exposure(snap)
+                    else:
+                        try:
+                            exposure = self.limits.exposure_readonly(snap, _proof=proof)
+                        except ValueError as err:
+                            prev_sv = snap.get('snapshot_version')
+                            if (type(err) is not ValueError or err.args != ('account_snapshot_superseded',)
+                                    or not allow_snapshot_retry or ws_epochs is None or not _p4b_enabled()
+                                    or self.account_cache.store is not self.store or type(prev_sv) is not int
+                                    or self.store.meta('account_snapshot_error') is not None):
+                                raise
+                            snap2, proof2 = self.account_cache.read_readonly_proof()
+                            if (not isinstance(snap2, dict) or type(snap2.get('snapshot_version')) is not int
+                                    or snap2['snapshot_version'] <= prev_sv or proof2 is None):
+                                raise
+                            self._check_review_risk(values)
+                            limits.books(books, self.clock())
+                            try:
+                                exposure = self.limits.exposure_readonly(snap2, _proof=proof2)
+                            except ValueError as second:
+                                if (type(second) is ValueError and second.args == err.args
+                                        and self.account_cache.store is self.store
+                                        and self.store.meta('account_snapshot_error') is None):
+                                    raise AdmissionError('open_gate_changed') from second
+                                raise
                 else:
                     exposure = self.limits.exposure(self.account_cache.read())
                 available = max(dec(0), cap - exposure)
@@ -2624,6 +2780,8 @@ class Engine:
                     self.account_cache.publish(
                         snapshot, started,
                         on_publish=on_publish if (pending or self.limits.program_scope) else None)
+                    if _p4b_enabled():
+                        self.sync_bus_fx()
                     pending.clear()
                     # 权益停机与阻断债锁必须先独立提交，绝不可被下游日切/观测异常连带回滚；
                     # 再将 roll_daily_upnl + observe_account_snapshot + 脱敏耗时观测合并为单次事务提交。
@@ -2669,6 +2827,8 @@ class Engine:
                     self.risk='STOP'
                     self.last_reconcile=0
                     self.account_cache.invalidate()
+                    if _p4b_enabled():
+                        self.sync_bus_fx()
                     self.preserve_account_failure(error)
                     diagnostic=account_failure_details(error)
                     try:
@@ -2826,7 +2986,8 @@ class Engine:
                     timing['fx_ms'] = round(max(0.0, time.monotonic() - t_fx) * 1000, 1)
         elif timing is not None:
             timing['fx_ms'] = 0.0
-        self.sync_bus_fx(snapshot=snapshot)
+        if not _p4b_enabled():
+            self.sync_bus_fx(snapshot=snapshot)
         t_val = time.monotonic()
         try:
             return value_snapshot(snapshot,self.clock())
@@ -3011,6 +3172,13 @@ class Engine:
                     self._baseline_v2_error(error)
 
     def refresh_baselines(self):
+        try:
+            return self._refresh_baseline_round()
+        finally:
+            if _p4b_enabled():
+                self.refresh_pair_floors()
+
+    def _refresh_baseline_round(self):
         bases=self.bases or ()
         started=self.clock()
         inflight = getattr(self.baseline, 'inflight_round', None)
@@ -3824,6 +3992,8 @@ class Engine:
                 started=self.clock()
                 self.snapshot=self.read_account_snapshot()
                 self.account_cache.publish(self.snapshot,started)
+                if _p4b_enabled():
+                    self.sync_bus_fx()
                 self.snapshot=self.account_cache.read()
             if self.external.records():
                 with self.store.lock:
@@ -4188,6 +4358,7 @@ class Engine:
                 old(None)
             self._ws_preflight_retry.clear()
             self._ws_indep_reject.clear()
+            self._ws_post_gate_funding_reject.clear()
             self._ws_retry_ready.clear()
             self._prewarmer = warmer
             register = getattr(warmer, 'set_update_callback', None)
@@ -4287,7 +4458,7 @@ class Engine:
             if versions and revision and len(revision) > 2 and versions(key) != revision[2]:
                 self._requeue_ws_preflight(key, candidate, legs)
 
-    def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None):
+    def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None, sample_times=None):
         is_v2 = self._uses_v2_baseline(instruments)
         key = (self._v2_baseline_key(base, instruments) if is_v2
                else pair_key(base, *(i.market.exchange for i in instruments)))
@@ -4402,6 +4573,8 @@ class Engine:
                 limits.flat(flat_state)
             except Exception:
                 return False
+            if sample_times is not None:
+                sample_times.extend((flat_state.get('first_at'), flat_state.get('latest_at')))
             if (out_hint is not None and exact_cache and (not reverse or entry.reversed_stats is not None)
                     and isinstance(self.store, Store) and _p4a_enabled()):
                 out_hint.append(VerifiedBaselineHint(
@@ -4564,6 +4737,8 @@ class Engine:
                             and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)):
                         cur_tok = _mutation_sample(self.store)
                         cur_ctx = decimal_context_key()
+            if _p4b_enabled() and (floor_ver := getattr(candidate, 'floor_ver', 0)) != 0:
+                revision += (floor_ver,)
             with self._ws_retry_lock:
                 duplicate = self._ws_recent.get(key) == revision
                 rec = indep_reject.get(key) if probe_reject else None
@@ -4737,9 +4912,12 @@ class Engine:
         except Exception:
             return None
 
-    def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, *, ws_fast_reject=False, **review_options):
+    def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, *, ws_fast_reject=False,
+                      allow_snapshot_retry=False, **review_options):
         values = config['values']
         check_dex_open_switches(instruments, values, maker_open=False)
+        if allow_snapshot_retry and method_unhooked(self, 'opening_review', _ORIG_ENGINE_OPENING_REVIEW):
+            review_options['allow_snapshot_retry'] = True
         ws_fast_reject = ws_fast_reject and _p4a_enabled()
         if ws_fast_reject and method_unhooked(self, 'opening_review', _ORIG_ENGINE_OPENING_REVIEW):
             review_options['ws_fast_reject'] = True
@@ -4806,6 +4984,9 @@ class Engine:
         preflight_registered = False
         p3_indep_ok = False
         cacheable_indep_reject = None
+        post_token = post_route = None
+        sample_times = []
+        post_until = None
 
         def mark_reject(reason, funding=None, at=None, *, oi_rows=None):
             nonlocal cacheable_indep_reject
@@ -4990,13 +5171,49 @@ class Engine:
                 if indep_reject is not None and indep_reject:
                     with self._ws_retry_lock:
                         indep_reject.pop(key, None)
+                if (p3_indep_ok and _p4b_enabled() and pre_tok is not None and not claimed and ws_legs
+                        and method_unhooked(self.store, 'indep_reject_key_token', _ORIG_KEY_TOKEN)
+                        and method_unhooked(self.baseline, 'require', _ORIG_BASELINE_REQUIRE)
+                        and method_unhooked(self.baseline, 'require_v2', _ORIG_BASELINE_REQUIRE_V2)
+                        and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                        and method_unhooked(self, '_require_pair_baseline', _ORIG_ENGINE_REQUIRE_PAIR_BASELINE)
+                        and method_unhooked(self.store, 'baseline_state', _ORIG_STORE_BASELINE_STATE)
+                        and method_unhooked(self.store, 'baseline_revision', _ORIG_STORE_BASELINE_REVISION)):
+                    baseline_key = (self._v2_baseline_key(base, instruments) if self._uses_v2_baseline(instruments)
+                                    else pair_key(base, *(i.market.exchange for i in instruments)))
+                    post_token = self.store.indep_reject_key_token(baseline_key)
+                    lighter = [i.market.raw_symbol for i in instruments if i.market.exchange == 'lighter']
+                    if lighter:
+                        routes = pre_warmer.market.lighter_routing()
+                        post_route = tuple(routes.get(symbol) for symbol in lighter)
+                        if any(type(mid) is not int for mid in post_route):
+                            post_token = None
+                    with self._ws_retry_lock:
+                        post = self._ws_post_gate_funding_reject.get(key)
+                    if (post_token is not None and post and post.limits == pre_limits
+                            and callable(getattr(self.market, 'cached_turnovers', None))
+                            and _reject_matches(post, pre_warmer, pre_ws, candidate.token.epochs, pre_versions,
+                                                pre_cfg_ver, initial_stop_epoch, (post_token, post_route),
+                                                pre_ctx, self.clock())):
+                        try:
+                            self.check_cached_volumes(instruments, values)
+                        except ValueError as volume_error:
+                            if str(volume_error) == 'volume_too_low':
+                                raise
+                        else:
+                            post_until = post.until
+                            cacheable_indep_reject = post.reason, post.until, post.min_now
+                            raise AdmissionError(post.reason)
                 ready = False
                 if len(ws_legs) == len(instruments):
                     if (not observed and _p4a_enabled()
                             and method_unhooked(self, '_ws_baseline_ready', _ORIG_ENGINE_WS_BASELINE_READY)):
                         baseline_hints = []
                         ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits,
-                                                        out_hint=baseline_hints)
+                                                        out_hint=baseline_hints, sample_times=sample_times)
+                    elif post_token is not None and method_unhooked(self, '_ws_baseline_ready', _ORIG_ENGINE_WS_BASELINE_READY):
+                        ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits,
+                                                        sample_times=sample_times)
                     else:
                         ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits)
                 if ready:
@@ -5139,6 +5356,9 @@ class Engine:
                                 watch_eligible = False
                             raise AdmissionError('book_stale')
                         review_options['prefetched_cold_books'] = cold_legs, cold_attempt
+                if (candidate is not None and not claimed and not leverage_wrote and not post_write_review
+                        and method_unhooked(self, '_review_entry', _ORIG_ENGINE_REVIEW_ENTRY)):
+                    review_options['allow_snapshot_retry'] = True
                 review_args = instruments, fees, funding, turnovers, baseline, config
                 books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
                 try:
@@ -5241,6 +5461,7 @@ class Engine:
                 if not self.can_open():
                     raise AdmissionError('open_gate_changed')
                 self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=(item is not None))
+                review_options.pop('allow_snapshot_retry', None)
                 review_options.pop('prefetched_book_attempt', None)
                 review_options.pop('prefetched_cold_books', None)
                 review_options.pop('nonblocking_shadow', None)
@@ -5297,18 +5518,41 @@ class Engine:
                 save = (indep_reject is not None and not claimed and p3_indep_ok and pre_tok is not None
                         and cacheable_indep_reject is not None and cacheable_indep_reject[0] == reason
                         and ws_legs and _mutation_sample(self.store) == pre_tok)
+                save_post = save and post_token is not None and self.store.indep_reject_key_token(baseline_key) == post_token
+                if save_post and sample_times:
+                    try:
+                        first, latest = map(dec, sample_times)
+                        age = dec(values.get('max_reference_age_seconds', 90))
+                        if all(x.is_finite() for x in (first, latest, age)):
+                            post_until = min(first + dec(WINDOW_SECONDS), latest + age)
+                    except (TypeError, ValueError, ArithmeticError):
+                        post_until = None
                 if indep_reject is not None and (save or indep_reject):
                     with self._ws_retry_lock:
                         if (save and reject_key in self._ws_preflight_retry and reject_key not in self._ws_retry_ready
                                 and self.prewarmer is pre_warmer and self.ws_books is pre_ws
                                 and pre_warmer.preflight_versions(reject_key) == pre_versions):
                             _, until, min_now = cacheable_indep_reject
-                            indep_reject[reject_key] = _FundingReject(
-                                pre_warmer, pre_ws, candidate.token.epochs, pre_versions, pre_cfg_ver,
-                                pre_limits, initial_stop_epoch, pre_tok, pre_ctx, min_now, until, reason)
-                            indep_reject.move_to_end(reject_key)
-                            if len(indep_reject) > 64:
-                                indep_reject.popitem(last=False)
+                            if post_until is not None:
+                                until = post_until if until is None else min(post_until, until)
+                            post = self._ws_post_gate_funding_reject
+                            if until is not None and dec(self.clock()) >= until:
+                                indep_reject.pop(reject_key, None)
+                                post.pop(reject_key, None)
+                                self._ws_recent.pop(reject_key, None)
+                            else:
+                                record = _FundingReject(
+                                    pre_warmer, pre_ws, candidate.token.epochs, pre_versions, pre_cfg_ver,
+                                    pre_limits, initial_stop_epoch, pre_tok, pre_ctx, min_now, until, reason)
+                                indep_reject[reject_key] = record
+                                indep_reject.move_to_end(reject_key)
+                                if len(indep_reject) > 64:
+                                    indep_reject.popitem(last=False)
+                                if save_post and post_until is not None:
+                                    post[reject_key] = record._replace(token=(post_token, post_route))
+                                    post.move_to_end(reject_key)
+                                    if len(post) > 64:
+                                        post.popitem(last=False)
                         else:
                             indep_reject.pop(reject_key, None)
                 if reason == 'review_failed_closed':
