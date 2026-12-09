@@ -1679,10 +1679,14 @@ class Store(PublicStore):
                     rows[key] = until
                     self.set_meta('pair_cooldowns', rows)
 
-    def add_baseline_samples(self, rows, now, active=lambda: True):
+    def add_baseline_samples(self, rows, now, active=lambda: True, *, prune=True, batch_size=None):
+        if batch_size is None:
+            batch_size = 256
+        if batch_size < 1:
+            raise ValueError('invalid_baseline_batch_size')
         rows = iter(rows)
         while True:
-            batch = list(islice(rows, 256))
+            batch = list(islice(rows, batch_size))
             if not batch:
                 break
             with active_transaction(self, active) as accepted:
@@ -1690,26 +1694,93 @@ class Store(PublicStore):
                     return False
                 self._txn_baseline_dirty = True
                 self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
+        if not prune:
+            return True
+        return self.prune_expired_baseline_samples(now, active, max_rows=None, batch_size=128) is not None
+
+    def prune_expired_baseline_samples(self, now, active=lambda: True, *, max_rows=5000, batch_size=512):
+        """Return the committed row count, or None on lifecycle cancellation."""
+        if type(batch_size) is not int or batch_size < 1 or (
+                max_rows is not None and (type(max_rows) is not int or max_rows < 0)):
+            raise ValueError('invalid_baseline_prune_limit')
         # A restart can leave millions of expired rows. Never delete them in a
         # single account-blocking transaction. Tombstone revisions prevent ABA.
         cutoff = float(now - BASELINE_SAMPLE_RETENTION_SECONDS)
-        recorded_prune = False
-        while True:
+        total = 0
+        while max_rows is None or total < max_rows:
+            limit = batch_size if max_rows is None else min(batch_size, max_rows - total)
             with active_transaction(self, active) as accepted:
                 if not accepted:
-                    return False
+                    return None
                 self._txn_baseline_dirty = True
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
-                    '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT 128)',
-                    (cutoff,)).rowcount
-                if removed > 0 and not recorded_prune:
+                    '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
+                    (cutoff, limit)).rowcount
+                if removed and not total:
                     prev = self.meta('baseline_samples_pruned_before', None)
                     prev_ok = type(prev) in (int, float) and math.isfinite(prev)
                     if not prev_ok or cutoff > prev:
                         self.set_meta('baseline_samples_pruned_before', cutoff)
-                    recorded_prune = True
-            if removed < 128:
-                return True
+            total += removed
+            if removed < limit:
+                break
+        return total
+
+    def priority_baseline_keys(self, keys, now, recheck_seconds, active, *, limit):
+        """Always return every due latch check/renewal (blocked, ready, or crossing ready), plus bounded new keys."""
+        due_latch = []
+        extra = []
+        keys = list(dict.fromkeys(keys))
+        cutoff = now - recheck_seconds
+        since = now - 21600
+        since_bkt = int(since // SAMPLE_SECONDS)
+        now_bkt = int(now // SAMPLE_SECONDS)
+        bounds = (since_bkt, now_bkt, since, now)
+        for start in range(0, len(keys), 500):
+            batch = keys[start:start + 500]
+            values = ','.join(['(?)'] * len(batch))
+            due_sql = (
+                f'WITH candidates(key) AS (VALUES {values}) '
+                'SELECT c.key FROM candidates c '
+                'JOIN baseline_state s ON s.key=c.key '
+                'WHERE ((s.blocked=1 OR s.ready=1) '
+                'AND (s.checked_at IS NULL OR s.checked_at<=? OR s.checked_at>?)) '
+                'OR (coalesce(s.ready,0)=0 AND coalesce(s.blocked,0)=0 '
+                'AND (? - ('
+                'SELECT bs.at FROM baseline_samples bs '
+                'WHERE bs.pair_key=c.key AND bs.bucket>=? AND bs.bucket<=? AND bs.at>=? AND bs.at<=? '
+                'ORDER BY bs.bucket DESC LIMIT 1)) BETWEEN 0 AND 90 '
+                'AND (('
+                'SELECT bs.at FROM baseline_samples bs '
+                'WHERE bs.pair_key=c.key AND bs.bucket>=? AND bs.bucket<=? AND bs.at>=? AND bs.at<=? '
+                'ORDER BY bs.bucket DESC LIMIT 1) - ('
+                'SELECT bs.at FROM baseline_samples bs '
+                'WHERE bs.pair_key=c.key AND bs.bucket>=? AND bs.bucket<=? AND bs.at>=? AND bs.at<=? '
+                'ORDER BY bs.bucket ASC LIMIT 1)) >= 10800 '
+                'AND EXISTS ('
+                'SELECT 1 FROM baseline_samples bs '
+                'WHERE bs.pair_key=c.key AND bs.bucket>=? AND bs.bucket<=? AND bs.at>=? AND bs.at<=? '
+                'LIMIT 1 OFFSET 299))'
+            )
+            with self.lock:
+                if not active():
+                    break
+                due_latch.extend(row[0] for row in self.db.execute(
+                    due_sql,
+                    [*batch, cutoff, now, now, *bounds, *bounds, *bounds, *bounds],
+                ))
+                rem = limit - len(extra)
+                if rem > 0:
+                    extra_sql = (
+                        f'WITH candidates(key) AS (VALUES {values}) '
+                        'SELECT c.key FROM candidates c LEFT JOIN baseline_state s ON s.key=c.key '
+                        'WHERE s.key IS NULL LIMIT ?'
+                    )
+                    extra.extend(row[0] for row in self.db.execute(extra_sql, [*batch, rem]))
+        if not due_latch:
+            return extra
+        seen = set(due_latch)
+        return due_latch + [k for k in extra if k not in seen]
 
     def baseline_revision(self, key):
         with self.lock:
@@ -2258,6 +2329,7 @@ class BaselineReader:
     _baseline_snapshot = True
     baseline_samples = Store.baseline_samples
     baseline_revision = Store.baseline_revision
+    priority_baseline_keys = Store.priority_baseline_keys
     baseline_revisions = Store.baseline_revisions
     baseline_window = Store.baseline_window
     _baseline_window_snapshot = Store._baseline_window_snapshot

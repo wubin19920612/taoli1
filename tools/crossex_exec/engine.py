@@ -7,12 +7,14 @@ import sys
 import time
 import threading
 import uuid
-from collections import Counter, deque
+from bisect import bisect_left
+from time import perf_counter
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
 from functools import lru_cache
-from itertools import chain, count
+from itertools import chain, combinations, count
 from decimal import ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,10 +33,11 @@ from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details)
 from .stops import StopLocks
 from .storage import BaselineReader, Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION
-from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES
+from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES, state_row
 from .baseline_worker import BaselineWorkerClient
-from .baseline import (BATCH_URLS, FRESH_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
-                       instrument_cooldown_active, normalize_stored_instrument_cooldowns,
+from .baseline_cache import arithmetic_context
+from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
+                       _round_ready, instrument_cooldown_active, normalize_stored_instrument_cooldowns,
                        pair_key, pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
@@ -66,17 +69,24 @@ from .transport import AdmitWaitCollector, collect_admit_wait
 
 
 _ORIG_SIZE_PLAN = size_plan
+_ORIG_STORE_BASELINE_STATE = PublicStore.baseline_state
+_ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
+_ORIG_STORE_META_IF_CHANGED = Store.meta_if_changed
+_ORIG_STORE_CACHED_META = Store.cached_meta
+_ORIG_BASELINE_WINDOW_TRUNCATED = Baseline._is_window_truncated
 _ORIG_TIME = time.time
 _ORIG_CACHED_META = Store.cached_meta
 _NATIVE_BASELINE = Baseline
 _BASELINE_WRITERS = {name: getattr(Baseline, name) for name in (
     'record', 'record_v2', '_record', '_clear_quotes', '_record_round', '_record_states',
-    '_record_v2_states', '_publishable_round_states', '_unverified_window', '_prepare_round_rows',
+    '_record_v2_states', '_record_key_states', '_v1_round_keys', '_retain_bases', '_v1_samples',
+    '_v2_samples', '_publishable_round_states', '_unverified_window', '_prepare_round_rows',
     '_round_row', '_save_round_states', '_calculate', '_is_window_truncated', '_state', 'status',
     'status_v2', '_calculate_and_save_v2', 'inflight_round', '_inflight_round_at')}
 _BASELINE_STORE_METHODS = {name: getattr(Store, name) for name in (
     '_baseline_state_row', 'save_baseline_states', 'save_baseline_state', 'add_baseline_samples',
-    'prune_baseline_states', 'set_meta', 'write_public', 'replace_public_rows', 'transaction', 'meta',
+    'prune_baseline_states', 'prune_expired_baseline_samples', 'set_meta', 'write_public',
+    'replace_public_rows', 'transaction', 'meta',
     'cached_meta', 'baseline_samples', 'baseline_window', '_baseline_window_snapshot', 'baseline_reader',
     'baseline_revision', 'baseline_revisions', 'baseline_state', 'baseline_states', 'checkpoint_wal')}
 _PUBLIC_BASELINE_METHODS = {name: getattr(PublicStore, name) for name in (
@@ -453,18 +463,28 @@ class Engine:
         self.last_ingest_yielded=False
         self.phase3_mode = self.phase3_version = 0
         self.phase3_env = (config or {}).get('CROSSEX_PHASE3_MODE')
-        self.ws_books = self.prewarmer = None
+        self.ws_books = self._prewarmer = None
         self.ws_session = None
         self.ws_markets = {}
+        self._recent_ws_baseline_keys = OrderedDict()
+        self._ws_baseline_key_lock = threading.Lock()
         self.ws_counts = Counter()
         self.ws_diag_counts = Counter(stale_dropped=0, dedup_skipped=0, refresh_certify_dropped=0)
         self._ws_review_ms = deque(maxlen=256)
         self._ws_review_by_reason = {}
+        self._ws_review_stages = {k: deque(maxlen=256) for k in
+                                  ('pre_baseline', 'preflight', 'baseline', 'post_baseline')}
+        self._ws_preflight_sql = Counter()
         self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
             'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review', 'first_enqueue_to_review')}
         self._ws_recent = {}
+        self._ws_preflight_retry = OrderedDict()
+        self._ws_retry_ready = set()
+        self._ws_retry_lock = threading.Lock()
+        self._ws_pair_cooldowns = (None, {})
         self._watch = {}
+        self._watch_prefetch = {}
         self._watch_recent_until: dict[tuple[str, str], float] = {}
         self._stop_epoch = 0
         self._last_stop_mtime_ns = None
@@ -483,6 +503,7 @@ class Engine:
         self._open_inflight_lock=threading.Lock()
         self._open_in_flight=0
         self._review_cache_lock = threading.Lock()
+        self._cold_books_cache = OrderedDict()
         self._funding_review_cache = {}
         self._funding_request_seq = count(1)
         self._oi_payload_cache = {}
@@ -505,6 +526,7 @@ class Engine:
         self._cold_lock = threading.Lock()
         self._cold_budget = _ColdPrefetchBudget()
         self.cold_generation = 0
+        self._cold_invalidate_epoch = 0
         self._cold_requests = {}
         self._cold_active_bases = None
         self._cold_baseline_states = {}
@@ -792,7 +814,7 @@ class Engine:
         self._check_instrument_cooldowns(instruments)
         self._check_watch_epoch(pair)
         if config:
-            if 'watch_pause_epoch' in pair or 'ws_epochs' in pair:
+            if 'watch_pause_epoch' in pair or 'ws_epochs' in pair or pair.get('nonblocking_shadow'):
                 self.check_cached_volumes(instruments,config['values'])
             else:
                 self.check_volumes(instruments,config['values'])
@@ -800,7 +822,8 @@ class Engine:
         hot_pair = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs(instruments)))
         for attempt in range(BOOK_RETRIES+1):
             try:
-                state = self._require_pair_baseline(pair['base'], instruments, persist_unchanged=not hot_pair)
+                state = self._require_pair_baseline(pair['base'], instruments,
+                                                    persist_unchanged=not (hot_pair or pair.get('nonblocking_shadow')))
                 limits.flat(state)
                 if self.phase3_mode >= 2 and not self._ws_legs(instruments):
                     pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
@@ -844,7 +867,8 @@ class Engine:
                 self._check_watch_epoch(pair)
                 return
             except AdmissionError as error:
-                if ('ws_epochs' not in pair and not (self.phase3_mode >= 2 and self._ws_legs(instruments))
+                if (not pair.get('nonblocking_shadow') and 'ws_epochs' not in pair
+                        and not (self.phase3_mode >= 2 and self._ws_legs(instruments))
                         and error.reason in ('book_skew','book_stale') and attempt<BOOK_RETRIES):
                     options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
                     pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
@@ -1404,7 +1428,46 @@ class Engine:
                        or (is_oi_routed(i.market) and self._cached_oi_raw(i, now) is None)
                        for i in instruments)
 
-    def cold_shadow_prefetch_spec(self, payload):
+    def _resolve_cold_instruments(self, instruments):
+        mapping = self.market.mapping
+        raw = [mapping.get(i.market.key) for i in instruments]
+        if any(r is None for r in raw):
+            return None, None
+        resolved = self.universe.resolve(raw)
+        return raw, resolved
+
+    def _cold_book_attempt(self, cold_legs, now, mono_now, *, consume, pair_key=None):
+        leg_keys = tuple(i.market.key for i in cold_legs)
+        cache_key = pair_key if pair_key is not None else leg_keys
+        with self._review_cache_lock:
+            cache = self._cold_books_cache
+            entry = cache.pop(cache_key, None) if consume else cache.get(cache_key)
+            if entry is None:
+                return None
+            version, snapshots, fetched_mono, attempt = entry
+            generation, inv_epoch = version
+            resolved_snaps, raw_snaps = snapshots
+            mapping = self.market.mapping
+            if mono_now is None:
+                mono_now = time.monotonic()
+            if (generation != self.cold_generation or inv_epoch != self._cold_invalidate_epoch
+                    or not 0 <= now - attempt[3] <= 1.
+                    or not 0 <= mono_now - fetched_mono <= 1.
+                    or resolved_snaps != [i.dump() for i in cold_legs]
+                    or any(k not in mapping or mapping[k].dump() != raw_snap
+                           for k, raw_snap in zip(leg_keys, raw_snaps))):
+                return None
+            if not consume:
+                cache.move_to_end(cache_key)
+            return attempt
+
+    def _has_fresh_cold_books(self, cold_legs, now, mono_now=None, *, pair_key=None):
+        return self._cold_book_attempt(cold_legs, now, mono_now, consume=False, pair_key=pair_key) is not None
+
+    def _take_cold_books(self, cold_legs, now, mono_now=None, *, pair_key=None):
+        return self._cold_book_attempt(cold_legs, now, mono_now, consume=True, pair_key=pair_key)
+
+    def cold_shadow_prefetch_spec(self, payload, *, include_books=False):
         """Describe cacheable reads only. The coordinator still claims and reviews the original payload."""
         now = self.clock()
         if self.phase3_mode != 3 or self._closed or exec_trigger_reason(payload, now) is not None:
@@ -1414,7 +1477,8 @@ class Engine:
             return None
         try:
             key = tuple(Market.from_payload(payload[k]).key for k in ('buy_market_key', 'sell_market_key'))
-            instruments = [self.market.mapping[k] for k in key]
+            raw = [self.market.mapping[k] for k in key]
+            instruments = self.universe.resolve(raw) if include_books else raw
             base = instruments[0].base
             if (self.bases and base not in self.bases) or self.ws_covered(instruments):
                 return None
@@ -1431,10 +1495,20 @@ class Engine:
             baseline_key = (self._v2_baseline_key(base, instruments) if self._uses_v2_baseline(instruments)
                             else pair_key(base, *(i.market.exchange for i in instruments)))
             state = self._cold_baseline_states.get(baseline_key)
-            if state and (state.get('blocked') or not state.get('ready')):
-                return None
+            if state:
+                if include_books:
+                    checked = state.get('checked_at')
+                    if (state.get('blocked') is True and type(checked) in (int, float)
+                            and math.isfinite(checked) and 0 <= now - checked < RECHECK_SECONDS):
+                        return None
+                elif state.get('blocked') or not state.get('ready'):
+                    return None
             if self._has_cold_review_dependency(instruments, for_prefetch=True):
                 return key, instruments
+            if include_books:
+                cold_legs = [i for i in instruments if not self._ws_legs([i])]
+                if cold_legs and not self._has_fresh_cold_books(cold_legs, now, pair_key=key):
+                    return key, instruments
         except Exception:
             pass
         return None
@@ -1445,6 +1519,8 @@ class Engine:
         return self._cached_or_fetch_funding(instruments, watch_enabled=True, cache_only=cache_only)
 
     def invalidate_cold_prefetch(self, deadline=None):
+        self._cold_invalidate_epoch += 1
+
         def acquire(lock):
             return lock.acquire() if deadline is None else lock.acquire(timeout=max(0., deadline-time.monotonic()))
 
@@ -1455,11 +1531,16 @@ class Engine:
                 return False
             try:
                 self.cold_generation += 1
+                self._cold_books_cache.clear()
             finally:
                 self._review_cache_lock.release()
             for future in self._cold_requests.values():
                 future.cancel()
             self._cold_requests.clear()
+            for _, future in getattr(self, '_watch_prefetch', {}).values():
+                future.cancel()
+            if hasattr(self, '_watch_prefetch'):
+                self._watch_prefetch.clear()
             if not acquire(self._cold_budget.condition):
                 return False
             try:
@@ -1500,10 +1581,14 @@ class Engine:
                         else:
                             shared.pop(key, None)
 
-    def _prefetch_cold_leg(self, instrument, deadline, generation, mono):
+    def _prefetch_cold_leg(self, instrument, deadline, generation, mono, inv_epoch=None):
+        if inv_epoch is None:
+            inv_epoch = self._cold_invalidate_epoch
+
         def remaining():
             left = deadline - mono()
-            if (left <= 0 or self._closed or generation != self.cold_generation or self.phase3_mode != 3
+            if (left <= 0 or self._closed or generation != self.cold_generation
+                    or inv_epoch != self._cold_invalidate_epoch or self.phase3_mode != 3
                     or self.shutdown_requested or self.risk == 'STOP' or self.stop_file.exists()):
                 raise TimeoutError('cold_prefetch_cancelled')
             return left
@@ -1559,31 +1644,85 @@ class Engine:
         remaining()
         return ready
 
+    def _prefetch_cold_books(self, instruments, deadline, generation, mono, inv_epoch):
+        def active():
+            return (not self._closed and not self.shutdown_requested and self.risk not in ('STOP', 'HALTED', 'FLATTEN')
+                    and self.phase3_mode == 3 and self.cold_generation == generation
+                    and self._cold_invalidate_epoch == inv_epoch
+                    and not self.stop_file.exists())
+
+        try:
+            raw, resolved = self._resolve_cold_instruments(instruments)
+        except Exception:
+            return False
+        if raw is None or any(i != r and i.dump() != res.dump() for i, r, res in zip(instruments, raw, resolved)):
+            return False
+        cold_pairs = [(r, res) for r, res in zip(raw, resolved) if not self._ws_legs([res])]
+        if not cold_pairs or not active():
+            return False
+        cold_legs = [res for _, res in cold_pairs]
+        leg_keys = tuple(i.market.key for i in cold_legs)
+        cache_key = tuple(i.market.key for i in resolved)
+        resolved_snaps = [i.dump() for i in cold_legs]
+        raw_snaps = [r.dump() for r, _ in cold_pairs]
+        timings, started = [], self.clock()
+        remaining = deadline - mono()
+        if remaining <= 0:
+            return False
+        books = self.fetch_opening_books(cold_legs, timings=timings, timeout_seconds=remaining)
+        fetched_wall, fetched_mono = self.clock(), mono()
+        if len(books) != len(cold_legs) or any(b is None for b in books):
+            return False
+        with self._review_cache_lock:
+            mapping = self.market.mapping
+            if (not active() or any(k not in mapping or mapping[k].dump() != s for k, s in zip(leg_keys, raw_snaps))
+                    or mono() >= deadline):
+                return False
+            attempt = books, timings, started, fetched_wall
+            self._cold_books_cache[cache_key] = (generation, inv_epoch), (resolved_snaps, raw_snaps), fetched_mono, attempt
+            self._cold_books_cache.move_to_end(cache_key)
+            if len(self._cold_books_cache) > 64:
+                self._cold_books_cache.popitem(last=False)
+        return True
+
     def prefetch_cold_instruments(self, instruments, *, deadline=None, generation=None,
-                                  monotonic=None, timeout_seconds=.75):
+                                  monotonic=None, timeout_seconds=.75, include_books=False):
         mono = monotonic or time.monotonic
         if deadline is None:
             deadline = mono() + float(timeout_seconds)
         if generation is None:
             generation = self.cold_generation
-        if (not math.isfinite(deadline) or len(instruments) != 2 or self.ws_covered(instruments)
-                or any(self.market.mapping.get(i.market.key) != i for i in instruments)):
+        inv_epoch = self._cold_invalidate_epoch
+        if not math.isfinite(deadline) or len(instruments) != 2 or self.ws_covered(instruments):
             return False
+        if include_books:
+            try:
+                raw, resolved = self._resolve_cold_instruments(instruments)
+            except Exception:
+                return False
+            if raw is None or any(i != r and i.dump() != res.dump() for i, r, res in zip(instruments, raw, resolved)):
+                return False
+            target_legs = resolved
+        else:
+            if any(self.market.mapping.get(i.market.key) != i for i in instruments):
+                return False
+            target_legs = instruments
         submitted = []
         try:
             with self._cold_lock:
                 if (self._closed or self.phase3_mode != 3 or generation != self.cold_generation
-                        or mono() >= deadline):
+                        or inv_epoch != self._cold_invalidate_epoch or mono() >= deadline):
                     return False
                 self._cold_requests = {k: f for k, f in self._cold_requests.items() if not f.done()}
                 futures = []
-                for inst in instruments:
+                for inst in target_legs:
                     if self._ws_legs([inst]):
                         continue
                     key = inst.market.key
                     future = self._cold_requests.get(key)
                     if future is None:
-                        future = self._cold_prefetch_pool.submit(self._prefetch_cold_leg, inst, deadline, generation, mono)
+                        future = self._cold_prefetch_pool.submit(
+                            self._prefetch_cold_leg, inst, deadline, generation, mono, inv_epoch)
                         self._cold_requests[key] = future
                         submitted.append(future)
                     futures.append(future)
@@ -1594,6 +1733,8 @@ class Engine:
                     complete = future.result(timeout=max(0., deadline - mono())) and complete
                 except Exception:
                     complete = False
+            if complete and include_books:
+                return self._prefetch_cold_books(target_legs, deadline, generation, mono, inv_epoch)
             return complete
         except Exception:
             return False
@@ -1673,7 +1814,18 @@ class Engine:
 
     def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True):
         """纯 USDT 交易对走 V1 基线；含 USDC 或 DEX 腿严格走 V2 有向基线（绝不回退 V1）。"""
-        if self._uses_v2_baseline(instruments):
+        v2 = self._uses_v2_baseline(instruments)
+        if (not persist_unchanged and self._baseline_worker is None
+                and os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'):
+            key = (self._v2_baseline_key(base, instruments) if v2 else
+                   pair_key(base, *(i.market.exchange for i in instruments)))
+            with self._ws_baseline_key_lock:
+                recent = self._recent_ws_baseline_keys
+                recent[key] = self.clock()
+                recent.move_to_end(key)
+                if len(recent) > 1024:
+                    recent.popitem(last=False)
+        if v2:
             return self.baseline.require_v2(
                 base,
                 instruments[0].market.exchange,
@@ -1810,7 +1962,7 @@ class Engine:
         return attempt
 
     def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None,
-                       timeout_seconds=None, ws_epochs=None):
+                       timeout_seconds=None, ws_epochs=None, nonblocking_shadow=False, prefetched_cold_books=None):
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -1818,10 +1970,24 @@ class Engine:
         routed_legs=[n for n,i in enumerate(instruments) if is_oi_routed(i.market)]
         failures=[]
         try:
-            payloads=(self.prewarmer.interests(instruments, self.clock()) if ws_epochs is not None and self.ws_covered(instruments) else
-                      self._cached_or_fetch_oi_payloads(instruments, failures=failures,
+            if ws_epochs is not None and not self.ws_covered(instruments):
+                ws_legs = self._ws_legs(instruments)
+                cold_cache_only = nonblocking_shadow or timeout_seconds is not None
+                payloads = []
+                for inst in instruments:
+                    if inst in ws_legs and is_oi_routed(inst.market):
+                        payloads.extend(self.prewarmer.interests([inst], self.clock()))
+                    else:
+                        payloads.extend(self._cached_or_fetch_oi_payloads(
+                            [inst], failures=failures,
                             watch_enabled=values.get('watch_window_seconds', 0) > 0,
-                            cache_only=timeout_seconds is not None))
+                            cache_only=cold_cache_only))
+            elif ws_epochs is not None and self.ws_covered(instruments):
+                payloads = self.prewarmer.interests(instruments, self.clock())
+            else:
+                payloads = self._cached_or_fetch_oi_payloads(instruments, failures=failures,
+                            watch_enabled=values.get('watch_window_seconds', 0) > 0,
+                            cache_only=nonblocking_shadow or timeout_seconds is not None)
         except Exception:
             raise oi_missing_error(instruments,routed_legs,'payload','request_failed',failures) from None
         payload_count=len(payloads or ())
@@ -1834,10 +2000,25 @@ class Engine:
         stress = values.get('funding_stress_seconds', -1)
         min_net = dec(values['min_excess_bps'])
         min_target = dec(values.get('min_target_net_bps', 5))
-        retries = BOOK_RETRIES if timeout_seconds is None and ws_epochs is None else 0
+        retries = BOOK_RETRIES if not nonblocking_shadow and timeout_seconds is None and ws_epochs is None else 0
         for attempt in range(retries+1):
             top_gap = None
-            if attempt == 0 and prefetched_book_attempt is not None:
+            if nonblocking_shadow:
+                ws_legs = self._ws_legs(instruments)
+                cold_legs = [i for i in instruments if i not in ws_legs]
+                timings, started = [], self.clock()
+                by_key = {}
+                if cold_legs:
+                    if prefetched_cold_books is None or prefetched_cold_books[0] != cold_legs:
+                        raise AdmissionError('book_stale')
+                    cold_books, timings, started, fetched = prefetched_cold_books[1]
+                    by_key.update((i.market.key, b) for i, b in zip(cold_legs, cold_books))
+                if ws_legs:
+                    fresh, _ = self._ws_snapshot(ws_legs, limits, ws_epochs)
+                    by_key.update((i.market.key, b) for i, b in zip(ws_legs, fresh))
+                    fetched = self.clock()
+                books = [by_key.get(i.market.key) for i in instruments]
+            elif attempt == 0 and prefetched_book_attempt is not None:
                 books, timings, started, fetched = prefetched_book_attempt
             else:
                 started=self.clock()
@@ -2473,6 +2654,37 @@ class Engine:
                 and self.store is self.baseline.store and _native_baseline_store(self.store)
                 and all(method_unhooked(self.baseline, name, original) for name, original in _BASELINE_WRITERS.items()))
 
+    def _sync_baseline_hot_keys(self, now):
+        with self._ws_baseline_key_lock:
+            recent = self._recent_ws_baseline_keys
+            for key, stamp in list(recent.items()):
+                if stamp <= now - 3600:
+                    del recent[key]
+            pinned = set(recent)
+        by_base = {}
+        for inst in self.ws_markets.values():
+            if supported_base(inst.base):
+                by_base.setdefault(inst.base, []).append(inst)
+        for base, legs in by_base.items():
+            for left, right in combinations(legs, 2):
+                if left.market.exchange == right.market.exchange:
+                    continue
+                try:
+                    if self._uses_v2_baseline((left, right)):
+                        for ordered in ((left, right), (right, left)):
+                            if len(pinned) < 2048:
+                                pinned.add(self._v2_baseline_key(base, ordered))
+                    else:
+                        pinned.add(pair_key(base, left.market.exchange, right.market.exchange))
+                except ValueError:
+                    continue
+                if len(pinned) >= 2048:
+                    break
+            if len(pinned) >= 2048:
+                break
+        self.baseline._cache.pin_hot_keys(pinned)
+        return pinned
+
     def _baseline_fallback_event(self, event_id, reason):
         with self.store.transaction():
             if not self.store.db.execute('SELECT 1 FROM events WHERE kind=? AND cid=? LIMIT 1',
@@ -2505,6 +2717,27 @@ class Engine:
         else:
             fallback()
 
+    def _baseline_v2_error(self, error):
+        details = exception_details(error)
+        self.background_error('exec-baseline-v2', details['error_type'], details['location'])
+
+    def _persist_baseline_round(self, mids, bases, started, observations, sample_now):
+        if (self._baseline_worker is None and os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'
+                and self._native_baseline_writer()):
+            pinned = self._sync_baseline_hot_keys(started)
+            self.baseline.record_pipeline(
+                mids, bases, started, observations, sample_now, pinned, active=self._baseline_write_active,
+                quotes_valid=lambda: started <= self.clock() <= started + 20, on_v2_error=self._baseline_v2_error)
+            return
+        try:
+            self._record_baseline(mids, bases, started, started + 20 if mids else None)
+        finally:
+            if observations is not None:
+                try:
+                    self._persist_v2_observations(observations, sample_now)
+                except Exception as error:
+                    self._baseline_v2_error(error)
+
     def refresh_baselines(self):
         bases=self.bases or ()
         started=self.clock()
@@ -2517,7 +2750,7 @@ class Engine:
                 mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])
             except Exception:
                 # Even a whole-round failure invalidates the old reference set.
-                self._record_baseline({}, bases, started, None)
+                self._persist_baseline_round({}, bases, started, None, started)
                 raise
             # Computation never owns the account/admission lock. Every bounded write
             # checks _closed under that same lock, including final quote publication.
@@ -2527,16 +2760,8 @@ class Engine:
                 observations, sample_now = self._capture_v2_observations(started)
             except Exception as error:
                 observations, sample_now = (), started
-                details = exception_details(error)
-                self.background_error('exec-baseline-v2', details['error_type'], details['location'])
-            try:
-                self._record_baseline(mids, bases, started, started + 20 if mids else None)
-            finally:
-                try:
-                    self._persist_v2_observations(observations, sample_now)
-                except Exception as error:
-                    details = exception_details(error)
-                    self.background_error('exec-baseline-v2', details['error_type'], details['location'])
+                self._baseline_v2_error(error)
+            self._persist_baseline_round(mids, bases, started, observations, sample_now)
             prune_fn = getattr(self.store, 'prune_old_history', None)
             prune_now = self.clock()
             if callable(prune_fn) and not self._closed and prune_now - self._last_history_prune >= 300:
@@ -3543,9 +3768,289 @@ class Engine:
                 raise ValueError('volume_too_low')
         return turnovers
 
-    def ingest(self,payload):
+    def ingest(self, payload, *, nonblocking_shadow=False):
         with self._coordinator_lock:
-            return self._ingest(payload)
+            return self._ingest(payload, nonblocking_shadow=nonblocking_shadow)
+
+    @property
+    def prewarmer(self):
+        return self._prewarmer
+
+    @prewarmer.setter
+    def prewarmer(self, warmer):
+        with self._ws_retry_lock:
+            if warmer is self._prewarmer:
+                return
+            old = getattr(self._prewarmer, 'set_update_callback', None)
+            if old is not None:
+                old(None)
+            self._ws_preflight_retry.clear()
+            self._ws_retry_ready.clear()
+            self._prewarmer = warmer
+            register = getattr(warmer, 'set_update_callback', None)
+            if register is not None:
+                register(lambda keys: self._ws_prewarm_updated(warmer, keys))
+
+    def _expire_ws_retries(self, now):
+        for key, (candidate, _) in list(self._ws_preflight_retry.items()):
+            if not 0 <= now - candidate.received_at <= 1:
+                del self._ws_preflight_retry[key]
+                self._ws_retry_ready.discard(key)
+                self.ws_diag_counts['stale_dropped'] += 1
+
+    def _ws_prewarm_updated(self, source, keys):
+        with self._ws_retry_lock:
+            if (source is not self._prewarmer or not self._ws_preflight_retry
+                    or os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') == '0'):
+                return
+            self._expire_ws_retries(self.clock())
+            for key, (candidate, legs) in list(self._ws_preflight_retry.items()):
+                if key[0] in keys or key[1] in keys:
+                    self._requeue_ws_preflight(key, candidate, legs)
+
+    def _drain_ws_preflight_retries(self):
+        with self._ws_retry_lock:
+            if not self._ws_retry_ready or os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') == '0':
+                return
+            self._expire_ws_retries(self.clock())
+            for key in list(self._ws_retry_ready):
+                entry = self._ws_preflight_retry.get(key)
+                if entry is None:
+                    self._ws_retry_ready.discard(key)
+                    continue
+                if not self._requeue_ws_preflight(key, entry[0], entry[1]):
+                    break
+
+    def _requeue_ws_preflight(self, key, candidate, legs):
+        # CandidateBus.pop still checks epochs and live FX. Insert only while
+        # this exact crossing is active, and never overwrite a newer WS hint.
+        bus = self.ws_books.bus if self.ws_books is not None else None
+        if bus is None:
+            self._ws_preflight_retry.pop(key, None)
+            self._ws_retry_ready.discard(key)
+            return True
+        with bus._lock:
+            crossing = bus._crossings.get(key)
+            if (crossing is None or crossing.epochs != candidate.token.epochs
+                    or crossing.first_seen_at != candidate.first_seen_at
+                    or any(bus._instruments.get(i.market.key) != i for i in legs)):
+                self._ws_preflight_retry.pop(key, None)
+                self._ws_retry_ready.discard(key)
+                return True
+            if not 0 <= self.clock() - candidate.received_at <= 1:
+                self._ws_preflight_retry.pop(key, None)
+                self._ws_retry_ready.discard(key)
+                self.ws_diag_counts['stale_dropped'] += 1
+                return True
+            # Topology reconciliation owns deletion of keys from _ws_recent.
+            # Invalidate the value in place so its concurrent cleanup stays safe.
+            self._ws_recent[key] = None
+            if key in bus._pending:
+                self._ws_preflight_retry.pop(key, None)
+                self._ws_retry_ready.discard(key)
+                return True
+            if len(bus._pending) >= bus.capacity:
+                # Keep bounded retry item until a bus slot opens or 1s expires.
+                self._ws_retry_ready.add(key)
+                return False
+            bus._pending[key] = candidate
+            self._ws_preflight_retry.pop(key, None)
+            self._ws_retry_ready.discard(key)
+        bus.hub.notify('candidate')
+        return True
+
+    def _remember_ws_preflight(self, candidate, legs):
+        key = (candidate.buy_key, candidate.sell_key)
+        with self._ws_retry_lock:
+            now = self.clock()
+            self._expire_ws_retries(now)
+            if not 0 <= now - candidate.received_at <= 1:
+                self.ws_diag_counts['stale_dropped'] += 1
+                return
+            retry = self._ws_preflight_retry
+            retry[key] = (candidate, tuple(legs))
+            self._ws_retry_ready.discard(key)
+            retry.move_to_end(key)
+            if len(retry) > 64:
+                evicted_key, _ = retry.popitem(last=False)
+                self._ws_retry_ready.discard(evicted_key)
+            # A publication between screening and registration already sent
+            # its notification. Close that race with the original version.
+            versions = getattr(self.prewarmer, 'preflight_versions', None)
+            revision = self._ws_recent.get(key)
+            if versions and revision and len(revision) > 2 and versions(key) != revision[2]:
+                self._requeue_ws_preflight(key, candidate, legs)
+
+    def _ws_baseline_ready(self, base, instruments, now, limits=None):
+        is_v2 = self._uses_v2_baseline(instruments)
+        key = (self._v2_baseline_key(base, instruments) if is_v2
+               else pair_key(base, *(i.market.exchange for i in instruments)))
+        reverse = not is_v2 and len(instruments) == 2 and instruments[0].market.exchange > instruments[1].market.exchange
+        since = now - WINDOW_SECONDS
+        state = revision = None
+        fast = (isinstance(self.store, Store)
+                and method_unhooked(self.store, 'baseline_state', _ORIG_STORE_BASELINE_STATE)
+                and method_unhooked(self.store, 'baseline_revision', _ORIG_STORE_BASELINE_REVISION)
+                and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
+                and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META)
+                and method_unhooked(self.baseline, '_is_window_truncated', _ORIG_BASELINE_WINDOW_TRUNCATED))
+        with getattr(self.store, 'lock', nullcontext()):
+            in_txn = bool(getattr(getattr(self.store, 'db', None), 'in_transaction', False))
+            if fast and not in_txn:
+                self._ws_preflight_sql['baseline_state'] += 1
+                self._ws_preflight_sql['baseline_revision'] += 1
+                row = self.store.db.execute(
+                    "SELECT s.key, s.baseline_bps, s.mad_bps, s.count, s.first_at, s.latest_at,"
+                    " s.ready, s.blocked, s.checked_at, s.at,"
+                    " coalesce(r.inserted, 0), coalesce(r.edited, 0), r.edited_at,"
+                    " coalesce((SELECT rev FROM meta_revision WHERE key='pair_cooldowns'), 0),"
+                    " (SELECT 1 FROM meta WHERE key='pair_cooldowns'),"
+                    " (SELECT value FROM meta WHERE key='baseline_samples_pruned_before')"
+                    " FROM baseline_state s"
+                    " LEFT JOIN baseline_revision r ON r.pair_key=s.key"
+                    " WHERE s.key=?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    return False
+                candidate_state = state_row(row[:10])
+                checked = candidate_state.get('checked_at')
+                if (candidate_state.get('ready') is not True or candidate_state.get('blocked') is not False
+                        or type(checked) not in (int, float) or not math.isfinite(checked)
+                        or not 0 <= now - checked < RECHECK_SECONDS):
+                    return False
+                cd_rev = (row[13], row[14] is not None)
+                known_cd_rev, cooldowns = self._ws_pair_cooldowns
+                if known_cd_rev == cd_rev or not cd_rev[1]:
+                    if not cd_rev[1]:
+                        cooldowns = {}
+                        self._ws_pair_cooldowns = cd_rev, cooldowns
+                    if cooldowns.get(key, 0) > now:
+                        return False
+                    pruned_raw = row[15]
+                    if pruned_raw is not None:
+                        pruned = json.loads(pruned_raw)
+                        if type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned:
+                            return False
+                    state = candidate_state
+                    revision = (row[10], row[11], row[12])
+            if state is None:
+                snap_fn = getattr(self.store, 'read_snapshot', None)
+                with snap_fn() if callable(snap_fn) and not in_txn else nullcontext():
+                    rev, cooldowns = self._ws_pair_cooldowns
+                    rev, updated, changed = self.store.meta_if_changed('pair_cooldowns', rev, {})
+                    if changed:
+                        cooldowns = updated
+                        self._ws_pair_cooldowns = rev, cooldowns
+                    if cooldowns.get(key, 0) > now:
+                        return False
+                    self._ws_preflight_sql['baseline_state'] += 1
+                    state = self.store.baseline_state(key)
+                    checked = state.get('checked_at')
+                    if (state.get('ready') is not True or state.get('blocked') is not False
+                            or type(checked) not in (int, float) or not math.isfinite(checked)
+                            or not 0 <= now - checked < RECHECK_SECONDS):
+                        return False
+                    if self.baseline._is_window_truncated(since):
+                        return False
+                    # Prove enough *surviving* samples in the same snapshot as state/cooldowns.
+                    self._ws_preflight_sql['baseline_revision'] += 1
+                    revision = self.store.baseline_revision(key)
+        entry = self.baseline._cache.get(key)
+        cached_hit = entry is not None and entry.revision == revision and bool(entry.stamps_bytes)
+        if cached_hit:
+            stamps = memoryview(entry.stamps_bytes).cast('d')
+            first = bisect_left(stamps, since)
+            ready = first < len(stamps) and _round_ready(
+                dict(count=len(stamps) - first, first_at=stamps[first], latest_at=stamps[-1]), now)
+        else:
+            first = state.get('first_at')
+            latest = state.get('latest_at')
+            count_val = state.get('count')
+            ready = (type(first) in (int, float) and math.isfinite(first)
+                     and type(latest) in (int, float) and math.isfinite(latest)
+                     and type(count_val) in (int, float) and math.isfinite(count_val)
+                     and first >= since
+                     and revision[0] >= count_val and (revision[2] is None or revision[2] < first)
+                     and _round_ready(state, now))
+        if not ready:
+            return False
+        if limits is not None:
+            exact_cache = (
+                cached_hit and entry.context == arithmetic_context()
+                and entry.since <= since <= now
+                and (entry.no_future or now <= entry.until)
+                and (entry.stats.get('first_at') is None or entry.stats['first_at'] >= since)
+                and (entry.stats.get('latest_at') is None or entry.stats['latest_at'] <= now)
+            )
+            if exact_cache:
+                if reverse:
+                    if not entry.reversed_stats:
+                        return False
+                    flat_state = dict(entry.stats, **entry.reversed_stats)
+                else:
+                    flat_state = entry.stats
+            else:
+                if reverse:
+                    return False
+                first = state.get('first_at')
+                latest = state.get('latest_at')
+                count_val = state.get('count')
+                # Persisted median/MAD is exact only when no sample entered, slid out, or lies in the future.
+                if (type(first) not in (int, float) or not math.isfinite(first) or first < since
+                        or type(latest) not in (int, float) or not math.isfinite(latest) or latest > now
+                        or type(count_val) not in (int, float) or revision[0] != count_val
+                        or (revision[2] is not None and revision[2] >= first)):
+                    return False
+                flat_state = state
+            try:
+                limits.flat(flat_state)
+            except Exception:
+                return False
+        return True
+
+    def _check_ws_preflight(self, instruments, limits, values=None):
+        try:
+            funding = self._phase3_funding(instruments, cache_only=True)
+            if (not isinstance(funding, (list, tuple)) or len(funding) != 2
+                    or any(not isinstance(row, dict) or not row for row in funding)):
+                raise ValueError
+        except Exception:
+            raise AdmissionError('funding_unavailable') from None
+        limits.funding(funding)
+        watch_on = bool(values and values.get('watch_window_seconds', 0) > 0)
+
+        def check_funding_details():
+            now = dec(self.clock())
+            for row in funding:
+                if (not row.get('history_ok') or any(row.get(k) is None or isinstance(row[k], bool)
+                                                    for k in ('captured_at', 'next'))
+                        or not 0 <= now - dec(row['captured_at']) <= 300
+                        or dec(row['next']) - now < open_buffer_seconds(row)):
+                    raise AdmissionError('funding_unknown_or_near')
+            for row in funding:
+                try:
+                    check_funding_blacklist_row(row)
+                except ValueError:
+                    raise AdmissionError('funding_blacklist') from None
+
+        def check_oi():
+            routed = [n for n, inst in enumerate(instruments) if is_oi_routed(inst.market)]
+            if routed:
+                try:
+                    rows = self.prewarmer.interests(instruments, self.clock())
+                    if len(rows or ()) != len(instruments) or any(not rows[n] for n in routed):
+                        raise ValueError
+                except Exception:
+                    raise AdmissionError('oi_missing') from None
+
+        if watch_on:
+            check_funding_details()
+            check_oi()
+        else:
+            check_oi()
+            check_funding_details()
 
     def ws_diag_metrics(self):
         def summary(samples):
@@ -3553,7 +4058,12 @@ class Engine:
             return dict(count=row.get('count', 0), p50_ms=row.get('p50_ms'),
                         p95_ms=row.get('p95_ms'), max_ms=row.get('max_ms'))
 
-        return dict(counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
+        stages = {}
+        stage_map = getattr(self, '_ws_review_stages', None)
+        if stage_map and (stage_map['preflight'] or stage_map['baseline']):
+            stages['review_stages_ms'] = {k: summary(v) for k, v in stage_map.items()}
+            stages['preflight_sql_counts'] = dict(getattr(self, '_ws_preflight_sql', {}))
+        return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
                     first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
                     review_by_reason={k: summary(v) for k, v in self._ws_review_by_reason.copy().items()})
 
@@ -3613,10 +4123,22 @@ class Engine:
                 return
             key = (candidate.buy_key, candidate.sell_key)
             revision = (candidate.token.epochs, candidate.token.revisions)
-            if self._ws_recent.get(key) == revision:
+            if os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') != '0':
+                versions = getattr(self.prewarmer, 'preflight_versions', None)
+                try:
+                    cfg_ver = self.settings.read()['version']
+                except Exception:
+                    cfg_ver = object()
+                revision += (versions(key) if versions else None, cfg_ver)
+            with self._ws_retry_lock:
+                duplicate = self._ws_recent.get(key) == revision
+                if not duplicate:
+                    self._ws_recent[key] = revision
+                    self._ws_preflight_retry.pop(key, None)
+                    self._ws_retry_ready.discard(key)
+            if duplicate:
                 self.ws_diag_counts['dedup_skipped'] += 1
                 return
-            self._ws_recent[key] = revision
             total_ms = (now - candidate.received_at) * 1000
             pushed_at = candidate.updated_at or candidate.enqueued_at
             rx_ms = min(total_ms, max(0.0, (pushed_at - candidate.received_at) * 1000))
@@ -3647,6 +4169,11 @@ class Engine:
     def _finish_watch(self, item, reason, stage, **details):
         self.store.skip(item.trigger_id, reason, stage=stage, watch_attempts=item.attempts, **details)
         self._watch.pop(item.key)
+        wp = getattr(self, '_watch_prefetch', None)
+        if wp is not None:
+            prev = wp.pop(item.key, None)
+            if prev is not None:
+                prev[1].cancel()
 
     def _abandon_watches(self):
         for item in list(self._watch.values()):
@@ -3670,9 +4197,39 @@ class Engine:
             item = min(self._watch.values(), key=lambda candidate: candidate.next_at, default=None)
             if item is None or item.next_at > now or not self.can_open():
                 return False
+            nonblocking = (self.phase3_mode == 3
+                           and os.environ.get('CROSSEX_OPTW_SHADOW_PREFETCH', '1') != '0'
+                           and os.environ.get('CROSSEX_OPTW_COLD_PREFETCH', '1') != '0')
+            if nonblocking:
+                wp = self._watch_prefetch
+                pending_job = wp.get(item.key)
+                mono_now = time.monotonic()
+                if pending_job is not None:
+                    deadline, future = pending_job
+                    if not future.done() and mono_now < deadline:
+                        return False
+                    wp.pop(item.key, None)
+                    if not future.done():
+                        future.cancel()
+                else:
+                    try:
+                        raw = [self.market.mapping[k] for k in item.key]
+                        resolved = self.universe.resolve(raw)
+                        cold_legs = [inst for inst in resolved if not self._ws_legs([inst])]
+                    except Exception:
+                        cold_legs = []
+                        resolved = None
+                    if cold_legs and not self._has_fresh_cold_books(cold_legs, now, mono_now, pair_key=item.key):
+                        deadline = mono_now + .75
+                        gen = self.cold_generation
+                        future = self._cold_prefetch_pool.submit(
+                            self.prefetch_cold_instruments, resolved,
+                            deadline=deadline, generation=gen, include_books=True)
+                        wp[item.key] = (deadline, future)
+                        return False
             item.attempts += 1
             self.last_ingest_yielded = False
-            self._review_claimed(item.payload, item.claimed_at, item=item)
+            self._review_claimed(item.payload, item.claimed_at, item=item, nonblocking_shadow=nonblocking)
             return self.last_ingest_yielded
 
     def _watch_rejection(self, payload, key, claimed_at, config, reason, item, pause_epoch):
@@ -3697,7 +4254,7 @@ class Engine:
             if now >= item.expires_at or item.attempts > len(WATCH_OFFSETS):
                 self._finish_watch(item, reason, 'watch_expired')
 
-    def _ingest(self,payload):
+    def _ingest(self, payload, *, nonblocking_shadow=False):
         self.last_ingest_yielded=False
         now=self.clock()
         identity=payload.get('id')
@@ -3712,7 +4269,7 @@ class Engine:
         if reason is not None or not self.can_open():
             self.store.skip(identity,'filter_or_open_gate')
             return
-        return self._review_claimed(payload, now)
+        return self._review_claimed(payload, now, nonblocking_shadow=nonblocking_shadow)
 
     def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, **review_options):
         values = config['values']
@@ -3758,10 +4315,11 @@ class Engine:
                 quote['fx_band'] = deepcopy(fx_band)
             return books, quote, evidence, True
 
-    def _review_claimed(self, payload, claimed_at, *, item=None, candidate=None, screening=None):
+    def _review_claimed(self, payload, claimed_at, *, item=None, candidate=None, screening=None, nonblocking_shadow=False):
         with ExitStack() as open_stack:
             return self._review_claimed_with_stack(
-                payload, claimed_at, item=item, candidate=candidate, open_stack=open_stack, screening=screening)
+                payload, claimed_at, item=item, candidate=candidate, open_stack=open_stack, screening=screening,
+                nonblocking_shadow=nonblocking_shadow)
 
     def _require_current_mapping(self, now):
         mapping_at = (self.store.meta_at('mapping') if hasattr(self.store, 'meta_at')
@@ -3769,11 +4327,30 @@ class Engine:
         if isinstance(mapping_at, bool) or now - mapping_at > 21600:
             raise ValueError('reference_data_stale')
 
-    def _review_claimed_with_stack(self, payload, claimed_at, *, item=None, candidate=None, open_stack, screening=None):
+    def _review_claimed_with_stack(self, payload, claimed_at, *, item=None, candidate=None, open_stack, screening=None,
+                                   nonblocking_shadow=False):
+        nonblocking_shadow = nonblocking_shadow and candidate is None
+        preflight = candidate is not None and os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') != '0'
+        ws_legs = ()
+        preflight_registered = False
+        if candidate is not None:
+            stage, stage_start = 'pre_baseline', perf_counter()
+            review_stages = getattr(self, '_ws_review_stages', None)
+
+            def next_stage(name):
+                nonlocal stage, stage_start
+                end = perf_counter()
+                if stage is not None and review_stages is not None:
+                    review_stages[stage].append((end - stage_start) * 1000)
+                stage, stage_start = name, end
+
+            open_stack.callback(next_stage, None)
         identity = payload['id'] if candidate is None else 'ws-' + uuid.uuid4().hex
         observed = candidate is not None and self.phase3_mode == 1
         claimed = False
         context = dict(source='shadow' if candidate is None else 'ws')
+        if nonblocking_shadow:
+            context['nonblocking_shadow'] = True
         hot = False
         now = self.clock()
         watch_eligible = False
@@ -3858,16 +4435,43 @@ class Engine:
                 raise ValueError('position_limit')
             if candidate is None:
                 self._require_current_mapping(now)
-            baseline = self._require_pair_baseline(base, instruments, persist_unchanged=candidate is None)
+            if preflight:
+                next_stage('preflight')
+                ws_legs = self._ws_legs(instruments)
+                self.prewarmer.prioritize(ws_legs)
+                self.requested_markets.update(i.market.key for i in instruments)
+                if len(ws_legs) == len(instruments) and self._ws_baseline_ready(base, instruments, self.clock(), opening_limits):
+                    cached_turnovers = getattr(self.market, 'cached_turnovers', None)
+                    if cached_turnovers is not None:
+                        try:
+                            self.validate_volumes(instruments, values, cached_turnovers(instruments))
+                        except ValueError as vol_error:
+                            if str(vol_error) == 'volume_too_low':
+                                raise
+                    try:
+                        self._check_ws_preflight(instruments, opening_limits, values)
+                    except AdmissionError:
+                        self.ws_diag_counts['preflight_rejected'] += 1
+                        self._remember_ws_preflight(candidate, ws_legs)
+                        preflight_registered = True
+                        raise
+            if candidate is not None:
+                next_stage('baseline')
+            baseline = self._require_pair_baseline(base, instruments,
+                                                   persist_unchanged=candidate is None and not nonblocking_shadow)
+            if candidate is not None:
+                next_stage('post_baseline')
             # Baseline maintenance above can write. The WS book review below is
             # cache-only and ends before claims, leverage changes or order gates.
             review_reads = getattr(self.store, 'review_read_cache', nullcontext) if candidate is not None else nullcontext
             with ExitStack() as book_screening:
                 book_screening.enter_context(review_reads())
                 opening_limits.flat(baseline)
-                ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
+                if not preflight:
+                    ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 or hot else []
                 if ws_legs:
-                    self.prewarmer.prioritize(ws_legs)
+                    if not preflight:
+                        self.prewarmer.prioritize(ws_legs)
                     _, token = self._ws_snapshot(ws_legs, opening_limits, candidate.token.epochs if candidate else None,
                                                  build_books=False)
                     context.update(ws_epochs=token.epochs, phase3_version=self.phase3_version, ws_session=self.ws_session)
@@ -3882,17 +4486,18 @@ class Engine:
                             raise
                 # 越过全部纯本地门禁，进入可能触发公私网络 I/O 或下单执行的重度阶段
                 self.last_ingest_yielded=True
-                self.requested_markets.update(i.market.key for i in instruments)
+                if not preflight:
+                    self.requested_markets.update(i.market.key for i in instruments)
                 try:
                     fees=self.fees_for(instruments)
                 except ValueError:
-                    if item is not None or hot:
+                    if item is not None or hot or nonblocking_shadow:
                         raise AdmissionError('actual_fee_missing_or_stale') from None
                     self.accounts.fees(instruments)
                     fees=self.fees_for(instruments)
                 pending_leverage = None
                 try:
-                    if (item is not None or hot) and isinstance(self.accounts, Accounts):
+                    if (item is not None or hot or nonblocking_shadow) and isinstance(self.accounts, Accounts):
                         self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
                     elif (not self.live and not self.executor.live and isinstance(self.accounts, Accounts)
                             and 'check_instruments' not in vars(self.accounts)):
@@ -3915,20 +4520,22 @@ class Engine:
                         self._finish_watch(item, 'open_gate_changed', 'watch_abandoned')
                         return
                     review_options['timeout_seconds'] = 0.75
-                elif not ws_legs and self._review_cache_enabled() and self._has_cold_review_dependency(instruments):
+                elif (not nonblocking_shadow and not ws_legs and self._review_cache_enabled()
+                      and self._has_cold_review_dependency(instruments)):
                     review_options['prefetched_book_attempt'] = self._prefetch_review_books(
                         instruments, fees, baseline, values, opening_limits)
                 try:
-                    funding=(self._phase3_funding(instruments, cache_only=item is not None) if self.phase3_mode >= 2 or hot else
+                    cached_funding = nonblocking_shadow or item is not None
+                    funding=(self._phase3_funding(instruments, cache_only=cached_funding) if self.phase3_mode >= 2 or hot else
                              self._cached_or_fetch_funding(instruments, watch_enabled=values.get('watch_window_seconds', 0) > 0,
-                                                           cache_only=item is not None))
+                                                           cache_only=cached_funding))
                     if (not isinstance(funding,(list,tuple)) or len(funding)!=2
                             or any(not isinstance(row,dict) or not row for row in funding)):
                         raise ValueError('funding_unavailable')
                 except Exception:
                     raise AdmissionError('funding_unavailable') from None
                 opening_limits.funding(funding)
-                turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot
+                turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot or nonblocking_shadow
                            else self.check_volumes(instruments,values))
                 aster_bucket = self._aster_bucket(instruments, turnovers)
                 if aster_bucket is not None:
@@ -3944,12 +4551,24 @@ class Engine:
                     if len(fees) != 2 or any(not 0 <= dec(fee) < dec('.02') for fee in fees):
                         raise AdmissionError('fee_or_market_invalid')
                     watch_eligible = candidate is None
+                if nonblocking_shadow:
+                    review_options['nonblocking_shadow'] = True
+                    cold_legs = [inst for inst in instruments if inst not in ws_legs]
+                    if cold_legs:
+                        cold_attempt = self._take_cold_books(
+                            cold_legs, self.clock(), pair_key=tuple(i.market.key for i in instruments))
+                        if cold_attempt is None:
+                            if item is None:
+                                watch_eligible = False
+                            raise AdmissionError('book_stale')
+                        review_options['prefetched_cold_books'] = cold_legs, cold_attempt
                 review_args = instruments, fees, funding, turnovers, baseline, config
                 books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
                 if candidate is not None:
                     # Rejected WS books need no catalog read. Verify the live
                     # timestamp before qualification, a claim or a leverage change.
                     self._require_current_mapping(self.clock())
+                    next_stage(None)
             if observed:
                 self.ws_counts['qualified'] += 1
                 self._ws_review_reason = 'qualified'
@@ -3975,9 +4594,13 @@ class Engine:
                         if ws_legs:
                             fresh_funding = self._phase3_funding(instruments, cache_only=True, fallback=funding)
                             opening_limits.funding(fresh_funding)
+                            gate_opts = {'ws_epochs': context['ws_epochs']}
+                            if nonblocking_shadow and 'prefetched_cold_books' in review_options:
+                                gate_opts['nonblocking_shadow'] = True
+                                gate_opts['prefetched_cold_books'] = review_options['prefetched_cold_books']
                             self._review_entry(instruments, self.fees_for(instruments), fresh_funding,
                                                self.check_cached_volumes(instruments, values), baseline, config,
-                                               ws_epochs=context['ws_epochs'])
+                                               **gate_opts)
                         for attempt_idx in range(2):
                             snapshot = self._check_review_risk(values)
                             outer_version = snapshot.get('snapshot_version') if isinstance(snapshot, dict) else None
@@ -4037,6 +4660,8 @@ class Engine:
                     raise AdmissionError('open_gate_changed')
                 self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=(item is not None))
                 review_options.pop('prefetched_book_attempt', None)
+                review_options.pop('prefetched_cold_books', None)
+                review_options.pop('nonblocking_shadow', None)
                 if self.phase3_mode >= 2 or hot:
                     funding = self._phase3_funding(instruments, cache_only=True, fallback=funding)
                     opening_limits.funding(funding)
@@ -4081,6 +4706,10 @@ class Engine:
             if candidate is not None:
                 self.ws_counts[reason] += 1
                 self._ws_review_reason = reason
+                if (preflight and not preflight_registered and ws_legs
+                        and reason in ('funding_unavailable', 'funding_diff', 'funding_unknown_or_near',
+                                       'funding_blacklist', 'oi_missing')):
+                    self._remember_ws_preflight(candidate, ws_legs)
                 if reason == 'review_failed_closed':
                     self._record_ws_review_failure(candidate, error)
                 if not claimed:

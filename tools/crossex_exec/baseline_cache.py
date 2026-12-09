@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, getcontext
 import math
 import os
+import sys
 import threading
 
 
@@ -13,6 +14,10 @@ CACHE_BYTES = 96*1024*1024
 CACHE_ENTRIES = 16384
 MAX_WINDOW_BYTES = 128*1024
 _UINT32_REBASE = 0xFFFF_0000
+
+
+def view_enabled():
+    return os.environ.get('CROSSEX_OPTW_BASELINE_VIEW', '1') != '0'
 
 
 def _default_cache_bytes():
@@ -232,6 +237,15 @@ def advance_window(entry, since, now, added):
 
 
 @dataclass(frozen=True)
+class ShortView:
+    lo: int
+    hi: int
+    values: tuple
+    median: Decimal
+    charge: int
+
+
+@dataclass(frozen=True)
 class Window:
     since: float
     until: float
@@ -247,6 +261,9 @@ class Window:
     base_off: int = 0
     base_seq: int = 0
     count: int = 0
+    no_future: bool = False
+    short_views: tuple = (None, None)  # Forward and reverse share the parent revision/context.
+    short_at: float | None = None
 
     def stamps_array(self):
         stamps = array('d')
@@ -283,6 +300,25 @@ class WindowCache:
         self.entries = OrderedDict()
         self.lock = threading.Lock()
         self.admit_new = True
+        self._hot_keys = set()
+        self._short_view_keys = set()
+
+    def pin_hot_keys(self, keys):
+        pinned = set()
+        for key in keys:
+            pinned.add(key)
+            if len(pinned) == 2048:
+                break
+        with self.lock:
+            self._hot_keys = pinned
+
+    def is_hot(self, key):
+        with self.lock:
+            return key in self._hot_keys
+
+    def _admission_closed(self, key, evict):
+        return (not self.admit_new and not evict and key not in self.entries
+                and key not in self._hot_keys)
 
     def get(self, key):
         with self.lock:
@@ -295,11 +331,14 @@ class WindowCache:
     def retain(self, bases, *, include_v2=True):
         bases = set(bases)
         with self.lock:
+            self._hot_keys = {key for key in self._hot_keys if _cache_key_base(key) in bases
+                              or (not include_v2 and key.startswith('v2|'))}
             for key in tuple(self.entries):
                 if not include_v2 and key.startswith('v2|'):
                     continue
                 if _cache_key_base(key) not in bases:
                     self.bytes -= self.entries.pop(key).charge
+                    self._short_view_keys.discard(key)
                     self.admit_new = True
 
     def prune_expired_v2(self, cutoff):
@@ -312,13 +351,15 @@ class WindowCache:
                 latest = entry.stats.get('latest_at')
                 if entry.until < cutoff or (latest is not None and latest < cutoff):
                     self.bytes -= self.entries.pop(key).charge
+                    self._hot_keys.discard(key)
+                    self._short_view_keys.discard(key)
                     self.admit_new = True
 
     def put(self, key, since, until, revision, rows, stats, *, evict=False):
         if not rows:
             return self.put_columns(key, since, until, revision, array('d'), (), stats, evict=evict)
         with self.lock:
-            if not evict and key not in self.entries and not self.admit_new:
+            if self._admission_closed(key, evict):
                 return
         if 2+9*len(rows)+sum(len(r[1]) for r in rows) > MAX_WINDOW_BYTES:
             return
@@ -326,7 +367,8 @@ class WindowCache:
         values = [r[1] for r in rows]
         return self.put_columns(key, since, until, revision, stamps, values, stats, evict=evict)
 
-    def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False, values_dec=None):
+    def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False,
+                    values_dec=None, no_future=False):
         # SQLite REAL timestamps are already doubles. Bps retain their exact
         # Decimal text/scale; only one window is ever decoded into Python rows.
         count = len(val_strs)
@@ -339,30 +381,32 @@ class WindowCache:
                 old = self.entries.pop(key, None)
                 if old is not None:
                     self.bytes -= old.charge
+                    self._short_view_keys.discard(key)
                     self.admit_new = True
             return
         with self.lock:
-            if not evict and key not in self.entries and not self.admit_new:
+            if self._admission_closed(key, evict):
                 return
         built = build_indexed_window(stamps, val_strs, values_dec=values_dec)
         if built is None:
             return
         stamps_arr, vbytes, offsets, order, base_off, base_seq, _ = built
         return self.put_indexed(key, since, until, revision, stamps_arr, vbytes, offsets, order,
-                                base_off, base_seq, stats, evict=evict)
+                                base_off, base_seq, stats, evict=evict, no_future=no_future)
 
     def put_indexed(self, key, since, until, revision, stamps_arr, vbytes, offsets, order,
-                    base_off, base_seq, stats, *, evict=False):
+                    base_off, base_seq, stats, *, evict=False, no_future=False):
         count = len(stamps_arr)
         if not count:
             with self.lock:
                 old = self.entries.pop(key, None)
                 if old is not None:
                     self.bytes -= old.charge
+                    self._short_view_keys.discard(key)
                     self.admit_new = True
             return
         with self.lock:
-            if not evict and key not in self.entries and not self.admit_new:
+            if self._admission_closed(key, evict):
                 return
         stamps_bytes = stamps_arr.tobytes()
         offsets_bytes = offsets.tobytes()
@@ -372,42 +416,63 @@ class WindowCache:
         # Legacy Decimal result strings can be large even for a one-row window.
         data_bytes = len(vbytes) + len(stamps_bytes) + len(offsets_bytes) + len(order_bytes)
         charge = data_bytes + 4096 + 4*len(key) + sum(4*len(v) for v in stats.values() if isinstance(v, str))
-        if charge > self.budget:
-            return
         entry = Window(since, until, revision, vbytes, dict(stats), arithmetic_context(), charge,
-                       None, stamps_bytes, offsets_bytes, order_bytes, base_off, base_seq, count)
+                       None, stamps_bytes, offsets_bytes, order_bytes, base_off, base_seq, count, no_future)
         with self.lock:
-            # A scan larger than the budget must not evict every useful entry on
-            # each round. Keep the admitted working set; misses use exact DB
-            # windows. Removed/empty windows reopen admission. Existing entries
-            # may evict an older one only when their own payload grows.
-            if not evict and key not in self.entries and (not self.admit_new or self.bytes+charge > self.budget
-                                           or len(self.entries) >= CACHE_ENTRIES):
+            enabled = view_enabled()
+            if not enabled and self._short_view_keys:
+                for ek in tuple(self._short_view_keys):
+                    ev = self.entries.get(ek)
+                    if ev is not None and ev.short_views != (None, None):
+                        drop = sum(v.charge for v in ev.short_views if v is not None)
+                        self.entries[ek] = replace(ev, short_views=(None, None), short_at=None,
+                                                   charge=ev.charge - drop)
+                        self.bytes -= drop
+                self._short_view_keys.clear()
+            pinned = key in self._hot_keys
+            hot = evict or pinned
+            old = self.entries.get(key)
+            available = self.budget - self.bytes + (old.charge if old else 0)
+            full = old is None and len(self.entries) >= CACHE_ENTRIES
+            if charge > self.budget:
+                if not hot:
+                    self.admit_new = False
+                return
+            if not hot and (
+                    (old is None and not self.admit_new) or charge > available or full):
                 self.admit_new = False
                 return
-            old = self.entries.pop(key, None)
+            if not pinned and (self.bytes + charge - (old.charge if old else 0) > self.budget or full):
+                hot_bytes = sum(ev.charge for ek, ev in self.entries.items() if ek in self._hot_keys and ek != key)
+                hot_count = sum(1 for ek in self.entries if ek in self._hot_keys and ek != key)
+                if hot_bytes + charge > self.budget or hot_count >= CACHE_ENTRIES:
+                    return
             if old is not None:
-                self.bytes -= old.charge
+                self.bytes -= self.entries.pop(key).charge
+                self._short_view_keys.discard(key)
             while self.entries and (self.bytes+charge > self.budget or len(self.entries) >= CACHE_ENTRIES):
-                _, old = self.entries.popitem(last=False)
-                self.bytes -= old.charge
+                victim = next(iter(self.entries))
+                if victim in self._hot_keys:
+                    victim = next((k for k in self.entries if k not in self._hot_keys), victim)
+                self.bytes -= self.entries.pop(victim).charge
+                self._short_view_keys.discard(victim)
             self.entries[key] = entry
             self.bytes += charge
             return vbytes
 
-    def touch(self, key, since, until, revision, *, payload, stamps_bytes):
+    def touch(self, key, since, until, revision, *, payload, stamps_bytes, no_future=False):
         """无新增样本且窗口首尾未变时推进缓存时间边界，避免静默键 until 漂移过旧。"""
         with self.lock:
             entry = self.entries.get(key)
             if (entry is None or entry.payload is not payload
                     or not entry.stamps_bytes or entry.stamps_bytes is not stamps_bytes
                     or entry.revision != revision
-                    or not (entry.since <= since <= entry.until < until)
+                    or not (entry.since <= since <= entry.until <= until)
                     or (entry.stats['first_at'] is not None and entry.stats['first_at'] < since)
                     or (entry.stats['latest_at'] is not None and entry.stats['latest_at'] > until)):
                 return
             self.entries.move_to_end(key)
-            self.entries[key] = replace(entry, since=since, until=until)
+            self.entries[key] = replace(entry, since=since, until=until, no_future=entry.no_future or no_future)
 
     def put_reversed(self, key, revision, context, reversed_stats, *, payload):
         """Publish only to the exact window used, even if its revision spans multiple windows."""
@@ -419,9 +484,45 @@ class WindowCache:
             extra = sum(4*len(value) for value in reversed_stats.values())
             if entry.charge+extra > self.budget:
                 return
+            if view_enabled() and self.bytes+extra > self.budget:
+                return
             self.entries.move_to_end(key)
             while self.bytes+extra > self.budget:
-                _, old = self.entries.popitem(last=False)
+                ev_key, old = self.entries.popitem(last=False)
                 self.bytes -= old.charge
+                self._short_view_keys.discard(ev_key)
             self.entries[key] = replace(entry, charge=entry.charge+extra, reversed_stats=dict(reversed_stats))
             self.bytes += extra
+
+    def short_view(self, key, parent, reverse, lo, hi, now):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or entry.stamps_bytes is not parent.stamps_bytes:
+                return None
+            last = entry.short_at
+            if last is None or now > last:
+                self.entries[key] = replace(entry, short_at=now)
+            elif now < last:
+                return None
+            view = entry.short_views[reverse]
+            if view is not None and (view.lo, view.hi) == (lo, hi):
+                return view
+
+    def put_short_view(self, key, parent, reverse, lo, hi, now, values, center):
+        # Each direction owns at most one immutable slice. Include Decimal coefficient storage.
+        charge = 512 + sys.getsizeof(values) + sys.getsizeof(center) + sum(map(sys.getsizeof, values))
+        view = ShortView(lo, hi, values, center, charge)
+        with self.lock:
+            entry = self.entries.get(key)
+            if (entry is None or entry.stamps_bytes is not parent.stamps_bytes
+                    or (entry.short_at is not None and now < entry.short_at)):
+                return
+            views = list(entry.short_views)
+            old = views[reverse]
+            extra = charge - (old.charge if old else 0)
+            if self.bytes + extra <= self.budget:
+                views[reverse] = view
+                self.entries[key] = replace(entry, short_views=tuple(views), short_at=now,
+                                            charge=entry.charge+extra)
+                self.bytes += extra
+                self._short_view_keys.add(key)

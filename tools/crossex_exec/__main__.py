@@ -1,6 +1,6 @@
 """python -m tools.crossex_exec run --env-file /private/path (shadow by default)."""
 import argparse
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import replace
@@ -78,6 +78,11 @@ class _ColdPrefetch:
         self.pool = ThreadPoolExecutor(2, thread_name_prefix='cold-prefetch')
         self.jobs = {}
         self.rows = {}
+        self.busy_since = {}
+        self.started_at = {}
+        self._job_claimed = set()
+        self.counts = Counter()
+        self.e2e_ms = deque(maxlen=256)
         raw_mode = getattr(engine, 'phase3_mode', 0)
         raw_gen = getattr(engine, 'cold_generation', 0)
         self.runtime = (raw_mode if type(raw_mode) is int else 0, False)
@@ -96,6 +101,9 @@ class _ColdPrefetch:
             future.cancel()
         self.jobs.clear()
         self.rows.clear()
+        self.busy_since.clear()
+        self.started_at.clear()
+        self._job_claimed.clear()
         return result is not False
 
     def set_runtime(self, mode, stopping):
@@ -104,35 +112,98 @@ class _ColdPrefetch:
             self.runtime = (mode, stopping)
 
     def defer(self, row, mono):
+        return self.defer_action(row, mono) == 'defer'
+
+    def defer_action(self, row, mono, *, nonblocking=False):
         identity = row.get('id') if isinstance(row, dict) else None
         if not isinstance(identity, str) or self.runtime != (3, False):
-            return False
+            return 'ingest'
         now = mono()
         previous = self.rows.get(identity)
         if previous is not None:
-            return self.waiting(previous, now)
+            if not nonblocking:
+                return 'defer' if self.waiting(previous, now) else 'ingest'
+            if previous[1].done():
+                if previous[1] not in self._job_claimed:
+                    self._job_claimed.add(previous[1])
+                    if len(self._job_claimed) > 256:
+                        self._job_claimed.intersection_update(j[1] for j in self.rows.values())
+                    self.counts['ready'] += 1
+                    return 'ingest'
+                # Another waiter already consumed the single-use book from this job.
+                # Re-prefetch for this row within its bounded 3s overall budget.
+                self.rows.pop(identity, None)
+                if now - self.started_at.get(identity, now) >= 3.:
+                    self.counts['timeout_fallback'] += 1
+                    return 'ingest'
+            elif now >= previous[0]:
+                previous[1].cancel()
+                self.counts['timeout_fallback'] += 1
+                return 'ingest'
+            else:
+                return 'defer'
         try:
-            spec = self.engine.cold_shadow_prefetch_spec(row)
+            describe = self.engine.cold_shadow_prefetch_spec
+            options = _supported_options(describe, include_books=True) if nonblocking else {}
+            spec = describe(row, **options)
             deadline = now + .75
-            if spec is None or mono() >= deadline or len(self.rows) >= 600:
-                return False
+            if (spec is None or mono() >= deadline
+                    or (identity not in self.started_at and max(len(self.rows), len(self.started_at)) >= 600)):
+                self.busy_since.pop(identity, None)
+                return 'ingest'
             key, instruments = spec
             self.jobs = {k: job for k, job in self.jobs.items() if not job[1].done()}
             job = self.jobs.get(key)
             if job is None:
                 if len(self.jobs) >= 8:
-                    return False
-                future = self.pool.submit(self.engine.prefetch_cold_instruments, instruments,
-                                          deadline=deadline, generation=self.generation, monotonic=mono)
+                    if not nonblocking:
+                        return 'ingest'
+                    first_busy = self.busy_since.setdefault(identity, now)
+                    self.started_at.setdefault(identity, first_busy)
+                    if now - first_busy < 3.:
+                        self.counts['busy_deferred'] += 1
+                        return 'busy'
+                    self.counts['busy_timeout'] += 1
+                    del self.busy_since[identity]
+                    return 'ingest'
+                prefetch = self.engine.prefetch_cold_instruments
+                options = dict(deadline=deadline, generation=self.generation, monotonic=mono)
+                if nonblocking:
+                    options = _supported_options(prefetch, **options, include_books=True)
+                future = self.pool.submit(prefetch, instruments, **options)
                 job = self.jobs[key] = (deadline, future)
                 future.add_done_callback(lambda _: self.hub.notify('shadow'))
             if mono() >= job[0]:
                 job[1].cancel()
-                return False
+                if nonblocking:
+                    self.counts['timeout_fallback'] += 1
+                return 'ingest'
             self.rows[identity] = job
-            return True
+            if nonblocking:
+                self.busy_since.pop(identity, None)
+                self.started_at.setdefault(identity, now)
+                self.counts['deferred'] += 1
+            return 'defer'
         except Exception:
-            return False
+            if nonblocking:
+                self.counts['submit_failed'] += 1
+                self.busy_since.pop(identity, None)
+            return 'ingest'
+
+    def record_done(self, identity, mono):
+        self.rows.pop(identity, None)
+        self.busy_since.pop(identity, None)
+        started = self.started_at.pop(identity, None)
+        if started is not None:
+            self.e2e_ms.append((mono - started) * 1000)
+
+    def metrics(self):
+        if not self.counts and not self.e2e_ms:
+            return None
+        ms = sorted(self.e2e_ms)
+        return dict(counts=dict(self.counts), e2e_ms=dict(count=len(ms),
+                    p50=ms[(len(ms)-1)//2] if ms else 0, p95=ms[(95*len(ms)-1)//100] if ms else 0,
+                    max=ms[-1] if ms else 0))
 
     @staticmethod
     def waiting(previous, now):
@@ -145,16 +216,39 @@ class _ColdPrefetch:
     def merge_deferred(self, pending, polled, merged, now):
         # The ordinary page cap may evict an unclaimed cold row. Retain rows
         # already in service, including newer payloads for the same identity.
-        deferred = {r['id']: r for r in pending if isinstance(r, dict) and r.get('id') in self.rows}
+        deferred = {r['id']: r for r in pending if isinstance(r, dict)
+                    and (r.get('id') in self.rows or r.get('id') in self.started_at)}
         deferred.update((r['id'], r) for r in polled if isinstance(r, dict) and r.get('id') in deferred)
-        ready, waiting = [], []
+        ready, expired_busy, busy, waiting = [], [], {}, []
         for identity, row in deferred.items():
-            target = waiting if self.waiting(self.rows[identity], now) else ready
-            target.append(row)
-        return ready + [r for r in merged if not isinstance(r, dict) or r.get('id') not in deferred] + waiting
+            if identity not in self.rows:
+                first_busy = self.busy_since.get(identity)
+                if first_busy is not None and now - first_busy >= 3.:
+                    expired_busy.append(row)
+                else:
+                    busy[identity] = row
+            else:
+                deadline, future = self.rows[identity]
+                if identity in self.started_at:
+                    still_waiting = now < deadline and not future.done()
+                else:
+                    still_waiting = self.waiting(self.rows[identity], now)
+                (waiting if still_waiting else ready).append(row)
+        # Preserve the queue rotation after a busy slice. Expired busy rows go
+        # ahead of new pages so a continuous flood cannot starve busy_timeout.
+        ordinary = []
+        for row in merged:
+            identity = row.get('id') if isinstance(row, dict) else None
+            if identity not in deferred or identity in busy:
+                ordinary.append(row)
+                busy.pop(identity, None)
+        return ready + expired_busy + list(busy.values()) + ordinary + waiting
 
     def stop(self, deadline):
-        return self.invalidate(deadline=deadline) and _shutdown_pool(self.pool, deadline, cancel=True)
+        self.runtime = (self.runtime[0], True)
+        invalidated = self.invalidate(deadline=deadline)
+        drained = _shutdown_pool(self.pool, deadline, cancel=True)
+        return invalidated and drained
 
 
 def emit(kind,**fields):
@@ -353,7 +447,7 @@ def _trigger_exists(store, row_id):
 
 
 def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, budget_seconds=1.0, seen_ids=None,
-                     cold_prefetch=None):
+                     cold_prefetch=None, nonblocking_shadow=False):
     """单线程页内快扫：纯本地跳过在预算内连续推进，进入重度阶段立即让权回 tick。"""
     if not pending_rows and hasattr(source, 'has_pending') and not source.has_pending():
         return
@@ -371,7 +465,7 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
         merged.sort(key=_trigger_priority, reverse=True)
     else:
         merged = pending_rows
-    if cold_prefetch is not None and cold_prefetch.rows:
+    if cold_prefetch is not None and (cold_prefetch.rows or cold_prefetch.started_at):
         merged = cold_prefetch.merge_deferred(pending_rows, polled or (), merged, mono())
     if merged is not pending_rows:
         pending_rows.clear()
@@ -380,6 +474,14 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
         return
     batch_started = mono()
     checked = False
+
+    def done(row_id):
+        if cold_prefetch is not None:
+            if nonblocking_shadow or row_id in cold_prefetch.started_at:
+                cold_prefetch.record_done(row_id, mono())
+            else:
+                cold_prefetch.rows.pop(row_id, None)
+
     for _ in range(len(pending_rows)):
         if checked and mono() - batch_started >= budget_seconds:
             break
@@ -387,8 +489,7 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
         checked = True
         row_id = row.get('id') if isinstance(row, dict) else None
         if seen_ids is not None and seen_ids.contains(row_id):
-            if cold_prefetch is not None:
-                cold_prefetch.rows.pop(row_id, None)
+            done(row_id)
             continue
         if row_id is not None:
             try:
@@ -397,8 +498,7 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
                 pending_rows.appendleft(row)
                 raise
             if exists:
-                if cold_prefetch is not None:
-                    cold_prefetch.rows.pop(row_id, None)
+                done(row_id)
                 if seen_ids is not None and committed:
                     seen_ids.add(row_id)
                 continue
@@ -411,12 +511,23 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
             if not can_open_ok:
                 pending_rows.appendleft(row)
                 break
-        if (cold_prefetch is not None and engine.phase3_mode == 3
-                and cold_prefetch.defer(row, mono)):
-            pending_rows.append(row)
-            continue
+        options = {}
+        if cold_prefetch is not None and engine.phase3_mode == 3:
+            if nonblocking_shadow:
+                action = cold_prefetch.defer_action(row, mono, nonblocking=True)
+                if action == 'busy':
+                    pending_rows.append(row)
+                    break
+                defer = action == 'defer'
+                if not defer:
+                    options = _supported_options(engine.ingest, nonblocking_shadow=True)
+            else:
+                defer = cold_prefetch.defer(row, mono)
+            if defer:
+                pending_rows.append(row)
+                continue
         try:
-            engine.ingest(row)
+            engine.ingest(row, **options)
         except Exception:
             try:
                 claimed = row_id is not None and _trigger_exists(store, row_id)[0]
@@ -424,11 +535,10 @@ def consume_triggers(engine, store, source, pending_rows, *, monotonic=None, bud
                 claimed = False
             if not claimed:
                 pending_rows.appendleft(row)
-            elif cold_prefetch is not None:
-                cold_prefetch.rows.pop(row_id, None)
+            else:
+                done(row_id)
             raise
-        if cold_prefetch is not None:
-            cold_prefetch.rows.pop(row_id, None)
+        done(row_id)
         can_open_ok = False
         if bool(getattr(engine, 'last_ingest_yielded', True)) or mono() - batch_started >= budget_seconds:
             break
@@ -527,6 +637,7 @@ class Phase3Coordinator:
             return config.get(name, os.environ.get(name, default))
 
         self._refresh_fast = option('CROSSEX_OPTW_REFRESH_FAST', '1') != '0'
+        self._shadow_prefetch = option('CROSSEX_OPTW_SHADOW_PREFETCH', '1') != '0'
         self._projection = None
         self._projection_wall = None
         self._catalog_stamp = None
@@ -1322,6 +1433,11 @@ class Phase3Coordinator:
     def dispatch(self):
         if self.ws:
             candidate = self.ws.bus.pop()
+            drain = getattr(self.engine, '_drain_ws_preflight_retries', None)
+            if callable(drain) and getattr(self.engine, '_ws_retry_ready', None):
+                drain()
+                if candidate is None:
+                    candidate = self.ws.bus.pop()
             if candidate:
                 if self.engine.phase3_mode in (1, 3):
                     self.engine.ingest_ws(candidate)
@@ -1342,12 +1458,14 @@ class Phase3Coordinator:
         last_pending_reconcile_ver = None
 
         def service_shadow():
-            started = mono()
+            started = burst_clock()
             options = {'budget_seconds': .001} if self.ws else {}
             if consume_triggers is _ORIG_CONSUME_TRIGGERS:
                 options.update(seen_ids=self.seen_triggers, cold_prefetch=self._cold_prefetch)
+                if self.ws and self._shadow_prefetch and self._cold_prefetch is not None:
+                    options['nonblocking_shadow'] = True
             consume_triggers(engine, store, poller, pending_rows, **options)
-            self._timings['shadow_ms'].append((mono() - started) * 1000)
+            self._timings['shadow_ms'].append((burst_clock() - started) * 1000)
 
         def safety_pending():
             if self.urgent() or stopped() or meta('state') == 'HALTED':
@@ -1499,6 +1617,10 @@ class Phase3Coordinator:
                                 p95=values[(95*len(values)-1)//100] if values else 0,
                                 max=values[-1] if values else 0)
         result = dict(loop_timing=timing)
+        if self._cold_prefetch is not None:
+            prefetch = self._cold_prefetch.metrics()
+            if prefetch is not None:
+                result['shadow_prefetch'] = prefetch
         worker = getattr(self.engine, '_baseline_worker', None)
         if worker is not None and callable(getattr(worker, 'stats', None)):
             wstats = worker.stats()

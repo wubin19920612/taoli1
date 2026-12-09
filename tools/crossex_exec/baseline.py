@@ -15,12 +15,13 @@ import re
 from statistics import median
 import threading
 import time
+from zlib import crc32
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
 from ._parse import method_unhooked, strict_nonneg_float as _finite_nonneg_float
 from .baseline_cache import (WindowCache, LazySortedValues, advance_window,
-                             arithmetic_context)
+                             arithmetic_context, view_enabled)
 
 
 BATCH_URLS = {
@@ -40,6 +41,8 @@ RETENTION_SECONDS = 86400
 BASELINE_SAMPLE_RETENTION_SECONDS = 36000  # 10h 样本留存（相对 6h 窗口多留 4h 余量，较 24h 缩减 58%）；24h 配对冷却仍严格使用 RETENTION_SECONDS。
 FRESH_SECONDS = 90
 RECHECK_SECONDS = 600
+_ROUND_FIELDS = ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
+                 'ready', 'blocked', 'checked_at')
 COOLDOWN_REASONS = frozenset((
     'stop_loss', 'loss_limit', 'adverse_spread', 'max_hold', 'max_age',
     'pre_funding', 'funding_exit', 'funding_unknown', 'stale', 'stale_exit',
@@ -723,6 +726,8 @@ class Baseline:
         # Only sampling rounds serialize here. Admission/status/account reads
         # never wait for this lock, nor does Engine.close().
         self._record_lock = threading.Lock()
+        self._round_seq = 0
+        self._v2_prune_after = ''
         self._inflight_lock = threading.Lock()
         self._inflight_rounds = []
 
@@ -762,19 +767,22 @@ class Baseline:
             if accepted:
                 self.store.set_meta('baseline_quotes', dict(at=now, mids={}))
 
-    def _record_round(self, mids, bases, now, active, quotes_valid):
+    def _retain_bases(self, bases):
         # Public catalogs can contain identities unsupported by this strategy.
         # Isolate them before quotes, samples AND empty-round status writes;
         # never normalize/rename them or abort valid pairs in the same round.
         bases = tuple(base for base in bases if supported_base(base))
         self._cache.retain(bases, include_v2=False)
-        self._cache.prune_expired_v2(now - WINDOW_SECONDS)
         if self._zero_verified:
             base_set = set(bases)
             self._zero_verified = {
                 k for k in self._zero_verified
                 if k.startswith('v2|') or baseline_key_base(k) in base_set
             }
+        return bases
+
+    @staticmethod
+    def _v1_samples(mids, bases, now):
         clean = {}
         clean_dec = {}
         for ex in BATCH_URLS:
@@ -786,7 +794,6 @@ class Baseline:
                         clean_dec.setdefault(ex, {})[base] = value
                 except (KeyError, TypeError, ValueError, ArithmeticError):
                     continue
-        mids = clean
         def samples():
             bucket = int(now//SAMPLE_SECONDS)
             ex_pairs = tuple(combinations(sorted(BATCH_URLS), 2))
@@ -797,18 +804,24 @@ class Baseline:
                     if da is None or db is None or base not in da or base not in db:
                         continue
                     yield (pair_key(base,a,b), bucket, now, str((db[base]/da[base]-1)*10000))
+        return clean, samples()
+
+    def _record_round(self, mids, bases, now, active, quotes_valid):
+        bases = self._retain_bases(bases)
+        self._cache.prune_expired_v2(now - WINDOW_SECONDS)
+        mids, samples = self._v1_samples(mids, bases, now)
         initially_valid = bool(mids) and quotes_valid()
         if not initially_valid:
             self._clear_quotes(now, active)
         versioned = hasattr(self.store, 'baseline_window')
         if versioned:
-            if not self.store.add_baseline_samples(samples(), now, active):
+            if not self.store.add_baseline_samples(samples, now, active):
                 return
         else:  # The existing in-memory simulator implements the original Store protocol.
             with self.store.lock:
                 if not active():
                     return
-                self.store.add_baseline_samples(samples(), now)
+                self.store.add_baseline_samples(samples, now)
         with self.store.baseline_reader() if versioned else nullcontext(None) as reader:
             self._record_states(bases, now, active, reader, quotes_valid if initially_valid else None)
         if versioned:
@@ -829,23 +842,37 @@ class Baseline:
             self.store.checkpoint_wal(active=active)
         _trim_heap()
 
-    def _record_states(self, bases, now, active, reader, quotes_valid=None):
+    @staticmethod
+    def _v1_round_keys(bases):
         ex_suffixes = tuple(f'|{a}|{b}' for a, b in combinations(sorted(BATCH_URLS), 2))
+        for base in bases:
+            if not supported_base(base):
+                raise ValueError('baseline_identity_invalid')
+            for suffix in ex_suffixes:
+                yield f'{base}{suffix}'
 
-        def round_keys():
-            for base in bases:
-                if not supported_base(base):
-                    raise ValueError('baseline_identity_invalid')
-                for suffix in ex_suffixes:
-                    yield f'{base}{suffix}'
-
-        keys = round_keys()
+    def _record_states(self, bases, now, active, reader, quotes_valid=None):
         revoked = False
-        while True:
+
+        def revoke_if_expired():
+            nonlocal revoked
             if quotes_valid is not None and not revoked and not quotes_valid():
                 self._clear_quotes(now, active)
                 revoked = True
-            batch = list(islice(keys, 1024))
+
+        self._record_key_states(self._v1_round_keys(bases), now, active, reader,
+                                before_batch=revoke_if_expired if quotes_valid else None)
+
+    def _record_key_states(self, keys, now, active, reader, *, v2=False, keys_validated=True,
+                           before_batch=None, pipeline=False):
+        keys = iter(keys)
+        save_options = {'keys_validated': keys_validated}
+        if pipeline:
+            save_options['pipeline'] = True
+        while True:
+            if before_batch is not None:
+                before_batch()
+            batch = list(islice(keys, 512 if v2 else 1024))
             if not batch:
                 return
             computed = []
@@ -875,12 +902,29 @@ class Baseline:
                             return
                         computed.append((key, *result))
             computed = self._publishable_round_states(computed, reader)
-            retry = self._save_round_states(computed, now, active, keys_validated=True)
+            retry = self._save_round_states(computed, now, active, **save_options)
             if retry is None:
                 return
             for key in retry:
-                base, a, b = key.split('|')
-                self.status(base, a, b, now, active=active, preserve_newer=True)
+                if pipeline:
+                    self._retry_pipeline_state(key, now, active)
+                elif v2:
+                    self._calculate_and_save_v2(
+                        key, now, active=active, preserve_newer=True, allow_cache_write=True)
+                else:
+                    base, a, b = key.split('|')
+                    self.status(base, a, b, now, active=active, preserve_newer=True)
+
+    def _retry_pipeline_state(self, key, now, active):
+        # Re-read a racing bucket and reconcile under the same write watermark.
+        for _ in range(3):
+            result = self._calculate(key, now, active=active, allow_cache_write=True)
+            if result is None:
+                return
+            fresh = self._publishable_round_states([(key, *result)], None)
+            if not self._save_round_states(fresh, now, active, keys_validated=True, pipeline=True):
+                return
+        raise ValueError('baseline_changed')
 
     def _publishable_round_states(self, computed, reader):
         source = reader or self.store
@@ -957,7 +1001,7 @@ class Baseline:
         blocked, checked = _round_latch(stats, previous, now, ready)
         return (*row[:6], int(ready), int(blocked), float(checked) if checked is not None else None, row[-1])
 
-    def _save_round_states(self, computed, now, active, *, keys_validated=False):
+    def _save_round_states(self, computed, now, active, *, keys_validated=False, pipeline=False):
         if keys_validated and method_unhooked(self, '_prepare_round_rows', _ORIGINAL_PREPARE_ROUND_ROWS):
             prepared = self._prepare_round_rows(computed, now, keys_validated=True)
         else:
@@ -982,16 +1026,26 @@ class Baseline:
                 previous = previous_map.get(key, {}) if previous_map is not None else self.store.baseline_state(key)
                 # An on-demand check may have already published a newer
                 # window. Do not roll its latch back with this slow round.
-                if previous.get('at', now) > now and self.clock() >= previous['at']:
+                previous_at = previous.get('at', now)
+                if ((not pipeline or type(previous_at) in (int, float)) and previous_at > now
+                        and (pipeline or self.clock() >= previous_at)):
                     continue
                 if prepared is None:
-                    to_save.append(self._state(key, stats, previous, now, truncated=truncated))
+                    row = self._state(key, stats, previous, now, truncated=truncated)
                 else:
                     row = self._round_row(prepared.get(key), stats, previous, now, truncated)
                     if row is None:
                         state = self._state(key, stats, previous, now, truncated=truncated)
                         row = self.store._baseline_state_row(state)
-                    to_save.append(row)
+                if pipeline and not previous and stats['count'] == 0 and key.startswith('v2|'):
+                    continue
+                if (pipeline and type(previous.get('at')) in (int, float) and now >= previous['at']
+                        and type(previous.get('ready')) is bool and type(previous.get('blocked')) is bool):
+                    values = row[1:-1] if prepared is not None else (row[name] for name in _ROUND_FIELDS)
+                    if all(name in previous and previous[name] == value
+                           for name, value in zip(_ROUND_FIELDS, values)):
+                        continue
+                to_save.append(row)
             if to_save:
                 if prepared is not None:
                     self.store.save_baseline_states(to_save, _encoded=True)
@@ -1002,28 +1056,52 @@ class Baseline:
                         self.store.save_baseline_state(state)
         return retry
 
+    @staticmethod
+    def _verified_revision(source, key, entry):
+        """Caller holds the source lock. Hooks and uncommitted rows require the exact reader."""
+        from .storage import _ORIG_STORE_BASELINE_SAMPLES
+        return (not source.db.in_transaction
+                and method_unhooked(source, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
+                and source.baseline_revision(key) == entry.revision)
+
+    def _read_window(self, source, key, since, now, entry, context):
+        # The Store certifies both timestamp and bucket bounds in the same snapshot
+        # as the rows. Keep that evidence with the Window after the Store's proof LRU expires.
+        if (entry is not None and entry.no_future and entry.context == context
+                and entry.since <= since <= now and self._verified_revision(source, key, entry)):
+            if now > entry.until:
+                from .storage import _remember_window_proof
+                _remember_window_proof(source._no_future_after, key, entry.revision, entry.since, now)
+            return entry.revision, True, []
+        return source.baseline_window(key, since, now, entry)
+
     def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False,
                    prefetched=None, allow_cache_write=False, context=None):
         since = now-WINDOW_SECONDS
+        source = reader or self.store
+        enabled = view_enabled()
+        if context is None:
+            context = arithmetic_context()
         if prefetched is not None:
             entry, revision, incremental, added = prefetched
         else:
             entry = self._cache.get(key)
-            source = reader or self.store
             with source.lock:
                 if not active():
                     return None
-                if hasattr(source, 'baseline_window'):
+                if enabled and hasattr(source, 'baseline_window'):
+                    revision, incremental, added = self._read_window(source, key, since, now, entry, context)
+                elif hasattr(source, 'baseline_window'):
                     revision, incremental, added = source.baseline_window(key, since, now, entry)
                 else:
                     revision, incremental = None, False
                     added = source.baseline_samples(key, since, now)
-        source = reader or self.store
         in_txn = bool(getattr(getattr(source, 'db', None), 'in_transaction', False)) and not getattr(source, '_baseline_snapshot', False)
-        if context is None:
-            context = arithmetic_context()
         round_at = None if allow_cache_write else self._inflight_round_at()
         cacheable = revision is not None and not in_txn and (round_at is None or now < round_at)
+        proven_since = (getattr(source, '_no_future_after', {}).get(key, {}).get((revision, now))
+                        if enabled and cacheable else None)
+        no_future = proven_since is not None and proven_since <= since
         unchanged = (revision is not None and incremental and not added
                      and entry.revision == revision and entry.context == context
                      and (entry.stats['first_at'] is None or entry.stats['first_at'] >= since)
@@ -1033,8 +1111,9 @@ class Baseline:
         if unchanged:
             stats = dict(entry.stats)
             payload = entry.payload
-            if cacheable and entry.until < now:
-                self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes)
+            if cacheable and (entry.until < now or (no_future and not entry.no_future and entry.until == now)):
+                self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes,
+                                  no_future=no_future)
         elif incremental:
             advanced = advance_window(entry, since, now, added)
             if advanced is not None:
@@ -1050,7 +1129,7 @@ class Baseline:
                              mad_bps=str(mad) if mad is not None else None, count=n,
                              first_at=stamps[0] if n else None, latest_at=stamps[-1] if n else None)
                 payload = (self._cache.put_indexed(key, since, now, revision, stamps, vb, off, ord_,
-                                                   base_off, base_seq, stats, evict=evict)
+                                                   base_off, base_seq, stats, evict=evict, no_future=no_future)
                            if cacheable else None)
             else:
                 old_stamps, old_values = entry.columns()
@@ -1070,7 +1149,7 @@ class Baseline:
                              mad_bps=str(mad) if mad is not None else None, count=len(val_strs),
                              first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
                 payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats,
-                                                   evict=evict, values_dec=values)
+                                                   evict=evict, values_dec=values, no_future=no_future)
                            if cacheable else None)
         else:
             rows = added
@@ -1083,7 +1162,7 @@ class Baseline:
                          first_at=rows[0][0] if rows else None, latest_at=rows[-1][0] if rows else None)
             payload = (self._cache.put_columns(key, since, now, revision,
                                                [r[0] for r in rows], [r[1] for r in rows], stats,
-                                               evict=evict, values_dec=values)
+                                               evict=evict, values_dec=values, no_future=no_future)
                        if cacheable else None)
         reversed_stats = None
         if reverse and stats['count']:
@@ -1138,16 +1217,33 @@ class Baseline:
         else:
             key = pair_key(base, buy, sell)
         since = now - 600
+        reverse = not is_v2 and buy > sell
+        context = arithmetic_context() if view_enabled() else None
+        cache_slice = False
         if hasattr(self.store, 'baseline_window'):
             entry = self._cache.get(key)
-            _, incremental, added = self.store.baseline_window(key, since, now, entry)
+            if context is not None and entry is not None and entry.no_future:
+                stamps = memoryview(entry.stamps_bytes).cast('d')
+                lo, hi = bisect_left(stamps, since), bisect_right(stamps, now)
+                view = self._cache.short_view(key, entry, reverse, lo, hi, now)
+                cache_slice = (entry.context == context and entry.since <= since and entry.until <= now
+                               and (entry.short_at is None or now >= entry.short_at)
+                               and hi-lo >= 16 and 0 <= now-stamps[hi-1] <= 60)
+                if cache_slice and view is not None:
+                    with self.store.lock:
+                        if (self._verified_revision(self.store, key, entry)
+                                and not self._is_window_truncated(since)):
+                            return self._short_result(dec(baseline_6h_bps), gross_top_bps,
+                                                      view.values, view.median, ordered=True)
+            revision, incremental, added = self.store.baseline_window(key, since, now, entry)
+            cache_slice = cache_slice and incremental and revision == entry.revision and not added
             if incremental and entry is not None:
-                stamps = entry.stamps_array()
+                stamps = memoryview(entry.stamps_bytes).cast('d')
                 lo = bisect_left(stamps, since)
                 hi = bisect_right(stamps, now)
                 if hi > lo:
                     if entry.offsets_bytes:
-                        off = entry.offsets_array()
+                        off = memoryview(entry.offsets_bytes).cast('I')
                         k_start = off[lo] - entry.base_off
                         k_end = off[hi] - entry.base_off - 1
                         kept_vals = entry.payload[k_start:k_end].decode('ascii').split('\n')
@@ -1164,22 +1260,64 @@ class Baseline:
         else:
             rows = self.store.baseline_samples(key, since, now)
         b6 = dec(baseline_6h_bps)
-        if self._is_window_truncated(since) or len(rows) < 16 or not 0 <= now - rows[-1][0] <= 60:
+        truncated = self._is_window_truncated(since)
+        if truncated or len(rows) < 16 or not 0 <= now - rows[-1][0] <= 60:
             return dict(active=False, effective_baseline_bps=str(b6), b10m_bps=None,
-                        persistent=False, sample_count=0 if self._is_window_truncated(since) else len(rows))
+                        persistent=False, sample_count=0 if truncated else len(rows))
         values = [dec(v) for _, v in rows]
-        if not is_v2 and buy > sell:
+        if reverse:
             values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
-        b10m = median(values)
+        if cache_slice and all(v.is_finite() for v in values):
+            ordered = tuple(sorted(values))
+            n = len(ordered)
+            b10m = median(ordered[(n-1)//2:n//2+1])
+            self._cache.put_short_view(key, entry, reverse, lo, hi, now, ordered, b10m)
+            return self._short_result(b6, gross_top_bps, ordered, b10m, ordered=True)
+        return self._short_result(b6, gross_top_bps, values, median(values), ordered=False)
+
+    @staticmethod
+    def _short_result(b6, gross_top_bps, values, b10m, *, ordered):
         b0 = max(dec(0), b6)
         effective = max(b6, b10m) if b6 < 0 else max(b0, b10m)
         gross = dec(gross_top_bps)
         cut = b0 + (gross - b0) / 2
+        persistent = gross > b0 and (len(values) - bisect_left(values, cut) >= 16 if ordered
+                                     else sum(v >= cut for v in values) >= 16)
         return dict(active=True, effective_baseline_bps=str(effective), b10m_bps=str(b10m),
-                    persistent=gross > b0 and sum(v >= cut for v in values) >= 16, sample_count=len(rows))
+                    persistent=persistent, sample_count=len(values))
+
+    def _read_only_state(self, key, stats, previous, now, revision, *, check_recovery=False):
+        if not previous or type(previous.get('at')) not in (int, float) or not now >= previous['at']:
+            return None
+        if type(previous.get('ready')) is not bool or type(previous.get('blocked')) is not bool:
+            return None
+        checked = previous.get('checked_at')
+        if checked is not None and (type(checked) not in (int, float) or not math.isfinite(checked)):
+            return None
+        state = self._state(key, stats, previous, now,
+                            truncated=self._is_window_truncated(now - WINDOW_SECONDS))
+        fields = ('ready', 'blocked', 'checked_at')
+        if not view_enabled():
+            fields += ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at')
+        elif check_recovery and previous['ready'] and state['ready']:
+            # V1 require publishes the first fresh observation after a sampling outage.
+            latest = previous.get('latest_at')
+            if (type(latest) in (int, float) and stats['first_at'] <= latest
+                    and stats['latest_at'] - latest > FRESH_SECONDS):
+                entry = self._cache.get(key)
+                if entry is not None and entry.revision == revision and entry.stats == stats:
+                    preceding = memoryview(entry.stamps_bytes).cast('d')[-2]
+                else:
+                    rows = self.store.baseline_samples(key, latest, now)
+                    preceding = rows[-2][0] if len(rows) >= 2 else None
+                if preceding == latest:
+                    return None
+        if all(name in previous and state[name] == previous[name] for name in fields):
+            return state
+        return None
 
     def status(self, base, buy, sell, now=None, *, active=lambda: True, preserve_newer=False,
-               persist_unchanged=True):
+               persist_unchanged=True, _check_recovery=False):
         now = self.clock() if now is None else now
         key = pair_key(base, buy, sell)
         for _ in range(3):
@@ -1195,15 +1333,9 @@ class Baseline:
                     if self.store.baseline_revision(key) != revision:
                         continue
                     previous = self.store.baseline_state(key)
-                    if previous and type(previous.get('at')) in (int, float) and now >= previous['at']:
-                        state = self._state(key, stats, previous, now,
-                                            truncated=self._is_window_truncated(now - WINDOW_SECONDS))
-                        if all(name in previous and state[name] == previous[name]
-                               and (name not in ('ready', 'blocked') or type(previous[name]) is bool)
-                               for name in (
-                                'baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
-                                'ready', 'blocked', 'checked_at')):
-                            return dict(state, **reversed_stats) if reversed_stats else state
+                    state = self._read_only_state(key, stats, previous, now, revision, check_recovery=_check_recovery)
+                    if state is not None:
+                        return dict(state, **reversed_stats) if reversed_stats else state
             with active_transaction(self.store, active, revision is not None) as accepted:
                 if not accepted:
                     return None
@@ -1225,19 +1357,15 @@ class Baseline:
         meta = getattr(self.store, 'cached_meta', self.store.meta)
         if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
-        state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged)
+        state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged, _check_recovery=True)
         if not state['ready']:
             raise ValueError('baseline_warming')
         if state['blocked']:
             raise ValueError('structural_spread')
         return state
 
-    def record_v2(self, observations, now=None, *, active=lambda: True):
-        """记录带采样时点 FX 折算的 V2 有向观测样本（批量增量缓存与批量落库，对齐 V1 _record_states）。
-
-        observations 元素为: (base, buy, sell, buy_raw, sell_raw, buy_q, sell_q, buy_mid, sell_mid, fx_median)。
-        """
-        now = self.clock() if now is None else now
+    @staticmethod
+    def _v2_samples(observations, now):
         bucket = int(now // SAMPLE_SECONDS)
         rows = []
         keys = set()
@@ -1246,6 +1374,12 @@ class Baseline:
             bps = compute_v2_observation_bps(b_mid, s_mid, bq, sq, fx_median=fx_med)
             rows.append((key, bucket, now, str(bps)))
             keys.add(key)
+        return rows, keys
+
+    def record_v2(self, observations, now=None, *, active=lambda: True):
+        """Record directed observations using FX captured at sample time."""
+        now = self.clock() if now is None else now
+        rows, keys = self._v2_samples(observations, now)
         if not rows:
             with self._record_lock:
                 self._cache.prune_expired_v2(now - WINDOW_SECONDS)
@@ -1270,44 +1404,124 @@ class Baseline:
         return len(rows)
 
     def _record_v2_states(self, keys, now, active, reader, *, keys_validated=False):
-        """按 512 键分批计算 V2 基线并单事务落库，开启 allow_cache_write=True 复用 WindowCache。"""
-        it = iter(keys)
-        while True:
-            batch = list(islice(it, 512))
-            if not batch:
+        self._record_key_states(keys, now, active, reader, v2=True, keys_validated=keys_validated)
+
+    def _pipeline_keys(self, bases, v2_keys, now, sample_now, reader, active):
+        slot = self._round_seq % 10
+        self._round_seq += 1
+        groups = (self._v1_round_keys(bases), sorted(v2_keys))
+        hot, cold = ([], []), ([], [])
+        for index, keys in enumerate(groups):
+            for key in keys:
+                (hot if self._cache.is_hot(key) else cold)[index].append(key)
+        minimum = int(os.environ.get('CROSSEX_OPTW_BASELINE_COLD_MIN_KEYS', '512'))
+        rotate = sum(map(len, cold)) > minimum
+        for selected, candidates, stamp in zip(hot, cold, (now, sample_now)):
+            if not rotate:
+                selected.extend(candidates)
+                continue
+            deferred = []
+            for key in candidates:
+                (selected if crc32(key.encode('ascii')) % 10 == slot else deferred).append(key)
+            # New and due rows can run early without turning a cold start into a full scan.
+            extra = min(16, max(1, len(candidates) // 10))
+            selected.extend((reader or self.store).priority_baseline_keys(
+                deferred, stamp, RECHECK_SECONDS, active, limit=extra))
+        return hot
+
+    def record_pipeline(self, mids, bases, now, observations, sample_now, hot_keys, *,
+                        active, quotes_valid, on_v2_error):
+        """Serialize sampling rounds while leaving admission free to read committed buckets."""
+        with self._record_lock, self.inflight_round(now):
+            try:
+                self._pipeline_round(mids, bases, now, observations, sample_now, hot_keys,
+                                     active, quotes_valid, on_v2_error)
+            except BaseException:
+                self._clear_quotes(now, active)
+                raise
+
+    def _pipeline_round(self, mids, bases, now, observations, sample_now, hot_keys,
+                        active, quotes_valid, on_v2_error):
+        v2_keys = set()
+        v1_ok = False
+        v2_ok = True
+        inserted = 0
+
+        def _counted(items):
+            nonlocal inserted
+            for row in items:
+                inserted += 1
+                yield row
+
+        try:
+            bases = self._retain_bases(bases)
+            mids, rows = self._v1_samples(mids, bases, now)
+            valid = bool(mids) and quotes_valid()
+            if not valid:
+                self._clear_quotes(now, active)
+            v1_ok = bool(self.store.add_baseline_samples(_counted(rows), now, active, prune=False, batch_size=1024))
+            if not v1_ok:
                 return
-            computed = []
-            ctx = arithmetic_context()
-            with reader.snapshot() if reader else nullcontext():
-                if reader is not None and hasattr(reader, 'iter_baseline_windows'):
-                    entries = {key: self._cache.get(key) for key in batch}
-                    for key, revision, incremental, added in reader.iter_baseline_windows(
-                            batch, now - WINDOW_SECONDS, now, entries, active=active,
-                            zero_verified=self._zero_verified):
-                        result = self._calculate(
-                            key, now, reverse=False, active=active, reader=reader, context=ctx,
-                            prefetched=(entries[key], revision, incremental, added),
-                            allow_cache_write=True)
-                        if result is None:
-                            return
-                        computed.append((key, *result))
-                    if len(computed) != len(batch):
-                        return
-                else:
-                    for key in batch:
-                        result = self._calculate(
-                            key, now, reverse=False, active=active, reader=reader, context=ctx,
-                            allow_cache_write=True)
-                        if result is None:
-                            return
-                        computed.append((key, *result))
-            computed = self._publishable_round_states(computed, reader)
-            retry = self._save_round_states(computed, now, active, keys_validated=keys_validated)
-            if retry is None:
+        finally:
+            # Even a failed V1 insert must not discard a captured V2 observation.
+            if observations and active():
+                try:
+                    v2_rows, keys = self._v2_samples(observations, sample_now)
+                    v2_ok = self.store.add_baseline_samples(_counted(v2_rows), sample_now, active, prune=False, batch_size=1024)
+                    if v2_ok:
+                        v2_keys.update(keys)
+                except Exception as error:
+                    v2_ok = False
+                    on_v2_error(error)
+
+        def revoke_if_expired():
+            nonlocal valid
+            if valid and not quotes_valid():
+                self._clear_quotes(now, active)
+                valid = False
+
+        v2_keys.update(key for key in hot_keys if key.startswith('v2|'))
+        with self.store.baseline_reader() as reader:
+            v1, v2 = self._pipeline_keys(bases, v2_keys, now, sample_now, reader, active)
+            try:
+                self._record_key_states(v2, sample_now, active, reader, v2=True,
+                                        before_batch=revoke_if_expired, pipeline=True)
+            except Exception as error:
+                v2_ok = False
+                on_v2_error(error)
+            self._record_key_states(v1, now, active, reader, before_batch=revoke_if_expired, pipeline=True)
+        if len(self._zero_verified) > 16384:
+            keep = set(v1) | set(v2) | set(hot_keys)
+            self._zero_verified.intersection_update(keep)
+        if (v1_ok or v2_ok) and active():
+            prune_cap = max(20000, inserted + 4096)
+            self.store.prune_expired_baseline_samples(now, active=active, max_rows=prune_cap, batch_size=512)
+            if v1_ok:
+                self.store.prune_baseline_states(bases, active, include_v2=False)
+            self._cache.prune_expired_v2(now - WINDOW_SECONDS)
+            with active_transaction(self.store, active) as accepted:
+                if accepted:
+                    rows = [
+                        r[0] for r in self.store.db.execute(
+                            "SELECT key FROM baseline_state WHERE key >= 'v2|' AND key < 'v2}' AND key > ? "
+                            "AND count=0 AND ready=0 AND blocked=0 AND at<? ORDER BY key LIMIT 256",
+                            (self._v2_prune_after, now - WINDOW_SECONDS),
+                        )
+                    ]
+                    self._v2_prune_after = rows[-1] if len(rows) == 256 else ''
+                    stale_v2 = [k for k in rows if k not in hot_keys and k not in v2_keys]
+                    if stale_v2:
+                        self.store.db.executemany(
+                            'DELETE FROM baseline_state WHERE key=?', [(k,) for k in stale_v2]
+                        )
+        with active_transaction(self.store, active) as accepted:
+            if not accepted:
                 return
-            for key in retry:
-                self._calculate_and_save_v2(
-                    key, now, active=active, preserve_newer=True, allow_cache_write=True)
+            valid = valid and quotes_valid()
+            self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
+        if (v1_ok or v2_ok) and active():
+            self.store.checkpoint_wal(active=active)
+            _trim_heap()
 
     def _calculate_and_save_v2(self, key, now, *, active=lambda: True, persist_unchanged=True,
                                preserve_newer=False, allow_cache_write=False):
@@ -1326,15 +1540,9 @@ class Baseline:
                     if self.store.baseline_revision(key) != revision:
                         continue
                     previous = self.store.baseline_state(key)
-                    if previous and type(previous.get('at')) in (int, float) and now >= previous['at']:
-                        state = self._state(key, stats, previous, now,
-                                            truncated=self._is_window_truncated(now - WINDOW_SECONDS))
-                        if all(name in previous and state[name] == previous[name]
-                               and (name not in ('ready', 'blocked') or type(previous[name]) is bool)
-                               for name in (
-                                'baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
-                                'ready', 'blocked', 'checked_at')):
-                            return state
+                    state = self._read_only_state(key, stats, previous, now, revision)
+                    if state is not None:
+                        return state
             with active_transaction(self.store, active, revision is not None) as accepted:
                 if not accepted:
                     return None
@@ -1345,7 +1553,8 @@ class Baseline:
                     return previous
                 state = self._state(key, stats, previous, now,
                                     truncated=self._is_window_truncated(now - WINDOW_SECONDS))
-                if publish and (persist_unchanged or state != previous):
+                if publish and (persist_unchanged or state != previous or
+                                (revision is not None and view_enabled())):
                     self.store.save_baseline_state(state)
             return state
         raise ValueError('baseline_changed')

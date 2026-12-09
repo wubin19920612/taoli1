@@ -75,6 +75,9 @@ class Prewarmer:
         self.lock = threading.Lock()
         self.current, self.history, self.oi, self.oi_at, self.marks = {}, {}, {}, {}, {}
         self.funding_versions = defaultdict(int)
+        self.oi_versions = defaultdict(int)
+        self._version_epoch = 0
+        self._update_callback = None
         self._residency_seq = defaultdict(int)
         self._active_gen = {}
         self._active_insts = {}
@@ -88,6 +91,41 @@ class Prewarmer:
         self._private_gen = 0
         self.stop_event = threading.Event()
         self.threads = []
+
+    def set_update_callback(self, cb):
+        with self.lock:
+            self._update_callback = cb
+
+    def preflight_versions(self, keys):
+        with self.lock:
+            floor = self._version_epoch
+            return tuple((self.funding_versions.get(k, floor), self.oi_versions.get(k, floor),
+                          self._active_gen.get(k, 0)) for k in keys)
+
+    def _notify_updated(self, keys):
+        with self.lock:
+            callback = self._update_callback
+        if keys and callback is not None:
+            try:
+                callback(keys)
+            except Exception:
+                pass  # An advisory wake must never interrupt the public worker.
+
+    def _replace_current_locked(self, key, current):
+        self.funding_versions[key] += 1
+        if key in current:
+            self.current[key] = current[key]
+        else:
+            self.current.pop(key, None)
+
+    def _replace_oi_locked(self, key, interests, stamps):
+        self.oi_versions[key] += 1
+        if key in interests:
+            self.oi[key] = interests[key]
+            self.oi_at[key] = stamps[key]
+        else:
+            self.oi.pop(key, None)
+            self.oi_at.pop(key, None)
 
     def reconcile(self, instruments):
         """差量更新预热集合：保留未变规格市场缓存与驻留代号，新进/重进/规格变更均递增代号并清理旧缓存。"""
@@ -103,11 +141,18 @@ class Prewarmer:
             old_insts = self._active_insts
             new_active = {}
             reset_keys = set()
+            evicted = old_active.keys() - allowed_keys
+            if evicted:
+                peak = self._version_epoch
+                for key in evicted:
+                    peak = max(peak, self.funding_versions.pop(key, 0), self.oi_versions.pop(key, 0),
+                               self._residency_seq.pop(key, 0))
+                self._version_epoch = peak + 1
             for key, inst in new_insts.items():
                 if key in old_active and old_insts.get(key) == inst:
                     new_active[key] = old_active[key]
                 else:
-                    self._residency_seq[key] += 1
+                    self._residency_seq[key] = max(self._residency_seq.get(key, 0), self._version_epoch) + 1
                     new_active[key] = self._residency_seq[key]
                     reset_keys.add(key)
             self._active_gen = new_active
@@ -116,6 +161,9 @@ class Prewarmer:
             self.groups = new_groups
             if reset_keys:
                 self._private_gen += 1
+            for key in reset_keys:
+                self.funding_versions[key] = max(self.funding_versions.get(key, 0), self._version_epoch) + 1
+                self.oi_versions[key] = max(self.oi_versions.get(key, 0), self._version_epoch) + 1
             for cache in (self.current, self.history, self.oi, self.oi_at, self.hot):
                 for key in list(cache):
                     if key not in allowed_keys or key in reset_keys:
@@ -270,6 +318,7 @@ class Prewarmer:
                 ttl = max(0, min(1800, cur['next'] - at - 5))
                 self.history[inst.market.key] = (at, at + ttl, series)
                 self.funding_versions[inst.market.key] += 1
+            self._notify_updated({inst.market.key})
             return max(5, ttl)
         if symbol:
             with self.lock:
@@ -284,7 +333,9 @@ class Prewarmer:
                     return 5
                 self.oi[inst.market.key] = raw
                 self.oi_at[inst.market.key] = oi_stamp
+                self.oi_versions[inst.market.key] += 1
                 is_hot = at - self.hot.get(inst.market.key, -1e20) < 120
+            self._notify_updated({inst.market.key})
             # OI 有效 TTL 为 300s，冷门合约拉长至 180s（热点 120s），为资金费历史腾出公有预算。
             return 120 if is_hot else 180
         field = {'gate': 'contract' if kind == 'oi' else 'name', 'okx':'instId'}.get(ex, 'symbol')
@@ -331,20 +382,15 @@ class Prewarmer:
                 if key not in same_gen_keys:
                     continue
                 if kind == 'funding':
-                    self.funding_versions[key] += 1
-                    self.current.pop(key, None)
+                    self._replace_current_locked(key, current)
                     if ex == 'binance':
                         if raw in marks:
                             self.marks[raw] = marks[raw]
                         else:
                             self.marks.pop(raw, None)
                 if kind == 'oi' or ex == 'bybit':
-                    self.oi.pop(key, None)
-                    self.oi_at.pop(key, None)
-            self.current.update({k: v for k, v in current.items() if k in same_gen_keys})
-            self.oi.update({k: v for k, v in interests.items() if k in same_gen_keys})
-            if kind == 'oi' or ex == 'bybit':
-                self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
+                    self._replace_oi_locked(key, interests, interest_stamps)
+        self._notify_updated((current.keys() | interests.keys()) & same_gen_keys)
         return 30 if kind == 'funding' else 90
 
     def _fetch_hl(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
@@ -362,6 +408,7 @@ class Prewarmer:
                 ttl = max(0, min(1800, cur['next'] - at - 5))
                 self.history[inst.market.key] = (at, at + ttl, series)
                 self.funding_versions[inst.market.key] += 1
+            self._notify_updated({inst.market.key})
             return max(5, ttl)
         if kind != 'funding':
             return 90
@@ -402,13 +449,9 @@ class Prewarmer:
                 key = member.market.key
                 if key not in same_gen_keys:
                     continue
-                self.funding_versions[key] += 1
-                self.current.pop(key, None)
-                self.oi.pop(key, None)
-                self.oi_at.pop(key, None)
-            self.current.update({k: v for k, v in current.items() if k in same_gen_keys})
-            self.oi.update({k: v for k, v in interests.items() if k in same_gen_keys})
-            self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
+                self._replace_current_locked(key, current)
+                self._replace_oi_locked(key, interests, interest_stamps)
+        self._notify_updated((current.keys() | interests.keys()) & same_gen_keys)
         return 30
 
     def _fetch_lighter(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
@@ -419,6 +462,7 @@ class Prewarmer:
                 with self.lock:
                     if self._active_gen.get(inst.market.key) == expected_sym_gen:
                         self.history.pop(inst.market.key, None)
+                        self.funding_versions[inst.market.key] += 1
                 return 30
             data = self.market.fetch_lighter(lighter_funding_history_url(mid, clock()))
             at = clock()
@@ -430,6 +474,7 @@ class Prewarmer:
                 with self.lock:
                     if self._active_gen.get(inst.market.key) == expected_sym_gen:
                         self.history.pop(inst.market.key, None)
+                        self.funding_versions[inst.market.key] += 1
                 return 30
             series = tuple((dec(ts), dec(r)) for ts, r in parsed['samples'])[-128:]
             latest_routing = self.market.lighter_routing() if hasattr(self.market, 'lighter_routing') else {}
@@ -439,10 +484,12 @@ class Prewarmer:
                 cur = self.current.get(inst.market.key)
                 if cur is None or cur.get('market_id') != mid or latest_routing.get(symbol) != mid:
                     self.history.pop(inst.market.key, None)
+                    self.funding_versions[inst.market.key] += 1
                     return 5
                 ttl = max(0, min(1800, cur['next'] - at - 5))
                 self.history[inst.market.key] = (at, at + ttl, series, mid)
                 self.funding_versions[inst.market.key] += 1
+            self._notify_updated({inst.market.key})
             return max(5, ttl)
         url = LIGHTER_FUNDING_RATES_URL if kind == 'funding' else LIGHTER_ORDER_BOOK_DETAILS_URL
         data = self.market.fetch_lighter(url)
@@ -518,21 +565,15 @@ class Prewarmer:
                     # market_id 变更或缺失时同步失效历史与 OI，严禁跨合约复用旧资金费历史。
                     if nxt is None or (prev is not None and prev.get('market_id') != nxt.get('market_id')):
                         self.history.pop(key, None)
-                        self.oi.pop(key, None)
-                        self.oi_at.pop(key, None)
-                    self.funding_versions[key] += 1
-                    self.current.pop(key, None)
+                        self.funding_versions[key] += 1
+                        self._replace_oi_locked(key, {}, {})
+                    self._replace_current_locked(key, current)
                 else:
                     if key in interests and interests[key][0].get('market_id') != cur_mid:
                         interests.pop(key, None)
                         interest_stamps.pop(key, None)
-                    self.oi.pop(key, None)
-                    self.oi_at.pop(key, None)
-            if kind == 'funding':
-                self.current.update({k: v for k, v in current.items() if k in same_gen_keys})
-            else:
-                self.oi.update({k: v for k, v in interests.items() if k in same_gen_keys})
-                self.oi_at.update({k: v for k, v in interest_stamps.items() if k in same_gen_keys})
+                    self._replace_oi_locked(key, interests, interest_stamps)
+        self._notify_updated((current.keys() | interests.keys()) & same_gen_keys)
         return 30 if kind == 'funding' else 90
 
     def _public_loop(self):
