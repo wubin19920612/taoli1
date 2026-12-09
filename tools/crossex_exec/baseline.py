@@ -4,11 +4,13 @@ No account reads, order calls or network transport. Sampling uses the existing
 public queue; SQLite retains one observation per unordered pair / 30s bucket.
 """
 from itertools import combinations, islice
+from collections import Counter, namedtuple
 from contextlib import contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
 import ctypes
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow, localcontext
 import inspect
+import json
 import math
 import os
 import re
@@ -40,6 +42,21 @@ WINDOW_SECONDS = 21600
 RETENTION_SECONDS = 86400
 BASELINE_SAMPLE_RETENTION_SECONDS = 36000  # 10h 样本留存（相对 6h 窗口多留 4h 余量，较 24h 缩减 58%）；24h 配对冷却仍严格使用 RETENTION_SECONDS。
 FRESH_SECONDS = 90
+VerifiedBaselineHint = namedtuple(
+    'VerifiedBaselineHint',
+    'key is_v2 reverse revision context since until no_future stats reversed_stats stamps_bytes baseline store',
+)
+BASELINE_HINT_SQL = (
+    "SELECT s.key, s.baseline_bps, s.mad_bps, s.count, s.first_at, s.latest_at,"
+    " s.ready, s.blocked, s.checked_at, s.at,"
+    " coalesce(r.inserted, 0), coalesce(r.edited, 0), r.edited_at,"
+    " coalesce((SELECT rev FROM meta_revision WHERE key='pair_cooldowns'), 0),"
+    " (SELECT value FROM meta WHERE key='pair_cooldowns'),"
+    " (SELECT value FROM meta WHERE key='baseline_samples_pruned_before')"
+    " FROM baseline_state s"
+    " LEFT JOIN baseline_revision r ON r.pair_key=s.key"
+    " WHERE s.key=?"
+)
 RECHECK_SECONDS = 600
 _ROUND_FIELDS = ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
                  'ready', 'blocked', 'checked_at')
@@ -722,6 +739,9 @@ class Baseline:
     def __init__(self, store, clock=time.time, *, cache_budget=None):
         self.store, self.clock = store, clock
         self._cache = WindowCache(budget=cache_budget)
+        self._hint_pair_cooldowns = (None, {})
+        self._diag = Counter()
+        self._diag_lock = threading.Lock()
         self._zero_verified = set()
         # Only sampling rounds serialize here. Admission/status/account reads
         # never wait for this lock, nor does Engine.close().
@@ -730,6 +750,16 @@ class Baseline:
         self._v2_prune_after = ''
         self._inflight_lock = threading.Lock()
         self._inflight_rounds = []
+
+    def diag_metrics(self) -> dict:
+        if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') == '0':
+            return {}
+        with self._diag_lock, self._cache.lock:
+            return dict(self._diag, hot_evicted=getattr(self._cache, 'hot_evictions', 0))
+
+    def _count_diag(self, name):
+        with self._diag_lock:
+            self._diag[name] += 1
 
     @contextmanager
     def inflight_round(self, at):
@@ -1111,6 +1141,9 @@ class Baseline:
         in_txn = bool(getattr(getattr(source, 'db', None), 'in_transaction', False)) and not getattr(source, '_baseline_snapshot', False)
         round_at = None if allow_cache_write else self._inflight_round_at()
         cacheable = revision is not None and not in_txn and (round_at is None or now < round_at)
+        diagnostics = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
+        if diagnostics and revision is not None and not in_txn and round_at is not None and now >= round_at:
+            self._count_diag('inflight_skip_cache')
         proven_since = (getattr(source, '_no_future_after', {}).get(key, {}).get((revision, now))
                         if enabled and cacheable else None)
         no_future = proven_since is not None and proven_since <= since
@@ -1121,12 +1154,16 @@ class Baseline:
         values = None
         lazy = None
         if unchanged:
+            if diagnostics:
+                self._count_diag('cache_unchanged')
             stats = dict(entry.stats)
             payload = entry.payload
             if cacheable and (entry.until < now or (no_future and not entry.no_future and entry.until == now)):
                 self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes,
                                   no_future=no_future)
         elif incremental:
+            if diagnostics:
+                self._count_diag('cache_slide')
             advanced = advance_window(entry, since, now, added)
             if advanced is not None:
                 stamps, vb, off, ord_, base_off, base_seq, dec_cache = advanced
@@ -1164,6 +1201,8 @@ class Baseline:
                                                    evict=evict, values_dec=values, no_future=no_future)
                            if cacheable else None)
         else:
+            if diagnostics:
+                self._count_diag('db_full_scan')
             rows = added
             values = [dec(value) for _, value in rows]
             ordered = sorted(values)
@@ -1298,7 +1337,7 @@ class Baseline:
         return dict(active=True, effective_baseline_bps=str(effective), b10m_bps=str(b10m),
                     persistent=persistent, sample_count=len(values))
 
-    def _read_only_state(self, key, stats, previous, now, revision, *, check_recovery=False):
+    def _read_only_state(self, key, stats, previous, now, revision, *, check_recovery=False, _stamps_bytes=None, truncated=None):
         if not previous or type(previous.get('at')) not in (int, float) or not now >= previous['at']:
             return None
         if type(previous.get('ready')) is not bool or type(previous.get('blocked')) is not bool:
@@ -1306,8 +1345,9 @@ class Baseline:
         checked = previous.get('checked_at')
         if checked is not None and (type(checked) not in (int, float) or not math.isfinite(checked)):
             return None
-        state = self._state(key, stats, previous, now,
-                            truncated=self._is_window_truncated(now - WINDOW_SECONDS))
+        if truncated is None:
+            truncated = self._is_window_truncated(now - WINDOW_SECONDS)
+        state = self._state(key, stats, previous, now, truncated=truncated)
         fields = ('ready', 'blocked', 'checked_at')
         if not view_enabled():
             fields += ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at')
@@ -1319,6 +1359,8 @@ class Baseline:
                 entry = self._cache.get(key)
                 if entry is not None and entry.revision == revision and entry.stats == stats:
                     preceding = memoryview(entry.stamps_bytes).cast('d')[-2]
+                elif _stamps_bytes is not None and len(_stamps_bytes) == 8 * stats['count'] and stats['count'] >= 2:
+                    preceding = memoryview(_stamps_bytes).cast('d')[-2]
                 else:
                     rows = self.store.baseline_samples(key, latest, now)
                     preceding = rows[-2][0] if len(rows) >= 2 else None
@@ -1363,9 +1405,84 @@ class Baseline:
             return dict(state, **reversed_stats) if reversed_stats else state
         raise ValueError('baseline_changed')
 
-    def require(self, base, buy, sell, *, persist_unchanged=True):
+    def _try_require_from_hint(self, key, is_v2, reverse, now, hint):
+        since = now - WINDOW_SECONDS
+        if not (isinstance(hint, VerifiedBaselineHint) and hint.baseline is self and hint.store is self.store
+                and hint.key == key
+                and hint.is_v2 == is_v2 and hint.reverse == reverse
+                and hint.context == arithmetic_context() and hint.since <= since <= now
+                and (hint.no_future or now <= hint.until)
+                and (hint.stats.get('first_at') is None or hint.stats['first_at'] >= since)
+                and (hint.stats.get('latest_at') is None or hint.stats['latest_at'] <= now)
+                and (not reverse or not hint.stats.get('count') or hint.reversed_stats is not None)):
+            self._count_diag('reuse_miss')
+            return None
+
+        from .public_store import state_row
+        from .storage import (Store, _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_BASELINE_SAMPLES, _ORIG_STORE_META,
+                              _ORIG_STORE_CACHED_META, _remember_window_proof)
+        from .engine import (_ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_BASELINE_STATE,
+                             _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
+        store = self.store
+        if not (isinstance(store, Store)
+                and method_unhooked(store, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
+                and method_unhooked(store, 'baseline_revision', _ORIG_STORE_BASELINE_REVISION)
+                and method_unhooked(store, 'baseline_state', _ORIG_STORE_BASELINE_STATE)
+                and method_unhooked(store, 'read_snapshot', _ORIG_STORE_READ_SNAPSHOT)
+                and method_unhooked(store, 'meta', _ORIG_STORE_META)
+                and method_unhooked(store, 'cached_meta', _ORIG_STORE_CACHED_META)
+                and method_unhooked(store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                and (_ORIG_STORE_READ_META_REVISION is None
+                     or method_unhooked(store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION))
+                and method_unhooked(self, '_calculate', _ORIG_BASELINE_CALCULATE)
+                and method_unhooked(self, '_read_window', _ORIG_BASELINE_READ_WINDOW)
+                and method_unhooked(self, '_read_only_state', _ORIG_BASELINE_READ_ONLY_STATE)
+                and (method_unhooked(self, 'status_v2', _ORIG_BASELINE_STATUS_V2)
+                     and method_unhooked(self, '_calculate_and_save_v2', _ORIG_BASELINE_CALC_AND_SAVE_V2)
+                     if is_v2 else method_unhooked(self, 'status', _ORIG_BASELINE_STATUS))
+                and method_unhooked(self, '_state', _ORIGINAL_STATE)
+                and method_unhooked(self, '_is_window_truncated', _ORIGINAL_WINDOW_TRUNCATED)):
+            self._count_diag('reuse_miss')
+            return None
+
+        state = None
+        with store.lock:
+            if not store.db.in_transaction:
+                row = store.db.execute(BASELINE_HINT_SQL, (key,)).fetchone()
+                if row is not None:
+                    cd_key = (store, store.db, row[13], row[14] is not None)
+                    known_cd_key, cooldowns = self._hint_pair_cooldowns
+                    if cd_key != known_cd_key:
+                        cooldowns = json.loads(row[14]) if row[14] is not None else {}
+                        self._hint_pair_cooldowns = cd_key, cooldowns
+                    if cooldowns.get(key, 0) > now:
+                        raise ValueError('pair_cooldown')
+                    if row[10:13] == hint.revision:
+                        pruned = json.loads(row[15]) if row[15] is not None else None
+                        truncated = type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned
+                        state = self._read_only_state(
+                            key, hint.stats, state_row(row[:10]), now, hint.revision, truncated=truncated,
+                            check_recovery=not is_v2, _stamps_bytes=hint.stamps_bytes)
+                        if hint.no_future and now > hint.until:
+                            _remember_window_proof(store._no_future_after, key, hint.revision, hint.since, now)
+        if state is None:
+            self._count_diag('reuse_miss')
+            return None
+        self._count_diag('reuse_hit')
+        if not state['ready']:
+            raise ValueError('baseline_warming')
+        if state['blocked']:
+            raise ValueError('structural_spread')
+        return dict(state, **hint.reversed_stats) if hint.reversed_stats else state
+
+    def require(self, base, buy, sell, *, persist_unchanged=True, _hint=None):
         now = self.clock()
         key = pair_key(base, buy, sell)
+        if (_hint is not None and not persist_unchanged and view_enabled()
+                and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'):
+            state = self._try_require_from_hint(key, False, buy > sell, now, _hint)
+            if state is not None:
+                return state
         meta = getattr(self.store, 'cached_meta', self.store.meta)
         if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
@@ -1576,9 +1693,15 @@ class Baseline:
         key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
         return self._calculate_and_save_v2(key, now, active=active, persist_unchanged=persist_unchanged)
 
-    def require_v2(self, base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote, *, persist_unchanged=True):
+    def require_v2(self, base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote, *, persist_unchanged=True,
+                   _hint=None):
         now = self.clock()
         key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
+        if (_hint is not None and not persist_unchanged and view_enabled()
+                and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'):
+            state = self._try_require_from_hint(key, True, False, now, _hint)
+            if state is not None:
+                return state
         meta = getattr(self.store, 'cached_meta', self.store.meta)
         if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
@@ -1592,4 +1715,14 @@ class Baseline:
 
 
 _ORIGINAL_STATE = Baseline._state
+_ORIGINAL_WINDOW_TRUNCATED = Baseline._is_window_truncated
+_ORIG_BASELINE_REQUIRE = Baseline.require
+_ORIG_BASELINE_REQUIRE_V2 = Baseline.require_v2
 _ORIGINAL_PREPARE_ROUND_ROWS = Baseline._prepare_round_rows
+
+_ORIG_BASELINE_STATUS = Baseline.status
+_ORIG_BASELINE_STATUS_V2 = Baseline.status_v2
+_ORIG_BASELINE_CALCULATE = Baseline._calculate
+_ORIG_BASELINE_READ_WINDOW = Baseline._read_window
+_ORIG_BASELINE_CALC_AND_SAVE_V2 = Baseline._calculate_and_save_v2
+_ORIG_BASELINE_READ_ONLY_STATE = Baseline._read_only_state

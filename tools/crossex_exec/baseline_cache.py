@@ -301,6 +301,7 @@ class WindowCache:
         self.lock = threading.Lock()
         self.admit_new = True
         self._hot_keys = set()
+        self.hot_evictions = 0
         self._short_view_keys = set()
 
     def pin_hot_keys(self, keys):
@@ -455,6 +456,8 @@ class WindowCache:
                 if victim in self._hot_keys:
                     victim = next((k for k in self.entries if k not in self._hot_keys), victim)
                 self.bytes -= self.entries.pop(victim).charge
+                if victim in self._hot_keys and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0':
+                    self.hot_evictions += 1
                 self._short_view_keys.discard(victim)
             self.entries[key] = entry
             self.bytes += charge
@@ -490,6 +493,8 @@ class WindowCache:
             while self.bytes+extra > self.budget:
                 ev_key, old = self.entries.popitem(last=False)
                 self.bytes -= old.charge
+                if ev_key in self._hot_keys:
+                    self.hot_evictions += 1
                 self._short_view_keys.discard(ev_key)
             self.entries[key] = replace(entry, charge=entry.charge+extra, reversed_stats=dict(reversed_stats))
             self.bytes += extra

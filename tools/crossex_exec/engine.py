@@ -15,9 +15,9 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import chain, combinations, count
-from decimal import DefaultContext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
+from decimal import DefaultContext, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
@@ -46,6 +46,7 @@ from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_S
 from .baseline_worker import BaselineWorkerClient
 from .baseline_cache import arithmetic_context
 from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
+                       BASELINE_HINT_SQL, VerifiedBaselineHint, _ORIG_BASELINE_REQUIRE, _ORIG_BASELINE_REQUIRE_V2,
                        _round_ready, instrument_cooldown_active, normalize_stored_instrument_cooldowns,
                        pair_key, pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
@@ -81,12 +82,16 @@ from .history import ALLOWED_FILTER_KINDS, HistoryStatsCollector, collect_histor
 from .transport import AdmitWaitCollector, collect_admit_wait
 
 
-_ORIG_SIZE_PLAN = size_plan
+def _p4a_enabled():
+    return os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
+
+
 _ORIG_RISK_SETTINGS = limits_module.risk_settings
 _ORIG_DEBT_ATTRIBUTION = limits_module.debt_attribution
 _ORIG_FX_QUOTE_BAND = external_fx_module.quote_band
 _ORIG_FX_CHECKED_QUOTE = external_fx_module.checked_quote
 _ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
+_ORIG_STORE_READ_META_REVISION = getattr(Store, '_read_meta_revision', None)
 _ORIG_STORE_ITER_PAIRS = Store.iter_pairs
 _ORIG_STORE__PAGES = Store._pages
 _ORIG_PREWARMER_FUNDING = Prewarmer.funding
@@ -416,13 +421,36 @@ def _supported_options(func, **options):
 
 
 def _call_size_plan(common, books, interests, values, available, now, hard_leg_usd, *, edge_check=None,
-                    depth_band_bps=3):
+                    depth_band_bps=3, allow_step_down=True):
     options = {'hard_leg_usd': hard_leg_usd, 'depth_band_bps': depth_band_bps}
+    if not allow_step_down:
+        options['allow_step_down'] = False
     if edge_check is not None:
         options['edge_check'] = edge_check
     if size_plan is not _ORIG_SIZE_PLAN or os.getenv('CROSSEX_OPTW_DIRECT_SIZE_PLAN', '1') == '0':
         options = _supported_options(size_plan, **options)
     return size_plan(common, books, interests, values, available, now, **options)
+
+
+def _taker_top_below_floor(books, bq, sq, fees, effective, min_net, min_target, frac, fx_band, fx_buf, now):
+    ctx = getcontext()
+    if ctx.prec < 28 or ctx.traps[Inexact] or ctx.traps[Rounded]:
+        return False
+
+    def below_floor():
+        cost = 2 * sum(map(dec, fees)) * 10000 + fx_buf
+        minimum = max(min_net + cost, (min_target + cost) / frac)
+        gross = entry_gross_bps(bq, sq, books[0].asks[0][0], books[1].bids[0][0], fx_band=fx_band, now=now)
+        return gross - effective + dec('1e-6') < minimum
+
+    try:
+        with localcontext():
+            if not below_floor():
+                return False
+        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+            return below_floor()
+    except (ArithmeticError, IndexError, TypeError, ValueError):
+        return False
 
 
 def _taker_top_prices(books):
@@ -670,6 +698,10 @@ class Engine:
         self._ws_review_stages = {k: deque(maxlen=256) for k in
                                   ('pre_baseline', 'preflight', 'baseline', 'post_baseline')}
         self._ws_preflight_sql = Counter()
+        self._ws_post_diag = Counter()
+        self._ws_bus_shadow = Counter()
+        self._tick_slots = [0., 0., 0., 0.]
+        self._active_tick_slots = None
         self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
             'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review', 'first_enqueue_to_review')}
@@ -2009,7 +2041,7 @@ class Engine:
             instruments[1].spec.quote,
         )
 
-    def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True):
+    def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True, baseline_hint=None):
         """纯 USDT 交易对走 V1 基线；含 USDC 或 DEX 腿严格走 V2 有向基线（绝不回退 V1）。"""
         v2 = self._uses_v2_baseline(instruments)
         if (not persist_unchanged and self._baseline_worker is None
@@ -2022,6 +2054,11 @@ class Engine:
                 recent.move_to_end(key)
                 if len(recent) > 1024:
                     recent.popitem(last=False)
+        hint_options = {}
+        if not persist_unchanged and baseline_hint is not None and _p4a_enabled():
+            name, original = (('require_v2', _ORIG_BASELINE_REQUIRE_V2) if v2 else ('require', _ORIG_BASELINE_REQUIRE))
+            if method_unhooked(self.baseline, name, original):
+                hint_options['_hint'] = baseline_hint
         if v2:
             return self.baseline.require_v2(
                 base,
@@ -2031,12 +2068,12 @@ class Engine:
                 instruments[1].market.raw_symbol,
                 instruments[0].spec.quote,
                 instruments[1].spec.quote,
-                persist_unchanged=persist_unchanged,
+                persist_unchanged=persist_unchanged, **hint_options,
             )
         if persist_unchanged:
             return self.baseline.require(base, *(i.market.exchange for i in instruments))
         return self.baseline.require(
-            base, *(i.market.exchange for i in instruments), persist_unchanged=persist_unchanged
+            base, *(i.market.exchange for i in instruments), persist_unchanged=persist_unchanged, **hint_options
         )
 
     def _trading_fx_band(self, instruments, now, *, snapshot=None):
@@ -2159,7 +2196,8 @@ class Engine:
         return attempt
 
     def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None,
-                       timeout_seconds=None, ws_epochs=None, nonblocking_shadow=False, prefetched_cold_books=None):
+                       timeout_seconds=None, ws_epochs=None, nonblocking_shadow=False, prefetched_cold_books=None,
+                       ws_fast_reject=False):
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -2290,9 +2328,18 @@ class Engine:
                     return (excess - fee_bps - funding_cost - fx_buf >= min_net
                             and excess * frac - fee_bps - funding_cost - fx_buf >= min_target)
 
+                diagnose = ws_fast_reject and _p4a_enabled()
+                skip = (diagnose and size_plan is _ORIG_SIZE_PLAN and review is _ORIG_POLICY_REVIEW
+                        and _call_size_plan is _ORIG_CALL_SIZE_PLAN
+                        and top_prices == (dec(books[0].asks[0][0]), dec(books[1].bids[0][0]))
+                        and _taker_top_below_floor(books, bq, sq, fees, effective, min_net, min_target,
+                                                   frac, fx_band, fx_buf, now))
+                if diagnose:
+                    self._ws_post_diag['taker_top_skip' if skip else 'taker_full'] += 1
                 try:
                     sizing = _call_size_plan(common, books, interests, values, available, now, self.limits.leg,
-                                             edge_check=edge_check, depth_band_bps=depth_band_bps)
+                                             edge_check=None if skip else edge_check, depth_band_bps=depth_band_bps,
+                                             **({'allow_step_down': False} if skip else {}))
                 except ValueError as error:
                     # With no usable legs size_plan raises before it can return oi_legs_used.
                     try:
@@ -2878,9 +2925,12 @@ class Engine:
             for key, stamp in list(recent.items()):
                 if stamp <= now - 3600:
                     del recent[key]
-            pinned = set(recent)
+            ws_markets = self.ws_markets
+            active_first = _p4a_enabled() and len(ws_markets) <= 192
+            recent_keys = tuple(reversed(recent)) if active_first else ()
+            pinned = set() if active_first else set(recent)
         by_base = {}
-        for inst in self.ws_markets.values():
+        for inst in ws_markets.values():
             if supported_base(inst.base):
                 by_base.setdefault(inst.base, []).append(inst)
         for base, legs in by_base.items():
@@ -2900,6 +2950,10 @@ class Engine:
                     break
             if len(pinned) >= 2048:
                 break
+        for key in recent_keys:
+            if len(pinned) >= 2048:
+                break
+            pinned.add(key)
         self.baseline._cache.pin_hot_keys(pinned)
         return pinned
 
@@ -2963,6 +3017,7 @@ class Engine:
         guard = inflight(started) if callable(inflight) else nullcontext()
         if not (hasattr(guard, '__enter__') and hasattr(guard, '__exit__')):
             guard = nullcontext()
+        prune_outside = _p4a_enabled()
         with guard:
             try:
                 mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])
@@ -2980,15 +3035,21 @@ class Engine:
                 observations, sample_now = (), started
                 self._baseline_v2_error(error)
             self._persist_baseline_round(mids, bases, started, observations, sample_now)
-            prune_fn = getattr(self.store, 'prune_old_history', None)
-            prune_now = self.clock()
-            if callable(prune_fn) and not self._closed and prune_now - self._last_history_prune >= 300:
-                self._last_history_prune = prune_now
-                try:
-                    prune_fn(prune_now, active=lambda: not self._closed)
-                except Exception as error:
-                    details = exception_details(error)
-                    self.background_error('exec-history-prune', details['error_type'], details['location'])
+            if not prune_outside:
+                self._prune_history_if_due()
+        if prune_outside:
+            self._prune_history_if_due()
+
+    def _prune_history_if_due(self):
+        prune_fn = getattr(self.store, 'prune_old_history', None)
+        prune_now = self.clock()
+        if callable(prune_fn) and not self._closed and prune_now - self._last_history_prune >= 300:
+            self._last_history_prune = prune_now
+            try:
+                prune_fn(prune_now, active=lambda: not self._closed)
+            except Exception as error:
+                details = exception_details(error)
+                self.background_error('exec-history-prune', details['error_type'], details['location'])
 
     def _capture_v2_observations(self, started):
         """二期 V2 有向基线采样：HL 使用实时盘口 midPx，Lighter 仅使用新鲜 WS L2 盘口中价（绝不用陈旧成交价）。"""
@@ -4226,19 +4287,20 @@ class Engine:
             if versions and revision and len(revision) > 2 and versions(key) != revision[2]:
                 self._requeue_ws_preflight(key, candidate, legs)
 
-    def _ws_baseline_ready(self, base, instruments, now, limits=None):
+    def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None):
         is_v2 = self._uses_v2_baseline(instruments)
         key = (self._v2_baseline_key(base, instruments) if is_v2
                else pair_key(base, *(i.market.exchange for i in instruments)))
         reverse = not is_v2 and len(instruments) == 2 and instruments[0].market.exchange > instruments[1].market.exchange
         since = now - WINDOW_SECONDS
-        state = revision = None
         fast = (isinstance(self.store, Store)
                 and method_unhooked(self.store, 'baseline_state', _ORIG_STORE_BASELINE_STATE)
                 and method_unhooked(self.store, 'baseline_revision', _ORIG_STORE_BASELINE_REVISION)
                 and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
                 and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
                 and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META)
+                and (_ORIG_STORE_READ_META_REVISION is None
+                     or method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION))
                 and method_unhooked(self.baseline, '_is_window_truncated', _ORIG_BASELINE_WINDOW_TRUNCATED))
         with getattr(self.store, 'lock', nullcontext()):
             in_txn = bool(getattr(getattr(self.store, 'db', None), 'in_transaction', False))
@@ -4246,15 +4308,7 @@ class Engine:
                 self._ws_preflight_sql['baseline_state'] += 1
                 self._ws_preflight_sql['baseline_revision'] += 1
                 row = self.store.db.execute(
-                    "SELECT s.key, s.baseline_bps, s.mad_bps, s.count, s.first_at, s.latest_at,"
-                    " s.ready, s.blocked, s.checked_at, s.at,"
-                    " coalesce(r.inserted, 0), coalesce(r.edited, 0), r.edited_at,"
-                    " coalesce((SELECT rev FROM meta_revision WHERE key='pair_cooldowns'), 0),"
-                    " (SELECT 1 FROM meta WHERE key='pair_cooldowns'),"
-                    " (SELECT value FROM meta WHERE key='baseline_samples_pruned_before')"
-                    " FROM baseline_state s"
-                    " LEFT JOIN baseline_revision r ON r.pair_key=s.key"
-                    " WHERE s.key=?",
+                    BASELINE_HINT_SQL,
                     (key,),
                 ).fetchone()
                 if row is None:
@@ -4265,29 +4319,24 @@ class Engine:
                         or type(checked) not in (int, float) or not math.isfinite(checked)
                         or not 0 <= now - checked < RECHECK_SECONDS):
                     return False
-                cd_rev = (row[13], row[14] is not None)
-                known_cd_rev, cooldowns = self._ws_pair_cooldowns
-                if known_cd_rev == cd_rev or not cd_rev[1]:
-                    if not cd_rev[1]:
-                        cooldowns = {}
-                        self._ws_pair_cooldowns = cd_rev, cooldowns
-                    if cooldowns.get(key, 0) > now:
+                cd_key = (self.store, self.store.db, row[13], row[14] is not None)
+                known_cd_key, cooldowns = self._ws_pair_cooldowns
+                if cd_key != known_cd_key:
+                    cooldowns = json.loads(row[14]) if row[14] is not None else {}
+                    self._ws_pair_cooldowns = cd_key, cooldowns
+                if cooldowns.get(key, 0) > now:
+                    return False
+                pruned_raw = row[15]
+                if pruned_raw is not None:
+                    pruned = json.loads(pruned_raw)
+                    if type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned:
                         return False
-                    pruned_raw = row[15]
-                    if pruned_raw is not None:
-                        pruned = json.loads(pruned_raw)
-                        if type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned:
-                            return False
-                    state = candidate_state
-                    revision = (row[10], row[11], row[12])
-            if state is None:
+                state = candidate_state
+                revision = (row[10], row[11], row[12])
+            else:
                 snap_fn = getattr(self.store, 'read_snapshot', None)
                 with snap_fn() if callable(snap_fn) and not in_txn else nullcontext():
-                    rev, cooldowns = self._ws_pair_cooldowns
-                    rev, updated, changed = self.store.meta_if_changed('pair_cooldowns', rev, {})
-                    if changed:
-                        cooldowns = updated
-                        self._ws_pair_cooldowns = rev, cooldowns
+                    _, cooldowns, _ = self.store.meta_if_changed('pair_cooldowns', None, {})
                     if cooldowns.get(key, 0) > now:
                         return False
                     self._ws_preflight_sql['baseline_state'] += 1
@@ -4353,6 +4402,12 @@ class Engine:
                 limits.flat(flat_state)
             except Exception:
                 return False
+            if (out_hint is not None and exact_cache and (not reverse or entry.reversed_stats is not None)
+                    and isinstance(self.store, Store) and _p4a_enabled()):
+                out_hint.append(VerifiedBaselineHint(
+                    key, is_v2, reverse, revision, entry.context, entry.since, entry.until, entry.no_future,
+                    MappingProxyType(dict(entry.stats)), MappingProxyType(dict(entry.reversed_stats)) if reverse else None,
+                    entry.stamps_bytes, self.baseline, self.store))
         return True
 
     def _check_ws_preflight(self, instruments, limits, values=None, *, mark_reject=None):
@@ -4420,6 +4475,13 @@ class Engine:
         if stage_map and (stage_map['preflight'] or stage_map['baseline']):
             stages['review_stages_ms'] = {k: summary(v) for k, v in stage_map.items()}
             stages['preflight_sql_counts'] = dict(getattr(self, '_ws_preflight_sql', {}))
+        if _p4a_enabled():
+            baseline_diag = self.baseline.diag_metrics() if hasattr(self.baseline, 'diag_metrics') else {}
+            for name, counters in (('baseline_diag', baseline_diag), ('post_fast_reject', self._ws_post_diag),
+                                   ('bus_shadow', self._ws_bus_shadow)):
+                samples = dict(counters)
+                if any(samples.values()):
+                    stages[name] = samples
         return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
                     first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
                     review_by_reason={k: summary(v) for k, v in self._ws_review_by_reason.copy().items()})
@@ -4652,9 +4714,35 @@ class Engine:
             return
         return self._review_claimed(payload, now, nonblocking_shadow=nonblocking_shadow)
 
-    def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, **review_options):
+    def _bus_shadow_reject(self, candidate, instruments, baseline, values):
+        try:
+            bounds = candidate.bounds
+            if type(bounds) is not tuple or len(bounds) != 3:
+                return None
+            if any(type(x) not in (int, float) or math.isnan(x) or x == math.inf for x in bounds):
+                return None
+            best = max(bounds)
+            if best == -math.inf:
+                return None
+            fx = entry_fx_buffer_bps(instruments[0].spec.quote, instruments[1].spec.quote,
+                                     values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
+            frac = dec(values.get('convergence_fraction', .5))
+            threshold = dec(baseline['baseline_bps']) + max(dec(values['min_excess_bps']) + fx,
+                                                            (dec(values.get('min_target_net_bps', 5)) + fx) / frac)
+            rejected = dec(best) * 10000 + dec('1e-6') < threshold
+            self._ws_bus_shadow['total'] += 1
+            if rejected:
+                self._ws_bus_shadow['would_reject'] += 1
+            return rejected
+        except Exception:
+            return None
+
+    def _review_entry(self, instruments, fees, funding, turnovers, baseline, config, *, ws_fast_reject=False, **review_options):
         values = config['values']
         check_dex_open_switches(instruments, values, maker_open=False)
+        ws_fast_reject = ws_fast_reject and _p4a_enabled()
+        if ws_fast_reject and method_unhooked(self, 'opening_review', _ORIG_ENGINE_OPENING_REVIEW):
+            review_options['ws_fast_reject'] = True
         try:
             books,fill,evidence=self.opening_review(instruments,fees,funding,turnovers,baseline,config,**review_options)
             return books, fill, evidence, False
@@ -4672,6 +4760,8 @@ class Engine:
             fx_band = self._trading_fx_band(instruments, now_maker)
             try:
                 fx_kwargs = dict(fx_band=fx_band) if fx_band is not None else {}
+                if ws_fast_reject and maker.quote_maker is maker._ORIG_QUOTE_MAKER:
+                    fx_kwargs['_diag'] = self._ws_post_diag
                 quote = maker.quote_maker(instruments, books, fees, rates, funding, turnovers, effective,
                                           values, available, self.limits.leg, interests, now_maker, **fx_kwargs)
             except ValueError as error:
@@ -4856,6 +4946,7 @@ class Engine:
                 raise ValueError('position_limit')
             if candidate is None:
                 self._require_current_mapping(now)
+            baseline_hints = None
             if preflight:
                 next_stage('preflight')
                 ws_legs = self._ws_legs(instruments)
@@ -4899,7 +4990,16 @@ class Engine:
                 if indep_reject is not None and indep_reject:
                     with self._ws_retry_lock:
                         indep_reject.pop(key, None)
-                if len(ws_legs) == len(instruments) and self._ws_baseline_ready(base, instruments, self.clock(), opening_limits):
+                ready = False
+                if len(ws_legs) == len(instruments):
+                    if (not observed and _p4a_enabled()
+                            and method_unhooked(self, '_ws_baseline_ready', _ORIG_ENGINE_WS_BASELINE_READY)):
+                        baseline_hints = []
+                        ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits,
+                                                        out_hint=baseline_hints)
+                    else:
+                        ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits)
+                if ready:
                     cached_turnovers = getattr(self.market, 'cached_turnovers', None)
                     if cached_turnovers is not None:
                         try:
@@ -4917,8 +5017,10 @@ class Engine:
                         raise
             if candidate is not None:
                 next_stage('baseline')
-            baseline = self._require_pair_baseline(base, instruments,
-                                                   persist_unchanged=candidate is None and not nonblocking_shadow)
+            baseline_options = dict(persist_unchanged=candidate is None and not nonblocking_shadow)
+            if baseline_hints and method_unhooked(self, '_require_pair_baseline', _ORIG_ENGINE_REQUIRE_PAIR_BASELINE):
+                baseline_options['baseline_hint'] = baseline_hints[0]
+            baseline = self._require_pair_baseline(base, instruments, **baseline_options)
             if candidate is not None:
                 next_stage('post_baseline')
             # Baseline maintenance above can write. The WS book review below is
@@ -4954,6 +5056,11 @@ class Engine:
                         raise AdmissionError('actual_fee_missing_or_stale') from None
                     self.accounts.fees(instruments)
                     fees=self.fees_for(instruments)
+                ws_fast = candidate is not None and _p4a_enabled()
+                try:
+                    shadow_reject = ws_fast and self._bus_shadow_reject(candidate, instruments, baseline, values)
+                except Exception:
+                    shadow_reject = None
                 pending_leverage = None
                 try:
                     if (item is not None or hot or nonblocking_shadow) and isinstance(self.accounts, Accounts):
@@ -4972,6 +5079,8 @@ class Engine:
                                             step='check_instruments', outcome=outcome)
                     raise AdmissionError(outcome) from None
                 review_options = {}
+                if ws_fast and method_unhooked(self, '_review_entry', _ORIG_ENGINE_REVIEW_ENTRY):
+                    review_options['ws_fast_reject'] = True
                 if ws_legs:
                     review_options['ws_epochs'] = context['ws_epochs']
                 if item is not None and not hot:
@@ -5032,6 +5141,11 @@ class Engine:
                         review_options['prefetched_cold_books'] = cold_legs, cold_attempt
                 review_args = instruments, fees, funding, turnovers, baseline, config
                 books, fill, evidence, maker_entry = self._review_entry(*review_args, **review_options)
+                try:
+                    if shadow_reject is True:
+                        self._ws_bus_shadow['false_reject'] += 1
+                except Exception:
+                    pass
                 if candidate is not None:
                     # Rejected WS books need no catalog read. Verify the live
                     # timestamp before qualification, a claim or a leverage change.
@@ -7068,10 +7182,26 @@ class Engine:
             if halting:
                 self.next_halt=self.clock()+min(60,2**min(self.halt_attempts,6))
 
+    @property
+    def _last_tick_detail(self):
+        if self._active_tick_slots is not None:
+            return dict(zip(('step_maker_ms', 'recover_ms', 'reconcile_ms', 'track_ms'), self._active_tick_slots))
+
     def tick(self):
+        diagnose = _p4a_enabled()
+        elapsed = 0.
         if self.store.meta('state') != 'HALTED':
+            if diagnose:
+                started = perf_counter()
             self.step_maker()
+            if diagnose:
+                elapsed = (perf_counter() - started) * 1000
         with self._coordinator_lock:
+            detail = self._tick_slots if diagnose else None
+            if diagnose:
+                detail[0] = elapsed
+                detail[1] = detail[3] = detail[2] = 0.
+            self._active_tick_slots = detail
             return self._tick()
 
     def _tick(self):
@@ -7088,6 +7218,9 @@ class Engine:
             if managed['maker_phase'] in ('POST_SENT','RESTING','CANCEL_PENDING'):
                 skip.add(managed['maker_cid'])
             skip.update(o['cid'] for o in self.executor.iter_orders(pair_id=managed['id'],states=('TERMINAL',),accounting_pending=True))
+        detail = self._active_tick_slots
+        if detail is not None:
+            started = perf_counter()
         self.executor.recover(startup=False, managed_pair_id=managed['id'] if managed else None, retry_accounting=False)
         active=self.store.pairs(active=True)
         active_ids={p['id'] for p in active}
@@ -7100,6 +7233,8 @@ class Engine:
                     self.store.event('RECOVERY_ATTEMPT',dict(pair_id=p['id']))
                 else:
                     self.recover_pair(p)
+        if detail is not None:
+            detail[1] = (perf_counter() - started) * 1000
         if self.store.meta('state')=='HALTING':
             self.flatten_all('circuit_breaker')
             return
@@ -7107,12 +7242,20 @@ class Engine:
             if p.get('maker_phase') not in (None,'DONE'):
                 continue
             if not defer and self.clock()-self.last_reconcile>=60:
+                if detail is not None:
+                    started = perf_counter()
                 self.reconcile()
+                if detail is not None:
+                    detail[2] += (perf_counter() - started) * 1000
                 if self.store.meta('state') in ('HALTING','HALTED'):
                     return
             if self.clock()>=p.get('next_track',0):
                 cache_only = bool(managed and managed['maker_phase'] in ('RESTING', 'HEDGE_PENDING'))
+                if detail is not None:
+                    started = perf_counter()
                 self.track(p, cache_only=cache_only)
+                if detail is not None:
+                    detail[3] += (perf_counter() - started) * 1000
                 if cache_only and self.ws_books and self.ws_books.bus.maker_urgent:
                     return
         if self.clock()-self.last_accounting_retry>=60:
@@ -7128,7 +7271,11 @@ class Engine:
                     self.refresh_pair(p)
             self.last_accounting_retry=self.clock()
         if not defer and self.clock()-self.last_reconcile>=60:
+            if detail is not None:
+                started = perf_counter()
             self.reconcile()
+            if detail is not None:
+                detail[2] += (perf_counter() - started) * 1000
         if self.store.meta('state')=='HALTING':
             self.flatten_all('circuit_breaker')
         elif self.store.meta('flatten_requested'):
@@ -7142,3 +7289,11 @@ _ORIG_ENGINE_REVIEW_PROGRAM_PROOF = Engine._review_program_proof
 _ORIG_ENGINE_PHASE3_FUNDING = Engine._phase3_funding
 _ORIG_ENGINE_CHECK_WS_PREFLIGHT = Engine._check_ws_preflight
 _ORIG_ENGINE_CHECK_REVIEW_RISK = Engine._check_review_risk
+
+_ORIG_ENGINE_WS_BASELINE_READY = Engine._ws_baseline_ready
+_ORIG_ENGINE_REQUIRE_PAIR_BASELINE = Engine._require_pair_baseline
+_ORIG_ENGINE_OPENING_REVIEW = Engine.opening_review
+_ORIG_ENGINE_REVIEW_ENTRY = Engine._review_entry
+_ORIG_SIZE_PLAN = size_plan
+_ORIG_POLICY_REVIEW = review
+_ORIG_CALL_SIZE_PLAN = _call_size_plan

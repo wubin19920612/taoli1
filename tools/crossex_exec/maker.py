@@ -583,7 +583,7 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
 
 def _candidate(m, instruments, common, books, fees, maker_rate, funding, baseline,
                values, available, leg_cap, interests, now, gaps, *, parsed_books=None,
-               pricing_bounds=None, notional_upper=None, fx_buf=dec(0)):
+               pricing_bounds=None, notional_upper=None, fx_buf=dec(0), _diag=None):
     h = 1 - m
     (l_0, h_0), (l_1, h_1) = pricing_bounds if pricing_bounds is not None else ((dec(1), dec(1)), (dec(1), dec(1)))
     n_0, n_1 = notional_upper if notional_upper is not None else (dec(1), dec(1))
@@ -655,17 +655,40 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     gaps.append(gap0)
     buy0, sell0 = (hedge0, price) if m else (price, hedge0)
     var_fee = (maker_rate + fees[1]) if m else (2 * fees[1])
-    monotone = (same_quote_usdt and maker_cap >= 0 and abs(baseline) <= 100000
-                and carry0 * buy0 < (frac - var_fee) * 9999 * sell0)
+    fast = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
+    if fast and (not same_quote_usdt or valid_ois):
+        # Isolate the sell schedule before clamping the combined carry. A small
+        # net carry at the top says nothing about its slope at deeper prices.
+        stress = values.get('funding_stress_seconds', -1)
+        try:
+            sell_fund_abs = dec(0)
+            sell_rate = abs(dec(funding[1]['rate']))
+            if sell_rate and (cross_quote or (stress is not None and int(stress) >= 0)):
+                schedules = [dict(funding[0], rate=0), dict(funding[1], rate=-sell_rate)]
+                unit = [dict(notional=1), dict(notional=1)]
+                sell_fund_abs = _review_funding_cost(schedules, now, stress, unit) / 10000
+            cost_slope = h_1 * (var_fee + sell_fund_abs) / l_0
+            monotone = (maker_cap >= 0 and abs(baseline) <= 100000
+                        and frac * l_1 / h_0 - cost_slope > 0 and l_1 / h_0 - cost_slope > 0)
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            monotone = False
+        drift = fx_buf
+    else:
+        monotone = (same_quote_usdt and maker_cap >= 0
+                    and abs(baseline) <= 100000 and carry0 * buy0 < (frac - var_fee) * 9999 * sell0)
+        drift = 0
     eps = dec('1e-9')
-    if monotone and (gap0 > eps or excess0 - fee0 - carry0 < minimum - eps
-                     or excess0 * frac - fee0 - carry0 < target - eps):
+    if (monotone and (same_quote_usdt or valid_ois)
+            and (gap0 > eps or excess0 - fee0 - carry0 - drift < minimum - eps
+                 or excess0 * frac - fee0 - carry0 - drift < target - eps)):
         # 顶档零滑点下仍无盈利空间时跳过 size_plan，同时保留相同的 OI 与参数校验异常语义。
         if not valid_ois:
             raise ValueError('oi_missing')
         dec(available)
         dec(values['depth_fraction'])
         dec(values['oi_fraction'])
+        if fast and _diag is not None:
+            _diag['maker_top_skip'] = _diag.get('maker_top_skip', 0) + 1
         return None
     def evaluate(q, fills, _limits):
         if dec(fills[h]['qty']) != q:
@@ -798,6 +821,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         min_red = ceil_step(max(dec(maker_spec.min_qty), dec(maker_spec.min_notional) / ex_price), steps[m])
         extra_q.append(ceil_step(min_red, step))
     config = dict(values, order_usd_max=maker_cap)
+    if fast and _diag is not None:
+        _diag['maker_full'] = _diag.get('maker_full', 0) + 1
     plan = size_plan(sizing_instruments, books, interests, config, available, now,
                      hard_leg_usd=leg_cap, edge_check=edge_check,
                      depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
@@ -809,18 +834,23 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     return quote
 
 
+_ORIG_CANDIDATE = _candidate
+
+
 def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
-                baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None) -> MakerQuote:
+                baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None) -> MakerQuote:
     """在同一份共同单位盘口上按目标净收益、对冲深度倍数依次选腿（隔离调用方 Decimal 精度）。"""
     with _maker_decimal_context():
+        diag_kw = ({'_diag': _diag} if _diag is not None and _quote_maker_impl is _ORIG_QUOTE_MAKER_IMPL
+                   and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else {})
         return _quote_maker_impl(
             instruments, books, taker_fees, maker_fees, funding, turnovers,
-            baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, fx_band=fx_band,
+            baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, fx_band=fx_band, **diag_kw,
         )
 
 
 def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turnovers,
-                      baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None) -> MakerQuote:
+                      baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None) -> MakerQuote:
     if any(len(rows) != 2 for rows in (instruments, books, taker_fees, funding, turnovers, open_interests)):
         raise ValueError('two_legs_required')
     common = [i.common() for i in instruments]
@@ -853,6 +883,8 @@ def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turno
             raise ValueError('invalid_depth')
         parsed_books.append((bids, asks))
     quotes, gaps = [], []
+    diag_kw = ({'_diag': _diag} if _diag is not None and _candidate is _ORIG_CANDIDATE
+               and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else {})
     for leg, inst in enumerate(instruments):
         if inst.market.key not in maker_fees:
             continue
@@ -861,7 +893,7 @@ def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turno
             quote = _candidate(leg, instruments, common, books, fees, max(dec(0), rate), funding,
                                dec(baseline_bps), values, dec(available_usd), dec(leg_cap_usd),
                                open_interests, now, gaps, parsed_books=parsed_books,
-                               pricing_bounds=pricing_bounds, notional_upper=notional_upper, fx_buf=fx_buf)
+                               pricing_bounds=pricing_bounds, notional_upper=notional_upper, fx_buf=fx_buf, **diag_kw)
         except ValueError as error:
             if str(error) not in ('size_too_small', 'too_thin', 'invalid_price'):
                 raise
@@ -876,6 +908,9 @@ def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turno
     if verified_fx is not None:
         best['fx_band'] = deepcopy(verified_fx)
     return best
+
+
+_ORIG_QUOTE_MAKER_IMPL = _quote_maker_impl
 
 
 def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, max_book_age_seconds) -> tuple[bool, str | None]:
@@ -1388,3 +1423,6 @@ def authorize_reserved_hedge(store, limits, snapshot, pair, hedge_intent, now, *
                 return permit
         except (KeyError, TypeError, IndexError, ArithmeticError) as error:
             raise ValueError('reserved_hedge_unverifiable') from error
+
+
+_ORIG_QUOTE_MAKER = quote_maker

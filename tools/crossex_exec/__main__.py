@@ -14,6 +14,7 @@ import signal
 import sys
 import threading
 import time
+from time import perf_counter
 import uuid
 from .security import Credentials, REDACTOR, load_env
 from ._parse import method_unhooked
@@ -655,6 +656,8 @@ class Phase3Coordinator:
             self._cold_prefetch = _ColdPrefetch(engine, self.hub)
         self._timings = {name: deque(maxlen=256) for name in
                          ('pre_dispatch_ms', 'refresh_ms', 'tick_ms', 'shadow_ms', 'dispatch_burst')}
+        self._slow_loops = deque(maxlen=16)
+        self._last_refresh_detail = [0.0, 0.0]  # select_ms, reconcile_ms
 
     def _has_active_maker(self):
         active_maker_fn = getattr(self.engine, 'active_maker_pair', None)
@@ -1210,6 +1213,9 @@ class Phase3Coordinator:
         return None
 
     def refresh(self):
+        diagnose = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
+        if diagnose:
+            self._last_refresh_detail[0] = self._last_refresh_detail[1] = 0.0
         row = phase3_runtime(self.store, self.config.get('CROSSEX_PHASE3_MODE'))
         invalid = row.get('source') == 'invalid'
         if invalid and not getattr(self, 'invalid', False):
@@ -1279,6 +1285,8 @@ class Phase3Coordinator:
         if not plan_due:
             # 1) 若 WS 线程刚因退订 ACK 自动接纳了新腿（拓扑版本推进）或仍有待排空队列，立即同步引擎与预热器而不重跑 planner。
             if mode and self.ws is not None:
+                if diagnose:
+                    reconcile_started = perf_counter()
                 if has_pending and now >= self._next_pending_drain and hasattr(self.ws, 'reconcile'):
                     self.ws.reconcile(
                         self._last_target_markets,
@@ -1301,6 +1309,8 @@ class Phase3Coordinator:
                     self.engine.ws_markets = self.markets = active_markets
                     self.classes = {k: v for k, v in self._last_target_classes.items() if k in active_markets}
                     self._synced_ws_topology_ver = synced_ver
+                    if diagnose:
+                        self._last_refresh_detail[1] = (perf_counter() - reconcile_started) * 1000
                 if mode >= 2 and self._resting_register_retry:
                     self._register_resting_maker()
                 if (not self._settings_read_failed and not self._projection_read_failed
@@ -1314,7 +1324,11 @@ class Phase3Coordinator:
         self._round_plan_vals = round_vals
         self._round_allow_cd_replay = not has_active_maker
         try:
+            if diagnose and mode:
+                select_started = perf_counter()
             markets, classes = self._select() if mode else ({}, {})
+            if diagnose and mode:
+                self._last_refresh_detail[0] = (perf_counter() - select_started) * 1000
         finally:
             self._round_plan_vals = None
             self._round_allow_cd_replay = True
@@ -1378,6 +1392,8 @@ class Phase3Coordinator:
         elif mode and hasattr(self.ws, 'reconcile') and (changed or has_pending or freeze_evictions or topo_changed):
             # 普通新增始终严守 MAX_SLOTS；排空期 occupied >= MAX_SLOTS 时仅按优先级等空槽，
             # 真实 Pinned 溢出（有效目标中的 Pinned > MAX_SLOTS）时允许安全腿超额接纳。
+            if diagnose:
+                reconcile_started = perf_counter()
             self.ws.reconcile(markets, capacity=MAX_SLOTS, allowed_edges=allowed_edges,
                               priority_keys=priority_keys, freeze_evictions=freeze_evictions)
             if hasattr(self.ws, 'active_markets_with_version'):
@@ -1388,6 +1404,8 @@ class Phase3Coordinator:
             if self.warmer is not None and hasattr(self.warmer, 'reconcile'):
                 self.warmer.reconcile(active_markets.values())
             self._reconcile_count += 1
+            if diagnose:
+                self._last_refresh_detail[1] = (perf_counter() - reconcile_started) * 1000
             with getattr(self.engine, '_ws_retry_lock', nullcontext()):
                 for attr in ('_ws_recent', '_ws_indep_reject'):
                     entries = getattr(self.engine, attr, {})
@@ -1465,13 +1483,19 @@ class Phase3Coordinator:
 
         def service_shadow():
             started = burst_clock()
+            if diagnose:
+                pending_before = len(pending_rows)
             options = {'budget_seconds': .001} if self.ws else {}
             if consume_triggers is _ORIG_CONSUME_TRIGGERS:
                 options.update(seen_ids=self.seen_triggers, cold_prefetch=self._cold_prefetch)
                 if self.ws and self._shadow_prefetch and self._cold_prefetch is not None:
                     options['nonblocking_shadow'] = True
             consume_triggers(engine, store, poller, pending_rows, **options)
-            self._timings['shadow_ms'].append((burst_clock() - started) * 1000)
+            ms = (burst_clock() - started) * 1000
+            self._timings['shadow_ms'].append(ms)
+            if diagnose and ms > 50.0:
+                self._slow_loops.append(dict(kind='shadow', total_ms=round(ms, 2), at=round(time.time(), 3),
+                                             pending_before=pending_before, pending_after=len(pending_rows)))
 
         def safety_pending():
             if self.urgent() or stopped() or meta('state') == 'HALTED':
@@ -1495,6 +1519,7 @@ class Phase3Coordinator:
             return True
         while True:
             loop_started = mono()
+            diagnose = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
             if stopped() or meta('state') == 'HALTED':
                 if self._cold_prefetch is not None:
                     self._cold_prefetch.set_runtime(engine.phase3_mode, True)
@@ -1505,12 +1530,23 @@ class Phase3Coordinator:
                 if tick_due or not more or self.ws is None:
                     started = mono()
                     self.refresh()
-                    self._timings['refresh_ms'].append((mono() - started) * 1000)
+                    ms = (mono() - started) * 1000
+                    self._timings['refresh_ms'].append(ms)
+                    if diagnose and ms > 50.0:
+                        select_ms, reconcile_ms = self._last_refresh_detail
+                        self._slow_loops.append(dict(kind='refresh', total_ms=round(ms, 2), at=round(time.time(), 3),
+                                                     select_ms=round(select_ms, 2), reconcile_ms=round(reconcile_ms, 2)))
                 shadow_due |= tick_due
                 if tick_due:
                     started = mono()
                     engine.tick()
-                    self._timings['tick_ms'].append((mono() - started) * 1000)
+                    ms = (mono() - started) * 1000
+                    self._timings['tick_ms'].append(ms)
+                    if diagnose and ms > 50.0:
+                        detail = getattr(engine, '_last_tick_detail', None)
+                        record = dict(detail) if isinstance(detail, dict) else {}
+                        record.update(kind='tick', total_ms=round(ms, 2), at=round(time.time(), 3))
+                        self._slow_loops.append(record)
                     self.urgent()
                     next_tick = mono() + .1
                 maker_due = tick_due or maker_step_due
@@ -1623,6 +1659,8 @@ class Phase3Coordinator:
                                 p95=values[(95*len(values)-1)//100] if values else 0,
                                 max=values[-1] if values else 0)
         result = dict(loop_timing=timing)
+        if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' and self._slow_loops:
+            result['loop_slow_diag'] = list(self._slow_loops)
         if self._cold_prefetch is not None:
             prefetch = self._cold_prefetch.metrics()
             if prefetch is not None:

@@ -95,7 +95,7 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
 
 def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150,
               edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1), extra_step_levels=(),
-              extra_quantities=()):
+              extra_quantities=(), allow_step_down=True):
     if len(instruments) != 2 or len(books) != 2 or len(interests) != 2:
         raise ValueError('two_legs_required')
     if active_depth_legs not in ((0,), (1,), (0, 1)) or any(type(leg) is not int for leg in active_depth_legs):
@@ -186,6 +186,10 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
                         for i, p in zip(instruments, limits))
     if below_minimum and book_qty_cap < budget_qty:
         raise ValueError('size_too_small')
+    if not allow_step_down:
+        if below_minimum:
+            raise ValueError('size_too_small')
+        return plan
     if below_minimum or (edge_check is not None and not edge_check(quantity, fills, limits)):
         smaller = _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd,
                                 edge_check or (lambda *_: True), active_depth_legs,

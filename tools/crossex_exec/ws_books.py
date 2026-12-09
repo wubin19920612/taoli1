@@ -329,10 +329,12 @@ def _exchange_stamp(ex, row, envelope):
     return _integer(row[{"gate": "t", "binance": "T", "aster": "T"}.get(ex, "ts")])
 
 
-def _snapshot_items(rows, limit, ex, dict_keys):
+def _snapshot_items(rows, limit, ex, dict_keys, *, hl_int_n=None):
     """Freeze only supported wire shapes, including every raw field and its scale."""
     if type(rows) is not list or len(rows) > limit:
         return None
+    if hl_int_n is None and os.environ.get("CROSSEX_OPTW_P4A_FAST_PATH", "1") != "0":
+        hl_int_n = os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0"
     items = []
     for row in rows:
         if type(row) is list and len(row) == 2 and ex not in DEX_WS_URLS:
@@ -345,7 +347,8 @@ def _snapshot_items(rows, limit, ex, dict_keys):
         elif (ex == "hyperliquid" and type(row) is dict and row.keys() == {"px", "sz", "n"}
               and type(row["px"]) is str and type(row["sz"]) is str
               and (type(row["n"]) is str or (type(row["n"]) is int
-                   and os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0"))):
+                   and (hl_int_n if hl_int_n is not None else
+                        os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0")))):
             items.append((dict_keys, row["px"], row["sz"], (type(row["n"]), row["n"])))
         elif (type(row) is dict and ex in ("gate", "hyperliquid", "lighter") and len(row) == 2
               and dict_keys[0] in row and dict_keys[1] in row):
@@ -454,8 +457,14 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp, snapshot_re
     if (not delta and snapshot_reuse
             and type(envelope) is dict and envelope.get("type") != "delta"
             and envelope.get("action", "snapshot") == "snapshot"):
-        raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys)
-        raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys)
+        if os.environ.get("CROSSEX_OPTW_P4A_FAST_PATH", "1") != "0":
+            hl_int_n = ex == "hyperliquid" and os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0"
+            raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys, hl_int_n=hl_int_n)
+            if raw_bids is not None:
+                raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys, hl_int_n=hl_int_n)
+        else:
+            raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys)
+            raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys)
         if raw_bids is not None and raw_asks is not None:
             factor_key = factor.as_tuple() if isinstance(factor, Decimal) else factor
             key = (ex, state.inst.spec, state.inst.quantity_multiplier, factor_key,
