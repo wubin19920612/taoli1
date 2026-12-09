@@ -1963,7 +1963,7 @@ class Store(PublicStore):
             if own:
                 self.db.execute('ROLLBACK')
 
-    def checkpoint_wal(self, active=lambda: True):
+    def checkpoint_wal(self, active=lambda: True, *, truncate_min_bytes=0):
         """无阻塞排空并截断 WAL，避免超大 WAL 长期挤占 cgroup 文件页缓存。"""
         if self._baseline_path is None or self.closed or not active():
             return
@@ -1986,7 +1986,15 @@ class Store(PublicStore):
             wal_size = wal_path.stat().st_size
         except OSError:
             wal_size = 0
-        if not row or row[0] != 0 or row[1] < 0 or row[2] != row[1] or (row[1] == 0 and wal_size <= 16 * 1024 * 1024):
+        if not row or row[0] != 0 or row[1] < 0 or row[2] != row[1]:
+            return
+        if os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') == '0':
+            if row[1] == 0 and wal_size <= 16 * 1024 * 1024:
+                return
+        elif truncate_min_bytes > 0:
+            if wal_size <= truncate_min_bytes:
+                return
+        elif row[1] == 0 and wal_size == 0:
             return
         with self.lock:
             if self.closed or not active():
@@ -1996,7 +2004,9 @@ class Store(PublicStore):
                     return
                 self.db.execute('PRAGMA busy_timeout=0')
                 try:
-                    self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    trunc_row = self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    if trunc_row and trunc_row[0] != 0:
+                        return
                 finally:
                     self.db.execute('PRAGMA busy_timeout=5000')
             except sqlite3.Error:
@@ -2545,3 +2555,6 @@ class BaselineReader:
                 if aligned and key in no_future:
                     _remember_window_proof(self._no_future_after, key, rev, since, until)
                 yield key, rev, incremental, rows
+
+
+_ORIG_STORE_CHECKPOINT_WAL = Store.checkpoint_wal

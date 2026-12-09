@@ -1388,10 +1388,16 @@ class Phase3Coordinator:
             if self.warmer is not None and hasattr(self.warmer, 'reconcile'):
                 self.warmer.reconcile(active_markets.values())
             self._reconcile_count += 1
-            if hasattr(self.engine, '_ws_recent'):
-                for k in list(self.engine._ws_recent):
-                    if isinstance(k, tuple) and any(leg not in active_markets for leg in k[:2]):
-                        del self.engine._ws_recent[k]
+            with getattr(self.engine, '_ws_retry_lock', nullcontext()):
+                for attr in ('_ws_recent', '_ws_indep_reject'):
+                    entries = getattr(self.engine, attr, {})
+                    for k in list(entries):
+                        if isinstance(k, tuple) and any(leg not in active_markets for leg in k[:2]):
+                            del entries[k]
+        if (hasattr(self.engine, '_ws_indep_reject')
+                and (self.engine.ws_books is not self.ws or self.engine.prewarmer is not self.warmer)):
+            with self.engine._ws_retry_lock:
+                self.engine._ws_indep_reject.clear()
         self.engine.ws_books, self.engine.prewarmer = self.ws, self.warmer
         self.engine.ws_markets = self.markets = active_markets
         self.classes = {k: v for k, v in classes.items() if k in active_markets}

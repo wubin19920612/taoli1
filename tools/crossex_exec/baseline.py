@@ -838,9 +838,21 @@ class Baseline:
             if not accepted:
                 return
             self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if initially_valid and quotes_valid() else {}))
-        if hasattr(self.store, 'checkpoint_wal'):
-            self.store.checkpoint_wal(active=active)
+        self._checkpoint_wal(active)
         _trim_heap()
+
+    def _checkpoint_wal(self, active):
+        if not hasattr(self.store, 'checkpoint_wal'):
+            return
+
+        from .storage import Store, _ORIG_STORE_CHECKPOINT_WAL
+
+        if (os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') != '0'
+                and isinstance(self.store, Store)
+                and method_unhooked(self.store, 'checkpoint_wal', _ORIG_STORE_CHECKPOINT_WAL)):
+            self.store.checkpoint_wal(active=active, truncate_min_bytes=16 * 1024 * 1024)
+        else:
+            self.store.checkpoint_wal(active=active)
 
     @staticmethod
     def _v1_round_keys(bases):
@@ -1398,8 +1410,7 @@ class Baseline:
                     self.store.add_baseline_samples(rows, now)
             with self.store.baseline_reader() if versioned else nullcontext(None) as reader:
                 self._record_v2_states(sorted_keys, now, active, reader, keys_validated=True)
-            if hasattr(self.store, 'checkpoint_wal'):
-                self.store.checkpoint_wal(active=active)
+            self._checkpoint_wal(active)
             _trim_heap()
         return len(rows)
 
@@ -1520,7 +1531,7 @@ class Baseline:
             valid = valid and quotes_valid()
             self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
         if (v1_ok or v2_ok) and active():
-            self.store.checkpoint_wal(active=active)
+            self._checkpoint_wal(active)
             _trim_heap()
 
     def _calculate_and_save_v2(self, key, now, *, active=lambda: True, persist_unchanged=True,

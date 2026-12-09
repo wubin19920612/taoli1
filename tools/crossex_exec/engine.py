@@ -9,13 +9,13 @@ import threading
 import uuid
 from bisect import bisect_left
 from time import perf_counter
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict, deque, namedtuple
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import chain, combinations, count
-from decimal import ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN
+from decimal import DefaultContext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
 from types import SimpleNamespace
 from tools.fill_sim.network import PublicClient
@@ -33,7 +33,7 @@ from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_LIABILITIES, _ORIG_HARD_LIMITS_EXPOSURE,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
-from ._parse import check_funding_blacklist_row, method_unhooked, risk_decimal_context, validate_pair_books_sides
+from ._parse import check_funding_blacklist_row, decimal_context_key, method_unhooked, risk_decimal_context, validate_pair_books_sides
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details, _ORIG_SNAPSHOT_CACHE_READ,
                          _ORIG_SNAPSHOT_CACHE_READ_READONLY, _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
@@ -41,7 +41,7 @@ from .stops import StopLocks
 from .storage import (BaselineReader, Store, _ORIG_STORE_CACHED_META, _ORIG_STORE_INST_COOLDOWNS,
                       _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_READONLY,
                       _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_MUTATION_TOKEN,
-                      _ORIG_STORE_ORDERS_VERSION)
+                      _ORIG_STORE_ORDERS_VERSION, _ORIG_STORE_PAIRS)
 from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES, state_row
 from .baseline_worker import BaselineWorkerClient
 from .baseline_cache import arithmetic_context
@@ -55,7 +55,8 @@ from .settlement_policy import (earliest_exit_deadline, is_funding_near_exit,
                                 is_funding_near_open, merge_refreshed_funding,
                                 min_next_funding_seconds, open_buffer_seconds)
 from .sizing import size_plan
-from .market import LIVE_FUNDING_TTL, REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
+from .market import REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
+from .prewarm import LIVE_FUNDING_TTL, Prewarmer
 from .open_interest import check_gate_send_oi, is_oi_routed, record_oi_failure
 from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
@@ -65,7 +66,8 @@ from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_c
 from .program_accounting import ProgramAccounting, read_program_snapshot
 from .program_funding import flush_funding_ownership
 from .flatness import flat_projection, FINAL_FLAT_LOCKS
-from .external_fx import NATIVE_USD, require_fresh_fx
+from . import external_fx as external_fx_module
+from .external_fx import MAX_AGE, NATIVE_USD, require_fresh_fx
 from .quote_pricing import (DEFAULT_FX_DRIFT_BUFFER_BPS, entry_fx_buffer_bps,
                             entry_gross_bps, quote_usdt_bounds, require_trading_fx, trading_fx_band)
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
@@ -80,6 +82,190 @@ from .transport import AdmitWaitCollector, collect_admit_wait
 
 
 _ORIG_SIZE_PLAN = size_plan
+_ORIG_RISK_SETTINGS = limits_module.risk_settings
+_ORIG_DEBT_ATTRIBUTION = limits_module.debt_attribution
+_ORIG_FX_QUOTE_BAND = external_fx_module.quote_band
+_ORIG_FX_CHECKED_QUOTE = external_fx_module.checked_quote
+_ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
+_ORIG_STORE_ITER_PAIRS = Store.iter_pairs
+_ORIG_STORE__PAGES = Store._pages
+_ORIG_PREWARMER_FUNDING = Prewarmer.funding
+_ORIG_PREWARMER_INTERESTS = Prewarmer.interests
+_ORIG_PREWARMER_PREFLIGHT_VERSIONS = Prewarmer.preflight_versions
+_ORIG_OPENING_LIMITS_FUNDING = OpeningLimits.funding
+
+
+def _mutation_sample(store):
+    try:
+        return store.mutation_token()
+    except Exception:
+        return None
+
+
+def _funding_unavailable_permanent(warmer, instruments, now):
+    permanent = False
+    try:
+        routing = (warmer.market.lighter_routing() if any(i.market.exchange == 'lighter' for i in instruments)
+                   else {})
+        with warmer.lock:
+            for inst in instruments:
+                snap = warmer.current.get(inst.market.key)
+                history = warmer.history.get(inst.market.key)
+                if snap and now < snap['captured_at'] or history and now < history[0]:
+                    return False
+                if inst.market.exchange == 'lighter':
+                    mid = routing.get(inst.market.raw_symbol)
+                    if (type(mid) is not int or (snap and snap.get('market_id') != mid)
+                            or (history and (len(history) < 4 or history[3] != mid))):
+                        return False
+                if not snap or not history:
+                    permanent = True
+                    continue
+                cap, nxt, end = snap['captured_at'], snap['next'], history[1]
+                if all(type(t) in (int, float) and math.isfinite(t) for t in (cap, nxt, end)):
+                    permanent |= now - cap >= LIVE_FUNDING_TTL or now >= min(end, nxt - 5)
+        return permanent
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def _funding_near_flip_at(funding, now):
+    if not isinstance(funding, (list, tuple)) or len(funding) != 2:
+        return None
+    try:
+        now_d = dec(now)
+        near = []
+        for row in funding:
+            if (not isinstance(row, dict) or not row.get('history_ok')
+                    or any(isinstance(row[k], bool) or not dec(row[k]).is_finite() for k in ('captured_at', 'next'))
+                    or not 0 <= now_d - dec(row['captured_at']) <= 300):
+                return None
+            nxt = dec(row['next'])
+            if nxt - now_d < open_buffer_seconds(row):
+                near.append(nxt)
+        return min(near) if near and now_d < min(near) else None
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _funding_diff_real_breach(funding, opening_limits):
+    if not isinstance(funding, (list, tuple)) or len(funding) != 2:
+        return False
+    try:
+        with risk_decimal_context() as ctx:
+            for signal in ctx.traps:
+                ctx.traps[signal] = False
+            hourly = []
+            for row in funding:
+                if not isinstance(row, dict) or any(isinstance(row[k], bool) for k in ('interval', 'rate')):
+                    return False
+                interval, rate = dec(row['interval']), dec(row['rate'])
+                if interval <= 0:
+                    return False
+                hourly.append(rate * 3600 / interval)
+            return (any(abs(rate) * 8 > opening_limits.funding_rate_8h for rate in hourly)
+                    or abs(hourly[0] - hourly[1]) * 10000 > opening_limits.funding_diff_bps_h)
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
+def _funding_evidence_until(warmer, instruments, funding, *, oi_rows=None):
+    def valid(value):
+        return type(value) is int or type(value) is float and math.isfinite(value)
+
+    bounds = []
+    try:
+        with risk_decimal_context():
+            with warmer.lock:
+                for inst in instruments:
+                    key = inst.market.key
+                    snap, history = warmer.current.get(key), warmer.history.get(key)
+                    if not snap or not history:
+                        return None
+                    cap, nxt, end = snap['captured_at'], snap['next'], history[1]
+                    if not all(valid(t) for t in (cap, nxt, end)):
+                        return None
+                    bounds.extend((dec(cap) + dec(LIVE_FUNDING_TTL), dec(end), dec(nxt) - dec(5)))
+            for row in funding:
+                cap = row['captured_at']
+                if not valid(cap):
+                    return None
+                bounds.append(dec(cap) + dec(300))
+            if oi_rows is not None:
+                if (any(inst.market.exchange == 'lighter' for inst in instruments)
+                        or not method_unhooked(warmer, 'interests', _ORIG_PREWARMER_INTERESTS)):
+                    return None
+                for n, inst in enumerate(instruments):
+                    if is_oi_routed(inst.market):
+                        row = oi_rows[n]
+                        at = row['at']
+                        if not valid(at):
+                            return None
+                        bounds.append(dec(at) + dec(300))
+                        mark_at = (row.get('evidence') or {}).get('mark_at')
+                        if mark_at is not None:
+                            if isinstance(mark_at, bool):
+                                return None
+                            mark_d = dec(mark_at)
+                            if not mark_d.is_finite():
+                                return None
+                            bounds.append(mark_d + dec(300))
+            return min(bounds, default=None)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError):
+        return None
+
+
+def _zero_usdc_anchors_synced(limits_obj, snapshot):
+    assets = ((snapshot.get('raw_accounts') or {}).get('crossex') or {}).get('assets')
+    if not isinstance(assets, list):
+        return True
+    stamp = snapshot.get('captured_at')
+    if type(stamp) not in (int, float) or not math.isfinite(stamp):
+        return True
+    liab_groups = {(d.get('exchange_type'), d.get('coin'))
+                   for d in (snapshot.get('liabilities') or ()) if isinstance(d, dict)}
+    anchors = limits_obj.store.meta_readonly(limits_module.USDC_LIABILITY_ZERO_KEY, {}) or {}
+    if not isinstance(anchors, dict):
+        return False
+    max_ms = bad_groups = None
+    with limits_obj.lock:
+        for grp in limits_module.PROGRAM_USDC_LIABILITY_GROUPS:
+            if grp in liab_groups:
+                continue
+            try:
+                matched = [a for a in assets if (a.get('exchange_type'), a.get('coin')) == grp]
+                if len(matched) == 1 and dec(matched[0].get('liability', 0)) == 0:
+                    prev = anchors.get(f"{grp[0]}|{grp[1]}")
+                    if prev is None:
+                        return False
+                    if prev < stamp:
+                        if max_ms is None:
+                            max_ms, bad_groups = limits_obj._usdc_max_order_ms()
+                        if grp in bad_groups:
+                            return False
+                        latest = max_ms.get(grp)
+                        if latest is not None and latest > prev * 1000:
+                            return False
+            except Exception:
+                continue
+    return True
+
+
+_FundingReject = namedtuple('_FundingReject', 'warmer ws epochs versions config limits stop token ctx min_now until reason')
+
+
+def _reject_matches(rec, warmer, ws, epochs, versions, config, stop, token, ctx, now):
+    if (token is None or rec.warmer is not warmer or rec.ws is not ws or rec.epochs != epochs
+            or rec.versions != versions or rec.config != config or rec.stop != stop or rec.token != token
+            or rec.ctx != ctx or not method_unhooked(warmer, 'interests', _ORIG_PREWARMER_INTERESTS)):
+        return False
+    try:
+        at = dec(now)
+        return at >= rec.min_now and (rec.until is None or at < rec.until)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+
+
 _ORIG_STORE_BASELINE_STATE = PublicStore.baseline_state
 _ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
 _ORIG_BASELINE_WINDOW_TRUNCATED = Baseline._is_window_truncated
@@ -490,6 +676,8 @@ class Engine:
         self._ws_recent = {}
         self._ws_preflight_retry = OrderedDict()
         self._ws_retry_ready = set()
+        self._ws_indep_reject = OrderedDict()
+        self._risk_pass_cache = None
         self._ws_retry_lock = threading.Lock()
         self._ws_pair_cooldowns = (None, {})
         self._watch = {}
@@ -3792,10 +3980,56 @@ class Engine:
                            and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META))
             borrow = (fast_review and not return_snapshot
                       and ProgramOwnership.split is limits_module._ORIG_PROGRAM_OWNERSHIP_SPLIT)
-            snapshot = self.account_cache.read_readonly() if borrow else self.account_cache.read()
-            loss = token = None
+            use_risk_cache = (borrow and self.phase3_mode >= 2 and os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') != '0'
+                              and method_unhooked(self.account_cache, 'read_readonly_proof', _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
+                              and method_unhooked(self.store, 'pairs', _ORIG_STORE_PAIRS)
+                              and method_unhooked(self.store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+                              and method_unhooked(self.store, '_pages', _ORIG_STORE__PAGES)
+                              and method_unhooked(self, '_review_program_proof', _ORIG_ENGINE_REVIEW_PROGRAM_PROOF)
+                              and limits_module.risk_settings is _ORIG_RISK_SETTINGS
+                              and limits_module.debt_attribution is _ORIG_DEBT_ATTRIBUTION
+                              and program_risk_module.debt_attribution is _ORIG_DEBT_ATTRIBUTION
+                              and require_fresh_fx is _ORIG_REQUIRE_FRESH_FX
+                              and external_fx_module.require_fresh_fx is _ORIG_REQUIRE_FRESH_FX
+                              and external_fx_module.quote_band is _ORIG_FX_QUOTE_BAND
+                              and external_fx_module.checked_quote is _ORIG_FX_CHECKED_QUOTE
+                              and method_unhooked(self.store, 'read_snapshot', _ORIG_STORE_READ_SNAPSHOT)
+                              and self.account_cache.clock is self.limits.clock is self.clock)
+            risk_prefix = None
+            if use_risk_cache:
+                snapshot, proof = self.account_cache.read_readonly_proof()
+                if proof is not None and proof.valid(snapshot, store=self.store):
+                    try:
+                        thresholds = (dec(values['daily_loss_stop_usd']), dec(values['total_loss_stop_usd']),
+                                      dec(values['max_equity_drop_usd']), self.limits.drop)
+                        risk_prefix = (self.store, snapshot.get('snapshot_version'), bool(self.limits.program_scope),
+                                       thresholds, decimal_context_key())
+                    except (KeyError, TypeError, ValueError, ArithmeticError):
+                        pass
+                rec = getattr(self, '_risk_pass_cache', None)
+                if risk_prefix is not None and rec is not None and rec[1] is snapshot and rec[0] == risk_prefix:
+                    _, _, cached_tok, program, cap, loss_day, fx_times = rec
+                    sv = self.store.meta_readonly('account_snapshot_version')
+                    if (type(sv) is int and sv == snapshot.get('snapshot_version')
+                            and not self.store.meta_readonly('account_snapshot_error')):
+                        now = self.clock()
+                        try:
+                            fresh = type(snapshot['captured_at']) is not bool and 0 <= now - snapshot['captured_at'] <= 10
+                            if fresh and program:
+                                now_d = dec(now)
+                                fresh = (type(cap) is not bool and 0 <= now - cap <= 10 and day(now) == loss_day
+                                         and all(at <= recv <= now_d and 0 <= now_d - at <= MAX_AGE
+                                                 for at, recv in fx_times))
+                        except (KeyError, TypeError, ValueError, ArithmeticError):
+                            fresh = False
+                        if fresh and _mutation_sample(self.store) == cached_tok:
+                            return None
+            else:
+                snapshot = self.account_cache.read_readonly() if borrow else self.account_cache.read()
+            self._risk_pass_cache = None
+            equity_loss = loss = token = None
             if self.phase3_mode >= 2 and fast_review:
-                breached, _debts, loss, token = self.limits.check_equity_details(
+                breached, debts, equity_loss, token = self.limits.check_equity_details(
                     snapshot, persist_unchanged=False, _readonly_loss=True)
             elif self.phase3_mode >= 2:
                 breached = self.limits.check_equity(snapshot, persist_unchanged=False)
@@ -3807,21 +4041,36 @@ class Engine:
                     raise ValueError('account_liability')
                 if self.limits.program_scope:
                     # A later publication must not reclassify a bad journal as a refresh race.
-                    loss = self._review_program_proof(snapshot, loss, token)
+                    loss = self._review_program_proof(snapshot, equity_loss, token)
                     if (dec(loss['program_daily'])<=-dec(values['daily_loss_stop_usd'])
                             or dec(loss['program_total'])<=-dec(values['total_loss_stop_usd'])):
                         raise ValueError('runtime_loss_limit')
                     if dec(loss['program_total'])<=-min(self.limits.drop,dec(values['max_equity_drop_usd'])):
                         raise ValueError('runtime_equity_limit')
-                    return snapshot if return_snapshot else None
-                loss=self.store.meta('account_loss_current',{})
-                if (dec(loss.get('daily',0))<=-dec(values['daily_loss_stop_usd'])
-                        or dec(loss.get('total',0))<=-dec(values['total_loss_stop_usd'])):
-                    raise ValueError('runtime_loss_limit')
-                baseline=self.store.meta('account_equity_baseline')
-                if any(dec(baseline[v])-dec(q)>=min(self.limits.drop,dec(values['max_equity_drop_usd']))
-                       for v,q in self.limits.equities(snapshot).items()):
-                    raise ValueError('runtime_equity_limit')
+                else:
+                    loss=self.store.meta('account_loss_current',{})
+                    if (dec(loss.get('daily',0))<=-dec(values['daily_loss_stop_usd'])
+                            or dec(loss.get('total',0))<=-dec(values['total_loss_stop_usd'])):
+                        raise ValueError('runtime_loss_limit')
+                    baseline=self.store.meta('account_equity_baseline')
+                    if any(dec(baseline[v])-dec(q)>=min(self.limits.drop,dec(values['max_equity_drop_usd']))
+                           for v,q in self.limits.equities(snapshot).items()):
+                        raise ValueError('runtime_equity_limit')
+                if (risk_prefix is not None and token is not None and debts == {'external': [], 'blocking': []}
+                        and not self.store.meta_readonly('external_liability_active', False)
+                        and (not self.limits.program_scope or (equity_loss is not None and loss is not None))
+                        and _zero_usdc_anchors_synced(self.limits, snapshot)
+                        and _mutation_sample(self.store) == token):
+                    try:
+                        program = bool(self.limits.program_scope)
+                        cap, loss_day, fx_times = None, None, ()
+                        if program:
+                            cap, loss_day = loss['captured_at'], loss['day']
+                            fx_times = tuple((dec(r['at']), dec(r['received_at']))
+                                             for p in (loss.get('external_fx') or {}).values() for r in p['sources'])
+                        self._risk_pass_cache = (risk_prefix, snapshot, token, program, cap, loss_day, fx_times)
+                    except (KeyError, TypeError, ValueError, ArithmeticError):
+                        pass
                 return snapshot if return_snapshot else None
         self.flatten_all('account_equity_drop')
         raise ValueError('account_equity_halt')
@@ -3877,6 +4126,7 @@ class Engine:
             if old is not None:
                 old(None)
             self._ws_preflight_retry.clear()
+            self._ws_indep_reject.clear()
             self._ws_retry_ready.clear()
             self._prewarmer = warmer
             register = getattr(warmer, 'set_update_callback', None)
@@ -3887,6 +4137,7 @@ class Engine:
         for key, (candidate, _) in list(self._ws_preflight_retry.items()):
             if not 0 <= now - candidate.received_at <= 1:
                 del self._ws_preflight_retry[key]
+                self._ws_indep_reject.pop(key, None)
                 self._ws_retry_ready.discard(key)
                 self.ws_diag_counts['stale_dropped'] += 1
 
@@ -3914,6 +4165,7 @@ class Engine:
                     break
 
     def _requeue_ws_preflight(self, key, candidate, legs):
+        self._ws_indep_reject.pop(key, None)
         # CandidateBus.pop still checks epochs and live FX. Insert only while
         # this exact crossing is active, and never overwrite a newer WS hint.
         bus = self.ws_books.bus if self.ws_books is not None else None
@@ -3965,6 +4217,7 @@ class Engine:
             retry.move_to_end(key)
             if len(retry) > 64:
                 evicted_key, _ = retry.popitem(last=False)
+                self._ws_indep_reject.pop(evicted_key, None)
                 self._ws_retry_ready.discard(evicted_key)
             # A publication between screening and registration already sent
             # its notification. Close that race with the original version.
@@ -4102,16 +4355,24 @@ class Engine:
                 return False
         return True
 
-    def _check_ws_preflight(self, instruments, limits, values=None):
+    def _check_ws_preflight(self, instruments, limits, values=None, *, mark_reject=None):
         try:
             funding = self._phase3_funding(instruments, cache_only=True)
             if (not isinstance(funding, (list, tuple)) or len(funding) != 2
                     or any(not isinstance(row, dict) or not row for row in funding)):
                 raise ValueError
         except Exception:
+            if mark_reject:
+                mark_reject('funding_unavailable')
             raise AdmissionError('funding_unavailable') from None
-        limits.funding(funding)
+        try:
+            limits.funding(funding)
+        except AdmissionError as error:
+            if mark_reject and error.reason == 'funding_diff':
+                mark_reject(error.reason, funding)
+            raise
         watch_on = bool(values and values.get('watch_window_seconds', 0) > 0)
+        oi_rows = ()
 
         def check_funding_details():
             now = dec(self.clock())
@@ -4120,6 +4381,8 @@ class Engine:
                                                     for k in ('captured_at', 'next'))
                         or not 0 <= now - dec(row['captured_at']) <= 300
                         or dec(row['next']) - now < open_buffer_seconds(row)):
+                    if mark_reject:
+                        mark_reject('funding_unknown_or_near', funding, now, oi_rows=oi_rows if not watch_on else None)
                     raise AdmissionError('funding_unknown_or_near')
             for row in funding:
                 try:
@@ -4134,14 +4397,16 @@ class Engine:
                     rows = self.prewarmer.interests(instruments, self.clock())
                     if len(rows or ()) != len(instruments) or any(not rows[n] for n in routed):
                         raise ValueError
+                    return rows
                 except Exception:
                     raise AdmissionError('oi_missing') from None
+            return ()
 
         if watch_on:
             check_funding_details()
             check_oi()
         else:
-            check_oi()
+            oi_rows = check_oi()
             check_funding_details()
 
     def ws_diag_metrics(self):
@@ -4215,19 +4480,43 @@ class Engine:
                 return
             key = (candidate.buy_key, candidate.sell_key)
             revision = (candidate.token.epochs, candidate.token.revisions)
+            probe_reject = False
+            cur_tok = cur_ctx = None
             if os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') != '0':
                 versions = getattr(self.prewarmer, 'preflight_versions', None)
                 try:
                     cfg_ver = self.settings.read()['version']
                 except Exception:
                     cfg_ver = object()
-                revision += (versions(key) if versions else None, cfg_ver)
+                pre_versions_now = versions(key) if versions else None
+                revision += (pre_versions_now, cfg_ver)
+                indep_reject = getattr(self, '_ws_indep_reject', None)
+                probe_reject = indep_reject is not None and os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') != '0'
+                if not probe_reject and indep_reject:
+                    with self._ws_retry_lock:
+                        indep_reject.clear()
+                elif probe_reject and indep_reject:
+                    with self._ws_retry_lock:
+                        has_reject = key in indep_reject
+                    if (has_reject and isinstance(self.store, Store)
+                            and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)):
+                        cur_tok = _mutation_sample(self.store)
+                        cur_ctx = decimal_context_key()
             with self._ws_retry_lock:
                 duplicate = self._ws_recent.get(key) == revision
+                rec = indep_reject.get(key) if probe_reject else None
+                if rec is not None and not (
+                        key in self._ws_preflight_retry and key not in self._ws_retry_ready
+                        and _reject_matches(rec, self.prewarmer, self.ws_books, candidate.token.epochs,
+                                            pre_versions_now, cfg_ver, self._stop_epoch, cur_tok, cur_ctx, now)):
+                    indep_reject.pop(key)
+                    duplicate = False
+                    rec = None
                 if not duplicate:
                     self._ws_recent[key] = revision
-                    self._ws_preflight_retry.pop(key, None)
-                    self._ws_retry_ready.discard(key)
+                    if rec is None:
+                        self._ws_preflight_retry.pop(key, None)
+                        self._ws_retry_ready.discard(key)
             if duplicate:
                 self.ws_diag_counts['dedup_skipped'] += 1
                 return
@@ -4425,6 +4714,42 @@ class Engine:
         preflight = candidate is not None and os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') != '0'
         ws_legs = ()
         preflight_registered = False
+        p3_indep_ok = False
+        cacheable_indep_reject = None
+
+        def mark_reject(reason, funding=None, at=None, *, oi_rows=None):
+            nonlocal cacheable_indep_reject
+            try:
+                at = self.clock() if at is None else at
+                until = None
+                if reason == 'funding_unavailable' and not _funding_unavailable_permanent(pre_warmer, instruments, at):
+                    return
+                if reason == 'funding_diff':
+                    if not _funding_diff_real_breach(funding, opening_limits):
+                        return
+                    until = _funding_evidence_until(pre_warmer, instruments, funding)
+                    if until is None or not dec(at) < until:
+                        return
+                elif reason == 'funding_unknown_or_near':
+                    flip_at = _funding_near_flip_at(funding, at)
+                    if oi_rows is not None:
+                        if (any(inst.market.exchange == 'lighter' for inst in instruments)
+                                or not method_unhooked(pre_warmer, 'interests', _ORIG_PREWARMER_INTERESTS)):
+                            return
+                        # Prewarmer.interests returns raw payloads. Use the validated venue timestamp.
+                        oi_rows = [_parse_instrument_oi(inst, oi_rows[n], None, at)
+                                   if is_oi_routed(inst.market) else None
+                                   for n, inst in enumerate(instruments)]
+                    ev_until = _funding_evidence_until(pre_warmer, instruments, funding, oi_rows=oi_rows)
+                    if flip_at is None or ev_until is None:
+                        return
+                    until = min(flip_at, ev_until)
+                    if not dec(at) < until:
+                        return
+                cacheable_indep_reject = reason, until, dec(at)
+            except Exception:
+                # Sampling optional evidence must preserve the original rejection.
+                pass
         if candidate is not None:
             stage, stage_start = 'pre_baseline', perf_counter()
             review_stages = getattr(self, '_ws_review_stages', None)
@@ -4536,6 +4861,44 @@ class Engine:
                 ws_legs = self._ws_legs(instruments)
                 self.prewarmer.prioritize(ws_legs)
                 self.requested_markets.update(i.market.key for i in instruments)
+                pre_warmer, pre_ws = self.prewarmer, self.ws_books
+                p3_indep_ok = (
+                    os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') != '0' and not observed and self.phase3_mode == 3
+                    and isinstance(self.store, Store) and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)
+                    and isinstance(pre_warmer, Prewarmer)
+                    and method_unhooked(pre_warmer, 'funding', _ORIG_PREWARMER_FUNDING)
+                    and method_unhooked(pre_warmer, 'preflight_versions', _ORIG_PREWARMER_PREFLIGHT_VERSIONS)
+                    and isinstance(opening_limits, OpeningLimits)
+                    and method_unhooked(opening_limits, 'funding', _ORIG_OPENING_LIMITS_FUNDING)
+                    and method_unhooked(self, '_phase3_funding', _ORIG_ENGINE_PHASE3_FUNDING)
+                    and method_unhooked(self, '_check_ws_preflight', _ORIG_ENGINE_CHECK_WS_PREFLIGHT)
+                    and len(ws_legs) == len(instruments))
+                if p3_indep_ok:
+                    pre_versions = pre_warmer.preflight_versions(key)
+                    pre_tok = _mutation_sample(self.store)
+                    pre_cfg_ver = config['version']
+                    pre_limits = opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h
+                    if pre_tok is not None:
+                        hit_now = self.clock()
+                        pre_ctx = decimal_context_key()
+                        with self._ws_retry_lock:
+                            rec = self._ws_indep_reject.get(key)
+                            if (rec is not None and rec.limits == pre_limits and key in self._ws_preflight_retry
+                                    and key not in self._ws_retry_ready
+                                    and _reject_matches(rec, pre_warmer, pre_ws, candidate.token.epochs, pre_versions,
+                                                        pre_cfg_ver, initial_stop_epoch, pre_tok, pre_ctx, hit_now)
+                                    and pre_warmer.preflight_versions(key) == pre_versions):
+                                if 0 <= hit_now - candidate.received_at <= 1:
+                                    self._ws_preflight_retry[key] = candidate, tuple(ws_legs)
+                                    self._ws_preflight_retry.move_to_end(key)
+                                    self._ws_indep_reject.move_to_end(key)
+                                self.ws_diag_counts['dedup_skipped'] += 1
+                                self._ws_review_reason = 'dedup_skipped'
+                                return
+                indep_reject = getattr(self, '_ws_indep_reject', None)
+                if indep_reject is not None and indep_reject:
+                    with self._ws_retry_lock:
+                        indep_reject.pop(key, None)
                 if len(ws_legs) == len(instruments) and self._ws_baseline_ready(base, instruments, self.clock(), opening_limits):
                     cached_turnovers = getattr(self.market, 'cached_turnovers', None)
                     if cached_turnovers is not None:
@@ -4545,7 +4908,8 @@ class Engine:
                             if str(vol_error) == 'volume_too_low':
                                 raise
                     try:
-                        self._check_ws_preflight(instruments, opening_limits, values)
+                        options = {'mark_reject': mark_reject} if p3_indep_ok else {}
+                        self._check_ws_preflight(instruments, opening_limits, values, **options)
                     except AdmissionError:
                         self.ws_diag_counts['preflight_rejected'] += 1
                         self._remember_ws_preflight(candidate, ws_legs)
@@ -4628,8 +4992,15 @@ class Engine:
                             or any(not isinstance(row,dict) or not row for row in funding)):
                         raise ValueError('funding_unavailable')
                 except Exception:
+                    if p3_indep_ok and not claimed:
+                        mark_reject('funding_unavailable')
                     raise AdmissionError('funding_unavailable') from None
-                opening_limits.funding(funding)
+                try:
+                    opening_limits.funding(funding)
+                except AdmissionError as error:
+                    if p3_indep_ok and not claimed and error.reason == 'funding_diff':
+                        mark_reject(error.reason, funding)
+                    raise
                 turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot or nonblocking_shadow
                            else self.check_volumes(instruments,values))
                 aster_bucket = self._aster_bucket(instruments, turnovers)
@@ -4640,6 +5011,8 @@ class Engine:
                     at = self.clock()
                     if any(not row.get('history_ok') or not 0 <= at-row['captured_at'] <= 300
                            or dec(row['next'])-dec(at) < open_buffer_seconds(row) for row in funding):
+                        if p3_indep_ok and not claimed:
+                            mark_reject('funding_unknown_or_near', funding, at)
                         raise AdmissionError('funding_unknown_or_near')
                     if any(max(abs(dec(row['rate'])), dec(row['max_abs_24h'])) > dec('.005') for row in funding):
                         raise AdmissionError('funding_blacklist')
@@ -4805,6 +5178,25 @@ class Engine:
                         and reason in ('funding_unavailable', 'funding_diff', 'funding_unknown_or_near',
                                        'funding_blacklist', 'oi_missing')):
                     self._remember_ws_preflight(candidate, ws_legs)
+                reject_key = candidate.buy_key, candidate.sell_key
+                indep_reject = getattr(self, '_ws_indep_reject', None)
+                save = (indep_reject is not None and not claimed and p3_indep_ok and pre_tok is not None
+                        and cacheable_indep_reject is not None and cacheable_indep_reject[0] == reason
+                        and ws_legs and _mutation_sample(self.store) == pre_tok)
+                if indep_reject is not None and (save or indep_reject):
+                    with self._ws_retry_lock:
+                        if (save and reject_key in self._ws_preflight_retry and reject_key not in self._ws_retry_ready
+                                and self.prewarmer is pre_warmer and self.ws_books is pre_ws
+                                and pre_warmer.preflight_versions(reject_key) == pre_versions):
+                            _, until, min_now = cacheable_indep_reject
+                            indep_reject[reject_key] = _FundingReject(
+                                pre_warmer, pre_ws, candidate.token.epochs, pre_versions, pre_cfg_ver,
+                                pre_limits, initial_stop_epoch, pre_tok, pre_ctx, min_now, until, reason)
+                            indep_reject.move_to_end(reject_key)
+                            if len(indep_reject) > 64:
+                                indep_reject.popitem(last=False)
+                        else:
+                            indep_reject.pop(reject_key, None)
                 if reason == 'review_failed_closed':
                     self._record_ws_review_failure(candidate, error)
                 if not claimed:
@@ -6746,4 +7138,7 @@ class Engine:
 
 
 _ORIG_ENGINE_CHECK_NEW_RISK = Engine.check_new_risk
+_ORIG_ENGINE_REVIEW_PROGRAM_PROOF = Engine._review_program_proof
+_ORIG_ENGINE_PHASE3_FUNDING = Engine._phase3_funding
+_ORIG_ENGINE_CHECK_WS_PREFLIGHT = Engine._check_ws_preflight
 _ORIG_ENGINE_CHECK_REVIEW_RISK = Engine._check_review_risk

@@ -1,4 +1,5 @@
 """按持久化订单和活跃双腿预留认领原生合约。"""
+import os
 from contextlib import nullcontext
 from decimal import ROUND_FLOOR
 from weakref import WeakKeyDictionary
@@ -7,7 +8,14 @@ from ._parse import decimal_context_key, method_unhooked, risk_decimal_context
 from .external import ExternalRegistry, ExternalUnverifiable, _ORIG_EXT_RECORDS, route_symbol
 from .accounts import remote_positions
 from .position_values import position_identity
-from .storage import _ORIG_STORE_ITER_ORDERS
+from .storage import (
+    Store,
+    _ORIG_STORE_CACHED_META,
+    _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_META,
+    _ORIG_STORE_META_READONLY,
+    _ORIG_STORE_META_WITH_REVISION,
+)
 
 
 MAKER_RESERVED_PHASES = frozenset(('RESERVED', 'POST_SENT', 'RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'))
@@ -209,7 +217,16 @@ class ProgramOwnership(ExternalRegistry):
             return
         target = route_symbol(order['instrument'])
         with self.store.lock:
-            snapshot = self.store.meta('account_snapshot',{})
+            if (os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') != '0'
+                    and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                    and isinstance(self.store, Store)
+                    and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                    and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                    and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META)
+                    and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)):
+                snapshot = self.store.meta_readonly('account_snapshot', {})
+            else:
+                snapshot = self.store.meta('account_snapshot', {})
             expected = journal_positions(self.store)
             for key,qty in snapshot.get('positions',{}).items():
                 if tuple(key.split('|')[:2])==target and dec(qty)>expected.get(key,dec(0)):
