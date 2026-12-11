@@ -58,6 +58,40 @@ BASELINE_HINT_SQL = (
     " WHERE s.key=?"
 )
 RECHECK_SECONDS = 600
+
+
+def _baseline_revision_clean(revision, entry):
+    """确认当前 SQLite baseline_revision 与缓存 Window/Hint 窗口内完全一致：
+    允许仅发生在 entry.since 之前的过期行删除（如 10h 样本裁剪递增 edited），
+    严禁任何新增行（inserted 变化）、回退（edited 变小）、bool/NaN 伪造或窗口内/之后（edited_at >= entry.since）的删改。"""
+    if revision is None or entry is None:
+        return False
+    prev = entry.revision
+    if prev is None:
+        return False
+    is_tup = isinstance(revision, tuple) and len(revision) == 3
+    prev_tup = isinstance(prev, tuple) and len(prev) == 3
+    if is_tup and prev_tup:
+        r0, r1, r2 = revision
+        p0, p1, p2 = prev
+        if (type(r0) is not int or type(p0) is not int
+                or type(r1) is not int or type(p1) is not int):
+            return False
+        if r2 is not None and (isinstance(r2, bool) or not isinstance(r2, (int, float)) or not math.isfinite(r2)):
+            return False
+        if p2 is not None and (isinstance(p2, bool) or not isinstance(p2, (int, float)) or not math.isfinite(p2)):
+            return False
+        if revision == prev:
+            return True
+        if os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') == '0':
+            return False
+        if r0 == p0 and r1 > p1 and r2 is not None:
+            since = getattr(entry, 'since', None)
+            return (isinstance(since, (int, float)) and not isinstance(since, bool)
+                    and math.isfinite(since) and r2 < since)
+        return False
+    return type(revision) is type(prev) and not isinstance(revision, bool) and revision == prev
+
 _ROUND_FIELDS = ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at',
                  'ready', 'blocked', 'checked_at')
 COOLDOWN_REASONS = frozenset((
@@ -1102,12 +1136,18 @@ class Baseline:
         return retry
 
     @staticmethod
-    def _verified_revision(source, key, entry):
+    def _verified_current_revision(source, key, entry):
         """Caller holds the source lock. Hooks and uncommitted rows require the exact reader."""
         from .storage import _ORIG_STORE_BASELINE_SAMPLES
-        return (not source.db.in_transaction
-                and method_unhooked(source, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
-                and source.baseline_revision(key) == entry.revision)
+        if (source.db.in_transaction
+                or not method_unhooked(source, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)):
+            return None
+        rev = source.baseline_revision(key)
+        return rev if _baseline_revision_clean(rev, entry) else None
+
+    @classmethod
+    def _verified_revision(cls, source, key, entry):
+        return cls._verified_current_revision(source, key, entry) is not None
 
     def slide_cached_for_floors(self, key_reverse_map, now, *, budget_seconds=None, deadline=None, should_yield=None):
         """锁外基于已验证修订号做零 SQL 内存左端滑窗与反向统计补齐，支持全流程时间预算/首键前抢占、单键异常隔离与 CAS 防覆写。"""
@@ -1136,9 +1176,10 @@ class Baseline:
             revisions = self.store.baseline_revisions(list(key_reverse_map))
             for key, need_rev in key_reverse_map.items():
                 entry = self._cache.get(key)
+                rev = revisions.get(key)
                 if (entry is None or not getattr(entry, 'stamps_bytes', None)
                         or not entry.no_future or entry.context != ctx
-                        or entry.revision != revisions.get(key)
+                        or not _baseline_revision_clean(rev, entry)
                         or not entry.since <= since <= now):
                     continue
                 latest = entry.stats.get('latest_at')
@@ -1150,9 +1191,9 @@ class Baseline:
                 missing_rev = bool(need_rev and entry.reversed_stats is None and entry.stats.get('count'))
                 if not left_expired and not missing_rev:
                     continue
-                if now > entry.until:
-                    _remember_window_proof(self.store._no_future_after, key, entry.revision, entry.since, now)
-                work.append((key, entry, entry.revision, bool(need_rev)))
+                if now >= entry.until:
+                    _remember_window_proof(self.store._no_future_after, key, rev, entry.since, now)
+                work.append((key, entry, rev, bool(need_rev)))
         slid = 0
         for key, entry, rev, need_rev in work:
             if ((should_yield is not None and should_yield())
@@ -1176,11 +1217,13 @@ class Baseline:
         # The Store certifies both timestamp and bucket bounds in the same snapshot
         # as the rows. Keep that evidence with the Window after the Store's proof LRU expires.
         if (entry is not None and entry.no_future and entry.context == context
-                and entry.since <= since <= now and self._verified_revision(source, key, entry)):
-            if now > entry.until:
-                from .storage import _remember_window_proof
-                _remember_window_proof(source._no_future_after, key, entry.revision, entry.since, now)
-            return entry.revision, True, []
+                and entry.since <= since <= now):
+            rev = self._verified_current_revision(source, key, entry)
+            if rev is not None:
+                if now > entry.until or (now == entry.until and rev != entry.revision):
+                    from .storage import _remember_window_proof
+                    _remember_window_proof(source._no_future_after, key, rev, entry.since, now)
+                return rev, True, []
         return source.baseline_window(key, since, now, entry)
 
     def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False,
@@ -1365,7 +1408,7 @@ class Baseline:
                             return self._short_result(dec(baseline_6h_bps), gross_top_bps,
                                                       view.values, view.median, ordered=True)
             revision, incremental, added = self.store.baseline_window(key, since, now, entry)
-            cache_slice = cache_slice and incremental and revision == entry.revision and not added
+            cache_slice = cache_slice and incremental and _baseline_revision_clean(revision, entry) and not added
             if incremental and entry is not None:
                 stamps = memoryview(entry.stamps_bytes).cast('d')
                 lo = bisect_left(stamps, since)
@@ -1535,14 +1578,15 @@ class Baseline:
                         self._hint_pair_cooldowns = cd_key, cooldowns
                     if cooldowns.get(key, 0) > now:
                         raise ValueError('pair_cooldown')
-                    if row[10:13] == hint.revision:
+                    cur_rev = row[10:13]
+                    if _baseline_revision_clean(cur_rev, hint):
                         pruned = json.loads(row[15]) if row[15] is not None else None
                         truncated = type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned
                         state = self._read_only_state(
                             key, hint.stats, state_row(row[:10]), now, hint.revision, truncated=truncated,
                             check_recovery=not is_v2, _stamps_bytes=hint.stamps_bytes)
-                        if hint.no_future and now > hint.until:
-                            _remember_window_proof(store._no_future_after, key, hint.revision, hint.since, now)
+                        if hint.no_future and (now > hint.until or (now == hint.until and cur_rev != hint.revision)):
+                            _remember_window_proof(store._no_future_after, key, cur_rev, hint.since, now)
         if state is None:
             self._count_diag('reuse_miss')
             return None

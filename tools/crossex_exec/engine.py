@@ -47,8 +47,8 @@ from .baseline_worker import BaselineWorkerClient
 from .baseline_cache import arithmetic_context
 from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
                        BASELINE_HINT_SQL, VerifiedBaselineHint, _ORIG_BASELINE_REQUIRE, _ORIG_BASELINE_REQUIRE_V2,
-                       _round_ready, instrument_cooldown_active, normalize_stored_instrument_cooldowns,
-                       pair_key, pair_key_v2, supported_base)
+                       _baseline_revision_clean, _round_ready, instrument_cooldown_active,
+                       normalize_stored_instrument_cooldowns, pair_key, pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
                         REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .settings import ENTRY_MODES, Settings, aster_volume_bucket, check_dex_open_switches, risk_settings, volume_floor
@@ -2222,7 +2222,7 @@ class Engine:
         floors = {}
         for pair, (legs, key, reverse) in edges.items():
             entry = entries[key]
-            if (not entry or entry.revision != revisions.get(key)
+            if (not entry or not _baseline_revision_clean(revisions.get(key), entry)
                     or entry.context != arithmetic_context() or entry.since > now - WINDOW_SECONDS
                     or not entry.no_future and now > entry.until or reverse and not entry.reversed_stats):
                 continue
@@ -4568,7 +4568,7 @@ class Engine:
                     self._ws_preflight_sql['baseline_revision'] += 1
                     revision = self.store.baseline_revision(key)
         entry = self.baseline._cache.get(key)
-        cached_hit = entry is not None and entry.revision == revision and bool(entry.stamps_bytes)
+        cached_hit = entry is not None and _baseline_revision_clean(revision, entry) and bool(entry.stamps_bytes)
         if cached_hit:
             stamps = memoryview(entry.stamps_bytes).cast('d')
             first = bisect_left(stamps, since)

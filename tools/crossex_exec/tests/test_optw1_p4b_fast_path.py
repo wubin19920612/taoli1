@@ -721,4 +721,197 @@ def test_p4b1_cas_no_clobber_and_reverse_divzero_isolated(live, sim):
     assert pair_fwd not in bus._pair_floors and pair_rev not in bus._pair_floors
 
 
+def test_p4b2_10h_prune_after_pipeline_preserves_floors_slide_and_fast_paths(live, sim):
+    from baseline_fixtures import seed_baseline
+    from tools.crossex_exec.baseline import (
+        BASELINE_SAMPLE_RETENTION_SECONDS, _baseline_revision_clean,
+    )
+
+    e, legs, _, state = live
+    store = e.store
+    bus = e.ws_books.bus
+    key = state['key']
+    now = e.clock()
+    base, *venues = key.split('|')
+    forward = sorted(legs, key=lambda i: i.market.exchange)
+    pair_fwd = tuple(i.market.key for i in forward)
+    pair_rev = pair_fwd[::-1]
+
+    # 准备 6h 窗口 720 条（first_at = now - 21570，确保当前有效且 30s 后触发左端滑窗）+ 4 条 >10h 的待裁剪历史行（分两批真实 SQLite 删除）
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    store.db.execute('DELETE FROM baseline_revision WHERE pair_key=?', (key,))
+    seed_baseline(store, now, base=base, venues=venues, count=720, spacing=30)
+    old_at = now - BASELINE_SAMPLE_RETENTION_SECONDS - 180.0
+    expired_rows = [(key, int((old_at + i * 30) // 30), old_at + i * 30, '2') for i in range(4)]
+    store.add_baseline_samples(expired_rows, now, prune=False)
+
+    e.baseline._cache.pin_hot_keys({key})
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now, lambda: True, reader, pipeline=True)
+    cached_before = e.baseline._cache.get(key)
+    assert cached_before is not None and cached_before.reversed_stats is not None
+    rev_before = store.baseline_revision(key)
+    assert cached_before.revision == rev_before
+
+    # 模拟 _pipeline_round L1704：在 _record_key_states 写缓存之后先删前 3 条 10h 过期行（保留第 4 条供后续真实二批删除）
+    removed = store.prune_expired_baseline_samples(now, max_rows=3, batch_size=64)
+    assert removed == 3
+    rev_after = store.baseline_revision(key)
+    assert rev_after[0] == rev_before[0]
+    assert rev_after[1] == rev_before[1] + 3
+    assert rev_after[2] < cached_before.since
+    assert _baseline_revision_clean(rev_after, cached_before) is True
+
+    # 1) sync_bus_floors 在 10h prune 递增 edited 后仍必须同时发布正反双边地板
+    e.sync_bus_floors()
+    fm = bus.floor_metrics(now)
+    assert fm['active'] == 2 and fm['valid'] == 2
+    assert pair_fwd in bus._pair_floors and pair_rev in bus._pair_floors
+
+    # 2) _ws_baseline_ready 必须命中 cached_hit 并产出 out_hint，_try_require_from_hint 命中 reuse_hit
+    from tools.crossex_exec.admission import OpeningLimits
+    limits = OpeningLimits(e.settings.read()['values'])
+    hints = []
+    assert e._ws_baseline_ready(base, forward, now, limits=limits, out_hint=hints) is True
+    assert len(hints) == 1
+    assert hints[0].revision == rev_after
+    before_hits = e.baseline.diag_metrics().get('reuse_hit', 0)
+    req_state = e.baseline.require(base, forward[0].market.exchange, forward[1].market.exchange,
+                                   persist_unchanged=False, _hint=hints[0])
+    assert req_state['ready'] is True
+    assert e.baseline.diag_metrics().get('reuse_hit', 0) == before_hits + 1
+
+    # 2b) 若在 hint 生成与 require 之间又发生一次 10h prune，_try_require_from_hint 依然安全命中
+    from tools.crossex_exec.baseline import VerifiedBaselineHint
+    older_hint = VerifiedBaselineHint(
+        hints[0].key, hints[0].is_v2, hints[0].reverse, rev_before, hints[0].context,
+        hints[0].since, hints[0].until, hints[0].no_future, hints[0].stats, hints[0].reversed_stats,
+        hints[0].stamps_bytes, hints[0].baseline, hints[0].store,
+    )
+    req_state2 = e.baseline.require(base, forward[0].market.exchange, forward[1].market.exchange,
+                                    persist_unchanged=False, _hint=older_hint)
+    assert req_state2['ready'] is True
+    assert e.baseline.diag_metrics().get('reuse_hit', 0) == before_hits + 2
+
+    # 3) short_window_assessment 走 _verified_revision 缓存切片零回退
+    e.baseline.short_window_assessment(base, forward[0].market.exchange, forward[1].market.exchange,
+                                       '25', now=now, baseline_6h_bps=req_state['baseline_bps'])
+    orig_bw = store.baseline_window
+    calls = []
+    def fail_bw(*args, **kwargs):
+        calls.append(args)
+        return orig_bw(*args, **kwargs)
+    store.baseline_window = fail_bw
+    try:
+        short_res = e.baseline.short_window_assessment(
+            base, forward[0].market.exchange, forward[1].market.exchange,
+            '25', now=now, baseline_6h_bps=req_state['baseline_bps'])
+        assert short_res['active'] is True
+        assert calls == []
+    finally:
+        store.baseline_window = orig_bw
+
+    # 4) 左端样本过期后，slide_cached_for_floors 在 edited 递增态下仍可零 SQL 滑窗并维持双边地板
+    t_later = cached_before.stats['first_at'] + engine.WINDOW_SECONDS + 5.0
+    sim.now[0] = t_later
+    slid, more = e.baseline.slide_cached_for_floors({key: True}, t_later)
+    assert slid == 1 and more is False
+    after_slide = e.baseline._cache.get(key)
+    assert after_slide.revision == rev_after and after_slide.no_future is True
+    assert after_slide.reversed_stats is not None
+    e.sync_bus_floors()
+    fm2 = bus.floor_metrics(t_later)
+    assert fm2['active'] == 2 and fm2['valid'] == 2
+
+    # 5) 真实第二批 10h 过期行裁剪后，_read_window 必须零 baseline_window 回退返回当前 SQLite revision
+    removed2 = store.prune_expired_baseline_samples(t_later, max_rows=10, batch_size=64)
+    assert removed2 == 1
+    rev_after2 = store.baseline_revision(key)
+    assert rev_after2[0] == rev_after[0] and rev_after2[1] == rev_after[1] + 1
+    bw_calls = []
+    def spy_bw(*args, **kwargs):
+        bw_calls.append(args)
+        return orig_bw(*args, **kwargs)
+    store.baseline_window = spy_bw
+    try:
+        st_ok = e.baseline.status(base, forward[0].market.exchange, forward[1].market.exchange,
+                                  t_later + 1.0, persist_unchanged=False)
+    finally:
+        store.baseline_window = orig_bw
+    assert st_ok['ready'] is True
+    assert bw_calls == []
+    assert e.baseline._cache.get(key).revision == rev_after2
+
+
+def test_p4b2_clean_revision_rejects_in_window_edits_inserts_rollback_and_p4b0(live, monkeypatch):
+    from baseline_fixtures import seed_baseline
+    from tools.crossex_exec.baseline import _baseline_revision_clean
+
+    e, legs, _, state = live
+    store = e.store
+    bus = e.ws_books.bus
+    key = state['key']
+    now = e.clock()
+    base, *venues = key.split('|')
+
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    store.db.execute('DELETE FROM baseline_revision WHERE pair_key=?', (key,))
+    seed_baseline(store, now, base=base, venues=venues, count=720, spacing=30)
+    e.baseline._cache.pin_hot_keys({key})
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now, lambda: True, reader, pipeline=True)
+    entry = e.baseline._cache.get(key)
+    i0, e0, _ = entry.revision
+
+    # 负例矩阵：任何窗口内/边界删除、新增、edited 回退、bool/int 别名、NaN 或非法类型均必须严格拒绝
+    assert _baseline_revision_clean((i0, e0 + 1, entry.since - 0.001), entry) is True
+    assert _baseline_revision_clean((i0, e0 + 1, entry.since), entry) is False          # 精确边界拒绝
+    assert _baseline_revision_clean((i0, e0 + 1, entry.since + 10.0), entry) is False   # 窗口内删除拒绝
+    assert _baseline_revision_clean((i0 + 1, e0 + 1, entry.since - 100.0), entry) is False  # 新增样本拒绝
+    assert _baseline_revision_clean((i0, e0 - 1, entry.since - 100.0), entry) is False  # edited 回退拒绝
+    assert _baseline_revision_clean((i0, e0, entry.since - 100.0), entry) is False      # edited 未增但值异拒绝
+    assert _baseline_revision_clean((i0, e0 + 1, float('nan')), entry) is False         # NaN 拒绝
+    assert _baseline_revision_clean((i0, e0 + 1, None), entry) is False                 # None edited_at 拒绝
+    assert _baseline_revision_clean((i0, True, entry.since - 100.0), entry) is False    # bool 拒绝
+    assert _baseline_revision_clean((i0, False, None), entry) is False                  # bool/int 相等别名拒绝
+    nan_val = float('nan')
+    assert _baseline_revision_clean((i0, e0, nan_val), type('E', (), {'revision': (i0, e0, nan_val), 'since': entry.since})()) is False
+    assert _baseline_revision_clean(None, entry) is False
+
+    # 关开关 CROSSEX_OPTW_P4B_FAST_PATH=0 必须严格退回精确相等（并在真实 _ws_baseline_ready / _read_window 生效）
+    monkeypatch.setenv('CROSSEX_OPTW_P4B_FAST_PATH', '0')
+    assert _baseline_revision_clean((i0, e0 + 1, entry.since - 100.0), entry) is False
+    assert _baseline_revision_clean(entry.revision, entry) is True
+    assert e.baseline._verified_current_revision(store, key, type('E', (), {'revision': (i0, e0 - 1, None), 'since': entry.since})()) is None
+    monkeypatch.setenv('CROSSEX_OPTW_P4B_FAST_PATH', '1')
+
+    # 真实 SQLite 窗口内删除（at >= entry.since）后 sync_bus_floors 必须拒绝该键并清空地板
+    from tools.crossex_exec.baseline import BASELINE_SAMPLE_RETENTION_SECONDS
+    old_at = now - BASELINE_SAMPLE_RETENTION_SECONDS - 120.0
+    store.add_baseline_samples([(key, int(old_at // 30), old_at, '2')], now, prune=False)
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now, lambda: True, reader, pipeline=True)
+    entry = e.baseline._cache.get(key)
+    e.sync_bus_floors()
+    assert bus.floor_metrics(now)['active'] == 2
+    store.db.execute(
+        'DELETE FROM baseline_samples WHERE rowid IN '
+        '(SELECT rowid FROM baseline_samples WHERE pair_key=? AND at >= ? LIMIT 1)',
+        (key, entry.since),
+    )
+    store.db.commit()
+    rev_dirty = store.baseline_revision(key)
+    assert rev_dirty[2] >= entry.since
+    assert _baseline_revision_clean(rev_dirty, entry) is False
+    e.sync_bus_floors()
+    assert bus.floor_metrics(now)['active'] == 0
+
+    # 先发生真实窗口内删除（edited_at >= entry.since），随后真实裁剪 10h 旧行：SQLite max(edited_at) 仍 >= entry.since，必须持续拒绝
+    assert store.prune_expired_baseline_samples(now, max_rows=10, batch_size=64) == 1
+    rev_dirty2 = store.baseline_revision(key)
+    assert rev_dirty2[1] == rev_dirty[1] + 1 and rev_dirty2[2] >= entry.since
+    assert _baseline_revision_clean(rev_dirty2, entry) is False
+
+
+
 
