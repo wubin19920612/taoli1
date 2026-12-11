@@ -368,8 +368,17 @@ class WindowCache:
         values = [r[1] for r in rows]
         return self.put_columns(key, since, until, revision, stamps, values, stats, evict=evict)
 
+    @staticmethod
+    def _matches_expected(old, expected):
+        return (old is not None and old.revision == expected.revision
+                and old.since == expected.since and old.until == expected.until
+                and old.context == expected.context
+                and old.no_future == expected.no_future
+                and old.reversed_stats == expected.reversed_stats
+                and old.payload is expected.payload)
+
     def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False,
-                    values_dec=None, no_future=False):
+                    values_dec=None, no_future=False, expected_entry=None):
         # SQLite REAL timestamps are already doubles. Bps retain their exact
         # Decimal text/scale; only one window is ever decoded into Python rows.
         count = len(val_strs)
@@ -379,6 +388,9 @@ class WindowCache:
             # Catalog combinations without observations must not evict useful
             # windows; their DB read and empty statistics are already cheap.
             with self.lock:
+                cur = self.entries.get(key)
+                if expected_entry is not None and not self._matches_expected(cur, expected_entry):
+                    return
                 old = self.entries.pop(key, None)
                 if old is not None:
                     self.bytes -= old.charge
@@ -386,6 +398,8 @@ class WindowCache:
                     self.admit_new = True
             return
         with self.lock:
+            if expected_entry is not None and not self._matches_expected(self.entries.get(key), expected_entry):
+                return
             if self._admission_closed(key, evict):
                 return
         built = build_indexed_window(stamps, val_strs, values_dec=values_dec)
@@ -393,13 +407,17 @@ class WindowCache:
             return
         stamps_arr, vbytes, offsets, order, base_off, base_seq, _ = built
         return self.put_indexed(key, since, until, revision, stamps_arr, vbytes, offsets, order,
-                                base_off, base_seq, stats, evict=evict, no_future=no_future)
+                                base_off, base_seq, stats, evict=evict, no_future=no_future,
+                                expected_entry=expected_entry)
 
     def put_indexed(self, key, since, until, revision, stamps_arr, vbytes, offsets, order,
-                    base_off, base_seq, stats, *, evict=False, no_future=False):
+                    base_off, base_seq, stats, *, evict=False, no_future=False, expected_entry=None):
         count = len(stamps_arr)
         if not count:
             with self.lock:
+                cur = self.entries.get(key)
+                if expected_entry is not None and not self._matches_expected(cur, expected_entry):
+                    return
                 old = self.entries.pop(key, None)
                 if old is not None:
                     self.bytes -= old.charge
@@ -407,6 +425,8 @@ class WindowCache:
                     self.admit_new = True
             return
         with self.lock:
+            if expected_entry is not None and not self._matches_expected(self.entries.get(key), expected_entry):
+                return
             if self._admission_closed(key, evict):
                 return
         stamps_bytes = stamps_arr.tobytes()
@@ -433,6 +453,8 @@ class WindowCache:
             pinned = key in self._hot_keys
             hot = evict or pinned
             old = self.entries.get(key)
+            if expected_entry is not None and not self._matches_expected(old, expected_entry):
+                return
             available = self.budget - self.bytes + (old.charge if old else 0)
             full = old is None and len(self.entries) >= CACHE_ENTRIES
             if charge > self.budget:

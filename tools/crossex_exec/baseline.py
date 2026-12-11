@@ -924,11 +924,14 @@ class Baseline:
             with reader.snapshot() if reader else nullcontext():
                 if reader is not None and hasattr(reader, 'iter_baseline_windows'):
                     entries = {key: self._cache.get(key) for key in batch}
+                    p4b_hot_rev = not v2 and os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
                     for key, revision, incremental, added in reader.iter_baseline_windows(
                             batch, now - WINDOW_SECONDS, now, entries, active=active,
                             zero_verified=self._zero_verified):
+                        want_rev = p4b_hot_rev and self._cache.is_hot(key)
                         result = self._calculate(
-                            key, now, active=active, reader=reader, context=ctx,
+                            key, now, reverse=want_rev, speculative_reverse=want_rev,
+                            active=active, reader=reader, context=ctx,
                             prefetched=(entries[key], revision, incremental, added),
                             allow_cache_write=True)
                         if result is None:
@@ -1106,6 +1109,69 @@ class Baseline:
                 and method_unhooked(source, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
                 and source.baseline_revision(key) == entry.revision)
 
+    def slide_cached_for_floors(self, key_reverse_map, now, *, budget_seconds=None, deadline=None, should_yield=None):
+        """锁外基于已验证修订号做零 SQL 内存左端滑窗与反向统计补齐，支持全流程时间预算/首键前抢占、单键异常隔离与 CAS 防覆写。"""
+        if (not key_reverse_map or not view_enabled()
+                or os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') == '0'
+                or not hasattr(self.store, 'baseline_revisions')
+                or not hasattr(self.store, '_no_future_after')
+                or not hasattr(self.store, 'db')):
+            return 0, False
+        if deadline is None and budget_seconds is not None:
+            deadline = time.monotonic() + budget_seconds
+        if ((should_yield is not None and should_yield())
+                or (deadline is not None and time.monotonic() >= deadline)):
+            return 0, True
+        round_at = self._inflight_round_at()
+        if round_at is not None and now >= round_at:
+            return 0, False
+        from .storage import _ORIG_STORE_BASELINE_SAMPLES, _remember_window_proof
+        ctx = arithmetic_context()
+        since = now - WINDOW_SECONDS
+        work = []
+        with self.store.lock:
+            if (self.store.db.in_transaction
+                    or not method_unhooked(self.store, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)):
+                return 0, False
+            revisions = self.store.baseline_revisions(list(key_reverse_map))
+            for key, need_rev in key_reverse_map.items():
+                entry = self._cache.get(key)
+                if (entry is None or not getattr(entry, 'stamps_bytes', None)
+                        or not entry.no_future or entry.context != ctx
+                        or entry.revision != revisions.get(key)
+                        or not entry.since <= since <= now):
+                    continue
+                latest = entry.stats.get('latest_at')
+                if latest is not None and not (isinstance(latest, (int, float)) and latest <= now):
+                    continue
+                first = entry.stats.get('first_at')
+                left_expired = (isinstance(first, (int, float)) and math.isfinite(first)
+                                and first + WINDOW_SECONDS <= now)
+                missing_rev = bool(need_rev and entry.reversed_stats is None and entry.stats.get('count'))
+                if not left_expired and not missing_rev:
+                    continue
+                if now > entry.until:
+                    _remember_window_proof(self.store._no_future_after, key, entry.revision, entry.since, now)
+                work.append((key, entry, entry.revision, bool(need_rev)))
+        slid = 0
+        for key, entry, rev, need_rev in work:
+            if ((should_yield is not None and should_yield())
+                    or (deadline is not None and time.monotonic() >= deadline)):
+                return slid, True
+            round_at = self._inflight_round_at()
+            if round_at is not None and now >= round_at:
+                break
+            try:
+                with localcontext() as slide_ctx:
+                    slide_ctx.clear_flags()
+                    self._calculate(
+                        key, now, reverse=need_rev, speculative_reverse=True, expected_entry=entry,
+                        context=ctx, prefetched=(entry, rev, True, ()), allow_cache_write=False)
+            except ArithmeticError:
+                continue
+            slid += 1
+        return slid, False
+
     def _read_window(self, source, key, since, now, entry, context):
         # The Store certifies both timestamp and bucket bounds in the same snapshot
         # as the rows. Keep that evidence with the Window after the Store's proof LRU expires.
@@ -1118,7 +1184,8 @@ class Baseline:
         return source.baseline_window(key, since, now, entry)
 
     def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False,
-                   prefetched=None, allow_cache_write=False, context=None):
+                   prefetched=None, allow_cache_write=False, context=None,
+                   speculative_reverse=False, expected_entry=None):
         since = now-WINDOW_SECONDS
         source = reader or self.store
         enabled = view_enabled()
@@ -1178,7 +1245,8 @@ class Baseline:
                              mad_bps=str(mad) if mad is not None else None, count=n,
                              first_at=stamps[0] if n else None, latest_at=stamps[-1] if n else None)
                 payload = (self._cache.put_indexed(key, since, now, revision, stamps, vb, off, ord_,
-                                                   base_off, base_seq, stats, evict=evict, no_future=no_future)
+                                                   base_off, base_seq, stats, evict=evict, no_future=no_future,
+                                                   expected_entry=expected_entry)
                            if cacheable else None)
             else:
                 old_stamps, old_values = entry.columns()
@@ -1198,7 +1266,8 @@ class Baseline:
                              mad_bps=str(mad) if mad is not None else None, count=len(val_strs),
                              first_at=stamps[0] if stamps else None, latest_at=stamps[-1] if stamps else None)
                 payload = (self._cache.put_columns(key, since, now, revision, stamps, val_strs, stats,
-                                                   evict=evict, values_dec=values, no_future=no_future)
+                                                   evict=evict, values_dec=values, no_future=no_future,
+                                                   expected_entry=expected_entry)
                            if cacheable else None)
         else:
             if diagnostics:
@@ -1217,29 +1286,38 @@ class Baseline:
                        if cacheable else None)
         reversed_stats = None
         if reverse and stats['count']:
-            if unchanged and entry.reversed_stats is not None:
-                reversed_stats = dict(entry.reversed_stats)
-            else:
-                if lazy is None and unchanged and entry.order_bytes:
-                    lazy = LazySortedValues(entry.payload, entry.offsets_array(), entry.order_array(),
-                                            entry.base_seq, entry.base_off)
-                if lazy is not None and lazy[0] > _REV_FLOOR and set(context[6]) <= _STANDARD_TRAPS:
-                    rev_view = _LazyReversedValues(lazy)
-                    n = len(rev_view)
-                    # 在当前上下文校验两端极点；若触发 DivisionByZero/Overflow 立即与全量路径一致抛出，非有限值则回退全量路径。
-                    if rev_view[n - 1].is_finite() and rev_view[0].is_finite():
-                        center = (median((_exact_order_at(rev_view, n // 2),)) if n % 2
-                                  else median((_exact_order_at(rev_view, n // 2 - 1), _exact_order_at(rev_view, n // 2))))
-                        mad = median_deviation(rev_view.all_values, rev_view, center)
-                        reversed_stats = dict(baseline_bps=str(center), mad_bps=str(mad))
-                if reversed_stats is None:
-                    if values is None:
-                        values = lazy.all_values() if lazy is not None else [dec(v) for _, v in entry.rows()]
-                    rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
-                    center = median(rev_values)
-                    reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
-                if cacheable and payload is not None:
-                    self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
+            rev_guard = localcontext() if speculative_reverse else nullcontext()
+            try:
+                with rev_guard as rev_ctx:
+                    if speculative_reverse and rev_ctx is not None:
+                        rev_ctx.clear_flags()
+                    if unchanged and entry.reversed_stats is not None:
+                        reversed_stats = dict(entry.reversed_stats)
+                    else:
+                        if lazy is None and unchanged and entry.order_bytes:
+                            lazy = LazySortedValues(entry.payload, entry.offsets_array(), entry.order_array(),
+                                                    entry.base_seq, entry.base_off)
+                        if lazy is not None and lazy[0] > _REV_FLOOR and set(context[6]) <= _STANDARD_TRAPS:
+                            rev_view = _LazyReversedValues(lazy)
+                            n = len(rev_view)
+                            # 在当前上下文校验两端极点；若触发 DivisionByZero/Overflow 立即与全量路径一致抛出，非有限值则回退全量路径。
+                            if rev_view[n - 1].is_finite() and rev_view[0].is_finite():
+                                center = (median((_exact_order_at(rev_view, n // 2),)) if n % 2
+                                          else median((_exact_order_at(rev_view, n // 2 - 1), _exact_order_at(rev_view, n // 2))))
+                                mad = median_deviation(rev_view.all_values, rev_view, center)
+                                reversed_stats = dict(baseline_bps=str(center), mad_bps=str(mad))
+                        if reversed_stats is None:
+                            if values is None:
+                                values = lazy.all_values() if lazy is not None else [dec(v) for _, v in entry.rows()]
+                            rev_values = [(1/(1+v/10000)-1)*10000 for v in values]
+                            center = median(rev_values)
+                            reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
+                        if cacheable and payload is not None:
+                            self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
+            except ArithmeticError:
+                if not speculative_reverse:
+                    raise
+                reversed_stats = None
         return stats, revision, reversed_stats
 
     def _is_window_truncated(self, since):

@@ -148,9 +148,35 @@ class CandidateBus:
             return tuple((pair, legs) for key, adj in self._edges.items()
                          for pair, legs, _, _ in adj if pair[0] == key)
 
+    def floor_metrics(self, now=None):
+        """只读快照：先排空待失效队列再报告当前有效地板覆盖率与 FX 版本号，热路径零额外开销。"""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._drain_stale_locked()
+            fx = self._fx_version
+            edges = sum(1 for key, adj in self._edges.items() for pair, *_ in adj if pair[0] == key)
+            active = len(self._pair_floors)
+            valid = sum(1 for row in self._pair_floors.values() if self._valid_floor(row, now, fx))
+            return dict(edges=edges, active=active, valid=valid, fx_version=fx)
+
+    def next_floor_wait(self, now=None):
+        """返回当前有效地板中最早到期（取墙钟与单调钟较小余量）的剩余秒数。"""
+        now = time.time() if now is None else now
+        mono_now = time.monotonic()
+        with self._lock:
+            fx = self._fx_version
+            rem = math.inf
+            for row in self._pair_floors.values():
+                if self._valid_floor(row, now, fx):
+                    r = min(row[2] - now, row[8] - mono_now)
+                    if r < rem:
+                        rem = r
+            return None if rem == math.inf else max(0.0, rem)
+
     @staticmethod
     def _valid_floor(row, now, fx_ver):
-        return row and now < row[2] and time.monotonic() < row[8] and (not row[4] or row[5] == fx_ver)
+        return (row and row[9] <= now < row[2] and time.monotonic() < row[8]
+                and (not row[4] or row[5] == fx_ver))
 
     def enqueue_floor_invalidation(self, keys):
         self._stale_floors.append(keys)
@@ -159,8 +185,9 @@ class CandidateBus:
         meta = {}
         for pair, row in self._pair_floors.items():
             for key in pair:
-                wall, mono, fx = meta.get(key, (math.inf, math.inf, None))
-                meta[key] = min(wall, row[2]), min(mono, row[8]), row[5] if row[4] else fx
+                wall_hi, mono, fx, wall_lo = meta.get(key, (math.inf, math.inf, None, -math.inf))
+                meta[key] = (min(wall_hi, row[2]), min(mono, row[8]),
+                             row[5] if row[4] else fx, max(wall_lo, row[9]))
         self._key_floor_meta = meta
 
     def _remove_floors_locked(self, pairs):
@@ -196,8 +223,8 @@ class CandidateBus:
         meta = self._key_floor_meta.get(key)
         if meta is None:
             return False
-        wall, mono, fx = meta
-        if now < wall and time.monotonic() < mono and (fx is None or fx == self._fx_version):
+        wall_hi, mono, fx, wall_lo = meta
+        if wall_lo <= now < wall_hi and time.monotonic() < mono and (fx is None or fx == self._fx_version):
             return False
         expired = [pair for pair, *_ in self._edges.get(key, ())
                    if pair in self._pair_floors and not self._valid_floor(self._pair_floors[pair], now, self._fx_version)]
@@ -236,8 +263,12 @@ class CandidateBus:
                         continue
                     prior = old.get(pair)
                     if remove is not None and pair not in remove and enabled:
-                        if prior:
+                        if prior and self._valid_floor(prior, now, fx):
                             updated[pair] = prior
+                        elif prior:
+                            self._floor_seq += 1
+                            self._bounds_cache.pop(pair, None)
+                            relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
                         continue
                     invalidated = self._invalidated_floors.pop(pair, None)
                     prior = prior or invalidated
@@ -262,7 +293,7 @@ class CandidateBus:
                         if prior and expires <= prior[2]:
                             mono_expires = min(prior[8], mono_expires)
                         updated[pair] = (after, after - (self.enter - self.exit), expires,
-                                         ver, cross, version, guard, safe, mono_expires)
+                                         ver, cross, version, guard, safe, mono_expires, now)
                     if prior and after < prior[0]:
                         self._bounds_cache.pop(pair, None)
                         relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))

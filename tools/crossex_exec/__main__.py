@@ -916,9 +916,20 @@ class Phase3Coordinator:
         except Exception:
             return {}
 
-    def _refresh_floors(self):
+    def _refresh_floors(self, *, slide_budget_seconds=None, should_yield=None):
         if isinstance(self.engine, Engine) and self.ws is not None:
-            self.engine.sync_bus_floors()
+            more = bool(self.engine.sync_bus_floors(
+                slide_budget_seconds=slide_budget_seconds, should_yield=should_yield))
+            if more:
+                self._next_floor_refresh = 0.0
+            else:
+                bus = getattr(self.ws, 'bus', None)
+                now = self.engine.clock()
+                rem = bus.next_floor_wait(now) if hasattr(bus, 'next_floor_wait') else None
+                wait_s = 10.0 if rem is None else max(0.25, min(10.0, rem + 0.05))
+                self._next_floor_refresh = time.monotonic() + wait_s
+            return more
+        return False
 
     def _select(self):
         engine = self.engine
@@ -1332,7 +1343,7 @@ class Phase3Coordinator:
                     self.engine.ws_markets = self.markets = active_markets
                     self.classes = {k: v for k, v in self._last_target_classes.items() if k in active_markets}
                     self._synced_ws_topology_ver = synced_ver
-                    self._refresh_floors()
+                    self._refresh_floors(slide_budget_seconds=0.008)
                     if diagnose:
                         self._last_refresh_detail[1] = (perf_counter() - reconcile_started) * 1000
                 if mode >= 2 and self._resting_register_retry:
@@ -1399,7 +1410,10 @@ class Phase3Coordinator:
             bus = CandidateBus(hub=self.hub)
             bus.set_allowed_edges(allowed_edges)
             if hasattr(self.engine, 'sync_bus_fx'):
-                self.engine.sync_bus_fx(bus)
+                if type(self.engine).sync_bus_fx is Engine.sync_bus_fx:
+                    self.engine.sync_bus_fx(bus, notify=False)
+                else:
+                    self.engine.sync_bus_fx(bus)
             self._last_lighter_routing = dict(lighter_routing)
             ws_kwargs = dict(bus=bus, capacity=MAX_SLOTS, priority_keys=priority_keys)
             if lighter_routing:
@@ -1442,7 +1456,7 @@ class Phase3Coordinator:
                 self.engine._ws_indep_reject.clear()
         self.engine.ws_books, self.engine.prewarmer = self.ws, self.warmer
         self.engine.ws_markets = self.markets = active_markets
-        self._refresh_floors()
+        self._refresh_floors(slide_budget_seconds=0.008)
         self.classes = {k: v for k, v in classes.items() if k in active_markets}
         if self.ws is not None:
             self._synced_ws_topology_ver = synced_ver
@@ -1502,7 +1516,7 @@ class Phase3Coordinator:
         mono = getattr(time, 'monotonic', time.time)
         burst_clock = getattr(time, 'perf_counter', mono)
         seq = next_tick = 0
-        more = shadow_due = account_refresh_due = maker_step_due = False
+        more = shadow_due = account_refresh_due = maker_step_due = floor_refresh_due = False
         shadow_before_burst = False
         last_pending_reconcile_ver = None
 
@@ -1598,6 +1612,11 @@ class Phase3Coordinator:
                 watched=tick_due and not maker_busy and engine.step_watch()
                 if not maker_busy:
                     _certify_new_pending()
+                    if self.ws is not None and (
+                            floor_refresh_due
+                            or (_p4b_enabled() and mono() >= getattr(self, '_next_floor_refresh', 0.0))):
+                        floor_refresh_due = bool(self._refresh_floors(
+                            slide_budget_seconds=0.008, should_yield=safety_pending))
                 serviced = False
                 if (shadow_before_burst and not maker_busy and not watched and not safety_pending()):
                     service_shadow()
@@ -1665,13 +1684,22 @@ class Phase3Coordinator:
             if self.ws is None:
                 time.sleep(.1)
             else:
-                seq, wake_kinds = self.hub.wait_next(seq, 0 if more else max(0, next_tick-mono()))
+                wait_due = next_tick
+                if _p4b_enabled():
+                    floor_due = getattr(self, '_next_floor_refresh', 0.0)
+                    if floor_due < wait_due:
+                        wait_due = floor_due
+                seq, wake_kinds = self.hub.wait_next(seq, 0 if (more or floor_refresh_due) else max(0, wait_due - mono()))
                 if 'account_refresh' in wake_kinds:
                     account_refresh_due = True
+                    if _p4b_enabled():
+                        floor_refresh_due = True
+                if 'floor_refresh' in wake_kinds and _p4b_enabled():
+                    floor_refresh_due = True
                 if 'maker_step' in wake_kinds:
                     maker_step_due = True
                 if wake_kinds.intersection(('phase3_runtime', 'runtime_config')):
-                    self._refresh_floors()
+                    floor_refresh_due = True
                 if 'phase3_runtime' in wake_kinds:
                     more = False
                 if 'shadow' in wake_kinds:
@@ -1713,6 +1741,8 @@ class Phase3Coordinator:
                       reconciles=self._reconcile_count, retires=self._retire_count)
         if hasattr(self.ws, 'occupancy'):
             result['occupancy'] = self.ws.occupancy()
+        if _p4b_enabled() and hasattr(getattr(self.ws, 'bus', None), 'floor_metrics'):
+            result['bus_floors'] = self.ws.bus.floor_metrics(now)
         if self._last_plan is not None:
             result['residency'] = dict(pinned=len(self._last_plan.pinned_keys),
                                        pinned_overflow=self._last_plan.pinned_overflow,

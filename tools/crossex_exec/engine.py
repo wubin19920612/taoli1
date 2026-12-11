@@ -2146,17 +2146,29 @@ class Engine:
                     bus.hub.notify('runtime_config')
 
     def refresh_pair_floors(self):
-        self.sync_bus_floors()
+        return self.sync_bus_floors()
 
-    def sync_bus_floors(self):
-        with self._floor_sync_lock:
-            self._sync_bus_floors()
-
-    def _sync_bus_floors(self):
+    def sync_bus_floors(self, *, slide_budget_seconds=None, should_yield=None):
         bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
         if not hasattr(bus, 'floor_edges'):
-            return
+            return False
+        deadline = time.monotonic() + slide_budget_seconds if slide_budget_seconds is not None else None
         now = self.clock()
+        more_slides = False
+        if _p4b_enabled() and hasattr(self.baseline, 'slide_cached_for_floors'):
+            raw_edges = bus.floor_edges()
+            if raw_edges:
+                more_slides = self._prepare_bus_floor_cache(
+                    raw_edges, now, deadline=deadline, should_yield=should_yield)
+        with self._floor_sync_lock:
+            self._sync_bus_floors(bus=bus, now=now)
+        return more_slides
+
+    def _sync_bus_floors(self, *, bus=None, now=None):
+        bus = bus if bus is not None else getattr(getattr(self, 'ws_books', None), 'bus', None)
+        if not hasattr(bus, 'floor_edges'):
+            return
+        now = self.clock() if now is None else now
         if not _p4b_enabled():
             if bus._pair_floors:
                 bus.clear_pair_floors(now=now)
@@ -2169,6 +2181,30 @@ class Engine:
             floors, fx_ver = ({}, None) if disable else self._floor_snapshot(bus, now, config, raw_edges)
         bus.set_pair_floors(floors, now=now, fx_version=fx_ver,
                             current=lambda: self.store._floor_state.epoch == floor_epoch)
+
+    def _prepare_bus_floor_cache(self, raw_edges, now, *, deadline=None, should_yield=None):
+        if ((should_yield is not None and should_yield())
+                or (deadline is not None and time.monotonic() >= deadline)):
+            return True
+        ctx = arithmetic_context()
+        need = {}
+        for _, legs in raw_edges:
+            key, reverse = self._floor_edge_key(legs)
+            entry = self.baseline._cache.get(key)
+            if (entry is None or not getattr(entry, 'stamps_bytes', None)
+                    or not getattr(entry, 'no_future', False) or entry.context != ctx):
+                continue
+            first = entry.stats.get('first_at')
+            left_expired = (isinstance(first, (int, float)) and math.isfinite(first)
+                            and first + WINDOW_SECONDS <= now)
+            missing_rev = bool(reverse and entry.reversed_stats is None and entry.stats.get('count'))
+            if left_expired or missing_rev:
+                need[key] = need.get(key, False) or reverse
+        if need:
+            _, more = self.baseline.slide_cached_for_floors(
+                need, now, deadline=deadline, should_yield=should_yield)
+            return bool(more)
+        return False
 
     def _floor_snapshot(self, bus, now, config, raw_edges):
         values = config['values']
@@ -2217,13 +2253,22 @@ class Engine:
                 continue
         return floors, fx_ver
 
-    def sync_bus_fx(self, bus=None, now=None, *, snapshot=None):
+    def sync_bus_fx(self, bus=None, now=None, *, snapshot=None, notify=True):
         target = bus if bus is not None else getattr(getattr(self, 'ws_books', None), 'bus', None)
         if target is None:
             return
         if _p4b_enabled():
             with self.store.lock:
+                prev_align = self._bus_fx_alignment
                 self._sync_committed_fx(target, now)
+                changed = self._bus_fx_alignment != prev_align
+            # 若调用方外层仍持有 store.lock（如 refresh_accounts 的 _lifecycle_lock，发布后已有 on_account_publish 合并唤醒），
+            # 严禁持锁调用 hub.notify；仅在外层彻底解锁后的独立 FX 更新路径通知 floor_refresh。
+            is_owned = getattr(getattr(self.store, '_lock', None), '_is_owned', None)
+            if notify and changed and not (callable(is_owned) and is_owned()):
+                hub = getattr(target, 'hub', None)
+                if hub is not None and hasattr(hub, 'notify'):
+                    hub.notify('floor_refresh')
             return
         snap = snapshot
         if snap is None:

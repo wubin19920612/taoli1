@@ -559,3 +559,166 @@ def test_baseline_state_key_rename_invalidates_both_tokens(live):
     store.db.execute("UPDATE baseline_state SET key='k2' WHERE key='k1'")
     after = [store.indep_reject_key_token(key) for key in ('k1', 'k2')]
     assert all(new[4] == old[4] + 1 for old, new in zip(before, after))
+
+
+def test_p4b1_floor_continuity_left_slide_reverse_and_fx_wake(live, sim, monkeypatch):
+    from baseline_fixtures import seed_baseline
+
+    e, legs, _, state = live
+    bus, store = e.ws_books.bus, e.store
+    forward = sorted(legs, key=lambda i: i.market.exchange)
+    pair_fwd = tuple(i.market.key for i in forward)
+    pair_rev = pair_fwd[::-1]
+    key = state['key']
+    now = e.clock()
+
+    # 1. Seed a real 6h+ window whose oldest sample will slide off at now + 10s,
+    #    populate WindowCache via hot record_pipeline and verify BOTH directions get floors.
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    base, *venues = key.split('|')
+    seed_baseline(store, now, base=base, venues=venues, count=721, spacing=30)
+    e.baseline._cache.pin_hot_keys({key})
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now, lambda: True, reader, pipeline=True)
+    entry = e.baseline._cache.get(key)
+    assert entry is not None and entry.no_future is True and entry.reversed_stats is not None
+    # Simulate real wall-clock advancing 1s after record_pipeline(started), sliding past the exact 6h boundary sample.
+    sim.now[0] += 1.0
+    now = e.clock()
+    e.refresh_pair_floors()
+    assert pair_fwd in bus._pair_floors and pair_rev in bus._pair_floors
+    fm = bus.floor_metrics(now)
+    assert fm['valid'] >= 2 and fm['edges'] >= 2
+    entry = e.baseline._cache.get(key)
+
+    # 2. Advance clock past first_at + WINDOW_SECONDS (and past 15s floor TTL) with NO new DB writes.
+    #    sync_bus_floors must slide in-memory outside store.lock and keep BOTH floors valid.
+    sim.now[0] = entry.stats['first_at'] + engine.WINDOW_SECONDS + 5.0
+    t_later = e.clock()
+    assert not bus._valid_floor(bus._pair_floors[pair_fwd], t_later, bus._fx_version)
+    e.sync_bus_floors()
+    slid_entry = e.baseline._cache.get(key)
+    assert slid_entry.stats['first_at'] >= t_later - engine.WINDOW_SECONDS
+    assert slid_entry.no_future is True and slid_entry.reversed_stats is not None
+    assert bus._valid_floor(bus._pair_floors[pair_fwd], t_later, bus._fx_version)
+    assert bus._valid_floor(bus._pair_floors[pair_rev], t_later, bus._fx_version)
+
+    # 3. Verify sync_bus_fx notifies bus.hub('floor_refresh') OUTSIDE store.lock when FX updates.
+    wakes = []
+    lock_states = []
+    orig_notify = bus.hub.notify
+
+    def spy_notify(kind='candidate'):
+        wakes.append(kind)
+        lock_states.append(store._lock._is_owned())
+        return orig_notify(kind)
+
+    monkeypatch.setattr(bus.hub, 'notify', spy_notify)
+    snapshot = dict(e.account_cache.value, external_fx={'USDC': _fx_rows(t_later)})
+    e.account_cache.publish(snapshot)
+    e.sync_bus_fx()
+    assert 'floor_refresh' in wakes
+    assert lock_states[wakes.index('floor_refresh')] is False
+
+    # 4. Outer store.lock held (e.g. refresh_accounts) must NOT call hub.notify while holding lock.
+    wakes.clear()
+    with store.lock:
+        e.sync_bus_fx()
+    assert 'floor_refresh' not in wakes
+
+    # 5. Wall-clock rollback before floor creation timestamp immediately invalidates the slid floor.
+    assert not bus._valid_floor(bus._pair_floors[pair_fwd], t_later - 1.0, bus._fx_version)
+    assert bus.has_expired_floor(pair_fwd[0], t_later - 1.0)
+    assert pair_fwd not in bus._pair_floors
+
+    # 6. Queued stale invalidation must not be counted as valid in floor_metrics().
+    e.sync_bus_floors()
+    assert bus.floor_metrics(t_later)['valid'] >= 2
+    bus.enqueue_floor_invalidation(None)
+    assert bus.floor_metrics(t_later)['valid'] == 0
+
+
+def test_p4b1_slide_skips_during_inflight_round_and_p4b0(live, sim, monkeypatch):
+    from baseline_fixtures import seed_baseline
+
+    e, legs, _, state = live
+    store = e.store
+    key = state['key']
+    now = e.clock()
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    base, *venues = key.split('|')
+    seed_baseline(store, now, base=base, venues=venues, count=721, spacing=30)
+    e.baseline._cache.pin_hot_keys({key})
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now, lambda: True, reader, pipeline=True)
+    entry = e.baseline._cache.get(key)
+    t_later = entry.stats['first_at'] + engine.WINDOW_SECONDS + 5.0
+    # During inflight_round, slide_cached_for_floors must not mutate cache.
+    with e.baseline.inflight_round(t_later - 1.0):
+        assert e.baseline.slide_cached_for_floors({key: True}, t_later) == (0, False)
+    assert e.baseline._cache.get(key) == entry
+    # Under P4B=0, slide_cached_for_floors is a strict no-op.
+    monkeypatch.setenv('CROSSEX_OPTW_P4B_FAST_PATH', '0')
+    assert e.baseline.slide_cached_for_floors({key: True}, t_later) == (0, False)
+
+
+def test_p4b1_cas_no_clobber_and_reverse_divzero_isolated(live, sim):
+    from baseline_fixtures import seed_baseline
+
+    e, legs, _, state = live
+    store = e.store
+    key = state['key']
+    now = e.clock()
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    base, *venues = key.split('|')
+    seed_baseline(store, now, base=base, venues=venues, count=721, spacing=30)
+    e.baseline._cache.pin_hot_keys({key})
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now, lambda: True, reader, pipeline=True)
+    old_entry = e.baseline._cache.get(key)
+    # Concurrent newer revision published into WindowCache must NOT be clobbered by stale CAS write.
+    store.add_baseline_samples([(key, int((now + 30) // 30), now + 30, '4')], now + 30, prune=False)
+    e.baseline._calculate(key, now + 30, allow_cache_write=True)
+    newer = e.baseline._cache.get(key)
+    assert newer.revision != old_entry.revision
+    res = e.baseline._cache.put_columns(
+        key, old_entry.since + 1, now + 1, old_entry.revision, [now], ['0'],
+        dict(old_entry.stats), no_future=True, expected_entry=old_entry)
+    assert res is None
+    assert e.baseline._cache.get(key).revision == newer.revision
+
+    # Speculative reverse precompute on -10000 bps must isolate DivisionByZero, Decimal flags, and preserve forward stats.
+    from decimal import DivisionByZero, getcontext
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    seed_baseline(store, now + 60, bps='-10000', base=base, venues=venues, count=361, spacing=30)
+    getcontext().flags[DivisionByZero] = False
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now + 60, lambda: True, reader, pipeline=True)
+    assert getcontext().flags[DivisionByZero] is False
+    dz_entry = e.baseline._cache.get(key)
+    assert dz_entry is not None and dz_entry.stats['baseline_bps'] == '-10000'
+    assert dz_entry.reversed_stats is None
+    sim.now[0] = now + 61
+    e.sync_bus_floors()
+    assert getcontext().flags[DivisionByZero] is False
+
+    # Preemption: should_yield=True stops before sliding even the first key and returns more=True.
+    store.db.execute('DELETE FROM baseline_samples WHERE pair_key=?', (key,))
+    seed_baseline(store, now + 120, base=base, venues=venues, count=721, spacing=30)
+    with store.baseline_reader() as reader:
+        e.baseline._record_key_states([key], now + 120, lambda: True, reader, pipeline=True)
+    sim.now[0] = now + 121
+    assert e.sync_bus_floors(slide_budget_seconds=1.0, should_yield=lambda: True) is True
+
+    # Wall-clock rollback with shared key: clearing one edge must drop other rolled-back edge and replay cleanly.
+    bus = e.ws_books.bus
+    forward = sorted(legs, key=lambda i: i.market.exchange)
+    pair_fwd = tuple(i.market.key for i in forward)
+    pair_rev = pair_fwd[::-1]
+    t_now = e.clock()
+    bus.set_pair_floors({pair_fwd: (.05, t_now + 15, False, None), pair_rev: (.05, t_now + 15, False, None)}, now=t_now)
+    bus.clear_pair_floors([pair_fwd], now=t_now - 1.0)
+    assert pair_fwd not in bus._pair_floors and pair_rev not in bus._pair_floors
+
+
+
