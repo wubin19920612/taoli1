@@ -1,3 +1,4 @@
+import logging
 import math
 import os
 from dataclasses import dataclass, field
@@ -8,6 +9,8 @@ from typing import TYPE_CHECKING, Literal
 from dotenv import find_dotenv, load_dotenv
 
 from app.models.settings import AstroAutomationSettings, AstroCardSettings, HistorySettings
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from app.services.bn_offhours_funding import BnOffhoursFundingConfig
@@ -89,6 +92,7 @@ class Settings:
     history_min_open_spread_pct: float = 0.5
     history_min_volume_24h_k: float = 100
     history_vacuum_interval_seconds: int = 86_400
+    history_auto_vacuum_max_db_bytes: int = 256 * 1024 * 1024
     service_control_enabled: bool = False
     service_control_restart_delay_seconds: float = 1.0
     service_control_docker_socket_path: str = "/var/run/docker.sock"
@@ -349,6 +353,21 @@ def _resolve_sqlite_database_url(database_url: str, dotenv_path: str | None) -> 
     return f"sqlite:///{best_candidate.as_posix()}"
 
 
+def _non_negative_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid %s=%r; falling back to default %d", name, raw, default)
+        return default
+    if value < 0:
+        logger.warning("Negative %s=%d is not allowed; falling back to default %d", name, value, default)
+        return default
+    return value
+
+
 @lru_cache
 def get_settings() -> Settings:
     dotenv_path = find_dotenv(usecwd=True)
@@ -441,6 +460,10 @@ def get_settings() -> Settings:
         history_min_open_spread_pct=float(os.getenv("HISTORY_MIN_OPEN_SPREAD_PCT", "0.5")),
         history_min_volume_24h_k=float(os.getenv("HISTORY_MIN_VOLUME_24H_K", "100")),
         history_vacuum_interval_seconds=int(os.getenv("HISTORY_VACUUM_INTERVAL_SECONDS", "86400")),
+        history_auto_vacuum_max_db_bytes=_non_negative_int_env(
+            "HISTORY_AUTO_VACUUM_MAX_DB_BYTES",
+            256 * 1024 * 1024,
+        ),
         service_control_enabled=bool_env(
             "SERVICE_CONTROL_ENABLED",
             environment.strip().lower() in {"development", "local", "test"},

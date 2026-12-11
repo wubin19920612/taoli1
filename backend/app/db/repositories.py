@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 import unicodedata
@@ -60,6 +61,9 @@ from app.models.settings import (
 )
 
 PERCENT_SCALE = 10_000
+_DEFAULT_AUTO_VACUUM_MAX_DB_BYTES = 256 * 1024 * 1024
+_TEMP_STORE_MODES = {0: "DEFAULT", 1: "FILE", 2: "MEMORY"}
+logger = logging.getLogger(__name__)
 
 
 class ShadowTradeRepository:
@@ -1921,8 +1925,26 @@ class SettingsRepository:
 
 
 class OpportunityHistoryRepository:
-    def __init__(self, db: aiosqlite.Connection):
+    def __init__(
+        self,
+        db: aiosqlite.Connection,
+        *,
+        max_auto_vacuum_bytes: int | None = _DEFAULT_AUTO_VACUUM_MAX_DB_BYTES,
+    ):
         self.db = db
+        if max_auto_vacuum_bytes is None:
+            self.max_auto_vacuum_bytes = None
+        elif isinstance(max_auto_vacuum_bytes, bool) or not isinstance(max_auto_vacuum_bytes, int) or max_auto_vacuum_bytes < 0:
+            logger.warning(
+                "Invalid max_auto_vacuum_bytes=%r; falling back to default %d",
+                max_auto_vacuum_bytes,
+                _DEFAULT_AUTO_VACUUM_MAX_DB_BYTES,
+            )
+            self.max_auto_vacuum_bytes = _DEFAULT_AUTO_VACUUM_MAX_DB_BYTES
+        else:
+            self.max_auto_vacuum_bytes = max_auto_vacuum_bytes
+        self._vacuum_lock = asyncio.Lock()
+        self._last_skip_log_monotonic: float | None = None
 
     def row_from_opportunity(
         self,
@@ -2097,30 +2119,94 @@ class OpportunityHistoryRepository:
         await self.db.commit()
         return deleted
 
+    async def _vacuum_locked(self) -> None:
+        previous: int | None = None
+        async with self.db.execute("PRAGMA temp_store") as cursor:
+            row = await cursor.fetchone()
+            if row is not None:
+                previous = int(row[0])
+        need_switch = previous != 1
+        attempted_switch = False
+        vacuum_exc: BaseException | None = None
+        try:
+            if need_switch:
+                # 避免大库 VACUUM 在 PRAGMA temp_store=MEMORY 下将整库临时副本分配到进程匿名堆触发 OOM/Swap。
+                attempted_switch = True
+                await self.db.execute("PRAGMA temp_store=FILE")
+            await self.db.execute("VACUUM")
+        except BaseException as exc:
+            vacuum_exc = exc
+            raise
+        finally:
+            if attempted_switch and previous is not None:
+                restore_mode = _TEMP_STORE_MODES.get(previous, "DEFAULT")
+                restore_task = asyncio.create_task(self.db.execute(f"PRAGMA temp_store={restore_mode}"))
+                cancel_during_restore: asyncio.CancelledError | None = None
+                while not restore_task.done():
+                    try:
+                        await asyncio.shield(restore_task)
+                    except asyncio.CancelledError as cancel_exc:
+                        cancel_during_restore = cancel_exc
+                    except Exception:
+                        break
+                restore_err = None if restore_task.cancelled() else restore_task.exception()
+                if restore_err is not None:
+                    if vacuum_exc is None and cancel_during_restore is None:
+                        raise restore_err
+                    logger.warning(
+                        "Failed to restore PRAGMA temp_store=%s after VACUUM error",
+                        restore_mode,
+                        exc_info=restore_err,
+                    )
+                if cancel_during_restore is not None and vacuum_exc is None:
+                    raise cancel_during_restore
+
     async def vacuum(self) -> None:
-        await self.db.execute("VACUUM")
+        async with self._vacuum_lock:
+            await self._vacuum_locked()
 
     async def vacuum_if_beneficial(self) -> bool:
         """Avoid rewriting every table just to reclaim a few reusable pages.
 
-        Auto maintenance needs at least 16 MiB and 10% of the database free.
+        Auto maintenance needs at least 16 MiB and 10% of the database free,
+        and skips online VACUUM when the database exceeds max_auto_vacuum_bytes
+        to avoid long exclusive locks on the shared production connection.
         Explicit vacuum() remains available for an operator-requested rebuild.
         Never commit another caller's transaction to make maintenance possible.
         """
-        if self.db.in_transaction:
-            return False
-        async with self.db.execute(
-            """SELECT page_count, page_size, freelist_count
-               FROM pragma_page_count(), pragma_page_size(), pragma_freelist_count()"""
-        ) as cursor:
-            row = await cursor.fetchone()
-        page_count, page_size, free_pages = row
-        if free_pages * page_size < 16 * 1024 * 1024 or free_pages * 10 < page_count:
-            return False
-        if self.db.in_transaction:
-            return False
-        await self.vacuum()
-        return True
+        async with self._vacuum_lock:
+            if self.db.in_transaction:
+                return False
+            async with self.db.execute(
+                """SELECT page_count, page_size, freelist_count
+                   FROM pragma_page_count(), pragma_page_size(), pragma_freelist_count()"""
+            ) as cursor:
+                row = await cursor.fetchone()
+            page_count, page_size, free_pages = row
+            if free_pages * page_size < 16 * 1024 * 1024 or free_pages * 10 < page_count:
+                return False
+            db_bytes = page_count * page_size
+            if (
+                self.max_auto_vacuum_bytes is not None
+                and self.max_auto_vacuum_bytes > 0
+                and db_bytes > self.max_auto_vacuum_bytes
+            ):
+                now_mono = time.monotonic()
+                if self._last_skip_log_monotonic is None or now_mono - self._last_skip_log_monotonic >= 3600.0:
+                    self._last_skip_log_monotonic = now_mono
+                    logger.warning(
+                        "Skipping automatic online VACUUM: database size %.1f MiB exceeds safe online limit %.1f MiB "
+                        "(free %.1f MiB / %.1f%%); run offline maintenance if compaction is needed",
+                        db_bytes / (1024 * 1024),
+                        self.max_auto_vacuum_bytes / (1024 * 1024),
+                        (free_pages * page_size) / (1024 * 1024),
+                        (100.0 * free_pages) / max(1, page_count),
+                    )
+                return False
+            if self.db.in_transaction:
+                return False
+            await self._vacuum_locked()
+            return True
 
     def _row_from_db(self, row: aiosqlite.Row) -> OpportunityHistoryRow:
         metadata = json.loads(row["market_identity_json"]) if row["market_identity_json"] else None
