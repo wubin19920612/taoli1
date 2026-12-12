@@ -3930,8 +3930,15 @@ class Engine:
         fx_median = (dec(band['bid_min']) + dec(band['ask_max'])) / 2
         if fx_median <= 0:
             return (), sample_now
-        ticker_rows = self.market.last_ticker_rows() if hasattr(self.market, 'last_ticker_rows') else {}
-        mapping = dict(getattr(self.market, 'mapping', None) or {})
+        if hasattr(self.market, 'ticker_snapshot'):
+            ticker_rows, quote_obs, quote_exchanges, mapping = self.market.ticker_snapshot()
+        else:
+            ticker_rows = self.market.last_ticker_rows() if hasattr(self.market, 'last_ticker_rows') else {}
+            if hasattr(self.market, 'last_quote_observations'):
+                quote_obs, quote_exchanges = self.market.last_quote_observations()
+            else:
+                quote_obs, quote_exchanges = {}, frozenset()
+            mapping = dict(getattr(self.market, 'mapping', None) or {})
         if not mapping:
             return (), sample_now
         # 复用与协调器一致的歧义映射剔除规则：同一 market_key 命中多条确认映射时标为 None 并整条跳过。
@@ -3963,11 +3970,17 @@ class Engine:
                 continue
             trow = ticker_rows.get(key)
             vol = dec(0)
-            if trow is not None and 0 <= sample_now - trow.get('at', -1e20) <= FRESH_SECONDS:
-                try:
-                    vol = dec(trow['volume'])
-                except Exception:
-                    vol = dec(0)
+            vol_eligible = False
+            if trow is not None:
+                t_at = trow.get('at')
+                if (not isinstance(t_at, bool) and isinstance(t_at, (int, float))
+                        and math.isfinite(t_at) and 0 <= sample_now - t_at <= FRESH_SECONDS):
+                    try:
+                        vol = dec(trow['volume'])
+                        vol_eligible = True
+                    except Exception:
+                        vol = dec(0)
+                        vol_eligible = False
             if ex == 'lighter':
                 # 严格禁止 Lighter 用 last_trade_price 采样基线；仅采信新鲜 WS L2 盘口中价，并兼容确认映射避免双重除乘数。
                 ws = self.ws_books
@@ -3987,19 +4000,33 @@ class Engine:
                 except Exception:
                     continue
             else:
-                if (trow is None or trow.get('price_basis') == 'last_trade_price'
-                        or not 0 <= sample_now - trow.get('at', -1e20) <= FRESH_SECONDS):
+                raw_mid = None
+                if trow is not None and trow.get('price_basis') != 'last_trade_price':
+                    q_at = trow.get('quote_at', trow.get('at', -1e20))
+                    if (not isinstance(q_at, bool) and isinstance(q_at, (int, float))
+                            and math.isfinite(q_at) and 0 <= sample_now - q_at <= FRESH_SECONDS):
+                        raw_mid = trow.get('mid')
+                if raw_mid is None and ex in ('binance', 'aster') and ex in quote_exchanges:
+                    obs = quote_obs.get(key)
+                    if isinstance(obs, dict) and obs.get('status') == 'fresh_quote':
+                        oq_at = obs.get('quote_at')
+                        if (not isinstance(oq_at, bool) and isinstance(oq_at, (int, float))
+                                and math.isfinite(oq_at) and 0 <= sample_now - oq_at <= FRESH_SECONDS):
+                            raw_mid = obs.get('mid')
+                            vol = dec(0)
+                            vol_eligible = False
+                if raw_mid is None:
                     continue
                 try:
-                    mid = dec(trow['mid']) / mult
+                    mid = dec(raw_mid) / mult
                     if mid <= 0:
                         continue
                 except Exception:
                     continue
-            by_base.setdefault(base, []).append((ex, inst.market.raw_symbol, inst.spec.quote, mid, vol))
+            by_base.setdefault(base, []).append((ex, inst.market.raw_symbol, inst.spec.quote, mid, vol, vol_eligible))
         observations = []
         for base, legs in by_base.items():
-            if not any(vol >= min_vol for _, _, _, _, vol in legs):
+            if not any(v_ok and vol >= min_vol for _, _, _, _, vol, v_ok in legs):
                 continue
             # 同币同所若存在多合约歧义则整所剔除，与 V1 sample_quotes 口径一致。
             unique = {}
@@ -5996,7 +6023,7 @@ class Engine:
                 raise ValueError('trigger_base_mismatch')
             active=self.store.pairs(active=True)
             if len(active)>=min(3,values['max_open_pairs']) or any(p['base']==base for p in active):
-                raise ValueError('position_limit')
+                raise AdmissionError('position_limit')
             if candidate is None:
                 self._require_current_mapping(now)
             baseline_hints = None

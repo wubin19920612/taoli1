@@ -353,6 +353,9 @@ class MarketData:
         self._lighter_fail_gen = 0
         self.lighter_market_ids = {}
         self._last_ticker_rows = {}
+        self._last_quote_observations = {}
+        self._last_quote_exchanges = frozenset()
+        self._last_refresh_result = None
         self.closed=False
 
     def _dex_data_enabled(self):
@@ -372,6 +375,16 @@ class MarketData:
     def last_ticker_rows(self):
         with self._mapping_lock:
             return dict(self._last_ticker_rows)
+
+    def last_quote_observations(self):
+        with self._mapping_lock:
+            return dict(self._last_quote_observations), frozenset(self._last_quote_exchanges)
+
+    def ticker_snapshot(self):
+        """单锁原子快照：返回同轮次 (ticker_rows, quote_obs, quote_exchanges, mapping)，杜绝跨轮混拼。"""
+        with self._mapping_lock:
+            return (dict(self._last_ticker_rows), dict(self._last_quote_observations),
+                    frozenset(self._last_quote_exchanges), dict(self.mapping))
 
     def _admit_dex(self, ex: str, deadline: float):
         cap = self._dex_rate_limits[ex]
@@ -1091,12 +1104,22 @@ class MarketData:
             self._last_ticker_rows = dict(rows)
             self._last_quote_observations = dict(quote_obs)
             self._last_quote_exchanges = frozenset(quote_exchanges)
+            self._last_refresh_result = rows
         self.store.set_meta('market_tickers',rows)
         Universe(self.store,self.clock).discover()
         return rows
 
     def sample_quotes(self,minimum):
         rows=self.refresh_tickers()
+        # 仅当本次返回值与 _last_refresh_result 为同一对象时，在单次 _mapping_lock 内配对取出同轮次观测与映射。
+        with self._mapping_lock:
+            mapping_snapshot = dict(self.mapping)
+            if getattr(self, '_last_refresh_result', None) is rows:
+                quote_obs = dict(self._last_quote_observations)
+                quote_exchanges = frozenset(self._last_quote_exchanges)
+            else:
+                quote_obs = {}
+                quote_exchanges = frozenset()
         universe=Universe(self.store,self.clock)
         confirmed={}
         for mapping in universe.mappings():
@@ -1105,24 +1128,61 @@ class MarketData:
                     confirmed[leg['market_key']]=(mapping['base'],dec(leg['quantity_multiplier']))
         candidates={}
         decisions=universe._decisions()
+        sample_now = self.clock()
         for key,row in rows.items():
-            i=self.mapping.get(key)
+            i=mapping_snapshot.get(key)
+            at_val = row.get('at')
+            q_at = row.get('quote_at', at_val)
             if (i is None or i.market.exchange not in BATCH_URLS
                     or i.trading_blocked or i.category in ('pre_ipo','commodity')
                     or alias(i.spec.base)[0] in PRE_IPO_BASES|COMMODITY_BASES
-                    or not 0<=self.clock()-row['at']<=FRESH_SECONDS
+                    or isinstance(q_at, bool) or not isinstance(q_at, (int, float)) or not math.isfinite(q_at)
+                    or not 0<=sample_now-q_at<=FRESH_SECONDS
                     or decisions.get(i.spec.base,{}).get('category') in ('pre_ipo','commodity')):
                 continue
             base,multiplier=confirmed.get(key,(i.spec.base,dec(1)))
             if not supported_base(base):
                 continue
-            candidates.setdefault(base,[]).append((i.market.exchange,row,multiplier))
+            # 成交额准入严格沿用 row['at']（<=300s）并配合独立 volume_eligible 标记，绝不让新鲜 BBO 为陈旧成交额续命。
+            vol_eligible = (not isinstance(at_val, bool) and isinstance(at_val, (int, float))
+                            and math.isfinite(at_val) and 0 <= sample_now - at_val <= 300)
+            candidates.setdefault(base,[]).append((i.market.exchange,row,multiplier,vol_eligible))
+        # 对 binance/aster 因 closeTime>300s 落选 market_tickers 但 bookTicker 实时鲜活（<=90s）的合约，
+        # 仅在内存内补充 BBO 参考价与基线样本（volume_eligible=False，即使 minimum<=0 也绝不参与成交额准入）。
+        if quote_obs and quote_exchanges:
+            for key, obs in quote_obs.items():
+                if key in rows or not isinstance(obs, dict) or obs.get('status') != 'fresh_quote':
+                    continue
+                i = mapping_snapshot.get(key)
+                if (i is None or i.market.exchange not in ('binance', 'aster')
+                        or i.market.exchange not in quote_exchanges
+                        or i.trading_blocked or i.category in ('pre_ipo', 'commodity')
+                        or alias(i.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES
+                        or decisions.get(i.spec.base, {}).get('category') in ('pre_ipo', 'commodity')):
+                    continue
+                q_at = obs.get('quote_at')
+                obs_mid = obs.get('mid')
+                if (obs_mid is None or isinstance(q_at, bool)
+                        or not isinstance(q_at, (int, float)) or not math.isfinite(q_at)
+                        or not 0 <= sample_now - q_at <= FRESH_SECONDS):
+                    continue
+                try:
+                    if dec(obs_mid) <= 0:
+                        continue
+                except (ValueError, TypeError, ArithmeticError):
+                    continue
+                base, multiplier = confirmed.get(key, (i.spec.base, dec(1)))
+                if not supported_base(base):
+                    continue
+                candidates.setdefault(base, []).append(
+                    (i.market.exchange, dict(mid=obs_mid, volume='0', at=q_at, quote_at=q_at), multiplier, False)
+                )
         bases=tuple(sorted(base for base,values in candidates.items()
-                           if any(dec(row['volume'])>=dec(minimum) for _,row,_ in values)))
+                           if any(vol_ok and dec(row['volume'])>=dec(minimum) for _,row,_,vol_ok in values)))
         mids={}
         for base in bases:
             seen=set()
-            for ex,row,multiplier in candidates[base]:
+            for ex,row,multiplier,_ in candidates[base]:
                 # Multiple native contracts for one base/venue are ambiguous.
                 if ex in seen:
                     mids.get(ex,{}).pop(base,None)

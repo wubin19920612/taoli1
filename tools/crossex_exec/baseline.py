@@ -1737,6 +1737,13 @@ class Baseline:
                 v2_ok = False
                 on_v2_error(error)
             self._record_key_states(v1, now, active, reader, before_batch=revoke_if_expired, pipeline=True)
+        # V1/V2 样本与基线状态均已提交，立即发布本轮参考快照 baseline_quotes，
+        # 避免后续 20,000 行过期样本清理等后台维护耗时跨过 20s 窗口误将鲜活参考盘口清空。
+        with active_transaction(self.store, active) as accepted:
+            if not accepted:
+                return
+            valid = valid and quotes_valid()
+            self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
         if len(self._zero_verified) > 16384:
             keep = set(v1) | set(v2) | set(hot_keys)
             self._zero_verified.intersection_update(keep)
@@ -1761,11 +1768,6 @@ class Baseline:
                         self.store.db.executemany(
                             'DELETE FROM baseline_state WHERE key=?', [(k,) for k in stale_v2]
                         )
-        with active_transaction(self.store, active) as accepted:
-            if not accepted:
-                return
-            valid = valid and quotes_valid()
-            self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
         if (v1_ok or v2_ok) and active():
             self._checkpoint_wal(active)
             _trim_heap()

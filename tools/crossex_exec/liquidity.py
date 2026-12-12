@@ -31,7 +31,7 @@ def _record_quote_obs(observations, identity, bid, ask, quote_ts, now):
             observations[identity] = dict(status='invalid')
             return
         if now_d - quote_ts <= dec(90):
-            observations[identity] = dict(status='fresh_quote', quote_at=float(quote_ts))
+            observations[identity] = dict(status='fresh_quote', quote_at=float(quote_ts), mid=str((bid + ask) / 2))
         else:
             observations[identity] = dict(status='stale_quote', quote_at=float(quote_ts))
     except (ValueError, KeyError, TypeError, ArithmeticError):

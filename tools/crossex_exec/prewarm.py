@@ -1,5 +1,7 @@
 """WS 热依赖。公有请求单线程逐次准入，私有只读和温连接维护独立运行。"""
 from collections import defaultdict
+import math
+import os
 import threading
 import time
 
@@ -38,12 +40,33 @@ def _oi_timestamp(parsed, at):
     return stamp
 
 
+# 跨交易所全局预热间隔：默认保持 0.80s 兼容既有契约；支持经环境变量在 [0.15, 2.0] 内分级灰度（单所 4/3s 限速不变）。
+DEFAULT_GLOBAL_GAP_SECONDS = 0.80
+
+
+def _prewarm_global_gap_seconds() -> float:
+    raw = os.environ.get('CROSSEX_PREWARM_GLOBAL_GAP_SECONDS')
+    if raw is None or not raw.strip():
+        return DEFAULT_GLOBAL_GAP_SECONDS
+    try:
+        val = float(raw.strip())
+    except (TypeError, ValueError):
+        return DEFAULT_GLOBAL_GAP_SECONDS
+    if not math.isfinite(val) or not 0.15 <= val <= 2.0:
+        return DEFAULT_GLOBAL_GAP_SECONDS
+    return val
+
+
 class PublicBudget:
-    def __init__(self):
+    def __init__(self, *, global_gap=None):
         self.lock = threading.Lock()
         self.in_flight = False
         self.global_due = 0
         self.venue_due = {}
+        if global_gap is not None and not isinstance(global_gap, bool) and isinstance(global_gap, (int, float)) and math.isfinite(global_gap) and 0.15 <= float(global_gap) <= 2.0:
+            self.global_gap = float(global_gap)
+        else:
+            self.global_gap = _prewarm_global_gap_seconds()
 
     def due(self, ex):
         with self.lock:
@@ -58,7 +81,7 @@ class PublicBudget:
 
     def finish(self, ex, now, backoff=0):
         with self.lock:
-            self.global_due = now + .8
+            self.global_due = now + self.global_gap
             self.venue_due[ex] = now + max(4 / 3, backoff)
             self.in_flight = False
 
