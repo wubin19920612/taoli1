@@ -130,6 +130,8 @@ class CandidateBus:
         self._hedge_view = None
         self._hedge_valid = False
         self._hedge_fault = False
+        self._hedge_integrity_fault = False
+        self._hedge_adverse_fault = False
         self._hedge_max_age = 1.0
         self._urgent = False
 
@@ -510,6 +512,8 @@ class CandidateBus:
         with self._lock:
             if market_key != self._hedge_key:
                 self._hedge_fault = False
+                self._hedge_integrity_fault = False
+                self._hedge_adverse_fault = False
             self._hedge_key, self._hedge_side = market_key, side
             if limit_price is None and remaining_qty is None:
                 self._hedge_limit = self._hedge_quantity = None
@@ -527,6 +531,7 @@ class CandidateBus:
             if invalid:
                 self._urgent = True
                 if adverse:
+                    self._hedge_adverse_fault = True
                     self._hedge_fault = True
         if invalid:
             self.hub.notify("maker_urgent")
@@ -550,6 +555,7 @@ class CandidateBus:
         self._hedge_valid = fresh and not adverse
         lost = (previous and not self._hedge_valid) or adverse
         if adverse:
+            self._hedge_adverse_fault = True
             self._hedge_fault = True
         return lost
 
@@ -577,6 +583,32 @@ class CandidateBus:
         with self._lock:
             return self._hedge_key == key and self._hedge_fault
 
+    def hedge_fault_flags(self, key) -> tuple[bool, bool]:
+        """返回 (integrity_fault, adverse_fault)，仅对当前注册的对冲腿为真。"""
+        with self._lock:
+            if self._hedge_key != key:
+                return False, False
+            integrity = self._hedge_integrity_fault or (self._hedge_fault and not self._hedge_adverse_fault)
+            return integrity, self._hedge_adverse_fault
+
+    def unregister_hedge_snapshot(self, key) -> tuple[bool, bool]:
+        """单锁原子读取指定对冲腿故障标志并仅在 key 匹配时注销监控；key 不匹配时绝不触碰当前注册并按完整性故障 fail-closed 返回。"""
+        with self._lock:
+            if self._hedge_key is None:
+                return False, False
+            if self._hedge_key != key:
+                return True, False
+            integrity = self._hedge_integrity_fault or (self._hedge_fault and not self._hedge_adverse_fault)
+            adverse = self._hedge_adverse_fault
+            self._hedge_key = None
+            self._hedge_side = None
+            self._hedge_limit = self._hedge_quantity = None
+            self._hedge_valid = False
+            self._hedge_fault = False
+            self._hedge_integrity_fault = False
+            self._hedge_adverse_fault = False
+            return integrity, adverse
+
     def take_maker_urgent(self):
         with self._lock:
             urgent, self._urgent = self._urgent, False
@@ -591,6 +623,7 @@ class CandidateBus:
             if self._hedge_key is None or self._hedge_key not in keys:
                 return
             self._hedge_valid = False
+            self._hedge_integrity_fault = True
             self._hedge_fault = self._urgent = True
         self.hub.notify("maker_urgent")
 

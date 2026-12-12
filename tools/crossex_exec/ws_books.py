@@ -1011,6 +1011,7 @@ class _Feed:
             self.engine._publish(self, raw, state, view, batch_updates=batch_updates)
         elif state.view and self.engine.bus.hedge_timestamp_fault(state.inst.market.key, stamp / 1000):
             # 即使交易所序列重复，异常交易所时间也使在用的对冲盘口失效。
+            self.engine._hedge_ts_fault_gaps += 1
             if batch_updates is not None:
                 batch_updates.pop(state.inst.market.key, None)
             self.engine._gap(self, raw, state)
@@ -1129,6 +1130,7 @@ class WsBooks:
         self._topology_ver = 0
         self._eval_state = {}
         self._eval_gen = 0
+        self._hedge_ts_fault_gaps = 0
         self._lighter_market_ids = self._validate_lighter_market_ids(lighter_market_ids)
         self._stop = threading.Event()
         self._thread = None
@@ -1268,6 +1270,55 @@ class WsBooks:
             if view is None or view.shard_epoch != shard.epoch or view.slot_epoch != slot.epoch:
                 return None
             return float(now - view.received_at), float(now - view.exchange_at)
+
+    def hedge_stale_status(self, inst, now, max_age=1.0, expected_epoch=None):
+        """单锁原子读取对冲腿 WS 状态，区分无害单合约陈旧与连接/代次/时间戳故障。"""
+        try:
+            now_f = float(now)
+            max_age_f = float(max_age)
+        except (TypeError, ValueError, ArithmeticError):
+            return 'invalid_book_limits', None, None, None
+        if not (math.isfinite(now_f) and math.isfinite(max_age_f) and max_age_f > 0):
+            return 'invalid_book_limits', None, None, None
+        exp = None
+        if expected_epoch is not None:
+            exp = (tuple(expected_epoch[0]) if isinstance(expected_epoch[0], list) else expected_epoch[0],
+                   expected_epoch[1], expected_epoch[2])
+        with self._lock:
+            entry = self._index.get(inst.market.key)
+            if entry is None:
+                return 'unknown_market', None, None, None
+            shard, slot = entry
+            feed = shard.active
+            if not slot.enabled or (slot.inst is not inst and slot.inst != inst) or feed is None:
+                return 'inactive_book', None, None, None
+            current_epoch = (inst.market.key, shard.epoch, slot.epoch)
+            if exp is not None and exp != current_epoch:
+                return 'book_epoch', None, None, current_epoch
+            state = feed.states.get(inst.market.raw_symbol)
+            view = state.view if state and state.ack else None
+            if view is None or (view.shard_epoch, view.slot_epoch) != (shard.epoch, slot.epoch):
+                return 'book_epoch', None, None, current_epoch
+            try:
+                rx_f = float(view.received_at)
+                ex_f = float(view.exchange_at)
+                last_rx_f = float(feed.last_rx)
+            except (TypeError, ValueError, ArithmeticError):
+                return 'future_ts', None, None, current_epoch
+            if not (math.isfinite(rx_f) and math.isfinite(ex_f) and math.isfinite(last_rx_f)):
+                return 'future_ts', None, None, current_epoch
+            local_age = now_f - rx_f
+            exch_age = now_f - ex_f
+            if not (math.isfinite(local_age) and math.isfinite(exch_age)) or local_age < 0 or exch_age < 0:
+                return 'future_ts', local_age, exch_age, current_epoch
+            if local_age <= max_age_f and exch_age <= max_age_f:
+                return 'fresh', local_age, exch_age, current_epoch
+            mono_age = time.monotonic() - last_rx_f
+            if not math.isfinite(mono_age) or mono_age < 0 or mono_age > max_age_f:
+                return 'feed_quiet_or_local_stall', local_age, exch_age, current_epoch
+            if local_age <= max_age_f and exch_age > max_age_f:
+                return 'exchange_ts_lag', local_age, exch_age, current_epoch
+            return 'contract_quiet', local_age, exch_age, current_epoch
 
     def diagnose_book_stale(self, inst, now, max_age=1.0) -> str:
         """Classify the current view without building a book or changing feed state."""

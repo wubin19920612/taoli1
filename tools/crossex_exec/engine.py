@@ -115,11 +115,27 @@ def bus_floor_f1_mode() -> str:
     return mode
 
 
+_STALE_PREFETCH_LIVE_TRIGGER_FRAC = 0.50
+_STALE_PREFETCH_LIVE_COOLDOWN_FRAC = 0.45
+_STALE_PREFETCH_LIVE_COOLDOWN_CAP = 0.50
+_STALE_PREFETCH_LIVE_CONTINUOUS_CAP = 6.0
+_STALE_PREFETCH_LIVE_CUMULATIVE_CAP = 8.0
+_STALE_PREFETCH_LIVE_HEDGE_CACHE_FRAC = 0.50
+_STALE_PREFETCH_BRIDGEABLE_STATUSES = frozenset(('exchange_ts_lag', 'contract_quiet'))
+
+
 def stale_prefetch_mode() -> str:
     mode = os.environ.get('CROSSEX_OPTW2_STALE_PREFETCH_MODE', 'off')
-    if mode not in ('off', 'shadow'):
+    if mode not in ('off', 'shadow', 'live'):
         raise ValueError('invalid_stale_prefetch_mode')
     return mode
+
+
+def _safe_stale_prefetch_mode() -> str:
+    try:
+        return stale_prefetch_mode()
+    except ValueError:
+        return 'off'
 
 
 def _safe_f1_mode():
@@ -351,7 +367,14 @@ def _zero_usdc_anchors_synced(limits_obj, snapshot):
 
 
 _FundingReject = namedtuple('_FundingReject', 'warmer ws epochs versions config limits stop token ctx min_now until reason')
-_HedgeShadowPrefetch = namedtuple('_HedgeShadowPrefetch', 'pair instrument reservation quantity max_age')
+_HedgeShadowPrefetch = namedtuple(
+    '_HedgeShadowPrefetch',
+    'pair instrument reservation quantity max_age mode gen expected_epoch ws_session phase3_version values instruments',
+)
+_StalePrefetchRecord = namedtuple(
+    '_StalePrefetchRecord',
+    'gen pair_id maker_cid market_key ws_session phase3_version expected_epoch book fetched_mono adverse remaining_qty',
+)
 
 
 def _reject_matches(rec, warmer, ws, epochs, versions, config, stop, token, ctx, now):
@@ -797,6 +820,14 @@ class Engine:
         self._stale_prefetch_lock = threading.Lock()
         self._stale_prefetch_inflight = {}
         self._stale_prefetch_last_at = {}
+        self._stale_prefetch_gen_seq = 0
+        self._stale_fault_ver = 0
+        self._stale_prefetch_active_gen = {}
+        self._stale_banned_orders = set()
+        self._stale_prefetch_cache = {}
+        self._stale_adverse_cache = {}
+        self._stale_bridge_state = {}
+        self._stale_order_faults = {}
         self._maker_resting_at = None
         self._ws_bus_shadow = Counter()
         self._ws_f1_shadow = Counter()
@@ -5342,11 +5373,15 @@ class Engine:
             stages['maker_lifecycle'] = lifecycle
         prefetch_lock = getattr(self, '_stale_prefetch_lock', None)
         if prefetch_lock is not None:
+            ws_ts_gaps = getattr(getattr(self, 'ws_books', None), '_hedge_ts_fault_gaps', 0)
             with prefetch_lock:
                 counts = getattr(self, '_ws_stale_prefetch', None)
                 latency = getattr(self, '_ws_stale_prefetch_ms', None)
-                if counts or latency:
-                    stages['stale_prefetch'] = dict(counts=dict(counts or {}),
+                if counts or latency or ws_ts_gaps:
+                    out_counts = dict(counts or {})
+                    if ws_ts_gaps:
+                        out_counts['ws_ts_fault_gaps'] = int(ws_ts_gaps)
+                    stages['stale_prefetch'] = dict(counts=out_counts,
                                                     latency_ms=summary(latency or deque()))
         try:
             ws_markets = getattr(self, 'ws_markets', {})
@@ -6771,7 +6806,8 @@ class Engine:
             pair.update(maker_phase='RESTING', last_hedge_book_at=self.clock())
             _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_resting')
             self._maker_resting_at = (pair['id'], pair['last_hedge_book_at'])
-            self._register_resting(pair)
+            self._reset_stale_order_gen(pair)
+            self._register_resting(pair, initial=True)
         else:
             pair['maker_phase'] = 'RECOVERY'
             self.alert('unknown_order')
@@ -6798,7 +6834,7 @@ class Engine:
             raise ValueError('open_gate_changed')
         return tightened
 
-    def _maker_release(self, pair, order, instruments, books):
+    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None):
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
         reservation = pair['maker_reservation']
@@ -6813,9 +6849,37 @@ class Engine:
         has_f_grant = pair.get('optw3_funding_grant') is not None
         crypto_rel_ok = self._optw3_cex_crypto_eligible(instruments)
         allow_fav_release = (has_f_grant and crypto_rel_ok) if posting else True
-        latest = self._ws_pair_books(pair, instruments, limits,
-                                     hedge_leg=None if posting else reservation['hedge_leg'],
-                                     allow_favorable=allow_fav_release)
+        used_live_rest_hedge = False
+        if posting:
+            latest = self._ws_pair_books(pair, instruments, limits,
+                                         hedge_leg=None, allow_favorable=allow_fav_release)
+        else:
+            try:
+                latest = self._ws_pair_books(pair, instruments, limits,
+                                             hedge_leg=reservation['hedge_leg'],
+                                             allow_favorable=allow_fav_release)
+            except AdmissionError as ws_err:
+                h_leg = reservation['hedge_leg']
+                if (ws_err.reason != 'book_stale'
+                        or _safe_stale_prefetch_mode() != 'live'
+                        or books[h_leg] is None
+                        or live_rest_meta is None):
+                    raise
+                ok_ws, _, ws_r = self._validate_live_rest_meta(
+                    pair, instruments[h_leg], books[h_leg], live_rest_meta,
+                    self.clock(), limits.book_age_seconds, allow_ws_fresh=False)
+                if not ok_ws:
+                    if ws_r == 'fault_ver_changed':
+                        raise ValueError('maker_adverse_book') from None
+                    if ws_r in ('book_epoch', 'ws_session_or_phase3_mismatch', 'integrity_fault', 'provenance_mismatch'):
+                        raise AdmissionError('book_epoch') from None
+                    raise
+                funding = self._release_funding(pair, instruments, limits,
+                                                allow_grant=True, allow_favorable=allow_fav_release)
+                pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
+                                                        allow_grant=True, allow_favorable=allow_fav_release)
+                latest = None
+                used_live_rest_hedge = True
         if latest is not None:
             if posting:
                 books = latest
@@ -6825,7 +6889,7 @@ class Engine:
                 merged_books = list(books)
                 merged_books[h_leg] = latest[h_leg]
                 books = merged_books
-        else:
+        elif not used_live_rest_hedge:
             pair['funding'] = self._release_funding(pair, instruments, limits,
                                                     allow_grant=not posting, allow_favorable=allow_fav_release)
         now = self.clock()
@@ -6908,10 +6972,32 @@ class Engine:
                     store.pair(pair)
         if not posting:
             # _release_funding 之后复核对冲与紧急减仓盘口年龄仍在红线内。
-            final_book_now = self.clock()
             h_leg = reservation['hedge_leg']
             h_qty = dec(order['quantity']) * instruments[h_leg].multiplier
             h_res = dict(reservation, hedge_limit_price=str(dec(order['price']) / instruments[h_leg].multiplier))
+            if used_live_rest_hedge:
+                # 先完成所有可能触及 DB/runtime 的完整性核验，再采样 final_book_now 做最终纯内存时间戳与版本复核。
+                ok_final_ws, final_epoch, final_ws_reason = self._validate_live_rest_meta(
+                    pair, instruments[h_leg], books[h_leg], live_rest_meta,
+                    self.clock(), limits.book_age_seconds, allow_ws_fresh=True)
+                if not ok_final_ws:
+                    if final_ws_reason == 'fault_ver_changed':
+                        raise ValueError('maker_adverse_book')
+                    raise AdmissionError(
+                        'book_epoch'
+                        if final_ws_reason in (
+                            'book_epoch', 'ws_session_or_phase3_mismatch', 'integrity_fault', 'provenance_mismatch')
+                        else 'book_stale'
+                    )
+                if final_ws_reason == 'fresh':
+                    exp_final = [final_epoch] if final_epoch is not None else None
+                    ws_final_books, _ = self._ws_snapshot([instruments[h_leg]], limits, exp_final)
+                    books = list(books)
+                    books[h_leg] = ws_final_books[0]
+            final_book_now = self.clock()
+            if used_live_rest_hedge and final_ws_reason != 'fresh':
+                if not self._recheck_live_rest_meta_memory(pair, live_rest_meta, limits.book_age_seconds):
+                    raise ValueError('maker_adverse_book')
             nu_final_kw = {}
             if h_leg == 1 and instruments[h_leg].spec.quote != 'USDT' and 'hedge_exec_max_usd' in reservation:
                 _, _, nu_final_all, _ = maker._maker_fx_factors(instruments, fx_band, final_book_now, values)
@@ -6977,6 +7063,8 @@ class Engine:
 
     def _cancel_maker(self, pair, row, reason):
         first_cancel = pair.get('cancel_count', 0) == 0
+        if reason == 'maker_adverse_book':
+            self._record_stale_order_fault(pair, False, True)
         pair.update(maker_phase='CANCEL_PENDING', cancel_reason=reason,
                     cancel_started_at=pair.get('cancel_started_at', self.clock()), cancel_count=pair.get('cancel_count',0)+1)
         self.store.pair(pair)
@@ -6988,7 +7076,418 @@ class Engine:
         except Exception:
             self.store.event('CANCEL_UNKNOWN', cid=row['cid'])
 
-    def _register_resting(self, pair):
+    @staticmethod
+    def _stale_order_key(pair):
+        return pair['id'], str(pair.get('maker_cid') or '')
+
+    def _effective_book_age_seconds(self, pair) -> float:
+        return float(self.opening_limits.restricted(pair['config_at_open']['values']).book_age_seconds)
+
+    def _ensure_stale_order_gen_locked(self, order_key, *, create=True):
+        active = getattr(self, '_stale_prefetch_active_gen', None)
+        if active is None:
+            return None
+        banned = getattr(self, '_stale_banned_orders', None)
+        if banned is not None and order_key in banned:
+            return None
+        gen = active.get(order_key)
+        if gen is not None or not create:
+            return gen
+        # 绝不淘汰活跃订单的风控状态；容量满时持久标记该订单禁止 REST 续命直至生命周期结束（fail-closed）。
+        if len(active) >= 64:
+            if banned is not None:
+                banned.add(order_key)
+            return None
+        self._stale_prefetch_gen_seq = getattr(self, '_stale_prefetch_gen_seq', 0) + 1
+        gen = self._stale_prefetch_gen_seq
+        active[order_key] = gen
+        return gen
+
+    def _reset_stale_order_gen(self, pair):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return None
+        order_key = self._stale_order_key(pair)
+        with lock:
+            active = getattr(self, '_stale_prefetch_active_gen', None)
+            if active is None:
+                return None
+            banned = getattr(self, '_stale_banned_orders', None)
+            if banned is not None:
+                banned.discard(order_key)
+            old_gen = active.pop(order_key, None)
+            if old_gen is not None:
+                self._stale_prefetch_cache.pop(old_gen, None)
+                self._stale_adverse_cache.pop(old_gen, None)
+                self._stale_bridge_state.pop(old_gen, None)
+                self._stale_order_faults.pop(old_gen, None)
+            if len(active) >= 64:
+                if banned is not None:
+                    banned.add(order_key)
+                return None
+            self._stale_prefetch_gen_seq = getattr(self, '_stale_prefetch_gen_seq', 0) + 1
+            gen = self._stale_prefetch_gen_seq
+            active[order_key] = gen
+            return gen
+
+    def _ensure_stale_order_gen(self, pair, *, create=True):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return None
+        order_key = self._stale_order_key(pair)
+        with lock:
+            return self._ensure_stale_order_gen_locked(order_key, create=create)
+
+    def _record_stale_order_fault(self, pair, integrity_fault, adverse_fault, *, mono_now=None, expected_gen=None):
+        if not (integrity_fault or adverse_fault):
+            return
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return
+        order_key = self._stale_order_key(pair)
+        stamp = time.monotonic() if mono_now is None else mono_now
+        with lock:
+            gen = self._ensure_stale_order_gen_locked(order_key, create=True)
+            if gen is None:
+                banned = getattr(self, '_stale_banned_orders', None)
+                if banned is not None:
+                    banned.add(order_key)
+                self._stale_fault_ver = getattr(self, '_stale_fault_ver', 0) + 1
+                return
+            if expected_gen is not None and gen != expected_gen:
+                return
+            slot = self._stale_order_faults.setdefault(gen, [False, False, None])
+            slot[0] = slot[0] or bool(integrity_fault)
+            slot[1] = slot[1] or bool(adverse_fault)
+            slot[2] = stamp
+            self._stale_fault_ver = getattr(self, '_stale_fault_ver', 0) + 1
+            rec = self._stale_prefetch_cache.get(gen)
+            if rec is not None and not rec.adverse:
+                del self._stale_prefetch_cache[gen]
+
+    def _clear_stale_order_state(self, pair_id, maker_cid=None):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return
+        with lock:
+            banned = getattr(self, '_stale_banned_orders', None)
+            if banned:
+                for bk in [k for k in banned if k[0] == pair_id and (maker_cid is None or k[1] == str(maker_cid))]:
+                    banned.discard(bk)
+            active = getattr(self, '_stale_prefetch_active_gen', None)
+            if not active:
+                return
+            to_remove = [
+                k for k in active
+                if k[0] == pair_id and (maker_cid is None or k[1] == str(maker_cid))
+            ]
+            for k in to_remove:
+                gen = active.pop(k, None)
+                if gen is not None:
+                    self._stale_prefetch_cache.pop(gen, None)
+                    self._stale_adverse_cache.pop(gen, None)
+                    self._stale_bridge_state.pop(gen, None)
+                    self._stale_order_faults.pop(gen, None)
+
+    def _bus_hedge_fault_flags(self, hedge_key):
+        bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
+        if bus is None:
+            return False, False
+        if hasattr(bus, 'hedge_fault_flags'):
+            return bus.hedge_fault_flags(hedge_key)
+        fault = bool(bus.hedge_fault(hedge_key))
+        return fault, False
+
+    def _snapshot_hedge_faults(self, pair):
+        if not self.ws_books:
+            return
+        try:
+            leg = pair['maker_reservation']['hedge_leg']
+            hedge_key = Instrument.load(pair['instruments'][leg]).market.key
+            integrity_fault, adverse_fault = self._bus_hedge_fault_flags(hedge_key)
+            self._record_stale_order_fault(pair, integrity_fault, adverse_fault)
+        except Exception:
+            self._record_stale_order_fault(pair, True, False)
+
+    def _snapshot_and_unregister_hedge(self, pair):
+        if not self.ws_books:
+            return
+        try:
+            leg = pair['maker_reservation']['hedge_leg']
+            hedge_key = Instrument.load(pair['instruments'][leg]).market.key
+            bus = self.ws_books.bus
+            if hasattr(bus, 'unregister_hedge_snapshot'):
+                integrity_fault, adverse_fault = bus.unregister_hedge_snapshot(hedge_key)
+            else:
+                integrity_fault, adverse_fault = self._bus_hedge_fault_flags(hedge_key)
+                bus.register_hedge(None)
+            self._record_stale_order_fault(pair, integrity_fault, adverse_fault)
+        except Exception:
+            # 异常按完整性故障 fail-closed 处理，且不无条件清空 bus（防止误清已切换的新订单监控）。
+            self._record_stale_order_fault(pair, True, False)
+
+    @staticmethod
+    def _expected_hedge_epoch(pair, hedge_key):
+        epochs = {e[0]: tuple(e) for e in pair.get('ws_epochs', ())}
+        ep_ws = epochs.get(hedge_key)
+        raw_h = pair.get('hedge_ws_epoch')
+        ep_h = tuple(raw_h) if raw_h is not None else None
+        if ep_ws is not None and ep_h is not None and ep_ws != ep_h:
+            return ('__epoch_mismatch__', -1, -1)
+        return ep_h if ep_h is not None else ep_ws
+
+    def _live_hedge_ws_status(self, pair, hedge_inst, now, max_age):
+        if self.ws_books is None or not hasattr(self.ws_books, 'hedge_stale_status'):
+            return 'inactive_book', None, None, None
+        if 'hedge_ws_epoch' in pair and self.ws_session != pair.get('hedge_ws_session'):
+            return 'ws_session_or_phase3_mismatch', None, None, None
+        if pair.get('ws_epochs') and (
+                self.ws_session != pair.get('ws_session')
+                or self.phase3_version != pair.get('phase3_version')
+                or phase3_runtime(self.store, self.phase3_env)['version'] != pair.get('phase3_version')):
+            return 'ws_session_or_phase3_mismatch', None, None, None
+        expected = self._expected_hedge_epoch(pair, hedge_inst.market.key)
+        # 在潜在阻塞的 phase3_runtime 之后统一采样当前时间，避免计时基准落后。
+        sample_now = self.clock() if now is None else now
+        return self.ws_books.hedge_stale_status(hedge_inst, sample_now, float(max_age), expected_epoch=expected)
+
+    def _reset_live_bridge_continuous(self, pair):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return
+        mono_now = time.monotonic()
+        order_key = self._stale_order_key(pair)
+        with lock:
+            gen = self._stale_prefetch_active_gen.get(order_key)
+            if gen is not None and gen in self._stale_bridge_state:
+                st = self._stale_bridge_state[gen]
+                if st[0] is not None and st[2] is not None:
+                    st[1] += max(0.0, mono_now - st[2])
+                st[0] = None
+                st[2] = None
+
+    def _try_live_rest_bridge(self, pair, hedge_inst, now, max_age, *, fault=False):
+        """统一 RESTING 续命门禁：每次原子重读 WS 状态，严守零故障、代次/epoch 匹配、无截断连续/累计上限与纯叶锁隔离。"""
+        if _safe_stale_prefetch_mode() != 'live':
+            return None, None
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        counts = getattr(self, '_ws_stale_prefetch', None)
+        if lock is None or counts is None:
+            return None, None
+        key = hedge_inst.market.key
+        bus_integrity, bus_adverse = self._bus_hedge_fault_flags(key)
+        if fault or bus_integrity or bus_adverse:
+            self._record_stale_order_fault(pair, bus_integrity or (fault and not bus_adverse), bus_adverse)
+            with lock:
+                counts['live_rejected_fault'] += 1
+            return None, 'fault'
+        reason, local_age, exch_age, current_epoch = self._live_hedge_ws_status(pair, hedge_inst, None, max_age)
+        check_now = self.clock()
+        if reason not in _STALE_PREFETCH_BRIDGEABLE_STATUSES:
+            with lock:
+                if reason in ('book_epoch', 'ws_session_or_phase3_mismatch'):
+                    counts['live_rejected_epoch'] += 1
+                elif reason == 'feed_quiet_or_local_stall':
+                    counts['live_rejected_feed_stall'] += 1
+            return None, reason
+        max_age_f = float(max_age)
+        ws_overshoot = max(0.0, max(local_age, exch_age) - max_age_f)
+        mono_now = time.monotonic()
+        order_key = self._stale_order_key(pair)
+        candidate_book = None
+        candidate_rec = None
+        candidate_gen = None
+        candidate_ver = None
+        with lock:
+            gen = self._stale_prefetch_active_gen.get(order_key)
+            if gen is None:
+                return None, None
+            faults = self._stale_order_faults.get(gen)
+            if faults is not None and (faults[0] or faults[1]):
+                counts['live_rejected_fault'] += 1
+                return None, 'fault'
+            adv_rec = self._stale_adverse_cache.get(gen)
+            if (adv_rec is not None
+                    and adv_rec.gen == gen
+                    and adv_rec.market_key == key
+                    and adv_rec.ws_session == self.ws_session
+                    and adv_rec.phase3_version == self.phase3_version
+                    and adv_rec.expected_epoch == current_epoch):
+                if 0 <= mono_now - adv_rec.fetched_mono <= max_age_f:
+                    return adv_rec.book, 'rest_adverse'
+                del self._stale_adverse_cache[gen]
+            st = self._stale_bridge_state.setdefault(gen, [None, 0.0, None])
+            if st[0] is None:
+                actual_start = mono_now - ws_overshoot
+                st[0] = actual_start
+                st[1] += max(0.0, mono_now - actual_start)
+                st[2] = mono_now
+            else:
+                st[1] += max(0.0, mono_now - st[2])
+                st[2] = mono_now
+            if (mono_now - st[0] > _STALE_PREFETCH_LIVE_CONTINUOUS_CAP
+                    or st[1] > _STALE_PREFETCH_LIVE_CUMULATIVE_CAP):
+                counts['live_bridge_capped'] += 1
+                return None, 'live_bridge_capped'
+            rec = self._stale_prefetch_cache.get(gen)
+            if (rec is None
+                    or rec.adverse
+                    or rec.gen != gen
+                    or rec.pair_id != pair['id']
+                    or rec.maker_cid != order_key[1]
+                    or rec.market_key != key
+                    or rec.ws_session != self.ws_session
+                    or rec.phase3_version != self.phase3_version
+                    or rec.expected_epoch != current_epoch):
+                return None, None
+            if mono_now < rec.fetched_mono or mono_now - rec.fetched_mono > max_age_f:
+                return None, None
+            candidate_book = rec.book
+            candidate_rec = rec
+            candidate_gen = gen
+            candidate_ver = getattr(self, '_stale_fault_ver', 0)
+        # 叶锁外校验盘口时间戳（纯内存，不扩锁范围），回锁复核 gen/记录引用/fault_ver 防并发 adverse 穿透。
+        try:
+            bdict = maker.book_dict(candidate_book)
+            if not all(0 <= dec(check_now) - t <= dec(max_age)
+                       for t in (dec(bdict['received_at']), maker.book_time(bdict))):
+                return None, None
+        except Exception:
+            return None, None
+        with lock:
+            if (self._stale_prefetch_active_gen.get(order_key) != candidate_gen
+                    or getattr(self, '_stale_fault_ver', 0) != candidate_ver
+                    or self._stale_prefetch_cache.get(candidate_gen) is not candidate_rec
+                    or candidate_gen in self._stale_adverse_cache):
+                return None, None
+            counts['live_resting_rescued'] += 1
+        return candidate_book, 'live_rest'
+
+    def _check_live_hedge_ws_integrity(self, pair, hedge_inst, now, max_age, *, allow_ws_fresh=False):
+        """HEDGE_PENDING 专用完整性门禁：拦截完整性故障/代次变更/连接静默；不因历史纯价格击穿否决已成交敞口用新 REST 对冲。"""
+        if _safe_stale_prefetch_mode() != 'live':
+            return False, None, 'mode_off'
+        if not self._runtime_current():
+            return False, None, 'open_gate_changed'
+        key = hedge_inst.market.key
+        bus_integrity, bus_adverse = self._bus_hedge_fault_flags(key)
+        if bus_integrity or bus_adverse:
+            self._record_stale_order_fault(pair, bus_integrity, bus_adverse)
+        if bus_integrity:
+            return False, None, 'integrity_fault'
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is not None:
+            order_key = self._stale_order_key(pair)
+            with lock:
+                gen = self._stale_prefetch_active_gen.get(order_key)
+                if gen is not None:
+                    faults = self._stale_order_faults.get(gen)
+                    if faults is not None and faults[0]:
+                        return False, None, 'integrity_fault'
+        reason, _, _, current_epoch = self._live_hedge_ws_status(pair, hedge_inst, now, max_age)
+        allowed = _STALE_PREFETCH_BRIDGEABLE_STATUSES | ({'fresh'} if allow_ws_fresh else set())
+        if reason not in allowed:
+            return False, current_epoch, reason
+        return True, current_epoch, reason
+
+    def _validate_live_rest_meta(self, pair, hedge_inst, book, meta, now, max_age, *, allow_ws_fresh=False):
+        """核验 HEDGE_PENDING 放行盘口确系已验证的同代次 REST 桥接来源，且期间无 epoch/完整性/adverse/模式变化。"""
+        if (not isinstance(meta, dict)
+                or book is None
+                or meta.get('book') is not book
+                or meta.get('gen') is None
+                or meta.get('epoch') is None
+                or meta.get('fault_ver') is None
+                or meta.get('fetched_mono') is None):
+            return False, None, 'provenance_mismatch'
+        if self.phase3_mode < 2 or hedge_inst.market.key not in getattr(self, 'ws_markets', {}):
+            return False, None, 'provenance_mismatch'
+        ok_ws, cur_epoch, ws_reason = self._check_live_hedge_ws_integrity(
+            pair, hedge_inst, now, max_age, allow_ws_fresh=allow_ws_fresh)
+        if not ok_ws:
+            return False, cur_epoch, ws_reason
+        if cur_epoch != meta['epoch']:
+            return False, cur_epoch, 'book_epoch'
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return False, cur_epoch, 'provenance_mismatch'
+        order_key = self._stale_order_key(pair)
+        with lock:
+            active_gen = self._stale_prefetch_active_gen.get(order_key)
+            cur_fault_ver = getattr(self, '_stale_fault_ver', 0)
+            faults = self._stale_order_faults.get(active_gen) if active_gen is not None else None
+        if active_gen != meta['gen'] or (faults is not None and faults[0]):
+            return False, cur_epoch, 'integrity_fault' if (faults is not None and faults[0]) else 'provenance_mismatch'
+        if cur_fault_ver != meta['fault_ver']:
+            return False, cur_epoch, 'fault_ver_changed'
+        mono_now = time.monotonic()
+        fetched_mono = meta['fetched_mono']
+        if mono_now < fetched_mono or mono_now - fetched_mono > float(max_age):
+            return False, cur_epoch, 'book_stale'
+        return True, cur_epoch, ws_reason
+
+    def _recheck_live_rest_meta_memory(self, pair, meta, max_age) -> bool:
+        """纯内存终检：不触 DB/WS，确保采时后 fetched_mono、gen 与 fault_ver 仍未漂移。"""
+        if not isinstance(meta, dict) or meta.get('gen') is None or meta.get('fault_ver') is None:
+            return False
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return False
+        order_key = self._stale_order_key(pair)
+        with lock:
+            active_gen = self._stale_prefetch_active_gen.get(order_key)
+            cur_fault_ver = getattr(self, '_stale_fault_ver', 0)
+            faults = self._stale_order_faults.get(active_gen) if active_gen is not None else None
+        if active_gen != meta['gen'] or cur_fault_ver != meta['fault_ver'] or (faults is not None and faults[0]):
+            return False
+        fetched_mono = meta.get('fetched_mono')
+        if fetched_mono is None:
+            return False
+        mono_now = time.monotonic()
+        return fetched_mono <= mono_now and mono_now - fetched_mono <= float(max_age)
+
+    def _get_live_hedge_cached_book(self, pair, hedge_inst, now, max_age, expected_epoch):
+        """HEDGE_PENDING 仅复用同代次、零历史故障、非 adverse 且剩余有效期 >= 50% 的新鲜 REST 缓存，并返回 provenance。"""
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        if lock is None:
+            return None
+        max_cache_age = float(max_age) * _STALE_PREFETCH_LIVE_HEDGE_CACHE_FRAC
+        mono_now = time.monotonic()
+        order_key = self._stale_order_key(pair)
+        key = hedge_inst.market.key
+        with lock:
+            gen = self._stale_prefetch_active_gen.get(order_key)
+            if gen is None:
+                return None
+            faults = self._stale_order_faults.get(gen)
+            if faults is not None and (faults[0] or faults[1]):
+                return None
+            rec = self._stale_prefetch_cache.get(gen)
+            if (rec is None
+                    or rec.adverse
+                    or rec.gen != gen
+                    or rec.pair_id != pair['id']
+                    or rec.maker_cid != order_key[1]
+                    or rec.market_key != key
+                    or rec.ws_session != self.ws_session
+                    or rec.phase3_version != self.phase3_version
+                    or rec.expected_epoch != expected_epoch):
+                return None
+            if mono_now < rec.fetched_mono or mono_now - rec.fetched_mono > max_cache_age:
+                return None
+            book = rec.book
+            fetched_mono = rec.fetched_mono
+            fault_ver = getattr(self, '_stale_fault_ver', 0)
+        try:
+            bdict = maker.book_dict(book)
+            if not all(0 <= dec(now) - t <= dec(str(max_cache_age))
+                       for t in (dec(bdict['received_at']), maker.book_time(bdict))):
+                return None
+        except Exception:
+            return None
+        return dict(book=book, gen=gen, epoch=expected_epoch, fetched_mono=fetched_mono, fault_ver=fault_ver)
+
+    def _register_resting(self, pair, *, initial=True):
         if self.ws_books is not None and self.phase3_mode >= 2:
             leg = pair['maker_reservation']['hedge_leg']
             key = Instrument.load(pair['instruments'][leg]).market.key
@@ -7001,25 +7500,43 @@ class Engine:
                                                      limit_price=reservation['hedge_limit_price'], remaining_qty=remaining)
                     try:
                         expected = next((e for e in pair.get('ws_epochs', ()) if e[0] == key), None)
-                        books, token = self._ws_snapshot([Instrument.load(pair['instruments'][leg])], limits,
-                                                         [expected] if expected else None)
+                        reg_insts = [Instrument.load(raw) for raw in pair['instruments']]
+                        def _reg_fx_kw(at_now):
+                            if (leg == 1 and reg_insts[leg].spec.quote != 'USDT'
+                                    and 'hedge_exec_max_usd' in reservation):
+                                fx_reg = self._trading_fx_band(reg_insts, at_now)
+                                _, _, nu_reg_all, _ = maker._maker_fx_factors(
+                                    reg_insts, fx_reg, at_now, pair['config_at_open']['values'])
+                                return _supported_options(
+                                    maker.require_reserved_book, notional_upper_h=nu_reg_all[leg])
+                            return {}
+                        try:
+                            books, token = self._ws_snapshot([reg_insts[leg]], limits,
+                                                             [expected] if expected else None)
+                        except AdmissionError as ws_err:
+                            if (initial
+                                    or ws_err.reason != 'book_stale'
+                                    or _safe_stale_prefetch_mode() != 'live'):
+                                raise
+                            reg_now = self.clock()
+                            rest_book, bridge_tag = self._try_live_rest_bridge(
+                                pair, reg_insts[leg], reg_now, limits.book_age_seconds,
+                                fault=self.ws_books.bus.hedge_fault(key))
+                            if rest_book is None or bridge_tag != 'live_rest':
+                                raise
+                            maker.require_reserved_book(pair['maker_reservation'], rest_book,
+                                                        remaining, reg_now,
+                                                        limits.book_age_seconds, **_reg_fx_kw(reg_now))
+                            return
                         if 'hedge_ws_epoch' in pair and (tuple(pair['hedge_ws_epoch']) != token.epochs[0]
                                 or pair.get('hedge_ws_session') != self.ws_session):
                             raise AdmissionError('book_epoch')
                         pair.update(hedge_ws_epoch=token.epochs[0], hedge_ws_session=self.ws_session)
+                        self._reset_live_bridge_continuous(pair)
                         reg_now = self.clock()
-                        reg_insts = [Instrument.load(raw) for raw in pair['instruments']]
-                        nu_reg_kw = {}
-                        if (leg == 1 and reg_insts[leg].spec.quote != 'USDT'
-                                and 'hedge_exec_max_usd' in reservation):
-                            fx_reg = self._trading_fx_band(reg_insts, reg_now)
-                            _, _, nu_reg_all, _ = maker._maker_fx_factors(
-                                reg_insts, fx_reg, reg_now, pair['config_at_open']['values'])
-                            nu_reg_kw = _supported_options(
-                                maker.require_reserved_book, notional_upper_h=nu_reg_all[leg])
                         maker.require_reserved_book(pair['maker_reservation'], books[0],
                                                     remaining, reg_now,
-                                                    limits.book_age_seconds, **nu_reg_kw)
+                                                    limits.book_age_seconds, **_reg_fx_kw(reg_now))
                     except ValueError:
                         self.ws_books.bus.invalidate((key,))
 
@@ -7048,8 +7565,13 @@ class Engine:
                     work = self._step_maker(pair, urgent=True) if urgent else self._step_maker(pair)
                 if isinstance(work, _HedgeShadowPrefetch):
                     shadow_prefetch, work = work, None
-                if previous['maker_phase'] == 'RESTING' and pair['maker_phase'] != 'RESTING' and self.ws_books:
-                    self.ws_books.bus.register_hedge(None)
+                monitor_phases = ('RESTING', 'CANCEL_PENDING') if _safe_stale_prefetch_mode() == 'live' else ('RESTING',)
+                if previous['maker_phase'] in monitor_phases and pair['maker_phase'] not in monitor_phases and self.ws_books:
+                    self._snapshot_and_unregister_hedge(pair)
+                elif previous['maker_phase'] == 'RESTING' and pair['maker_phase'] == 'CANCEL_PENDING' and self.ws_books:
+                    self._snapshot_hedge_faults(pair)
+                if pair['maker_phase'] not in ('RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'):
+                    self._clear_stale_order_state(pair['id'])
                 if pair != previous:
                     self.store.pair(pair)
                     progressed = (
@@ -7166,7 +7688,9 @@ class Engine:
         if notify_next:
             self._notify_maker_step()
 
-    def _maybe_submit_hedge_shadow_prefetch(self, pair, hedge_inst, reservation, remaining_qty, max_age):
+    def _maybe_submit_hedge_shadow_prefetch(self, pair, hedge_inst, reservation, remaining_qty, max_age,
+                                            mode='shadow', gen=None, expected_epoch=None,
+                                            ws_session=None, phase3_version=None, values=None, instruments=None):
         lock = getattr(self, '_stale_prefetch_lock', None)
         inflight = getattr(self, '_stale_prefetch_inflight', None)
         last_at = getattr(self, '_stale_prefetch_last_at', None)
@@ -7176,25 +7700,46 @@ class Engine:
             return
 
         pair_id = pair['id']
+        maker_cid = str(pair.get('maker_cid') or '')
         timeout = 0.5
+        is_live = mode == 'live'
+        cooldown = (min(float(max_age) * _STALE_PREFETCH_LIVE_COOLDOWN_FRAC, _STALE_PREFETCH_LIVE_COOLDOWN_CAP)
+                    if is_live else 1.0)
+        # 先在锁外检查已完结 future，确保叶锁内零外部对象调用。
+        with lock:
+            if getattr(self, 'shutdown_requested', False) or getattr(self, '_closed', False):
+                return
+            pending_snapshot = tuple(inflight.items())
+        done_ids = [
+            (pid, pending) for pid, (_, pending) in pending_snapshot
+            if pending is not _PREFETCH_SUBMITTING and pending is not None and pending.done()
+        ]
         # 锁内仅校验与占位（模块级共享标记防并发重叠误调 .done()），绝不在持锁时调用 pool.submit，消除 AB-BA 死锁。
         with lock:
             if getattr(self, 'shutdown_requested', False) or getattr(self, '_closed', False):
                 return
-            for pending_id, (_, pending) in tuple(inflight.items()):
-                if pending is not _PREFETCH_SUBMITTING and pending is not None and pending.done():
-                    del inflight[pending_id]
-            if inflight:
+            for pid, pending in done_ids:
+                cur = inflight.get(pid)
+                if cur is not None and cur[1] is pending:
+                    del inflight[pid]
+            if is_live:
+                if pair_id in inflight:
+                    counts['skipped_inflight'] += 1
+                    return
+                if len(inflight) >= 2:
+                    counts['skipped_capacity'] += 1
+                    return
+            elif inflight:
                 counts['skipped_inflight'] += 1
                 return
             now = time.monotonic()
             last = last_at.get(pair_id)
-            if last is not None and now - last < 1.0:
+            if last is not None and now - last < cooldown:
                 counts['skipped_cooldown'] += 1
                 return
             if last is None and len(last_at) >= 32:
                 oldest = next(iter(last_at))
-                if now - last_at[oldest] < 1.0:
+                if now - last_at[oldest] < cooldown:
                     counts['skipped_capacity'] += 1
                     return
                 del last_at[oldest]
@@ -7203,8 +7748,14 @@ class Engine:
             inflight[pair_id] = (now + timeout, _PREFETCH_SUBMITTING)
 
         try:
-            future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
-                                 remaining_qty, max_age, timeout)
+            if is_live:
+                live_ctx = (mode, pair_id, maker_cid, gen, expected_epoch,
+                            ws_session, phase3_version, values, instruments)
+                future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
+                                     remaining_qty, max_age, timeout, live_ctx)
+            else:
+                future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
+                                     remaining_qty, max_age, timeout)
         except Exception:
             with lock:
                 current = inflight.get(pair_id)
@@ -7231,7 +7782,15 @@ class Engine:
         # A callback also runs when the pool cancels a queued future on shutdown.
         future.add_done_callback(clear_done)
 
-    def _run_hedge_shadow_prefetch(self, hedge_inst, reservation, remaining_qty, max_age, timeout):
+    def _run_hedge_shadow_prefetch(self, hedge_inst, reservation, remaining_qty, max_age, timeout,
+                                   live_ctx=None):
+        if live_ctx is not None:
+            (mode, pair_id, maker_cid, gen, expected_epoch,
+             ws_session, phase3_version, values, instruments) = live_ctx
+        else:
+            mode = 'shadow'
+            pair_id = gen = expected_epoch = ws_session = phase3_version = values = instruments = None
+            maker_cid = ''
         lock = getattr(self, '_stale_prefetch_lock', None)
         counts = getattr(self, '_ws_stale_prefetch', None)
         latency = getattr(self, '_ws_stale_prefetch_ms', None)
@@ -7240,12 +7799,28 @@ class Engine:
         started = time.monotonic()
         elapsed_ms = None
         outcome = 'rest_error'
+        rest_book = None
+        fetched_mono = None
+        should_wake = False
         try:
             rest_book = self.fetch_opening_books([hedge_inst], timeout_seconds=timeout)[0]
-            elapsed_ms = (time.monotonic() - started) * 1000
+            fetched_mono = time.monotonic()
+            elapsed_ms = (fetched_mono - started) * 1000
+            if rest_book is None:
+                raise ValueError('rest_book_none')
+            nu_kw = {}
+            if mode == 'live' and hedge_inst.spec.quote != 'USDT' and 'hedge_exec_max_usd' in reservation:
+                if reservation.get('hedge_leg') != 1 or instruments is None or values is None:
+                    raise ValueError('fx_unavailable')
+                check_now = self.clock()
+                fx_band = self._trading_fx_band(instruments, check_now)
+                _, _, nu_all, _ = maker._maker_fx_factors(instruments, fx_band, check_now, values)
+                nu_kw = _supported_options(maker.check_resting_hedge_book, notional_upper_h=nu_all[1])
+                if 'notional_upper_h' not in nu_kw:
+                    raise ValueError('fx_unavailable')
             with risk_decimal_context(rounding=ROUND_FLOOR):
                 ok, reason = maker.check_resting_hedge_book(reservation, rest_book, remaining_qty,
-                                                           self.clock(), max_age)
+                                                           self.clock(), max_age, **nu_kw)
             if ok:
                 outcome = 'rest_fresh_ok'
             elif reason == 'maker_hedge_book_stale':
@@ -7259,10 +7834,48 @@ class Engine:
                 counts[outcome] += 1
                 if elapsed_ms is not None:
                     latency.append(elapsed_ms)
+                if (mode == 'live'
+                        and gen is not None
+                        and pair_id is not None
+                        and rest_book is not None
+                        and fetched_mono is not None
+                        and outcome in ('rest_fresh_ok', 'rest_fresh_adverse')):
+                    active_gen = self._stale_prefetch_active_gen.get((pair_id, maker_cid))
+                    faults = self._stale_order_faults.get(gen)
+                    pre_fault = (faults is not None and (
+                        faults[0] or (faults[2] is not None and started < faults[2])
+                    ))
+                    if active_gen == gen and not pre_fault:
+                        if outcome == 'rest_fresh_adverse':
+                            # adverse 独立存储，绝不与正常 4 条缓存竞争淘汰。
+                            self._stale_adverse_cache[gen] = _StalePrefetchRecord(
+                                gen, pair_id, maker_cid, hedge_inst.market.key,
+                                ws_session, phase3_version, expected_epoch,
+                                rest_book, fetched_mono, True, remaining_qty,
+                            )
+                            self._stale_prefetch_cache.pop(gen, None)
+                            self._stale_fault_ver = getattr(self, '_stale_fault_ver', 0) + 1
+                            counts['live_adverse_wake'] += 1
+                            should_wake = True
+                        elif gen not in self._stale_adverse_cache:
+                            prev = self._stale_prefetch_cache.get(gen)
+                            if prev is None or fetched_mono >= prev.fetched_mono:
+                                if gen not in self._stale_prefetch_cache and len(self._stale_prefetch_cache) >= 4:
+                                    oldest_gen = next(iter(self._stale_prefetch_cache))
+                                    del self._stale_prefetch_cache[oldest_gen]
+                                self._stale_prefetch_cache[gen] = _StalePrefetchRecord(
+                                    gen, pair_id, maker_cid, hedge_inst.market.key,
+                                    ws_session, phase3_version, expected_epoch,
+                                    rest_book, fetched_mono, False, remaining_qty,
+                                )
+        if should_wake:
+            self._notify_maker_step()
 
     def _step_maker(self, pair, *, urgent=False, defer_shadow_prefetch=False):
         with risk_decimal_context(rounding=ROUND_FLOOR):
             result = self._step_maker_impl(pair, urgent=urgent)
+        if pair['maker_phase'] not in ('RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'):
+            self._clear_stale_order_state(pair['id'])
         if isinstance(result, _HedgeShadowPrefetch) and not defer_shadow_prefetch:
             self._maybe_submit_hedge_shadow_prefetch(*result)
             return None
@@ -7282,7 +7895,7 @@ class Engine:
         minimum = dec(pair['fill']['min_hedgeable_qty'])
         fetch_stale_hint = None
 
-        def fetch_book():
+        def fetch_book(*, allow_rest_bridge=False, bridge_fault=False):
             nonlocal fetch_stale_hint
             fetch_stale_hint = None
             key = instruments[hedge_leg].market.key
@@ -7299,15 +7912,23 @@ class Engine:
                         return None
                     limits = self.opening_limits.restricted(pair['config_at_open']['values'])
                     expected = epochs.get(key, pair.get('hedge_ws_epoch'))
-                    return self._ws_snapshot([instruments[hedge_leg]], limits, [expected] if expected else None)[0][0]
+                    ws_book = self._ws_snapshot([instruments[hedge_leg]], limits, [expected] if expected else None)[0][0]
+                    self._reset_live_bridge_continuous(pair)
+                    return ws_book
                 except AdmissionError as error:
                     try:
                         if error.reason in ('book_epoch', 'book_skew'):
                             fetch_stale_hint = error.reason
                         elif error.reason == 'book_stale':
-                            max_age = float(pair['config_at_open']['values'].get('max_book_age_seconds', 1))
+                            eff_max_age = self._effective_book_age_seconds(pair)
                             fetch_stale_hint = self.ws_books.diagnose_book_stale(
-                                instruments[hedge_leg], self.clock(), max_age)
+                                instruments[hedge_leg], self.clock(), eff_max_age)
+                            if allow_rest_bridge:
+                                bridged, _ = self._try_live_rest_bridge(
+                                    pair, instruments[hedge_leg], self.clock(), eff_max_age,
+                                    fault=bridge_fault)
+                                if bridged is not None:
+                                    return bridged
                     except Exception:
                         pass
                     return None
@@ -7366,9 +7987,11 @@ class Engine:
             row = self.executor.order(pair['maker_cid'])
             if phase == 'RESTING':
                 fault = self.ws_books and self.ws_books.bus.hedge_fault(instruments[hedge_leg].market.key)
+                if fault:
+                    self._snapshot_hedge_faults(pair)
                 if urgent or fault:
                     seen = dec(row['filled']) * instruments[maker_leg].multiplier
-                    fetched_book = fetch_book()
+                    fetched_book = fetch_book(allow_rest_bridge=(not fault), bridge_fault=bool(fault))
                     ok, reason = hedge_book(fetched_book, dec(reservation['quantity']) - seen)
                     if ok and fault:
                         _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'hedge_fault_recovered')
@@ -7415,9 +8038,24 @@ class Engine:
                 self.alert('unknown_order')
                 return
             seen = dec(row['filled']) * instruments[maker_leg].multiplier
-            if phase == 'RESTING' and seen != dec(pair.get('M_seen', 0)) and seen < dec(reservation['quantity']):
+            if phase == 'RESTING' and row['state'] != 'TERMINAL' and seen != dec(pair.get('M_seen', 0)) and seen < dec(reservation['quantity']):
                 pair['M_seen'] = str(seen)
-                self._register_resting(pair)
+                # 部分成交缩小剩余量：在重注册前先按新剩余量复核可能已过时的大数量 adverse 缓存，避免误升为完整性故障。
+                if _safe_stale_prefetch_mode() == 'live':
+                    cur_rem_pf = dec(reservation['quantity']) - seen
+                    lock_pf = getattr(self, '_stale_prefetch_lock', None)
+                    adv_pf = None
+                    if lock_pf is not None:
+                        with lock_pf:
+                            g_pf = self._stale_prefetch_active_gen.get(self._stale_order_key(pair))
+                            adv_pf = self._stale_adverse_cache.get(g_pf) if g_pf is not None else None
+                    if adv_pf is not None and cur_rem_pf < adv_pf.remaining_qty:
+                        ok_pf, _ = hedge_book(adv_pf.book, cur_rem_pf)
+                        if ok_pf:
+                            with lock_pf:
+                                if self._stale_adverse_cache.get(adv_pf.gen) is adv_pf:
+                                    del self._stale_adverse_cache[adv_pf.gen]
+                self._register_resting(pair, initial=False)
             pair['M_seen'] = str(seen)
             if row['state'] == 'TERMINAL':
                 if seen > 0:
@@ -7440,24 +8078,122 @@ class Engine:
             elif seen and now-pair.setdefault('oldest_unhedged_at', now) >= 1:
                 self._cancel_maker(pair,row,'dust_timeout')
             else:
-                if now-pair.get('last_hedge_book_at',-1) >= .60:
-                    pair['last_hedge_book_at'] = now
-                    fetched_book = fetch_book()
+                mode = _safe_stale_prefetch_mode()
+                hedge_inst = instruments[hedge_leg]
+                hedge_key = hedge_inst.market.key
+                pair_epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
+                is_ws_hedge = (hedge_key in pair_epochs or 'hedge_ws_epoch' in pair
+                               or (self.phase3_mode >= 2 and hedge_key in self.ws_markets))
+                eff_max_age = self._effective_book_age_seconds(pair)
+                check_now = self.clock()
+                live_ws_status = None
+                near_or_bridged = False
+                adverse_rec = None
+                if mode == 'live' and is_ws_hedge and self.ws_books is not None:
+                    live_ws_status = self._live_hedge_ws_status(pair, hedge_inst, check_now, eff_max_age)
+                    st_reason, st_local, st_exch, current_epoch = live_ws_status
+                    if st_reason != 'fresh' or max(st_local, st_exch) >= _STALE_PREFETCH_LIVE_TRIGGER_FRAC * eff_max_age:
+                        near_or_bridged = True
+                    lock = getattr(self, '_stale_prefetch_lock', None)
+                    if lock is not None:
+                        mono_chk = time.monotonic()
+                        with lock:
+                            g_chk = self._stale_prefetch_active_gen.get(self._stale_order_key(pair))
+                            if g_chk is not None:
+                                r_adv = self._stale_adverse_cache.get(g_chk)
+                                b_chk = self._stale_bridge_state.get(g_chk)
+                                if b_chk is not None and b_chk[0] is not None:
+                                    near_or_bridged = True
+                                if (r_adv is not None
+                                        and r_adv.gen == g_chk
+                                        and r_adv.market_key == hedge_key
+                                        and r_adv.ws_session == self.ws_session
+                                        and r_adv.phase3_version == self.phase3_version
+                                        and (current_epoch is None or r_adv.expected_epoch == current_epoch)):
+                                    if 0 <= mono_chk - r_adv.fetched_mono <= eff_max_age:
+                                        near_or_bridged = True
+                                        adverse_rec = r_adv
+                                    else:
+                                        del self._stale_adverse_cache[g_chk]
+                if adverse_rec is not None:
+                    cur_rem = dec(reservation['quantity']) - seen
+                    ok_adv, _ = hedge_book(adverse_rec.book, cur_rem)
+                    if not ok_adv or adverse_rec.remaining_qty <= cur_rem:
+                        self._cancel_maker(pair, row, 'maker_adverse_book')
+                        return
+                    # 部分成交缩小剩余量且原 adverse 盘口按最新剩余量与 FX 已安全：原子清除旧记录恢复续取。
+                    lock = getattr(self, '_stale_prefetch_lock', None)
+                    if lock is not None:
+                        with lock:
+                            if self._stale_adverse_cache.get(adverse_rec.gen) is adverse_rec:
+                                del self._stale_adverse_cache[adverse_rec.gen]
+                periodic_due = now - pair.get('last_hedge_book_at', -1) >= .60
+                if periodic_due or near_or_bridged:
+                    if periodic_due:
+                        pair['last_hedge_book_at'] = now
+                    cur_fault = bool(self.ws_books and self.ws_books.bus.hedge_fault(hedge_key))
+                    if cur_fault:
+                        self._snapshot_hedge_faults(pair)
+                    fetched_book = fetch_book(allow_rest_bridge=(mode == 'live' and is_ws_hedge and not cur_fault),
+                                              bridge_fault=cur_fault)
                     ok, reason = hedge_book(fetched_book, dec(reservation['quantity'])-seen)
+                    if ok and cur_fault:
+                        _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'hedge_fault_recovered')
+                        ok, reason = False, 'maker_adverse_book'
                     if not ok:
                         self._cancel_maker(pair,row,reason)
                         return
-                if not urgent and not fault:
+                cur_fault = bool(self.ws_books and self.ws_books.bus.hedge_fault(hedge_key))
+                if not cur_fault and is_ws_hedge:
                     try:
-                        if stale_prefetch_mode() == 'shadow' and hasattr(self.ws_books, 'book_age_snapshot'):
-                            hedge_inst = instruments[hedge_leg]
+                        if mode == 'shadow' and not urgent and hasattr(self.ws_books, 'book_age_snapshot'):
                             ages = self.ws_books.book_age_snapshot(hedge_inst, now)
-                            max_age = float(pair['config_at_open']['values'].get('max_book_age_seconds', 1))
-                            if ages is not None and 0.60 * max_age <= max(ages) < max_age:
-                                return _HedgeShadowPrefetch(pair, hedge_inst, reservation,
-                                                            dec(reservation['quantity']) - seen, max_age)
+                            shadow_max_age = float(pair['config_at_open']['values'].get('max_book_age_seconds', 1))
+                            if ages is not None and 0.60 * shadow_max_age <= max(ages) < shadow_max_age:
+                                return _HedgeShadowPrefetch(
+                                    pair, hedge_inst, reservation,
+                                    dec(reservation['quantity']) - seen, shadow_max_age,
+                                    'shadow', None, None, self.ws_session, self.phase3_version,
+                                    None, None,
+                                )
+                        elif mode == 'live' and self.ws_books is not None:
+                            sched_now = self.clock()
+                            st_reason, st_local, st_exch, current_epoch = self._live_hedge_ws_status(
+                                pair, hedge_inst, sched_now, eff_max_age)
+                            should_prefetch = False
+                            if st_reason == 'fresh':
+                                should_prefetch = max(st_local, st_exch) >= _STALE_PREFETCH_LIVE_TRIGGER_FRAC * eff_max_age
+                            elif st_reason in _STALE_PREFETCH_BRIDGEABLE_STATUSES:
+                                eff_age = None
+                                lock = getattr(self, '_stale_prefetch_lock', None)
+                                rec_cur = None
+                                if lock is not None:
+                                    with lock:
+                                        g_cur = self._stale_prefetch_active_gen.get(self._stale_order_key(pair))
+                                        rec_cur = self._stale_prefetch_cache.get(g_cur) if g_cur is not None else None
+                                if rec_cur is not None and not rec_cur.adverse and rec_cur.expected_epoch == current_epoch:
+                                    bdict_cur = maker.book_dict(rec_cur.book)
+                                    sched_f = float(sched_now)
+                                    recv_f = float(bdict_cur['received_at'])
+                                    exch_f = float(maker.book_time(bdict_cur))
+                                    mono_age_cur = time.monotonic() - rec_cur.fetched_mono
+                                    if all(math.isfinite(v) for v in (sched_f, recv_f, exch_f, mono_age_cur)):
+                                        eff_age = max(sched_f - recv_f, sched_f - exch_f, mono_age_cur)
+                                should_prefetch = eff_age is None or eff_age >= _STALE_PREFETCH_LIVE_TRIGGER_FRAC * eff_max_age
+                            if should_prefetch:
+                                gen = self._ensure_stale_order_gen(pair, create=True)
+                                if gen is not None:
+                                    return _HedgeShadowPrefetch(
+                                        pair, hedge_inst, reservation,
+                                        dec(reservation['quantity']) - seen, eff_max_age,
+                                        'live', gen, current_epoch, self.ws_session, self.phase3_version,
+                                        dict(pair['config_at_open']['values']), tuple(instruments),
+                                    )
                     except Exception:
-                        pass
+                        lock = getattr(self, '_stale_prefetch_lock', None)
+                        if lock is not None and mode == 'live':
+                            with lock:
+                                self._ws_stale_prefetch['live_schedule_error'] += 1
             return
         if phase == 'HEDGE_PENDING':
             if pair.get('pending_hedge_cid'):
@@ -7469,7 +8205,9 @@ class Engine:
             elif self._maker_stopped(pair) or quantity < minimum or pair['hedge_attempts'] >= 2:
                 pair['maker_phase'] = 'REDUCING'
             else:
+                live_rest_meta_box = [None]
                 def _load_release_books():
+                    live_rest_meta_box[0] = None
                     loaded = [None, None]
                     ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 else []
                     if self.phase3_mode >= 2:
@@ -7481,10 +8219,58 @@ class Engine:
                                 if book is not None:
                                     pair['last_books'][n] = book.to_dict()
                         if instruments[hedge_leg] in ws_legs:
+                            loaded[hedge_leg] = None
                             ws_hedge = fetch_book()
-                            loaded[hedge_leg] = ws_hedge
                             if ws_hedge is not None:
+                                loaded[hedge_leg] = ws_hedge
                                 pair['last_books'][hedge_leg] = ws_hedge.to_dict()
+                            elif _safe_stale_prefetch_mode() == 'live':
+                                max_age_h = self._effective_book_age_seconds(pair)
+                                ok_h, ep_h, _ = self._check_live_hedge_ws_integrity(
+                                    pair, instruments[hedge_leg], self.clock(), max_age_h)
+                                if ok_h:
+                                    cached_meta = self._get_live_hedge_cached_book(
+                                        pair, instruments[hedge_leg], self.clock(), max_age_h, ep_h)
+                                    if cached_meta is not None:
+                                        lock = getattr(self, '_stale_prefetch_lock', None)
+                                        if lock is not None:
+                                            with lock:
+                                                self._ws_stale_prefetch['live_hedge_cache_rescued'] += 1
+                                        loaded[hedge_leg] = cached_meta['book']
+                                        live_rest_meta_box[0] = cached_meta
+                                        pair['last_books'][hedge_leg] = cached_meta['book'].to_dict()
+                                    else:
+                                        lock = getattr(self, '_stale_prefetch_lock', None)
+                                        pre_fault_ver = None
+                                        active_gen_h = self._ensure_stale_order_gen(pair, create=True)
+                                        if active_gen_h is not None and lock is not None:
+                                            with lock:
+                                                pre_fault_ver = getattr(self, '_stale_fault_ver', 0)
+                                            fallback_h = self.fetch_opening_books([instruments[hedge_leg]], timeout_seconds=.6)
+                                            sync_mono = time.monotonic()
+                                            rest_h = fallback_h[0] if fallback_h else None
+                                            # 同步补取返回后立即重验 WS：若 WS 已恢复新鲜优先取 WS，否则复核完整性与故障版本阻断 TOCTOU。
+                                            ws_after = fetch_book()
+                                            if ws_after is not None:
+                                                loaded[hedge_leg] = ws_after
+                                                pair['last_books'][hedge_leg] = ws_after.to_dict()
+                                            elif rest_h is not None:
+                                                ok_after, ep_after, _ = self._check_live_hedge_ws_integrity(
+                                                    pair, instruments[hedge_leg], self.clock(), max_age_h)
+                                                with lock:
+                                                    fault_ver_ok = (
+                                                        self._stale_prefetch_active_gen.get(self._stale_order_key(pair)) == active_gen_h
+                                                        and getattr(self, '_stale_fault_ver', 0) == pre_fault_ver
+                                                    )
+                                                if ok_after and ep_h is not None and ep_after == ep_h and fault_ver_ok:
+                                                    with lock:
+                                                        self._ws_stale_prefetch['live_hedge_sync_rescued'] += 1
+                                                    loaded[hedge_leg] = rest_h
+                                                    live_rest_meta_box[0] = dict(
+                                                        book=rest_h, gen=active_gen_h, epoch=ep_after,
+                                                        fetched_mono=sync_mono, fault_ver=pre_fault_ver,
+                                                    )
+                                                    pair['last_books'][hedge_leg] = rest_h.to_dict()
                         if instruments[maker_leg] in ws_legs and self.ws_books is not None:
                             try:
                                 lim_m = self.opening_limits.restricted(pair['config_at_open']['values'])
@@ -7608,7 +8394,10 @@ class Engine:
                                 try:
                                     if release_books[hedge_leg] is None:
                                         raise ValueError('maker_hedge_book_stale')
-                                    used_books = self._maker_release(pair, order, instruments, release_books)
+                                    used_books = self._maker_release(
+                                        pair, order, instruments, release_books,
+                                        live_rest_meta=live_rest_meta_box[0],
+                                    )
                                     # The SENT commit and release checks can exhaust the
                                     # ten seconds or funding/FX/book deadlines certified by authorize_reserved_hedge.
                                     snap_rel = self.account_cache.read()
@@ -7637,10 +8426,40 @@ class Engine:
                                                 pair_funding=pair['funding'],
                                             ),
                                         )
-                                    # 最终纯内存复核：在全部 DB 读完成后取最终时钟，同时验证对冲/紧急盘口年龄、证明/FX、资费时效及本对避让窗口。
-                                    final_now = self.clock()
+                                    # 最终纯内存复核：若采纳了 REST 桥接盘口，先按实际来源强制复核完整性（模式/归属变更直接拒单），
+                                    # 所有可能触及 DB/runtime 的检查完成后再取最终时钟验证双时间戳与版本。
                                     lim_rel = self.opening_limits.restricted(pair['config_at_open']['values'])
                                     h_res_rel = dict(reservation, hedge_limit_price=str(h_px_rel))
+                                    final_hedge_book = used_books[hedge_leg]
+                                    used_rest_post_db = (
+                                        live_rest_meta_box[0] is not None
+                                        and final_hedge_book is live_rest_meta_box[0]['book']
+                                    )
+                                    r_post_db = None
+                                    if used_rest_post_db:
+                                        ok_post_db, ep_post_db, r_post_db = self._validate_live_rest_meta(
+                                            pair, instruments[hedge_leg], final_hedge_book,
+                                            live_rest_meta_box[0], self.clock(), lim_rel.book_age_seconds,
+                                            allow_ws_fresh=True)
+                                        if not ok_post_db:
+                                            if r_post_db == 'fault_ver_changed':
+                                                raise ValueError('maker_adverse_book')
+                                            raise AdmissionError(
+                                                'book_epoch'
+                                                if r_post_db in (
+                                                    'book_epoch', 'ws_session_or_phase3_mismatch',
+                                                    'integrity_fault', 'provenance_mismatch')
+                                                else 'book_stale'
+                                            )
+                                        if r_post_db == 'fresh':
+                                            exp_post_db = [ep_post_db] if ep_post_db is not None else None
+                                            final_hedge_book = self._ws_snapshot(
+                                                [instruments[hedge_leg]], lim_rel, exp_post_db)[0][0]
+                                    final_now = self.clock()
+                                    if used_rest_post_db and r_post_db != 'fresh':
+                                        if not self._recheck_live_rest_meta_memory(
+                                                pair, live_rest_meta_box[0], lim_rel.book_age_seconds):
+                                            raise ValueError('maker_adverse_book')
                                     nu_rel_kw = {}
                                     if (hedge_leg == 1 and instruments[hedge_leg].spec.quote != 'USDT'
                                             and 'hedge_exec_max_usd' in reservation):
@@ -7650,7 +8469,7 @@ class Engine:
                                         nu_rel_kw = _supported_options(
                                             maker.require_reserved_book, notional_upper_h=nu_rel_all[hedge_leg])
                                     maker.require_reserved_book(
-                                        h_res_rel, used_books[hedge_leg], h_qty_rel, final_now, lim_rel.book_age_seconds,
+                                        h_res_rel, final_hedge_book, h_qty_rel, final_now, lim_rel.book_age_seconds,
                                         **nu_rel_kw,
                                     )
                                     if h_px_rel != dec(reservation['hedge_limit_price']):
