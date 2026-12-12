@@ -1254,6 +1254,21 @@ class WsBooks:
     def check_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
         return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=False)
 
+    def book_age_snapshot(self, inst, now) -> tuple[float, float] | None:
+        with self._lock:
+            entry = self._index.get(inst.market.key)
+            if entry is None:
+                return None
+            shard, slot = entry
+            feed = shard.active
+            if not slot.enabled or (slot.inst is not inst and slot.inst != inst) or feed is None:
+                return None
+            state = feed.states.get(inst.market.raw_symbol)
+            view = state.view if state and state.ack else None
+            if view is None or view.shard_epoch != shard.epoch or view.slot_epoch != slot.epoch:
+                return None
+            return float(now - view.received_at), float(now - view.exchange_at)
+
     def diagnose_book_stale(self, inst, now, max_age=1.0) -> str:
         """Classify the current view without building a book or changing feed state."""
         with self._lock:

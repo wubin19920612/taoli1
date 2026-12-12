@@ -96,6 +96,13 @@ def bus_floor_f1_mode() -> str:
     return mode
 
 
+def stale_prefetch_mode() -> str:
+    mode = os.environ.get('CROSSEX_OPTW2_STALE_PREFETCH_MODE', 'off')
+    if mode not in ('off', 'shadow'):
+        raise ValueError('invalid_stale_prefetch_mode')
+    return mode
+
+
 def _safe_f1_mode():
     try:
         return bus_floor_f1_mode()
@@ -335,6 +342,7 @@ def _zero_usdc_anchors_synced(limits_obj, snapshot):
 
 
 _FundingReject = namedtuple('_FundingReject', 'warmer ws epochs versions config limits stop token ctx min_now until reason')
+_HedgeShadowPrefetch = namedtuple('_HedgeShadowPrefetch', 'pair instrument reservation quantity max_age')
 
 
 def _reject_matches(rec, warmer, ws, epochs, versions, config, stop, token, ctx, now):
@@ -777,6 +785,11 @@ class Engine:
         self._ws_maker_adverse_subreasons = Counter()
         self._ws_maker_unsent_reasons = Counter()
         self._ws_maker_dwell_ms = deque(maxlen=64)
+        self._ws_stale_prefetch = Counter()
+        self._ws_stale_prefetch_ms = deque(maxlen=64)
+        self._stale_prefetch_lock = threading.Lock()
+        self._stale_prefetch_inflight = {}
+        self._stale_prefetch_last_at = {}
         self._maker_resting_at = None
         self._ws_bus_shadow = Counter()
         self._ws_f1_shadow = Counter()
@@ -4891,6 +4904,14 @@ class Engine:
             lifecycle['resting_dwell_ms'] = summary(dwell_samples)
         if lifecycle:
             stages['maker_lifecycle'] = lifecycle
+        prefetch_lock = getattr(self, '_stale_prefetch_lock', None)
+        if prefetch_lock is not None:
+            with prefetch_lock:
+                counts = getattr(self, '_ws_stale_prefetch', None)
+                latency = getattr(self, '_ws_stale_prefetch_ms', None)
+                if counts or latency:
+                    stages['stale_prefetch'] = dict(counts=dict(counts or {}),
+                                                    latency_ms=summary(latency or deque()))
         try:
             ws_markets = getattr(self, 'ws_markets', {})
             if ws_markets and hasattr(self.accounts, 'fee_coverage_for'):
@@ -6419,6 +6440,7 @@ class Engine:
             return False
         try:
             notify_next = False
+            shadow_prefetch = None
             with self._coordinator_lock:
                 pair = self.active_maker_pair()
                 if pair is None:
@@ -6426,7 +6448,12 @@ class Engine:
                 previous = pair.copy()
                 self._maker_reduce_progressed = False
                 self._maker_reduce_failed = False
-                work = self._step_maker(pair, urgent=True) if urgent else self._step_maker(pair)
+                if getattr(self, '_stale_prefetch_lock', None) is not None:
+                    work = self._step_maker(pair, urgent=urgent, defer_shadow_prefetch=True)
+                else:
+                    work = self._step_maker(pair, urgent=True) if urgent else self._step_maker(pair)
+                if isinstance(work, _HedgeShadowPrefetch):
+                    shadow_prefetch, work = work, None
                 if previous['maker_phase'] == 'RESTING' and pair['maker_phase'] != 'RESTING' and self.ws_books:
                     self.ws_books.bus.register_hedge(None)
                 if pair != previous:
@@ -6449,6 +6476,8 @@ class Engine:
                         notify_next = True
                 if pair['maker_phase'] == 'DONE' and not (pair.get('repair_stopped') or pair.get('maker_position_wait')):
                     self._reconcile_maker_done(pair)
+            if shadow_prefetch is not None:
+                self._maybe_submit_hedge_shadow_prefetch(*shadow_prefetch)
             if work is not None:
                 self._poll_maker_work(pair, work)
             elif notify_next:
@@ -6543,9 +6572,91 @@ class Engine:
         if notify_next:
             self._notify_maker_step()
 
-    def _step_maker(self, pair, *, urgent=False):
+    def _maybe_submit_hedge_shadow_prefetch(self, pair, hedge_inst, reservation, remaining_qty, max_age):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        inflight = getattr(self, '_stale_prefetch_inflight', None)
+        last_at = getattr(self, '_stale_prefetch_last_at', None)
+        counts = getattr(self, '_ws_stale_prefetch', None)
+        pool = getattr(self, '_cold_prefetch_pool', None)
+        if any(part is None for part in (lock, inflight, last_at, counts, pool)):
+            return
+
+        pair_id = pair['id']
+        timeout = 0.5
+        with lock:
+            for pending_id, (_, pending) in tuple(inflight.items()):
+                if pending.done():
+                    del inflight[pending_id]
+            if inflight:
+                counts['skipped_inflight'] += 1
+                return
+            now = time.monotonic()
+            last = last_at.get(pair_id)
+            if last is not None and now - last < 1.0:
+                counts['skipped_cooldown'] += 1
+                return
+            if last is None and len(last_at) >= 32:
+                oldest = next(iter(last_at))
+                if now - last_at[oldest] < 1.0:
+                    counts['skipped_capacity'] += 1
+                    return
+                del last_at[oldest]
+            last_at.pop(pair_id, None)
+            last_at[pair_id] = now
+            try:
+                future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
+                                     remaining_qty, max_age, timeout)
+            except Exception:
+                counts['submit_error'] += 1
+                return
+            inflight[pair_id] = (now + timeout, future)
+            counts['triggered'] += 1
+
+        def clear_done(done):
+            with lock:
+                current = inflight.get(pair_id)
+                if current is not None and current[1] is done:
+                    del inflight[pair_id]
+
+        # A callback also runs when the pool cancels a queued future on shutdown.
+        future.add_done_callback(clear_done)
+
+    def _run_hedge_shadow_prefetch(self, hedge_inst, reservation, remaining_qty, max_age, timeout):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        counts = getattr(self, '_ws_stale_prefetch', None)
+        latency = getattr(self, '_ws_stale_prefetch_ms', None)
+        if lock is None or counts is None or latency is None:
+            return
+        started = time.monotonic()
+        elapsed_ms = None
+        outcome = 'rest_error'
+        try:
+            rest_book = self.fetch_opening_books([hedge_inst], timeout_seconds=timeout)[0]
+            elapsed_ms = (time.monotonic() - started) * 1000
+            with risk_decimal_context(rounding=ROUND_FLOOR):
+                ok, reason = maker.check_resting_hedge_book(reservation, rest_book, remaining_qty,
+                                                           self.clock(), max_age)
+            if ok:
+                outcome = 'rest_fresh_ok'
+            elif reason == 'maker_hedge_book_stale':
+                outcome = 'rest_stale'
+            else:
+                outcome = 'rest_fresh_adverse'
+        except Exception:
+            pass
+        finally:
+            with lock:
+                counts[outcome] += 1
+                if elapsed_ms is not None:
+                    latency.append(elapsed_ms)
+
+    def _step_maker(self, pair, *, urgent=False, defer_shadow_prefetch=False):
         with risk_decimal_context(rounding=ROUND_FLOOR):
-            return self._step_maker_impl(pair, urgent=urgent)
+            result = self._step_maker_impl(pair, urgent=urgent)
+        if isinstance(result, _HedgeShadowPrefetch) and not defer_shadow_prefetch:
+            self._maybe_submit_hedge_shadow_prefetch(*result)
+            return None
+        return result
 
     def _step_maker_impl(self, pair, *, urgent=False):
         phase = pair['maker_phase']
@@ -6698,12 +6809,25 @@ class Engine:
                 self._cancel_maker(pair,row,'fill_lock_cancel')
             elif seen and now-pair.setdefault('oldest_unhedged_at', now) >= 1:
                 self._cancel_maker(pair,row,'dust_timeout')
-            elif now-pair.get('last_hedge_book_at',-1) >= .60:
-                pair['last_hedge_book_at'] = now
-                fetched_book = fetch_book()
-                ok, reason = hedge_book(fetched_book, dec(reservation['quantity'])-seen)
-                if not ok:
-                    self._cancel_maker(pair,row,reason)
+            else:
+                if now-pair.get('last_hedge_book_at',-1) >= .60:
+                    pair['last_hedge_book_at'] = now
+                    fetched_book = fetch_book()
+                    ok, reason = hedge_book(fetched_book, dec(reservation['quantity'])-seen)
+                    if not ok:
+                        self._cancel_maker(pair,row,reason)
+                        return
+                if not urgent and not fault:
+                    try:
+                        if stale_prefetch_mode() == 'shadow' and hasattr(self.ws_books, 'book_age_snapshot'):
+                            hedge_inst = instruments[hedge_leg]
+                            ages = self.ws_books.book_age_snapshot(hedge_inst, now)
+                            max_age = float(pair['config_at_open']['values'].get('max_book_age_seconds', 1))
+                            if ages is not None and 0.60 * max_age <= max(ages) < max_age:
+                                return _HedgeShadowPrefetch(pair, hedge_inst, reservation,
+                                                            dec(reservation['quantity']) - seen, max_age)
+                    except Exception:
+                        pass
             return
         if phase == 'HEDGE_PENDING':
             if pair.get('pending_hedge_cid'):
