@@ -1898,13 +1898,14 @@ class Store(PublicStore):
                     prev_ok = type(prev) in (int, float) and math.isfinite(prev)
                     max_row = self.db.execute('SELECT MAX(at) FROM baseline_samples').fetchone()
                     max_at = max_row[0] if max_row else None
-                    # 仅当 cutoff 严格早于当前 6h 窗口、未发生时钟回拨或跨步前跳（>= 4h 缓冲）、且严格早于库内最新样本前 6h 时保留地板。
+                    # 仅当 cutoff 严格早于当前 6h 窗口、未发生时钟回拨或跨步前跳（>= 4h 缓冲）、
+                    # 且库内存在保留样本满足 cutoff < max_at - 6h（防首次无水位遇大跨度前跳删光全表仍保活旧地板）时，才保留地板。
                     max_step = float(BASELINE_SAMPLE_RETENTION_SECONDS - WINDOW_SECONDS)
                     outside = (math.isfinite(cutoff) and math.isfinite(window_start)
                                and cutoff < window_start
                                and (not prev_ok or 0 <= cutoff - prev < max_step)
-                               and (max_at is None or (math.isfinite(max_at)
-                                    and (max_at < cutoff or cutoff < max_at - WINDOW_SECONDS))))
+                               and max_at is not None and math.isfinite(max_at)
+                               and cutoff < max_at - WINDOW_SECONDS)
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
                     '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
                     (cutoff, limit)).rowcount

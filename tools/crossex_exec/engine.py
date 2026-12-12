@@ -83,6 +83,7 @@ from .transport import AdmitWaitCollector, collect_admit_wait
 
 
 _inc_bounded = maker._inc_bounded
+_PREFETCH_SUBMITTING = object()
 
 
 def _p4b_enabled():
@@ -6366,7 +6367,12 @@ class Engine:
             h_leg = reservation['hedge_leg']
             h_qty = dec(order['quantity']) * instruments[h_leg].multiplier
             h_res = dict(reservation, hedge_limit_price=str(dec(order['price']) / instruments[h_leg].multiplier))
-            maker.require_reserved_book(h_res, books[h_leg], h_qty, final_book_now, limits.book_age_seconds)
+            nu_final_kw = {}
+            if h_leg == 1 and instruments[h_leg].spec.quote != 'USDT' and 'hedge_exec_max_usd' in reservation:
+                _, _, nu_final_all, _ = maker._maker_fx_factors(instruments, fx_band, final_book_now, values)
+                nu_final_kw = _supported_options(maker.require_reserved_book, notional_upper_h=nu_final_all[h_leg])
+            maker.require_reserved_book(h_res, books[h_leg], h_qty, final_book_now, limits.book_age_seconds,
+                                        **nu_final_kw)
             if is_emergency_hedge:
                 m_book = books[m]
                 if m_book is None:
@@ -6616,13 +6622,12 @@ class Engine:
 
         pair_id = pair['id']
         timeout = 0.5
-        sentinel = object()
-        # 锁内仅校验与占位，绝不在持有 _stale_prefetch_lock 时调用 pool.submit，彻底消除与线程池关闭锁的 AB-BA 死锁。
+        # 锁内仅校验与占位（模块级共享标记防并发重叠误调 .done()），绝不在持锁时调用 pool.submit，消除 AB-BA 死锁。
         with lock:
             if getattr(self, 'shutdown_requested', False) or getattr(self, '_closed', False):
                 return
             for pending_id, (_, pending) in tuple(inflight.items()):
-                if pending is not sentinel and pending is not None and pending.done():
+                if pending is not _PREFETCH_SUBMITTING and pending is not None and pending.done():
                     del inflight[pending_id]
             if inflight:
                 counts['skipped_inflight'] += 1
@@ -6640,7 +6645,7 @@ class Engine:
                 del last_at[oldest]
             last_at.pop(pair_id, None)
             last_at[pair_id] = now
-            inflight[pair_id] = (now + timeout, sentinel)
+            inflight[pair_id] = (now + timeout, _PREFETCH_SUBMITTING)
 
         try:
             future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
@@ -6648,14 +6653,14 @@ class Engine:
         except Exception:
             with lock:
                 current = inflight.get(pair_id)
-                if current is not None and current[1] is sentinel:
+                if current is not None and current[1] is _PREFETCH_SUBMITTING:
                     del inflight[pair_id]
                 counts['submit_error'] += 1
             return
 
         with lock:
             current = inflight.get(pair_id)
-            if current is not None and current[1] is sentinel:
+            if current is not None and current[1] is _PREFETCH_SUBMITTING:
                 if future.done():
                     del inflight[pair_id]
                 else:
@@ -6780,14 +6785,18 @@ class Engine:
             checked_at = self.clock()
             max_age = pair['config_at_open']['values'].get('max_book_age_seconds', 1)
             nu_kw = {}
-            if hedge_leg == 1 and instruments[hedge_leg].spec.quote != 'USDT':
+            if hedge_leg == 1 and instruments[hedge_leg].spec.quote != 'USDT' and 'hedge_exec_max_usd' in reservation:
                 try:
                     fx_band = self._trading_fx_band(instruments, checked_at)
                     _, _, nu_all, _ = maker._maker_fx_factors(
                         instruments, fx_band, checked_at, pair['config_at_open']['values'])
                     nu_kw = _supported_options(maker.check_resting_hedge_book, notional_upper_h=nu_all[hedge_leg])
                 except Exception:
-                    pass
+                    try:
+                        _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'fx_unavailable')
+                    except Exception:
+                        pass
+                    return False, 'maker_adverse_book'
             ok, reason = maker.check_resting_hedge_book(reservation, book, quantity, checked_at, max_age, **nu_kw)
             try:
                 if not ok and reason == 'maker_hedge_book_stale':
@@ -7070,8 +7079,17 @@ class Engine:
                                     final_now = self.clock()
                                     lim_rel = self.opening_limits.restricted(pair['config_at_open']['values'])
                                     h_res_rel = dict(reservation, hedge_limit_price=str(h_px_rel))
+                                    nu_rel_kw = {}
+                                    if (hedge_leg == 1 and instruments[hedge_leg].spec.quote != 'USDT'
+                                            and 'hedge_exec_max_usd' in reservation):
+                                        fx_rel = self._trading_fx_band(instruments, final_now)
+                                        _, _, nu_rel_all, _ = maker._maker_fx_factors(
+                                            instruments, fx_rel, final_now, pair['config_at_open']['values'])
+                                        nu_rel_kw = _supported_options(
+                                            maker.require_reserved_book, notional_upper_h=nu_rel_all[hedge_leg])
                                     maker.require_reserved_book(
-                                        h_res_rel, used_books[hedge_leg], h_qty_rel, final_now, lim_rel.book_age_seconds
+                                        h_res_rel, used_books[hedge_leg], h_qty_rel, final_now, lim_rel.book_age_seconds,
+                                        **nu_rel_kw,
                                     )
                                     if h_px_rel != dec(reservation['hedge_limit_price']):
                                         m_bk = used_books[maker_leg]

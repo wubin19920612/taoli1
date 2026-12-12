@@ -83,6 +83,10 @@ class FloorTests(unittest.TestCase):
         return self.bus._pair_floors[self.pair][0] * 10000
 
     def test_real_prune_continuity_and_external_watermark(self):
+        # 真实活跃地板必然伴随当前 6h 窗口内的保留样本。
+        self.store.db.execute('INSERT INTO baseline_samples VALUES (?,?,?,?)', (self.key, int(NOW // 30), NOW, '0'))
+        self.store.db.commit()
+        self.entry.revision = self.store.baseline_revision(self.key)
         self.level()
         # A historical import via SQL updates the revision trigger without a new bus publication.
         at = NOW - 36001

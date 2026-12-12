@@ -1284,8 +1284,12 @@ def diagnose_resting_hedge_adverse(pair_reservation, hedge_book, remaining_qty, 
 
 
 
-def require_reserved_book(reservation, book, quantity, now, age, *, check_exec_cap=True):
-    ok, reason = check_resting_hedge_book(reservation, book, quantity, now, age, check_exec_cap=check_exec_cap)
+def require_reserved_book(reservation, book, quantity, now, age, *,
+                          notional_upper_h=None, check_exec_cap=True):
+    ok, reason = check_resting_hedge_book(
+        reservation, book, quantity, now, age,
+        notional_upper_h=notional_upper_h, check_exec_cap=check_exec_cap,
+    )
     if not ok:
         raise ValueError(reason)
 

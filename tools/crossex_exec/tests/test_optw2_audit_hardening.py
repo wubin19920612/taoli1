@@ -324,6 +324,100 @@ class OptW2AuditHardeningTests(unittest.TestCase):
                 self.assertFalse(eng._can_open())
                 eng.alert.assert_called_once()
 
+    def test_10_non_usdt_sell_hedge_fx_consistency_and_fail_closed(self):
+        # 1) USDC 卖出对冲 FX 上界 < 1 时，require_reserved_book 传入 verified notional_upper_h 必须与 check_resting 一致放行
+        r = dict(maker_leg=0, hedge_leg=1, hedge_limit_price='100', hedge_exec_max_usd='9.99044100')
+        bk = _book('100.000', '100.010', '10', '10')
+        ok, reason = maker.check_resting_hedge_book(r, bk, dec('0.1'), NOW, 1, notional_upper_h=dec('0.99904410'))
+        self.assertTrue(ok)
+        self.assertIsNone(reason)
+        maker.require_reserved_book(r, bk, dec('0.1'), NOW, 1, notional_upper_h=dec('0.99904410'))
+        # 2) step_maker 驻留检查中非 USDT 卖对冲 FX 缺失必须 fail-closed 撤单（记录 fx_unavailable）
+        with tempfile.TemporaryDirectory() as td:
+            with Store(f'{td}/fx.db') as store:
+                legs = [_inst('gate', quote='USDT'), _inst('hyperliquid', quote='USDC')]
+                values = {k: v['default'] for k, v in settings.SCHEMA.items()}
+                values.update(max_book_age_seconds=1)
+                pair = dict(
+                    id='p_fx', base='BTC', maker_phase='RESTING', maker_cid='m1',
+                    instruments=[i.dump() for i in legs],
+                    fill=dict(min_hedgeable_qty='0.01'),
+                    funding=[_funding(), _funding()],
+                    config_at_open=dict(values=values),
+                    maker_reservation=dict(r, quantity='0.1', maker_price='99.5'),
+                )
+                eng = engine.Engine.__new__(engine.Engine)
+                eng.store = store
+                eng.clock = lambda: NOW
+                eng.phase3_mode = 0
+                eng.ws_books = None
+                eng._ws_maker_adverse_subreasons = Counter()
+                eng.executor = SimpleNamespace(order=lambda cid: dict(cid=cid, state='OPEN', filled='0'))
+                eng.fetch_opening_books = lambda *a, **k: [bk]
+                eng._trading_fx_band = Mock(side_effect=ValueError('fx_missing'))
+                eng._cancel_maker = Mock()
+                eng._advance_maker(pair, urgent=True)
+                eng._cancel_maker.assert_called_once()
+                self.assertEqual(eng._cancel_maker.call_args.args[2], 'maker_adverse_book')
+                self.assertEqual(eng._ws_maker_adverse_subreasons['fx_unavailable'], 1)
+
+    def test_11_prefetch_concurrent_overlap_no_attribute_error(self):
+        eng = engine.Engine.__new__(engine.Engine)
+        eng.shutdown_requested = False
+        eng._closed = False
+        eng._ws_stale_prefetch = Counter()
+        eng._ws_stale_prefetch_ms = deque(maxlen=64)
+        eng._stale_prefetch_lock = threading.Lock()
+        eng._stale_prefetch_inflight = {}
+        eng._stale_prefetch_last_at = {}
+        entered_submit = threading.Event()
+        release_submit = threading.Event()
+        real_pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(real_pool.shutdown, wait=True)
+
+        class PausingPool:
+            def submit(self, fn, *args, **kwargs):
+                entered_submit.set()
+                release_submit.wait(2.0)
+                return real_pool.submit(fn, *args, **kwargs)
+
+        eng._cold_prefetch_pool = PausingPool()
+        eng.clock = lambda: NOW
+        eng.fetch_opening_books = lambda *a, **k: [_book('100', '100.1')]
+        leg = _inst('bybit')
+        res = dict(maker_leg=0, hedge_leg=1, hedge_limit_price='99')
+
+        t1 = threading.Thread(
+            target=eng._maybe_submit_hedge_shadow_prefetch,
+            args=(dict(id='p1'), leg, res, dec('0.1'), 1.0),
+        )
+        t1.start()
+        self.assertTrue(entered_submit.wait(2.0))
+        # 线程 1 正卡在锁外 pool.submit 中，线程 2 重叠进入不得抛出 AttributeError，应计为 skipped_inflight。
+        eng._maybe_submit_hedge_shadow_prefetch(dict(id='p2'), leg, res, dec('0.1'), 1.0)
+        release_submit.set()
+        t1.join(timeout=3.0)
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(eng._ws_stale_prefetch['skipped_inflight'], 1)
+        self.assertEqual(eng._ws_stale_prefetch['triggered'], 1)
+
+    def test_12_first_prune_over_10h_forward_jump_invalidates_floors(self):
+        with tempfile.TemporaryDirectory() as td:
+            with Store(f'{td}/p12.db') as store:
+                key = pair_key('BTC', 'gate', 'bybit')
+                store.add_baseline_samples([
+                    (key, int((NOW - 120) // 30), NOW - 120, '2'),
+                    (key, int((NOW - 60) // 30), NOW - 60, '2'),
+                    (key, int(NOW // 30), NOW, '2'),
+                ], NOW, prune=False)
+                self.assertIsNone(store.meta('baseline_samples_pruned_before', None))
+                invalidated = []
+                store.register_floor_invalidator(lambda keys: invalidated.append(keys))
+                # 首次裁剪无历史水位且时钟前跳 12h 删光全部样本 -> 必须保守全局失效地板 {None}！
+                removed = store.prune_expired_baseline_samples(NOW + 43200, max_rows=10, batch_size=10)
+                self.assertEqual(removed, 3)
+                self.assertIn(None, invalidated)
+
 
 if __name__ == '__main__':
     unittest.main()
