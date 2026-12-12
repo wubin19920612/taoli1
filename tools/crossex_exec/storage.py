@@ -1885,14 +1885,26 @@ class Store(PublicStore):
         # single account-blocking transaction. Tombstone revisions prevent ABA.
         cutoff = float(now - BASELINE_SAMPLE_RETENTION_SECONDS)
         window_start = float(now - WINDOW_SECONDS)
-        outside = math.isfinite(cutoff) and math.isfinite(window_start) and cutoff < window_start
         total = 0
+        outside = None
         while max_rows is None or total < max_rows:
             limit = batch_size if max_rows is None else min(batch_size, max_rows - total)
             with self._floor_delivery(), active_transaction(self, active) as accepted:
                 if not accepted:
                     return None
                 self._txn_baseline_dirty = True
+                if outside is None:
+                    prev = self.meta('baseline_samples_pruned_before', None)
+                    prev_ok = type(prev) in (int, float) and math.isfinite(prev)
+                    max_row = self.db.execute('SELECT MAX(at) FROM baseline_samples').fetchone()
+                    max_at = max_row[0] if max_row else None
+                    # 仅当 cutoff 严格早于当前 6h 窗口、未发生时钟回拨或跨步前跳（>= 4h 缓冲）、且严格早于库内最新样本前 6h 时保留地板。
+                    max_step = float(BASELINE_SAMPLE_RETENTION_SECONDS - WINDOW_SECONDS)
+                    outside = (math.isfinite(cutoff) and math.isfinite(window_start)
+                               and cutoff < window_start
+                               and (not prev_ok or 0 <= cutoff - prev < max_step)
+                               and (max_at is None or (math.isfinite(max_at)
+                                    and (max_at < cutoff or cutoff < max_at - WINDOW_SECONDS))))
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
                     '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
                     (cutoff, limit)).rowcount

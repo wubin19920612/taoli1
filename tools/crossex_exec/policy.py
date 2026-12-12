@@ -547,6 +547,15 @@ def send_review(pair, orders, fees, now, *, fx_band=None, funding_ttl=None, max_
                 or dec(fills[0]['deepest']) > dec(orders[0]['price'])/multipliers[0]
                 or dec(fills[1]['deepest']) < dec(orders[1]['price'])/multipliers[1]):
             raise ValueError('send_spread_or_limit_changed')
+        if taker_limit_guard_mode() == 'live':
+            limit_pxs = [dec(orders[0]['price']) / multipliers[0], dec(orders[1]['price']) / multipliers[1]]
+            gross_limit = entry_gross_bps(bq, sq, limit_pxs[0], limit_pxs[1], fx_band=fx_band, now=now)
+            excess_limit = gross_limit - dec(pair['baseline_at_open'])
+            limit_fills = [dict(notional=str(quantities[n] * limit_pxs[n])) for n in (0, 1)]
+            cost_limit = _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1),
+                                              limit_fills, pricing_bounds=cross_bounds)
+            if excess_limit * frac - fee_bps - cost_limit - fx_buf <= 0:
+                raise ValueError('send_spread_or_limit_changed')
         # 卖出腿在高安全精度上下文内独立重算盘口买档可执行名义额，杜绝调用方低 prec（如 prec=3）截断绕过 150 USD / CROSSEX_MAX_LEG_USD。
         with risk_decimal_context(rounding=ROUND_CEILING):
             raw_cap = values.get('order_usd_max', 150)

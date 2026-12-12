@@ -1050,10 +1050,8 @@ class HardLimits:
                         elif maker:
                             cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
                         total_cap = min(self.total, MAX_TOTAL_USD, dec(values.get('max_total_open_usd', MAX_TOTAL_USD)))
-                        # A filled maker's hedge consumes the original reservation.
-                        # Keep its frozen limits and all existing authorization checks.
-                        if self.deploy_ceilings and intent.get('role') not in (
-                                'hedge_open', 'maker_hedge', 'maker_reduce', 'close', 'repair'):
+                        # 仅对已核验冻结预留的对冲腿（reserved）与已在入口提前放行的 reduce_only 减仓/平仓单豁免部署硬顶。
+                        if self.deploy_ceilings and not reserved:
                             caps = self.deploy_ceilings
                             cap = min(cap, dec(caps.get('order_usd_max', cap)))
                             if maker:

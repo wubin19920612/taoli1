@@ -533,14 +533,15 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
             or not 0 < quantity <= dec(reservation['quantity']) or posting and quantity != dec(reservation['quantity'])):
         raise ValueError('maker_reservation_changed')
     book_reservation = reservation if posting else dict(reservation, hedge_limit_price=str(order_price_common))
-    require_reserved_book(book_reservation, books[h], quantity, now, limits.book_age_seconds)
-    if not posting:
-        # 无论买入还是卖出对冲，发单前均复核可执行名义额不突破单腿硬上限（150 USD / order_usd_max / CROSSEX_MAX_LEG_USD / 预留上限）。
+    require_reserved_book(book_reservation, books[h], quantity, now, limits.book_age_seconds, check_exec_cap=False)
+    if not posting or h == 1:
+        # 无论挂单放行（卖对冲）还是对冲发单，均复核可执行名义额不突破单腿硬上限（150 USD / order_usd_max / CROSSEX_MAX_LEG_USD / 预留上限）。
         if h == 1:
             h_book_cap = book_dict(books[h])
             h_levels_cap = _levels(h_book_cap['bids'], bids=True)
             h_fill_cap = walk(h_levels_cap, quantity=quantity)
-            exec_native_cap = max(dec(h_fill_cap['notional']), quantity * order_price_common)
+            ref_limit_px = hedge if posting else order_price_common
+            exec_native_cap = max(dec(h_fill_cap['notional']), quantity * ref_limit_px)
         else:
             exec_native_cap = quantity * order_price_common
         with risk_decimal_context(rounding=ROUND_CEILING):
@@ -1053,8 +1054,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                      hard_leg_usd=leg_cap, edge_check=edge_check,
                      depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
                      extra_step_levels=(exit_levels,), extra_quantities=extra_q,
-                     search_all_segments=True,
-                     **({'passive_prices': {m: price}} if maker_price_override is not None else {}))
+                     search_all_segments=True, passive_prices={m: price})
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:
@@ -1220,8 +1220,9 @@ _ORIG_QUOTE_MAKER_CANDIDATES = quote_maker_candidates
 _ORIG_QUOTE_MAKER_CANDIDATES_IMPL = _quote_maker_candidates_impl
 
 
-def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, max_book_age_seconds) -> tuple[bool, str | None]:
-    """同时验证本地收包、交易所时间和剩余量的最深成交档。"""
+def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, max_book_age_seconds, *,
+                             notional_upper_h=None, check_exec_cap=True) -> tuple[bool, str | None]:
+    """同时验证本地收包、交易所时间、剩余量最深成交档与卖出对冲预留执行额上限。"""
     try:
         book = book_dict(hedge_book)
         if not all(0 <= dec(now) - t <= dec(max_book_age_seconds)
@@ -1236,14 +1237,21 @@ def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, m
         levels = _levels(book['bids' if h else 'asks'], bids=bool(h))
         fill = walk(levels, quantity=remaining_qty)
         deepest = dec(fill['deepest'])
-        if dec(fill['qty']) != dec(remaining_qty) or (deepest < limit if h else deepest > limit):
+        qty = dec(remaining_qty)
+        if dec(fill['qty']) != qty or (deepest < limit if h else deepest > limit):
             raise ValueError
+        if check_exec_cap and h == 1 and 'hedge_exec_max_usd' in pair_reservation:
+            nu = dec(1) if notional_upper_h is None else dec(notional_upper_h)
+            with risk_decimal_context(rounding=ROUND_CEILING):
+                exec_usd = max(dec(fill['notional']), qty * limit) * nu
+                if exec_usd > dec(pair_reservation['hedge_exec_max_usd']):
+                    raise ValueError
     except (IndexError, KeyError, TypeError, ValueError):
         return False, 'maker_adverse_book'
     return True, None
 
 
-def diagnose_resting_hedge_adverse(pair_reservation, hedge_book, remaining_qty) -> str:
+def diagnose_resting_hedge_adverse(pair_reservation, hedge_book, remaining_qty, *, notional_upper_h=None) -> str:
     """Bucket the deepest fill price relative to the resting hedge limit."""
     try:
         with _maker_decimal_context():
@@ -1261,6 +1269,11 @@ def diagnose_resting_hedge_adverse(pair_reservation, hedge_book, remaining_qty) 
                 return 'insufficient_qty'
             deepest = dec(fill['deepest'])
             breach_bps = ((limit - deepest) if h else (deepest - limit)) / limit * 10000
+            if breach_bps <= 0 and h == 1 and 'hedge_exec_max_usd' in pair_reservation:
+                nu = dec(1) if notional_upper_h is None else dec(notional_upper_h)
+                with risk_decimal_context(rounding=ROUND_CEILING):
+                    if max(dec(fill['notional']), qty * limit) * nu > dec(pair_reservation['hedge_exec_max_usd']):
+                        return 'sell_exec_cap_exceeded'
             for ceiling, reason in ((0, 'within_limit'), (2, 'breach_le_2bps'), (4, 'breach_2_4bps'),
                                     (6, 'breach_4_6bps'), (10, 'breach_6_10bps')):
                 if breach_bps <= ceiling:
@@ -1271,8 +1284,8 @@ def diagnose_resting_hedge_adverse(pair_reservation, hedge_book, remaining_qty) 
 
 
 
-def require_reserved_book(reservation, book, quantity, now, age):
-    ok, reason = check_resting_hedge_book(reservation, book, quantity, now, age)
+def require_reserved_book(reservation, book, quantity, now, age, *, check_exec_cap=True):
+    ok, reason = check_resting_hedge_book(reservation, book, quantity, now, age, check_exec_cap=check_exec_cap)
     if not ok:
         raise ValueError(reason)
 

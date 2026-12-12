@@ -159,7 +159,10 @@ class DeploymentAdmissionTests(unittest.TestCase):
             exposure.return_value = dec('300.01')
             with self.assertRaisesRegex(ValueError, 'total_notional_limit'):
                 limits.check_order(order)
-            limits.check_order(dict(order, role='maker_hedge', quantity='.2'))
+            # 非 reduce_only 且未经冻结预留授权的任意角色均不得绕过部署硬顶。
+            for fake_role in ('maker_hedge', 'hedge_open', 'close', 'repair', 'maker_reduce'):
+                with self.assertRaisesRegex(ValueError, 'leg_notional_limit'):
+                    limits.check_order(dict(order, role=fake_role, quantity='.2'))
         with patch.object(limits, 'snapshot', side_effect=AssertionError('closing needs no snapshot')):
             for role in ('close', 'repair', 'maker_reduce'):
                 limits.check_order(dict(order, role=role, reduce_only=True, quantity='10'))

@@ -41,9 +41,13 @@ def _quote(instruments, books, quantity, active_depth_legs=(0, 1), *,
             bounds = _grid_bounds(fill['deepest'], side) if grid is not None else {}
             limit = limit_price(fill['deepest'], side, i.tick, grid=grid, **bounds)
         else:
-            price = (passive_prices[leg] if passive_prices is not None and leg in passive_prices
-                     else _passive_price(book, side, i.tick, grid=grid))
-            limit = grid.format_price(price) if grid is not None else format(price, 'f')
+            if passive_prices is not None and leg in passive_prices:
+                # 调用方传入的共同单位挂单价已按原生市场价格格点校验，直接按共同单位格式化避免倍率合约二次格点错判。
+                price = passive_prices[leg]
+                limit = format(price, 'f')
+            else:
+                price = _passive_price(book, side, i.tick, grid=grid)
+                limit = grid.format_price(price) if grid is not None else format(price, 'f')
             fill = dict(qty=str(quantity), notional=str(quantity * price), vwap=limit,
                         deepest=limit, levels=1, slippage_bps='0')
         fills.append(fill)

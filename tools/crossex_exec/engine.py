@@ -3690,12 +3690,13 @@ class Engine:
         if self.shutdown_requested or not self._runtime_current():
             return False
         if getattr(getattr(self, 'settings', None), 'ceilings', None):
-            with self._alert_lock:
+            alert_lock = getattr(self, '_alert_lock', None)
+            with (alert_lock if alert_lock is not None else nullcontext()):
                 cfg = self.settings.read()
                 breaches = self.settings.ceiling_breaches(cfg['values'])
                 if breaches:
                     now = self.clock()
-                    last = self._last_deployment_alert
+                    last = getattr(self, '_last_deployment_alert', None)
                     if last is None or last[0] != breaches or not 0 <= now - last[1] < 60:
                         self._last_deployment_alert = (breaches, now)
                         try:
@@ -5152,7 +5153,7 @@ class Engine:
             return
         return self._review_claimed(payload, now, nonblocking_shadow=nonblocking_shadow)
 
-    def _f1_shadow_reject(self, candidate, instruments, baseline, values):
+    def _f1_shadow_reject(self, candidate, instruments, baseline, values, *, out=None):
         counters = getattr(self, '_ws_f1_shadow', None)
         if counters is None or _safe_f1_mode() != 'shadow':
             return False
@@ -5163,10 +5164,11 @@ class Engine:
                     or max(bounds) == -math.inf):
                 return False
             # 发布方整体不可变替换快照字典，影子热路径仅 O(1) 查两腿键，避免每次 WS 复核复制全表。
+            fee_ver = getattr(self.accounts, 'fee_version', None)
             taker = getattr(self.accounts, 'fee_snapshots', None)
             maker_rates = getattr(self.accounts, 'maker_fee_snapshots', None)
             if not isinstance(taker, dict) or not isinstance(maker_rates, dict):
-                taker, maker_rates, _ = self.accounts.fee_snapshot_bundle()
+                taker, maker_rates, fee_ver = self.accounts.fee_snapshot_bundle()
             now = self.clock()
             level, expiry = _floor_level(instruments, values, now, dec(baseline['baseline_bps']),
                                          (taker, maker_rates))
@@ -5176,6 +5178,8 @@ class Engine:
             counters['total'] += 1
             counters['would_reject'] += int(rejected)
             counters.setdefault('false_reject', 0)
+            if rejected and out is not None:
+                out[:] = [level, fee_ver]
             return rejected
         except Exception:
             return False
@@ -5639,7 +5643,9 @@ class Engine:
                     shadow_reject = ws_fast and self._bus_shadow_reject(candidate, instruments, baseline, values)
                 except Exception:
                     shadow_reject = None
-                f1_reject = candidate is not None and self._f1_shadow_reject(candidate, instruments, baseline, values)
+                f1_ctx = []
+                f1_reject = (candidate is not None
+                             and self._f1_shadow_reject(candidate, instruments, baseline, values, out=f1_ctx))
                 pending_leverage = None
                 try:
                     if (item is not None or hot or nonblocking_shadow) and isinstance(self.accounts, Accounts):
@@ -5726,7 +5732,20 @@ class Engine:
                 try:
                     f1_shadow = getattr(self, '_ws_f1_shadow', None)
                     if f1_reject and f1_shadow is not None:
-                        f1_shadow['false_reject'] += 1
+                        f1_level, f1_fee_ver = f1_ctx if len(f1_ctx) == 2 else (None, None)
+                        if f1_fee_ver is not None and getattr(self.accounts, 'fee_version', None) != f1_fee_ver:
+                            f1_shadow['stale_bounds_skip'] += 1
+                        elif f1_level is not None and isinstance(books, (list, tuple)) and len(books) == 2:
+                            b0, b1 = maker.book_dict(books[0]), maker.book_dict(books[1])
+                            b0_bid, b0_ask = float(b0['bids'][0][0]), float(b0['asks'][0][0])
+                            b1_bid, b1_ask = float(b1['bids'][0][0]), float(b1['asks'][0][0])
+                            live_max = max(b1_bid / b0_ask - 1.0, b1_ask / b0_ask - 1.0, b1_bid / b0_bid - 1.0)
+                            if live_max < f1_level:
+                                f1_shadow['false_reject'] += 1
+                            else:
+                                f1_shadow['stale_bounds_skip'] += 1
+                        else:
+                            f1_shadow['false_reject'] += 1
                     if shadow_reject is True:
                         self._ws_bus_shadow['false_reject'] += 1
                 except Exception:
@@ -6321,8 +6340,22 @@ class Engine:
         excess = maker.release_edge(reservation, books, order, instruments, fees, rate, pair['funding'],
                                     baseline, values, limits, edge_now, **extra_kwargs)
         if posting:
-            self._check_outlier(limits, instruments, books, self.reference_snapshot(instruments),
-                                excess, self.clock(), fx_band=fx_band)
+            ref_snap = self.reference_snapshot(instruments)
+            out_now = self.clock()
+            self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band)
+            # 放行时刻按最新盘口重算未扣缓冲的原始价差超额，同步双检单所异常贡献，杜绝宽缓冲稀释异常占比。
+            h_leg = reservation['hedge_leg']
+            h_qty = dec(order['quantity']) * instruments[m].multiplier
+            h_book = maker.book_dict(books[h_leg])
+            h_levels = maker._levels(h_book['bids' if h_leg else 'asks'], bids=bool(h_leg))
+            deepest_raw = dec(walk(h_levels, quantity=h_qty)['deepest'])
+            _, pricing_bounds, _, _ = maker._maker_fx_factors(instruments, fx_band, edge_now, values)
+            (l_0, h_0), (l_1, _) = pricing_bounds
+            maker_px = dec(reservation['maker_price'])
+            buy_raw, sell_raw = (deepest_raw, maker_px) if m else (maker_px, deepest_raw)
+            raw_excess = (sell_raw * l_1 / (buy_raw * h_0) - 1) * 10000 - baseline
+            if raw_excess > excess:
+                self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band)
             limits.books(books, self.clock(), send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
@@ -6583,9 +6616,13 @@ class Engine:
 
         pair_id = pair['id']
         timeout = 0.5
+        sentinel = object()
+        # 锁内仅校验与占位，绝不在持有 _stale_prefetch_lock 时调用 pool.submit，彻底消除与线程池关闭锁的 AB-BA 死锁。
         with lock:
+            if getattr(self, 'shutdown_requested', False) or getattr(self, '_closed', False):
+                return
             for pending_id, (_, pending) in tuple(inflight.items()):
-                if pending.done():
+                if pending is not sentinel and pending is not None and pending.done():
                     del inflight[pending_id]
             if inflight:
                 counts['skipped_inflight'] += 1
@@ -6603,13 +6640,26 @@ class Engine:
                 del last_at[oldest]
             last_at.pop(pair_id, None)
             last_at[pair_id] = now
-            try:
-                future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
-                                     remaining_qty, max_age, timeout)
-            except Exception:
+            inflight[pair_id] = (now + timeout, sentinel)
+
+        try:
+            future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
+                                 remaining_qty, max_age, timeout)
+        except Exception:
+            with lock:
+                current = inflight.get(pair_id)
+                if current is not None and current[1] is sentinel:
+                    del inflight[pair_id]
                 counts['submit_error'] += 1
-                return
-            inflight[pair_id] = (now + timeout, future)
+            return
+
+        with lock:
+            current = inflight.get(pair_id)
+            if current is not None and current[1] is sentinel:
+                if future.done():
+                    del inflight[pair_id]
+                else:
+                    inflight[pair_id] = (now + timeout, future)
             counts['triggered'] += 1
 
         def clear_done(done):
@@ -6729,12 +6779,21 @@ class Engine:
         def hedge_book(book, quantity):
             checked_at = self.clock()
             max_age = pair['config_at_open']['values'].get('max_book_age_seconds', 1)
-            ok, reason = maker.check_resting_hedge_book(reservation, book, quantity, checked_at, max_age)
+            nu_kw = {}
+            if hedge_leg == 1 and instruments[hedge_leg].spec.quote != 'USDT':
+                try:
+                    fx_band = self._trading_fx_band(instruments, checked_at)
+                    _, _, nu_all, _ = maker._maker_fx_factors(
+                        instruments, fx_band, checked_at, pair['config_at_open']['values'])
+                    nu_kw = _supported_options(maker.check_resting_hedge_book, notional_upper_h=nu_all[hedge_leg])
+                except Exception:
+                    pass
+            ok, reason = maker.check_resting_hedge_book(reservation, book, quantity, checked_at, max_age, **nu_kw)
             try:
                 if not ok and reason == 'maker_hedge_book_stale':
                     record_stale(book, checked_at, max_age)
                 elif not ok and reason == 'maker_adverse_book':
-                    sub = maker.diagnose_resting_hedge_adverse(reservation, book, quantity)
+                    sub = maker.diagnose_resting_hedge_adverse(reservation, book, quantity, **nu_kw)
                     _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), sub)
             except Exception:
                 pass
