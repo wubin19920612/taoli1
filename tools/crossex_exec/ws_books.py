@@ -1254,6 +1254,31 @@ class WsBooks:
     def check_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
         return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=False)
 
+    def diagnose_book_stale(self, inst, now, max_age=1.0) -> str:
+        """Classify the current view without building a book or changing feed state."""
+        with self._lock:
+            entry = self._index.get(inst.market.key)
+            if entry is None:
+                return 'unknown_market'
+            shard, slot = entry
+            feed = shard.active
+            if not slot.enabled or (slot.inst is not inst and slot.inst != inst) or feed is None:
+                return 'inactive_book'
+            state = feed.states.get(inst.market.raw_symbol)
+            view = state.view if state and state.ack else None
+            if view is None or (view.shard_epoch, view.slot_epoch) != (shard.epoch, slot.epoch):
+                return 'book_epoch'
+            local_age = now - view.received_at
+            exch_age = now - view.exchange_at
+            if local_age < 0 or exch_age < 0:
+                return 'future_ts'
+            if local_age <= max_age and exch_age > max_age:
+                return 'exchange_ts_lag'
+            if local_age > max_age:
+                return ('contract_quiet' if time.monotonic() - feed.last_rx <= max_age
+                        else 'feed_quiet_or_local_stall')
+            return 'fresh'
+
     def _read_books(self, instruments, now, max_age, max_skew_ms, top_cache, *, build_books=True):
         instruments = tuple(instruments)
         if not (math.isfinite(max_age) and max_age > 0 and math.isfinite(max_skew_ms) and max_skew_ms > 0):

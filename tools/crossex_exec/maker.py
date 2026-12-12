@@ -31,6 +31,18 @@ from .sizing import size_plan
 from .storage import _ORIG_STORE_ITER_ORDERS
 
 
+def _inc_bounded(counter, key, limit=32):
+    try:
+        if counter is None or limit < 1:
+            return
+        # Reserve one slot for overflow and bound the size of retained strings.
+        if type(key) is not str or len(key) > 128 or (key not in counter and len(counter) >= limit - 1):
+            key = 'other'
+        counter[key] = counter.get(key, 0) + 1
+    except Exception:
+        pass
+
+
 REDUCTION_BPS = (5, 15, 30)
 _MISSING = MISSING
 
@@ -583,7 +595,15 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
 
 def _candidate(m, instruments, common, books, fees, maker_rate, funding, baseline,
                values, available, leg_cap, interests, now, gaps, *, parsed_books=None,
-               pricing_bounds=None, notional_upper=None, fx_buf=dec(0), _diag=None):
+               pricing_bounds=None, notional_upper=None, fx_buf=dec(0), _diag=None, _leg_diag=None):
+    def rejected(stage, reason):
+        if _leg_diag is not None:
+            try:
+                if stage >= _leg_diag[0]:
+                    _leg_diag[:] = stage, reason
+            except Exception:
+                pass
+
     h = 1 - m
     (l_0, h_0), (l_1, h_1) = pricing_bounds if pricing_bounds is not None else ((dec(1), dec(1)), (dec(1), dec(1)))
     n_0, n_1 = notional_upper if notional_upper is not None else (dec(1), dec(1))
@@ -599,6 +619,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         bid, ask = dec(books[m].bids[0][0]), dec(books[m].asks[0][0])
     price = _project_common_price(instruments[m], ask, 'up') if m else _project_common_price(instruments[m], bid, 'down')
     if not (price > bid > 0 if m else 0 < price < ask) or not _accept_common_price(instruments[m], price):
+        rejected(5, 'invalid_price')
         return None
     if parsed_books is not None:
         levels = parsed_books[h][0] if h else parsed_books[h][1]
@@ -689,17 +710,47 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         dec(values['oi_fraction'])
         if fast and _diag is not None:
             _diag['maker_top_skip'] = _diag.get('maker_top_skip', 0) + 1
+        if _leg_diag is not None:
+            try:
+                with localcontext():
+                    if (carry0 > 0 and excess0 - fee0 - drift >= minimum - eps
+                            and excess0 * frac - fee0 - drift >= target - eps):
+                        rejected(0, 'top_skip_funding')
+                    elif excess0 * frac - fee0 - carry0 - drift < target - eps:
+                        rejected(0, 'top_skip_target')
+                    elif excess0 - fee0 - carry0 - drift < minimum - eps:
+                        rejected(0, 'top_skip_net')
+                    else:
+                        rejected(0, 'top_skip_gap')
+            except Exception:
+                pass
         return None
+
     def evaluate(q, fills, _limits):
         if dec(fills[h]['qty']) != q:
+            rejected(1, 'qty_unfilled')
             return None
         hedge, fee, carry, excess, gap, bound = pricing(dec(fills[h]['deepest']))
         net = excess - fee - carry - fx_buf
         target_net = excess * frac - fee - carry - fx_buf
         if gap > 0 or net < minimum or target_net < target or (price < bound if m else price > bound):
+            if _leg_diag is not None:
+                try:
+                    with localcontext():
+                        if carry > 0 and net + carry >= minimum and target_net + carry >= target and gap <= 0:
+                            rejected(2, 'funding_cost')
+                        elif target_net < target:
+                            rejected(2, 'target_net_below_min')
+                        elif net < minimum:
+                            rejected(2, 'net_below_min')
+                        else:
+                            rejected(2, 'gap_or_bound')
+                except Exception:
+                    pass
             return None
         depth = sum((p * qty for p, qty in levels if (p >= hedge if h else p <= hedge)), dec(0))
         if depth < depth_mult * q * ref:
+            rejected(3, 'hedge_depth')
             return None
         # 买入减空取对齐 tick 后的卖挂限价作名义额下界，卖出减多取吃满数量后的保护卖价。
         deepest = walk(exit_levels, quantity=q)['deepest']
@@ -738,6 +789,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         if not (_accept_common_price(instruments[m], price)
                 and _accept_common_price(instruments[h], hedge)
                 and _accept_common_price(instruments[h], emerg_hedge)):
+            rejected(5, 'invalid_price')
             return None
         min_reduce = min_quantity(m, exit_price, steps[m])
         buy_limit, sell_limit = (hedge, price) if m else (price, hedge)
@@ -752,10 +804,26 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             pair_usd = q * (upper[0] * n_0 + upper[1] * n_1)
             oi_leg0_usd = q * (hedge_upper if m else price) * n_0
             oi_leg1_usd = q * (price if m else max(hedge_upper, ref)) * n_1
-            if (q < max(min_hedge, min_reduce, min_quantity(m, price, steps[m]))
+            min_maker = min_quantity(m, price, steps[m])
+            if (q < max(min_hedge, min_reduce, min_maker)
                     or maker_usd > maker_cap or hedge_max_usd > cap or hedge_exec_usd > cap or pair_usd > available):
+                if _leg_diag is not None:
+                    try:
+                        if q < min_reduce:
+                            rejected(6, 'min_reduce_qty')
+                        elif q < min_hedge:
+                            rejected(6, 'min_hedge_qty')
+                        elif q < min_maker:
+                            rejected(6, 'min_maker_qty')
+                        elif pair_usd > available:
+                            rejected(7, 'available_budget')
+                        else:
+                            rejected(7, 'notional_cap')
+                    except Exception:
+                        pass
                 return None
             if oi_budget is not None and (oi_leg0_usd > oi_budget or oi_leg1_usd > oi_budget):
+                rejected(8, 'oi_budget')
                 return None
         reservation = dict(maker_leg=m, hedge_leg=h, quantity=str(q), maker_price=str(price),
                            hedge_limit_price=str(hedge), hedge_emergency_limit_price=str(emerg_hedge),
@@ -780,6 +848,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         except ValueError as error:
             if str(error) != 'too_thin':
                 raise
+            rejected(4, 'exit_too_thin')
             result = None
         if result is not None:
             accepted[q] = result
@@ -838,11 +907,14 @@ _ORIG_CANDIDATE = _candidate
 
 
 def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
-                baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None) -> MakerQuote:
+                baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None,
+                _leg_diag=None) -> MakerQuote:
     """在同一份共同单位盘口上按目标净收益、对冲深度倍数依次选腿（隔离调用方 Decimal 精度）。"""
     with _maker_decimal_context():
         diag_kw = ({'_diag': _diag} if _diag is not None and _quote_maker_impl is _ORIG_QUOTE_MAKER_IMPL
                    and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else {})
+        if _leg_diag is not None and _quote_maker_impl is _ORIG_QUOTE_MAKER_IMPL and _candidate is _ORIG_CANDIDATE:
+            diag_kw['_leg_diag'] = _leg_diag
         return _quote_maker_impl(
             instruments, books, taker_fees, maker_fees, funding, turnovers,
             baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, fx_band=fx_band, **diag_kw,
@@ -850,7 +922,8 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
 
 
 def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turnovers,
-                      baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None) -> MakerQuote:
+                      baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None,
+                _leg_diag=None) -> MakerQuote:
     if any(len(rows) != 2 for rows in (instruments, books, taker_fees, funding, turnovers, open_interests)):
         raise ValueError('two_legs_required')
     common = [i.common() for i in instruments]
@@ -885,19 +958,31 @@ def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turno
     quotes, gaps = [], []
     diag_kw = ({'_diag': _diag} if _diag is not None and _candidate is _ORIG_CANDIDATE
                and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else {})
+    if _candidate is not _ORIG_CANDIDATE:
+        _leg_diag = None
     for leg, inst in enumerate(instruments):
         if inst.market.key not in maker_fees:
+            if _leg_diag is not None:
+                _inc_bounded(_leg_diag, 'fee_missing')
             continue
         rate = dec(maker_fees[inst.market.key])
+        leg_reject = [0, 'sizing_no_eval'] if _leg_diag is not None else None
+        if leg_reject is not None:
+            diag_kw['_leg_diag'] = leg_reject
         try:
             quote = _candidate(leg, instruments, common, books, fees, max(dec(0), rate), funding,
                                dec(baseline_bps), values, dec(available_usd), dec(leg_cap_usd),
                                open_interests, now, gaps, parsed_books=parsed_books,
                                pricing_bounds=pricing_bounds, notional_upper=notional_upper, fx_buf=fx_buf, **diag_kw)
         except ValueError as error:
-            if str(error) not in ('size_too_small', 'too_thin', 'invalid_price'):
+            reason = str(error)
+            if reason not in ('size_too_small', 'too_thin', 'invalid_price'):
                 raise
+            if _leg_diag is not None:
+                _inc_bounded(_leg_diag, reason)
             continue
+        if leg_reject is not None:
+            _inc_bounded(_leg_diag, 'quoted' if quote else leg_reject[1])
         if quote:
             quotes.append(quote)
     if not quotes:
@@ -934,6 +1019,34 @@ def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, m
     except (IndexError, KeyError, TypeError, ValueError):
         return False, 'maker_adverse_book'
     return True, None
+
+
+def diagnose_resting_hedge_adverse(pair_reservation, hedge_book, remaining_qty) -> str:
+    """Bucket the deepest fill price relative to the resting hedge limit."""
+    try:
+        with _maker_decimal_context():
+            book = book_dict(hedge_book)
+            h, limit = pair_reservation['hedge_leg'], dec(pair_reservation['hedge_limit_price'])
+            if type(h) is not int or h not in (0, 1) or limit <= 0:
+                return 'book_invalid'
+            levels = _levels(book['bids' if h else 'asks'], bids=bool(h))
+            qty = dec(remaining_qty)
+            try:
+                fill = walk(levels, quantity=qty)
+            except ValueError as error:
+                return 'insufficient_qty' if str(error) == 'too_thin' else 'book_invalid'
+            if dec(fill['qty']) != qty:
+                return 'insufficient_qty'
+            deepest = dec(fill['deepest'])
+            breach_bps = ((limit - deepest) if h else (deepest - limit)) / limit * 10000
+            for ceiling, reason in ((0, 'within_limit'), (2, 'breach_le_2bps'), (4, 'breach_2_4bps'),
+                                    (6, 'breach_4_6bps'), (10, 'breach_6_10bps')):
+                if breach_bps <= ceiling:
+                    return reason
+            return 'breach_gt_10bps'
+    except Exception:
+        return 'book_invalid'
+
 
 
 def require_reserved_book(reservation, book, quantity, now, age):
