@@ -17,6 +17,7 @@ from tools.crossex_exec.baseline import (
     BATCH_URLS,
     Baseline,
     _baseline_cold_shards,
+    _baseline_due_ready_cap,
     pair_key,
 )
 from tools.crossex_exec.engine import Engine, _ws_sync_peer_prefetch_mode
@@ -100,6 +101,7 @@ class Wave4ABaselineTuningTests(unittest.TestCase):
         self._env.start()
         self.addCleanup(self._env.stop)
         for k in ('CROSSEX_OPTW_BASELINE_COLD_SHARDS', 'CROSSEX_OPTW_BASELINE_COLD_MIN_KEYS',
+                  'CROSSEX_OPTW_BASELINE_DUE_READY_CAP',
                   'CROSSEX_BASELINE_READER_CACHE_KB', 'CROSSEX_OPTW_P4A_FAST_PATH'):
             os.environ.pop(k, None)
 
@@ -173,6 +175,44 @@ class Wave4ABaselineTuningTests(unittest.TestCase):
                     os.environ['CROSSEX_BASELINE_READER_CACHE_KB'] = bad
                     with store.baseline_reader() as reader:
                         self.assertEqual(reader.db.execute('PRAGMA cache_size').fetchone()[0], -4096, bad[:20])
+
+    def test_due_ready_cap_shatters_thundering_herd_while_keeping_blocked_unbounded(self):
+        self.assertIsNone(_baseline_due_ready_cap())
+        for bad in ('', '0', '31', '2049', '-1', 'abc', '9' * 10000):
+            os.environ['CROSSEX_OPTW_BASELINE_DUE_READY_CAP'] = bad
+            self.assertIsNone(_baseline_due_ready_cap(), bad[:20])
+        os.environ['CROSSEX_OPTW_BASELINE_DUE_READY_CAP'] = '384'
+        self.assertEqual(_baseline_due_ready_cap(), 384)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with Store(Path(tmp) / 'herd.db') as store:
+                keys = [f'C{i}|binance|bybit' for i in range(10)]
+                with store.transaction():
+                    # 2 个 blocked=1 到期 + 1 个 checked_at=NULL 脏行 + 7 个常规 ready=1 到期（不同过期时间）
+                    for idx, k in enumerate(keys):
+                        if idx < 2:
+                            store.db.execute(
+                                'INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                (k, '100', '1', 500, NOW - 20000, NOW, 1, 1, NOW - 610, NOW - 610),
+                            )
+                        elif idx == 2:
+                            store.db.execute(
+                                'INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                (k, '1', '1', 500, NOW - 20000, NOW, 1, 0, None, NOW - 610),
+                            )
+                        else:
+                            # idx=3 最老 (NOW-700)，idx=9 最新 (NOW-640)
+                            store.db.execute(
+                                'INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?)',
+                                (k, '1', '1', 500, NOW - 20000, NOW, 1, 0, NOW - 700 + (idx - 3) * 10, NOW - 610),
+                            )
+                # ready_due_limit=None（默认）返回全部 10 个
+                unbounded = store.priority_baseline_keys(keys, NOW, 600, lambda: True, limit=16)
+                self.assertEqual(set(unbounded), set(keys))
+                # ready_due_limit=2：全部 3 个 critical (2 blocked + 1 NULL) 必须全返回 + 最老 2 个 ready (idx 3, 4)
+                capped = store.priority_baseline_keys(keys, NOW, 600, lambda: True, limit=16, ready_due_limit=2)
+                self.assertEqual(capped[:3], keys[:3])
+                self.assertEqual(capped[3:], [keys[3], keys[4]])
 
 
 class Wave4B1DexPeersResidencyTests(unittest.TestCase):

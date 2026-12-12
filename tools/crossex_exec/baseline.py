@@ -64,7 +64,7 @@ MAX_BASELINE_COLD_SHARDS = 40
 
 
 def _baseline_cold_shards() -> int:
-    """读取冷基线轮转分片数：默认 10 保持既有测试契约，支持 [10, 40] 严格正整数配置（东京推荐 18，为 600s 复查留 60s 余量）。"""
+    """读取冷基线轮转分片数：默认 10 保持既有测试契约，支持 [10, 40] 严格正整数配置。"""
     raw = os.environ.get('CROSSEX_OPTW_BASELINE_COLD_SHARDS')
     if not isinstance(raw, str):
         return DEFAULT_BASELINE_COLD_SHARDS
@@ -78,6 +78,23 @@ def _baseline_cold_shards() -> int:
     if MIN_BASELINE_COLD_SHARDS <= val <= MAX_BASELINE_COLD_SHARDS:
         return val
     return DEFAULT_BASELINE_COLD_SHARDS
+
+
+def _baseline_due_ready_cap() -> int | None:
+    """读取每轮例行 ready=1 到期重算上限：默认 None 不限制；配置 [32, 2048] 可在多轮内平滑打散僵尸惊群（blocked 与新就绪始终不限）。"""
+    raw = os.environ.get('CROSSEX_OPTW_BASELINE_DUE_READY_CAP')
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return None
+    norm = text.lstrip('0') or '0'
+    if len(norm) > 4:
+        return None
+    val = int(norm)
+    if 32 <= val <= 2048:
+        return val
+    return None
 
 
 def _baseline_revision_clean(revision, entry):
@@ -1689,7 +1706,20 @@ class Baseline:
         minimum = int(os.environ.get('CROSSEX_OPTW_BASELINE_COLD_MIN_KEYS', '512'))
         rotate = sum(map(len, cold)) > minimum
         due_added = 0
-        for selected, candidates, stamp in zip(hot, cold, (now, sample_now)):
+        ready_cap = _baseline_due_ready_cap()
+        prio_fn = (reader or self.store).priority_baseline_keys
+        supports_ready_cap = 'ready_due_limit' in inspect.signature(prio_fn).parameters
+        # 将每轮例行 ready=1 过期重算配额按 V1/V2 候选比例拆分，防止某一类独自吃光另一类配额引发单边积压。
+        v1_cold_n, v2_cold_n = len(cold[0]), len(cold[1])
+        if ready_cap is not None:
+            if v1_cold_n and v2_cold_n:
+                v2_share = max(16, min(ready_cap - 16, round(ready_cap * v2_cold_n / (v1_cold_n + v2_cold_n))))
+                group_caps = (ready_cap - v2_share, v2_share)
+            else:
+                group_caps = (ready_cap, ready_cap)
+        else:
+            group_caps = (None, None)
+        for selected, candidates, stamp, g_cap in zip(hot, cold, (now, sample_now), group_caps):
             if not rotate:
                 selected.extend(candidates)
                 continue
@@ -1698,8 +1728,10 @@ class Baseline:
                 (selected if crc32(key.encode('ascii')) % shards == slot else deferred).append(key)
             # New and due rows can run early without turning a cold start into a full scan.
             extra = min(16, max(1, len(candidates) // shards))
-            priority = (reader or self.store).priority_baseline_keys(
-                deferred, stamp, RECHECK_SECONDS, active, limit=extra)
+            if supports_ready_cap and g_cap is not None:
+                priority = prio_fn(deferred, stamp, RECHECK_SECONDS, active, limit=extra, ready_due_limit=g_cap)
+            else:
+                priority = prio_fn(deferred, stamp, RECHECK_SECONDS, active, limit=extra)
             due_added += len(priority)
             selected.extend(priority)
         with self._diag_lock:

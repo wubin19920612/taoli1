@@ -1983,9 +1983,10 @@ class Store(PublicStore):
                 break
         return total
 
-    def priority_baseline_keys(self, keys, now, recheck_seconds, active, *, limit):
-        """Always return every due latch check/renewal (blocked, ready, or crossing ready), plus bounded new keys."""
-        due_latch = []
+    def priority_baseline_keys(self, keys, now, recheck_seconds, active, *, limit, ready_due_limit=None):
+        """Always return every due blocked/corrupt/crossing-ready key; optionally cap routine ready=1 rechecks oldest-first."""
+        due_critical = []
+        due_ready = []
         extra = []
         keys = list(dict.fromkeys(keys))
         cutoff = now - recheck_seconds
@@ -1993,12 +1994,13 @@ class Store(PublicStore):
         since_bkt = int(since // SAMPLE_SECONDS)
         now_bkt = int(now // SAMPLE_SECONDS)
         bounds = (since_bkt, now_bkt, since, now)
+        cap_ready = (type(ready_due_limit) is int and ready_due_limit > 0)
         for start in range(0, len(keys), 500):
             batch = keys[start:start + 500]
             values = ','.join(['(?)'] * len(batch))
             due_sql = (
                 f'WITH candidates(key) AS (VALUES {values}) '
-                'SELECT c.key FROM candidates c '
+                'SELECT c.key, s.blocked, s.ready, s.checked_at FROM candidates c '
                 'JOIN baseline_state s ON s.key=c.key '
                 'WHERE ((s.blocked=1 OR s.ready=1) '
                 'AND (s.checked_at IS NULL OR s.checked_at<=? OR s.checked_at>?)) '
@@ -2022,10 +2024,17 @@ class Store(PublicStore):
             with self.lock:
                 if not active():
                     break
-                due_latch.extend(row[0] for row in self.db.execute(
+                for row in self.db.execute(
                     due_sql,
                     [*batch, cutoff, now, now, *bounds, *bounds, *bounds, *bounds],
-                ))
+                ):
+                    key, blocked, ready, checked_at = row[0], row[1], row[2], row[3]
+                    if (cap_ready and not blocked and ready
+                            and type(checked_at) in (int, float)
+                            and math.isfinite(checked_at) and checked_at <= cutoff):
+                        due_ready.append((float(checked_at), key))
+                    else:
+                        due_critical.append(key)
                 rem = limit - len(extra)
                 if rem > 0:
                     extra_sql = (
@@ -2034,6 +2043,11 @@ class Store(PublicStore):
                         'WHERE s.key IS NULL LIMIT ?'
                     )
                     extra.extend(row[0] for row in self.db.execute(extra_sql, [*batch, rem]))
+        if cap_ready and due_ready:
+            due_ready.sort()
+            due_latch = due_critical + [k for _, k in due_ready[:ready_due_limit]]
+        else:
+            due_latch = due_critical
         if not due_latch:
             return extra
         seen = set(due_latch)
