@@ -149,6 +149,17 @@ def _floor_level(legs, values, now, bps, snapshots):
     return math.nextafter(float((bps + required - 1) / 10000), -math.inf), expiry
 
 
+def _maker_leg_preference_key(cand, evidence, instruments, books, turnovers):
+    m = cand['maker_leg']
+    bid, ask = dec(books[m].bids[0][0]), dec(books[m].asks[0][0])
+    spread = (ask - bid) / ((ask + bid) / 2) * 10000
+    top_p, top_q = (books[m].asks if m else books[m].bids)[0]
+    mult = dec(cand['hedge_depth_mult'])
+    return (int(mult >= 6), int(instruments[m].market.exchange != evidence.get('outlier_exchange')),
+            -spread, dec(cand['hedge_depth_usd']), -dec(top_p) * dec(top_q), dec(turnovers[m]),
+            dec(cand['target_net_bps']), mult)
+
+
 def _p4a_enabled():
     return os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
 
@@ -5227,7 +5238,10 @@ class Engine:
             reference = self.reference_snapshot(instruments)
             outlier_now = self.clock()
             last_outlier_error = None
-            for idx, cand in enumerate(candidates):
+            pref_mode, tolerance = maker.leg_pref_config()
+            qualified = []
+            funnel = getattr(self, '_ws_funnel', None)
+            for cand in candidates:
                 missing = [n for n in routed_legs if n not in cand['sizing']['oi_legs_used']]
                 if missing:
                     raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
@@ -5244,14 +5258,32 @@ class Engine:
                         continue
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
                     raise
-                quote = cand
-                if idx > 0:
-                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_alt_leg_rescued')
-                break
-            else:
-                _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
+                qualified.append((cand, evidence))
+                if pref_mode == 'off':
+                    break
+            if not qualified:
+                _inc_bounded(funnel, 'maker_outlier_rejected')
                 raise last_outlier_error
+            quote, evidence = qualified[0]
+            if quote is not candidates[0]:
+                _inc_bounded(funnel, 'maker_outlier_alt_leg_rescued')
+            if len(qualified) == 2:
+                primary, alt = qualified
+                net_gap = dec(quote['target_net_bps']) - dec(alt[0]['target_net_bps'])
+                if net_gap <= tolerance:
+                    preferred = max(qualified, key=lambda pair: _maker_leg_preference_key(
+                        *pair, instruments, books, turnovers))
+                    if preferred is alt:
+                        _inc_bounded(funnel, f'leg_pref_{pref_mode}_flipped')
+                        if pref_mode == 'live':
+                            quote, evidence = alt
             limits.books(books, self.clock())
+            for flag, metric in (('dynamic_hedge_widened', 'dynamic_hedge_live_widened'),
+                                 ('dynamic_hedge_shadow_price', 'dynamic_hedge_shadow_widened'),
+                                 ('inside_tick_applied', 'inside_tick_live_applied'),
+                                 ('inside_tick_shadow_eligible', 'inside_tick_shadow_eligible')):
+                if quote.get(flag):
+                    _inc_bounded(funnel, metric)
             quote.update(taker_fees=fees)
             if fx_band is not None and instruments[0].spec.quote != instruments[1].spec.quote:
                 quote['fx_band'] = deepcopy(fx_band)

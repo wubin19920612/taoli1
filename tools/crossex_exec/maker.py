@@ -66,6 +66,7 @@ class MakerReservation(TypedDict, total=False):
     quantity: str
     maker_price: str
     hedge_limit_price: str
+    hedge_depth_limit_price: str
     hedge_emergency_limit_price: str
     hedge_max_usd: str
     hedge_max_native_notional: str
@@ -75,7 +76,15 @@ class MakerReservation(TypedDict, total=False):
     reserved_upper_price: list[str]
 
 
-class MakerQuote(TypedDict):
+class _QuoteOptions(TypedDict, total=False):
+    hedge_pricing_price: str
+    dynamic_hedge_widened: bool
+    dynamic_hedge_shadow_price: str
+    inside_tick_applied: bool
+    inside_tick_shadow_eligible: bool
+
+
+class MakerQuote(_QuoteOptions):
     maker_leg: int
     hedge_leg: int
     quantity: str
@@ -546,7 +555,8 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
         if (price <= dec(books[m].bids[0][0]) if m else price >= dec(books[m].asks[0][0])):
             raise ValueError('maker_would_cross')
         levels = _levels(books[h].bids if h else books[h].asks, bids=bool(h))
-        depth = sum(p * q for p, q in levels if (p >= hedge if h else p <= hedge))
+        depth_limit = dec(reservation.get('hedge_depth_limit_price', reservation['hedge_limit_price']))
+        depth = sum(p * q for p, q in levels if (p >= depth_limit if h else p <= depth_limit))
         if depth < dec(values.get('maker_min_hedge_depth_mult', 3)) * quantity * levels[0][0]:
             raise ValueError('maker_adverse_book')
     def _funding_age_ok(row):
@@ -607,9 +617,51 @@ def _sell_hedge_headroom_bps(values=None) -> Decimal:
     return bps
 
 
+def _strategy_config(name, field, default, maximum):
+    prefix = 'CROSSEX_OPTW2_' + name
+    mode = os.getenv(prefix + '_MODE', 'off').strip().lower()
+    if mode not in ('off', 'shadow', 'live'):
+        raise ValueError('invalid_' + name.lower() + '_mode')
+    raw = os.getenv(prefix + '_' + field, default).strip()
+    try:
+        bps = dec(raw)
+    except (ValueError, TypeError, ArithmeticError):
+        raise ValueError('invalid_' + name.lower() + '_' + field.lower()) from None
+    if '_' in raw or not bps.is_finite() or not 0 <= bps <= maximum:
+        raise ValueError('invalid_' + name.lower() + '_' + field.lower())
+    return mode, bps
+
+
+def dynamic_hedge_config() -> tuple[str, Decimal]:
+    return _strategy_config('DYNAMIC_HEDGE', 'MAX_BPS', '4', 6)
+
+
+def inside_tick_config() -> tuple[str, Decimal]:
+    return _strategy_config('INSIDE_TICK', 'MAX_COST_BPS', '1', 2)
+
+
+def leg_pref_config() -> tuple[str, Decimal]:
+    return _strategy_config('LEG_PREF', 'TOLERANCE_BPS', '2', 4)
+
+
+def _inside_tick_price(inst, m, bid, ask, base_price, max_cost_bps) -> Decimal | None:
+    if base_price <= 0:
+        return None
+    try:
+        improved = _step_common_price(inst, base_price, 'down' if m else 'up')
+    except ValueError:
+        return None
+    if ((improved > bid > 0 if m else 0 < improved < ask)
+            and _accept_common_price(inst, improved)
+            and abs(improved - base_price) / base_price * 10000 <= max_cost_bps):
+        return improved
+    return None
+
+
 def _candidate(m, instruments, common, books, fees, maker_rate, funding, baseline,
                values, available, leg_cap, interests, now, gaps, *, parsed_books=None,
-               pricing_bounds=None, notional_upper=None, fx_buf=dec(0), _diag=None, _leg_diag=None):
+               pricing_bounds=None, notional_upper=None, fx_buf=dec(0), _diag=None, _leg_diag=None,
+               maker_price_override=None, dynamic_config=None):
     def rejected(stage, reason):
         if _leg_diag is not None:
             try:
@@ -631,7 +683,10 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         bid, ask = m_bids[0][0], m_asks[0][0]
     else:
         bid, ask = dec(books[m].bids[0][0]), dec(books[m].asks[0][0])
-    price = _project_common_price(instruments[m], ask, 'up') if m else _project_common_price(instruments[m], bid, 'down')
+    dyn_mode, dyn_max = dynamic_config or dynamic_hedge_config()
+    price = maker_price_override
+    if price is None:
+        price = _project_common_price(instruments[m], ask, 'up') if m else _project_common_price(instruments[m], bid, 'down')
     if not (price > bid > 0 if m else 0 < price < ask) or not _accept_common_price(instruments[m], price):
         rejected(5, 'invalid_price')
         return None
@@ -676,6 +731,12 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                  _project_common_price(instruments[h], deepest * (1 + buffer / 10000), 'up'))
         if hedge <= 0 or not _accept_common_price(instruments[h], hedge):
             raise ValueError('invalid_price')
+        result = price_edge(hedge)
+        if pricing_memo is not None:
+            pricing_memo[key] = result
+        return result
+
+    def price_edge(hedge):
         fee, carry, excess, required = _reserved_edge(
             m, price, hedge, fees, maker_rate, funding, baseline, values, now,
             pricing_bounds=pricing_bounds, fx_buf=fx_buf, cross_quote=cross_quote,
@@ -683,10 +744,58 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         rho = 1 + (baseline + required) / 10000
         bound = (_project_common_price(instruments[m], hedge * rho * h_0 / l_1, 'up') if m
                  else _project_common_price(instruments[m], hedge * l_1 / (rho * h_0), 'down'))
-        result = hedge, fee, carry, excess, required - excess, bound
-        if pricing_memo is not None:
-            pricing_memo[key] = result
-        return result
+        return hedge, fee, carry, excess, required - excess, bound
+
+    def widened_edge(deepest, base, emergency):
+        inst = instruments[h]
+        anchor = base[0]
+        if h:
+            cap_px = max(emergency, _project_common_price(inst, deepest * (1 - dyn_max / 10000), 'up'))
+        else:
+            cap_px = min(emergency, _project_common_price(inst, deepest * (1 + dyn_max / 10000), 'down'))
+        if (cap_px >= anchor if h else cap_px <= anchor):
+            return base
+
+        def _valid_normal(px):
+            ordered = emergency <= px <= anchor if h else anchor <= px <= emergency
+            actual = (1 - px / deepest if h else px / deepest - 1) * 10000
+            if not ordered or actual > dyn_max or not _accept_common_price(inst, px):
+                return None, None
+            edge = price_edge(px)
+            _, fee, carry, excess, gap, bound = edge
+            if (gap <= 0 and excess - fee - carry - fx_buf >= minimum
+                    and excess * frac - fee - carry - fx_buf >= target
+                    and (price >= bound if m else price <= bound)):
+                return edge, gap
+            return None, gap
+
+        best, outside_gap = _valid_normal(cap_px)
+        if best is not None:
+            return best
+        best, outside = base, cap_px
+        for _ in range(6):
+            inside = best[0]
+            # Estimate the break-even grid point from the gap in quote currency.
+            # The estimate only selects the next probe. Every price is rechecked.
+            probe = (inside + outside) / 2
+            if outside_gap is not None and outside_gap > 0:
+                slack = -best[4] * (inside if m else price)
+                deficit = outside_gap * (outside if m else price)
+                probe = inside + (outside - inside) * slack / (slack + deficit)
+            try:
+                mid = _project_common_price(inst, probe, 'up' if h else 'down')
+                if mid == inside:
+                    mid = _step_common_price(inst, inside, 'down' if h else 'up')
+            except ValueError:
+                break
+            if mid == outside:
+                break
+            edge, gap = _valid_normal(mid)
+            if edge is None:
+                outside, outside_gap = mid, gap
+            else:
+                best = edge
+        return best
 
     hedge0, fee0, carry0, excess0, gap0, _ = pricing(ref)
     gaps.append(gap0)
@@ -747,7 +856,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             rejected(1, 'qty_unfilled')
             return None
         deepest_raw = dec(fills[h]['deepest'])
-        hedge, fee, carry, excess, gap, bound = pricing(deepest_raw)
+        base = pricing(deepest_raw)
+        hedge_base, fee, carry, excess, gap, bound = base
         net = excess - fee - carry - fx_buf
         target_net = excess * frac - fee - carry - fx_buf
         if gap > 0 or net < minimum or target_net < target or (price < bound if m else price > bound):
@@ -765,7 +875,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                 except Exception:
                     pass
             return None
-        depth = sum((p * qty for p, qty in levels if (p >= hedge if h else p <= hedge)), dec(0))
+        depth = sum((p * qty for p, qty in levels if (p >= hedge_base if h else p <= hedge_base)), dec(0))
         if depth < depth_mult * q * ref:
             rejected(3, 'hedge_depth')
             return None
@@ -773,24 +883,18 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         deepest = walk(exit_levels, quantity=q)['deepest']
         m_grid = common[m].price_grid() if getattr(common[m], 'price_grid_kind', None) else None
         exit_price = price if m else dec(reduction_limit_price(deepest, 'sell', common[m].tick, exit_bps, grid=m_grid))
-        def min_quantity(leg, at_price, increment):
-            spec = common[leg].spec
-            return ceil_step(max(dec(spec.min_qty), dec(spec.min_notional) / at_price), increment)
-
         emerg_bps = dec(max(REDUCTION_BPS))
         if h == 0:
-            raw_emerg = _project_common_price(instruments[h], hedge * (1 + emerg_bps / 10000), 'up')
-            stepped = _step_common_price(instruments[h], hedge, 'up')
+            raw_emerg = _project_common_price(instruments[h], hedge_base * (1 + emerg_bps / 10000), 'up')
+            stepped = _step_common_price(instruments[h], hedge_base, 'up')
             emerg_hedge = max(raw_emerg, stepped)
-            hedge_upper = emerg_hedge
-            min_hedge = min_quantity(h, hedge, step)
         else:
             try:
-                raw_emerg = _project_common_price(instruments[h], hedge * (1 - emerg_bps / 10000), 'down')
+                raw_emerg = _project_common_price(instruments[h], hedge_base * (1 - emerg_bps / 10000), 'down')
             except ValueError:
                 raw_emerg = dec(0)
             try:
-                stepped = _step_common_price(instruments[h], hedge, 'down')
+                stepped = _step_common_price(instruments[h], hedge_base, 'down')
             except ValueError:
                 stepped = dec(0)
             if raw_emerg > 0 and stepped > 0:
@@ -800,14 +904,40 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
             elif stepped > 0:
                 emerg_hedge = stepped
             else:
-                emerg_hedge = hedge
-            hedge_upper = hedge
-            min_hedge = min_quantity(h, emerg_hedge, step)
+                emerg_hedge = hedge_base
         if not (_accept_common_price(instruments[m], price)
-                and _accept_common_price(instruments[h], hedge)
+                and _accept_common_price(instruments[h], hedge_base)
                 and _accept_common_price(instruments[h], emerg_hedge)):
             rejected(5, 'invalid_price')
             return None
+
+        widened = base
+        if dyn_mode != 'off' and dyn_max > buffer:
+            widened = widened_edge(deepest_raw, base, emerg_hedge)
+        if dyn_mode == 'live' and widened != base:
+            quote = reserve(q, deepest_raw, depth, exit_price, hedge_base, emerg_hedge, widened)
+            if quote is not None:
+                quote['reservation']['hedge_depth_limit_price'] = str(hedge_base)
+                quote.update(hedge_pricing_price=str(hedge_base), dynamic_hedge_widened=True)
+                return quote
+        quote = reserve(q, deepest_raw, depth, exit_price, hedge_base, emerg_hedge, base)
+        if quote is not None and dyn_mode != 'off':
+            quote['hedge_pricing_price'] = str(hedge_base)
+            if dyn_mode == 'shadow' and widened != base:
+                quote['dynamic_hedge_shadow_price'] = str(widened[0])
+        return quote
+
+    def reserve(q, deepest_raw, depth, exit_price, hedge_base, emerg_hedge, edge):
+        hedge, fee, carry, excess, _, bound = edge
+        net = excess - fee - carry - fx_buf
+        target_net = excess * frac - fee - carry - fx_buf
+
+        def min_quantity(leg, at_price, increment):
+            spec = common[leg].spec
+            return ceil_step(max(dec(spec.min_qty), dec(spec.min_notional) / at_price), increment)
+
+        hedge_upper = hedge if h else emerg_hedge
+        min_hedge = min_quantity(h, emerg_hedge if h else min(hedge_base, hedge), step)
         min_reduce = min_quantity(m, exit_price, steps[m])
         buy_limit, sell_limit = (hedge, price) if m else (price, hedge)
         buy_upper = hedge_upper if m else buy_limit
@@ -923,7 +1053,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                      hard_leg_usd=leg_cap, edge_check=edge_check,
                      depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
                      extra_step_levels=(exit_levels,), extra_quantities=extra_q,
-                     search_all_segments=True)
+                     search_all_segments=True,
+                     **({'passive_prices': {m: price}} if maker_price_override is not None else {}))
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:
@@ -1013,8 +1144,30 @@ def _quote_maker_candidates_impl(instruments, books, taker_fees, maker_fees, fun
     quotes, gaps = [], []
     diag_kw = ({'_diag': _diag} if _diag is not None and _candidate is _ORIG_CANDIDATE
                and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else {})
+    tick_mode, tick_cost = inside_tick_config()
+    dynamic = dynamic_hedge_config()
     if _candidate is not _ORIG_CANDIDATE:
         _leg_diag = None
+    common_kwargs = dict(parsed_books=parsed_books, pricing_bounds=pricing_bounds,
+                         notional_upper=notional_upper, fx_buf=fx_buf)
+    if _candidate is _ORIG_CANDIDATE:
+        common_kwargs['dynamic_config'] = dynamic
+    soft_errors = ('size_too_small', 'too_thin', 'invalid_price')
+
+    def try_inside(args, leg, inst, diagnostics=None):
+        bids, asks = parsed_books[leg]
+        bid, ask = bids[0][0], asks[0][0]
+        try:
+            base = _project_common_price(inst, ask if leg else bid, 'up' if leg else 'down')
+            improved = _inside_tick_price(inst, leg, bid, ask, base, tick_cost)
+            if improved is not None:
+                return _candidate(*args, [], maker_price_override=improved, **common_kwargs,
+                                  **({'_diag': diagnostics} if diagnostics is not None else {}))
+        except ValueError as error:
+            if str(error) not in soft_errors:
+                raise
+        return None
+
     for leg, inst in enumerate(instruments):
         if inst.market.key not in maker_fees:
             if _leg_diag is not None:
@@ -1024,14 +1177,23 @@ def _quote_maker_candidates_impl(instruments, books, taker_fees, maker_fees, fun
         leg_reject = [0, 'sizing_no_eval'] if _leg_diag is not None else None
         if leg_reject is not None:
             diag_kw['_leg_diag'] = leg_reject
+        args = (leg, instruments, common, books, fees, max(dec(0), rate), funding,
+                dec(baseline_bps), values, dec(available_usd), dec(leg_cap_usd), open_interests, now)
+        quote = None
+        if tick_mode == 'live':
+            trial_diag = {} if '_diag' in diag_kw else None
+            quote = try_inside(args, leg, inst, trial_diag)
+            if quote:
+                quote['inside_tick_applied'] = True
+                if trial_diag:
+                    for key, count in trial_diag.items():
+                        _diag[key] = _diag.get(key, 0) + count
         try:
-            quote = _candidate(leg, instruments, common, books, fees, max(dec(0), rate), funding,
-                               dec(baseline_bps), values, dec(available_usd), dec(leg_cap_usd),
-                               open_interests, now, gaps, parsed_books=parsed_books,
-                               pricing_bounds=pricing_bounds, notional_upper=notional_upper, fx_buf=fx_buf, **diag_kw)
+            if not quote:
+                quote = _candidate(*args, gaps, **common_kwargs, **diag_kw)
         except ValueError as error:
             reason = str(error)
-            if reason not in ('size_too_small', 'too_thin', 'invalid_price'):
+            if reason not in soft_errors:
                 raise
             if _leg_diag is not None:
                 _inc_bounded(_leg_diag, reason)
@@ -1039,6 +1201,8 @@ def _quote_maker_candidates_impl(instruments, books, taker_fees, maker_fees, fun
         if leg_reject is not None:
             _inc_bounded(_leg_diag, 'quoted' if quote else leg_reject[1])
         if quote:
+            if tick_mode == 'shadow' and try_inside(args, leg, inst):
+                quote['inside_tick_shadow_eligible'] = True
             quotes.append(quote)
     if not quotes:
         error = ValueError('review_rejected')
