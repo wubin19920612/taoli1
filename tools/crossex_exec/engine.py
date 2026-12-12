@@ -6462,9 +6462,19 @@ class Engine:
                                 or pair.get('hedge_ws_session') != self.ws_session):
                             raise AdmissionError('book_epoch')
                         pair.update(hedge_ws_epoch=token.epochs[0], hedge_ws_session=self.ws_session)
+                        reg_now = self.clock()
+                        reg_insts = [Instrument.load(raw) for raw in pair['instruments']]
+                        nu_reg_kw = {}
+                        if (leg == 1 and reg_insts[leg].spec.quote != 'USDT'
+                                and 'hedge_exec_max_usd' in reservation):
+                            fx_reg = self._trading_fx_band(reg_insts, reg_now)
+                            _, _, nu_reg_all, _ = maker._maker_fx_factors(
+                                reg_insts, fx_reg, reg_now, pair['config_at_open']['values'])
+                            nu_reg_kw = _supported_options(
+                                maker.require_reserved_book, notional_upper_h=nu_reg_all[leg])
                         maker.require_reserved_book(pair['maker_reservation'], books[0],
-                                                    remaining, self.clock(),
-                                                    limits.book_age_seconds)
+                                                    remaining, reg_now,
+                                                    limits.book_age_seconds, **nu_reg_kw)
                     except ValueError:
                         self.ws_books.bus.invalidate((key,))
 

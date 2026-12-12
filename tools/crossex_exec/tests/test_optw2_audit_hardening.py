@@ -418,6 +418,50 @@ class OptW2AuditHardeningTests(unittest.TestCase):
                 self.assertEqual(removed, 3)
                 self.assertIn(None, invalidated)
 
+    def test_13_register_resting_passes_non_usdt_fx_upper_bound(self):
+        # 复现 nu=0.99904410 < 1 时 _register_resting 必须透传 FX 上界避免误触发 bus.invalidate；FX 缺失时必须失效。
+        legs = [_inst('gate', quote='USDT'), _inst('hyperliquid', quote='USDC')]
+        values = {k: v['default'] for k, v in settings.SCHEMA.items()}
+        values.update(max_book_age_seconds=1)
+        r = dict(maker_leg=0, hedge_leg=1, quantity='0.15', maker_price='99.000',
+                 hedge_limit_price='99.9800', hedge_exec_max_usd='14.9856615000')
+        bk = _book('100.000', '100.010', '10', '10')
+        pair = dict(
+            id='p_reg_fx', base='BTC', maker_phase='RESTING', maker_cid='m1',
+            instruments=[i.dump() for i in legs],
+            config_at_open=dict(values=values),
+            maker_reservation=r,
+        )
+        bus = SimpleNamespace(register_hedge=Mock(), invalidate=Mock())
+        eng = engine.Engine.__new__(engine.Engine)
+        eng.clock = lambda: NOW
+        eng.phase3_mode = 2
+        eng.ws_session = 1
+        eng.ws_books = SimpleNamespace(bus=bus)
+        eng.ws_markets = {legs[1].market.key: legs[1]}
+        eng.opening_limits = OpeningLimits(values)
+        eng._ws_snapshot = lambda *a, **k: ([bk], SimpleNamespace(epochs=[(legs[1].market.key, 1)]))
+        fx_rows = [
+            dict(venue='okx', base='USDC', quote='USDT', market_type='spot', symbol='USDC-USDT',
+                 bid='0.9970', ask='0.9972', at=NOW, received_at=NOW),
+            dict(venue='bitget', base='USDC', quote='USDT', market_type='spot', symbol='USDCUSDT',
+                 bid='0.9970', ask='0.9972', at=NOW, received_at=NOW),
+            dict(venue='bybit', base='USDC', quote='USDT', market_type='spot', symbol='USDCUSDT',
+                 bid='0.9970', ask='0.9972', at=NOW, received_at=NOW),
+        ]
+        fx_band = trading_fx_band('USDC', fx_rows, NOW)
+        _, _, nu_all, _ = maker._maker_fx_factors(legs, fx_band, NOW, values)
+        self.assertLess(nu_all[1], dec(1))
+        # 令预留上限恰等于 15 * nu_all[1]（< 15），若按默认 nu=1 折算必误拒，透传 nu_all[1] 则正常放行。
+        r['hedge_exec_max_usd'] = str(dec('15') * nu_all[1])
+        eng._trading_fx_band = Mock(return_value=fx_band)
+        eng._register_resting(pair)
+        bus.invalidate.assert_not_called()
+        # FX 缺失时必须 fail-closed 触发 bus.invalidate
+        eng._trading_fx_band = Mock(side_effect=ValueError('fx_missing'))
+        eng._register_resting(pair)
+        bus.invalidate.assert_called_once_with((legs[1].market.key,))
+
 
 if __name__ == '__main__':
     unittest.main()
