@@ -27,7 +27,26 @@ CHALLENGER_MARGIN = 1.20
 ROTATION_WINDOW_SECONDS = 300.0
 MAX_ROTATIONS_PER_WINDOW = 2
 MAX_DEX_PEERS = 2
+MIN_DEX_PEERS = 2
+MAX_DEX_PEERS_CAP = 4
 MAX_CEX_LEGS = 4
+
+
+def _ws_dex_peers() -> int:
+    """读取 DEX 包最大 CEX 旁观所数量：默认保持 2 兼容既有单测，支持 [2, 4] 配置（东京开 3 凑齐 4 所实时 WS）。"""
+    raw = os.environ.get('CROSSEX_WS_DEX_PEERS')
+    if not isinstance(raw, str):
+        return MAX_DEX_PEERS
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return MAX_DEX_PEERS
+    norm = text.lstrip('0') or '0'
+    if len(norm) > 1:
+        return MAX_DEX_PEERS
+    val = int(norm)
+    if MIN_DEX_PEERS <= val <= MAX_DEX_PEERS_CAP:
+        return val
+    return MAX_DEX_PEERS
 EXPLORE_MIN_WAIT_BONUS = 10.0
 
 # 可交易优先评分与边界滞回参数：
@@ -983,6 +1002,7 @@ class ResidencyPlanner:
                 challenger_group,
                 quotes,
                 edge_fn,
+                max_peers=_ws_dex_peers(),
                 dex_live_exchanges=dex_live_exchanges,
                 locked_keys=None,
             )

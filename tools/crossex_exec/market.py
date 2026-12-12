@@ -671,6 +671,33 @@ class MarketData:
         options = {} if deadline is None else {'deadline': deadline}
         return self._books(instruments,parse_execution_book,opening_books=True,timings=timings,**options)
 
+    def peer_reference_books(self, instruments, *, deadline=None, errors=None, mono_out=None):
+        """非开仓旁观参考盘口拉取：走普通 public queue (priority=1)，绝不抢占 opening_queue/opening_pool，仍强制解析交易所时钟并在解析入口成对采集接收单调钟。"""
+        instruments = tuple(instruments)
+        if not instruments:
+            return []
+        stamps = [None] * len(instruments)
+        items = []
+        for idx, inst in enumerate(instruments):
+            ex = inst.market.exchange
+            if ex not in BATCH_URLS:
+                raise ValueError('unsupported_peer_exchange')
+            url = (endpoint(inst.market, 'depth').replace('/fapi/v1/', '/fapi/v3/')
+                   if ex == 'aster' else endpoint(inst.market, 'depth'))
+
+            def _parse(data, i=inst, pos=idx):
+                recv_wall = self.clock()
+                recv_mono = time.monotonic()
+                book = parse_execution_book(i.market, i.spec, data, recv_wall)
+                stamps[pos] = recv_mono
+                return book
+
+            items.append((ex, url, _parse))
+        rows = self.batch(items, priority=1, partial=True, opening_books=False, deadline=deadline, errors=errors)
+        if mono_out is not None:
+            mono_out.extend(stamps)
+        return rows
+
     def _books(self,instruments,parser,**batch_options):
         instruments = tuple(instruments)
         if not any(i.market.exchange in DEX_EXCHANGES for i in instruments):

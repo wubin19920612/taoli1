@@ -58,6 +58,26 @@ BASELINE_HINT_SQL = (
     " WHERE s.key=?"
 )
 RECHECK_SECONDS = 600
+DEFAULT_BASELINE_COLD_SHARDS = 10
+MIN_BASELINE_COLD_SHARDS = 10
+MAX_BASELINE_COLD_SHARDS = 40
+
+
+def _baseline_cold_shards() -> int:
+    """读取冷基线轮转分片数：默认 10 保持既有测试契约，支持 [10, 40] 严格正整数配置（东京推荐 18，为 600s 复查留 60s 余量）。"""
+    raw = os.environ.get('CROSSEX_OPTW_BASELINE_COLD_SHARDS')
+    if not isinstance(raw, str):
+        return DEFAULT_BASELINE_COLD_SHARDS
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return DEFAULT_BASELINE_COLD_SHARDS
+    norm = text.lstrip('0') or '0'
+    if len(norm) > 2:
+        return DEFAULT_BASELINE_COLD_SHARDS
+    val = int(norm)
+    if MIN_BASELINE_COLD_SHARDS <= val <= MAX_BASELINE_COLD_SHARDS:
+        return val
+    return DEFAULT_BASELINE_COLD_SHARDS
 
 
 def _baseline_revision_clean(revision, entry):
@@ -779,12 +799,16 @@ class Baseline:
         self._v2_prune_after = ''
         self._inflight_lock = threading.Lock()
         self._inflight_rounds = []
+        self._round_metrics = {}
 
     def diag_metrics(self) -> dict:
         if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') == '0':
             return {}
         with self._diag_lock, self._cache.lock:
-            return dict(self._diag, hot_evicted=getattr(self._cache, 'hot_evictions', 0))
+            out = dict(self._diag, hot_evicted=getattr(self._cache, 'hot_evictions', 0))
+            if self._round_metrics:
+                out.update(self._round_metrics)
+            return out
 
     def _count_diag(self, name):
         with self._diag_lock:
@@ -1654,7 +1678,8 @@ class Baseline:
         self._record_key_states(keys, now, active, reader, v2=True, keys_validated=keys_validated)
 
     def _pipeline_keys(self, bases, v2_keys, now, sample_now, reader, active):
-        slot = self._round_seq % 10
+        shards = _baseline_cold_shards()
+        slot = self._round_seq % shards
         self._round_seq += 1
         groups = (self._v1_round_keys(bases), sorted(v2_keys))
         hot, cold = ([], []), ([], [])
@@ -1663,17 +1688,27 @@ class Baseline:
                 (hot if self._cache.is_hot(key) else cold)[index].append(key)
         minimum = int(os.environ.get('CROSSEX_OPTW_BASELINE_COLD_MIN_KEYS', '512'))
         rotate = sum(map(len, cold)) > minimum
+        due_added = 0
         for selected, candidates, stamp in zip(hot, cold, (now, sample_now)):
             if not rotate:
                 selected.extend(candidates)
                 continue
             deferred = []
             for key in candidates:
-                (selected if crc32(key.encode('ascii')) % 10 == slot else deferred).append(key)
+                (selected if crc32(key.encode('ascii')) % shards == slot else deferred).append(key)
             # New and due rows can run early without turning a cold start into a full scan.
-            extra = min(16, max(1, len(candidates) // 10))
-            selected.extend((reader or self.store).priority_baseline_keys(
-                deferred, stamp, RECHECK_SECONDS, active, limit=extra))
+            extra = min(16, max(1, len(candidates) // shards))
+            priority = (reader or self.store).priority_baseline_keys(
+                deferred, stamp, RECHECK_SECONDS, active, limit=extra)
+            due_added += len(priority)
+            selected.extend(priority)
+        with self._diag_lock:
+            self._round_metrics['cold_shards'] = shards
+            self._round_metrics['last_selected_keys'] = len(hot[0]) + len(hot[1])
+            self._round_metrics['last_priority_keys'] = due_added
+            self._round_metrics['max_priority_keys'] = max(
+                int(self._round_metrics.get('max_priority_keys', 0)), due_added
+            )
         return hot
 
     def record_pipeline(self, mids, bases, now, observations, sample_now, hot_keys, *,
@@ -1689,6 +1724,7 @@ class Baseline:
 
     def _pipeline_round(self, mids, bases, now, observations, sample_now, hot_keys,
                         active, quotes_valid, on_v2_error):
+        round_mono_start = time.monotonic()
         v2_keys = set()
         v1_ok = False
         v2_ok = True
@@ -1728,6 +1764,7 @@ class Baseline:
                 valid = False
 
         v2_keys.update(key for key in hot_keys if key.startswith('v2|'))
+        states_mono_start = time.monotonic()
         with self.store.baseline_reader() as reader:
             v1, v2 = self._pipeline_keys(bases, v2_keys, now, sample_now, reader, active)
             try:
@@ -1737,6 +1774,7 @@ class Baseline:
                 v2_ok = False
                 on_v2_error(error)
             self._record_key_states(v1, now, active, reader, before_batch=revoke_if_expired, pipeline=True)
+        states_ms = round((time.monotonic() - states_mono_start) * 1000.0, 1)
         # V1/V2 样本与基线状态均已提交，立即发布本轮参考快照 baseline_quotes，
         # 避免后续 20,000 行过期样本清理等后台维护耗时跨过 20s 窗口误将鲜活参考盘口清空。
         with active_transaction(self.store, active) as accepted:
@@ -1744,6 +1782,16 @@ class Baseline:
                 return
             valid = valid and quotes_valid()
             self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
+        publish_ms = round((time.monotonic() - round_mono_start) * 1000.0, 1)
+        with self._diag_lock:
+            self._round_metrics['rounds'] = int(self._round_metrics.get('rounds', 0)) + 1
+            if mids and not valid:
+                self._round_metrics['quotes_wiped'] = int(self._round_metrics.get('quotes_wiped', 0)) + 1
+            self._round_metrics['last_states_ms'] = states_ms
+            self._round_metrics['last_publish_ms'] = publish_ms
+            self._round_metrics['max_publish_ms'] = max(
+                float(self._round_metrics.get('max_publish_ms', 0.0)), publish_ms
+            )
         if len(self._zero_verified) > 16384:
             keep = set(v1) | set(v2) | set(hot_keys)
             self._zero_verified.intersection_update(keep)

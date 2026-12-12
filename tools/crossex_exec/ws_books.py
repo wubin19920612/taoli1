@@ -1256,6 +1256,54 @@ class WsBooks:
     def check_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
         return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=False)
 
+    def read_quiet_peer_book(self, inst, now, *, max_book_age=5.0, max_feed_silence=1.0):
+        """只读旁观静默盘口诊断辅助（仅限 shadow 评估，绝不用于 live 放行）：需分片连接在 max_feed_silence 内活跃。"""
+        try:
+            now_f = float(now)
+            max_age_f = float(max_book_age)
+            silence_f = float(max_feed_silence)
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        if not (math.isfinite(now_f) and math.isfinite(max_age_f) and max_age_f > 0
+                and math.isfinite(silence_f) and silence_f > 0):
+            return None
+        with self._lock:
+            entry = self._index.get(inst.market.key)
+            if entry is None:
+                return None
+            shard, slot = entry
+            feed = shard.active
+            if not slot.enabled or (slot.inst is not inst and slot.inst != inst) or feed is None:
+                return None
+            state = feed.states.get(inst.market.raw_symbol)
+            view = state.view if state and state.ack else None
+            if view is None or (view.shard_epoch, view.slot_epoch) != (shard.epoch, slot.epoch):
+                return None
+            try:
+                rx_f = float(view.received_at)
+                ex_f = float(view.exchange_at)
+                last_rx_f = float(feed.last_rx)
+            except (TypeError, ValueError, ArithmeticError):
+                return None
+            if not (math.isfinite(rx_f) and math.isfinite(ex_f) and math.isfinite(last_rx_f)):
+                return None
+            local_age = now_f - rx_f
+            exch_age = now_f - ex_f
+            if local_age < 0 or exch_age < 0 or local_age > max_age_f or exch_age > max_age_f:
+                return None
+            # 每次读取都校验分片单调钟活跃度，防止墙钟回拨让失联分片上的旧盘口进入 shadow 诊断。
+            mono_age = time.monotonic() - last_rx_f
+            if not math.isfinite(mono_age) or mono_age < 0 or mono_age > silence_f:
+                return None
+            spec_inst = slot.inst
+            bids, asks = view.bids, view.asks
+            recv_at, exch_at = view.received_at, view.exchange_at
+        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+            if spec_inst.quantity_multiplier == "1":
+                return Book([[str(p), str(q)] for p, q in bids],
+                            [[str(p), str(q)] for p, q in asks], recv_at, exch_at)
+            return spec_inst.common_book(Book(bids, asks, recv_at, exch_at))
+
     def book_age_snapshot(self, inst, now) -> tuple[float, float] | None:
         with self._lock:
             entry = self._index.get(inst.market.key)

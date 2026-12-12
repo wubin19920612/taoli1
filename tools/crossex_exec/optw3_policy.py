@@ -274,7 +274,7 @@ def try_ws_peer_refresh_snapshot(
 def evaluate_ws_synchronized_outlier(
     venues, books, mids, live_peer_mids, excess_bps, limits, *, now, ref_at,
     assembled_at=None, sync_skew_ms=None, min_live_peers=2,
-    leg_ts=None, peer_ts=None,
+    leg_ts=None, peer_ts=None, max_peer_skew_ms=None, peer_sources=None,
 ) -> tuple[dict | None, str, dict[str, Decimal] | None]:
     """用全同步实时 WS 盘口重建参考快照，消除 15-45s 静态 baseline_quotes 时钟错配。
 
@@ -291,6 +291,17 @@ def evaluate_ws_synchronized_outlier(
             max_skew_f = float(limits.book_skew_ms)
             if not (max_skew_f == max_skew_f and max_skew_f >= 0.0 and max_skew_f != float('inf')):
                 return None, 'ws_sync_invalid', None
+            peer_skew_cap_f = max(max_skew_f, 5000.0)
+            if max_peer_skew_ms is None:
+                eff_max_skew_f = max_skew_f
+            else:
+                if isinstance(max_peer_skew_ms, bool):
+                    return None, 'ws_sync_invalid', None
+                cand_skew_f = float(max_peer_skew_ms)
+                if not (cand_skew_f == cand_skew_f and max_skew_f <= cand_skew_f <= peer_skew_cap_f):
+                    return None, 'ws_sync_invalid', None
+                # 仅当同时提供明细 leg_ts 与 peer_ts 并独立校验交易双腿偏斜后才允许启用旁观组偏斜上限。
+                eff_max_skew_f = cand_skew_f if (leg_ts is not None and peer_ts is not None) else max_skew_f
             orig_mids = _snapshot(mids, cex_only=True)
             if not all(v in orig_mids for v in venues):
                 return None, 'ws_sync_missing_leg', None
@@ -321,6 +332,18 @@ def evaluate_ws_synchronized_outlier(
             min_total = max(min_live_peers + 2, int(dec(limits.min_venues)))
             if len(valid_peers) < min_live_peers or len(sync_mids) < min_total:
                 return None, 'ws_sync_too_few_live_peers', None
+            checked_sources = None
+            if peer_sources is not None:
+                if not isinstance(peer_sources, dict):
+                    return None, 'ws_sync_invalid', None
+                checked_sources = {}
+                for ex in sorted(valid_peers):
+                    src = peer_sources.get(ex)
+                    if src not in ('ws', 'rest'):
+                        return None, 'ws_sync_invalid', None
+                    checked_sources[ex] = src
+                if not any(src == 'ws' for src in checked_sources.values()):
+                    return None, 'ws_sync_no_ws_peer', None
             # 基于实际进入 sync_mids 的交易所精确重算整组时间范围与偏斜门禁，避免被比例守卫剔除的所污染 ref_at/skew。
             eff_ref_at = ref_at
             eff_skew_ms = sync_skew_ms
@@ -329,15 +352,27 @@ def evaluate_ws_synchronized_outlier(
                         or not isinstance(peer_ts, dict)
                         or not all(ex in peer_ts for ex in valid_peers)):
                     return None, 'ws_sync_invalid_ts', None
-                all_ts = [float(leg_ts[0]), float(leg_ts[1])] + [float(peer_ts[ex]) for ex in valid_peers]
+                l0, l1 = float(leg_ts[0]), float(leg_ts[1])
+                all_ts = [l0, l1] + [float(peer_ts[ex]) for ex in valid_peers]
                 if not all(t == t and t != float('inf') and t != float('-inf') for t in all_ts):
                     return None, 'ws_sync_invalid_ts', None
+                # 交易双腿偏斜与鲜度永远严格受 limits.book_skew_ms / book_age_seconds 约束，绝不被旁观参数放宽。
+                now_f = float(now)
+                max_leg_age_f = float(limits.book_age_seconds)
+                if not (now_f == now_f and now_f != float('inf') and now_f != float('-inf')
+                        and max_leg_age_f == max_leg_age_f and max_leg_age_f > 0.0
+                        and max_leg_age_f != float('inf')):
+                    return None, 'ws_sync_invalid_ts', None
+                if not (0.0 <= now_f - l0 <= max_leg_age_f and 0.0 <= now_f - l1 <= max_leg_age_f):
+                    return None, 'ws_sync_invalid_ts', None
+                if abs(l0 - l1) * 1000.0 > max_skew_f + 1e-9:
+                    return None, 'ws_sync_skew_exceeded', None
                 eff_ref_at = min(all_ts)
                 eff_skew_ms = (max(all_ts) - min(all_ts)) * 1000.0
             if eff_skew_ms is not None:
                 eff_skew_f = float(eff_skew_ms)
                 if (eff_skew_f != eff_skew_f or eff_skew_f == float('inf')
-                        or eff_skew_f < 0.0 or eff_skew_f > max_skew_f):
+                        or eff_skew_f < 0.0 or eff_skew_f > eff_max_skew_f + 1e-9):
                     return None, 'ws_sync_skew_exceeded', None
             elif leg_ts is None and peer_ts is None:
                 # 纯策略直调方未传时间戳映射时，仍校验 ref_at 有限；显式传 NaN/Inf/None 均拦截。
@@ -385,6 +420,8 @@ def evaluate_ws_synchronized_outlier(
                 result['optw3_sync_assembled_at'] = assembled_at
             if eff_skew_ms is not None:
                 result['optw3_sync_skew_ms'] = round(float(eff_skew_ms), 2)
+            if checked_sources:
+                result['optw3_sync_peer_sources'] = checked_sources
             return result, 'ws_sync_ok', sync_mids
     except _INVALID:
         return None, 'ws_sync_invalid', None

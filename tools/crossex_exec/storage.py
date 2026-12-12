@@ -2229,6 +2229,20 @@ class Store(PublicStore):
             except sqlite3.Error:
                 pass
 
+    @staticmethod
+    def _baseline_reader_cache_kb() -> int:
+        raw = os.environ.get('CROSSEX_BASELINE_READER_CACHE_KB')
+        if not isinstance(raw, str):
+            return 4096
+        text = raw.strip()
+        if not text or not text.isascii() or not text.isdecimal():
+            return 4096
+        norm = text.lstrip('0') or '0'
+        if len(norm) > 5:
+            return 4096
+        val = int(norm)
+        return val if 4096 <= val <= 32768 else 4096
+
     @contextmanager
     def baseline_reader(self):
         if self._baseline_path is None:
@@ -2238,7 +2252,7 @@ class Store(PublicStore):
                                isolation_level=None, timeout=.05)
         try:
             conn.execute('PRAGMA query_only=ON')
-            conn.execute('PRAGMA cache_size=-4096')
+            conn.execute(f'PRAGMA cache_size=-{self._baseline_reader_cache_kb()}')
             yield BaselineReader(conn, self._no_future_after)
         finally:
             conn.close()

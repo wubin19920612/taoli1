@@ -129,6 +129,21 @@ _STALE_PREFETCH_LIVE_SYNC_MIN_GAP = 0.08
 _STALE_PREFETCH_LIVE_SYNC_MAX_PER_GEN = 3
 _STALE_PREFETCH_BRIDGEABLE_STATUSES = frozenset(('exchange_ts_lag', 'contract_quiet'))
 
+_WS_PEER_PREFETCH_MAX_INFLIGHT = 2
+_WS_PEER_PREFETCH_COOLDOWN_S = 2.5
+_WS_PEER_PREFETCH_EX_GAP_S = 0.5
+_WS_PEER_PREFETCH_TIMEOUT_S = 1.2
+_WS_PEER_PREFETCH_CACHE_MAX = 256
+_WS_PEER_PREFETCH_COOLDOWN_MAX = 512
+_WS_PEER_PREFETCH_CLOCK_DRIFT_S = 0.5
+_WS_PEER_SHADOW_QUIET_MAX_AGE_S = 5.0
+
+
+def _ws_sync_peer_prefetch_mode() -> str:
+    raw = os.environ.get('CROSSEX_OPTW3_WS_SYNC_PEER_PREFETCH')
+    mode = raw.strip().lower() if isinstance(raw, str) else 'off'
+    return mode if mode in ('off', 'live') else 'off'
+
 
 def stale_prefetch_mode() -> str:
     mode = os.environ.get('CROSSEX_OPTW2_STALE_PREFETCH_MODE', 'off')
@@ -841,6 +856,16 @@ class Engine:
         self._ws_bus_shadow = Counter()
         self._ws_f1_shadow = Counter()
         self._ws_optw3_diag = Counter()
+        self._ws_peer_prefetch_lock = threading.Lock()
+        self._ws_peer_prefetch_closed = False
+        self._ws_peer_prefetch_gen = 0
+        self._ws_peer_prefetch_seq = 0
+        self._ws_peer_prefetch_inflight = {}
+        self._ws_peer_prefetch_futures = set()
+        self._ws_peer_prefetch_last_at = OrderedDict()
+        self._ws_peer_prefetch_ex_last_at = {}
+        self._ws_peer_rest_cache = OrderedDict()
+        self._ws_peer_prefetch_diag = Counter()
         self._tick_slots = [0., 0., 0., 0.]
         self._active_tick_slots = None
         self.aster_volume_buckets = Counter()
@@ -945,6 +970,7 @@ class Engine:
             self.external_accounting=ProgramAccounting(store,self.external,clock)
         self._ioc_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ioc')
         self._cold_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='cold-prefetch')
+        self._ws_peer_prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ws-peer-prefetch')
         self.executor=Executor(store,{'crossex':accounts.cross,'bitget':accounts.bitget},live=live,
                                can_open=self.can_open,check_order=self.check_order,check_pair=self.check_pair,
                                check_release=self.check_release,alert=self.alert,clock=clock)
@@ -2429,45 +2455,360 @@ class Engine:
         except Exception:
             return None
 
+    def _optw3_unique_peer_inst(self, base, ex, confirmed, market_mapping, *, require_usdt=True):
+        """校验目标交易所在 base 下存在唯一活跃、非黑名单合约（跨报价全集防歧义），可选要求 USDT 与 BATCH_URLS。"""
+        if not isinstance(market_mapping, dict):
+            return None, None
+        matched = []
+        for mk, inst in market_mapping.items():
+            if (inst.market.exchange != ex or inst.trading_blocked
+                    or inst.category in ('pre_ipo', 'commodity')
+                    or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
+                continue
+            ref_base, k_i = confirmed.get(mk, (inst.spec.base, dec(1)))
+            if ref_base == base:
+                matched.append((inst, k_i))
+        if len(matched) != 1:
+            return None, None
+        inst, k_i = matched[0]
+        if k_i <= 0:
+            return None, None
+        if require_usdt and (ex not in BATCH_URLS or inst.spec.quote != 'USDT'):
+            return None, None
+        return inst, k_i
+
+    def _count_ws_peer_prefetch_diag(self, key):
+        lock = getattr(self, '_ws_peer_prefetch_lock', None)
+        diag = getattr(self, '_ws_peer_prefetch_diag', None)
+        if lock is None or diag is None:
+            return
+        with lock:
+            _inc_bounded(diag, key, limit=64)
+
+    def _invalidate_ws_peer_prefetch_cache(self):
+        lock = getattr(self, '_ws_peer_prefetch_lock', None)
+        if lock is None:
+            return
+        with lock:
+            self._ws_peer_prefetch_gen = getattr(self, '_ws_peer_prefetch_gen', 0) + 1
+            cache = getattr(self, '_ws_peer_rest_cache', None)
+            if cache is not None:
+                cache.clear()
+
+    def _read_ws_peer_rest_cache(self, base, ex, peer_inst, k_peer, ref_mids, now, max_age):
+        """读取已验证的非阻塞 REST 旁观缓存：锁内后采单调钟，强校验市场身份/倍率/代次/双钟防跳变与比例守卫。"""
+        lock = getattr(self, '_ws_peer_prefetch_lock', None)
+        cache = getattr(self, '_ws_peer_rest_cache', None)
+        if lock is None or cache is None:
+            return None
+        key = (base, ex)
+        with lock:
+            if getattr(self, '_ws_peer_prefetch_closed', False):
+                return None
+            cur_gen = getattr(self, '_ws_peer_prefetch_gen', 0)
+            rec = cache.get(key)
+            if rec is None:
+                return None
+            if (rec['gen'] != cur_gen
+                    or rec['market_key'] != peer_inst.market.key
+                    or rec['raw_symbol'] != peer_inst.market.raw_symbol
+                    or rec['multiplier'] != peer_inst.multiplier
+                    or rec['k_peer'] != k_peer):
+                if cache.get(key) is rec:
+                    cache.pop(key, None)
+                return None
+            # 取得记录后再采样当前单调钟，避免并发刚发布记录被误判为单调钟回拨。
+            mono_now = time.monotonic()
+            recv_mono = rec['recv_mono']
+            recv_at = rec['received_at']
+            exch_at = rec['exchange_at']
+            mid_val = rec['mid']
+            now_f = float(now)
+            mono_age = mono_now - recv_mono
+            wall_recv_age = now_f - recv_at
+            wall_exch_age = now_f - exch_at
+            if not all(math.isfinite(v) for v in (now_f, mono_age, wall_recv_age, wall_exch_age)):
+                if cache.get(key) is rec:
+                    cache.pop(key, None)
+                return None
+            # 决策时点早于新落盘缓存时仅返回未命中，不误删对后续决策有效的缓存。
+            if wall_recv_age < 0.0 or wall_exch_age < 0.0:
+                if mono_age < 0.0:
+                    if cache.get(key) is rec:
+                        cache.pop(key, None)
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'rest_clock_jump', limit=64)
+                return None
+            # 以响应接收入口成对采集的 (recv_at, recv_mono) 校验完整龄期与墙钟漂移。
+            if mono_age < 0.0 or abs(wall_recv_age - mono_age) > _WS_PEER_PREFETCH_CLOCK_DRIFT_S:
+                if cache.get(key) is rec:
+                    cache.pop(key, None)
+                _inc_bounded(self._ws_peer_prefetch_diag, 'rest_clock_jump', limit=64)
+                return None
+            if mono_age > max_age or wall_recv_age > max_age or wall_exch_age > max_age:
+                if cache.get(key) is rec:
+                    cache.pop(key, None)
+                return None
+            cache.move_to_end(key)
+        if isinstance(ref_mids, dict) and ex in ref_mids:
+            orig_mid = ref_mids[ex]
+            if orig_mid <= 0 or not (RATIO_GUARD_LOW <= mid_val / orig_mid <= RATIO_GUARD_HIGH):
+                return None
+        self._count_ws_peer_prefetch_diag('cache_hit')
+        return mid_val, exch_at
+
+    def _run_ws_peer_prefetch(self, base, ex, peer_inst, k_peer, req_gen, token, max_age):
+        key = (base, ex)
+        try:
+            market = getattr(self, 'market', None)
+            fetch_fn = getattr(market, 'peer_reference_books', None)
+            if not callable(fetch_fn) or getattr(self, '_closed', False):
+                self._count_ws_peer_prefetch_diag('rest_fail')
+                return
+            errs = []
+            mono_out = []
+            deadline = time.monotonic() + _WS_PEER_PREFETCH_TIMEOUT_S
+            call_kw = dict(deadline=deadline, errors=errs)
+            call_kw.update(_supported_options(fetch_fn, mono_out=mono_out))
+            pre_mono = time.monotonic()
+            rows = fetch_fn([peer_inst], **call_kw)
+            book = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+            if book is None:
+                err_tag = errs[0] if errs else None
+                self._count_ws_peer_prefetch_diag('rest_timeout' if err_tag == 'timeout' else 'rest_fail')
+                return
+            if 'mono_out' in call_kw:
+                recv_mono = mono_out[0] if len(mono_out) == 1 else None
+            else:
+                # 兼容未实现 mono_out 的测试替身：保守采用请求发起前单调钟作为接收时刻下界。
+                recv_mono = pre_mono
+            if recv_mono is None or isinstance(recv_mono, bool) or not math.isfinite(float(recv_mono)):
+                self._count_ws_peer_prefetch_diag('rest_bad_ts')
+                return
+            recv_mono = float(recv_mono)
+            bdict = maker.book_dict(book)
+            bid, ask = dec(bdict['bids'][0][0]), dec(bdict['asks'][0][0])
+            if not 0 < bid <= ask:
+                self._count_ws_peer_prefetch_diag('rest_fail')
+                return
+            recv_at = float(bdict['received_at'])
+            exch_raw = bdict.get('exchange_at')
+            if exch_raw is None:
+                self._count_ws_peer_prefetch_diag('rest_bad_ts')
+                return
+            exch_at = float(exch_raw)
+            now_f = float(self.clock())
+            post_mono = time.monotonic()
+            if not all(math.isfinite(v) for v in (recv_at, exch_at, now_f, post_mono)):
+                self._count_ws_peer_prefetch_diag('rest_bad_ts')
+                return
+            if not (0.0 <= now_f - recv_at <= max_age and 0.0 <= now_f - exch_at <= max_age
+                    and 0.0 <= post_mono - recv_mono <= max_age):
+                self._count_ws_peer_prefetch_diag('rest_bad_ts')
+                return
+            # parse_execution_book 返回原始合约价，仅按 k_peer 归算至 baseline_quotes 单位（严禁重复乘 multiplier）。
+            mid_val = ((bid + ask) / 2) / k_peer
+            if mid_val <= 0:
+                self._count_ws_peer_prefetch_diag('rest_fail')
+                return
+            with self._ws_peer_prefetch_lock:
+                if (getattr(self, '_ws_peer_prefetch_closed', False)
+                        or getattr(self, '_closed', False)
+                        or self._ws_peer_prefetch_gen != req_gen):
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'rest_gen_stale', limit=64)
+                    return
+                cache = self._ws_peer_rest_cache
+                cache[key] = dict(
+                    gen=req_gen,
+                    market_key=peer_inst.market.key,
+                    raw_symbol=peer_inst.market.raw_symbol,
+                    multiplier=peer_inst.multiplier,
+                    k_peer=k_peer,
+                    mid=mid_val,
+                    exchange_at=exch_at,
+                    received_at=recv_at,
+                    recv_mono=recv_mono,
+                )
+                cache.move_to_end(key)
+                while len(cache) > _WS_PEER_PREFETCH_CACHE_MAX:
+                    cache.popitem(last=False)
+                _inc_bounded(self._ws_peer_prefetch_diag, 'rest_ok', limit=64)
+        except Exception:
+            self._count_ws_peer_prefetch_diag('rest_fail')
+        finally:
+            lock = getattr(self, '_ws_peer_prefetch_lock', None)
+            if lock is not None:
+                with lock:
+                    inflight = getattr(self, '_ws_peer_prefetch_inflight', None)
+                    if inflight is not None and inflight.get(key) == token:
+                        inflight.pop(key, None)
+
+    def _maybe_prefetch_ws_sync_peers(self, base, venues, mids, covered_peers, limits, confirmed):
+        """非阻塞后台补采未订阅旧异常旁观所或静默失鲜旁观所的实时 REST 盘口，主复核线程 0ms 阻塞。"""
+        if _ws_sync_peer_prefetch_mode() != 'live':
+            return 0
+        lock = getattr(self, '_ws_peer_prefetch_lock', None)
+        pool = getattr(self, '_ws_peer_prefetch_pool', None)
+        market = getattr(self, 'market', None)
+        if (lock is None or pool is None or market is None
+                or not callable(getattr(market, 'peer_reference_books', None))
+                or getattr(self, '_closed', False) or getattr(self, 'shutdown_requested', False)):
+            return 0
+        # 先捕获代次再快照目录，确保后续预留复核与写回代次严格一致（防止目录刷新穿插）。
+        with lock:
+            if (getattr(self, '_ws_peer_prefetch_closed', False)
+                    or getattr(self, '_closed', False)
+                    or getattr(self, 'shutdown_requested', False)):
+                return 0
+            snap_gen = getattr(self, '_ws_peer_prefetch_gen', 0)
+        raw_mapping = getattr(market, 'mapping', None)
+        if not isinstance(raw_mapping, dict):
+            return 0
+        market_mapping = dict(raw_mapping)
+        try:
+            max_age = float(limits.book_age_seconds)
+            threshold = dec(limits.normal_deviation_bps)
+            from statistics import median as _median
+            cex_mids = {ex: dec(v) for ex, v in mids.items() if ex in BATCH_URLS and dec(v) > 0}
+            if not cex_mids:
+                return 0
+            old_anchor = _median(cex_mids.values())
+        except Exception:
+            return 0
+        if not (math.isfinite(max_age) and max_age > 0.0):
+            return 0
+        covered = set(covered_peers or ())
+        old_outliers = [
+            ex for ex, val in sorted(cex_mids.items())
+            if ex not in venues and abs(val - old_anchor) / old_anchor * 10000 > threshold
+        ]
+        missing_old = [ex for ex in old_outliers if ex not in covered]
+        if len(missing_old) > 2:
+            return 0
+        # 先筛选合格可请求合约，再按旧异常所优先、实际提交限额补位，避免前排歧义合约挡住合格所。
+        eligible_required = []
+        for ex in missing_old:
+            peer_inst, k_peer = self._optw3_unique_peer_inst(base, ex, confirmed, market_mapping, require_usdt=True)
+            if peer_inst is not None:
+                eligible_required.append((ex, peer_inst, k_peer))
+        eligible_optional = []
+        if len(covered) + len(missing_old) < 2:
+            for ex in sorted(cex_mids):
+                if ex in venues or ex in covered or ex in missing_old:
+                    continue
+                peer_inst, k_peer = self._optw3_unique_peer_inst(base, ex, confirmed, market_mapping, require_usdt=True)
+                if peer_inst is not None:
+                    eligible_optional.append((ex, peer_inst, k_peer))
+        ordered_candidates = eligible_required + eligible_optional
+        if not ordered_candidates:
+            return 0
+        submitted = 0
+        for ex, peer_inst, k_peer in ordered_candidates:
+            if submitted >= 2:
+                break
+            key = (base, ex)
+            token = None
+            with lock:
+                if (getattr(self, '_ws_peer_prefetch_closed', False)
+                        or getattr(self, '_closed', False)
+                        or getattr(self, 'shutdown_requested', False)
+                        or self._ws_peer_prefetch_gen != snap_gen):
+                    break
+                # 临界区内采样单调钟，杜绝并发加锁倒挂导致的负时间差绕过限流。
+                mono_now = time.monotonic()
+                last_at = self._ws_peer_prefetch_last_at
+                if len(last_at) > _WS_PEER_PREFETCH_COOLDOWN_MAX:
+                    cutoff = mono_now - _WS_PEER_PREFETCH_COOLDOWN_S * 4.0
+                    for old_k in list(last_at):
+                        if last_at[old_k] < cutoff or len(last_at) > _WS_PEER_PREFETCH_COOLDOWN_MAX:
+                            last_at.pop(old_k, None)
+                        else:
+                            break
+                if key in self._ws_peer_prefetch_inflight:
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'skipped_inflight', limit=64)
+                    continue
+                prev_key_at = last_at.get(key)
+                if prev_key_at is not None and 0.0 <= mono_now - prev_key_at < _WS_PEER_PREFETCH_COOLDOWN_S:
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'skipped_cooldown', limit=64)
+                    continue
+                prev_ex_at = self._ws_peer_prefetch_ex_last_at.get(ex)
+                if prev_ex_at is not None and 0.0 <= mono_now - prev_ex_at < _WS_PEER_PREFETCH_EX_GAP_S:
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'skipped_ex_rate', limit=64)
+                    continue
+                if len(self._ws_peer_prefetch_inflight) >= _WS_PEER_PREFETCH_MAX_INFLIGHT:
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'skipped_cap', limit=64)
+                    continue
+                self._ws_peer_prefetch_seq = getattr(self, '_ws_peer_prefetch_seq', 0) + 1
+                token = self._ws_peer_prefetch_seq
+                self._ws_peer_prefetch_inflight[key] = token
+                last_at[key] = mono_now
+                last_at.move_to_end(key)
+                self._ws_peer_prefetch_ex_last_at[ex] = mono_now
+                _inc_bounded(self._ws_peer_prefetch_diag, 'triggered', limit=64)
+            try:
+                fut = pool.submit(
+                    self._run_ws_peer_prefetch, base, ex, peer_inst, k_peer, snap_gen, token, max_age
+                )
+            except Exception:
+                with lock:
+                    if self._ws_peer_prefetch_inflight.get(key) == token:
+                        self._ws_peer_prefetch_inflight.pop(key, None)
+                    _inc_bounded(self._ws_peer_prefetch_diag, 'rest_fail', limit=64)
+                continue
+            with lock:
+                self._ws_peer_prefetch_futures.add(fut)
+            def _forget_future(done_f, _lock=lock):
+                with _lock:
+                    self._ws_peer_prefetch_futures.discard(done_f)
+            fut.add_done_callback(_forget_future)
+            submitted += 1
+        return submitted
+
     def _optw3_collect_ws_peers(self, base, venues, target_exchanges, limits, now, confirmed, *,
-                                books=None, required_exchanges=frozenset(), ref_mids=None):
+                                books=None, required_exchanges=frozenset(), ref_mids=None,
+                                allow_rest_cache=False, quiet_ws_max_age=None):
         ws_books = getattr(self, 'ws_books', None)
         ws_markets = getattr(self, 'ws_markets', None)
         market_mapping = getattr(getattr(self, 'market', None), 'mapping', None)
         if ws_books is None or not ws_markets or not hasattr(ws_books, 'read_books'):
-            return {}, None, None, None, {}
+            return {}, None, None, None, {}, {}
         try:
             max_age = float(limits.book_age_seconds)
             max_skew = float(limits.book_skew_ms)
         except (TypeError, ValueError, ArithmeticError):
-            return {}, None, None, None, {}
+            return {}, None, None, None, {}, {}
         if not (math.isfinite(max_age) and max_age > 0.0 and math.isfinite(max_skew) and max_skew >= 0.0):
-            return {}, None, None, None, {}
+            return {}, None, None, None, {}, {}
+        eff_peer_age = max_age
+        eff_peer_skew = max_skew
+        if quiet_ws_max_age is not None:
+            q_age = float(quiet_ws_max_age)
+            if not (math.isfinite(q_age) and q_age >= max_age):
+                return {}, None, None, None, {}, {}
+            eff_peer_age = q_age
+            eff_peer_skew = max(max_skew, q_age * 1000.0)
         leg_ts = None
         if books is not None:
             if not isinstance(books, (list, tuple)) or len(books) != 2:
-                return {}, None, None, None, {}
+                return {}, None, None, None, {}, {}
             t0 = self._optw3_book_exch_ts(books[0], now, max_age)
             t1 = self._optw3_book_exch_ts(books[1], now, max_age)
             if t0 is None or t1 is None or abs(t0 - t1) * 1000.0 > max_skew:
-                return {}, None, None, None, {}
+                return {}, None, None, None, {}, {}
             leg_ts = (t0, t1)
         candidates = []
+        ws_covered = set()
+        read_quiet = getattr(ws_books, 'read_quiet_peer_book', None) if quiet_ws_max_age is not None else None
         for ex in target_exchanges:
             if ex in venues:
                 continue
-            # 确认该交易所在 base 下无双原生合约歧义。
+            # 确认该交易所在 base 下跨全部报价无双原生合约歧义（严格保留 A1 原歧义语义）。
+            unique_inst = None
+            unique_k = None
             if isinstance(market_mapping, dict):
-                active_for_ex = []
-                for mk, inst in market_mapping.items():
-                    if (inst.market.exchange != ex or inst.trading_blocked
-                            or inst.category in ('pre_ipo', 'commodity')
-                            or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
-                        continue
-                    ref_base, _ = confirmed.get(mk, (inst.spec.base, dec(1)))
-                    if ref_base == base:
-                        active_for_ex.append(mk)
-                if len(active_for_ex) != 1:
+                unique_inst, unique_k = self._optw3_unique_peer_inst(
+                    base, ex, confirmed, market_mapping, require_usdt=False,
+                )
+                if unique_inst is None:
                     continue
             matched = []
             for inst in ws_markets.values():
@@ -2478,38 +2819,65 @@ class Engine:
                 ref_base, k_i = confirmed.get(inst.market.key, (inst.spec.base, dec(1)))
                 if ref_base == base and k_i > 0:
                     matched.append((inst, k_i))
-            if len(matched) != 1:
-                continue
-            peer_inst, k_peer = matched[0]
-            try:
-                peer_books, _ = ws_books.read_books([peer_inst], float(now), max_age=max_age, max_skew_ms=max_skew)
-                if not peer_books or len(peer_books) != 1:
-                    continue
-                p_book = peer_books[0]
-                bid, ask = dec(p_book.bids[0][0]), dec(p_book.asks[0][0])
-                if not 0 < bid <= ask:
-                    continue
-                p_ts = self._optw3_book_exch_ts(p_book, now, max_age)
-                if leg_ts is not None:
-                    if p_ts is None:
-                        continue
-                    if (max(leg_ts[0], leg_ts[1], p_ts) - min(leg_ts[0], leg_ts[1], p_ts)) * 1000.0 > max_skew:
-                        continue
-                # ws_books.read_books 已按 peer_inst.multiplier 转为 common_book，再乘 m/k 归算至 baseline_quotes 单位。
-                mid_val = ((bid + ask) / 2) * peer_inst.multiplier / k_peer
-                if isinstance(ref_mids, dict) and ex in ref_mids:
-                    orig_mid = ref_mids[ex]
-                    if orig_mid <= 0 or not (RATIO_GUARD_LOW <= mid_val / orig_mid <= RATIO_GUARD_HIGH):
-                        continue
-                candidates.append((ex, mid_val, p_ts))
-            except Exception:
-                continue
+            got_ws = False
+            if len(matched) == 1:
+                peer_inst, k_peer = matched[0]
+                # 目录存在时核对 WS 订阅合约与当前目录唯一合约完全同身份，防止目录换约后旧 WS 订阅串味。
+                ws_identity_ok = (
+                    unique_inst is None
+                    or (peer_inst.market.key == unique_inst.market.key
+                        and peer_inst.market.raw_symbol == unique_inst.market.raw_symbol
+                        and peer_inst.multiplier == unique_inst.multiplier
+                        and k_peer == unique_k)
+                )
+                if ws_identity_ok:
+                    try:
+                        p_book = None
+                        if quiet_ws_max_age is not None and callable(read_quiet):
+                            p_book = read_quiet(peer_inst, float(now), max_book_age=eff_peer_age, max_feed_silence=max_age)
+                        else:
+                            peer_books, _ = ws_books.read_books([peer_inst], float(now), max_age=max_age, max_skew_ms=max_skew)
+                            if peer_books and len(peer_books) == 1:
+                                p_book = peer_books[0]
+                        if p_book is not None:
+                            bid, ask = dec(p_book.bids[0][0]), dec(p_book.asks[0][0])
+                            if 0 < bid <= ask:
+                                p_ts = self._optw3_book_exch_ts(p_book, now, eff_peer_age)
+                                ts_ok = True
+                                if leg_ts is not None:
+                                    if p_ts is None:
+                                        ts_ok = False
+                                    elif (max(leg_ts[0], leg_ts[1], p_ts) - min(leg_ts[0], leg_ts[1], p_ts)) * 1000.0 > eff_peer_skew:
+                                        ts_ok = False
+                                if ts_ok:
+                                    # ws_books.read_books 已按 peer_inst.multiplier 转为 common_book，再乘 m/k 归算至 baseline_quotes 单位。
+                                    mid_val = ((bid + ask) / 2) * peer_inst.multiplier / k_peer
+                                    ratio_ok = True
+                                    if isinstance(ref_mids, dict) and ex in ref_mids:
+                                        orig_mid = ref_mids[ex]
+                                        if orig_mid <= 0 or not (RATIO_GUARD_LOW <= mid_val / orig_mid <= RATIO_GUARD_HIGH):
+                                            ratio_ok = False
+                                    if ratio_ok:
+                                        candidates.append((ex, mid_val, p_ts, 'ws'))
+                                        ws_covered.add(ex)
+                                        got_ws = True
+                    except Exception:
+                        pass
+            # WS 始终优先；仅当 WS 未覆盖该所且启用非阻塞 REST 旁观预取时，读取严格校验的 USDT/CEX REST 实时缓存。
+            if (not got_ws and allow_rest_cache and unique_inst is not None and unique_k is not None
+                    and ex in BATCH_URLS and unique_inst.spec.quote == 'USDT'):
+                cached = self._read_ws_peer_rest_cache(base, ex, unique_inst, unique_k, ref_mids, now, max_age)
+                if cached is not None:
+                    mid_val, p_ts = cached
+                    if (leg_ts is None
+                            or (max(leg_ts[0], leg_ts[1], p_ts) - min(leg_ts[0], leg_ts[1], p_ts)) * 1000.0 <= eff_peer_skew):
+                        candidates.append((ex, mid_val, p_ts, 'rest'))
         if not candidates:
-            return {}, None, None, leg_ts, {}
+            return {}, None, None, leg_ts, {}, {}
         # 整组最优时间窗枚举（CEX 旁观所 <=4）：优先完整覆盖旧异常旁观所，再最大化合格旁观数并最小化跨度。
         if leg_ts is not None:
             leg_min, leg_max = min(leg_ts), max(leg_ts)
-            max_skew_sec = max_skew / 1000.0
+            max_skew_sec = eff_peer_skew / 1000.0
             req = frozenset(required_exchanges)
             anchors = [leg_min] + [item[2] for item in candidates if item[2] < leg_min]
             best_kept = None
@@ -2523,26 +2891,35 @@ class Engine:
                     continue
                 all_ts = [leg_ts[0], leg_ts[1]] + [item[2] for item in subset]
                 span_ms = (max(all_ts) - min(all_ts)) * 1000.0
-                if span_ms > max_skew + 1e-9:
+                if span_ms > eff_peer_skew + 1e-9:
                     continue
                 covers_req = 1 if req.issubset(item[0] for item in subset) else 0
-                score = (covers_req, len(subset), -span_ms)
+                ws_cnt = sum(1 for item in subset if item[3] == 'ws')
+                score = (covers_req, len(subset), ws_cnt, -span_ms)
                 if best_score is None or score > best_score:
                     best_score = score
                     best_kept = subset
             if not best_kept:
-                return {}, None, None, leg_ts, {}
+                return {}, None, None, leg_ts, {}, {}
             all_ts = [leg_ts[0], leg_ts[1]] + [item[2] for item in best_kept]
             ref_at = min(all_ts)
             skew_ms = (max(all_ts) - min(all_ts)) * 1000.0
             return (
-                {ex: val for ex, val, _ in best_kept},
+                {ex: val for ex, val, _, _ in best_kept},
                 ref_at,
                 skew_ms,
                 leg_ts,
-                {ex: ts for ex, _, ts in best_kept},
+                {ex: ts for ex, _, ts, _ in best_kept},
+                {ex: src for ex, _, _, src in best_kept},
             )
-        return {ex: val for ex, val, _ in candidates}, None, None, None, {}
+        return (
+            {ex: val for ex, val, _, _ in candidates},
+            None,
+            None,
+            None,
+            {},
+            {ex: src for ex, _, _, src in candidates},
+        )
 
     def _optw3_ws_peer_mids(self, base, venues, mids, limits, now, confirmed, *, books=None):
         try:
@@ -2557,13 +2934,15 @@ class Engine:
         ]
         if not outlier_peers:
             return {}
-        peers, _, _, _, _ = self._optw3_collect_ws_peers(
+        # A1 严格保持原 WS 窗口语义，绝不混入 REST 缓存或静默窗口。
+        peers, _, _, _, _, _ = self._optw3_collect_ws_peers(
             base, venues, outlier_peers, limits, now, confirmed, books=books,
-            required_exchanges=outlier_peers,
+            required_exchanges=outlier_peers, allow_rest_cache=False,
         )
         return peers
 
-    def _optw3_ws_sync_peer_snapshot(self, base, instruments, books, mids, limits, now, confirmed):
+    def _optw3_ws_sync_peer_snapshot(self, base, instruments, books, mids, limits, now, confirmed, *,
+                                     quiet_ws_max_age=None):
         f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
         f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
         if f0 != dec(1) or f1 != dec(1):
@@ -2582,15 +2961,18 @@ class Engine:
             ]
         except Exception:
             old_outliers = ()
-        peer_mids, ref_at, skew_ms, leg_ts, peer_ts = self._optw3_collect_ws_peers(
+        allow_rest = (quiet_ws_max_age is None and _ws_sync_peer_prefetch_mode() == 'live')
+        peer_mids, ref_at, skew_ms, leg_ts, peer_ts, peer_sources = self._optw3_collect_ws_peers(
             base, venues, target_peers, limits, now, confirmed, books=books,
             required_exchanges=old_outliers, ref_mids=mids,
+            allow_rest_cache=allow_rest, quiet_ws_max_age=quiet_ws_max_age,
         )
         if not peer_mids or ref_at is None or leg_ts is None:
             return None
         return dict(
             peer_mids=peer_mids, ref_at=ref_at, skew_ms=skew_ms,
             assembled_at=now, leg_ts=leg_ts, peer_ts=peer_ts,
+            peer_sources=peer_sources,
         )
 
     def _optw3_missing_leg_proof(self, base, instruments, mids, now, confirmed):
@@ -2772,6 +3154,7 @@ class Engine:
                             if isinstance(_sync_cache, dict):
                                 _sync_cache['sync_ctx'] = sync_ctx
                         if sync_ctx is not None:
+                            peer_sources = sync_ctx.get('peer_sources') or None
                             sync_ev, sync_sub, valid_sync_mids = evaluate_ws_synchronized_outlier(
                                 venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
                                 now=now, ref_at=sync_ctx['ref_at'],
@@ -2780,11 +3163,18 @@ class Engine:
                                 min_live_peers=2,
                                 leg_ts=sync_ctx.get('leg_ts'),
                                 peer_ts=sync_ctx.get('peer_ts'),
+                                peer_sources=peer_sources,
                             )
                             if sync_ev is not None:
+                                used_rest_peer = any(
+                                    src == 'rest'
+                                    for src in (sync_ev.get('optw3_sync_peer_sources') or {}).values()
+                                )
                                 if record_diag:
                                     self._record_optw3_diag('outlier:ws_sync_clock_skew_only')
                                     self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot')
+                                    if used_rest_peer:
+                                        self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot_with_rest')
                                 if mode_a == 'live':
                                     if not _accept_and_bind('a2_sync', sync_ev):
                                         raise orig_err
@@ -2807,9 +3197,56 @@ class Engine:
                                         min_live_peers=1,
                                         leg_ts=sync_ctx.get('leg_ts'),
                                         peer_ts=sync_ctx.get('peer_ts'),
+                                        peer_sources=peer_sources,
                                     )
                                     if ev3 is not None:
                                         self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v')
+                                if (record_diag and mode_a == 'live' and not a2_authoritative_reject
+                                        and sync_sub in ('ws_sync_unrefreshed_outlier_peer', 'ws_sync_too_few_live_peers')):
+                                    self._maybe_prefetch_ws_sync_peers(
+                                        base, venues, mids, sync_ctx['peer_mids'], limits, confirmed,
+                                    )
+                        else:
+                            if record_diag:
+                                self._record_optw3_diag('ws_sync:sync_ctx_none')
+                                if mode_a == 'live' and _ws_sync_peer_prefetch_mode() == 'live':
+                                    try:
+                                        f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
+                                        f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
+                                        max_age_l = float(limits.book_age_seconds)
+                                        max_skew_l = float(limits.book_skew_ms)
+                                        if (f0 == dec(1) and f1 == dec(1)
+                                                and math.isfinite(max_age_l) and max_age_l > 0.0
+                                                and math.isfinite(max_skew_l) and max_skew_l >= 0.0):
+                                            lt0 = self._optw3_book_exch_ts(books[0], now, max_age_l)
+                                            lt1 = self._optw3_book_exch_ts(books[1], now, max_age_l)
+                                            if (lt0 is not None and lt1 is not None
+                                                    and abs(lt0 - lt1) * 1000.0 <= max_skew_l):
+                                                self._maybe_prefetch_ws_sync_peers(
+                                                    base, venues, mids, (), limits, confirmed,
+                                                )
+                                    except (TypeError, ValueError, ArithmeticError):
+                                        pass
+                        # 只读 shadow 5s 静默旁观诊断（仅观测，绝不参与 live 放行）。
+                        if (record_diag and not a2_authoritative_reject
+                                and hasattr(getattr(self, 'ws_books', None), 'read_quiet_peer_book')):
+                            q_ctx = self._optw3_ws_sync_peer_snapshot(
+                                base, instruments, books, mids, limits, now, confirmed,
+                                quiet_ws_max_age=_WS_PEER_SHADOW_QUIET_MAX_AGE_S,
+                            )
+                            if q_ctx is not None:
+                                q_ev, _, _ = evaluate_ws_synchronized_outlier(
+                                    venues, books, mids, q_ctx['peer_mids'], excess_bps, limits,
+                                    now=now, ref_at=q_ctx['ref_at'],
+                                    assembled_at=q_ctx['assembled_at'],
+                                    sync_skew_ms=q_ctx['skew_ms'],
+                                    min_live_peers=2,
+                                    leg_ts=q_ctx.get('leg_ts'),
+                                    peer_ts=q_ctx.get('peer_ts'),
+                                    max_peer_skew_ms=max(float(limits.book_skew_ms), _WS_PEER_SHADOW_QUIET_MAX_AGE_S * 1000.0),
+                                )
+                                if q_ev is not None:
+                                    self._record_optw3_diag('shadow_rescued:ws_sync_quiet_peer_5s')
 
                     if not a2_authoritative_reject and bound_path in (None, 'a1_peer'):
                         if isinstance(_sync_cache, dict) and 'peer_ws_mids' in _sync_cache:
@@ -3903,6 +4340,7 @@ class Engine:
         if now>=self.next_catalog:
             try:
                 self.market.bootstrap(self.bases)
+                self._invalidate_ws_peer_prefetch_cache()
                 failed=getattr(self.market,'catalog_errors',{})
                 self.next_catalog=now+(30 if failed else 21600)
             except Exception:
@@ -4346,6 +4784,21 @@ class Engine:
                 all_stopped = self._baseline_worker.close(timeout=remaining) and all_stopped
             finally:
                 self._baseline_drain.deadline = 0.
+        ws_peer_lock = getattr(self, '_ws_peer_prefetch_lock', None)
+        ws_peer_futures = ()
+        if ws_peer_lock is not None:
+            with ws_peer_lock:
+                self._ws_peer_prefetch_closed = True
+                self._ws_peer_prefetch_gen = getattr(self, '_ws_peer_prefetch_gen', 0) + 1
+                self._ws_peer_rest_cache.clear()
+                self._ws_peer_prefetch_inflight.clear()
+                ws_peer_futures = tuple(self._ws_peer_prefetch_futures)
+                self._ws_peer_prefetch_futures.clear()
+        for fut in ws_peer_futures:
+            fut.cancel()
+        ws_peer_pool = getattr(self, '_ws_peer_prefetch_pool', None)
+        if ws_peer_pool is not None:
+            all_stopped = _shutdown_pool(ws_peer_pool, deadline, cancel=True) and all_stopped
         all_stopped = _shutdown_pool(self._cold_prefetch_pool, deadline, cancel=True) and all_stopped
         all_stopped = _shutdown_pool(self._ioc_pool, deadline, cancel=False) and all_stopped
         close_accounts = getattr(self.accounts, 'close', None)
@@ -5625,8 +6078,16 @@ class Engine:
             pass
         optw3_diag = getattr(self, '_ws_optw3_diag', None)
         optw3_cfg = optw3_modes()
-        if optw3_diag or any(m != 'off' for m in optw3_cfg.values()):
-            stages['optw3'] = dict(modes=optw3_cfg, diag=dict(optw3_diag or {}))
+        peer_pf_diag = {}
+        peer_pf_lock = getattr(self, '_ws_peer_prefetch_lock', None)
+        if peer_pf_lock is not None:
+            with peer_pf_lock:
+                peer_pf_diag = dict(getattr(self, '_ws_peer_prefetch_diag', None) or {})
+        if optw3_diag or peer_pf_diag or any(m != 'off' for m in optw3_cfg.values()):
+            optw3_out = dict(modes=optw3_cfg, diag=dict(optw3_diag or {}))
+            if peer_pf_diag or _ws_sync_peer_prefetch_mode() != 'off':
+                optw3_out['peer_prefetch'] = dict(mode=_ws_sync_peer_prefetch_mode(), counts=peer_pf_diag)
+            stages['optw3'] = optw3_out
         return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
                     first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
                     review_by_reason={k: summary(v) for k, v in self._ws_review_by_reason.copy().items()})
