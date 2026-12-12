@@ -594,6 +594,19 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
     return excess
 
 
+def _sell_hedge_headroom_bps(values=None) -> Decimal:
+    raw = os.getenv('CROSSEX_OPTW2_SELL_HEDGE_EXEC_HEADROOM_BPS', '')
+    if raw == '':
+        return dec(0)
+    try:
+        bps = dec(raw)
+    except (ValueError, TypeError, ArithmeticError):
+        raise ValueError('invalid_hedge_headroom_bps') from None
+    if isinstance(raw, bool) or not 0 <= bps <= 50:
+        raise ValueError('invalid_hedge_headroom_bps')
+    return bps
+
+
 def _candidate(m, instruments, common, books, fees, maker_rate, funding, baseline,
                values, available, leg_cap, interests, now, gaps, *, parsed_books=None,
                pricing_bounds=None, notional_upper=None, fx_buf=dec(0), _diag=None, _leg_diag=None):
@@ -628,6 +641,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         levels = books[h].bids if h else books[h].asks
         levels = [(dec(p), dec(q)) for p, q in levels]
     ref = levels[0][0]
+    headroom_bps = _sell_hedge_headroom_bps(values) if h else dec(0)
+    ref_headroom = ref * (1 + headroom_bps / 10000) if headroom_bps else ref
     buffer = dec(values.get('maker_hedge_buffer_bps', 3))
     exit_levels = books[0].bids if m == 0 else books[1].asks
     exit_bps = max(buffer, dec(max(REDUCTION_BPS)))
@@ -796,16 +811,17 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         min_reduce = min_quantity(m, exit_price, steps[m])
         buy_limit, sell_limit = (hedge, price) if m else (price, hedge)
         buy_upper = hedge_upper if m else buy_limit
-        upper = [buy_upper, max(sell_limit, dec(books[1].asks[0][0]))]
+        sell_exec_ref = max(hedge_upper, ref_headroom) if h else sell_limit
+        upper = [buy_upper, max(sell_limit, ask1_top, sell_exec_ref)]
         with risk_decimal_context(rounding=ROUND_CEILING):
             hedge_max_native = q * hedge_upper
             hedge_max_usd = hedge_max_native * n_h
             # 卖出对冲腿实际逐档成交价最高可达买一 ref，单腿硬上限与 OI 预算均须覆盖实际可成交上界。
-            hedge_exec_usd = q * (max(hedge_upper, ref) if h else hedge_upper) * n_h
+            hedge_exec_usd = q * (sell_exec_ref if h else hedge_upper) * n_h
             maker_usd = q * price * n_m
             pair_usd = q * (upper[0] * n_0 + upper[1] * n_1)
             oi_leg0_usd = q * (hedge_upper if m else price) * n_0
-            oi_leg1_usd = q * (price if m else max(hedge_upper, ref)) * n_1
+            oi_leg1_usd = q * sell_exec_ref * n_1
             min_maker = min_quantity(m, price, steps[m])
             if (q < max(min_hedge, min_reduce, min_maker)
                     or maker_usd > maker_cap or hedge_max_usd > cap or hedge_exec_usd > cap or pair_usd > available):
@@ -886,12 +902,12 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         except ValueError:
             continue
         buy_upper_est = h_est if m else price
-        sell_upper_est = max(price if m else h_est, ask1_top)
+        h_exec_est = max(h_est, ref_headroom) if h else h_est
+        sell_upper_est = max(price if m else h_exec_est, ask1_top)
         pair_unit_usd = buy_upper_est * n_0 + sell_upper_est * n_1
         if pair_unit_usd > 0:
             extra_q.append(floor_step(available / pair_unit_usd, step))
         if h_est > 0 and (n_h > 1 or oi_budget is not None or h):
-            h_exec_est = max(h_est, ref) if h else h_est
             extra_q.append(floor_step(cap / (h_exec_est * n_h), step))
             if oi_budget is not None:
                 extra_q.append(floor_step(oi_budget / (h_exec_est * n_h), step))

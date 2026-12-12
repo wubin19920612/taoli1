@@ -1204,7 +1204,7 @@ class Engine:
                     self._check_outlier(limits, instruments, pair['last_books'],
                                         references, pricing['excess_bps'], self.clock(), fx_band=fx_band)
                     self._release_funding(pair, instruments, limits, expected=pair['funding'])
-                    if getattr(self.settings, 'ceilings', None):
+                    if getattr(getattr(self, 'settings', None), 'ceilings', None):
                         self._check_open_config(config)
                     final_now = self.clock()
                     if final_now >= pair.get('watch_expires_at', math.inf):
@@ -1252,7 +1252,7 @@ class Engine:
                         break
                 if self.phase3_mode >= 1:
                     self._release_funding(pair, instruments, limits, expected=pair['funding'])
-                if getattr(self.settings, 'ceilings', None):
+                if getattr(getattr(self, 'settings', None), 'ceilings', None):
                     self._check_open_config(config)
                 final_now = self.clock()
                 if 'watch_expires_at' in pair and final_now >= pair['watch_expires_at']:
@@ -1382,10 +1382,11 @@ class Engine:
                 raise ValueError('instrument_cooldown')
 
     def _check_open_config(self, config):
-        capped = getattr(self.settings, 'ceilings', None)
+        settings = getattr(self, 'settings', None)
+        capped = getattr(settings, 'ceilings', None)
         if not config and not capped:
             return
-        current = self.settings.read()
+        current = settings.read()
         if capped:
             self.limits.check_deployment_config(current['values'])
             if current.get('fallback'):
@@ -2600,6 +2601,8 @@ class Engine:
                             min_turnover=tuple(volume_floor(i.market.exchange, values) for i in instruments),
                             min_excess_bps=min_net,min_target_net_bps=min_target,
                             convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs)
+                if fill.get('limit_guard_shadow_reject'):
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'taker_limit_guard_shadow_reject')
                 fill.update(sizing=sizing,open_interests=interests)
                 evidence = self._check_outlier(limits, instruments, books,
                                                self.reference_snapshot(instruments),
@@ -2625,6 +2628,8 @@ class Engine:
             except ValueError as error:
                 plain_reason = error.args[0] if len(error.args) == 1 and type(error.args[0]) is str else None
                 if top_gap is not None and plain_reason in ('review_rejected', 'size_too_small'):
+                    if plain_reason == 'review_rejected' and getattr(error, 'limit_guard_rejected', False):
+                        _inc_bounded(getattr(self, '_ws_funnel', None), 'taker_limit_guard_live_reject')
                     if values.get('maker_enabled') == 1:
                         error.maker_context = books, effective, interests, available
                     if values.get('watch_window_seconds', 0) > 0:
@@ -3567,7 +3572,7 @@ class Engine:
     def _can_open(self, ignore_cids=(), *, reserved_pair=None):
         if self.shutdown_requested or not self._runtime_current():
             return False
-        if getattr(self.settings, 'ceilings', None):
+        if getattr(getattr(self, 'settings', None), 'ceilings', None):
             with self._alert_lock:
                 cfg = self.settings.read()
                 breaches = self.settings.ceiling_breaches(cfg['values'])
@@ -4759,18 +4764,20 @@ class Engine:
                 samples = dict(counters)
                 if any(samples.values()):
                     stages[name] = samples
-        for name, counter in (('funnel', self._ws_funnel), ('maker_leg_rejects', self._ws_maker_leg_rejects),
-                              ('stale_subreasons', self._ws_stale_subreasons)):
+        for name, counter in (('funnel', getattr(self, '_ws_funnel', None)),
+                              ('maker_leg_rejects', getattr(self, '_ws_maker_leg_rejects', None)),
+                              ('stale_subreasons', getattr(self, '_ws_stale_subreasons', None))):
             if counter:
                 stages[name] = dict(counter)
         lifecycle = {}
-        for name, counter in (('cancel_reasons', self._ws_maker_cancel_reasons),
-                              ('adverse_subreasons', self._ws_maker_adverse_subreasons),
-                              ('unsent_reasons', self._ws_maker_unsent_reasons)):
+        for name, counter in (('cancel_reasons', getattr(self, '_ws_maker_cancel_reasons', None)),
+                              ('adverse_subreasons', getattr(self, '_ws_maker_adverse_subreasons', None)),
+                              ('unsent_reasons', getattr(self, '_ws_maker_unsent_reasons', None))):
             if counter:
                 lifecycle[name] = dict(counter)
-        if self._ws_maker_dwell_ms:
-            lifecycle['resting_dwell_ms'] = summary(self._ws_maker_dwell_ms)
+        dwell_samples = getattr(self, '_ws_maker_dwell_ms', None)
+        if dwell_samples:
+            lifecycle['resting_dwell_ms'] = summary(dwell_samples)
         if lifecycle:
             stages['maker_lifecycle'] = lifecycle
         return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
@@ -5048,10 +5055,10 @@ class Engine:
             if (values.get('maker_enabled') != 1 or plain_taker_reason not in ('review_rejected', 'size_too_small')
                     or not hasattr(taker_error, 'maker_context')):
                 raise
-            _inc_bounded(self._ws_funnel, 'maker_fallback_entered')
+            _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_fallback_entered')
             rates = self.maker_fees_for(instruments)
             if not rates:
-                _inc_bounded(self._ws_funnel, 'maker_fee_missing')
+                _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_fee_missing')
                 raise
             books, effective, interests, available = taker_error.maker_context
             now_maker = self.clock()
@@ -5059,7 +5066,9 @@ class Engine:
             try:
                 fx_kwargs = dict(fx_band=fx_band) if fx_band is not None else {}
                 if maker.quote_maker is maker._ORIG_QUOTE_MAKER:
-                    fx_kwargs['_leg_diag'] = self._ws_maker_leg_rejects
+                    leg_diag = getattr(self, '_ws_maker_leg_rejects', None)
+                    if leg_diag is not None:
+                        fx_kwargs['_leg_diag'] = leg_diag
                     if ws_fast_reject:
                         fx_kwargs['_diag'] = self._ws_post_diag
                 args = (instruments, books, fees, rates, funding, turnovers, effective,
@@ -5078,7 +5087,7 @@ class Engine:
                         taker_error.top_gap_bps = error.top_gap_bps
                         raise taker_error from error
                 raise
-            _inc_bounded(self._ws_funnel, 'maker_quoted')
+            _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_quoted')
             routed_legs = [n for n, inst in enumerate(instruments) if is_oi_routed(inst.market)]
             limits = self.opening_limits.restricted(values)
             reference = self.reference_snapshot(instruments)
@@ -5099,14 +5108,14 @@ class Engine:
                     if isinstance(error, AdmissionError) and error.reason == 'not_single_venue_outlier':
                         last_outlier_error = error
                         continue
-                    _inc_bounded(self._ws_funnel, 'maker_outlier_rejected')
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
                     raise
                 quote = cand
                 if idx > 0:
-                    _inc_bounded(self._ws_funnel, 'maker_outlier_alt_leg_rescued')
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_alt_leg_rescued')
                 break
             else:
-                _inc_bounded(self._ws_funnel, 'maker_outlier_rejected')
+                _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
                 raise last_outlier_error
             limits.books(books, self.clock())
             quote.update(taker_fees=fees)
@@ -5130,7 +5139,7 @@ class Engine:
                                    nonblocking_shadow=False):
         nonblocking_shadow = nonblocking_shadow and candidate is None
         if candidate is not None:
-            _inc_bounded(self._ws_funnel, 'reviewed')
+            _inc_bounded(getattr(self, '_ws_funnel', None), 'reviewed')
         preflight = candidate is not None and os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') != '0'
         ws_legs = ()
         preflight_registered = False
@@ -5142,11 +5151,11 @@ class Engine:
 
         def review_entry(*args, **kwargs):
             if candidate is not None:
-                _inc_bounded(self._ws_funnel, 'taker_evaluated')
+                _inc_bounded(getattr(self, '_ws_funnel', None), 'taker_evaluated')
             result = self._review_entry(*args, **kwargs)
             if candidate is not None:
                 try:
-                    _inc_bounded(self._ws_funnel, 'maker_qualified' if result[3] else 'taker_qualified')
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_qualified' if result[3] else 'taker_qualified')
                 except Exception:
                     pass
             return result
@@ -5437,7 +5446,7 @@ class Engine:
                     self.accounts.fees(instruments)
                     fees=self.fees_for(instruments)
                 if candidate is not None:
-                    _inc_bounded(self._ws_funnel, 'fee_ready')
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'fee_ready')
                 ws_fast = candidate is not None and _p4a_enabled()
                 try:
                     shadow_reject = ws_fast and self._bus_shadow_reject(candidate, instruments, baseline, values)
@@ -5681,7 +5690,7 @@ class Engine:
                         for inst in ws_legs:
                             sub = self.ws_books.diagnose_book_stale(inst, diag_now, max_age)
                             if sub != 'fresh':
-                                _inc_bounded(self._ws_stale_subreasons, f'review:{sub}')
+                                _inc_bounded(getattr(self, '_ws_stale_subreasons', None), f'review:{sub}')
                                 break
                     except Exception:
                         pass
@@ -5994,7 +6003,7 @@ class Engine:
                             if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
                                 raise ValueError('open_gate_changed')
                             self.limits.check_order(order)
-                            if getattr(self.settings, 'ceilings', None):
+                            if getattr(getattr(self, 'settings', None), 'ceilings', None):
                                 self._check_open_config(config)
                             final_now = self.clock()
                             if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
@@ -6028,14 +6037,14 @@ class Engine:
         if order['state'] in ('UNSENT','REJECTED','SHADOW'):
             if order['state'] == 'UNSENT':
                 stage = maker_reject.get('stage', 'send')
-                _inc_bounded(self._ws_funnel, 'maker_release_rejected' if stage == 'release' else 'maker_send_rejected')
+                _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_release_rejected' if stage == 'release' else 'maker_send_rejected')
                 try:
                     reason = maker_reject.get('reason', order.get('reason', 'unknown'))
-                    _inc_bounded(self._ws_maker_unsent_reasons, f'{stage}:{reason}')
+                    _inc_bounded(getattr(self, '_ws_maker_unsent_reasons', None), f'{stage}:{reason}')
                 except Exception:
                     pass
             elif order['state'] == 'REJECTED':
-                _inc_bounded(self._ws_funnel, 'maker_post_only_rejected' if order.get('post_only_cancelled')
+                _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_post_only_rejected' if order.get('post_only_cancelled')
                              else 'maker_exchange_rejected')
             pair.update(maker_phase='DONE', state={'UNSENT':'SKIPPED','REJECTED':'CLOSED','SHADOW':'SHADOW'}[order['state']])
             if order['state'] == 'UNSENT' and 'reason' in maker_reject:
@@ -6045,7 +6054,7 @@ class Engine:
                             closed_at=self.clock())
         elif order['state'] == 'ACK':
             pair.update(maker_phase='RESTING', last_hedge_book_at=self.clock())
-            _inc_bounded(self._ws_funnel, 'maker_resting')
+            _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_resting')
             self._maker_resting_at = (pair['id'], pair['last_hedge_book_at'])
             self._register_resting(pair)
         else:
@@ -6169,10 +6178,12 @@ class Engine:
 
     def _record_maker_dwell(self, pair, now):
         try:
-            stamp = self._maker_resting_at
+            stamp = getattr(self, '_maker_resting_at', None)
+            dwell = getattr(self, '_ws_maker_dwell_ms', None)
             if stamp is not None and stamp[0] == pair['id']:
                 self._maker_resting_at = None
-                self._ws_maker_dwell_ms.append(max(0.0, (now - stamp[1]) * 1000))
+                if dwell is not None:
+                    dwell.append(max(0.0, (now - stamp[1]) * 1000))
         except Exception:
             pass
 
@@ -6180,12 +6191,12 @@ class Engine:
         try:
             phase = pair['maker_phase']
             if previous != 'REDUCING' and phase == 'REDUCING':
-                _inc_bounded(self._ws_funnel, 'maker_reduced')
+                _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_reduced')
             elif previous == 'HEDGE_PENDING' and phase == 'SETTLING':
                 with risk_decimal_context(rounding=ROUND_FLOOR):
                     hedged = dec(pair['H_filled'])
                     if hedged > 0 and dec(pair['M_final']) - hedged == 0:
-                        _inc_bounded(self._ws_funnel, 'maker_hedged')
+                        _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_hedged')
         except Exception:
             pass
 
@@ -6195,7 +6206,7 @@ class Engine:
                     cancel_started_at=pair.get('cancel_started_at', self.clock()), cancel_count=pair.get('cancel_count',0)+1)
         self.store.pair(pair)
         if first_cancel:
-            _inc_bounded(self._ws_maker_cancel_reasons, reason)
+            _inc_bounded(getattr(self, '_ws_maker_cancel_reasons', None), reason)
             self._record_maker_dwell(pair, pair['cancel_started_at'])
         try:
             self.executor.adapter(row).cancel(row)
@@ -6432,7 +6443,7 @@ class Engine:
                                 sub = hint
                 except Exception:
                     pass
-            _inc_bounded(self._ws_stale_subreasons, f'maker_hedge:{sub}')
+            _inc_bounded(getattr(self, '_ws_stale_subreasons', None), f'maker_hedge:{sub}')
 
         def hedge_book(book, quantity):
             checked_at = self.clock()
@@ -6443,7 +6454,7 @@ class Engine:
                     record_stale(book, checked_at, max_age)
                 elif not ok and reason == 'maker_adverse_book':
                     sub = maker.diagnose_resting_hedge_adverse(reservation, book, quantity)
-                    _inc_bounded(self._ws_maker_adverse_subreasons, sub)
+                    _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), sub)
             except Exception:
                 pass
             return ok, reason
@@ -6456,7 +6467,7 @@ class Engine:
                     fetched_book = fetch_book()
                     ok, reason = hedge_book(fetched_book, dec(reservation['quantity']) - seen)
                     if ok and fault:
-                        _inc_bounded(self._ws_maker_adverse_subreasons, 'hedge_fault_recovered')
+                        _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'hedge_fault_recovered')
                         ok, reason = False, 'maker_adverse_book'
                     if not ok:
                         self._cancel_maker(pair, row, reason)
@@ -6499,7 +6510,7 @@ class Engine:
             pair['M_seen'] = str(seen)
             if row['state'] == 'TERMINAL':
                 if seen > 0:
-                    _inc_bounded(self._ws_funnel, 'maker_filled')
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_filled')
                 self._record_maker_dwell(pair, now)
                 if not seen and not pair.get('cancel_reason') and (row.get('post_only_cancelled') or row.get('rejected')):
                     pair['cancel_reason'] = 'post_only_rejected' if row.get('post_only_cancelled') else 'maker_rejected'

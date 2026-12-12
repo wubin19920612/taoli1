@@ -358,10 +358,23 @@ def _book_timestamps_fresh(book, now, max_age):
     return True
 
 
+def _checked_limit_guard_mode(mode):
+    normalized = mode.strip().lower() if isinstance(mode, str) else ''
+    if normalized not in ('off', 'shadow', 'live'):
+        raise ValueError('invalid_taker_limit_guard_mode')
+    return normalized
+
+
+def taker_limit_guard_mode() -> str:
+    return _checked_limit_guard_mode(os.getenv('CROSSEX_OPTW2_TAKER_LIMIT_GUARD_MODE', 'shadow'))
+
+
 def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=None,
            quantity=None, min_turnover=1000000, min_excess_bps=15, min_target_net_bps=5,
            convergence_fraction='0.5', funding_stress_seconds=None,
-           fx_band=None, fx_drift_buffer_bps=DEFAULT_FX_DRIFT_BUFFER_BPS):
+           fx_band=None, fx_drift_buffer_bps=DEFAULT_FX_DRIFT_BUFFER_BPS,
+           limit_guard_mode=None, min_limit_target_net_bps=0):
+    mode = taker_limit_guard_mode() if limit_guard_mode is None else _checked_limit_guard_mode(limit_guard_mode)
     if len(instruments)!=2 or len(books)!=2 or len(funding)!=2 or len(fees)!=2:
         raise ValueError('two_legs_required')
     if instruments[0].spec.base!=instruments[1].spec.base or instruments[0].market.exchange==instruments[1].market.exchange:
@@ -458,8 +471,21 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
             if any(quantity<dec(i.spec.min_qty) or quantity*dec(p)<dec(i.spec.min_notional)
                    for i,p in zip(instruments,prices)):
                 raise ValueError('size_too_small')
-        if rejected:
-            raise ValueError('review_rejected')
+        gross_limit = entry_gross_bps(bq, sq, prices[0], prices[1], fx_band=fx_band, now=now)
+        excess_limit = gross_limit - baseline
+        limit_fills = [dict(notional=str(quantity * dec(price))) for price in prices]
+        funding_cost_limit = _review_funding_cost(funding, now, funding_stress_seconds, limit_fills,
+                                                  pricing_bounds=cross_bounds)
+        target_net_limit = excess_limit * frac - fee_bps - funding_cost_limit - fx_buf
+        limit_guard_breached = mode != 'off' and target_net_limit <= dec(min_limit_target_net_bps)
+        if rejected or (mode == 'live' and limit_guard_breached):
+            error = ValueError('review_rejected')
+            if mode == 'live' and limit_guard_breached:
+                error.limit_guard_rejected = True
+            raise error
+        result['limit_target_net_bps'] = str(target_net_limit)
+        if mode == 'shadow' and limit_guard_breached:
+            result['limit_guard_shadow_reject'] = True
         result.update(status='opened',quantity=str(quantity),buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
                       target_net_bps=str(target_net), target_spread_bps=str(baseline + excess * (1-frac)),
                       convergence_fraction=str(frac),
