@@ -166,18 +166,27 @@ def favorable_settlement_horizon_ok(rows, now, stress_seconds: int | None = None
         return False
 
 
-def is_optw3_cex_usdt_crypto_instruments(instruments) -> bool:
-    """仅允许显式已确认的纯 USDT 永续 CEX 加密合约进入 OptW.3，严禁未确认/继承/股票/商品/DEX/USDC。"""
+def is_optw3_cex_usdt_crypto_instruments(instruments, *, verified_crypto: bool = False) -> bool:
+    """仅允许纯 USDT 永续 CEX 加密合约进入 OptW.3：默认要求原始 category=='crypto'，
+    仅当调用方传入严格布尔 verified_crypto=True（已由 universe.eligibility 双腿确证为 crypto）时，
+    才允许 Binance/Bybit/Gate/Aster 等原始 category=='unconfirmed' 的继承加密合约通过；
+    始终严格隔离股票/商品/Pre-IPO/DEX/USDC。"""
     try:
         if not isinstance(instruments, (list, tuple)) or len(instruments) != 2:
             return False
         if instruments[0].market.exchange == instruments[1].market.exchange:
             return False
+        allow_inherited = verified_crypto is True
         for inst in instruments:
+            cat = getattr(inst, 'category', None)
             if (inst.market.exchange not in BATCH_URLS
                     or inst.spec.quote != 'USDT'
-                    or getattr(inst, 'trading_blocked', False)
-                    or getattr(inst, 'category', None) != 'crypto'):
+                    or getattr(inst, 'trading_blocked', False)):
+                return False
+            if allow_inherited:
+                if cat not in ('crypto', 'unconfirmed'):
+                    return False
+            elif cat != 'crypto':
                 return False
             if (alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES
                     or alias(inst.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):

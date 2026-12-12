@@ -536,9 +536,28 @@ def test_gate_c_round2_residuals_closed(monkeypatch):
         maker.release_edge(res_no_grant, books_m, post_order, (inst_buy, inst_sell),
                            fees, dec('0.0002'), funding_7, dec('0'), values, limits_6, NOW, allow_favorable=True)
 
-    # R2-3：OptW.3 严格要求原始 category=='crypto'，拒绝 unconfirmed（即使 universe.eligibility 继承返回 crypto）
-    u_okx = _inst('okx', 'AT', category='unconfirmed')
-    assert eng._optw3_cex_crypto_eligible((u_okx, inst_sell)) is False
+    # R2-3 + 实盘验证：
+    # 1) 独立 maker.release_edge 未传严格布尔 verified_crypto=True 时严拒原始 unconfirmed（含 XAU/OPENAI/AT）；
+    # 2) 无 universe.eligibility 证明的裸 Engine 严拒原始 unconfirmed；
+    # 3) 经 universe.eligibility 双腿确证为 'crypto' 时允许 Binance/Bybit/Gate/Aster 等原始 unconfirmed 加密对，但仍严拒 XAU/OPENAI/listed_equity！
+    u_bybit = _inst('bybit', 'AT', category='unconfirmed')
+    assert eng._optw3_cex_crypto_eligible((u_bybit, inst_sell)) is True  # eng.universe.eligibility 返回 ('crypto', ...)
+    eng_no_elig = _bare_engine()
+    eng_no_elig.universe = SimpleNamespace()  # 无 eligibility 证明 -> 严拒 unconfirmed
+    assert eng_no_elig._optw3_cex_crypto_eligible((u_bybit, inst_sell)) is False
+    # 即使 universe.eligibility 返回 crypto，XAU/OPENAI 仍被 COMMODITY/PRE_IPO 兜底拦下
+    assert eng._optw3_cex_crypto_eligible((_inst('bybit', 'XAU', category='unconfirmed'), inst_sell)) is False
+    assert eng._optw3_cex_crypto_eligible((_inst('bybit', 'OPENAI', category='unconfirmed'), inst_sell)) is False
+    # 独立 maker.release_edge 传非布尔 truthy verified_crypto='true' / 1 仍严拒 unconfirmed
+    for bad_vc in (False, 'true', 1):
+        with pytest.raises(AdmissionError):
+            maker.release_edge(res_with_grant, books_m, post_order, (u_bybit, inst_sell),
+                               fees, dec('0.0002'), funding_7, dec('0'), values, limits_6, NOW,
+                               allow_favorable=True, verified_crypto=bad_vc)
+    # 显式严格布尔 verified_crypto=True（来自 Engine universe.eligibility 确证）且 allow_favorable=True + grant -> 允许！
+    assert maker.release_edge(res_with_grant, books_m, post_order, (u_bybit, inst_sell),
+                              fees, dec('0.0002'), funding_7, dec('0'), values, limits_6, NOW,
+                              allow_favorable=True, verified_crypto=True) > 0
 
     # R2-3：独立 Maker 与缺 instruments 的 Engine._check_funding 严拒未分类 XAU / OPENAI 及缺失身份证明
     for sym in ('XAU', 'OPENAI'):

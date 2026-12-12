@@ -2301,18 +2301,20 @@ class Engine:
             _inc_bounded(counter, key, limit=64)
 
     def _optw3_cex_crypto_eligible(self, instruments):
-        if not is_optw3_cex_usdt_crypto_instruments(instruments):
-            return False
         universe = getattr(self, 'universe', None)
         elig_fn = getattr(universe, 'eligibility', None)
+        verified_crypto = False
         if callable(elig_fn):
             try:
+                if not isinstance(instruments, (list, tuple)) or len(instruments) != 2:
+                    return False
                 for inst in instruments:
                     if elig_fn(inst)[0] != 'crypto':
                         return False
+                verified_crypto = True
             except Exception:
                 return False
-        return True
+        return is_optw3_cex_usdt_crypto_instruments(instruments, verified_crypto=verified_crypto)
 
     def _check_funding(self, limits, rows, values=None, *, now=None, grant=None, instruments=None,
                        allow_favorable=True, record_diag=False):
@@ -6872,6 +6874,7 @@ class Engine:
             extra_kwargs.update(_supported_options(maker.release_edge, funding_ttl=funding_ttl_val))
         if not posting and pair.get('optw3_funding_grant') is not None:
             extra_kwargs.update(_supported_options(maker.release_edge, funding_grant=pair.get('optw3_funding_grant')))
+        extra_kwargs.update(_supported_options(maker.release_edge, verified_crypto=crypto_rel_ok))
         if posting:
             extra_kwargs.update(_supported_options(maker.release_edge, allow_favorable=allow_fav_release))
         excess = maker.release_edge(reservation, books, order, instruments, fees, rate, pair['funding'],

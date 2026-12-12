@@ -513,18 +513,18 @@ def _select_hedge_price_impl(reservation, pair, hedge_book, maker_book, quantity
 
 def release_edge(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now, *,
                  fx_band=None, maker_fill_price=None, max_leg_usd=None, funding_ttl=None,
-                 funding_grant=None, allow_favorable=False):
+                 funding_grant=None, allow_favorable=False, verified_crypto=False):
     with _maker_decimal_context():
         return _release_edge_impl(
             reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now,
             fx_band=fx_band, maker_fill_price=maker_fill_price, max_leg_usd=max_leg_usd, funding_ttl=funding_ttl,
-            funding_grant=funding_grant, allow_favorable=allow_favorable,
+            funding_grant=funding_grant, allow_favorable=allow_favorable, verified_crypto=verified_crypto,
         )
 
 
 def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now, *,
                        fx_band=None, maker_fill_price=None, max_leg_usd=None, funding_ttl=None,
-                       funding_grant=None, allow_favorable=False):
+                       funding_grant=None, allow_favorable=False, verified_crypto=False):
     m, h = reservation['maker_leg'], reservation['hedge_leg']
     _, pricing_bounds, notional_upper, fx_buf = _maker_fx_factors(instruments, fx_band, now, values)
     cross_quote = instruments[0].spec.quote != instruments[1].spec.quote
@@ -579,7 +579,7 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
             check_funding_blacklist_row(row)
     except ValueError:
         raise ValueError('open_gate_changed') from None
-    crypto_f_ok = is_optw3_cex_usdt_crypto_instruments(instruments)
+    crypto_f_ok = is_optw3_cex_usdt_crypto_instruments(instruments, verified_crypto=(verified_crypto is True))
     raw_res_grant = reservation.get('optw3_funding_grant')
     has_res_grant = valid_favorable_grant(raw_res_grant)
     eff_grant = None if posting else (funding_grant if funding_grant is not None else raw_res_grant)
