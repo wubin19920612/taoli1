@@ -85,6 +85,7 @@ class MakerQuote(TypedDict):
     limits: list[str]
     baseline_bps: str
     excess_bps: str
+    raw_excess_bps: str
     net_bps: str
     target_net_bps: str
     fee_bps: str
@@ -730,7 +731,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
         if dec(fills[h]['qty']) != q:
             rejected(1, 'qty_unfilled')
             return None
-        hedge, fee, carry, excess, gap, bound = pricing(dec(fills[h]['deepest']))
+        deepest_raw = dec(fills[h]['deepest'])
+        hedge, fee, carry, excess, gap, bound = pricing(deepest_raw)
         net = excess - fee - carry - fx_buf
         target_net = excess * frac - fee - carry - fx_buf
         if gap > 0 or net < minimum or target_net < target or (price < bound if m else price > bound):
@@ -833,9 +835,12 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                            maker_fee_rate=str(maker_rate), hedge_fee_rate=str(fees[h]),
                            reserved_leg_native_qty=[str(q / i.multiplier) for i in instruments],
                            reserved_upper_price=[str(p * i.multiplier) for p, i in zip(upper, instruments)])
+        buy_raw, sell_raw = (deepest_raw, price) if m else (price, deepest_raw)
+        raw_excess = (sell_raw * l_1 / (buy_raw * h_0) - 1) * 10000 - baseline
         return dict(maker_leg=m, hedge_leg=h, quantity=str(q), maker_price=str(price),
                     limits=[str(buy_limit), str(sell_limit)],
                     hedge_limit_price=str(hedge), maker_price_bound=str(bound), excess_bps=str(excess),
+                    raw_excess_bps=str(raw_excess),
                     net_bps=str(net), target_net_bps=str(target_net), fee_bps=str(fee),
                     funding_cost_bps=str(carry), baseline_bps=str(baseline), min_hedgeable_qty=str(min_hedge),
                     min_reduce_qty=str(min_reduce), hedge_depth_usd=str(depth),
@@ -867,6 +872,7 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     hedge_cum = dec(0)
     emerg_bps = dec(max(REDUCTION_BPS))
     hedge_eff_cap = min(cap, oi_budget) if oi_budget is not None else cap
+    ask1_top = dec(books[1].asks[0][0])
     for p_lvl, q_lvl in levels:
         hedge_cum += p_lvl * q_lvl
         extra_q.append(floor_step(hedge_cum / (depth_mult * ref), step))
@@ -879,6 +885,11 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
                             _step_common_price(instruments[h], h_base, 'up'))
         except ValueError:
             continue
+        buy_upper_est = h_est if m else price
+        sell_upper_est = max(price if m else h_est, ask1_top)
+        pair_unit_usd = buy_upper_est * n_0 + sell_upper_est * n_1
+        if pair_unit_usd > 0:
+            extra_q.append(floor_step(available / pair_unit_usd, step))
         if h_est > 0 and (n_h > 1 or oi_budget is not None or h):
             h_exec_est = max(h_est, ref) if h else h_est
             extra_q.append(floor_step(cap / (h_exec_est * n_h), step))
@@ -895,7 +906,8 @@ def _candidate(m, instruments, common, books, fees, maker_rate, funding, baselin
     plan = size_plan(sizing_instruments, books, interests, config, available, now,
                      hard_leg_usd=leg_cap, edge_check=edge_check,
                      depth_band_bps=max(dec(3), buffer), active_depth_legs=(h,),
-                     extra_step_levels=(exit_levels,), extra_quantities=extra_q)
+                     extra_step_levels=(exit_levels,), extra_quantities=extra_q,
+                     search_all_segments=True)
     # 首版估量器在所有阶梯都不合格时仍可能返回原计划，只接受回调已验证的数量。
     quote = accepted.get(dec(plan['quantity']))
     if quote:
@@ -923,7 +935,34 @@ def quote_maker(instruments, books, taker_fees, maker_fees, funding, turnovers,
 
 def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turnovers,
                       baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *, fx_band=None, _diag=None,
-                _leg_diag=None) -> MakerQuote:
+                      _leg_diag=None) -> MakerQuote:
+    return _quote_maker_candidates_impl(
+        instruments, books, taker_fees, maker_fees, funding, turnovers,
+        baseline_bps, values, available_usd, leg_cap_usd, open_interests, now,
+        fx_band=fx_band, _diag=_diag, _leg_diag=_leg_diag,
+    )[0]
+
+
+def quote_maker_candidates(instruments, books, taker_fees, maker_fees, funding, turnovers,
+                           baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *,
+                           fx_band=None, _diag=None, _leg_diag=None) -> tuple[MakerQuote, ...]:
+    """按目标净收益、对冲深度倍数降序返回可逐腿复核的报价。"""
+    with _maker_decimal_context():
+        diag_kw = {}
+        if _quote_maker_candidates_impl is _ORIG_QUOTE_MAKER_CANDIDATES_IMPL:
+            if _diag is not None and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0':
+                diag_kw['_diag'] = _diag
+            if _leg_diag is not None and _candidate is _ORIG_CANDIDATE:
+                diag_kw['_leg_diag'] = _leg_diag
+        return _quote_maker_candidates_impl(
+            instruments, books, taker_fees, maker_fees, funding, turnovers,
+            baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, fx_band=fx_band, **diag_kw,
+        )
+
+
+def _quote_maker_candidates_impl(instruments, books, taker_fees, maker_fees, funding, turnovers,
+                                 baseline_bps, values, available_usd, leg_cap_usd, open_interests, now, *,
+                                 fx_band=None, _diag=None, _leg_diag=None) -> tuple[MakerQuote, ...]:
     if any(len(rows) != 2 for rows in (instruments, books, taker_fees, funding, turnovers, open_interests)):
         raise ValueError('two_legs_required')
     common = [i.common() for i in instruments]
@@ -989,13 +1028,16 @@ def _quote_maker_impl(instruments, books, taker_fees, maker_fees, funding, turno
         error = ValueError('review_rejected')
         error.top_gap_bps = min(gaps, default=Decimal('Infinity'))
         raise error
-    best = max(quotes, key=lambda q: (dec(q['target_net_bps']), dec(q['hedge_depth_mult'])))
+    quotes.sort(key=lambda q: (dec(q['target_net_bps']), dec(q['hedge_depth_mult'])), reverse=True)
     if verified_fx is not None:
-        best['fx_band'] = deepcopy(verified_fx)
-    return best
+        for quote in quotes:
+            quote['fx_band'] = deepcopy(verified_fx)
+    return tuple(quotes)
 
 
 _ORIG_QUOTE_MAKER_IMPL = _quote_maker_impl
+_ORIG_QUOTE_MAKER_CANDIDATES = quote_maker_candidates
+_ORIG_QUOTE_MAKER_CANDIDATES_IMPL = _quote_maker_candidates_impl
 
 
 def check_resting_hedge_book(pair_reservation, hedge_book, remaining_qty, now, max_book_age_seconds) -> tuple[bool, str | None]:

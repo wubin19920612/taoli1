@@ -50,7 +50,8 @@ def _quote(instruments, books, quantity, active_depth_legs=(0, 1)):
 
 
 def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, edge_check,
-                  active_depth_legs=(0, 1), *, extra_step_levels=(), extra_quantities=()):
+                  active_depth_legs=(0, 1), *, extra_step_levels=(), extra_quantities=(),
+                  search_all_segments=False):
     boundaries = {dec(0), quantity}
     active_levels = [books[0].asks if leg == 0 else books[1].bids for leg in active_depth_legs]
     for levels in (*active_levels, *extra_step_levels):
@@ -65,9 +66,9 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
         if 0 < q_cand < quantity:
             boundaries.add(q_cand)
 
-    # 相邻边界之间两腿限价都恒定，可直接计算该段满足交易所下限的首个步长。
+    # 相邻边界之间两腿限价都恒定：先按降序检查各段最大合法步长，再回退检查段内最小合法步长。
     ordered = sorted(boundaries, reverse=True)
-    minimum = None
+    minimums = []
     for high, low in zip(ordered, ordered[1:]):
         if high != quantity:
             fills, limits = _quote(instruments, books, high, active_depth_legs)
@@ -80,22 +81,30 @@ def _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd, ed
             if spec.max_qty is not None:
                 upper = min(upper, dec(spec.max_qty))
         first = (lower / step).to_integral_value(rounding=ROUND_CEILING) * step
-        if first > upper:
+        upper_q = (upper / step).to_integral_value(rounding=ROUND_FLOOR) * step
+        if first > upper_q:
             continue
-        if high != quantity and high <= upper and edge_check(high, fills, limits):
-            return high, limits
-        # 档位边界已检查过，兜底只需要再检查严格位于段内的最小合规数量。
-        minimum = first if first < high else None
-    if minimum is not None:
-        fills, limits = _quote(instruments, books, minimum, active_depth_legs)
-        if edge_check(minimum, fills, limits):
-            return minimum, limits
+        if upper_q == high:
+            if high != quantity and edge_check(high, fills, limits):
+                return high, limits
+        elif upper_q != quantity:
+            u_fills, u_limits = _quote(instruments, books, upper_q, active_depth_legs)
+            if edge_check(upper_q, u_fills, u_limits):
+                return upper_q, u_limits
+        if first < upper_q and first != quantity:
+            minimums.append(first)
+    # 存在非单调下限（如 Maker min_reduce_qty/oi_budget）时逐段回退所有段内最小量；单调双吃保留末尾最小量兜底。
+    fallbacks = minimums if search_all_segments else minimums[-1:]
+    for cand in fallbacks:
+        f_fills, f_limits = _quote(instruments, books, cand, active_depth_legs)
+        if edge_check(cand, f_fills, f_limits):
+            return cand, f_limits
     return None
 
 
 def size_plan(instruments, books, interests, config, remaining_total, now, *, hard_leg_usd=150,
               edge_check=None, depth_band_bps=3, active_depth_legs=(0, 1), extra_step_levels=(),
-              extra_quantities=(), allow_step_down=True):
+              extra_quantities=(), allow_step_down=True, search_all_segments=False):
     if len(instruments) != 2 or len(books) != 2 or len(interests) != 2:
         raise ValueError('two_legs_required')
     if active_depth_legs not in ((0,), (1,), (0, 1)) or any(type(leg) is not int for leg in active_depth_legs):
@@ -193,7 +202,8 @@ def size_plan(instruments, books, interests, config, remaining_total, now, *, ha
     if below_minimum or (edge_check is not None and not edge_check(quantity, fills, limits)):
         smaller = _smaller_plan(instruments, books, step, quantity, fills, limits, cap_usd,
                                 edge_check or (lambda *_: True), active_depth_legs,
-                                extra_step_levels=extra_step_levels, extra_quantities=extra_quantities)
+                                extra_step_levels=extra_step_levels, extra_quantities=extra_quantities,
+                                search_all_segments=search_all_segments)
         if smaller is not None:
             q, limits = smaller
             plan.update(quantity=str(q), limits=limits, stepped_down_from=str(quantity))

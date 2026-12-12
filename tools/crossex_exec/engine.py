@@ -5062,8 +5062,14 @@ class Engine:
                     fx_kwargs['_leg_diag'] = self._ws_maker_leg_rejects
                     if ws_fast_reject:
                         fx_kwargs['_diag'] = self._ws_post_diag
-                quote = maker.quote_maker(instruments, books, fees, rates, funding, turnovers, effective,
-                                          values, available, self.limits.leg, interests, now_maker, **fx_kwargs)
+                args = (instruments, books, fees, rates, funding, turnovers, effective,
+                        values, available, self.limits.leg, interests, now_maker)
+                if (maker.quote_maker is maker._ORIG_QUOTE_MAKER
+                        and getattr(maker, 'quote_maker_candidates', None)
+                        is getattr(maker, '_ORIG_QUOTE_MAKER_CANDIDATES', None)):
+                    candidates = maker.quote_maker_candidates(*args, **fx_kwargs)
+                else:
+                    candidates = (maker.quote_maker(*args, **fx_kwargs),)
             except ValueError as error:
                 if str(error) == 'review_rejected':
                     maker_gap = error.top_gap_bps
@@ -5074,18 +5080,34 @@ class Engine:
                 raise
             _inc_bounded(self._ws_funnel, 'maker_quoted')
             routed_legs = [n for n, inst in enumerate(instruments) if is_oi_routed(inst.market)]
-            if any(n not in quote['sizing']['oi_legs_used'] for n in routed_legs):
-                missing = (n for n in routed_legs if n not in quote['sizing']['oi_legs_used'])
-                raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
             limits = self.opening_limits.restricted(values)
             reference = self.reference_snapshot(instruments)
-            excess, outlier_now = quote['excess_bps'], self.clock()
-            try:
-                evidence = self._check_outlier(limits, instruments, books, reference,
-                                               excess, outlier_now, fx_band=fx_band)
-            except Exception:
+            outlier_now = self.clock()
+            last_outlier_error = None
+            for idx, cand in enumerate(candidates):
+                missing = [n for n in routed_legs if n not in cand['sizing']['oi_legs_used']]
+                if missing:
+                    raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
+                try:
+                    evidence = self._check_outlier(limits, instruments, books, reference,
+                                                   cand['excess_bps'], outlier_now, fx_band=fx_band)
+                    # 对冲缓冲不能降低单所异常贡献要求。
+                    if 'raw_excess_bps' in cand and dec(cand['raw_excess_bps']) > dec(cand['excess_bps']):
+                        self._check_outlier(limits, instruments, books, reference,
+                                            cand['raw_excess_bps'], outlier_now, fx_band=fx_band)
+                except Exception as error:
+                    if isinstance(error, AdmissionError) and error.reason == 'not_single_venue_outlier':
+                        last_outlier_error = error
+                        continue
+                    _inc_bounded(self._ws_funnel, 'maker_outlier_rejected')
+                    raise
+                quote = cand
+                if idx > 0:
+                    _inc_bounded(self._ws_funnel, 'maker_outlier_alt_leg_rescued')
+                break
+            else:
                 _inc_bounded(self._ws_funnel, 'maker_outlier_rejected')
-                raise
+                raise last_outlier_error
             limits.books(books, self.clock())
             quote.update(taker_fees=fees)
             if fx_band is not None and instruments[0].spec.quote != instruments[1].spec.quote:
