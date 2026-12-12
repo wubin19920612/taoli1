@@ -28,7 +28,6 @@ INFO_URLS = {
     'binance': 'https://fapi.binance.com/fapi/v1/fundingInfo',
     'aster': 'https://fapi.asterdex.com/fapi/v3/fundingInfo',
 }
-INFO_URL = INFO_URLS['binance']
 
 
 def _oi_timestamp(parsed, at):

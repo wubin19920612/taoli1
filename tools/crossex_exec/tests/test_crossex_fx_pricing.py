@@ -18,7 +18,6 @@ from tools.crossex_exec.engine import Engine
 from tools.crossex_exec.policy import Instrument, close_net_bps, exit_reason, review, send_review
 from tools.crossex_exec.quote_pricing import (
     DEFAULT_FX_DRIFT_BUFFER_BPS,
-    converged_exit_allowed,
     entry_fx_buffer_bps,
     entry_gross_bps,
     quote_usdt_bounds,
@@ -106,7 +105,7 @@ class ThreeTierFxPricingTests(unittest.TestCase):
             max_depeg=dec("0.01"),
         )
         # 异币假收敛场景：买 USDT @ 100.00、卖 USDC @ 100.40，平仓价同涨至 110.00 且 USDC 升值到 1.0050。
-        allowed, details = converged_exit_allowed(
+        details = realized_exit_pnl_lower_bound_usdt(
             quantity="1",
             buy_quote="USDT",
             sell_quote="USDC",
@@ -114,7 +113,6 @@ class ThreeTierFxPricingTests(unittest.TestCase):
             open_sell_price="100.40",
             exit_bid_vwap="110.00",
             exit_ask_vwap="110.00",
-            target_net_bps="25",
             buy_fee_native="0.035",
             sell_fee_native="0.03514",
             buy_exit_fee_rate="0.00035",
@@ -123,7 +121,6 @@ class ThreeTierFxPricingTests(unittest.TestCase):
             now=now,
             max_depeg=dec("0.01"),
         )
-        self.assertFalse(allowed)
         self.assertLess(dec(details["net_bps_lower"]), dec("25"))
 
         # #8：纯 USDC↔USDC 同币对全部现金流为 USDC 时，net_bps_lower 严格消除 L/H 汇差虚扣，同时保留保守 pnl_lower_usdt。

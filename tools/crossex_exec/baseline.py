@@ -327,11 +327,6 @@ def classify_opening_rejection_order(order):
     return 'confirmed_reject'
 
 
-def is_opening_rejection_order(order):
-    """严格白名单判定显式零成交新开仓终态拒单；绝不包含缺失 filled、减仓单、已成交对冲单、POC 撤单或 UNKNOWN。"""
-    return classify_opening_rejection_order(order) == 'confirmed_reject'
-
-
 _VALID_MARKET_TYPES = ('spot', 'future')
 
 

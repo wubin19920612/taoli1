@@ -33,23 +33,6 @@ def _maximum_program_positions(rows):
     return result
 
 
-def funding_flat_contracts(store):
-    """Closed mixed lifecycles may leave outside inventory, not program risk.
-
-    Keep raw contract ownership/admission unchanged. This exemption is only for
-    reconciliation after a stable program-flat observation and settled orders.
-    """
-    with store.lock:
-        contracts=store.meta(OWNERSHIP_KEY,{}).get('contracts',{})
-        flat={tuple(name.split('|')) for name,record in contracts.items()
-              if any(v.get('closed_by')=='program_flat' for v in record.get('intervals',[]))
-              and all(v.get('to_ms') is not None for v in record.get('intervals',[]))}
-        flat-={tuple(k.split('|')[:2]) for k in journal_positions(store)}
-        flat-={route_symbol(r['instrument']) for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
-               if r['state'] not in ('TERMINAL','REJECTED') or r.get('accounting_pending')}
-        return flat
-
-
 def _flat_periods_only_extended(old_periods, new_periods):
     if len(old_periods) != len(new_periods):
         return False

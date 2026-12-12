@@ -19,7 +19,6 @@ from ._parse import NONTERMINAL, freeze_json_strict, method_unhooked, safe_json_
 from .baseline import (
     BASELINE_SAMPLE_RETENTION_SECONDS,
     INSTRUMENT_COOLDOWN_MISSING,
-    RETENTION_SECONDS,
     SAMPLE_SECONDS,
     WINDOW_SECONDS,
     _entry_until_or_corrupt,

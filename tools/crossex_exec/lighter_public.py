@@ -13,7 +13,7 @@
 from decimal import Decimal
 import math
 
-from tools.fill_sim.core import Market, Spec, dec
+from tools.fill_sim.core import Market, Spec
 from ._parse import finite_dec as _shared_finite_dec
 from .baseline import supported_base
 from .policy import mapped_instrument

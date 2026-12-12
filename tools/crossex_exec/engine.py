@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import chain, combinations, count
-from decimal import Decimal, DefaultContext, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient

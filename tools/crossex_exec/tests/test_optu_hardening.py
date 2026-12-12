@@ -21,7 +21,6 @@ from tools.crossex_exec.baseline import (
     classify_opening_rejection_order,
     derive_instrument_cooldowns,
     instrument_cooldown_active,
-    is_opening_rejection_order,
     normalize_stored_instrument_cooldowns,
 )
 from tools.crossex_exec.engine import Engine
@@ -362,7 +361,6 @@ class OptURejectionAndCooldownTests(unittest.TestCase):
                 missing_filled = _rejected_order('ce-bad-case', base='BAD', raw='BADUSDT', at=t0, state='REJECTED')
                 missing_filled.pop('filled')
                 self.assertEqual(classify_opening_rejection_order(missing_filled), 'insufficient')
-                self.assertFalse(is_opening_rejection_order(missing_filled))
                 for variant in (
                     missing_filled,
                     dict(_rejected_order('ce-bad-case', base='BAD', raw='BADUSDT', at=t0), role=''),

@@ -13,10 +13,10 @@ from unittest.mock import Mock
 import pytest
 
 from tools.crossex_exec import __main__ as cli
-from tools.crossex_exec import benchmark_latency
+from tools.crossex_exec.tests.benchmarks import benchmark_latency
 from tools.crossex_exec.settings import Settings
 from tools.crossex_exec.storage import Store
-from tools.crossex_exec.benchmark_latency import instruments
+from tools.crossex_exec.tests.benchmarks.benchmark_latency import instruments
 
 
 def test_stop_obeys_review_cache_lock_deadline_and_retries(tmp_path):
@@ -414,7 +414,7 @@ def test_metrics_are_additive_and_read_only(running):
 
 
 def test_offline_benchmark_compare():
-    proc = subprocess.run([sys.executable, '-B', '-m', 'tools.crossex_exec.benchmark_latency', '--mode', 'compare',
+    proc = subprocess.run([sys.executable, '-B', '-m', 'tools.crossex_exec.tests.benchmarks.benchmark_latency', '--mode', 'compare',
                            '--duration', '1', '--keys', '32', '--rest-ms', '30',
                            '--gil-switch-ms', '1', '--writer-interval', '.3'],
                           cwd=Path(__file__).resolve().parents[3], capture_output=True, text=True, timeout=40)

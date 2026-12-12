@@ -202,7 +202,7 @@ sudo -u ubuntu /usr/bin/python3 -m tools.crossex_exec --help
 
 基准样本、状态、最新报价与成交额按 SQLite 行存储。升级迁移旧 baseline_status/baseline_quotes/market_tickers meta 值并保留结构性锁；之后公共行情不走递归凭据脱敏或整块 meta JSON 重写。订单、事件、配置与对外 API 保留原脱敏。样本 24h 留存、6h 窗口、300 点且 3h 预热、90s 新鲜度、10 分钟结构性重查均未改变。
 
-`python -m tools.crossex_exec.benchmark_sampling --output <结果路径>` 为离线实测入口，默认 84 币种×6 所=504 原生合约、24h 历史；`--bases 500 --history-hours 6` 为放大检查，不使用网络或凭据。前后比较用起始 WIP 备份的 performance-before 模块，复现与结果见交接。
+`python -m tools.crossex_exec.tests.benchmarks.benchmark_sampling --output <结果路径>` 为离线实测入口，默认 84 币种×6 所=504 原生合约、24h 历史；`--bases 500 --history-hours 6` 为放大检查，不使用网络或凭据。前后比较用起始 WIP 备份的 performance-before 模块，复现与结果见交接。
 
 管理令牌 CROSSEX_EXEC_ADMIN_TOKEN 与只读令牌必须不同，默认不设置。真实 env、账户和系统服务未修改；本次合并保留终审分支的 service 布局与 `MemoryMax=192M`，尚未安装。
 
@@ -228,7 +228,7 @@ python -m tools.crossex_exec release-halt --env-file /private/crossex-exec.env -
 公开行情、基准状态按行比较，只写变化或删除当轮缺失数据；基准样本查询使用原主键的 bucket 范围，同时保留精确时间边界。采样仍为 30 秒，6 小时窗口/24 小时留存和所有开仓、持仓风险门槛不变。离线等价稳态测量：
 
 ```sh
-python -m tools.crossex_exec.benchmark_steady --bases 187 --dynamic-bases 40 --history-hours 24 --warmup 30 --seconds 180 --output steady.json
+python -m tools.crossex_exec.tests.benchmarks.benchmark_steady --bases 187 --dynamic-bases 40 --history-hours 24 --warmup 30 --seconds 180 --output steady.json
 ```
 
 该探针禁止外部 DNS/连接，合成 I/O 驱动实际公共解析、请求队列、Engine、账户/基准后台调度及并发 API 投影；以进程 CPU 秒除以实测墙钟秒计算单核占用。准备 187 币的 24 小时历史，另外 40 币随动态成交额进入/退出采样；额外币在此短测中尚未完成 3 小时预热。准备、30 秒调度预热和单独 cProfile 不计入 180 秒稳态区间。结果不替代 Linux/systemd、真实网络和 24h 影子验收。

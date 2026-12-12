@@ -1,8 +1,8 @@
 """Round 27 offline benchmark. Separate seed/before/after processes, same DB.
 
-python -m tools.crossex_exec.benchmark_baseline --mode seed --directory <empty-dir>
-python -m tools.crossex_exec.benchmark_baseline --mode before --directory <dir>
-python -m tools.crossex_exec.benchmark_baseline --mode after --directory <dir>
+python -m tools.crossex_exec.tests.benchmarks.benchmark_baseline --mode seed --directory <empty-dir>
+python -m tools.crossex_exec.tests.benchmarks.benchmark_baseline --mode before --directory <dir>
+python -m tools.crossex_exec.tests.benchmarks.benchmark_baseline --mode after --directory <dir>
 """
 import argparse
 import hashlib
@@ -17,9 +17,9 @@ import sys
 import threading
 import time
 
-from .baseline import Baseline, BATCH_URLS
+from tools.crossex_exec.baseline import Baseline, BATCH_URLS
 from .benchmark_sampling import memory
-from .storage import Store
+from tools.crossex_exec.storage import Store
 
 
 NOW = 1794556800.0

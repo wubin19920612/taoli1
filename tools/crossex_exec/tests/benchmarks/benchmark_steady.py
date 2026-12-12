@@ -10,7 +10,6 @@ import cProfile
 from itertools import combinations
 import json
 import math
-import os
 from pathlib import Path
 import platform
 import pstats
@@ -23,17 +22,17 @@ from unittest.mock import patch
 
 from tools.fill_sim.core import Book, Market, Spec
 from tools.fill_sim.network import Limiter, PublicClient, ShadowAPI
-from .accounts import FeeSnapshot
-from .api_data import JournalView
-from .background import PeriodicWorker
-from .baseline import BATCH_URLS
+from tools.crossex_exec.accounts import FeeSnapshot
+from tools.crossex_exec.api_data import JournalView
+from tools.crossex_exec.background import PeriodicWorker
+from tools.crossex_exec.baseline import BATCH_URLS
 from .benchmark_sampling import memory
-from .engine import Engine
-from .liquidity import VOLUME_URLS
-from .management import Management
-from .market import MarketData
-from .policy import Instrument
-from .storage import Store
+from tools.crossex_exec.engine import Engine
+from tools.crossex_exec.liquidity import VOLUME_URLS
+from tools.crossex_exec.management import Management
+from tools.crossex_exec.market import MarketData
+from tools.crossex_exec.policy import Instrument
+from tools.crossex_exec.storage import Store
 
 
 class OfflineAccounts:

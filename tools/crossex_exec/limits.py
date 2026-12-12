@@ -7,7 +7,7 @@ import json
 import math
 import os
 import time
-from tools.fill_sim.core import day, dec, walk
+from tools.fill_sim.core import day, dec
 from . import external_fx as external_fx_module
 from . import ownership as ownership_module
 from . import position_values as position_values_module

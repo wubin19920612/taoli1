@@ -17,8 +17,8 @@ import tempfile
 import time
 import zipfile
 
-from .baseline import Baseline, BATCH_URLS
-from .storage import Store
+from tools.crossex_exec.baseline import Baseline, BATCH_URLS
+from tools.crossex_exec.storage import Store
 
 
 def memory():

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 from tools.crossex_exec.accounts import Accounts
 from tools.crossex_exec.adapters import CrossEx, Bitget
-from tools.crossex_exec.benchmark_sampling import memory
+from tools.crossex_exec.tests.benchmarks.benchmark_sampling import memory
 from tools.crossex_exec.security import REDACTOR
 from test_exec import setUpModule, tearDownModule
 from test_round11_external import ExternalFixture, position, rule, SYMBOL

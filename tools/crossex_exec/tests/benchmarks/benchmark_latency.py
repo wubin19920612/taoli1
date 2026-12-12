@@ -1,4 +1,4 @@
-"""Offline steady-state WS latency through Phase3Coordinator.run. Run with python -m tools.crossex_exec.benchmark_latency."""
+"""Offline steady-state WS latency through Phase3Coordinator.run. Run with python -m tools.crossex_exec.tests.benchmarks.benchmark_latency."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout
@@ -16,20 +16,20 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 if __name__ == '__main__' and not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    __package__ = 'tools.crossex_exec'
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+    __package__ = 'tools.crossex_exec.tests.benchmarks'
 
 # multiprocessing re-executes this module as __mp_main__. Only the parent
 # runs the benchmark or needs its market, account and websocket fixtures.
 if __name__ != '__mp_main__':
     from tools.fill_sim.core import Market, Spec
-    from . import __main__ as coordinator
+    from tools.crossex_exec import __main__ as coordinator
     from .benchmark_steady import OfflineAccounts
-    from .engine import Engine
-    from .policy import Instrument
-    from .prewarm import Prewarmer
-    from .storage import Store, _MeasuredRLock
-    from .ws_books import WsBooks, _book
+    from tools.crossex_exec.engine import Engine
+    from tools.crossex_exec.policy import Instrument
+    from tools.crossex_exec.prewarm import Prewarmer
+    from tools.crossex_exec.storage import Store, _MeasuredRLock
+    from tools.crossex_exec.ws_books import WsBooks, _book
 
 
 FLAGS = ('REFRESH_FAST', 'COLD_PREFETCH', 'BASELINE_KEYED', 'BASELINE_LOCK_TRIM',

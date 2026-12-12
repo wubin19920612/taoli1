@@ -10,26 +10,15 @@
 """
 from datetime import datetime, timezone
 from decimal import Decimal
-import json
 import math
-from urllib.request import Request, urlopen
 
 from tools.fill_sim.core import Book, Market, Spec, dec
 from .baseline import supported_base
 from .policy import Instrument, mapped_instrument
 
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
-HL_WS_URL = "wss://api.hyperliquid.xyz/ws"
 HL_FUNDING_INTERVAL = 3600
 HL_HISTORY_WINDOW_SECONDS = 48 * 3600  # 48h 保障 24h 左锚完整覆盖。
-
-
-def post_hl_info(payload: dict, *, url: str = HL_INFO_URL, timeout: float = 10.0):
-    """向 Hyperliquid POST /info 发送只读公有请求。"""
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    req = Request(url, data=body, headers={"Content-Type": "application/json", "User-Agent": "crossex-exec/2.1"})
-    with urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
 
 
 def hl_meta_and_ctxs_payload() -> dict:
