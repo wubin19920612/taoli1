@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
 from functools import lru_cache
 from itertools import chain, combinations, count
-from decimal import DefaultContext, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
+from decimal import Decimal, DefaultContext, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient
@@ -87,6 +87,66 @@ _inc_bounded = maker._inc_bounded
 
 def _p4b_enabled():
     return os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+
+
+def bus_floor_f1_mode() -> str:
+    mode = os.environ.get('CROSSEX_OPTW2_BUS_FLOOR_F1_MODE', 'shadow')
+    if mode not in ('off', 'shadow', 'live'):
+        raise ValueError('invalid_bus_floor_f1_mode')
+    return mode
+
+
+def _safe_f1_mode():
+    try:
+        return bus_floor_f1_mode()
+    except ValueError:
+        return 'off'
+
+
+def _certified_fee_floor_bps(legs, values, now, bps, req_f0, taker_snaps, maker_snaps) -> tuple[Decimal, float] | None:
+    def read(snaps, leg, minimum):
+        snap = snaps[leg.market.key]
+        rate = dec(snap.rate)
+        if not (0 <= now - snap.captured_at < 3600 and minimum <= rate < dec('.02')):
+            raise ValueError('invalid_floor_fee')
+        return max(dec(0), rate), snap.captured_at + 3600.0
+
+    try:
+        if legs[0].spec.quote != 'USDT' or legs[1].spec.quote != 'USDT':
+            return None
+        bps, req_f0 = dec(bps), dec(req_f0)
+        if not bps.is_finite() or not req_f0.is_finite():
+            return None
+        (t0, e0), (t1, e1) = (read(taker_snaps, leg, dec(0)) for leg in legs)
+        expiry = min(e0, e1)
+        fee = 2 * (t0 + t1) * 10000
+        if values.get('maker_enabled') == 1:
+            (m0, me0), (m1, me1) = (read(maker_snaps, leg, dec('-.005')) for leg in legs)
+            expiry = min(expiry, me0, me1)
+            # Any qualifying fill already meets F0. Sell-side fees scale with sell / buy.
+            r_min = min(dec(1), max(dec(0), 1 + (bps + req_f0) / 10000))
+            fee = min(fee, (m0 + t0 + r_min * 2 * t1) * 10000,
+                      (2 * t0 + r_min * (m1 + t1)) * 10000)
+        if fee.is_finite() and fee > 0:
+            return fee, expiry
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _floor_level(legs, values, now, bps, snapshots):
+    minimum, target = dec(values['min_excess_bps']), dec(values['min_target_net_bps'])
+    frac = dec(values['convergence_fraction'])
+    fx = entry_fx_buffer_bps(legs[0].spec.quote, legs[1].spec.quote,
+                             values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
+    required = max(minimum + fx, (target + fx) / frac)
+    expiry = None
+    if snapshots is not None:
+        certified = _certified_fee_floor_bps(legs, values, now, bps, required, *snapshots)
+        if certified is not None:
+            fee, expiry = certified
+            required = max(minimum + fee, (target + fee) / frac)
+    return math.nextafter(float((bps + required - 1) / 10000), -math.inf), expiry
 
 
 def _p4a_enabled():
@@ -708,6 +768,7 @@ class Engine:
         self._ws_maker_dwell_ms = deque(maxlen=64)
         self._maker_resting_at = None
         self._ws_bus_shadow = Counter()
+        self._ws_f1_shadow = Counter()
         self._tick_slots = [0., 0., 0., 0.]
         self._active_tick_slots = None
         self.aster_volume_buckets = Counter()
@@ -822,6 +883,8 @@ class Engine:
         self.executor.checked_release_gate = self.check_release
         self.executor.pair_pool = self._ioc_pool
         self.executor.pair_risk_journal = lambda: self._risk_journal(False)
+        if hasattr(accounts, 'register_fee_change_callback'):
+            accounts.register_fee_change_callback(self._on_fee_change)
 
     def alert(self,reason,*,details=None,event_kind=None):
         with self._alert_lock:
@@ -2183,6 +2246,16 @@ class Engine:
                 if _p4b_enabled():
                     bus.hub.notify('runtime_config')
 
+    def _on_fee_change(self):
+        if _safe_f1_mode() == 'live':
+            bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
+            if hasattr(bus, 'clear_pair_floors'):
+                # Publication checks the version under the same bus lock as clear.
+                bus.clear_pair_floors(now=self.clock())
+                hub = getattr(bus, 'hub', None)
+                if hub is not None and hasattr(hub, 'notify'):
+                    hub.notify('floor_refresh')
+
     def refresh_pair_floors(self):
         return self.sync_bus_floors()
 
@@ -2216,9 +2289,11 @@ class Engine:
             floor_epoch = self.store._floor_state.epoch
             config = self.settings.read()
             disable = config.get('fallback') or self.baseline._is_window_truncated(now - WINDOW_SECONDS)
-            floors, fx_ver = ({}, None) if disable else self._floor_snapshot(bus, now, config, raw_edges)
+            floors, fx_ver, fee_ver = (({}, None, None) if disable else
+                                       self._floor_snapshot(bus, now, config, raw_edges))
         bus.set_pair_floors(floors, now=now, fx_version=fx_ver,
-                            current=lambda: self.store._floor_state.epoch == floor_epoch)
+                            current=lambda: self.store._floor_state.epoch == floor_epoch and
+                            (fee_ver is None or getattr(self.accounts, 'fee_version', None) == fee_ver))
 
     def _prepare_bus_floor_cache(self, raw_edges, now, *, deadline=None, should_yield=None):
         if ((should_yield is not None and should_yield())
@@ -2246,6 +2321,16 @@ class Engine:
 
     def _floor_snapshot(self, bus, now, config, raw_edges):
         values = config['values']
+        snapshots = fee_ver = None
+        if _safe_f1_mode() == 'live':
+            bundle = getattr(self.accounts, 'fee_snapshot_bundle', None)
+            if callable(bundle):
+                try:
+                    taker, maker_rates, version = bundle()
+                    if version is not None and hasattr(self.accounts, 'fee_version'):
+                        snapshots, fee_ver = (taker, maker_rates), version
+                except Exception:
+                    pass  # Missing fee evidence leaves F0 intact.
         edges = {}
         for pair, legs in raw_edges:
             key, reverse = self._floor_edge_key(legs)
@@ -2281,15 +2366,16 @@ class Engine:
                 bq, sq = (i.spec.quote for i in legs)
                 if bq != sq and fx_ver is None:
                     continue
-                fx = entry_fx_buffer_bps(bq, sq, values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
-                frac = dec(values['convergence_fraction'])
-                req = bps + max(dec(values['min_excess_bps']) + fx,
-                                (dec(values['min_target_net_bps']) + fx) / frac) - dec(1)
-                floors[pair] = (max(bus.enter, math.nextafter(float(req / dec(10000)), -math.inf)),
+                level, fee_expiry = _floor_level(legs, values, now, bps, snapshots)
+                if fee_expiry is not None:
+                    valid = min(valid, fee_expiry)
+                    if valid <= now:
+                        continue
+                floors[pair] = (max(bus.enter, level),
                                 valid, bq != sq, fx_ver if bq != sq else None)
             except (TypeError, KeyError, ValueError, ArithmeticError):
                 continue
-        return floors, fx_ver
+        return floors, fx_ver, fee_ver
 
     def sync_bus_fx(self, bus=None, now=None, *, snapshot=None, notify=True):
         target = bus if bus is not None else getattr(getattr(self, 'ws_books', None), 'bus', None)
@@ -4760,6 +4846,13 @@ class Engine:
                         p95_ms=row.get('p95_ms'), max_ms=row.get('max_ms'))
 
         stages = {}
+        try:
+            stages['bus_floor_f1_mode'] = bus_floor_f1_mode()
+        except ValueError as error:
+            stages.update(bus_floor_f1_mode='off', bus_floor_f1_error=str(error))
+        f1_shadow = getattr(self, '_ws_f1_shadow', None)
+        if f1_shadow:
+            stages['bus_floor_f1_shadow'] = dict(f1_shadow)
         stage_map = getattr(self, '_ws_review_stages', None)
         if stage_map and (stage_map['preflight'] or stage_map['baseline']):
             stages['review_stages_ms'] = {k: summary(v) for k, v in stage_map.items()}
@@ -5026,6 +5119,34 @@ class Engine:
             self.store.skip(identity,'filter_or_open_gate')
             return
         return self._review_claimed(payload, now, nonblocking_shadow=nonblocking_shadow)
+
+    def _f1_shadow_reject(self, candidate, instruments, baseline, values):
+        counters = getattr(self, '_ws_f1_shadow', None)
+        if counters is None or _safe_f1_mode() != 'shadow':
+            return False
+        try:
+            bounds = candidate.bounds
+            if (type(bounds) is not tuple or len(bounds) != 3
+                    or any(type(x) not in (int, float) or math.isnan(x) or x == math.inf for x in bounds)
+                    or max(bounds) == -math.inf):
+                return False
+            # 发布方整体不可变替换快照字典，影子热路径仅 O(1) 查两腿键，避免每次 WS 复核复制全表。
+            taker = getattr(self.accounts, 'fee_snapshots', None)
+            maker_rates = getattr(self.accounts, 'maker_fee_snapshots', None)
+            if not isinstance(taker, dict) or not isinstance(maker_rates, dict):
+                taker, maker_rates, _ = self.accounts.fee_snapshot_bundle()
+            now = self.clock()
+            level, expiry = _floor_level(instruments, values, now, dec(baseline['baseline_bps']),
+                                         (taker, maker_rates))
+            if expiry is None or expiry <= now:
+                return False
+            rejected = max(bounds) < level
+            counters['total'] += 1
+            counters['would_reject'] += int(rejected)
+            counters.setdefault('false_reject', 0)
+            return rejected
+        except Exception:
+            return False
 
     def _bus_shadow_reject(self, candidate, instruments, baseline, values):
         try:
@@ -5465,6 +5586,7 @@ class Engine:
                     shadow_reject = ws_fast and self._bus_shadow_reject(candidate, instruments, baseline, values)
                 except Exception:
                     shadow_reject = None
+                f1_reject = candidate is not None and self._f1_shadow_reject(candidate, instruments, baseline, values)
                 pending_leverage = None
                 try:
                     if (item is not None or hot or nonblocking_shadow) and isinstance(self.accounts, Accounts):
@@ -5549,6 +5671,9 @@ class Engine:
                 review_args = instruments, fees, funding, turnovers, baseline, config
                 books, fill, evidence, maker_entry = review_entry(*review_args, **review_options)
                 try:
+                    f1_shadow = getattr(self, '_ws_f1_shadow', None)
+                    if f1_reject and f1_shadow is not None:
+                        f1_shadow['false_reject'] += 1
                     if shadow_reject is True:
                         self._ws_bus_shadow['false_reject'] += 1
                 except Exception:

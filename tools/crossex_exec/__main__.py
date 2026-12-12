@@ -599,6 +599,17 @@ class ShadowPoller:
             self.thread.join()
 
 
+def next_floor_refresh_delay(remaining_seconds, refresh_p99_ms=0.0, loop_p99_ms=0.0) -> float:
+    if remaining_seconds is None or not math.isfinite(remaining_seconds):
+        return 10.0
+    jitter = max(0.5, min(3.0, 2.0 * (max(0.0, refresh_p99_ms) + max(0.0, loop_p99_ms)) / 1000.0))
+    if remaining_seconds > jitter:
+        return max(0.25, min(10.0, remaining_seconds - jitter))
+    if remaining_seconds > 0.25:
+        return 0.25
+    return max(0.25, remaining_seconds + 0.05)
+
+
 class Phase3Coordinator:
     def __init__(self, engine, store, config, transports):
         self.engine, self.store, self.config = engine, store, config
@@ -926,7 +937,11 @@ class Phase3Coordinator:
                 bus = getattr(self.ws, 'bus', None)
                 now = self.engine.clock()
                 rem = bus.next_floor_wait(now) if hasattr(bus, 'next_floor_wait') else None
-                wait_s = 10.0 if rem is None else max(0.25, min(10.0, rem + 0.05))
+                def p99(name):
+                    samples = sorted(getattr(self, '_timings', {}).get(name, ()))
+                    return samples[(99 * len(samples) - 1) // 100] if samples else 0.0
+
+                wait_s = next_floor_refresh_delay(rem, p99('refresh_ms'), p99('tick_ms'))
                 self._next_floor_refresh = time.monotonic() + wait_s
             return more
         return False

@@ -21,6 +21,7 @@ from .baseline import (
     INSTRUMENT_COOLDOWN_MISSING,
     RETENTION_SECONDS,
     SAMPLE_SECONDS,
+    WINDOW_SECONDS,
     _entry_until_or_corrupt,
     _finite_nonneg_float,
     _parse_order_filled,
@@ -1375,16 +1376,19 @@ class Store(PublicStore):
                 with self.transaction():
                     return self.write_public(key,value)
         with self._floor_delivery(), self.lock:
-            if self._read_snapshot_depth > 0:
-                raise RuntimeError('write_inside_read_snapshot')
-            if self.db.in_transaction:
-                self._txn_meta_dirty.add(key)
-            self._invalidate_review_on_write_locked()
-            self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
-            if key in ('runtime_config', 'baseline_samples_pruned_before'):
-                self._record_floor_changes_locked({None})
-            for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
-                del self._ro_cache[cache_key]
+            self._set_meta_locked(key, value)
+
+    def _set_meta_locked(self, key, value, *, outside_window=False):
+        if self._read_snapshot_depth > 0:
+            raise RuntimeError('write_inside_read_snapshot')
+        if self.db.in_transaction:
+            self._txn_meta_dirty.add(key)
+        self._invalidate_review_on_write_locked()
+        self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+        if key == 'runtime_config' or (key == 'baseline_samples_pruned_before' and not outside_window):
+            self._record_floor_changes_locked({None})
+        for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
+            del self._ro_cache[cache_key]
 
     def write_public(self, key, value):
         with self._floor_delivery(), self.lock:
@@ -1880,6 +1884,8 @@ class Store(PublicStore):
         # A restart can leave millions of expired rows. Never delete them in a
         # single account-blocking transaction. Tombstone revisions prevent ABA.
         cutoff = float(now - BASELINE_SAMPLE_RETENTION_SECONDS)
+        window_start = float(now - WINDOW_SECONDS)
+        outside = math.isfinite(cutoff) and math.isfinite(window_start) and cutoff < window_start
         total = 0
         while max_rows is None or total < max_rows:
             limit = batch_size if max_rows is None else min(batch_size, max_rows - total)
@@ -1890,13 +1896,13 @@ class Store(PublicStore):
                 removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
                     '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
                     (cutoff, limit)).rowcount
-                if removed:
+                if removed and not outside:
                     self._record_floor_changes_locked({None})
                 if removed and not total:
                     prev = self.meta('baseline_samples_pruned_before', None)
                     prev_ok = type(prev) in (int, float) and math.isfinite(prev)
                     if not prev_ok or cutoff > prev:
-                        self.set_meta('baseline_samples_pruned_before', cutoff)
+                        self._set_meta_locked('baseline_samples_pruned_before', cutoff, outside_window=outside)
             total += removed
             if removed < limit:
                 break
