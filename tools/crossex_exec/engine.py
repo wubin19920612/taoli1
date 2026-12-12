@@ -789,7 +789,8 @@ class Engine:
                 int(os.environ.get('CROSSEX_BASELINE_WORKER_CACHE_MB', '72')) * 1024**2,
                 on_fallback_event=self._baseline_fallback_event, store=store)
         self.opening_limits=OpeningLimits(config)
-        self.settings=Settings(store,clock)
+        self.settings=Settings(store,clock,config=config)
+        self._last_deployment_alert = None
         self.universe=Universe(store,clock)
         self.external=ExternalRegistry(store,clock)
         self.external_accounting=ExternalAccounting(store,self.external,clock)
@@ -822,6 +823,17 @@ class Engine:
     def alert(self,reason,*,details=None,event_kind=None):
         with self._alert_lock:
             values=details or {}
+            if reason == 'deployment_cap_exceeded':
+                # This incident blocks entries only. A StopLock would also
+                # prevent a filled maker from using its reserved hedge.
+                emit_event = getattr(self.store, 'defer_event', self.store.event)
+                emit_event('ALERT', dict(reason=reason, **values))
+                if self.alert_sink:
+                    try:
+                        self.alert_sink(reason)
+                    except Exception:
+                        emit_event('ALERT_SINK_FAILED', dict(reason=reason))
+                return
             if self.limits.program_scope or 'account_failure' in values:
                 from .alerts import emit
                 owner=values.get('pair_id','global') if reason in ('unhedged_position','repair_stopped') else 'global'
@@ -1101,8 +1113,7 @@ class Engine:
                 for order in orders:
                     self.check_order(order)
                 limits.books(pair['last_books'],self.clock(),send=True)
-                if config and self.settings.read()!=config:
-                    raise ValueError('config_version_changed')
+                self._check_open_config(config)
                 self._check_watch_epoch(pair)
                 return
             except AdmissionError as error:
@@ -1182,6 +1193,8 @@ class Engine:
                     self._check_outlier(limits, instruments, pair['last_books'],
                                         references, pricing['excess_bps'], self.clock(), fx_band=fx_band)
                     self._release_funding(pair, instruments, limits, expected=pair['funding'])
+                    if getattr(self.settings, 'ceilings', None):
+                        self._check_open_config(config)
                     final_now = self.clock()
                     if final_now >= pair.get('watch_expires_at', math.inf):
                         raise ValueError('open_gate_changed')
@@ -1228,6 +1241,8 @@ class Engine:
                         break
                 if self.phase3_mode >= 1:
                     self._release_funding(pair, instruments, limits, expected=pair['funding'])
+                if getattr(self.settings, 'ceilings', None):
+                    self._check_open_config(config)
                 final_now = self.clock()
                 if 'watch_expires_at' in pair and final_now >= pair['watch_expires_at']:
                     raise ValueError('open_gate_changed')
@@ -1355,20 +1370,34 @@ class Engine:
             if instrument_cooldown_active(cooldowns, inst.market.key, at):
                 raise ValueError('instrument_cooldown')
 
+    def _check_open_config(self, config):
+        capped = getattr(self.settings, 'ceilings', None)
+        if not config and not capped:
+            return
+        current = self.settings.read()
+        if capped:
+            self.limits.check_deployment_config(current['values'])
+            if current.get('fallback'):
+                raise ValueError('config_unreadable')
+            if config:
+                self.limits.check_deployment_config(config['values'])
+        if config and current != config:
+            raise ValueError('config_version_changed')
+        return current
+
     def check_send_config(self,pair,instruments):
         if not self._runtime_current():
             raise ValueError('open_gate_changed')
         for i in instruments:
             self.external.check_order(dict(instrument=i.dump()))
         config=pair.get('config_at_open')
-        if config and self.settings.read()!=config:
-            raise ValueError('config_version_changed')
+        current = self._check_open_config(config)
         if any(i.market.key not in self.market.mapping for i in instruments):
             raise ValueError('send_catalog_unavailable')
         entry_mode = pair.get('entry_mode')
         if entry_mode is not None and entry_mode not in ENTRY_MODES:
             raise ValueError('open_gate_changed')
-        active_cfg = config if config is not None else self.settings.read()
+        active_cfg = config if config is not None else current or self.settings.read()
         check_dex_open_switches(
             instruments, active_cfg['values'],
             maker_open=(entry_mode == 'maker_taker' or bool(pair.get('maker_reservation'))),
@@ -3527,6 +3556,25 @@ class Engine:
     def _can_open(self, ignore_cids=(), *, reserved_pair=None):
         if self.shutdown_requested or not self._runtime_current():
             return False
+        if getattr(self.settings, 'ceilings', None):
+            with self._alert_lock:
+                cfg = self.settings.read()
+                breaches = self.settings.ceiling_breaches(cfg['values'])
+                if breaches:
+                    now = self.clock()
+                    last = self._last_deployment_alert
+                    if last is None or last[0] != breaches or not 0 <= now - last[1] < 60:
+                        self._last_deployment_alert = (breaches, now)
+                        try:
+                            self.alert('deployment_cap_exceeded', details=breaches)
+                        except Exception:
+                            # Alert storage can fail along with runtime_config.
+                            # Keep entries blocked and position management running.
+                            pass
+                    return False
+                self._last_deployment_alert = None
+                if cfg.get('fallback'):
+                    return False
         if self.executor.pending_writes:
             return False
         active = self.store.pairs(active=True)
@@ -5863,6 +5911,8 @@ class Engine:
                             if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
                                 raise ValueError('open_gate_changed')
                             self.limits.check_order(order)
+                            if getattr(self.settings, 'ceilings', None):
+                                self._check_open_config(config)
                             final_now = self.clock()
                             if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
                                 raise ValueError('open_gate_changed')

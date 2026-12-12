@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+import os
 import time
 from weakref import WeakKeyDictionary
 
@@ -57,6 +58,67 @@ SCHEMA = {
 
 RISK_NAMES = ('max_equity_drop_usd', 'daily_loss_stop_usd', 'total_loss_stop_usd')
 ENTRY_MODES = frozenset(('maker_taker', 'taker_taker'))
+
+DEPLOYMENT_CEILING_ENV = {
+    'order_usd_max': 'CROSSEX_DEPLOY_MAX_ORDER_USD',
+    'maker_order_usd_max': 'CROSSEX_DEPLOY_MAX_MAKER_ORDER_USD',
+    'max_total_open_usd': 'CROSSEX_DEPLOY_MAX_TOTAL_OPEN_USD',
+    'max_open_pairs': 'CROSSEX_DEPLOY_MAX_OPEN_PAIRS',
+    'daily_loss_stop_usd': 'CROSSEX_DEPLOY_MAX_DAILY_LOSS_STOP_USD',
+    'total_loss_stop_usd': 'CROSSEX_DEPLOY_MAX_TOTAL_LOSS_STOP_USD',
+}
+
+
+def deployment_ceilings(config=None) -> dict[str, int | float]:
+    config = os.environ if config is None else config
+    ceilings = {}
+    for name, key in DEPLOYMENT_CEILING_ENV.items():
+        raw = config.get(key, '')
+        if raw == '':
+            continue
+        bounds = SCHEMA[name]
+        try:
+            if isinstance(raw, bool) or (isinstance(raw, str) and '_' in raw):
+                raise ValueError
+            value = dec(raw)
+            if not bounds['min'] <= value <= bounds['max']:
+                raise ValueError
+            if bounds['integer'] and value != int(value):
+                raise ValueError
+        except (ValueError, TypeError, ArithmeticError):
+            raise ValueError('deployment_cap_config_invalid') from None
+        if name == 'max_total_open_usd' and 'CROSSEX_MAX_TOTAL_USD' in config:
+            # The legacy limit has its own validation in HardLimits.
+            try:
+                legacy = dec(config['CROSSEX_MAX_TOTAL_USD'])
+            except (ValueError, TypeError, ArithmeticError):
+                legacy = 0
+            if legacy > 0:
+                value = min(value, legacy)
+        if bounds['integer']:
+            ceilings[name] = int(value)
+        else:
+            # Never round a high-precision deployment limit upward.
+            number = float(value)
+            ceilings[name] = math.nextafter(number, 0) if dec(number) > value else number
+    return ceilings
+
+
+def deployment_ceiling_breaches(values, ceilings) -> dict[str, dict]:
+    breaches = {}
+    for name, ceiling in ceilings.items():
+        if name not in values:
+            continue
+        value = values[name]
+        try:
+            validate({name: value})
+        except ValueError:
+            pass
+        else:
+            if value <= ceiling:
+                continue
+        breaches[name] = dict(value=value, ceiling=ceiling)
+    return breaches
 
 
 def checked_volume_floor(raw):
@@ -125,7 +187,7 @@ def risk_settings(store):
     positions = store.pairs(active=True)
     versions = [p.get('config_at_open', {}).get('values', {}) for p in positions]
     if not versions:
-        versions = [Settings(store).read()['values']]
+        versions = [Settings(store, config={}).read()['values']]
     return {k:min(v.get(k,SCHEMA[k]['default']) for v in versions) for k in RISK_NAMES}
 
 
@@ -152,8 +214,15 @@ _DEFAULTS = {k: r['default'] for k, r in SCHEMA.items()}
 class Settings:
     _cache = WeakKeyDictionary()
 
-    def __init__(self, store, clock=time.time):
+    def __init__(self, store, clock=time.time, config=None):
         self.store, self.clock = store, clock
+        self.ceilings = deployment_ceilings(config)
+        self._last_fallback_alert = None
+
+    def ceiling_breaches(self, values=None) -> dict[str, dict]:
+        if values is None:
+            values = self.read()['values']
+        return deployment_ceiling_breaches(values, self.ceilings)
 
     def read(self):
         try:
@@ -191,16 +260,25 @@ class Settings:
             # This is an operational alert, not a removable trading stop lock.
             try:
                 emit_ev = getattr(self.store, 'defer_event', self.store.event)
-                emit_ev('CONFIG_DEFAULTS_ALERT', dict(reason='config_unreadable', at=self.clock()))
+                now = self.clock()
+                if (not self.ceilings or self._last_fallback_alert is None
+                        or not 0 <= now - self._last_fallback_alert < 60):
+                    emit_ev('CONFIG_DEFAULTS_ALERT', dict(reason='config_unreadable', at=now))
+                    self._last_fallback_alert = now
             except Exception:
                 pass
             return dict(version=0, values=dict(_DEFAULTS), fallback=True)
 
     def describe(self):
-        return dict(self.read(), schema=copy.deepcopy(SCHEMA))
+        result = dict(self.read(), schema=copy.deepcopy(SCHEMA))
+        if self.ceilings:
+            result['deployment_ceilings'] = dict(self.ceilings)
+        return result
 
     def update(self, changes, *, source):
         changes = validate(changes)
+        if self.ceiling_breaches(changes):
+            raise ValueError('deployment_cap_exceeded')
         if source != 'admin_api':
             raise ValueError('invalid_config_source')
         with self.store.transaction():
@@ -208,6 +286,8 @@ class Settings:
             if old['fallback']:
                 raise ValueError('config_unreadable')
             new = dict(version=old['version']+1, values=old['values'] | changes, fallback=False)
+            if self.ceiling_breaches(new['values']):
+                raise ValueError('deployment_cap_exceeded')
             self.store.set_meta('runtime_config', new)
             self.store.event('CONFIG_CHANGED', dict(version=new['version'], at=self.clock(), source=source,
                             old={k: old['values'][k] for k in changes}, new=changes))

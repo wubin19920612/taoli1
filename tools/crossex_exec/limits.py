@@ -17,7 +17,7 @@ from ._parse import (MISSING, decimal_context_key, has_fill_evidence, method_unh
 from .background import _PublishedSnapshotProof
 from .external_fx import MAX_AGE, NATIVE_USD, require_fresh_fx
 from .stops import StopLocks
-from .settings import risk_settings
+from .settings import deployment_ceiling_breaches, deployment_ceilings, risk_settings
 from .position_values import notional_values, key_currency, usd_value
 from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS, _ORIG_REQUIRE_PROGRAM_PROOF,
                            USDC_LIABILITY_ZERO_KEY, debt_attribution,
@@ -171,6 +171,7 @@ class HardLimits:
         self._pairs_clean_ver=None
         self._active_pairs_res_cache=None
         self._override_books=None
+        self.deploy_ceilings = deployment_ceilings(config)
         config=config or {}
         self.scope=config.get('CROSSEX_RISK_SCOPE','program')
         if self.scope not in ('program','dedicated_account'):
@@ -183,6 +184,10 @@ class HardLimits:
         self.leg=lowered('CROSSEX_MAX_LEG_USD',MAX_LEG_USD)
         self.total=lowered('CROSSEX_MAX_TOTAL_USD',MAX_TOTAL_USD)
         self.drop=lowered('CROSSEX_MAX_EQUITY_DROP_USD',MAX_EQUITY_DROP_USD)
+
+    def check_deployment_config(self, values) -> None:
+        if deployment_ceiling_breaches(values, self.deploy_ceilings):
+            raise ValueError('deployment_cap_exceeded')
 
     def _sync_store_caches(self):
         owner = (self.store, getattr(self.store, 'db', None))
@@ -1044,11 +1049,22 @@ class HardLimits:
                             cap = min(cap, res_cap)
                         elif maker:
                             cap = min(cap, dec(values.get('maker_order_usd_max', 15)))
+                        total_cap = min(self.total, MAX_TOTAL_USD, dec(values.get('max_total_open_usd', MAX_TOTAL_USD)))
+                        # A filled maker's hedge consumes the original reservation.
+                        # Keep its frozen limits and all existing authorization checks.
+                        if self.deploy_ceilings and intent.get('role') not in (
+                                'hedge_open', 'maker_hedge', 'maker_reduce', 'close', 'repair'):
+                            caps = self.deploy_ceilings
+                            cap = min(cap, dec(caps.get('order_usd_max', cap)))
+                            if maker:
+                                cap = min(cap, dec(caps.get('maker_order_usd_max', cap)))
+                            total_cap = min(total_cap, dec(caps.get('max_total_open_usd', total_cap)))
+                            self.check_deployment_config(values)
                         cert_leg_cap = cap
                         cert_intent_coin = intent_coin
                         if notional > cap:
                             raise ValueError('leg_notional_limit')
-                        if total > min(self.total, MAX_TOTAL_USD, dec(values.get('max_total_open_usd', MAX_TOTAL_USD))):
+                        if total > total_cap:
                             raise ValueError('total_notional_limit')
                         if margin_bad:
                             need_margin_reject = True
@@ -1127,9 +1143,12 @@ class HardLimits:
             f"SELECT key, value FROM meta WHERE key IN ({placeholders})", _CERT_META_KEYS,
         ).fetchall())
         default_zero = {'external_attribution_revision', 'equity_baseline_revision'}
+        # Only reserved hedges use this proof. Their risk policy is frozen in
+        # the certified pair, so a broken opening config must not strand a fill.
         return tuple(
             (k, rows.get(k, '0') if k in default_zero else rows.get(k))
             for k in _CERT_META_KEYS
+            if k != 'runtime_config' or not self.deploy_ceilings
         )
 
     def _snapshot_raw_ledger(self, exclude_cid, pair_id, pair_obj=None):
