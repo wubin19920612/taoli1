@@ -271,6 +271,125 @@ def try_ws_peer_refresh_snapshot(
         return updated, tuple(sorted(refreshed))
 
 
+def evaluate_ws_synchronized_outlier(
+    venues, books, mids, live_peer_mids, excess_bps, limits, *, now, ref_at,
+    assembled_at=None, sync_skew_ms=None, min_live_peers=2,
+    leg_ts=None, peer_ts=None,
+) -> tuple[dict | None, str, dict[str, Decimal] | None]:
+    """用全同步实时 WS 盘口重建参考快照，消除 15-45s 静态 baseline_quotes 时钟错配。
+
+    返回 (evidence_or_None, subreason, valid_sync_mids_or_None)：
+    - 仅当同步快照本身通过法定实时所数、旧异常旁观全覆盖、组内偏斜与比例守卫时才返回 valid_sync_mids；
+      若该有效同步快照仍被严格单所异常门禁拒绝，调用方可据此锁定 B 级不再回退旧混拼快照。
+    """
+    try:
+        with risk_decimal_context():
+            if not _cex_pair(venues) or not isinstance(live_peer_mids, dict):
+                return None, 'ws_sync_invalid', None
+            if type(min_live_peers) is not int or min_live_peers < 1:
+                return None, 'ws_sync_invalid', None
+            max_skew_f = float(limits.book_skew_ms)
+            if not (max_skew_f == max_skew_f and max_skew_f >= 0.0 and max_skew_f != float('inf')):
+                return None, 'ws_sync_invalid', None
+            orig_mids = _snapshot(mids, cex_only=True)
+            if not all(v in orig_mids for v in venues):
+                return None, 'ws_sync_missing_leg', None
+            threshold, required = _thresholds(limits, excess_bps)
+            old_anchor = median(orig_mids.values())
+            old_outlier_peers = {
+                ex for ex, v in orig_mids.items()
+                if ex not in venues and _distance(v, old_anchor) > threshold
+            }
+            valid_peers = {}
+            for ex, raw_val in live_peer_mids.items():
+                if ex in venues or ex not in orig_mids or ex not in BATCH_URLS:
+                    continue
+                try:
+                    cur = _positive(raw_val)
+                except _INVALID:
+                    continue
+                if RATIO_GUARD_LOW <= cur / orig_mids[ex] <= RATIO_GUARD_HIGH:
+                    valid_peers[ex] = cur
+            # 严禁通过丢弃未订阅的旧异常旁观所来掩盖真实多所异常。
+            if not old_outlier_peers.issubset(valid_peers):
+                return None, 'ws_sync_unrefreshed_outlier_peer', None
+            prices = _book_mids(venues, books, (dec(1), dec(1)))
+            for ex, px in zip(venues, prices):
+                if not (RATIO_GUARD_LOW <= px / orig_mids[ex] <= RATIO_GUARD_HIGH):
+                    return None, 'ws_sync_leg_ratio_guard', None
+            sync_mids = {venues[0]: prices[0], venues[1]: prices[1], **valid_peers}
+            min_total = max(min_live_peers + 2, int(dec(limits.min_venues)))
+            if len(valid_peers) < min_live_peers or len(sync_mids) < min_total:
+                return None, 'ws_sync_too_few_live_peers', None
+            # 基于实际进入 sync_mids 的交易所精确重算整组时间范围与偏斜门禁，避免被比例守卫剔除的所污染 ref_at/skew。
+            eff_ref_at = ref_at
+            eff_skew_ms = sync_skew_ms
+            if leg_ts is not None or peer_ts is not None:
+                if (not isinstance(leg_ts, (list, tuple)) or len(leg_ts) != 2
+                        or not isinstance(peer_ts, dict)
+                        or not all(ex in peer_ts for ex in valid_peers)):
+                    return None, 'ws_sync_invalid_ts', None
+                all_ts = [float(leg_ts[0]), float(leg_ts[1])] + [float(peer_ts[ex]) for ex in valid_peers]
+                if not all(t == t and t != float('inf') and t != float('-inf') for t in all_ts):
+                    return None, 'ws_sync_invalid_ts', None
+                eff_ref_at = min(all_ts)
+                eff_skew_ms = (max(all_ts) - min(all_ts)) * 1000.0
+            if eff_skew_ms is not None:
+                eff_skew_f = float(eff_skew_ms)
+                if (eff_skew_f != eff_skew_f or eff_skew_f == float('inf')
+                        or eff_skew_f < 0.0 or eff_skew_f > max_skew_f):
+                    return None, 'ws_sync_skew_exceeded', None
+            elif leg_ts is None and peer_ts is None:
+                # 纯策略直调方未传时间戳映射时，仍校验 ref_at 有限；显式传 NaN/Inf/None 均拦截。
+                ref_f = float(eff_ref_at)
+                if ref_f != ref_f or ref_f == float('inf') or ref_f == float('-inf'):
+                    return None, 'ws_sync_invalid_ts', None
+            # 第一层：独立旁观所先相互达成 <=10bps 共识（拦截 99.93/100.04 等近阈值 2-vs-2 分裂）。
+            peer_vals = list(valid_peers.values())
+            peer_anchor = median(peer_vals)
+            if (max(peer_vals) - min(peer_vals)) / peer_anchor * 10000 > threshold:
+                return None, 'ws_sync_peer_range_gt_10', sync_mids
+            if any(_distance(v, peer_anchor) > threshold for v in peer_vals):
+                return None, 'ws_sync_peer_outlier', sync_mids
+            # 第二层：完全复用原版未放宽的 limits.outlier。
+            sync_snap = dict(at=eff_ref_at, mids={ex: str(v) for ex, v in sync_mids.items()})
+            try:
+                ev = limits.outlier(venues, books, sync_snap, excess_bps, now)
+            except Exception:
+                sub = classify_outlier_failure(
+                    venues, books, sync_mids, excess_bps, limits, reason='not_single_venue_outlier',
+                )
+                return None, f'ws_sync_{sub}', sync_mids
+            # 第三层：剔除候选异常腿后的正常组（非异常腿 + 全部实时旁观所）交叉确认唯一异常归因。
+            outlier_ex = ev.get('outlier_exchange')
+            if outlier_ex not in venues:
+                return None, 'ws_sync_invalid', sync_mids
+            idx = 0 if outlier_ex == venues[0] else 1
+            normal_ex = venues[1 - idx]
+            normal_group = [sync_mids[normal_ex]] + peer_vals
+            normal_anchor = median(normal_group)
+            if (max(normal_group) - min(normal_group)) / normal_anchor * 10000 > threshold:
+                return None, 'ws_sync_normal_range_gt_10', sync_mids
+            for other_anchor in (peer_anchor, normal_anchor):
+                if _leg_failure([_deviation(p, other_anchor) for p in prices], idx, threshold, required):
+                    return None, 'ws_sync_tri_anchor_mismatch', sync_mids
+            result = dict(
+                ev,
+                optw3_rule='ws_peer_refresh',
+                optw3_subreason='ws_sync_snapshot',
+                optw3_refreshed_peers=sorted(valid_peers),
+                optw3_sync_venues=sorted(sync_mids),
+                optw3_missing_venues=sorted(set(orig_mids) - set(sync_mids)),
+            )
+            if assembled_at is not None:
+                result['optw3_sync_assembled_at'] = assembled_at
+            if eff_skew_ms is not None:
+                result['optw3_sync_skew_ms'] = round(float(eff_skew_ms), 2)
+            return result, 'ws_sync_ok', sync_mids
+    except _INVALID:
+        return None, 'ws_sync_invalid', None
+
+
 def _cex_pair(venues):
     return (isinstance(venues, (list, tuple)) and len(venues) == 2 and venues[0] != venues[1]
             and all(v in BATCH_URLS for v in venues))

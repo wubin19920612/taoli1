@@ -55,10 +55,13 @@ from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECOND
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
                         SKIP_REASONS, REVIEW_SKIP_REASONS, exec_trigger_reason)
 from .optw3_policy import (
+    RATIO_GUARD_HIGH,
+    RATIO_GUARD_LOW,
     check_favorable_reverse_liquidity,
     classify_outlier_failure,
     evaluate_missing_leg_3v,
     evaluate_peer_consensus_5v,
+    evaluate_ws_synchronized_outlier,
     evidence_uses_optw3_rescue,
     favorable_settlement_horizon_ok,
     funding_decision,
@@ -115,12 +118,15 @@ def bus_floor_f1_mode() -> str:
     return mode
 
 
-_STALE_PREFETCH_LIVE_TRIGGER_FRAC = 0.50
-_STALE_PREFETCH_LIVE_COOLDOWN_FRAC = 0.45
-_STALE_PREFETCH_LIVE_COOLDOWN_CAP = 0.50
+_STALE_PREFETCH_LIVE_TRIGGER_FRAC = 0.35
+_STALE_PREFETCH_LIVE_COOLDOWN_FRAC = 0.20
+_STALE_PREFETCH_LIVE_COOLDOWN_CAP = 0.25
 _STALE_PREFETCH_LIVE_CONTINUOUS_CAP = 6.0
 _STALE_PREFETCH_LIVE_CUMULATIVE_CAP = 8.0
 _STALE_PREFETCH_LIVE_HEDGE_CACHE_FRAC = 0.50
+_STALE_PREFETCH_LIVE_SYNC_GRACE_CAP = 0.35
+_STALE_PREFETCH_LIVE_SYNC_MIN_GAP = 0.08
+_STALE_PREFETCH_LIVE_SYNC_MAX_PER_GEN = 3
 _STALE_PREFETCH_BRIDGEABLE_STATUSES = frozenset(('exchange_ts_lag', 'contract_quiet'))
 
 
@@ -369,7 +375,8 @@ def _zero_usdc_anchors_synced(limits_obj, snapshot):
 _FundingReject = namedtuple('_FundingReject', 'warmer ws epochs versions config limits stop token ctx min_now until reason')
 _HedgeShadowPrefetch = namedtuple(
     '_HedgeShadowPrefetch',
-    'pair instrument reservation quantity max_age mode gen expected_epoch ws_session phase3_version values instruments',
+    'pair instrument reservation quantity max_age mode gen expected_epoch ws_session phase3_version values instruments bypass_cooldown sync_token fault_ver',
+    defaults=(False, None, None),
 )
 _StalePrefetchRecord = namedtuple(
     '_StalePrefetchRecord',
@@ -828,6 +835,8 @@ class Engine:
         self._stale_adverse_cache = {}
         self._stale_bridge_state = {}
         self._stale_order_faults = {}
+        self._stale_sync_pending = {}
+        self._stale_sync_count = {}
         self._maker_resting_at = None
         self._ws_bus_shadow = Counter()
         self._ws_f1_shadow = Counter()
@@ -2403,28 +2412,50 @@ class Engine:
             return dec(1)
         return None
 
-    def _optw3_ws_peer_mids(self, base, venues, mids, limits, now, confirmed):
+    @staticmethod
+    def _optw3_book_exch_ts(book, now, max_age):
+        try:
+            row = maker.book_dict(book)
+            recv_f = float(row['received_at'])
+            ex_raw = row.get('exchange_at')
+            ex_f = recv_f if ex_raw is None else float(ex_raw)
+            now_f = float(now)
+            max_age_f = float(max_age)
+            if not all(math.isfinite(v) for v in (recv_f, ex_f, now_f, max_age_f)):
+                return None
+            if not (0.0 <= now_f - recv_f <= max_age_f and 0.0 <= now_f - ex_f <= max_age_f):
+                return None
+            return ex_f
+        except Exception:
+            return None
+
+    def _optw3_collect_ws_peers(self, base, venues, target_exchanges, limits, now, confirmed, *,
+                                books=None, required_exchanges=frozenset(), ref_mids=None):
         ws_books = getattr(self, 'ws_books', None)
         ws_markets = getattr(self, 'ws_markets', None)
         market_mapping = getattr(getattr(self, 'market', None), 'mapping', None)
         if ws_books is None or not ws_markets or not hasattr(ws_books, 'read_books'):
-            return {}
+            return {}, None, None, None, {}
         try:
-            from statistics import median as _median
-            anchor = _median(mids.values())
-            threshold = dec(limits.normal_deviation_bps)
-        except Exception:
-            return {}
-        outlier_peers = [
-            ex for ex, mid in mids.items()
-            if ex not in venues and abs(mid - anchor) / anchor * 10000 > threshold
-        ]
-        if not outlier_peers:
-            return {}
-        result = {}
-        max_age = float(limits.book_age_seconds)
-        max_skew = float(limits.book_skew_ms)
-        for ex in outlier_peers:
+            max_age = float(limits.book_age_seconds)
+            max_skew = float(limits.book_skew_ms)
+        except (TypeError, ValueError, ArithmeticError):
+            return {}, None, None, None, {}
+        if not (math.isfinite(max_age) and max_age > 0.0 and math.isfinite(max_skew) and max_skew >= 0.0):
+            return {}, None, None, None, {}
+        leg_ts = None
+        if books is not None:
+            if not isinstance(books, (list, tuple)) or len(books) != 2:
+                return {}, None, None, None, {}
+            t0 = self._optw3_book_exch_ts(books[0], now, max_age)
+            t1 = self._optw3_book_exch_ts(books[1], now, max_age)
+            if t0 is None or t1 is None or abs(t0 - t1) * 1000.0 > max_skew:
+                return {}, None, None, None, {}
+            leg_ts = (t0, t1)
+        candidates = []
+        for ex in target_exchanges:
+            if ex in venues:
+                continue
             # 确认该交易所在 base 下无双原生合约歧义。
             if isinstance(market_mapping, dict):
                 active_for_ex = []
@@ -2458,11 +2489,109 @@ class Engine:
                 bid, ask = dec(p_book.bids[0][0]), dec(p_book.asks[0][0])
                 if not 0 < bid <= ask:
                     continue
+                p_ts = self._optw3_book_exch_ts(p_book, now, max_age)
+                if leg_ts is not None:
+                    if p_ts is None:
+                        continue
+                    if (max(leg_ts[0], leg_ts[1], p_ts) - min(leg_ts[0], leg_ts[1], p_ts)) * 1000.0 > max_skew:
+                        continue
                 # ws_books.read_books 已按 peer_inst.multiplier 转为 common_book，再乘 m/k 归算至 baseline_quotes 单位。
-                result[ex] = ((bid + ask) / 2) * peer_inst.multiplier / k_peer
+                mid_val = ((bid + ask) / 2) * peer_inst.multiplier / k_peer
+                if isinstance(ref_mids, dict) and ex in ref_mids:
+                    orig_mid = ref_mids[ex]
+                    if orig_mid <= 0 or not (RATIO_GUARD_LOW <= mid_val / orig_mid <= RATIO_GUARD_HIGH):
+                        continue
+                candidates.append((ex, mid_val, p_ts))
             except Exception:
                 continue
-        return result
+        if not candidates:
+            return {}, None, None, leg_ts, {}
+        # 整组最优时间窗枚举（CEX 旁观所 <=4）：优先完整覆盖旧异常旁观所，再最大化合格旁观数并最小化跨度。
+        if leg_ts is not None:
+            leg_min, leg_max = min(leg_ts), max(leg_ts)
+            max_skew_sec = max_skew / 1000.0
+            req = frozenset(required_exchanges)
+            anchors = [leg_min] + [item[2] for item in candidates if item[2] < leg_min]
+            best_kept = None
+            best_score = None
+            for lo in anchors:
+                hi = lo + max_skew_sec
+                if leg_max > hi + 1e-12:
+                    continue
+                subset = [item for item in candidates if lo - 1e-12 <= item[2] <= hi + 1e-12]
+                if not subset:
+                    continue
+                all_ts = [leg_ts[0], leg_ts[1]] + [item[2] for item in subset]
+                span_ms = (max(all_ts) - min(all_ts)) * 1000.0
+                if span_ms > max_skew + 1e-9:
+                    continue
+                covers_req = 1 if req.issubset(item[0] for item in subset) else 0
+                score = (covers_req, len(subset), -span_ms)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_kept = subset
+            if not best_kept:
+                return {}, None, None, leg_ts, {}
+            all_ts = [leg_ts[0], leg_ts[1]] + [item[2] for item in best_kept]
+            ref_at = min(all_ts)
+            skew_ms = (max(all_ts) - min(all_ts)) * 1000.0
+            return (
+                {ex: val for ex, val, _ in best_kept},
+                ref_at,
+                skew_ms,
+                leg_ts,
+                {ex: ts for ex, _, ts in best_kept},
+            )
+        return {ex: val for ex, val, _ in candidates}, None, None, None, {}
+
+    def _optw3_ws_peer_mids(self, base, venues, mids, limits, now, confirmed, *, books=None):
+        try:
+            from statistics import median as _median
+            anchor = _median(mids.values())
+            threshold = dec(limits.normal_deviation_bps)
+        except Exception:
+            return {}
+        outlier_peers = [
+            ex for ex, mid in mids.items()
+            if ex not in venues and abs(mid - anchor) / anchor * 10000 > threshold
+        ]
+        if not outlier_peers:
+            return {}
+        peers, _, _, _, _ = self._optw3_collect_ws_peers(
+            base, venues, outlier_peers, limits, now, confirmed, books=books,
+            required_exchanges=outlier_peers,
+        )
+        return peers
+
+    def _optw3_ws_sync_peer_snapshot(self, base, instruments, books, mids, limits, now, confirmed):
+        f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
+        f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
+        if f0 != dec(1) or f1 != dec(1):
+            return None
+        venues = tuple(i.market.exchange for i in instruments)
+        target_peers = [ex for ex in mids if ex not in venues]
+        if not target_peers:
+            return None
+        try:
+            from statistics import median as _median
+            old_anchor = _median(mids.values())
+            threshold = dec(limits.normal_deviation_bps)
+            old_outliers = [
+                ex for ex, val in mids.items()
+                if ex not in venues and abs(val - old_anchor) / old_anchor * 10000 > threshold
+            ]
+        except Exception:
+            old_outliers = ()
+        peer_mids, ref_at, skew_ms, leg_ts, peer_ts = self._optw3_collect_ws_peers(
+            base, venues, target_peers, limits, now, confirmed, books=books,
+            required_exchanges=old_outliers, ref_mids=mids,
+        )
+        if not peer_mids or ref_at is None or leg_ts is None:
+            return None
+        return dict(
+            peer_mids=peer_mids, ref_at=ref_at, skew_ms=skew_ms,
+            assembled_at=now, leg_ts=leg_ts, peer_ts=peer_ts,
+        )
 
     def _optw3_missing_leg_proof(self, base, instruments, mids, now, confirmed):
         missing = [i for i, inst in enumerate(instruments) if inst.market.exchange not in mids]
@@ -2565,12 +2694,19 @@ class Engine:
         return lookup
 
     def _check_outlier(self, limits, instruments, books, references, excess_bps, now, *, fx_band=None,
-                       allow_optw3_rescue=True, record_diag=True):
+                       allow_optw3_rescue=True, record_diag=True, _sync_cache=None):
         venues = tuple(i.market.exchange for i in instruments)
         needs_dex_fx = any(i.spec.quote != 'USDT' or i.market.exchange not in BATCH_URLS for i in instruments)
         if not needs_dex_fx:
             try:
-                return limits.outlier(venues, books, references, excess_bps, now)
+                native_ev = limits.outlier(venues, books, references, excess_bps, now)
+                if isinstance(_sync_cache, dict):
+                    prior_ex = _sync_cache.get('outlier_exchange')
+                    if prior_ex is not None and native_ev.get('outlier_exchange') != prior_ex:
+                        raise AdmissionError('not_single_venue_outlier')
+                    _sync_cache.setdefault('chosen_path', 'native')
+                    _sync_cache.setdefault('outlier_exchange', native_ev.get('outlier_exchange'))
+                return native_ev
             except AdmissionError as orig_err:
                 if orig_err.reason not in ('not_single_venue_outlier', 'too_few_venues'):
                     raise
@@ -2612,30 +2748,101 @@ class Engine:
                 confirmed = self._optw3_confirmed_map()
                 b_mids = mids
 
-                # A 级：旁观所 WS 实时盘口纠偏（纯数据时效修复，零放宽 10bps 门槛，允许与 F 级共存）。
+                # A 级（Wave 3B + 原单旁观纠偏）：当存在 >=2 个实时旁观所时以全同步快照 A2 为准，严防旧单旁观路径绕过 A2 拒绝。
+                bound_path = _sync_cache.get('chosen_path') if isinstance(_sync_cache, dict) else None
+                bound_outlier = _sync_cache.get('outlier_exchange') if isinstance(_sync_cache, dict) else None
+
+                def _accept_and_bind(path_name, ev_obj):
+                    if isinstance(_sync_cache, dict):
+                        if bound_outlier is not None and ev_obj.get('outlier_exchange') != bound_outlier:
+                            return False
+                        _sync_cache.setdefault('chosen_path', path_name)
+                        _sync_cache.setdefault('outlier_exchange', ev_obj.get('outlier_exchange'))
+                    return True
+
                 if orig_err.reason == 'not_single_venue_outlier' and mode_a in ('shadow', 'live'):
-                    peer_ws_mids = self._optw3_ws_peer_mids(base, venues, mids, limits, now, confirmed)
-                    if peer_ws_mids:
-                        updated_mids, refreshed = try_ws_peer_refresh_snapshot(
-                            venues, mids, peer_ws_mids, limits.normal_deviation_bps,
-                        )
-                        if refreshed:
-                            refreshed_snap = dict(references, mids={ex: str(v) for ex, v in updated_mids.items()})
-                            try:
-                                a_ev = limits.outlier(venues, books, refreshed_snap, excess_bps, now)
-                            except AdmissionError:
-                                a_ev = None
-                            if a_ev is not None:
+                    a2_authoritative_reject = False
+                    if bound_path in (None, 'a2_sync'):
+                        if isinstance(_sync_cache, dict) and 'sync_ctx' in _sync_cache:
+                            sync_ctx = _sync_cache['sync_ctx']
+                        else:
+                            sync_ctx = self._optw3_ws_sync_peer_snapshot(
+                                base, instruments, books, mids, limits, now, confirmed,
+                            )
+                            if isinstance(_sync_cache, dict):
+                                _sync_cache['sync_ctx'] = sync_ctx
+                        if sync_ctx is not None:
+                            sync_ev, sync_sub, valid_sync_mids = evaluate_ws_synchronized_outlier(
+                                venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
+                                now=now, ref_at=sync_ctx['ref_at'],
+                                assembled_at=sync_ctx['assembled_at'],
+                                sync_skew_ms=sync_ctx['skew_ms'],
+                                min_live_peers=2,
+                                leg_ts=sync_ctx.get('leg_ts'),
+                                peer_ts=sync_ctx.get('peer_ts'),
+                            )
+                            if sync_ev is not None:
                                 if record_diag:
-                                    self._record_optw3_diag('outlier:peer_stale_only')
-                                    self._record_optw3_diag(f'{mode_a}_rescued:ws_peer_refresh')
+                                    self._record_optw3_diag('outlier:ws_sync_clock_skew_only')
+                                    self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot')
                                 if mode_a == 'live':
-                                    a_ev['optw3_rule'] = 'ws_peer_refresh'
-                                    a_ev['optw3_refreshed_peers'] = list(refreshed)
-                                    return a_ev
-                            elif mode_a == 'live':
-                                # A 级 live 已拿到更鲜的实时旁观价却被严格门禁拒绝，后续 B 级绝不可退回已被否定的旧快照。
-                                b_mids = updated_mids
+                                    if not _accept_and_bind('a2_sync', sync_ev):
+                                        raise orig_err
+                                    return sync_ev
+                            else:
+                                if record_diag:
+                                    self._record_optw3_diag(f'ws_sync:{sync_sub}')
+                                if valid_sync_mids is not None and mode_a == 'live':
+                                    # 有效 4+ 所实时同步快照被严格门禁拒绝后，禁止旧 A1 或 B 级回退旧混拼快照绕过。
+                                    a2_authoritative_reject = True
+                                    b_mids = valid_sync_mids
+                                if (record_diag and sync_sub == 'ws_sync_too_few_live_peers'
+                                        and len(sync_ctx['peer_mids']) == 1):
+                                    # 3 所实时同步快照（1 旁观所）本轮仅作 shadow 诊断，不走 live 放行。
+                                    ev3, _, _ = evaluate_ws_synchronized_outlier(
+                                        venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
+                                        now=now, ref_at=sync_ctx['ref_at'],
+                                        assembled_at=sync_ctx['assembled_at'],
+                                        sync_skew_ms=sync_ctx['skew_ms'],
+                                        min_live_peers=1,
+                                        leg_ts=sync_ctx.get('leg_ts'),
+                                        peer_ts=sync_ctx.get('peer_ts'),
+                                    )
+                                    if ev3 is not None:
+                                        self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v')
+
+                    if not a2_authoritative_reject and bound_path in (None, 'a1_peer'):
+                        if isinstance(_sync_cache, dict) and 'peer_ws_mids' in _sync_cache:
+                            peer_ws_mids = _sync_cache['peer_ws_mids']
+                        else:
+                            peer_ws_mids = self._optw3_ws_peer_mids(
+                                base, venues, mids, limits, now, confirmed, books=books,
+                            )
+                            if isinstance(_sync_cache, dict):
+                                _sync_cache['peer_ws_mids'] = peer_ws_mids
+                        if peer_ws_mids:
+                            updated_mids, refreshed = try_ws_peer_refresh_snapshot(
+                                venues, mids, peer_ws_mids, limits.normal_deviation_bps,
+                            )
+                            if refreshed:
+                                refreshed_snap = dict(references, mids={ex: str(v) for ex, v in updated_mids.items()})
+                                try:
+                                    a_ev = limits.outlier(venues, books, refreshed_snap, excess_bps, now)
+                                except AdmissionError:
+                                    a_ev = None
+                                if a_ev is not None:
+                                    if record_diag:
+                                        self._record_optw3_diag('outlier:peer_stale_only')
+                                        self._record_optw3_diag(f'{mode_a}_rescued:ws_peer_refresh')
+                                    if mode_a == 'live':
+                                        if not _accept_and_bind('a1_peer', a_ev):
+                                            raise orig_err
+                                        a_ev['optw3_rule'] = 'ws_peer_refresh'
+                                        a_ev['optw3_refreshed_peers'] = list(refreshed)
+                                        return a_ev
+                                elif mode_a == 'live':
+                                    # A 级 live 已拿到更鲜的实时旁观价却被严格门禁拒绝，后续 B 级绝不可退回已被否定的旧快照。
+                                    b_mids = updated_mids
 
                 # B 级：5 所旁观多数共识容错（与 F 级严格互斥）。
                 if orig_err.reason == 'not_single_venue_outlier' and mode_b in ('shadow', 'live'):
@@ -2657,7 +2864,7 @@ class Engine:
                             elif mode_b == 'shadow':
                                 if record_diag:
                                     self._record_optw3_diag('shadow_rescued:peer_consensus_5v')
-                            else:
+                            elif bound_path in (None, 'native', 'b_peer') and _accept_and_bind('b_peer', b_ev):
                                 if record_diag:
                                     self._record_optw3_diag('live_rescued:peer_consensus_5v')
                                 return b_ev
@@ -5787,14 +5994,17 @@ class Engine:
                     last_depth_error = AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
                     continue
                 try:
+                    outlier_sync_cache = {}
                     evidence = self._check_outlier(limits, instruments, books, reference,
                                                    cand['excess_bps'], outlier_now, fx_band=fx_band,
-                                                   allow_optw3_rescue=not used_favorable)
-                    # 对冲缓冲不能降低单所异常贡献要求。
+                                                   allow_optw3_rescue=not used_favorable,
+                                                   _sync_cache=outlier_sync_cache)
+                    # 对冲缓冲不能降低单所异常贡献要求；与上一步绑定同一份实时同步参考快照。
                     if 'raw_excess_bps' in cand and dec(cand['raw_excess_bps']) > dec(cand['excess_bps']):
                         raw_ev = self._check_outlier(limits, instruments, books, reference,
                                                      cand['raw_excess_bps'], outlier_now, fx_band=fx_band,
-                                                     allow_optw3_rescue=not used_favorable, record_diag=False)
+                                                     allow_optw3_rescue=not used_favorable, record_diag=False,
+                                                     _sync_cache=outlier_sync_cache)
                         if evidence_uses_optw3_rescue(raw_ev) and not evidence_uses_optw3_rescue(evidence):
                             evidence = dict(evidence, optw3_rule=raw_ev['optw3_rule'],
                                             optw3_subreason=raw_ev.get('optw3_subreason'))
@@ -6971,9 +7181,10 @@ class Engine:
             ref_snap = self.reference_snapshot(instruments)
             out_now = self.clock()
             allow_rescue = not has_f_grant
+            release_sync_cache = {}
             self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band,
-                                allow_optw3_rescue=allow_rescue)
-            # 放行时刻按最新盘口重算未扣缓冲的原始价差超额，同步双检单所异常贡献，杜绝宽缓冲稀释异常占比。
+                                allow_optw3_rescue=allow_rescue, _sync_cache=release_sync_cache)
+            # 放行时刻按最新盘口重算未扣缓冲的原始价差超额，同步双检单所异常贡献，绑定同一份实时参考快照。
             h_leg = reservation['hedge_leg']
             h_qty = dec(order['quantity']) * instruments[m].multiplier
             h_book = maker.book_dict(books[h_leg])
@@ -6986,7 +7197,8 @@ class Engine:
             raw_excess = (sell_raw * l_1 / (buy_raw * h_0) - 1) * 10000 - baseline
             if raw_excess > excess:
                 self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band,
-                                    allow_optw3_rescue=allow_rescue, record_diag=False)
+                                    allow_optw3_rescue=allow_rescue, record_diag=False,
+                                    _sync_cache=release_sync_cache)
             limits.books(books, self.clock(), send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
@@ -7148,6 +7360,12 @@ class Engine:
                 self._stale_adverse_cache.pop(old_gen, None)
                 self._stale_bridge_state.pop(old_gen, None)
                 self._stale_order_faults.pop(old_gen, None)
+                pending = getattr(self, '_stale_sync_pending', None)
+                if pending is not None:
+                    pending.pop(old_gen, None)
+                sync_cnt = getattr(self, '_stale_sync_count', None)
+                if sync_cnt is not None:
+                    sync_cnt.pop(old_gen, None)
             if len(active) >= 64:
                 if banned is not None:
                     banned.add(order_key)
@@ -7191,6 +7409,9 @@ class Engine:
             rec = self._stale_prefetch_cache.get(gen)
             if rec is not None and not rec.adverse:
                 del self._stale_prefetch_cache[gen]
+            pending = getattr(self, '_stale_sync_pending', None)
+            if pending is not None:
+                pending.pop(gen, None)
 
     def _clear_stale_order_state(self, pair_id, maker_cid=None):
         lock = getattr(self, '_stale_prefetch_lock', None)
@@ -7215,6 +7436,12 @@ class Engine:
                     self._stale_adverse_cache.pop(gen, None)
                     self._stale_bridge_state.pop(gen, None)
                     self._stale_order_faults.pop(gen, None)
+                    pending = getattr(self, '_stale_sync_pending', None)
+                    if pending is not None:
+                        pending.pop(gen, None)
+                    sync_cnt = getattr(self, '_stale_sync_count', None)
+                    if sync_cnt is not None:
+                        sync_cnt.pop(gen, None)
 
     def _bus_hedge_fault_flags(self, hedge_key):
         bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
@@ -7292,6 +7519,9 @@ class Engine:
                     st[1] += max(0.0, mono_now - st[2])
                 st[0] = None
                 st[2] = None
+            pending = getattr(self, '_stale_sync_pending', None)
+            if gen is not None and pending is not None:
+                pending.pop(gen, None)
 
     def _try_live_rest_bridge(self, pair, hedge_inst, now, max_age, *, fault=False):
         """统一 RESTING 续命门禁：每次原子重读 WS 状态，严守零故障、代次/epoch 匹配、无截断连续/累计上限与纯叶锁隔离。"""
@@ -7366,9 +7596,9 @@ class Engine:
                     or rec.ws_session != self.ws_session
                     or rec.phase3_version != self.phase3_version
                     or rec.expected_epoch != current_epoch):
-                return None, None
+                return None, 'cache_miss'
             if mono_now < rec.fetched_mono or mono_now - rec.fetched_mono > max_age_f:
-                return None, None
+                return None, 'cache_miss'
             candidate_book = rec.book
             candidate_rec = rec
             candidate_gen = gen
@@ -7378,17 +7608,115 @@ class Engine:
             bdict = maker.book_dict(candidate_book)
             if not all(0 <= dec(check_now) - t <= dec(max_age)
                        for t in (dec(bdict['received_at']), maker.book_time(bdict))):
-                return None, None
+                return None, 'cache_miss'
         except Exception:
-            return None, None
+            return None, 'cache_miss'
         with lock:
             if (self._stale_prefetch_active_gen.get(order_key) != candidate_gen
                     or getattr(self, '_stale_fault_ver', 0) != candidate_ver
-                    or self._stale_prefetch_cache.get(candidate_gen) is not candidate_rec
                     or candidate_gen in self._stale_adverse_cache):
-                return None, None
+                return None, 'fault'
+            if self._stale_prefetch_cache.get(candidate_gen) is not candidate_rec:
+                return None, 'cache_miss'
+            pending = getattr(self, '_stale_sync_pending', None)
+            if pending is not None and candidate_gen in pending:
+                pend_entry = pending[candidate_gen]
+                if time.monotonic() >= pend_entry['deadline_mono']:
+                    # 宽限窗已逾期：即使迟到 REST 刚落盘也不得再续住挂单（fail-closed）。
+                    pending.pop(candidate_gen, None)
+                    counts['live_sync_timeout'] += 1
+                    return None, 'sync_expired'
+                pending.pop(candidate_gen, None)
+                counts['live_sync_rescued'] += 1
             counts['live_resting_rescued'] += 1
         return candidate_book, 'live_rest'
+
+    def _try_arm_or_check_sync_grace(self, pair, hedge_inst, eff_max_age, now):
+        """非阻塞事件驱动的每代次同步宽限窗：单次失鲜严守 1-shot，整代次封顶 _STALE_PREFETCH_LIVE_SYNC_MAX_PER_GEN。"""
+        if _safe_stale_prefetch_mode() != 'live':
+            return False, False, None, None, None, None
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        counts = getattr(self, '_ws_stale_prefetch', None)
+        pending = getattr(self, '_stale_sync_pending', None)
+        if lock is None or counts is None or pending is None:
+            return False, False, None, None, None, None
+        key = hedge_inst.market.key
+        bus_integrity, bus_adverse = self._bus_hedge_fault_flags(key)
+        if bus_integrity or bus_adverse:
+            self._record_stale_order_fault(pair, bus_integrity, bus_adverse)
+            return False, False, None, None, None, None
+        reason, _, _, current_epoch = self._live_hedge_ws_status(pair, hedge_inst, None, eff_max_age)
+        if reason not in _STALE_PREFETCH_BRIDGEABLE_STATUSES:
+            return False, False, None, None, None, None
+        order_key = self._stale_order_key(pair)
+        mono_now = time.monotonic()
+        rem_ttl = float(pair['expires_at']) - float(now)
+        with lock:
+            gen = self._stale_prefetch_active_gen.get(order_key)
+            if gen is None:
+                return False, False, None, None, None, None
+            faults = self._stale_order_faults.get(gen)
+            if faults is not None and (faults[0] or faults[1]):
+                pending.pop(gen, None)
+                return False, False, None, None, None, None
+            if gen in self._stale_adverse_cache:
+                pending.pop(gen, None)
+                return False, False, None, None, None, None
+            fault_ver = getattr(self, '_stale_fault_ver', 0)
+            st = self._stale_bridge_state.get(gen)
+            rem_cont = (_STALE_PREFETCH_LIVE_CONTINUOUS_CAP - (mono_now - st[0])
+                        if st is not None and st[0] is not None else _STALE_PREFETCH_LIVE_CONTINUOUS_CAP)
+            rem_cum = (_STALE_PREFETCH_LIVE_CUMULATIVE_CAP - st[1]
+                       if st is not None else _STALE_PREFETCH_LIVE_CUMULATIVE_CAP)
+            cur = pending.get(gen)
+            if cur is not None:
+                identity_ok = (
+                    cur['pair_id'] == pair['id']
+                    and cur['maker_cid'] == order_key[1]
+                    and cur['market_key'] == key
+                    and cur['ws_session'] == self.ws_session
+                    and cur['phase3_version'] == self.phase3_version
+                    and cur['expected_epoch'] == current_epoch
+                    and cur['fault_ver'] == fault_ver
+                )
+                expired = mono_now >= cur['deadline_mono']
+                if (not identity_ok or cur['completed'] or cur['submit_failed']
+                        or expired or rem_cont <= 0.0 or rem_cum <= 0.0 or rem_ttl <= 0.0):
+                    pending.pop(gen, None)
+                    if identity_ok and expired and not cur['completed'] and not cur['submit_failed']:
+                        counts['live_sync_timeout'] += 1
+                    return False, False, None, None, None, None
+                return True, False, gen, current_epoch, cur['token'], fault_ver
+            sync_cnt = getattr(self, '_stale_sync_count', None)
+            if sync_cnt is not None and sync_cnt.get(gen, 0) >= _STALE_PREFETCH_LIVE_SYNC_MAX_PER_GEN:
+                return False, False, None, None, None, None
+            max_grace = min(
+                _STALE_PREFETCH_LIVE_SYNC_GRACE_CAP,
+                max(0.0, float(eff_max_age) * 0.35),
+                rem_cont,
+                rem_cum,
+                rem_ttl,
+            )
+            if max_grace <= 0.02:
+                return False, False, None, None, None, None
+            sync_token = object()
+            pending[gen] = dict(
+                token=sync_token,
+                deadline_mono=mono_now + max_grace,
+                pair_id=pair['id'],
+                maker_cid=order_key[1],
+                market_key=key,
+                ws_session=self.ws_session,
+                phase3_version=self.phase3_version,
+                expected_epoch=current_epoch,
+                fault_ver=fault_ver,
+                completed=False,
+                submit_failed=False,
+            )
+            if sync_cnt is not None:
+                sync_cnt[gen] = sync_cnt.get(gen, 0) + 1
+            counts['live_sync_armed'] += 1
+            return True, True, gen, current_epoch, sync_token, fault_ver
 
     def _check_live_hedge_ws_integrity(self, pair, hedge_inst, now, max_age, *, allow_ws_fresh=False):
         """HEDGE_PENDING 专用完整性门禁：拦截完整性故障/代次变更/连接静默；不因历史纯价格击穿否决已成交敞口用新 REST 对冲。"""
@@ -7587,7 +7915,7 @@ class Engine:
                 self._maker_reduce_progressed = False
                 self._maker_reduce_failed = False
                 if getattr(self, '_stale_prefetch_lock', None) is not None:
-                    work = self._step_maker(pair, urgent=urgent, defer_shadow_prefetch=True)
+                    work = self._step_maker(pair, urgent=urgent, defer_shadow_prefetch=True, allow_live_sync=True)
                 else:
                     work = self._step_maker(pair, urgent=True) if urgent else self._step_maker(pair)
                 if isinstance(work, _HedgeShadowPrefetch):
@@ -7717,7 +8045,8 @@ class Engine:
 
     def _maybe_submit_hedge_shadow_prefetch(self, pair, hedge_inst, reservation, remaining_qty, max_age,
                                             mode='shadow', gen=None, expected_epoch=None,
-                                            ws_session=None, phase3_version=None, values=None, instruments=None):
+                                            ws_session=None, phase3_version=None, values=None, instruments=None,
+                                            bypass_cooldown=False, sync_token=None, fault_ver=None):
         lock = getattr(self, '_stale_prefetch_lock', None)
         inflight = getattr(self, '_stale_prefetch_inflight', None)
         last_at = getattr(self, '_stale_prefetch_last_at', None)
@@ -7728,56 +8057,116 @@ class Engine:
 
         pair_id = pair['id']
         maker_cid = str(pair.get('maker_cid') or '')
+        market_key = hedge_inst.market.key
         timeout = 0.5
         is_live = mode == 'live'
         cooldown = (min(float(max_age) * _STALE_PREFETCH_LIVE_COOLDOWN_FRAC, _STALE_PREFETCH_LIVE_COOLDOWN_CAP)
                     if is_live else 1.0)
+        eff_cooldown = _STALE_PREFETCH_LIVE_SYNC_MIN_GAP if (is_live and bypass_cooldown) else cooldown
+        token = object()
+        wake_failed = False
+
+        def _mark_sync_failed_locked():
+            nonlocal wake_failed
+            if not (is_live and bypass_cooldown and gen is not None):
+                return
+            pending = getattr(self, '_stale_sync_pending', None)
+            pend = pending.get(gen) if pending is not None else None
+            if pend is not None and (sync_token is None or pend.get('token') is sync_token):
+                pend['submit_failed'] = True
+                wake_failed = True
+
         # 先在锁外检查已完结 future，确保叶锁内零外部对象调用。
         with lock:
             if getattr(self, 'shutdown_requested', False) or getattr(self, '_closed', False):
                 return
             pending_snapshot = tuple(inflight.items())
         done_ids = [
-            (pid, pending) for pid, (_, pending) in pending_snapshot
-            if pending is not _PREFETCH_SUBMITTING and pending is not None and pending.done()
+            (pid, entry[1]) for pid, entry in pending_snapshot
+            if entry[8] is not _PREFETCH_SUBMITTING and entry[8] is not None and entry[8].done()
         ]
-        # 锁内仅校验与占位（模块级共享标记防并发重叠误调 .done()），绝不在持锁时调用 pool.submit，消除 AB-BA 死锁。
+        # 锁内仅校验与唯一 token 原子占位，绝不在持锁时调用 pool.submit 或 future.done()，消除 AB-BA 死锁。
+        task_fault_ver = fault_ver
         with lock:
             if getattr(self, 'shutdown_requested', False) or getattr(self, '_closed', False):
                 return
-            for pid, pending in done_ids:
+            for pid, entry_token in done_ids:
                 cur = inflight.get(pid)
-                if cur is not None and cur[1] is pending:
+                if cur is not None and cur[1] is entry_token:
                     del inflight[pid]
+            now = time.monotonic()
+            if task_fault_ver is None:
+                task_fault_ver = getattr(self, '_stale_fault_ver', 0)
+            if is_live and bypass_cooldown and gen is not None:
+                pending_map = getattr(self, '_stale_sync_pending', None)
+                pend = pending_map.get(gen) if pending_map is not None else None
+                if (pend is None or pend['completed'] or pend['submit_failed']
+                        or now >= pend['deadline_mono']
+                        or (sync_token is not None and pend.get('token') is not sync_token)):
+                    return
+                # 同步宽限提交的 HTTP 超时同步收紧至剩余宽限窗口，确保无外层 ticker 时也能按期唤醒收敛。
+                timeout = min(timeout, max(0.05, pend['deadline_mono'] - now))
             if is_live:
-                if pair_id in inflight:
+                existing = inflight.get(pair_id)
+                if existing is not None:
                     counts['skipped_inflight'] += 1
-                    return
-                if len(inflight) >= 2:
+                    same_owner = (
+                        existing[2] == gen
+                        and existing[3] == market_key
+                        and existing[4] == ws_session
+                        and existing[5] == phase3_version
+                        and existing[6] == expected_epoch
+                        and existing[7] == task_fault_ver
+                    )
+                    if bypass_cooldown and not same_owner:
+                        _mark_sync_failed_locked()
+                    elif bypass_cooldown:
+                        counts['live_sync_wait'] += 1
+                    else:
+                        return
+                    if not wake_failed:
+                        return
+                elif len(inflight) >= 2:
                     counts['skipped_capacity'] += 1
-                    return
+                    _mark_sync_failed_locked()
+                    if not wake_failed:
+                        return
             elif inflight:
                 counts['skipped_inflight'] += 1
                 return
-            now = time.monotonic()
-            last = last_at.get(pair_id)
-            if last is not None and now - last < cooldown:
-                counts['skipped_cooldown'] += 1
-                return
-            if last is None and len(last_at) >= 32:
-                oldest = next(iter(last_at))
-                if now - last_at[oldest] < cooldown:
-                    counts['skipped_capacity'] += 1
-                    return
-                del last_at[oldest]
-            last_at.pop(pair_id, None)
-            last_at[pair_id] = now
-            inflight[pair_id] = (now + timeout, _PREFETCH_SUBMITTING)
+            if not wake_failed:
+                last = last_at.get(pair_id)
+                if last is not None and now - last < eff_cooldown:
+                    counts['skipped_cooldown'] += 1
+                    _mark_sync_failed_locked()
+                    if not wake_failed:
+                        return
+                elif last is None and len(last_at) >= 32:
+                    oldest = next(iter(last_at))
+                    if now - last_at[oldest] < cooldown:
+                        counts['skipped_capacity'] += 1
+                        _mark_sync_failed_locked()
+                        if not wake_failed:
+                            return
+                    if not wake_failed:
+                        del last_at[oldest]
+                if not wake_failed:
+                    last_at.pop(pair_id, None)
+                    last_at[pair_id] = now
+                    inflight[pair_id] = (
+                        now + timeout, token, gen, market_key, ws_session,
+                        phase3_version, expected_epoch, task_fault_ver, _PREFETCH_SUBMITTING,
+                    )
+                    if is_live and bypass_cooldown:
+                        counts['live_sync_submit'] += 1
+        if wake_failed:
+            self._notify_maker_step()
+            return
 
         try:
             if is_live:
                 live_ctx = (mode, pair_id, maker_cid, gen, expected_epoch,
-                            ws_session, phase3_version, values, instruments)
+                            ws_session, phase3_version, values, instruments, task_fault_ver)
                 future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
                                      remaining_qty, max_age, timeout, live_ctx)
             else:
@@ -7786,25 +8175,49 @@ class Engine:
         except Exception:
             with lock:
                 current = inflight.get(pair_id)
-                if current is not None and current[1] is _PREFETCH_SUBMITTING:
+                if current is not None and current[1] is token:
                     del inflight[pair_id]
                 counts['submit_error'] += 1
+                _mark_sync_failed_locked()
+            if wake_failed:
+                self._notify_maker_step()
             return
 
+        # 锁外读取 future.done()，严守叶锁零外部对象调用边界。
+        already_done = future.done()
         with lock:
             current = inflight.get(pair_id)
-            if current is not None and current[1] is _PREFETCH_SUBMITTING:
-                if future.done():
+            if current is not None and current[1] is token:
+                if already_done:
                     del inflight[pair_id]
                 else:
-                    inflight[pair_id] = (now + timeout, future)
+                    inflight[pair_id] = (
+                        now + timeout, token, gen, market_key, ws_session,
+                        phase3_version, expected_epoch, task_fault_ver, future,
+                    )
             counts['triggered'] += 1
 
-        def clear_done(done):
+        def clear_done(done_fut):
+            cancelled = done_fut.cancelled()
+            should_notify = False
             with lock:
                 current = inflight.get(pair_id)
-                if current is not None and current[1] is done:
+                if current is not None and current[1] is token:
                     del inflight[pair_id]
+                if cancelled and is_live and gen is not None:
+                    pending = getattr(self, '_stale_sync_pending', None)
+                    pend = pending.get(gen) if pending is not None else None
+                    if (pend is not None
+                            and pend['pair_id'] == pair_id
+                            and pend['market_key'] == market_key
+                            and pend['ws_session'] == ws_session
+                            and pend['phase3_version'] == phase3_version
+                            and pend['expected_epoch'] == expected_epoch
+                            and pend['fault_ver'] == task_fault_ver):
+                        pend['submit_failed'] = True
+                        should_notify = True
+            if should_notify:
+                self._notify_maker_step()
 
         # A callback also runs when the pool cancels a queued future on shutdown.
         future.add_done_callback(clear_done)
@@ -7812,11 +8225,16 @@ class Engine:
     def _run_hedge_shadow_prefetch(self, hedge_inst, reservation, remaining_qty, max_age, timeout,
                                    live_ctx=None):
         if live_ctx is not None:
-            (mode, pair_id, maker_cid, gen, expected_epoch,
-             ws_session, phase3_version, values, instruments) = live_ctx
+            if len(live_ctx) >= 10:
+                (mode, pair_id, maker_cid, gen, expected_epoch,
+                 ws_session, phase3_version, values, instruments, task_fault_ver) = live_ctx[:10]
+            else:
+                (mode, pair_id, maker_cid, gen, expected_epoch,
+                 ws_session, phase3_version, values, instruments) = live_ctx
+                task_fault_ver = None
         else:
             mode = 'shadow'
-            pair_id = gen = expected_epoch = ws_session = phase3_version = values = instruments = None
+            pair_id = gen = expected_epoch = ws_session = phase3_version = values = instruments = task_fault_ver = None
             maker_cid = ''
         lock = getattr(self, '_stale_prefetch_lock', None)
         counts = getattr(self, '_ws_stale_prefetch', None)
@@ -7895,12 +8313,26 @@ class Engine:
                                     ws_session, phase3_version, expected_epoch,
                                     rest_book, fetched_mono, False, remaining_qty,
                                 )
+                if mode == 'live' and gen is not None:
+                    pending_map = getattr(self, '_stale_sync_pending', None)
+                    pend = pending_map.get(gen) if pending_map is not None else None
+                    if (pend is not None
+                            and pend['pair_id'] == pair_id
+                            and pend['maker_cid'] == maker_cid
+                            and pend['market_key'] == hedge_inst.market.key
+                            and pend['ws_session'] == ws_session
+                            and pend['phase3_version'] == phase3_version
+                            and pend['expected_epoch'] == expected_epoch
+                            and (task_fault_ver is None or pend['fault_ver'] == task_fault_ver)):
+                        # 仅同身份/同水位任务先发布缓存再标记完成并唤醒复查，防止旧任务干扰新窗口。
+                        pend['completed'] = True
+                        should_wake = True
         if should_wake:
             self._notify_maker_step()
 
-    def _step_maker(self, pair, *, urgent=False, defer_shadow_prefetch=False):
+    def _step_maker(self, pair, *, urgent=False, defer_shadow_prefetch=False, allow_live_sync=False):
         with risk_decimal_context(rounding=ROUND_FLOOR):
-            result = self._step_maker_impl(pair, urgent=urgent)
+            result = self._step_maker_impl(pair, urgent=urgent, allow_live_sync=allow_live_sync)
         if pair['maker_phase'] not in ('RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'):
             self._clear_stale_order_state(pair['id'])
         if isinstance(result, _HedgeShadowPrefetch) and not defer_shadow_prefetch:
@@ -7908,23 +8340,25 @@ class Engine:
             return None
         return result
 
-    def _step_maker_impl(self, pair, *, urgent=False):
+    def _step_maker_impl(self, pair, *, urgent=False, allow_live_sync=False):
         phase = pair['maker_phase']
-        result = self._advance_maker(pair, urgent=urgent)
+        result = self._advance_maker(pair, urgent=urgent, allow_live_sync=allow_live_sync)
         self._record_maker_transition(pair, phase)
         return result
 
-    def _advance_maker(self, pair, *, urgent=False):
+    def _advance_maker(self, pair, *, urgent=False, allow_live_sync=False):
         phase, now = pair['maker_phase'], self.clock()
         reservation = pair['maker_reservation']
         maker_leg, hedge_leg = reservation['maker_leg'], reservation['hedge_leg']
         instruments = [Instrument.load(raw) for raw in pair['instruments']]
         minimum = dec(pair['fill']['min_hedgeable_qty'])
         fetch_stale_hint = None
+        fetch_bridge_tag = None
 
         def fetch_book(*, allow_rest_bridge=False, bridge_fault=False):
-            nonlocal fetch_stale_hint
+            nonlocal fetch_stale_hint, fetch_bridge_tag
             fetch_stale_hint = None
+            fetch_bridge_tag = None
             key = instruments[hedge_leg].market.key
             epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
             if (key in epochs or 'hedge_ws_epoch' in pair or
@@ -7951,7 +8385,7 @@ class Engine:
                             fetch_stale_hint = self.ws_books.diagnose_book_stale(
                                 instruments[hedge_leg], self.clock(), eff_max_age)
                             if allow_rest_bridge:
-                                bridged, _ = self._try_live_rest_bridge(
+                                bridged, fetch_bridge_tag = self._try_live_rest_bridge(
                                     pair, instruments[hedge_leg], self.clock(), eff_max_age,
                                     fault=bridge_fault)
                                 if bridged is not None:
@@ -8012,6 +8446,7 @@ class Engine:
             return ok, reason
         if phase in ('RESTING','CANCEL_PENDING'):
             row = self.executor.order(pair['maker_cid'])
+            deferred_urgent_cache_miss = False
             if phase == 'RESTING':
                 fault = self.ws_books and self.ws_books.bus.hedge_fault(instruments[hedge_leg].market.key)
                 if fault:
@@ -8019,13 +8454,19 @@ class Engine:
                 if urgent or fault:
                     seen = dec(row['filled']) * instruments[maker_leg].multiplier
                     fetched_book = fetch_book(allow_rest_bridge=(not fault), bridge_fault=bool(fault))
-                    ok, reason = hedge_book(fetched_book, dec(reservation['quantity']) - seen)
-                    if ok and fault:
-                        _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'hedge_fault_recovered')
-                        ok, reason = False, 'maker_adverse_book'
-                    if not ok:
-                        self._cancel_maker(pair, row, reason)
-                        return
+                    if (not fault and allow_live_sync and fetched_book is None
+                            and fetch_bridge_tag == 'cache_miss'
+                            and _safe_stale_prefetch_mode() == 'live'):
+                        # 仅纯 cache_miss 延迟至风险/停机/TTL/funding 与 poll_order_once 之后走非阻塞同步宽限。
+                        deferred_urgent_cache_miss = True
+                    else:
+                        ok, reason = hedge_book(fetched_book, dec(reservation['quantity']) - seen)
+                        if ok and fault:
+                            _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'hedge_fault_recovered')
+                            ok, reason = False, 'maker_adverse_book'
+                        if not ok:
+                            self._cancel_maker(pair, row, reason)
+                            return
                 funding_near = is_funding_near_open(pair['funding'], now)
                 has_f_grant = pair.get('optw3_funding_grant') is not None
                 if not funding_near and (has_f_grant or any(dec(s['next']) - dec(now) < 1800 for s in pair['funding'])):
@@ -8131,6 +8572,9 @@ class Engine:
                                 b_chk = self._stale_bridge_state.get(g_chk)
                                 if b_chk is not None and b_chk[0] is not None:
                                     near_or_bridged = True
+                                pend_map = getattr(self, '_stale_sync_pending', None)
+                                if pend_map is not None and g_chk in pend_map:
+                                    near_or_bridged = True
                                 if (r_adv is not None
                                         and r_adv.gen == g_chk
                                         and r_adv.market_key == hedge_key
@@ -8155,14 +8599,27 @@ class Engine:
                             if self._stale_adverse_cache.get(adverse_rec.gen) is adverse_rec:
                                 del self._stale_adverse_cache[adverse_rec.gen]
                 periodic_due = now - pair.get('last_hedge_book_at', -1) >= .60
-                if periodic_due or near_or_bridged:
-                    if periodic_due:
-                        pair['last_hedge_book_at'] = now
+                if deferred_urgent_cache_miss or periodic_due or near_or_bridged:
                     cur_fault = bool(self.ws_books and self.ws_books.bus.hedge_fault(hedge_key))
                     if cur_fault:
                         self._snapshot_hedge_faults(pair)
                     fetched_book = fetch_book(allow_rest_bridge=(mode == 'live' and is_ws_hedge and not cur_fault),
                                               bridge_fault=cur_fault)
+                    if (not cur_fault and allow_live_sync and mode == 'live' and is_ws_hedge
+                            and fetched_book is None and fetch_bridge_tag == 'cache_miss'):
+                        grace_ok, need_sync_submit, sync_gen, sync_epoch, sync_tok, sync_fver = (
+                            self._try_arm_or_check_sync_grace(pair, hedge_inst, eff_max_age, self.clock())
+                        )
+                        if grace_ok:
+                            if need_sync_submit:
+                                return _HedgeShadowPrefetch(
+                                    pair, hedge_inst, reservation,
+                                    dec(reservation['quantity']) - seen, eff_max_age,
+                                    'live', sync_gen, sync_epoch, self.ws_session, self.phase3_version,
+                                    dict(pair['config_at_open']['values']), tuple(instruments),
+                                    True, sync_tok, sync_fver,
+                                )
+                            return None
                     ok, reason = hedge_book(fetched_book, dec(reservation['quantity'])-seen)
                     if ok and cur_fault:
                         _inc_bounded(getattr(self, '_ws_maker_adverse_subreasons', None), 'hedge_fault_recovered')
@@ -8170,6 +8627,8 @@ class Engine:
                     if not ok:
                         self._cancel_maker(pair,row,reason)
                         return
+                    if periodic_due:
+                        pair['last_hedge_book_at'] = now
                 cur_fault = bool(self.ws_books and self.ws_books.bus.hedge_fault(hedge_key))
                 if not cur_fault and is_ws_hedge:
                     try:
