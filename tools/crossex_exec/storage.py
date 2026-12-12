@@ -6,7 +6,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from copy import deepcopy
 from itertools import islice
@@ -427,26 +427,90 @@ def _baseline_edit_clean(revision, previous):
             or (revision[2] is not None and revision[2] < previous.since))
 
 
+_WINDOW_PROOF_LIMIT = 16384
+_WINDOW_PROOF_LOCK = threading.Lock()
+
+
+class _ProofMap(OrderedDict):
+    """保持 O(1) LRU 移动与淘汰，同时维持普通 dict 的无序相等语义。"""
+    __eq__ = dict.__eq__
+    __ne__ = dict.__ne__
+
+    def copy(self):
+        return dict(self)
+
+
+def _touch_proof_key(proofs, key, recent):
+    if isinstance(proofs, OrderedDict):
+        proofs.move_to_end(key)
+    else:
+        proofs.pop(key, None)
+        proofs[key] = recent
+
+
+def _clear_window_proofs(proofs):
+    with _WINDOW_PROOF_LOCK:
+        proofs.clear()
+
+
+def _proven_window_since(source, key, revision, until):
+    proofs = getattr(source, '_no_future_after', None)
+    if not isinstance(proofs, dict):
+        return None
+    with _WINDOW_PROOF_LOCK:
+        recent = proofs.get(key)
+        if not recent:
+            return None
+        since = recent.get((revision, until))
+        if since is not None:
+            _touch_proof_key(proofs, key, recent)
+        return since
+
+
 def _window_proven(proofs, key, previous):
-    since = proofs.get(key, {}).get((previous.revision, previous.until))
-    return since is not None and since <= previous.since
+    with _WINDOW_PROOF_LOCK:
+        recent = proofs.get(key)
+        if not recent:
+            return False
+        since = recent.get((previous.revision, previous.until))
+        if since is not None and since <= previous.since:
+            # 命中热键时刷新 LRU 位置，避免被冷键轮询挤出。
+            _touch_proof_key(proofs, key, recent)
+            return True
+        return False
 
 
 def _remember_window_proof(proofs, key, revision, since, until):
     # Keep a few exact bounds: an in-flight round and an on-demand read may
     # advance independently. A narrow read cannot certify a wider entry.
     proof = (revision, until)
-    recent = proofs.get(key, {})
-    if proof not in recent or since < recent[proof]:
-        if len(proofs) >= 4096 and not recent:
-            proofs.clear()
-        proofs[key] = {**dict(list(recent.items())[-3:]), proof: since}
+    with _WINDOW_PROOF_LOCK:
+        recent = proofs.get(key)
+        if recent is not None and proof in recent and since >= recent[proof]:
+            _touch_proof_key(proofs, key, recent)
+            return
+        if recent is None:
+            while len(proofs) >= _WINDOW_PROOF_LIMIT:
+                if isinstance(proofs, OrderedDict):
+                    proofs.popitem(last=False)
+                else:
+                    proofs.pop(next(iter(proofs)))
+            proofs[key] = {proof: since}
+        else:
+            updated = {**dict(list(recent.items())[-3:]), proof: since}
+            if isinstance(proofs, OrderedDict):
+                proofs[key] = updated
+                proofs.move_to_end(key)
+            else:
+                proofs.pop(key, None)
+                proofs[key] = updated
 
 
 def _keys_without_future(db, proofs, revisions, until):
     """Rule out both kinds of rows that a later right boundary could admit."""
     clear = set(revisions)
-    keys = [key for key, rev in revisions.items() if (rev, until) not in proofs.get(key, {})]
+    with _WINDOW_PROOF_LOCK:
+        keys = [key for key, rev in revisions.items() if (rev, until) not in proofs.get(key, {})]
     for start in range(0, len(keys), 500):
         chunk = keys[start:start+500]
         params = ','.join('?' for _ in chunk)
@@ -574,7 +638,7 @@ class Store(PublicStore):
         self.lock, self._floor_state = _path_resources(path)
         self._ro_cache = {}
         self._ro_frozen_cache = {}
-        self._no_future_after = {}
+        self._no_future_after = _ProofMap()
         self._review_cache_depth = 0
         self._review_cache_epoch = None
         self._review_cache_tid = None
@@ -820,7 +884,7 @@ class Store(PublicStore):
                     raise sqlite3.OperationalError('pending_audit_events_unflushed')
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
-            self._no_future_after.clear()
+            _clear_window_proofs(self._no_future_after)
             self._invalidate_review_on_write_locked()
             self._inst_cd_cache = None
             self._inst_cd_active_cache = None
@@ -899,7 +963,7 @@ class Store(PublicStore):
                 self._queue_floor_changes_locked({None})
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
-            self._no_future_after.clear()
+            _clear_window_proofs(self._no_future_after)
             self._review_reads.clear()
             self._last_data_version = dv
         return dv, self.db.total_changes, self._local_write_seq
@@ -1140,7 +1204,7 @@ class Store(PublicStore):
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
-                self._no_future_after.clear()
+                _clear_window_proofs(self._no_future_after)
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
                 if self.db.in_transaction:
@@ -2547,7 +2611,7 @@ class BaselineReader:
     def __init__(self, conn, no_future_after=None):
         self.db = conn
         self.lock = threading.RLock()
-        self._no_future_after = {} if no_future_after is None else no_future_after
+        self._no_future_after = _ProofMap() if no_future_after is None else no_future_after
 
     @contextmanager
     def snapshot(self):

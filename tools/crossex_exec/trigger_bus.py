@@ -112,6 +112,7 @@ class CandidateBus:
         self._bounds_cache = {}
         self._fx_bounds = {}
         self._fx_version = 0
+        self._fx_expiry_seq = 0
         self._pair_floors = {}
         self._floor_seq = 0
         self._key_floor_meta = {}
@@ -138,7 +139,12 @@ class CandidateBus:
         if not (math.isfinite(lo) and math.isfinite(hi) and math.isfinite(exp) and 0 < lo <= hi):
             raise ValueError("invalid_fx_bounds")
         with self._lock:
+            prev = self._fx_bounds.get(coin)
             self._fx_bounds[coin] = (lo, hi, exp)
+            if prev is not None and prev[0] == lo and prev[1] == hi and exp >= prev[2]:
+                if exp > prev[2]:
+                    self._fx_expiry_seq += 1
+                return self._fx_version
             self._fx_version += 1
             self._bounds_cache = {}
             return self._fx_version
@@ -698,12 +704,14 @@ class CandidateBus:
                 bounds_cache = self._bounds_cache
                 fx_snap = dict(self._fx_bounds) if self._fx_bounds else {}
                 fx_ver = self._fx_version
+                fx_exp_seq = self._fx_expiry_seq
                 active_for_key = True if force_full else bool(self._active_by_key.get(key))
                 start_ver = self._active_ver
             adj = graph.get(key, ())
             if not adj:
                 return
             outcomes = []
+            saw_missing_fx = False
             if fast_snap is not None:
                 skew_valid = _isfinite(max_skew_ms) and max_skew_ms > 0
                 local_top = {}
@@ -768,6 +776,7 @@ class CandidateBus:
                         local_top[sk] = st
                     fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
                     if fx_mult is None:
+                        saw_missing_fx = True
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
                         continue
@@ -803,8 +812,10 @@ class CandidateBus:
                     outcomes.append((pair, bounds, (sa, sb),
                                      sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
                 if not outcomes and not active_for_key:
-                    if graph is not self._edges or (self._active_ver == start_ver and
-                            (not enabled or floors is self._pair_floors and fx_ver == self._fx_version)):
+                    if graph is not self._edges or (
+                            self._active_ver == start_ver
+                            and not (saw_missing_fx and fx_exp_seq != self._fx_expiry_seq)
+                            and (not enabled or floors is self._pair_floors and fx_ver == self._fx_version)):
                         return
                     force_full = True
                     if enabled and floors is not self._pair_floors:
@@ -816,6 +827,7 @@ class CandidateBus:
                         continue
                     fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
                     if fx_mult is None:
+                        saw_missing_fx = True
                         outcomes.append((pair, None, None, None))
                         continue
                     books, token = read_books(legs, now, max_skew_ms=max_skew_ms)
@@ -878,6 +890,9 @@ class CandidateBus:
                     continue
                 if _relaxed and fx_ver != self._fx_version:
                     return
+                if saw_missing_fx and fx_exp_seq != self._fx_expiry_seq:
+                    force_full = True
+                    continue
                 if fast_snap is not None and not active_for_key and self._active_ver != start_ver:
                     force_full = True
                     continue

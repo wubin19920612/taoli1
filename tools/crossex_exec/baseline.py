@@ -1249,8 +1249,11 @@ class Baseline:
         diagnostics = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
         if diagnostics and revision is not None and not in_txn and round_at is not None and now >= round_at:
             self._count_diag('inflight_skip_cache')
-        proven_since = (getattr(source, '_no_future_after', {}).get(key, {}).get((revision, now))
-                        if enabled and cacheable else None)
+        if enabled and cacheable:
+            from .storage import _proven_window_since
+            proven_since = _proven_window_since(source, key, revision, now)
+        else:
+            proven_since = None
         no_future = proven_since is not None and proven_since <= since
         unchanged = (revision is not None and incremental and not added
                      and entry.revision == revision and entry.context == context
