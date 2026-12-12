@@ -3,7 +3,6 @@ from statistics import median
 from copy import copy
 
 from tools.fill_sim.core import Book, Market, dec, timestamp
-from ._parse import risk_decimal_context
 from .baseline import BATCH_URLS, FRESH_SECONDS
 from .quote_pricing import quote_usdt_bounds
 
@@ -59,8 +58,9 @@ def exec_trigger_reason(payload, now):
 
 
 class AdmissionError(ValueError):
-    def __init__(self, reason, *, send=False):
+    def __init__(self, reason, *, send=False, subreason=None):
         self.reason = reason
+        self.subreason = subreason
         # Retain the old diagnostic substring for existing send-age regressions.
         super().__init__('send_book_stale' if send and reason == 'book_stale' else reason)
 
@@ -140,24 +140,14 @@ class OpeningLimits:
             raise AdmissionError('book_skew', send=send)
         return skew
 
-    def funding(self, rows):
-        try:
-            with risk_decimal_context():
-                if len(rows) != 2:
-                    raise ValueError('missing_funding')
-                hourly = []
-                for row in rows:
-                    interval = dec(row['interval'])
-                    if interval <= 0:
-                        raise ValueError('invalid_interval')
-                    rate = dec(row['rate'])*3600/interval
-                    if abs(rate)*8 > self.funding_rate_8h:
-                        raise ValueError('absolute_funding')
-                    hourly.append(rate)
-                if abs(hourly[0]-hourly[1])*10000 > self.funding_diff_bps_h:
-                    raise ValueError('funding_difference')
-        except (KeyError, TypeError, ValueError, ArithmeticError):
-            raise AdmissionError('funding_diff') from None
+    def funding(self, rows, *, mode=None, now=None, stress_seconds=None, grant=None, return_decision=False):
+        from .optw3_policy import funding_decision
+
+        decision = funding_decision(rows, self, mode=mode, now=now, stress_seconds=stress_seconds,
+                                    grant=grant, hard_max_diff_bps_h=MAX_FUNDING_DIFF_BPS_H)
+        if not decision.allowed:
+            raise AdmissionError('funding_diff', subreason=decision.subreason)
+        return decision if return_decision else None
 
     def flat(self, state):
         try:

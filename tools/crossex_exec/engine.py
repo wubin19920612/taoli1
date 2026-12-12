@@ -49,8 +49,23 @@ from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECOND
                        BASELINE_HINT_SQL, VerifiedBaselineHint, _ORIG_BASELINE_REQUIRE, _ORIG_BASELINE_REQUIRE_V2,
                        _baseline_revision_clean, _round_ready, instrument_cooldown_active,
                        normalize_stored_instrument_cooldowns, pair_key, pair_key_v2, supported_base)
-from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, book_skew_ms, SKIP_REASONS,
-                        REVIEW_SKIP_REASONS, exec_trigger_reason)
+from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
+                        SKIP_REASONS, REVIEW_SKIP_REASONS, exec_trigger_reason)
+from .optw3_policy import (
+    check_favorable_reverse_liquidity,
+    classify_outlier_failure,
+    evaluate_missing_leg_3v,
+    evaluate_peer_consensus_5v,
+    evidence_uses_optw3_rescue,
+    favorable_settlement_horizon_ok,
+    funding_decision,
+    is_optw3_cex_usdt_crypto_instruments,
+    optw3_funding_fingerprint,
+    optw3_mode,
+    optw3_modes,
+    optw3_policy_fingerprint,
+    try_ws_peer_refresh_snapshot,
+)
 from .settings import ENTRY_MODES, Settings, aster_volume_bucket, check_dex_open_switches, risk_settings, volume_floor
 from .settlement_policy import (earliest_exit_deadline, is_funding_near_exit,
                                 is_funding_near_open, merge_refreshed_funding,
@@ -239,23 +254,17 @@ def _funding_near_flip_at(funding, now):
         return None
 
 
-def _funding_diff_real_breach(funding, opening_limits):
+def _funding_diff_real_breach(funding, opening_limits, *, now=None, stress_seconds=None, mode=None):
     if not isinstance(funding, (list, tuple)) or len(funding) != 2:
         return False
     try:
-        with risk_decimal_context() as ctx:
-            for signal in ctx.traps:
-                ctx.traps[signal] = False
-            hourly = []
-            for row in funding:
-                if not isinstance(row, dict) or any(isinstance(row[k], bool) for k in ('interval', 'rate')):
-                    return False
-                interval, rate = dec(row['interval']), dec(row['rate'])
-                if interval <= 0:
-                    return False
-                hourly.append(rate * 3600 / interval)
-            return (any(abs(rate) * 8 > opening_limits.funding_rate_8h for rate in hourly)
-                    or abs(hourly[0] - hourly[1]) * 10000 > opening_limits.funding_diff_bps_h)
+        dec_result = funding_decision(
+            funding, opening_limits, mode=mode, now=now, stress_seconds=stress_seconds,
+            hard_max_diff_bps_h=MAX_FUNDING_DIFF_BPS_H,
+        )
+        if dec_result.subreason == 'invalid_funding_rows':
+            return False
+        return not dec_result.allowed
     except (KeyError, TypeError, ValueError, ArithmeticError):
         return False
 
@@ -794,6 +803,7 @@ class Engine:
         self._maker_resting_at = None
         self._ws_bus_shadow = Counter()
         self._ws_f1_shadow = Counter()
+        self._ws_optw3_diag = Counter()
         self._tick_slots = [0., 0., 0., 0.]
         self._active_tick_slots = None
         self.aster_volume_buckets = Counter()
@@ -1032,7 +1042,7 @@ class Engine:
             raise AdmissionError('book_epoch')
         return books, token
 
-    def _ws_pair_books(self, pair, instruments, limits, *, hedge_leg=None):
+    def _ws_pair_books(self, pair, instruments, limits, *, hedge_leg=None, allow_favorable=True):
         if not self._runtime_current():
             raise AdmissionError('open_gate_changed')
         epochs = pair.get('ws_epochs')
@@ -1047,10 +1057,12 @@ class Engine:
         if epochs is not None and (pair.get('ws_session') != self.ws_session
                 or pair.get('phase3_version') != self.phase3_version):
             raise AdmissionError('book_epoch')
-        funding = self._release_funding(pair, instruments, limits)
+        funding = self._release_funding(pair, instruments, limits, allow_grant=(hedge_leg is not None),
+                                        allow_favorable=allow_favorable)
         if hedge_leg is not None:
             if not legs:
-                pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding)
+                pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
+                                                        allow_grant=True, allow_favorable=allow_favorable)
                 return None
             leg_key = instruments[hedge_leg].market.key
             expected_epochs = ([tuple(e) for e in epochs if e[0] == leg_key] if epochs is not None
@@ -1058,7 +1070,8 @@ class Engine:
             fresh, token = self._ws_snapshot(legs, limits, expected_epochs or None)
         else:
             fresh, token = self._ws_snapshot(legs, limits, epochs)
-        pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding)
+        pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
+                                                allow_grant=(hedge_leg is not None), allow_favorable=allow_favorable)
         if hedge_epoch is not None and tuple(hedge_epoch) not in token.epochs:
             raise AdmissionError('book_epoch')
         by_key = {i.market.key: book for i, book in zip(legs, fresh)}
@@ -1071,7 +1084,7 @@ class Engine:
         pair.update(**update)
         return books
 
-    def _release_funding(self, pair, instruments, limits, *, expected=None):
+    def _release_funding(self, pair, instruments, limits, *, expected=None, allow_grant=False, allow_favorable=True):
         try:
             if self.phase3_mode >= 2:
                 rows = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
@@ -1084,8 +1097,11 @@ class Engine:
             if str(error) == 'funding_unavailable':
                 raise AdmissionError('funding_unknown_or_near') from None
             raise
-        limits.funding(rows)
         now = self.clock()
+        values = (pair.get('config_at_open') or {}).get('values') if isinstance(pair, dict) else None
+        grant = pair.get('optw3_funding_grant') if (allow_grant and isinstance(pair, dict)) else None
+        self._check_funding(limits, rows, values=values, now=now, grant=grant, instruments=instruments,
+                            allow_favorable=allow_favorable, record_diag=False)
         try:
             with risk_decimal_context(rounding=ROUND_CEILING):
                 valid = all(
@@ -1170,7 +1186,8 @@ class Engine:
                 limits.flat(state)
                 if self.phase3_mode >= 2 and not self._ws_legs(instruments):
                     pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
-                self._ws_pair_books(pair, instruments, limits)
+                self._ws_pair_books(pair, instruments, limits,
+                                    allow_favorable=(pair.get('optw3_funding_grant') is not None))
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
                 if config:
                     books = [Book(**book) for book in pair['last_books']]
@@ -1183,8 +1200,19 @@ class Engine:
                 limits.flat(dict(state,baseline_bps=pair['baseline_at_open']))
                 now = self.clock()
                 fees = self.fees_for(instruments, now)
-                limits.funding(pair['funding'])
+                t_vals = (config or pair.get('config_at_open') or {}).get('values')
+                has_t_grant = pair.get('optw3_funding_grant') is not None
+                f_send_dec = self._check_funding(limits, pair['funding'], values=t_vals, now=now,
+                                                 instruments=instruments, allow_favorable=has_t_grant, record_diag=False)
                 self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                if has_t_grant or (f_send_dec is not None and f_send_dec.used_favorable):
+                    if not check_favorable_reverse_liquidity(pair['last_books'], pair['fill']['quantity']):
+                        self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
+                        raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
+                    if not favorable_settlement_horizon_ok(
+                            pair['funding'], now,
+                            t_vals.get('funding_stress_seconds') if isinstance(t_vals, dict) else None):
+                        raise ValueError('open_gate_changed')
                 fx_band = self._trading_fx_band(instruments, now)
                 sr_opts = _supported_options(
                     send_review, funding_ttl=self._funding_ttl, max_leg_usd=self.limits.leg,
@@ -1194,7 +1222,8 @@ class Engine:
                 pricing = send_review(pair, orders, fees, now, **sr_opts)
                 evidence = self._check_outlier(limits, instruments, pair['last_books'],
                                                self.reference_snapshot(instruments),
-                                               pricing['excess_bps'], self.clock(), fx_band=fx_band)
+                                               pricing['excess_bps'], self.clock(), fx_band=fx_band,
+                                               allow_optw3_rescue=not (has_t_grant or (f_send_dec and f_send_dec.used_favorable)))
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
                             excess_at_open=pricing['excess_bps'])
                 pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
@@ -1282,9 +1311,24 @@ class Engine:
                     if fx_band is not None:
                         sr_opts['fx_band'] = fx_band
                     pricing = send_review(pair, ordered, fees, now, **sr_opts)
+                    t_rel_vals = (config or pair.get('config_at_open') or {}).get('values')
+                    has_rel_grant = pair.get('optw3_funding_grant') is not None
+                    f_rel_dec = self._check_funding(limits, pair['funding'], values=t_rel_vals, now=now,
+                                                    instruments=instruments, allow_favorable=has_rel_grant,
+                                                    record_diag=False)
+                    if has_rel_grant or (f_rel_dec is not None and f_rel_dec.used_favorable):
+                        if not check_favorable_reverse_liquidity(pair['last_books'], pair['fill']['quantity']):
+                            self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
+                            raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
+                        if not favorable_settlement_horizon_ok(
+                                pair['funding'], now,
+                                t_rel_vals.get('funding_stress_seconds') if isinstance(t_rel_vals, dict) else None):
+                            raise ValueError('open_gate_changed')
                     self._check_outlier(limits, instruments, pair['last_books'],
-                                        references, pricing['excess_bps'], self.clock(), fx_band=fx_band)
-                    self._release_funding(pair, instruments, limits, expected=pair['funding'])
+                                        references, pricing['excess_bps'], self.clock(), fx_band=fx_band,
+                                        allow_optw3_rescue=not (has_rel_grant or (f_rel_dec and f_rel_dec.used_favorable)))
+                    self._release_funding(pair, instruments, limits, expected=pair['funding'],
+                                          allow_favorable=has_rel_grant)
                     if getattr(getattr(self, 'settings', None), 'ceilings', None):
                         self._check_open_config(config)
                     final_now = self.clock()
@@ -1304,12 +1348,17 @@ class Engine:
                                        or dec(row['next']) - dec(final_now) < open_buffer_seconds(row)
                                        for row in pair['funding'])):
                             raise ValueError('open_gate_changed')
+                    if has_rel_grant and not favorable_settlement_horizon_ok(
+                            pair['funding'], final_now,
+                            t_rel_vals.get('funding_stress_seconds') if isinstance(t_rel_vals, dict) else None):
+                        raise ValueError('open_gate_changed')
                     if hasattr(self.limits, 'recheck_open_ttl'):
                         for intent in intents:
                             self.limits.recheck_open_ttl(intent['cid'], final_now)
                     return
+                has_cold_grant = pair.get('optw3_funding_grant') is not None
                 if self.phase3_mode >= 1:
-                    pair['funding'] = self._release_funding(pair, instruments, limits)
+                    pair['funding'] = self._release_funding(pair, instruments, limits, allow_favorable=has_cold_grant)
                 for attempt in range(4):
                     now = self.clock()
                     if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
@@ -1332,7 +1381,8 @@ class Engine:
                     if self.clock() == now or attempt == 3:
                         break
                 if self.phase3_mode >= 1:
-                    self._release_funding(pair, instruments, limits, expected=pair['funding'])
+                    self._release_funding(pair, instruments, limits, expected=pair['funding'],
+                                          allow_favorable=has_cold_grant)
                 if getattr(getattr(self, 'settings', None), 'ceilings', None):
                     self._check_open_config(config)
                 final_now = self.clock()
@@ -1358,7 +1408,21 @@ class Engine:
                         funding_bad = True
                     if funding_bad:
                         raise ValueError('send_funding_stale')
-                    limits.funding(funding_rows)
+                    cold_vals = (config or pair.get('config_at_open') or {}).get('values')
+                    f_cold_dec = self._check_funding(
+                        limits, funding_rows, values=cold_vals, now=final_now,
+                        instruments=instruments, allow_favorable=has_cold_grant, record_diag=False,
+                    )
+                    if has_cold_grant or (f_cold_dec is not None and f_cold_dec.used_favorable):
+                        if evidence_uses_optw3_rescue(pair.get('outlier_at_open')):
+                            raise AdmissionError('not_single_venue_outlier', subreason='optw3_stacking_forbidden')
+                        if not check_favorable_reverse_liquidity(pair['last_books'], pair['fill']['quantity']):
+                            self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
+                            raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
+                        if not favorable_settlement_horizon_ok(
+                                funding_rows, final_now,
+                                cold_vals.get('funding_stress_seconds') if isinstance(cold_vals, dict) else None):
+                            raise ValueError('open_gate_changed')
                     for row in funding_rows:
                         raw_m24 = row.get('max_abs_24h')
                         if raw_m24 is None or isinstance(raw_m24, bool):
@@ -2231,11 +2295,372 @@ class Engine:
             return require_trading_fx(raw_fx, now, coin='USDC')
         raise ValueError('fx_unavailable')
 
-    def _check_outlier(self, limits, instruments, books, references, excess_bps, now, *, fx_band=None):
+    def _record_optw3_diag(self, key):
+        counter = getattr(self, '_ws_optw3_diag', None)
+        if counter is not None:
+            _inc_bounded(counter, key, limit=64)
+
+    def _optw3_cex_crypto_eligible(self, instruments):
+        if not is_optw3_cex_usdt_crypto_instruments(instruments):
+            return False
+        universe = getattr(self, 'universe', None)
+        elig_fn = getattr(universe, 'eligibility', None)
+        if callable(elig_fn):
+            try:
+                for inst in instruments:
+                    if elig_fn(inst)[0] != 'crypto':
+                        return False
+            except Exception:
+                return False
+        return True
+
+    def _check_funding(self, limits, rows, values=None, *, now=None, grant=None, instruments=None,
+                       allow_favorable=True, record_diag=False):
+        f_mode_env = optw3_mode('favorable_funding')
+        # 开关全关且无对冲授权时零额外开销、零诊断计数，保持与原路径完全一致。
+        if f_mode_env == 'off' and grant is None:
+            limits.funding(rows)
+            return None
+        if isinstance(limits, OpeningLimits) and method_unhooked(limits, 'funding', _ORIG_OPENING_LIMITS_FUNDING):
+            stress = values.get('funding_stress_seconds') if isinstance(values, dict) else None
+            # 缺失双腿资产身份证明时一律 fail-closed，绝不默认放行 F 级申请或授权重放。
+            crypto_ok = False if instruments is None else self._optw3_cex_crypto_eligible(instruments)
+            eff_grant = grant if crypto_ok else None
+            eff_mode = f_mode_env if (crypto_ok and allow_favorable) else 'off'
+            try:
+                decision = limits.funding(
+                    rows, mode=eff_mode, now=now, stress_seconds=stress, grant=eff_grant, return_decision=True,
+                )
+            except AdmissionError as error:
+                if record_diag and error.subreason:
+                    self._record_optw3_diag(f'funding:{error.subreason}')
+                    if error.subreason == 'favorable_6_to_8_ok' and eff_mode == 'shadow':
+                        self._record_optw3_diag('shadow_rescued:favorable_funding')
+                raise
+            if record_diag and decision is not None and decision.used_favorable and eff_grant is None:
+                self._record_optw3_diag('funding:favorable_qualified')
+            return decision
+        limits.funding(rows)
+        return None
+
+    def _optw3_confirmed_map(self):
+        confirmed = {}
+        universe = getattr(self, 'universe', None)
+        mappings_fn = getattr(universe, 'mappings', None)
+        if not callable(mappings_fn):
+            return confirmed
+        try:
+            for mapping in mappings_fn():
+                if isinstance(mapping, dict) and mapping.get('status') == 'confirmed':
+                    base = mapping.get('base')
+                    for leg in mapping.get('legs') or ():
+                        mk = leg.get('market_key')
+                        qm = leg.get('quantity_multiplier')
+                        if mk and base and qm is not None:
+                            confirmed[mk] = (base, dec(qm))
+        except Exception:
+            return {}
+        return confirmed
+
+    def _optw3_leg_ref_factor(self, inst, base, confirmed):
+        key = inst.market.key
+        if key in confirmed:
+            ref_base, k_i = confirmed[key]
+            if ref_base != base or k_i <= 0:
+                return None
+            return k_i / inst.multiplier
+        if inst.spec.base == base and inst.multiplier == dec(1):
+            return dec(1)
+        return None
+
+    def _optw3_ws_peer_mids(self, base, venues, mids, limits, now, confirmed):
+        ws_books = getattr(self, 'ws_books', None)
+        ws_markets = getattr(self, 'ws_markets', None)
+        market_mapping = getattr(getattr(self, 'market', None), 'mapping', None)
+        if ws_books is None or not ws_markets or not hasattr(ws_books, 'read_books'):
+            return {}
+        try:
+            from statistics import median as _median
+            anchor = _median(mids.values())
+            threshold = dec(limits.normal_deviation_bps)
+        except Exception:
+            return {}
+        outlier_peers = [
+            ex for ex, mid in mids.items()
+            if ex not in venues and abs(mid - anchor) / anchor * 10000 > threshold
+        ]
+        if not outlier_peers:
+            return {}
+        result = {}
+        max_age = float(limits.book_age_seconds)
+        max_skew = float(limits.book_skew_ms)
+        for ex in outlier_peers:
+            # 确认该交易所在 base 下无双原生合约歧义。
+            if isinstance(market_mapping, dict):
+                active_for_ex = []
+                for mk, inst in market_mapping.items():
+                    if (inst.market.exchange != ex or inst.trading_blocked
+                            or inst.category in ('pre_ipo', 'commodity')
+                            or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
+                        continue
+                    ref_base, _ = confirmed.get(mk, (inst.spec.base, dec(1)))
+                    if ref_base == base:
+                        active_for_ex.append(mk)
+                if len(active_for_ex) != 1:
+                    continue
+            matched = []
+            for inst in ws_markets.values():
+                if (inst.market.exchange != ex or inst.spec.quote != 'USDT'
+                        or inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
+                        or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
+                    continue
+                ref_base, k_i = confirmed.get(inst.market.key, (inst.spec.base, dec(1)))
+                if ref_base == base and k_i > 0:
+                    matched.append((inst, k_i))
+            if len(matched) != 1:
+                continue
+            peer_inst, k_peer = matched[0]
+            try:
+                peer_books, _ = ws_books.read_books([peer_inst], float(now), max_age=max_age, max_skew_ms=max_skew)
+                if not peer_books or len(peer_books) != 1:
+                    continue
+                p_book = peer_books[0]
+                bid, ask = dec(p_book.bids[0][0]), dec(p_book.asks[0][0])
+                if not 0 < bid <= ask:
+                    continue
+                # ws_books.read_books 已按 peer_inst.multiplier 转为 common_book，再乘 m/k 归算至 baseline_quotes 单位。
+                result[ex] = ((bid + ask) / 2) * peer_inst.multiplier / k_peer
+            except Exception:
+                continue
+        return result
+
+    def _optw3_missing_leg_proof(self, base, instruments, mids, now, confirmed):
+        missing = [i for i, inst in enumerate(instruments) if inst.market.exchange not in mids]
+        if len(missing) != 1:
+            return None
+        m_idx = missing[0]
+        n_idx = 1 - m_idx
+        m_inst = instruments[m_idx]
+        n_inst = instruments[n_idx]
+        if (m_inst.trading_blocked or m_inst.category in ('pre_ipo', 'commodity')
+                or alias(m_inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
+            return None
+        ref_factor = self._optw3_leg_ref_factor(m_inst, base, confirmed)
+        norm_factor = self._optw3_leg_ref_factor(n_inst, base, confirmed)
+        if ref_factor is None or norm_factor is None:
+            return None
+        market = getattr(self, 'market', None)
+        market_mapping = getattr(market, 'mapping', None)
+        last_tickers = getattr(market, '_last_ticker_rows', None)
+        if not isinstance(market_mapping, dict) or not isinstance(last_tickers, dict):
+            return None
+        # 校验该交易所在本 base 下仅此唯一活跃合约，杜绝因双合约歧义被 sample_quotes 主动剔除却误判为静默。
+        same_ex_keys = []
+        for mk, inst in market_mapping.items():
+            if (inst.market.exchange != m_inst.market.exchange or inst.trading_blocked
+                    or inst.category in ('pre_ipo', 'commodity')
+                    or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
+                continue
+            ref_base, _ = confirmed.get(mk, (inst.spec.base, dec(1)))
+            if ref_base == base:
+                same_ex_keys.append(mk)
+        if same_ex_keys != [m_inst.market.key]:
+            return None
+        quote_obs = getattr(market, '_last_quote_observations', None)
+        quote_exchanges = getattr(market, '_last_quote_exchanges', None)
+        if isinstance(quote_obs, dict) and f'__batch_invalid__:{m_inst.market.exchange}' in quote_obs:
+            return None
+        if isinstance(quote_obs, dict) and m_inst.market.key in quote_obs:
+            obs = quote_obs[m_inst.market.key]
+            if not isinstance(obs, dict):
+                return None
+            status = obs.get('status')
+            if status == 'stale_quote':
+                q_at = obs.get('quote_at')
+                if q_at is None or isinstance(q_at, bool):
+                    return None
+                try:
+                    q_at_d, now_d = dec(q_at), dec(now)
+                    if not (q_at_d.is_finite() and now_d.is_finite()) or q_at_d <= 0 or q_at_d > now_d:
+                        return None
+                    if now_d - q_at_d <= dec(FRESH_SECONDS):
+                        return None
+                except (TypeError, ValueError, ArithmeticError):
+                    return None
+            elif status == 'missing_quote':
+                if not (isinstance(quote_exchanges, (set, frozenset)) and m_inst.market.exchange in quote_exchanges):
+                    return None
+            else:
+                # fresh_quote / invalid / 未知状态一律 fail-closed，绝不把被过滤或畸形行误判为静默。
+                return None
+        else:
+            t_row = last_tickers.get(m_inst.market.key)
+            if t_row is not None:
+                if not isinstance(t_row, dict) or 'quote_at' not in t_row:
+                    # 仅采信独立报价时间 quote_at，严禁回退使用混入成交额时间的综合 at。
+                    return None
+                q_at = t_row['quote_at']
+                if q_at is None or isinstance(q_at, bool):
+                    return None
+                try:
+                    q_at_d = dec(q_at)
+                    now_d = dec(now)
+                    if not (q_at_d.is_finite() and now_d.is_finite()) or q_at_d <= 0 or q_at_d > now_d:
+                        return None
+                    if now_d - q_at_d <= dec(FRESH_SECONDS):
+                        return None
+                except (TypeError, ValueError, ArithmeticError):
+                    return None
+            else:
+                # 无行情行时必须有该交易所本轮批量采集成功的明确证据，严禁把超时/畸形批次当成静默。
+                if not (isinstance(quote_exchanges, (set, frozenset)) and m_inst.market.exchange in quote_exchanges):
+                    return None
+        return dict(
+            silent_confirmed=True,
+            ref_factor=ref_factor,
+            norm_ref_factor=norm_factor,
+            missing_exchange=m_inst.market.exchange,
+        )
+
+    def _optw3_peer_history_fn(self, base, now):
+        baseline = getattr(self, 'baseline', None)
+        assess = getattr(baseline, 'short_window_assessment', None)
+        if not callable(assess):
+            return None
+
+        def lookup(peer_ex, normal_ex):
+            # short_window_assessment(base, buy=normal_ex, sell=peer_ex) 返回 (mid_peer/mid_normal - 1)*10000 的 10m 中位数。
+            return assess(base, normal_ex, peer_ex, dec(0), now=now, baseline_6h_bps=dec(0))
+
+        return lookup
+
+    def _check_outlier(self, limits, instruments, books, references, excess_bps, now, *, fx_band=None,
+                       allow_optw3_rescue=True, record_diag=True):
         venues = tuple(i.market.exchange for i in instruments)
         needs_dex_fx = any(i.spec.quote != 'USDT' or i.market.exchange not in BATCH_URLS for i in instruments)
         if not needs_dex_fx:
-            return limits.outlier(venues, books, references, excess_bps, now)
+            try:
+                return limits.outlier(venues, books, references, excess_bps, now)
+            except AdmissionError as orig_err:
+                if orig_err.reason not in ('not_single_venue_outlier', 'too_few_venues'):
+                    raise
+                mode_a = optw3_mode('ws_peer_refresh')
+                mode_b = optw3_mode('peer_consensus')
+                mode_c = optw3_mode('missing_leg_ref')
+                # 三项异常开关全关时直接按原异常路径返回，零额外查询与诊断漂移。
+                if mode_a == 'off' and mode_b == 'off' and mode_c == 'off':
+                    raise orig_err
+                if not self._optw3_cex_crypto_eligible(instruments):
+                    if record_diag:
+                        self._record_optw3_diag(f'outlier:{orig_err.reason}_non_crypto')
+                    raise
+                try:
+                    if not isinstance(references, dict) or not 0 <= dec(now) - dec(references['at']) <= limits.reference_age_seconds:
+                        if record_diag:
+                            self._record_optw3_diag('outlier:reference_stale')
+                        raise orig_err
+                    mids = {}
+                    for ex, val in (references.get('mids') or {}).items():
+                        try:
+                            dval = dec(val)
+                            if ex in BATCH_URLS and dval > 0:
+                                mids[ex] = dval
+                        except (TypeError, ValueError, ArithmeticError):
+                            continue
+                except AdmissionError:
+                    raise
+                except Exception:
+                    raise orig_err from None
+
+                sub = classify_outlier_failure(venues, books, mids, excess_bps, limits, reason=orig_err.reason)
+                if orig_err.subreason is None:
+                    orig_err.subreason = sub
+                if record_diag:
+                    self._record_optw3_diag(f'outlier:{sub}')
+
+                base = instruments[0].base
+                confirmed = self._optw3_confirmed_map()
+                b_mids = mids
+
+                # A 级：旁观所 WS 实时盘口纠偏（纯数据时效修复，零放宽 10bps 门槛，允许与 F 级共存）。
+                if orig_err.reason == 'not_single_venue_outlier' and mode_a in ('shadow', 'live'):
+                    peer_ws_mids = self._optw3_ws_peer_mids(base, venues, mids, limits, now, confirmed)
+                    if peer_ws_mids:
+                        updated_mids, refreshed = try_ws_peer_refresh_snapshot(
+                            venues, mids, peer_ws_mids, limits.normal_deviation_bps,
+                        )
+                        if refreshed:
+                            refreshed_snap = dict(references, mids={ex: str(v) for ex, v in updated_mids.items()})
+                            try:
+                                a_ev = limits.outlier(venues, books, refreshed_snap, excess_bps, now)
+                            except AdmissionError:
+                                a_ev = None
+                            if a_ev is not None:
+                                if record_diag:
+                                    self._record_optw3_diag('outlier:peer_stale_only')
+                                    self._record_optw3_diag(f'{mode_a}_rescued:ws_peer_refresh')
+                                if mode_a == 'live':
+                                    a_ev['optw3_rule'] = 'ws_peer_refresh'
+                                    a_ev['optw3_refreshed_peers'] = list(refreshed)
+                                    return a_ev
+                            elif mode_a == 'live':
+                                # A 级 live 已拿到更鲜的实时旁观价却被严格门禁拒绝，后续 B 级绝不可退回已被否定的旧快照。
+                                b_mids = updated_mids
+
+                # B 级：5 所旁观多数共识容错（与 F 级严格互斥）。
+                if orig_err.reason == 'not_single_venue_outlier' and mode_b in ('shadow', 'live'):
+                    f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
+                    f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
+                    if f0 is not None and f1 is not None:
+                        b_ev, b_sub = evaluate_peer_consensus_5v(
+                            venues, books, b_mids, excess_bps, limits,
+                            ref_at=references['at'],
+                            peer_history_fn=self._optw3_peer_history_fn(base, now),
+                            leg_ref_factors=(f0, f1),
+                        )
+                        if record_diag:
+                            self._record_optw3_diag(f'peer_consensus:{b_sub}')
+                        if b_ev is not None:
+                            if not allow_optw3_rescue:
+                                if record_diag:
+                                    self._record_optw3_diag('optw3_stacking_blocked:peer_consensus_5v')
+                            elif mode_b == 'shadow':
+                                if record_diag:
+                                    self._record_optw3_diag('shadow_rescued:peer_consensus_5v')
+                            else:
+                                if record_diag:
+                                    self._record_optw3_diag('live_rescued:peer_consensus_5v')
+                                return b_ev
+
+                # C 级：3 所主所共识下的单缺失交易腿恢复（与 F 级严格互斥）。
+                if orig_err.reason == 'too_few_venues' and mode_c in ('shadow', 'live'):
+                    proof = self._optw3_missing_leg_proof(base, instruments, mids, now, confirmed)
+                    if record_diag:
+                        if proof is None:
+                            self._record_optw3_diag('missing_leg:unproven')
+                        elif proof.get('missing_exchange') == 'aster':
+                            self._record_optw3_diag('missing_leg:aster_silent')
+                        else:
+                            self._record_optw3_diag('missing_leg:other_silent')
+                    c_ev, c_sub = evaluate_missing_leg_3v(
+                        venues, books, mids, excess_bps, limits,
+                        ref_at=references['at'], missing_leg_proof=proof,
+                    )
+                    if record_diag:
+                        self._record_optw3_diag(f'missing_leg:{c_sub}')
+                    if c_ev is not None:
+                        if not allow_optw3_rescue:
+                            if record_diag:
+                                self._record_optw3_diag('optw3_stacking_blocked:missing_leg_3v')
+                        elif mode_c == 'shadow':
+                            if record_diag:
+                                self._record_optw3_diag('shadow_rescued:missing_leg_3v')
+                        else:
+                            if record_diag:
+                                self._record_optw3_diag('live_rescued:missing_leg_3v')
+                            return c_ev
+
+                raise orig_err
         band = fx_band
         if band is None:
             try:
@@ -2712,9 +3137,18 @@ class Engine:
                 if fill.get('limit_guard_shadow_reject'):
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'taker_limit_guard_shadow_reject')
                 fill.update(sizing=sizing,open_interests=interests)
+                f_taker_dec = self._check_funding(limits, funding, values=values, now=now,
+                                                  instruments=instruments, record_diag=False)
+                used_favorable = bool(f_taker_dec and f_taker_dec.used_favorable)
+                if used_favorable:
+                    if not check_favorable_reverse_liquidity(books, sizing['quantity']):
+                        self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
+                        raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
+                    fill['optw3_funding_grant'] = f_taker_dec.grant
                 evidence = self._check_outlier(limits, instruments, books,
                                                self.reference_snapshot(instruments),
-                                               fill['excess_bps'], self.clock(), fx_band=fx_band)
+                                               fill['excess_bps'], self.clock(), fx_band=fx_band,
+                                               allow_optw3_rescue=not used_favorable)
                 checkpoint='final'
                 limits.books(books,self.clock())
                 if first_book_timing is not None:
@@ -4822,10 +5256,11 @@ class Engine:
                 mark_reject('funding_unavailable')
             raise AdmissionError('funding_unavailable') from None
         try:
-            limits.funding(funding)
+            self._check_funding(limits, funding, values=values, now=self.clock(),
+                                instruments=instruments, record_diag=True)
         except AdmissionError as error:
             if mark_reject and error.reason == 'funding_diff':
-                mark_reject(error.reason, funding)
+                mark_reject(error.reason, funding, subreason=error.subreason)
             raise
         watch_on = bool(values and values.get('watch_window_seconds', 0) > 0)
         oi_rows = ()
@@ -4920,6 +5355,10 @@ class Engine:
                 stages['fee_coverage'] = self.accounts.fee_coverage_for(ws_markets.values())
         except Exception:
             pass
+        optw3_diag = getattr(self, '_ws_optw3_diag', None)
+        optw3_cfg = optw3_modes()
+        if optw3_diag or any(m != 'off' for m in optw3_cfg.values()):
+            stages['optw3'] = dict(modes=optw3_cfg, diag=dict(optw3_diag or {}))
         return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
                     first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
                     review_by_reason={k: summary(v) for k, v in self._ws_review_by_reason.copy().items()})
@@ -5004,11 +5443,18 @@ class Engine:
                         cur_ctx = decimal_context_key()
             if _p4b_enabled() and (floor_ver := getattr(candidate, 'floor_ver', 0)) != 0:
                 revision += (floor_ver,)
+            optw3_fp = optw3_policy_fingerprint()
+            if any(m != 'off' for _, m in optw3_fp):
+                revision += (optw3_fp,)
+            optw3_ff_now = optw3_funding_fingerprint()
             with self._ws_retry_lock:
                 duplicate = self._ws_recent.get(key) == revision
                 rec = indep_reject.get(key) if probe_reject else None
+                rec_ff = (rec.limits[2] if (rec is not None and len(rec.limits) > 2)
+                          else ('favorable_funding', 'off'))
                 if rec is not None and not (
                         key in self._ws_preflight_retry and key not in self._ws_retry_ready
+                        and rec_ff == optw3_ff_now
                         and _reject_matches(rec, self.prewarmer, self.ws_books, candidate.token.epochs,
                                             pre_versions_now, cfg_ver, self._stop_epoch, cur_tok, cur_ctx, now)):
                     indep_reject.pop(key)
@@ -5261,9 +5707,13 @@ class Engine:
             _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_quoted')
             routed_legs = [n for n, inst in enumerate(instruments) if is_oi_routed(inst.market)]
             limits = self.opening_limits.restricted(values)
+            f_maker_dec = self._check_funding(limits, funding, values=values, now=now_maker,
+                                              instruments=instruments, record_diag=False)
+            used_favorable = bool(f_maker_dec and f_maker_dec.used_favorable)
             reference = self.reference_snapshot(instruments)
             outlier_now = self.clock()
             last_outlier_error = None
+            last_depth_error = None
             pref_mode, tolerance = maker.leg_pref_config()
             qualified = []
             funnel = getattr(self, '_ws_funnel', None)
@@ -5271,13 +5721,22 @@ class Engine:
                 missing = [n for n in routed_legs if n not in cand['sizing']['oi_legs_used']]
                 if missing:
                     raise oi_missing_error(instruments, missing, 'sizing', 'not_used_by_sizing')
+                if used_favorable and not check_favorable_reverse_liquidity(books, cand['quantity']):
+                    self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
+                    last_depth_error = AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
+                    continue
                 try:
                     evidence = self._check_outlier(limits, instruments, books, reference,
-                                                   cand['excess_bps'], outlier_now, fx_band=fx_band)
+                                                   cand['excess_bps'], outlier_now, fx_band=fx_band,
+                                                   allow_optw3_rescue=not used_favorable)
                     # 对冲缓冲不能降低单所异常贡献要求。
                     if 'raw_excess_bps' in cand and dec(cand['raw_excess_bps']) > dec(cand['excess_bps']):
-                        self._check_outlier(limits, instruments, books, reference,
-                                            cand['raw_excess_bps'], outlier_now, fx_band=fx_band)
+                        raw_ev = self._check_outlier(limits, instruments, books, reference,
+                                                     cand['raw_excess_bps'], outlier_now, fx_band=fx_band,
+                                                     allow_optw3_rescue=not used_favorable, record_diag=False)
+                        if evidence_uses_optw3_rescue(raw_ev) and not evidence_uses_optw3_rescue(evidence):
+                            evidence = dict(evidence, optw3_rule=raw_ev['optw3_rule'],
+                                            optw3_subreason=raw_ev.get('optw3_subreason'))
                 except Exception as error:
                     if isinstance(error, AdmissionError) and error.reason == 'not_single_venue_outlier':
                         last_outlier_error = error
@@ -5285,19 +5744,24 @@ class Engine:
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
                     raise
                 qualified.append((cand, evidence))
-                if pref_mode == 'off':
+                if pref_mode == 'off' and not evidence_uses_optw3_rescue(evidence):
                     break
             if not qualified:
-                _inc_bounded(funnel, 'maker_outlier_rejected')
-                raise last_outlier_error
-            quote, evidence = qualified[0]
+                if last_outlier_error is not None:
+                    _inc_bounded(funnel, 'maker_outlier_rejected')
+                    raise last_outlier_error
+                raise last_depth_error
+            # 原策略原生通过的候选腿永远优先于经 OptW.3 恢复的候选腿。
+            native_qualified = [pair for pair in qualified if not evidence_uses_optw3_rescue(pair[1])]
+            active_pool = native_qualified if native_qualified else qualified
+            quote, evidence = active_pool[0]
             if quote is not candidates[0]:
                 _inc_bounded(funnel, 'maker_outlier_alt_leg_rescued')
-            if len(qualified) == 2:
-                primary, alt = qualified
+            if len(active_pool) == 2:
+                primary, alt = active_pool
                 net_gap = dec(quote['target_net_bps']) - dec(alt[0]['target_net_bps'])
                 if net_gap <= tolerance:
-                    preferred = max(qualified, key=lambda pair: _maker_leg_preference_key(
+                    preferred = max(active_pool, key=lambda pair: _maker_leg_preference_key(
                         *pair, instruments, books, turnovers))
                     if preferred is alt:
                         _inc_bounded(funnel, f'leg_pref_{pref_mode}_flipped')
@@ -5311,6 +5775,8 @@ class Engine:
                 if quote.get(flag):
                     _inc_bounded(funnel, metric)
             quote.update(taker_fees=fees)
+            if used_favorable and f_maker_dec.grant is not None:
+                quote['optw3_funding_grant'] = deepcopy(f_maker_dec.grant)
             if fx_band is not None and instruments[0].spec.quote != instruments[1].spec.quote:
                 quote['fx_band'] = deepcopy(fx_band)
             return books, quote, evidence, True
@@ -5352,7 +5818,7 @@ class Engine:
                     pass
             return result
 
-        def mark_reject(reason, funding=None, at=None, *, oi_rows=None):
+        def mark_reject(reason, funding=None, at=None, *, oi_rows=None, subreason=None):
             nonlocal cacheable_indep_reject
             try:
                 at = self.clock() if at is None else at
@@ -5360,7 +5826,15 @@ class Engine:
                 if reason == 'funding_unavailable' and not _funding_unavailable_permanent(pre_warmer, instruments, at):
                     return
                 if reason == 'funding_diff':
-                    if not _funding_diff_real_breach(funding, opening_limits):
+                    f_env = optw3_mode('favorable_funding')
+                    # live 模式下 24h 滚动峰值/结算窗临近拒绝可能随时滚出窗口，禁止长缓存。
+                    if f_env == 'live' and subreason in ('favorable_meta_fail', 'favorable_6_to_8_near_settlement'):
+                        return
+                    stress_s = values.get('funding_stress_seconds') if isinstance(values, dict) else None
+                    # 开关为 off 时直接走原判定，绝不触发额外 eligibility 查询。
+                    f_mode = 'off' if f_env == 'off' else (None if self._optw3_cex_crypto_eligible(instruments) else 'off')
+                    if not _funding_diff_real_breach(funding, opening_limits, now=at, stress_seconds=stress_s,
+                                                     mode=f_mode):
                         return
                     until = _funding_evidence_until(pre_warmer, instruments, funding)
                     if until is None or not dec(at) < until:
@@ -5513,7 +5987,10 @@ class Engine:
                     pre_versions = pre_warmer.preflight_versions(key)
                     pre_tok = _mutation_sample(self.store)
                     pre_cfg_ver = config['version']
-                    pre_limits = opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h
+                    optw3_ff = optw3_funding_fingerprint()
+                    pre_limits = ((opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h)
+                                  if optw3_ff[1] == 'off'
+                                  else (opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h, optw3_ff))
                     if pre_tok is not None:
                         hit_now = self.clock()
                         pre_ctx = decimal_context_key()
@@ -5691,10 +6168,11 @@ class Engine:
                         mark_reject('funding_unavailable')
                     raise AdmissionError('funding_unavailable') from None
                 try:
-                    opening_limits.funding(funding)
+                    self._check_funding(opening_limits, funding, values=values, now=self.clock(),
+                                        instruments=instruments, record_diag=(candidate is not None))
                 except AdmissionError as error:
                     if p3_indep_ok and not claimed and error.reason == 'funding_diff':
-                        mark_reject(error.reason, funding)
+                        mark_reject(error.reason, funding, subreason=error.subreason)
                     raise
                 turnovers=(self.check_cached_volumes(instruments,values) if item is not None or hot or nonblocking_shadow
                            else self.check_volumes(instruments,values))
@@ -5780,7 +6258,8 @@ class Engine:
                     try:
                         if ws_legs:
                             fresh_funding = self._phase3_funding(instruments, cache_only=True, fallback=funding)
-                            opening_limits.funding(fresh_funding)
+                            self._check_funding(opening_limits, fresh_funding, values=values, now=self.clock(),
+                                                instruments=instruments, record_diag=False)
                             gate_opts = {'ws_epochs': context['ws_epochs']}
                             if nonblocking_shadow and 'prefetched_cold_books' in review_options:
                                 gate_opts['nonblocking_shadow'] = True
@@ -5852,7 +6331,8 @@ class Engine:
                 review_options.pop('nonblocking_shadow', None)
                 if self.phase3_mode >= 2 or hot:
                     funding = self._phase3_funding(instruments, cache_only=True, fallback=funding)
-                    opening_limits.funding(funding)
+                    self._check_funding(opening_limits, funding, values=values, now=self.clock(),
+                                        instruments=instruments, record_diag=False)
                     review_args = instruments, self.fees_for(instruments), funding, turnovers, baseline, config
                 books, fill, evidence, maker_entry = review_entry(*review_args, **review_options)
             if maker_entry:
@@ -5868,6 +6348,8 @@ class Engine:
                 allowed = self.can_open()
             if self.clock()-now>120 or not allowed:
                 raise ValueError('open_gate_changed')
+            if isinstance(fill, dict) and fill.get('optw3_funding_grant') is not None:
+                self._record_optw3_diag('live_rescued:favorable_funding')
             pair=dict(id=uuid.uuid4().hex,trigger_id=identity,base=base,state='OPENING',opened_at=self.clock(),
                       baseline_at_open=fill['baseline_bps'],excess_at_open=fill['excess_bps'],
                       open_book_skew_ms=float(book_skew_ms(books)),close_book_skew_ms=None,outlier_at_open=evidence,
@@ -5876,6 +6358,8 @@ class Engine:
                       config_at_open=config,sizing=fill['sizing'],open_interests=fill['open_interests'],
                       remaining=['0','0'],last_books=[b.to_dict() for b in books],last_good=[b.received_at for b in books],
                       next_track=self.clock()+3,single_failure=False,repair_attempts=0,round=0, **context)
+            if isinstance(fill, dict) and fill.get('optw3_funding_grant') is not None:
+                pair['optw3_funding_grant'] = deepcopy(fill['optw3_funding_grant'])
             open_aster_bucket = self._aster_bucket(instruments, turnovers)
             if open_aster_bucket is not None:
                 self.aster_volume_buckets['attempted:' + open_aster_bucket] += 1
@@ -5894,6 +6378,9 @@ class Engine:
             if candidate is not None:
                 self.ws_counts[reason] += 1
                 self._ws_review_reason = reason
+                if (reason == 'baseline_warming' and any(i.market.exchange == 'aster' for i in instruments)
+                        and any(m != 'off' for m in optw3_modes().values())):
+                    self._record_optw3_diag('aster_baseline_not_ready')
                 if reason == 'book_stale' and ws_legs:
                     try:
                         diag_now = self.clock()
@@ -6090,7 +6577,9 @@ class Engine:
             if self.fees_for(instruments) != fees:
                 raise ValueError('fees_changed')
             limits = self.opening_limits.restricted(values)
-            limits.funding(pair['funding'])
+            self._check_funding(limits, pair['funding'], values=values, now=self.clock(),
+                                instruments=instruments,
+                                allow_favorable=(pair.get('optw3_funding_grant') is not None), record_diag=False)
             exposure = self.limits.exposure(self.account_cache.read())
             planned = dec(pair['fill']['quantity']) * sum(map(dec, pair['fill']['limits']))
             if exposure + planned > min(self.limits.total, dec(values['max_total_open_usd'])):
@@ -6131,7 +6620,9 @@ class Engine:
 
     def _open_maker_pair(self, identity, base, instruments, books, quote, funding, turnovers, evidence, config, *,
                          item=None, context=None, claim_ws=None):
-        values, reservation = config['values'], quote['reservation']
+        values, reservation = config['values'], dict(quote['reservation'])
+        if quote.get('optw3_funding_grant') is not None:
+            reservation['optw3_funding_grant'] = deepcopy(quote['optw3_funding_grant'])
         leg = reservation['maker_leg']
         fees = quote['taker_fees']
         fill = dict(quote, buy=dict(vwap=quote['limits'][0]), sell=dict(vwap=quote['limits'][1]),
@@ -6158,9 +6649,17 @@ class Engine:
                         fill['fx_band'] = deepcopy(self._trading_fx_band(instruments, now))
                 if claim_ws is not None:
                     self._claim_ws(*claim_ws)
+                expires_at = now + float(values['maker_ttl_seconds'])
+                if quote.get('optw3_funding_grant') is not None:
+                    stress_raw = values.get('funding_stress_seconds')
+                    stress_eff = max(600, stress_raw if type(stress_raw) is int else 0)
+                    f_deadline = min(float(row['next']) for row in funding) - 7200.0 - float(stress_eff)
+                    expires_at = min(expires_at, f_deadline)
+                    if expires_at <= now:
+                        raise ValueError('open_gate_changed')
                 pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
                             entry_mode='maker_taker', maker_phase='POST_SENT', maker_reservation=reservation,
-                            certified_proof_anchor=deepcopy(anchor), expires_at=now+float(values['maker_ttl_seconds']),
+                            certified_proof_anchor=deepcopy(anchor), expires_at=expires_at,
                             watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
                             open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
                             instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
@@ -6169,6 +6668,9 @@ class Engine:
                             remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
                             next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
                             **(context or {}))
+                if quote.get('optw3_funding_grant') is not None:
+                    pair['optw3_funding_grant'] = deepcopy(quote['optw3_funding_grant'])
+                    self._record_optw3_diag('live_rescued:favorable_funding')
                 maker_aster_bucket = self._aster_bucket(instruments, turnovers)
                 if maker_aster_bucket is not None:
                     self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
@@ -6230,6 +6732,9 @@ class Engine:
                                    or dec(row['next']) - dec(final_now) < open_buffer_seconds(row)
                                    for row in pair['funding']):
                                 raise ValueError('open_gate_changed')
+                            if pair.get('optw3_funding_grant') is not None and not favorable_settlement_horizon_ok(
+                                    pair['funding'], final_now, values.get('funding_stress_seconds')):
+                                raise ValueError('open_gate_changed')
                             self.opening_limits.restricted(pair['config_at_open']['values']).books(
                                 used_books, final_now, send=True
                             )
@@ -6276,6 +6781,24 @@ class Engine:
             self._reconcile_maker_done(pair)
         return pair
 
+    @staticmethod
+    def _clamp_favorable_maker_expiry(pair, values, now):
+        if pair.get('optw3_funding_grant') is None:
+            return False
+        stress_raw = values.get('funding_stress_seconds') if isinstance(values, dict) else None
+        stress_eff = max(600, stress_raw if type(stress_raw) is int else 0)
+        try:
+            f_deadline = min(float(row['next']) for row in pair['funding']) - 7200.0 - float(stress_eff)
+        except (KeyError, TypeError, ValueError):
+            raise ValueError('open_gate_changed') from None
+        tightened = False
+        if f_deadline < pair['expires_at']:
+            pair['expires_at'] = f_deadline
+            tightened = True
+        if pair['expires_at'] <= now:
+            raise ValueError('open_gate_changed')
+        return tightened
+
     def _maker_release(self, pair, order, instruments, books):
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
@@ -6288,7 +6811,12 @@ class Engine:
             self._check_instrument_cooldowns(instruments, allow_replay=False)
             state = self._require_pair_baseline(pair['base'], instruments, persist_unchanged=False)
             limits.flat(state)
-        latest = self._ws_pair_books(pair, instruments, limits, hedge_leg=None if posting else reservation['hedge_leg'])
+        has_f_grant = pair.get('optw3_funding_grant') is not None
+        crypto_rel_ok = self._optw3_cex_crypto_eligible(instruments)
+        allow_fav_release = (has_f_grant and crypto_rel_ok) if posting else True
+        latest = self._ws_pair_books(pair, instruments, limits,
+                                     hedge_leg=None if posting else reservation['hedge_leg'],
+                                     allow_favorable=allow_fav_release)
         if latest is not None:
             if posting:
                 books = latest
@@ -6299,8 +6827,12 @@ class Engine:
                 merged_books[h_leg] = latest[h_leg]
                 books = merged_books
         else:
-            pair['funding'] = self._release_funding(pair, instruments, limits)
+            pair['funding'] = self._release_funding(pair, instruments, limits,
+                                                    allow_grant=not posting, allow_favorable=allow_fav_release)
         now = self.clock()
+        expiry_tightened = False
+        if posting and has_f_grant:
+            expiry_tightened = self._clamp_favorable_maker_expiry(pair, values, now)
         fx_band = self._trading_fx_band(instruments, now)
         if posting:
             effective, _, _ = self._top_pricing(instruments, books, state, values, limits, now, fx_band=fx_band)
@@ -6338,12 +6870,18 @@ class Engine:
             extra_kwargs.update(_supported_options(maker.release_edge, max_leg_usd=leg_limit))
         if funding_ttl_val is not None:
             extra_kwargs.update(_supported_options(maker.release_edge, funding_ttl=funding_ttl_val))
+        if not posting and pair.get('optw3_funding_grant') is not None:
+            extra_kwargs.update(_supported_options(maker.release_edge, funding_grant=pair.get('optw3_funding_grant')))
+        if posting:
+            extra_kwargs.update(_supported_options(maker.release_edge, allow_favorable=allow_fav_release))
         excess = maker.release_edge(reservation, books, order, instruments, fees, rate, pair['funding'],
                                     baseline, values, limits, edge_now, **extra_kwargs)
         if posting:
             ref_snap = self.reference_snapshot(instruments)
             out_now = self.clock()
-            self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band)
+            allow_rescue = not has_f_grant
+            self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band,
+                                allow_optw3_rescue=allow_rescue)
             # 放行时刻按最新盘口重算未扣缓冲的原始价差超额，同步双检单所异常贡献，杜绝宽缓冲稀释异常占比。
             h_leg = reservation['hedge_leg']
             h_qty = dec(order['quantity']) * instruments[m].multiplier
@@ -6356,11 +6894,18 @@ class Engine:
             buy_raw, sell_raw = (deepest_raw, maker_px) if m else (maker_px, deepest_raw)
             raw_excess = (sell_raw * l_1 / (buy_raw * h_0) - 1) * 10000 - baseline
             if raw_excess > excess:
-                self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band)
+                self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band,
+                                    allow_optw3_rescue=allow_rescue, record_diag=False)
             limits.books(books, self.clock(), send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
-        self._release_funding(pair, instruments, limits, expected=pair['funding'])
+        self._release_funding(pair, instruments, limits, expected=pair['funding'],
+                              allow_grant=not posting, allow_favorable=allow_fav_release)
+        if posting and has_f_grant:
+            if self._clamp_favorable_maker_expiry(pair, values, self.clock()) or expiry_tightened:
+                store = getattr(self, 'store', None)
+                if store is not None and hasattr(store, 'pair'):
+                    store.pair(pair)
         if not posting:
             # _release_funding 之后复核对冲与紧急减仓盘口年龄仍在红线内。
             final_book_now = self.clock()
@@ -6832,8 +7377,9 @@ class Engine:
                         self._cancel_maker(pair, row, reason)
                         return
                 funding_near = is_funding_near_open(pair['funding'], now)
-                if not funding_near and any(dec(s['next']) - dec(now) < 1800 for s in pair['funding']):
-                    # 处于 600s..1800s 低费率 1h 宽限带内，必须有新鲜费率证据支撑，否则回退严格档撤单。
+                has_f_grant = pair.get('optw3_funding_grant') is not None
+                if not funding_near and (has_f_grant or any(dec(s['next']) - dec(now) < 1800 for s in pair['funding'])):
+                    # 处于 600s..1800s 低费率 1h 宽限带内或持 F 级顺风授权时，读取最新缓存资费并复核安全窗口。
                     try:
                         live_funding = self._phase3_funding(instruments, cache_only=True)
                     except Exception:
@@ -6841,8 +7387,14 @@ class Engine:
                     if live_funding is not None:
                         pair['funding'] = live_funding
                     if (is_funding_near_open(pair['funding'], now)
-                            or any(not 0 <= now - s.get('captured_at', -1e9) <= 60 for s in pair['funding'])):
+                            or (not has_f_grant and any(not 0 <= now - s.get('captured_at', -1e9) <= 60 for s in pair['funding']))):
                         funding_near = True
+                    if has_f_grant:
+                        f_stress = (pair.get('config_at_open') or {}).get('values', {}).get('funding_stress_seconds')
+                        if (not live_funding
+                                or not favorable_settlement_horizon_ok(pair['funding'], now, f_stress)
+                                or any(not 0 <= now - s.get('captured_at', -1e9) < self._funding_ttl for s in pair['funding'])):
+                            funding_near = True
                 reason = ('maker_risk_gate' if self._maker_risk_breached(pair) else
                           'maker_stopped' if self._maker_stopped(pair) else 'maker_ttl' if now >= pair['expires_at'] else
                           'funding_near' if funding_near else None)

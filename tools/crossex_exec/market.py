@@ -1034,15 +1034,23 @@ class MarketData:
         volumes=dict(zip(VOLUME_URLS,results[:6]))
         quotes=dict(zip(('binance','aster'),results[6:]))
         rows={}
+        quote_obs={}
+        quote_exchanges=set()
         for ex,data in volumes.items():
             if data is None:
                 continue
             try:
-                rows.update(parse_batch(ex,data,tuple(self.mapping.values()),received,quotes.get(ex)))
+                rows.update(parse_batch(ex,data,tuple(self.mapping.values()),received,quotes.get(ex),
+                                        observations=quote_obs))
+                if (f'__batch_invalid__:{ex}' not in quote_obs
+                        and (ex not in ('binance','aster') or isinstance(quotes.get(ex), (list, tuple)))):
+                    quote_exchanges.add(ex)
             except (ValueError,KeyError,TypeError):
                 continue
         if not 0<=self.clock()-started<=20:
             rows={}
+            quote_obs={}
+            quote_exchanges=set()
         hl_enabled, _ = self._dex_data_enabled()
         with self._mapping_lock:
             snapshot_mapping = dict(self.mapping)
@@ -1081,6 +1089,8 @@ class MarketData:
                     pass
         with self._mapping_lock:
             self._last_ticker_rows = dict(rows)
+            self._last_quote_observations = dict(quote_obs)
+            self._last_quote_exchanges = frozenset(quote_exchanges)
         self.store.set_meta('market_tickers',rows)
         Universe(self.store,self.clock).discover()
         return rows

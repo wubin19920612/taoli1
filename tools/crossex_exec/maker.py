@@ -10,7 +10,9 @@ from typing import TypedDict
 from tools.fill_sim.core import common_step, day, dec, walk
 from ._parse import (MISSING, check_funding_blacklist_row, has_fill_evidence, method_unhooked,
                      risk_decimal_context, strict_json_eq, strict_object)
-from .admission import book_dict, book_time
+from .admission import AdmissionError, OpeningLimits, book_dict, book_time
+from .optw3_policy import (check_favorable_reverse_liquidity, is_optw3_cex_usdt_crypto_instruments,
+                           valid_favorable_grant)
 from .adapters import validate_intent
 from .external_accounting import history_index
 from .external import route_symbol
@@ -510,16 +512,19 @@ def _select_hedge_price_impl(reservation, pair, hedge_book, maker_book, quantity
 
 
 def release_edge(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now, *,
-                 fx_band=None, maker_fill_price=None, max_leg_usd=None, funding_ttl=None):
+                 fx_band=None, maker_fill_price=None, max_leg_usd=None, funding_ttl=None,
+                 funding_grant=None, allow_favorable=False):
     with _maker_decimal_context():
         return _release_edge_impl(
             reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now,
             fx_band=fx_band, maker_fill_price=maker_fill_price, max_leg_usd=max_leg_usd, funding_ttl=funding_ttl,
+            funding_grant=funding_grant, allow_favorable=allow_favorable,
         )
 
 
 def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate, funding, baseline, values, limits, now, *,
-                       fx_band=None, maker_fill_price=None, max_leg_usd=None, funding_ttl=None):
+                       fx_band=None, maker_fill_price=None, max_leg_usd=None, funding_ttl=None,
+                       funding_grant=None, allow_favorable=False):
     m, h = reservation['maker_leg'], reservation['hedge_leg']
     _, pricing_bounds, notional_upper, fx_buf = _maker_fx_factors(instruments, fx_band, now, values)
     cross_quote = instruments[0].spec.quote != instruments[1].spec.quote
@@ -574,7 +579,23 @@ def _release_edge_impl(reservation, books, order, instruments, fees, maker_rate,
             check_funding_blacklist_row(row)
     except ValueError:
         raise ValueError('open_gate_changed') from None
-    limits.funding(funding)
+    crypto_f_ok = is_optw3_cex_usdt_crypto_instruments(instruments)
+    raw_res_grant = reservation.get('optw3_funding_grant')
+    has_res_grant = valid_favorable_grant(raw_res_grant)
+    eff_grant = None if posting else (funding_grant if funding_grant is not None else raw_res_grant)
+    if not crypto_f_ok or not valid_favorable_grant(eff_grant):
+        eff_grant = None
+    if isinstance(limits, OpeningLimits) and method_unhooked(limits, 'funding', OpeningLimits.funding):
+        # 挂单放行默认关闭 F 级升级；仅在显式布尔 True 授权且原预留携带合法 grant 时才允许按 live 规则复核 F。
+        f_mode = None if (crypto_f_ok and (not posting or (allow_favorable is True and has_res_grant))) else 'off'
+        f_decision = limits.funding(
+            funding, mode=f_mode, now=now, stress_seconds=values.get('funding_stress_seconds'),
+            grant=eff_grant, return_decision=True,
+        )
+        if posting and (has_res_grant or f_decision.used_favorable) and not check_favorable_reverse_liquidity(books, quantity):
+            raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
+    else:
+        limits.funding(funding)
     hedge_eval = hedge if posting else order_price_common
     _, _, excess, required = _reserved_edge(
         m, price, hedge_eval, fees, maker_rate, funding, baseline, values, now,
