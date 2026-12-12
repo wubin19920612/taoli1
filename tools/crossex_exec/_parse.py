@@ -20,6 +20,7 @@ class _MissingSentinel:
 
 
 MISSING = _MissingSentinel()
+NONTERMINAL = frozenset(('SENT', 'ACK', 'UNKNOWN'))
 
 
 def _readonly(*args, **kwargs):

@@ -38,11 +38,14 @@ from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details, _ORIG_SNAPSHOT_CACHE_READ,
                          _ORIG_SNAPSHOT_CACHE_READ_READONLY, _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
 from .stops import StopLocks
-from .storage import (BaselineReader, Store, _ORIG_STORE_CACHED_META, _ORIG_STORE_INST_COOLDOWNS,
-                      _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_READONLY,
-                      _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_MUTATION_TOKEN,
-                      _ORIG_STORE_ORDERS_VERSION, _ORIG_STORE_PAIRS)
-from .public_store import PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES, state_row
+from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_CACHED_META,
+                      _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_PAIRS,
+                      _ORIG_STORE_META, _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY,
+                      _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
+                      _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
+                      _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
+from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
+                           _ORIG_STORE_BASELINE_STATE, state_row)
 from .baseline_worker import BaselineWorkerClient
 from .baseline_cache import arithmetic_context
 from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
@@ -191,10 +194,6 @@ _ORIG_RISK_SETTINGS = limits_module.risk_settings
 _ORIG_DEBT_ATTRIBUTION = limits_module.debt_attribution
 _ORIG_FX_QUOTE_BAND = external_fx_module.quote_band
 _ORIG_FX_CHECKED_QUOTE = external_fx_module.checked_quote
-_ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
-_ORIG_STORE_READ_META_REVISION = getattr(Store, '_read_meta_revision', None)
-_ORIG_STORE_ITER_PAIRS = Store.iter_pairs
-_ORIG_STORE__PAGES = Store._pages
 _ORIG_PREWARMER_FUNDING = Prewarmer.funding
 _ORIG_PREWARMER_INTERESTS = Prewarmer.interests
 _ORIG_PREWARMER_PREFLIGHT_VERSIONS = Prewarmer.preflight_versions
@@ -368,11 +367,9 @@ def _reject_matches(rec, warmer, ws, epochs, versions, config, stop, token, ctx,
 
 
 _ORIG_KEY_TOKEN = Store.indep_reject_key_token
-_ORIG_STORE_BASELINE_STATE = PublicStore.baseline_state
-_ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
 _ORIG_BASELINE_WINDOW_TRUNCATED = Baseline._is_window_truncated
 _ORIG_TIME = time.time
-_ORIG_CACHED_META = Store.cached_meta
+_ORIG_CACHED_META = _ORIG_STORE_CACHED_META
 _NATIVE_BASELINE = Baseline
 _BASELINE_WRITERS = {name: getattr(Baseline, name) for name in (
     'record', 'record_v2', '_record', '_clear_quotes', '_record_round', '_record_states',

@@ -1539,11 +1539,10 @@ class Baseline:
             self._count_diag('reuse_miss')
             return None
 
-        from .public_store import state_row
-        from .storage import (Store, _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_BASELINE_SAMPLES, _ORIG_STORE_META,
-                              _ORIG_STORE_CACHED_META, _remember_window_proof)
-        from .engine import (_ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_BASELINE_STATE,
-                             _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
+        from .public_store import _ORIG_STORE_BASELINE_STATE, state_row
+        from .storage import (Store, _ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_META_WITH_REVISION,
+                              _ORIG_STORE_BASELINE_SAMPLES, _ORIG_STORE_META, _ORIG_STORE_CACHED_META,
+                              _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT, _remember_window_proof)
         store = self.store
         if not (isinstance(store, Store)
                 and method_unhooked(store, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)

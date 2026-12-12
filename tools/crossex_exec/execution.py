@@ -6,15 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from tools.fill_sim.core import dec
+from ._parse import NONTERMINAL
 from .adapters import _extract_venue_rejection, validate_intent
 from .transport import APIError, Transport, try_reserve_batch
 from .stops import StopLocks
 from .storage import matches_order
 from .external import ExternalRegistry
 from .rejection import zero_rejection, legacy_rejection, legacy_rejection_terminal_time
-
-
-NONTERMINAL = frozenset(('SENT', 'ACK', 'UNKNOWN'))
 
 
 def _safe_order_reason(error, default='unknown'):

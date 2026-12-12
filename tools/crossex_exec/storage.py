@@ -15,7 +15,7 @@ from types import MappingProxyType
 from weakref import WeakSet, WeakValueDictionary
 from contextlib import contextmanager
 from .security import REDACTOR
-from ._parse import freeze_json_strict, method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
+from ._parse import NONTERMINAL, freeze_json_strict, method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
 from .baseline import (
     BASELINE_SAMPLE_RETENTION_SECONDS,
     INSTRUMENT_COOLDOWN_MISSING,
@@ -1794,7 +1794,6 @@ class Store(PublicStore):
                 and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
                 and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
-            from .execution import NONTERMINAL
             if frozenset(states) == NONTERMINAL:
                 with self.lock:
                     if not self.db.in_transaction:
@@ -2531,6 +2530,9 @@ _ORIG_STORE_BASELINE_SAMPLES = Store.baseline_samples
 _ORIG_STORE_ORDER = Store.order
 _ORIG_STORE_ORDERS_VERSION = Store.orders_version
 _ORIG_STORE_INST_COOLDOWNS = Store.instrument_cooldowns
+_ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
+_ORIG_STORE_READ_META_REVISION = getattr(Store, '_read_meta_revision', None)
+_ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
 
 
 class BaselineReader:

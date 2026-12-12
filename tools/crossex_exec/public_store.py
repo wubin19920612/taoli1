@@ -324,3 +324,4 @@ class PublicStore:
 
 _ORIGINAL_BASELINE_STATE_ROW = PublicStore._baseline_state_row
 _ORIGINAL_SAVE_BASELINE_STATES = PublicStore.save_baseline_states
+_ORIG_STORE_BASELINE_STATE = PublicStore.baseline_state

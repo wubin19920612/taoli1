@@ -18,7 +18,7 @@ from time import perf_counter
 import uuid
 from .security import Credentials, REDACTOR, load_env
 from ._parse import method_unhooked
-from .storage import Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META
+from .storage import Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META, _ORIG_STORE_META_READONLY
 from .stops import StopLocks
 from .transport import Transport
 from .adapters import CrossEx, Bitget
@@ -50,7 +50,6 @@ from .ws_residency import MAX_SLOTS, ResidencyPlanner, _leg_passes_volume, colle
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
 _UNSET = object()
-_ORIG_STORE_META_READONLY = Store.meta_readonly
 _ORIG_STORE_BASELINE_STATES = Store.baseline_states
 _ORIG_ELIGIBILITY = Universe.eligibility_details
 _ORIG_PLAN = ResidencyPlanner.plan
