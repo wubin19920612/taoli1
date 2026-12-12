@@ -578,24 +578,16 @@ class _ColdPrefetchBudget:
             self.condition.notify_all()
 
 
-class _ColdFeeReads:
+class _ColdFeeReads(Accounts):
     """Stage one leg's native fee refresh, including a possible revocation."""
     def __init__(self, accounts, remaining):
-        self.accounts = accounts
-        self.fee_snapshots = {}
-        self.maker_fee_snapshots = {}
-        self._fee_refresh_times = {}
-
         def bounded(http):
             def request(*args, **kwargs):
                 return http.request(*args, **kwargs, deadline=time.monotonic() + remaining())
             return SimpleNamespace(request=request)
 
-        self.cross = CrossEx(bounded(accounts.cross.http))
-        self.bitget = Bitget(bounded(accounts.bitget.http))
-
-    def __getattr__(self, name):
-        return getattr(self.accounts, name)
+        super().__init__(CrossEx(bounded(accounts.cross.http)), Bitget(bounded(accounts.bitget.http)),
+                         clock=accounts.clock)
 
 
 class _ColdMarketReads:
@@ -889,9 +881,10 @@ class Engine:
             rates.append(version.rate)
         return rates
 
-    def maker_fees_for(self, instruments, now=None):
+    def maker_fees_for(self, instruments, now=None, *, snapshots=None):
         now = self.clock() if now is None else now
-        snapshots = getattr(self.accounts, 'maker_fee_snapshots', {})
+        if snapshots is None:
+            snapshots = getattr(self.accounts, 'maker_fee_snapshots', {})
         if not isinstance(snapshots, dict):
             return {}
         return {i.market.key: snap.rate for i in instruments if (snap := snapshots.get(i.market.key))
@@ -1835,15 +1828,19 @@ class Engine:
         accounts, key = self.accounts, leg[0].market.key
         if type(accounts) is Accounts:
             staged = _ColdFeeReads(accounts, remaining)
-            Accounts.fees(staged, leg, refresh_leverage=False)
+            staged.fees(leg, refresh_leverage=False)
+            callbacks = ()
             with accounts._fee_lock, self._review_cache_lock:
                 remaining()
                 at = staged._fee_refresh_times[key]
                 if accounts._fee_refresh_times.get(key, -math.inf) <= at:
                     accounts._fee_refresh_times[key] = at
-                    for name in ('fee_snapshots', 'maker_fee_snapshots'):
-                        updated = Accounts._updated_fee(getattr(accounts, name), key, getattr(staged, name).get(key), at)
-                        setattr(accounts, name, updated)
+                    taker = dict(accounts.fee_snapshots)
+                    maker = dict(accounts.maker_fee_snapshots)
+                    accounts._update_fee_snapshot(taker, key, staged.fee_snapshots.get(key), at)
+                    accounts._update_fee_snapshot(maker, key, staged.maker_fee_snapshots.get(key), at)
+                    callbacks = accounts._publish_fee_snapshots_locked(taker, maker)
+            accounts._notify_fee_change(callbacks)
         else:
             staged = copy(accounts)
             names = [n for n in ('fee_snapshots', 'maker_fee_snapshots', '_fee_refresh_times') if hasattr(accounts, n)]
@@ -3138,6 +3135,7 @@ class Engine:
         keys={i.market.key for i in instruments}
         if now>=self.next_fees or keys!=self.fee_keys:
             incremental = None if now >= self.next_fees else 2700
+            bundle = getattr(self.accounts, 'fee_snapshot_bundle', None)
             try:
                 if warm_keys:
                     cold = [i for i in instruments if i.market.key not in warm_keys]
@@ -3148,20 +3146,29 @@ class Engine:
                     rates=_refresh_account_fees(self.accounts,instruments,max_age_seconds=incremental)
                 else:
                     rates={}
-                    self.accounts.fee_snapshots={}
+                    if callable(bundle):
+                        self.accounts.fees((), prune=True, refresh_leverage=False)
+                    else:
+                        self.accounts.fee_snapshots={}
             except Exception:
                 rates={}
             with self._lifecycle_lock:
+                published_at = self.clock()
+                if callable(bundle):
+                    versions, maker_versions, _ = bundle()
+                    maker_rates = self.maker_fees_for(instruments, published_at, snapshots=maker_versions)
+                else:
+                    versions = self.accounts.fee_snapshots
+                    maker_rates = self.maker_fees_for(instruments, published_at)
                 if not self._closed:
-                    versions=self.accounts.fee_snapshots
-                    published_at=self.clock()
                     self.store.set_meta('actual_fees',dict(at=published_at,rates={k:v.rate for k,v in versions.items()},
-                        maker_rates=self.maker_fees_for(instruments, published_at),
+                        maker_rates=maker_rates,
                         times={k:v.captured_at for k,v in versions.items()}))
                     if keys-set(rates):
                         self.store.event('FEES_UNAVAILABLE',{'markets':sorted(keys-set(rates))})
-            oldest = min((v.captured_at for k, v in self.accounts.fee_snapshots.items() if k in keys), default=now)
-            self.next_fees = now + 30 if keys - set(rates) else min(now + 3600, max(now + 30, oldest + 3300))
+            oldest = min((v.captured_at for k, v in versions.items() if k in keys), default=now)
+            retry = keys - set(rates) or (not warm_keys and keys - maker_rates.keys())
+            self.next_fees = now + 30 if retry else min(now + 3600, max(now + 30, oldest + 3300))
             self.fee_keys=keys
 
     def _native_baseline_writer(self):
@@ -4780,6 +4787,12 @@ class Engine:
             lifecycle['resting_dwell_ms'] = summary(dwell_samples)
         if lifecycle:
             stages['maker_lifecycle'] = lifecycle
+        try:
+            ws_markets = getattr(self, 'ws_markets', {})
+            if ws_markets and hasattr(self.accounts, 'fee_coverage_for'):
+                stages['fee_coverage'] = self.accounts.fee_coverage_for(ws_markets.values())
+        except Exception:
+            pass
         return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
                     first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
                     review_by_reason={k: summary(v) for k, v in self._ws_review_by_reason.copy().items()})

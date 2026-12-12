@@ -433,6 +433,10 @@ class Accounts:
         self.maker_fee_snapshots = {}
         self._fee_refresh_times = {}
         self._fee_lock = threading.Lock()
+        self.fee_version = 0
+        self._fee_change_callbacks = []
+        self._fee_refresh_stats = dict(last_at=0.0, requested=0, taker_ok=0, maker_ok=0,
+                                       taker_missing=0, maker_missing=0, targeted_bitget_fallbacks=0)
         self.leverages={}
         self._leverage_lock = threading.Lock()
         self.bitget_symbol_configs = {}
@@ -557,22 +561,64 @@ class Accounts:
         with self._fee_lock:
             return {k: v.captured_at for k, v in self.maker_fee_snapshots.items()}
 
+    def register_fee_change_callback(self, cb):
+        """Register a no-argument callback invoked after fee publication."""
+        with self._fee_lock:
+            self._fee_change_callbacks.append(cb)
+
+    def _publish_fee_snapshots_locked(self, taker, maker, *, pruned_refresh_times=False):
+        if not pruned_refresh_times and taker == self.fee_snapshots and maker == self.maker_fee_snapshots:
+            return ()
+        self.fee_snapshots, self.maker_fee_snapshots = taker, maker
+        self.fee_version += 1
+        return tuple(self._fee_change_callbacks)
+
+    @staticmethod
+    def _notify_fee_change(callbacks):
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def fee_snapshot_bundle(self):
+        with self._fee_lock:
+            return dict(self.fee_snapshots), dict(self.maker_fee_snapshots), self.fee_version
+
+    def fee_coverage_for(self, instruments, now=None, *, ttl=3600):
+        keys = {i.market.key for i in instruments}
+        with self._fee_lock:
+            now = self.clock() if now is None else now
+            taker, maker = (
+                sum(0 <= now - snap.captured_at <= ttl
+                    for key in keys if (snap := snapshots.get(key)) is not None)
+                for snapshots in (self.fee_snapshots, self.maker_fee_snapshots)
+            )
+            return dict(total=len(keys), taker_covered=taker, maker_covered=maker,
+                        taker_missing=len(keys) - taker, maker_missing=len(keys) - maker,
+                        fee_version=self.fee_version)
+
     def fees(self, instruments, *, prune=False, max_age_seconds=None, bulk_bitget=False, refresh_leverage=True):
         # A failed refresh must revoke stale rates, even if the caller catches it.
         instruments = tuple(instruments)
         allowed = {i.market.key for i in instruments}
         if prune:
             with self._fee_lock:
-                self.fee_snapshots = {k: v for k, v in self.fee_snapshots.items() if k in allowed}
-                self.maker_fee_snapshots = {k: v for k, v in self.maker_fee_snapshots.items() if k in allowed}
-                self._fee_refresh_times = {k: t for k, t in self._fee_refresh_times.items() if k in allowed}
+                refresh_times = self._fee_refresh_times
+                self._fee_refresh_times = {k: t for k, t in refresh_times.items() if k in allowed}
+                callbacks = self._publish_fee_snapshots_locked(
+                    {k: v for k, v in self.fee_snapshots.items() if k in allowed},
+                    {k: v for k, v in self.maker_fee_snapshots.items() if k in allowed},
+                    pruned_refresh_times=len(self._fee_refresh_times) != len(refresh_times),
+                )
+            self._notify_fee_change(callbacks)
         if not instruments:
             return {}
-        cross_at=self.clock()
+        cross_at = self.clock()
         try:
-            cross=self.cross.fees() if any(i.market.exchange != 'bitget' for i in instruments) else []
+            cross = self.cross.fees() if any(i.market.exchange != 'bitget' for i in instruments) else []
         except Exception:
-            cross=[]
+            cross = []
         batch = {}
         if bulk_bitget and any(i.market.exchange == 'bitget' for i in instruments):
             batch_at = self.clock()
@@ -584,58 +630,86 @@ class Accounts:
                     batch[symbol] = None if symbol in batch else row
             except Exception:
                 batch.clear()
-        mapped={}
+
+        has_fee_rates = hasattr(self.bitget, 'fee_rates')
+        native_fee_rates = (has_fee_rates and getattr(type(self.bitget), 'fee', None) is Bitget.fee
+                            and 'fee' not in getattr(self.bitget, '__dict__', {}))
+        targeted_budget = 8 if batch and native_fee_rates else 0
+        targeted_fallbacks = 0
+        cached_taker, cached_maker = {}, {}
+        if max_age_seconds is not None and not bulk_bitget and any(
+                i.market.exchange == 'bitget' for i in instruments):
+            # Publishers replace both dictionaries and leave existing readers' views intact.
+            with self._fee_lock:
+                cached_taker, cached_maker = self.fee_snapshots, self.maker_fee_snapshots
+
+        mapped = {}
+        updates = []
         for i in instruments:
             key = i.market.key
             if i.market.exchange == 'bitget' and max_age_seconds is not None and not bulk_bitget:
                 now_ts = self.clock()
-                with self._fee_lock:
-                    snap = self.fee_snapshots.get(key)
-                    msnap = self.maker_fee_snapshots.get(key)
-                    if (snap is not None and 0 <= now_ts - snap.captured_at < max_age_seconds
-                            and (msnap is not None or not hasattr(self.bitget, 'fee_rates'))):
-                        mapped[key] = snap.rate
-                        continue
+                snap = cached_taker.get(key)
+                if (snap is not None and 0 <= now_ts - snap.captured_at < max_age_seconds
+                        and (key in cached_maker or not has_fee_rates)):
+                    mapped[key] = snap.rate
+                    continue
             captured_at = (batch_at if bulk_bitget else self.clock()) if i.market.exchange == 'bitget' else cross_at
             rate = maker = None
             try:
-                if i.market.exchange=='bitget':
+                if i.market.exchange == 'bitget':
                     if bulk_bitget:
-                        row = batch[i.symbol]
-                        rate, maker = row['takerFeeRate'], row.get('makerFeeRate')
-                    elif (getattr(type(self.bitget), 'fee', None) is Bitget.fee
-                            and 'fee' not in getattr(self.bitget, '__dict__', {})
-                            and hasattr(self.bitget, 'fee_rates')):
+                        row = batch.get(i.symbol)
+                        if targeted_fallbacks < targeted_budget and (
+                                row is None or row.get('takerFeeRate') in (None, '')
+                                or row.get('makerFeeRate') in (None, '')):
+                            targeted_fallbacks += 1
+                            rate, maker = self.bitget.fee_rates(i.symbol)
+                        elif row is not None:
+                            rate, maker = row['takerFeeRate'], row.get('makerFeeRate')
+                    elif native_fee_rates:
                         rate, maker = self.bitget.fee_rates(i.symbol)
                     else:
                         rate = self.bitget.fee(i.symbol)
                         if hasattr(self.bitget, 'maker_fee'):
                             maker = self.bitget.maker_fee(i.symbol)
                 else:
-                    rows=[r for r in cross if r['exchange_type']==i.market.exchange.upper()]
-                    if len(rows)!=1:
+                    rows = [r for r in cross if r['exchange_type'] == i.market.exchange.upper()]
+                    if len(rows) != 1:
                         raise ValueError('fee_market_missing')
-                    specials=[r for r in rows[0].get('special_fee_list',[]) if r['symbol']==i.symbol]
-                    if len(specials)>1:
+                    specials = [r for r in rows[0].get('special_fee_list', []) if r['symbol'] == i.symbol]
+                    if len(specials) > 1:
                         raise ValueError('fee_market_ambiguous')
-                    rate=specials[0]['taker_fee_rate'] if specials else rows[0]['future_taker_fee']
+                    rate = specials[0]['taker_fee_rate'] if specials else rows[0]['future_taker_fee']
                     maker = (specials[0].get('maker_fee_rate', rows[0].get('future_maker_fee'))
                              if specials else rows[0].get('future_maker_fee'))
             except Exception:
                 pass
-            # 按合约独立发布：单候选失败仅撤销当前键，绝不清空其他合约的已验证快照。
-            with self._fee_lock:
-                key = i.market.key
-                taker = self._fee_snapshot(rate, dec(0), captured_at)
-                if taker is not None:
-                    mapped[key] = taker.rate
-                # 失效也记录采样时间，防止慢请求在新快照撤销费率后重新发布旧值。
+            taker = self._fee_snapshot(rate, dec(0), captured_at)
+            maker = self._fee_snapshot(maker, dec('-.005'), captured_at)
+            if taker is not None:
+                mapped[key] = taker.rate
+            updates.append((key, captured_at, taker, maker))
+
+        last_at = self.clock()
+        with self._fee_lock:
+            new_fees = dict(self.fee_snapshots)
+            new_maker = dict(self.maker_fee_snapshots)
+            for key, captured_at, taker, maker in updates:
+                # Record failures too, so an older request cannot restore a revoked rate.
                 if key in self._fee_refresh_times and self._fee_refresh_times[key] > captured_at:
                     continue
                 self._fee_refresh_times[key] = captured_at
-                self.fee_snapshots = self._updated_fee(self.fee_snapshots, key, taker, captured_at)
-                maker = self._fee_snapshot(maker, dec('-.005'), captured_at)
-                self.maker_fee_snapshots = self._updated_fee(self.maker_fee_snapshots, key, maker, captured_at)
+                self._update_fee_snapshot(new_fees, key, taker, captured_at)
+                self._update_fee_snapshot(new_maker, key, maker, captured_at)
+            callbacks = self._publish_fee_snapshots_locked(new_fees, new_maker)
+            taker_ok, maker_ok = len(allowed & new_fees.keys()), len(allowed & new_maker.keys())
+            self._fee_refresh_stats = dict(
+                last_at=last_at, requested=len(allowed), taker_ok=taker_ok, maker_ok=maker_ok,
+                taker_missing=len(allowed) - taker_ok, maker_missing=len(allowed) - maker_ok,
+                targeted_bitget_fallbacks=targeted_fallbacks,
+            )
+        self._notify_fee_change(callbacks)
         if refresh_leverage:
             self.refresh_cross_leverage(prune=prune)
         return mapped
@@ -662,15 +736,13 @@ class Accounts:
         return None
 
     @staticmethod
-    def _updated_fee(snapshots, key, value, captured_at):
+    def _update_fee_snapshot(snapshots, key, value, captured_at):
         if key in snapshots and snapshots[key].captured_at > captured_at:
-            return snapshots
-        current = dict(snapshots)
+            return
         if value is None:
-            current.pop(key, None)
+            snapshots.pop(key, None)
         else:
-            current[key] = value
-        return current
+            snapshots[key] = value
 
     def validate_startup(self, *, include_crossex_orders=False):
         # Empty positions never imply a mode. Failure propagates to abort startup.

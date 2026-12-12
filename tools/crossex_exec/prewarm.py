@@ -89,6 +89,8 @@ class Prewarmer:
         self.hot = {}
         self.due, self.errors = {}, {}
         self._private_gen = 0
+        self._fee_diag = dict(total=0, taker_covered=0, maker_covered=0,
+                              taker_missing=0, maker_missing=0, maker_retry_streak=0)
         self.stop_event = threading.Event()
         self.threads = []
 
@@ -609,6 +611,7 @@ class Prewarmer:
         due = {}
         warmed = set()
         seen_private_gen = -1
+        maker_retry_streak = 0
         while not self.stop_event.is_set():
             for venue, count in ((self.accounts.cross, 2), (self.accounts.bitget, 1)):
                 try:
@@ -628,6 +631,7 @@ class Prewarmer:
                     cur_bitget = next(iter(self.groups.get('bitget', {}).values()), None)
                 if cur_gen != seen_private_gen:
                     seen_private_gen = cur_gen
+                    maker_retry_streak = 0
                     due['fees'] = 0
                     if cur_bitget is not None:
                         due['bitget'] = 0
@@ -635,19 +639,44 @@ class Prewarmer:
                     continue
                 if time.monotonic() < due.get(name, 0):
                     continue
+                delay = interval
                 try:
                     if name == 'fees':
                         value = self.accounts.fees(cur_instruments, bulk_bitget=True, refresh_leverage=False)
-                        failed = not isinstance(value, dict) or len(value) < len(cur_instruments)
+                        if hasattr(self.accounts, 'fee_coverage_for'):
+                            coverage = self.accounts.fee_coverage_for(cur_instruments)
+                        else:
+                            keys = {i.market.key for i in cur_instruments}
+                            taker_covered = len(keys & value.keys()) if isinstance(value, dict) else 0
+                            maker = getattr(self.accounts, 'maker_fee_snapshots', {})
+                            now = getattr(self.accounts, 'clock', time.time)()
+                            maker_covered = sum(0 <= now - maker[k].captured_at <= 3600 for k in keys & maker.keys())
+                            coverage = dict(total=len(keys), taker_covered=taker_covered,
+                                            maker_covered=maker_covered, taker_missing=len(keys) - taker_covered,
+                                            maker_missing=len(keys) - maker_covered)
+                        taker_missing, maker_missing = coverage['taker_missing'], coverage['maker_missing']
+                        if isinstance(value, dict) and not taker_missing and maker_missing:
+                            maker_retry_streak += 1
+                        else:
+                            maker_retry_streak = 0
+                        if not isinstance(value, dict) or taker_missing or maker_missing:
+                            delay = min(300, 30 * 2 ** min(4, max(0, maker_retry_streak - 2)))
+                        with self.lock:
+                            if cur_gen == self._private_gen:
+                                self._fee_diag = {
+                                    k: coverage[k] for k in
+                                    ('total', 'taker_covered', 'maker_covered', 'taker_missing', 'maker_missing')
+                                }
+                                self._fee_diag['maker_retry_streak'] = maker_retry_streak
                     elif name == 'cross':
                         self.accounts.refresh_cross_leverage(prune=True)
-                        failed = False
                     else:
                         self.accounts.prewarm_bitget_settings(cur_bitget.symbol)
-                        failed = False
-                    due[name] = time.monotonic() + (30 if failed else interval)
                 except Exception:
-                    due[name] = time.monotonic() + 30
+                    delay = 30
+                    if name == 'fees':
+                        maker_retry_streak = 0
+                due[name] = time.monotonic() + delay
             with self.lock:
                 dirty = self._private_gen != seen_private_gen or (
                     bool(self.instruments) and due.get('fees', 0) == 0
