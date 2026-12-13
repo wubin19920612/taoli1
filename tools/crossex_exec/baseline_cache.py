@@ -58,10 +58,6 @@ def _unpack_cold_window(compressed, count):
     return vbytes, bytes(sb_out), offsets_bytes, order_bytes
 
 
-def view_enabled():
-    return os.environ.get('CROSSEX_OPTW_BASELINE_VIEW', '1') != '0'
-
-
 def _default_cache_bytes():
     raw = os.environ.get('CROSSEX_BASELINE_CACHE_MB')
     if raw is not None:
@@ -549,16 +545,6 @@ class WindowCache:
                            token=tok)
             ret_token = vbytes
         with self.lock:
-            enabled = view_enabled()
-            if not enabled and self._short_view_keys:
-                for ek in tuple(self._short_view_keys):
-                    ev = self.entries.get(ek)
-                    if ev is not None and ev.short_views != (None, None):
-                        drop = sum(v.charge for v in ev.short_views if v is not None)
-                        self.entries[ek] = replace(ev, short_views=(None, None), short_at=None,
-                                                   charge=ev.charge - drop)
-                        self.bytes -= drop
-                self._short_view_keys.clear()
             pinned = key in self._hot_keys
             if pinned and entry.compressed:
                 # 若锁外压缩期间该键刚升为热键，改存未压缩版本保证 WS 热路径零解压开销。
@@ -639,17 +625,9 @@ class WindowCache:
                     or entry.context != context or entry.reversed_stats is not None):
                 return
             extra = sum(4*len(value) for value in reversed_stats.values())
-            if entry.charge+extra > self.budget:
-                return
-            if view_enabled() and self.bytes+extra > self.budget:
+            if entry.charge+extra > self.budget or self.bytes+extra > self.budget:
                 return
             self.entries.move_to_end(key)
-            while self.bytes+extra > self.budget:
-                ev_key, old = self.entries.popitem(last=False)
-                self.bytes -= old.charge
-                if ev_key in self._hot_keys:
-                    self.hot_evictions += 1
-                self._short_view_keys.discard(ev_key)
             self.entries[key] = replace(entry, charge=entry.charge+extra, reversed_stats=dict(reversed_stats))
             self.bytes += extra
 

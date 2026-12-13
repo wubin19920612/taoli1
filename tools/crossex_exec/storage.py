@@ -2738,13 +2738,9 @@ class BaselineReader:
         bounds = {k: (int(entries[k].until // SAMPLE_SECONDS), entries[k].until) for k in keys}
         earliest = min(prev for _, prev in bounds.values())
         sql = 'SELECT pair_key, bucket, at, bps FROM baseline_samples WHERE at>? AND at<=?'
-        dense = False
-        if os.environ.get('CROSSEX_OPTW_BASELINE_KEYED', '1') != '0':
-            limit = max(256, 2 * len(bounds))
-            rows = self.db.execute(sql + ' LIMIT ?', (earliest, until, limit)).fetchall()
-            dense = len(rows) == limit
-        else:
-            rows = self.db.execute(sql, (earliest, until))
+        limit = max(256, 2 * len(bounds))
+        rows = self.db.execute(sql + ' LIMIT ?', (earliest, until, limit)).fetchall()
+        dense = len(rows) == limit
 
         grouped = {}
         if dense:

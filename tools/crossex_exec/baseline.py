@@ -23,7 +23,7 @@ from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
 from ._parse import method_unhooked, strict_nonneg_float as _finite_nonneg_float
 from .baseline_cache import (WindowCache, LazySortedValues, _cache_compress_enabled,
-                             advance_window, arithmetic_context, view_enabled)
+                             advance_window, arithmetic_context)
 
 
 BATCH_URLS = {
@@ -1092,8 +1092,7 @@ class Baseline:
         from .storage import Store, _ORIG_STORE_SAVE_BASELINE_STATES
         writer = (_ORIG_STORE_SAVE_BASELINE_STATES if isinstance(self.store, Store)
                   else _ORIGINAL_SAVE_BASELINE_STATES)
-        if (os.environ.get('CROSSEX_OPTW_BASELINE_LOCK_TRIM', '1') == '0'
-                or PublicStore.save_baseline_states is not _ORIGINAL_SAVE_BASELINE_STATES
+        if (PublicStore.save_baseline_states is not _ORIGINAL_SAVE_BASELINE_STATES
                 or not method_unhooked(self.store, 'save_baseline_states', writer)
                 or not method_unhooked(self.store, '_baseline_state_row', _ORIGINAL_BASELINE_STATE_ROW)
                 or not method_unhooked(self, '_state', _ORIGINAL_STATE)):
@@ -1217,7 +1216,7 @@ class Baseline:
 
     def slide_cached_for_floors(self, key_reverse_map, now, *, budget_seconds=None, deadline=None, should_yield=None):
         """锁外基于已验证修订号做零 SQL 内存左端滑窗与反向统计补齐，支持全流程时间预算/首键前抢占、单键异常隔离与 CAS 防覆写。"""
-        if (not key_reverse_map or not view_enabled()
+        if (not key_reverse_map
                 or os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') == '0'
                 or not hasattr(self.store, 'baseline_revisions')
                 or not hasattr(self.store, '_no_future_after')
@@ -1297,7 +1296,6 @@ class Baseline:
                    speculative_reverse=False, expected_entry=None):
         since = now-WINDOW_SECONDS
         source = reader or self.store
-        enabled = view_enabled()
         if context is None:
             context = arithmetic_context()
         if prefetched is not None:
@@ -1307,10 +1305,8 @@ class Baseline:
             with source.lock:
                 if not active():
                     return None
-                if enabled and hasattr(source, 'baseline_window'):
+                if hasattr(source, 'baseline_window'):
                     revision, incremental, added = self._read_window(source, key, since, now, entry, context)
-                elif hasattr(source, 'baseline_window'):
-                    revision, incremental, added = source.baseline_window(key, since, now, entry)
                 else:
                     revision, incremental = None, False
                     added = source.baseline_samples(key, since, now)
@@ -1320,7 +1316,7 @@ class Baseline:
         diagnostics = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
         if diagnostics and revision is not None and not in_txn and round_at is not None and now >= round_at:
             self._count_diag('inflight_skip_cache')
-        if enabled and cacheable:
+        if cacheable:
             from .storage import _proven_window_since
             proven_since = _proven_window_since(source, key, revision, now)
         else:
@@ -1460,7 +1456,7 @@ class Baseline:
             key = pair_key(base, buy, sell)
         since = now - 600
         reverse = not is_v2 and buy > sell
-        context = arithmetic_context() if view_enabled() else None
+        context = arithmetic_context()
         cache_slice = False
         if hasattr(self.store, 'baseline_window'):
             entry = self._cache.get(key)
@@ -1540,9 +1536,7 @@ class Baseline:
             truncated = self._is_window_truncated(now - WINDOW_SECONDS)
         state = self._state(key, stats, previous, now, truncated=truncated)
         fields = ('ready', 'blocked', 'checked_at')
-        if not view_enabled():
-            fields += ('baseline_bps', 'mad_bps', 'count', 'first_at', 'latest_at')
-        elif check_recovery and previous['ready'] and state['ready']:
+        if check_recovery and previous['ready'] and state['ready']:
             # V1 require publishes the first fresh observation after a sampling outage.
             latest = previous.get('latest_at')
             if (type(latest) in (int, float) and stats['first_at'] <= latest
@@ -1669,7 +1663,7 @@ class Baseline:
     def require(self, base, buy, sell, *, persist_unchanged=True, _hint=None):
         now = self.clock()
         key = pair_key(base, buy, sell)
-        if (_hint is not None and not persist_unchanged and view_enabled()
+        if (_hint is not None and not persist_unchanged
                 and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'):
             state = self._try_require_from_hint(key, False, buy > sell, now, _hint)
             if state is not None:
@@ -1935,8 +1929,7 @@ class Baseline:
                     return previous
                 state = self._state(key, stats, previous, now,
                                     truncated=self._is_window_truncated(now - WINDOW_SECONDS))
-                if publish and (persist_unchanged or state != previous or
-                                (revision is not None and view_enabled())):
+                if publish and (persist_unchanged or state != previous or revision is not None):
                     self.store.save_baseline_state(state)
             return state
         raise ValueError('baseline_changed')
@@ -1951,7 +1944,7 @@ class Baseline:
                    _hint=None):
         now = self.clock()
         key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
-        if (_hint is not None and not persist_unchanged and view_enabled()
+        if (_hint is not None and not persist_unchanged
                 and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'):
             state = self._try_require_from_hint(key, True, False, now, _hint)
             if state is not None:

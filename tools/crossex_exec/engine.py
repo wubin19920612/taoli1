@@ -2294,8 +2294,7 @@ class Engine:
     def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True, baseline_hint=None):
         """纯 USDT 交易对走 V1 基线；含 USDC 或 DEX 腿严格走 V2 有向基线（绝不回退 V1）。"""
         v2 = self._uses_v2_baseline(instruments)
-        if (not persist_unchanged
-                and os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'):
+        if not persist_unchanged:
             key = (self._v2_baseline_key(base, instruments) if v2 else
                    pair_key(base, *(i.market.exchange for i in instruments)))
             with self._ws_baseline_key_lock:
@@ -4438,8 +4437,7 @@ class Engine:
         self.background_error('exec-baseline-v2', details['error_type'], details['location'])
 
     def _persist_baseline_round(self, mids, bases, started, observations, sample_now, *, on_published=None):
-        if (os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'
-                and self._native_baseline_writer()):
+        if self._native_baseline_writer():
             pinned = self._sync_baseline_hot_keys(started)
             kw = dict(active=self._baseline_write_active,
                       quotes_valid=lambda: started <= self.clock() <= started + 20,
@@ -4501,7 +4499,13 @@ class Engine:
                 except Exception as error:
                     observations, sample_now = (), started
                     self._baseline_v2_error(error)
-                self._persist_baseline_round(mids, bases, started, observations, sample_now, on_published=_on_published)
+                persist_kw = {}
+                try:
+                    if 'on_published' in inspect.signature(self._persist_baseline_round).parameters:
+                        persist_kw['on_published'] = _on_published
+                except (TypeError, ValueError):
+                    pass
+                self._persist_baseline_round(mids, bases, started, observations, sample_now, **persist_kw)
                 if not prune_outside:
                     self._prune_history_if_due()
             finally:

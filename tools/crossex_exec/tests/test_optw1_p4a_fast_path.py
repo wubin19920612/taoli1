@@ -182,9 +182,8 @@ def test_hot_eviction_counter(monkeypatch):
     assert cache.hot_evictions == 1
 
 
-def test_put_reversed_counts_hot_eviction(monkeypatch):
+def test_put_reversed_skips_over_budget_without_evicting_hot(monkeypatch):
     monkeypatch.setenv(FLAG, '1')
-    monkeypatch.setenv('CROSSEX_OPTW_BASELINE_VIEW', '0')
     cache = baseline_cache.WindowCache(20000)
     cache.pin_hot_keys(['HOT'])
     for key in ('HOT', 'REVERSE'):
@@ -193,9 +192,9 @@ def test_put_reversed_counts_hot_eviction(monkeypatch):
     cache.budget = cache.bytes
     reversed_stats = {'baseline_bps': '-1'}
     cache.put_reversed('REVERSE', entry.revision, entry.context, reversed_stats, payload=entry.payload)
-    assert list(cache.entries) == ['REVERSE']
-    assert cache.entries['REVERSE'].reversed_stats == reversed_stats
-    assert cache.hot_evictions == 1
+    assert list(cache.entries) == ['HOT', 'REVERSE']
+    assert cache.entries['REVERSE'].reversed_stats is None
+    assert cache.hot_evictions == 0
 
 
 @pytest.mark.parametrize('flag', ['0', '1'])

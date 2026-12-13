@@ -20,14 +20,12 @@ NOW = 120000
 OBS = ('BTC', 'binance', 'hyperliquid', 'BTCUSDT', 'BTC', 'USDT', 'USDC', '100', '101', '1')
 V1 = pair_key('BTC', 'binance', 'bitget')
 V2 = pair_key_v2(*OBS[:7])
-FLAG = 'CROSSEX_OPTW_BASELINE_PIPELINE'
 COLD = 'CROSSEX_OPTW_BASELINE_COLD_MIN_KEYS'
 
 
 @pytest.fixture(autouse=True)
 def default_switches(monkeypatch):
-    for flag in (FLAG, COLD, 'CROSSEX_OPTW_BASELINE_VIEW'):
-        monkeypatch.delenv(flag, raising=False)
+    monkeypatch.delenv(COLD, raising=False)
 
 
 @pytest.fixture
@@ -100,18 +98,15 @@ def test_retention_budget_tombstone_and_cancellation(store):
     assert list(map(tuple, store.db.execute('SELECT at,bps FROM baseline_samples'))) == [(cutoff, '3')]
 
 
-@pytest.mark.parametrize('flag,override,expected', [('1', None, 256), ('0', None, 256), ('1', 1024, 1024), ('1', 77, 77)])
-def test_sample_commit_batch_size(store, monkeypatch, flag, override, expected):
-    monkeypatch.setenv(FLAG, flag)
+@pytest.mark.parametrize('override,expected', [(None, 256), (1024, 1024), (77, 77)])
+def test_sample_commit_batch_size(store, override, expected):
     calls = iter((True, False))
     rows = ((V1, n, NOW, '1') for n in range(1100))
     assert not store.add_baseline_samples(rows, NOW, lambda: next(calls), prune=False, batch_size=override)
     assert store.db.execute('SELECT count(*) FROM baseline_samples').fetchone()[0] == expected
 
 
-@pytest.mark.parametrize('trim', ['0', '1'])
-def test_rotation_hot_pins_quiet_rows_and_watermark(store, monkeypatch, trim):
-    monkeypatch.setenv('CROSSEX_OPTW_BASELINE_LOCK_TRIM', trim)
+def test_rotation_hot_pins_quiet_rows_and_watermark(store, monkeypatch):
     monkeypatch.setattr(baseline_cache, 'CACHE_ENTRIES', 4)
     baseline = Baseline(store, clock=lambda: NOW)
     bases = ('BTC', 'ETH', 'SOL', 'QUIET')
@@ -181,13 +176,10 @@ def engine(store):
         engine.close()
 
 
-@pytest.mark.parametrize('guard', ['off', 'record', 'record_v2'])
+@pytest.mark.parametrize('guard', ['record', 'record_v2'])
 def test_engine_guard_keeps_sequential_writer(engine, monkeypatch, guard):
     monkeypatch.setattr(engine.baseline, 'record_pipeline', Mock(side_effect=AssertionError('pipeline')))
-    if guard == 'off':
-        monkeypatch.setenv(FLAG, '0')
-    else:
-        monkeypatch.setattr(engine.baseline, guard, Mock(wraps=getattr(engine.baseline, guard)))
+    monkeypatch.setattr(engine.baseline, guard, Mock(wraps=getattr(engine.baseline, guard)))
     trim = Mock()
     monkeypatch.setattr(module, '_trim_heap', trim)
     engine.refresh_baselines()

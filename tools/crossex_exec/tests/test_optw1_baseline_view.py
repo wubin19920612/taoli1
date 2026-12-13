@@ -13,19 +13,46 @@ from tools.crossex_exec.baseline_cache import WindowCache
 from tools.crossex_exec.storage import Store
 
 
-FLAG = 'CROSSEX_OPTW_BASELINE_VIEW'
 NOW = 120000
 V1 = ('BTC', 'binance', 'bitget')
 V2 = (*V1, 'BTCUSDT', 'BTCUSDT', 'USDT', 'USDT')
 
 
+class _ColdRawStore:
+    """无 baseline_window 的纯冷 SQL 对照包装，避免视图缓存自比造成静默假绿。"""
+    def __init__(self, inner):
+        self._inner = inner
+
+    @property
+    def lock(self):
+        return self._inner.lock
+
+    @property
+    def db(self):
+        return self._inner.db
+
+    @property
+    def closed(self):
+        return self._inner.closed
+
+    def baseline_samples(self, *args, **kwargs):
+        return self._inner.baseline_samples(*args, **kwargs)
+
+    def meta(self, *args, **kwargs):
+        return self._inner.meta(*args, **kwargs)
+
+    def baseline_state(self, *args, **kwargs):
+        return self._inner.baseline_state(*args, **kwargs)
+
+    def save_baseline_state(self, *args, **kwargs):
+        return self._inner.save_baseline_state(*args, **kwargs)
+
+    def transaction(self, *args, **kwargs):
+        return self._inner.transaction(*args, **kwargs)
+
+
 def sample(key, at, value):
     return key, int(at // 30), at, value
-
-
-@pytest.fixture(autouse=True)
-def default_view_switch(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
 
 
 @pytest.fixture
@@ -118,8 +145,8 @@ def test_sliding_window_writes_only_durable_latch_transitions(store, v2):
         assert moved[field] != first[field]
     assert moved['blocked'] and moved['ready'] and moved['checked_at'] == NOW
     assert store.baseline_state(key) == first
-    with patch.dict(os.environ, {FLAG: '0'}):
-        assert check(1, 1) == moved
+    status = baseline.status_v2 if v2 else baseline.status
+    assert status(*args, now=NOW+1, persist_unchanged=True) == moved
     assert not check(91, 1)['ready']
     store.add_baseline_samples([sample(key, NOW+120, '94')], NOW+120)
     assert check(120, 1)['ready']
@@ -154,7 +181,7 @@ def test_short_view_matches_direction_context_and_gross_boundary(store, directio
     texts = [levels[0]]*5 + [levels[1]]*5 + [levels[2]]*11
     store.add_baseline_samples([sample(key, NOW-600+i*30, text) for i, text in enumerate(texts)], NOW)
     baseline = Baseline(store)
-    oracle = Baseline(store)
+    oracle = Baseline(_ColdRawStore(store))
     boundary = Decimal('5000' if reverse else '25')
 
     def assess(obj, now, gross):
@@ -165,14 +192,12 @@ def test_short_view_matches_direction_context_and_gross_boundary(store, directio
         for precision in (28, 9):
             ctx.prec = precision
             if precision == 9:  # A populated view computed at precision 28 is now unusable.
-                with patch.dict(os.environ, {FLAG: '0'}):
-                    expected = assess(oracle, NOW, boundary)
+                expected = assess(oracle, NOW, boundary)
                 assert assess(baseline, NOW, boundary) == expected
             baseline._calculate(key, NOW)
             for gross, persistent in [(boundary, True), (boundary + Decimal('.001'), False),
                                      (boundary - Decimal('.001'), True), (0, False)]:
-                with patch.dict(os.environ, {FLAG: '0'}):
-                    expected = assess(oracle, NOW, gross)
+                expected = assess(oracle, NOW, gross)
                 assert expected['persistent'] is persistent
                 assert assess(baseline, NOW, gross) == expected
                 with patch.object(module, 'median', side_effect=AssertionError('sorted again')):
@@ -181,15 +206,13 @@ def test_short_view_matches_direction_context_and_gross_boundary(store, directio
             assert view is not None and len(view.values) == 21
             assert baseline._cache.bytes <= baseline._cache.budget
             for offset in (1, 2, 61, 3, 181):
-                with patch.dict(os.environ, {FLAG: '0'}):
-                    expected = assess(oracle, NOW+offset, boundary)
+                expected = assess(oracle, NOW+offset, boundary)
                 with patch.object(module, 'median', wraps=module.median) as med:
                     assert assess(baseline, NOW+offset, boundary) == expected
                 if offset == 3:  # Rewound from a stale read, with the same bounds as the last live hit.
                     med.assert_called_once()
     store.db.execute('DELETE FROM baseline_samples WHERE pair_key=? AND at<?', (key, NOW-14*30))
-    with patch.dict(os.environ, {FLAG: '0'}):
-        expected = assess(oracle, NOW, boundary)
+    expected = assess(oracle, NOW, boundary)
     assert expected['sample_count'] == 15 and not expected['active']
     assert assess(baseline, NOW, boundary) == expected
 
@@ -201,17 +224,19 @@ def test_future_revision_pruning_and_rollback_match_cold_reads(store, v2):
     rows.append(sample(key, NOW+60, '201'))
     store.add_baseline_samples(rows, NOW)
     baseline = Baseline(store)
-    oracle = Baseline(store)
+    oracle = Baseline(_ColdRawStore(store))
 
     def compare(now):
         def read(obj):
-            return (obj._calculate(key, now, reverse=not v2),
-                    obj.short_window_assessment(*V1, '24', now, baseline_6h_bps='0',
-                                                key=key if v2 else None))
-        with patch.dict(os.environ, {FLAG: '0'}):
-            expected = read(oracle)
-        assert read(baseline) == expected
-        return expected
+            stats, rev, rev_stats = obj._calculate(key, now, reverse=not v2)
+            short = obj.short_window_assessment(*V1, '24', now, baseline_6h_bps='0',
+                                                key=key if v2 else None)
+            return stats, rev, rev_stats, short
+        o_stats, _, o_rev_stats, o_short = read(oracle)
+        b_stats, b_rev, b_rev_stats, b_short = read(baseline)
+        assert (b_stats, b_rev_stats, b_short) == (o_stats, o_rev_stats, o_short)
+        assert b_rev == store.baseline_revision(key)
+        return (b_stats, b_rev, b_rev_stats), b_short
 
     compare(NOW)
     assert not baseline._cache.get(key).no_future

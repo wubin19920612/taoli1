@@ -1,5 +1,6 @@
 """Windows/Ubuntu regression coverage for the three independent OptW switches."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from decimal import Inexact, Rounded, localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +17,6 @@ from tools.crossex_exec.storage import Store, path_lock
 from tools.crossex_exec.stops import StopLocks
 
 
-KEYED = 'CROSSEX_OPTW_BASELINE_KEYED'
-TRIM = 'CROSSEX_OPTW_BASELINE_LOCK_TRIM'
 METRICS = 'CROSSEX_OPTW_LOCK_METRICS'
 NOW = 120000
 V1 = ('BTC', 'binance', 'bitget')
@@ -325,9 +324,9 @@ class WindowTests(StoreTests):
             store.db.execute("UPDATE baseline_samples SET bps='8' WHERE pair_key='old-edit' AND at=0")
             store.db.execute("DELETE FROM baseline_revision WHERE pair_key='legacy'")
 
-        def read(mode, since, until):
+        def read(since, until):
             zero = {'zero', 'arrived'}
-            with patch.dict(os.environ, {KEYED: mode}), store.baseline_reader() as reader:
+            with store.baseline_reader() as reader:
                 if hasattr(reader.db, 'setlimit'):
                     reader.db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 998)
                 trace = []
@@ -349,7 +348,7 @@ class WindowTests(StoreTests):
                     self.assertEqual(len(scans), 1, scans)
                     sql, = scans
                     self.assertTrue(sql.startswith('SELECT pair_key, bucket, at, bps '), sql)
-                    self.assertEqual(' LIMIT ' in sql, mode == '1')
+                    self.assertIn(' LIMIT ', sql)
                     plan = [r[3] for r in reader.db.execute('EXPLAIN QUERY PLAN ' + sql)]
                     self.assertTrue(any('baseline_samples_at (at>? AND at<?)' in step for step in plan), plan)
                     self.assertFalse(any('USE TEMP B-TREE' in step for step in plan), plan)
@@ -360,10 +359,16 @@ class WindowTests(StoreTests):
                 store.add_baseline_samples([sample(f'noise{i}', 145, '0') for i in range(1000)], 150)
             for since, until in ((60, 150), (60, 149.999), (60, 151), (29, 99)):
                 with self.subTest(dense=dense, since=since, until=until):
-                    legacy, disabled_seeks = read('0', since, until)
-                    result, seeks = read('1', since, until)
-                    self.assertEqual(result, legacy)
-                    self.assertFalse(disabled_seeks)
+                    result, seeks = read(since, until)
+                    # 独立冷 SQL 对照：核对每个键增量/全量还原后的完整窗口样本与原始表完全一致。
+                    for key, _, inc, rows in result:
+                        expected = store.baseline_samples(key, since, until)
+                        if inc:
+                            prev_rows = store.baseline_samples(key, entries[key].since, entries[key].until)
+                            rebuilt = [(at, bps) for at, bps in prev_rows if at >= since] + list(rows)
+                            self.assertEqual(rebuilt, expected)
+                        else:
+                            self.assertEqual(rows, expected)
                     if since == 60:
                         self.assertEqual(len(seeks), 2 if dense else 0)
                     if until == 150:
@@ -389,7 +394,7 @@ class WindowTests(StoreTests):
         with store.baseline_reader() as warmup, warmup.snapshot():
             list(warmup.iter_baseline_windows(keys, 30, 60, {}))
         store.add_baseline_samples([sample(k, at, '2') for k in keys for at in (90, 120)], 120)
-        with store.baseline_reader() as reader, patch.dict(os.environ, {KEYED: '1'}):
+        with store.baseline_reader() as reader:
             queries = []
 
             def edit_on_second_seek(sql):
@@ -438,7 +443,7 @@ class StateTests(StoreTests):
             raise ValueError('replaced encoder')
 
         for target, replacement in ((PublicStore, staticmethod(reject)), (store, reject)):
-            with self.subTest(target=target), patch.dict(os.environ, {TRIM: '1'}):
+            with self.subTest(target=target):
                 with patch.object(target, '_baseline_state_row', replacement):
                     with self.assertRaisesRegex(ValueError, 'replaced encoder'):
                         baseline._save_round_states(computed, NOW, lambda: True)
@@ -449,13 +454,16 @@ class StateTests(StoreTests):
         stats = dict(baseline_bps='79.99991', mad_bps='0', count=361,
                      first_at=NOW - 10800, latest_at=NOW)
 
-        def run(mode, elapsed, trap):
+        def run(trimmed, elapsed, trap):
             store = self.open_store()
             store.save_baseline_state(dict(stats, key=key, ready=True, blocked=False,
                                            checked_at=NOW - elapsed, at=NOW - elapsed))
             baseline = Baseline(store)
             computed = [(key, stats, store.baseline_revision(key), None)]
-            with patch.dict(os.environ, {TRIM: mode}), localcontext() as ctx:
+            enc = store._baseline_state_row
+            ctx_mgr = (nullcontext() if trimmed
+                       else patch.object(store, '_baseline_state_row', lambda s: enc(s)))
+            with ctx_mgr, localcontext() as ctx:
                 ctx.prec = 4
                 ctx.traps[Inexact] = trap is Inexact
                 ctx.traps[Rounded] = trap is Rounded
@@ -477,9 +485,9 @@ class StateTests(StoreTests):
         for elapsed in (1, 600):
             for trap in (None, Inexact, Rounded):
                 with self.subTest(elapsed=elapsed, trap=trap):
-                    self.assertEqual(run('1', elapsed, trap), run('0', elapsed, trap))
+                    self.assertEqual(run(True, elapsed, trap), run(False, elapsed, trap))
 
-    def latch_rounds(self, mode):
+    def latch_rounds(self, trimmed):
         store = self.open_store()
         clock = NOW
         baseline = Baseline(store, lambda: clock)
@@ -497,7 +505,10 @@ class StateTests(StoreTests):
                                  (ready, blocked, NOW + checked, clock))
             history.append(table_bits(store))
 
-        with patch.dict(os.environ, {TRIM: mode}):
+        enc = store._baseline_state_row
+        ctx_mgr = (nullcontext() if trimmed
+                   else patch.object(store, '_baseline_state_row', lambda s: enc(s)))
+        with ctx_mgr:
             run(0, ready=True, blocked=True, checked=0)
             with store.transaction():
                 store.db.execute("UPDATE baseline_samples SET bps='1.23000'")
@@ -516,9 +527,9 @@ class StateTests(StoreTests):
         return history
 
     def test_round_states_preserve_latch_freshness_decimal_text_and_rollback(self):
-        self.assertEqual(self.latch_rounds('1'), self.latch_rounds('0'))
+        self.assertEqual(self.latch_rounds(True), self.latch_rounds(False))
 
-    def racing_round(self, mode, version, newer):
+    def racing_round(self, trimmed, version, newer):
         store = self.open_store()
         baseline = Baseline(store, lambda: NOW + 31)
         key = KEYS[version - 1]
@@ -537,7 +548,10 @@ class StateTests(StoreTests):
                 store.add_baseline_samples([sample(key, now - 30, '10.0010')], now)
             return prepared
 
-        with patch.dict(os.environ, {TRIM: mode}), patch.object(baseline, '_prepare_round_rows', race):
+        enc = store._baseline_state_row
+        ctx_mgr = (nullcontext() if trimmed
+                   else patch.object(store, '_baseline_state_row', lambda s: enc(s)))
+        with ctx_mgr, patch.object(baseline, '_prepare_round_rows', race):
             record(baseline, version, NOW)
         state = store.baseline_state(key)
         if newer:
@@ -551,45 +565,43 @@ class StateTests(StoreTests):
         for version in (1, 2):
             for newer in (False, True):
                 with self.subTest(version=version, newer=newer):
-                    self.assertEqual(self.racing_round('1', version, newer),
-                                     self.racing_round('0', version, newer))
+                    self.assertEqual(self.racing_round(True, version, newer),
+                                     self.racing_round(False, version, newer))
 
     def test_row_validation_outside_writer_and_invalid_revision_fallback(self):
-        for mode in ('1', '0'):
-            with self.subTest(mode=mode), patch.dict(os.environ, {TRIM: mode}):
-                store = self.open_store()
-                baseline = Baseline(store)
-                encoder = store._baseline_state_row
-                positions = []
+        store = self.open_store()
+        baseline = Baseline(store)
+        encoder = store._baseline_state_row
+        positions = []
 
-                def encode(state):
-                    positions.append((store.lock._is_owned(), store.db.in_transaction))
-                    return encoder(state)
+        def encode(state):
+            positions.append((store.lock._is_owned(), store.db.in_transaction))
+            return encoder(state)
 
-                with patch.object(store, '_baseline_state_row', encode):
-                    record(baseline, 1, NOW)
-                    record(baseline, 2, NOW)
-                # Replaced encoder always falls back to in-transaction encoding (#16).
-                self.assertEqual(positions, [(True, True)] * 16)
-                # With native encoder unhooked, lock-trim pre-encodes outside the writer lock/txn.
-                prep_positions = []
-                orig_prep = baseline._prepare_round_rows
-                def spy_prep(*a, **kw):
-                    res = orig_prep(*a, **kw)
-                    prep_positions.append((store.lock._is_owned(), store.db.in_transaction, res is not None))
-                    return res
-                with patch.object(baseline, '_prepare_round_rows', side_effect=spy_prep):
-                    record(baseline, 1, NOW)
-                self.assertEqual(prep_positions, [(False, False, mode == '1')])
-                key = KEYS[0]
-                rev = store.baseline_revision(key)
-                malformed = dict(baseline_bps='bad', mad_bps='0', count=1, first_at=NOW, latest_at=NOW)
-                self.assertEqual(baseline._save_round_states([(key, malformed, (0, 0, None), None)],
-                                                            NOW, lambda: True), [key])
-                before = table_bits(store)
-                with self.assertRaises(ValueError):
-                    baseline._save_round_states([(key, malformed, rev, None)], NOW, lambda: True)
-                self.assertEqual(table_bits(store), before)
+        with patch.object(store, '_baseline_state_row', encode):
+            record(baseline, 1, NOW)
+            record(baseline, 2, NOW)
+        # Replaced encoder always falls back to in-transaction encoding (#16).
+        self.assertEqual(positions, [(True, True)] * 16)
+        # With native encoder unhooked, lock-trim pre-encodes outside the writer lock/txn.
+        prep_positions = []
+        orig_prep = baseline._prepare_round_rows
+        def spy_prep(*a, **kw):
+            res = orig_prep(*a, **kw)
+            prep_positions.append((store.lock._is_owned(), store.db.in_transaction, res is not None))
+            return res
+        with patch.object(baseline, '_prepare_round_rows', side_effect=spy_prep):
+            record(baseline, 1, NOW)
+        self.assertEqual(prep_positions, [(False, False, True)])
+        key = KEYS[0]
+        rev = store.baseline_revision(key)
+        malformed = dict(baseline_bps='bad', mad_bps='0', count=1, first_at=NOW, latest_at=NOW)
+        self.assertEqual(baseline._save_round_states([(key, malformed, (0, 0, None), None)],
+                                                    NOW, lambda: True), [key])
+        before = table_bits(store)
+        with self.assertRaises(ValueError):
+            baseline._save_round_states([(key, malformed, rev, None)], NOW, lambda: True)
+        self.assertEqual(table_bits(store), before)
 
 
 class ReviewReadTests(StoreTests):

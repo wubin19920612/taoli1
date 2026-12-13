@@ -32,7 +32,7 @@ if __name__ != '__mp_main__':
     from tools.crossex_exec.ws_books import WsBooks, _book
 
 
-FLAGS = ('REFRESH_FAST', 'COLD_PREFETCH', 'BASELINE_KEYED', 'BASELINE_LOCK_TRIM',
+FLAGS = ('REFRESH_FAST', 'COLD_PREFETCH',
          'WS_SNAPSHOT_REUSE', 'WS_REAP_FLAG', 'MAKER_MEMO', 'DIRECT_SIZE_PLAN', 'LOCK_METRICS',
          'REVIEW_READ_CACHE')
 REVIEW_LATENCIES = ('enqueue_to_review', 'local_receipt_to_review', 'first_enqueue_to_review')
