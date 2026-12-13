@@ -20,6 +20,7 @@ export interface LiveSummary {
   accounts: { crossex: LiveAccount | null; bitget: LiveAccount | null } | null;
   today: LivePeriod | null; total: LivePeriod | null;
   fees: { crossex_taker: Num; bitget_taker: Num } | null; last_error: Text;
+  stop_locks?: Record<string, string[]> | null;
   baseline_ready_pairs?: Num; structural_spread_pairs?: Num; cooldown_pairs?: Num;
   opening_skip_counts?: Partial<Record<LiveOpeningSkipReason, Num>> | null;
   config_version?: Num;
@@ -36,7 +37,10 @@ interface LiveOpeningSnapshot {
 }
 export interface LivePosition extends LiveOpeningSnapshot {
   id: string; symbol: Text; opened_at: Text; held_seconds: Num;
-  legs: (Leg & { route: Text; entry_price: Num; notional_usd: Num; mark_price: Num })[] | null;
+  legs: (Leg & {
+    route: Text; entry_price: Num; notional_usd: Num; mark_price: Num;
+    raw_symbol?: Text; native_base?: Text; quantity_multiplier?: Num; native_qty?: Num; native_entry_price?: Num;
+  })[] | null;
   entry_spread_bps: Num; current_spread_bps: Num; unrealized_usd: Num; unrealized_bps: Num;
   next_funding_at: Text; stop_distance_bps: Num; max_hold_at: Text;
   status: "opening" | "open" | "closing" | "one_leg" | null;
@@ -277,6 +281,97 @@ export type LiveAdminWrite =
   | { resource: "external-liabilities"; action: "register"; exchange_type: string; coin: string;
     cap: string; reason: string; expected_revision: number }
   | { resource: "external-liabilities"; action: "unregister"; exchange_type: string; coin: string; expected_revision: number };
+
+export interface LiveManualCloseRequest {
+  pair_id: string;
+  reason: string;
+  allow_close_position_api?: boolean;
+}
+
+export interface LiveManualCloseResponse {
+  pair_id: string;
+  request_id: string | null;
+  accepted: boolean;
+  idempotent: boolean;
+  state: string | null;
+  exit_reason: string | null;
+  execution_status: string | null;
+  allow_close_position_api?: boolean;
+}
+
+const manualCloseConflictMessages: Record<string, string> = {
+  pair_not_active: "该持仓对已平仓或不再活跃，已为您刷新最新持仓",
+  pair_unowned: "该持仓对缺少程序归属记录，拒绝手动平仓",
+  live_required: "当前为影子模式，不允许执行实盘平仓",
+  engine_halted: "实盘引擎已熔断停机，无法受理手动平仓",
+  engine_shutting_down: "实盘服务正在停机，暂不受理新请求",
+};
+
+export function isValidManualCloseReason(raw: string): boolean {
+  const trimmed = raw.trim();
+  const codePoints = Array.from(raw);
+  if (!trimmed || codePoints.length > 200) return false;
+  // 与后端 str.isprintable() + ord(c) >= 32 对齐：拒绝控制字符、格式/代理/私用/未分配码点及 C1 控制字符
+  return !/[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}]/u.test(raw);
+}
+
+export async function closeLiveExecPosition(req: LiveManualCloseRequest): Promise<LiveManualCloseResponse> {
+  if (!/^[0-9a-f]{32}$/.test(req.pair_id)) {
+    throw new Error("持仓对标识无效");
+  }
+  const reason = req.reason.trim();
+  if (!isValidManualCloseReason(reason)) {
+    throw new Error("平仓原因须为 1 至 200 个可见字符且不含控制字符");
+  }
+  const body: Record<string, unknown> = { confirm: true, reason };
+  if (req.allow_close_position_api === true) {
+    body.allow_close_position_api = true;
+  }
+  let response: Response;
+  try {
+    // 浏览器同源提交 + CSRF 校验；不使用 sessionFetch 以防上游 401 误踢本站有效登录态；严禁自动重试写请求。
+    response = await fetch(
+      new URL(`/api/live-exec/positions/${encodeURIComponent(req.pair_id)}/close`, window.location.origin).toString(),
+      {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Live-Exec-CSRF": "1" },
+        body: JSON.stringify(body),
+      },
+    );
+  } catch {
+    throw new Error("请求未完成，平仓指令可能已受理，请刷新持仓核实后再操作");
+  }
+  const result = await response.json().catch(() => null);
+  if (response.status === 409) {
+    const code = typeof result?.error === "string" ? result.error : "";
+    throw new Error(manualCloseConflictMessages[code] ?? "持仓状态已变化，请刷新后核实");
+  }
+  if (response.status === 401 && result?.detail !== "实盘服务认证失败") {
+    throw new LiveAdminSessionError();
+  }
+  if (response.status !== 202 || result?.available !== true || !isObject(result?.data)) {
+    const message = typeof result?.detail === "string" && /[\u4e00-\u9fff]/.test(result.detail) ? result.detail
+      : response.status === 404 ? "未找到该持仓对，请刷新持仓列表"
+        : response.status === 503 ? "实盘协调器繁忙或服务暂不可用，请稍后重试"
+          : "实盘服务返回异常受理状态，请刷新持仓核实结果";
+    throw new Error(message);
+  }
+  const data = result.data as Record<string, unknown>;
+  if (data.accepted !== true || data.pair_id !== req.pair_id || data.execution_status !== "pending") {
+    throw new Error("实盘服务返回异常受理状态，请刷新持仓核实结果");
+  }
+  return {
+    pair_id: data.pair_id,
+    request_id: typeof data.request_id === "string" ? data.request_id : null,
+    accepted: true,
+    idempotent: data.idempotent === true,
+    state: typeof data.state === "string" ? data.state : null,
+    exit_reason: typeof data.exit_reason === "string" ? data.exit_reason : null,
+    execution_status: "pending",
+    allow_close_position_api: typeof data.allow_close_position_api === "boolean" ? data.allow_close_position_api : undefined,
+  };
+}
 
 export function hasUniversePrecondition(row: LiveUniverse): boolean {
   return typeof row.status === "string" && row.status.length === 67 && /^u1:[0-9a-f]{64}$/.test(row.status);

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 
 from app.core.security import require_session
 
@@ -75,6 +75,13 @@ UPSTREAM_ERRORS = {
     "unauthorized": "实盘服务认证失败",
     "admin_required": "实盘服务拒绝管理权限",
     "not_found": "实盘服务未找到该资源",
+    "pair_not_found": "未找到该持仓对，请刷新列表后重试",
+    "pair_not_active": "该持仓对已平仓或不再活跃",
+    "pair_unowned": "该持仓对缺少程序归属记录，拒绝手动平仓",
+    "live_required": "当前为影子模式，不允许执行实盘平仓",
+    "engine_halted": "实盘引擎已熔断停机，无法受理手动平仓",
+    "engine_shutting_down": "实盘服务正在停机，暂不受理新请求",
+    "coordinator_busy": "实盘协调器繁忙，请稍后重试",
     "method_not_allowed": "实盘服务不支持该操作",
     "temporarily_unavailable": "实盘服务暂不可用，请稍后刷新核实",
 }
@@ -300,6 +307,24 @@ def _validate_update(resource: str, action: str, body: dict) -> None:
         if body.keys() != {"expected_paused"} or type(body.get("expected_paused")) is not bool:
             raise HTTPException(400, "此操作仅接受布尔值 expected_paused")
         return
+    if resource == "positions" and action == "close":
+        allowed = {"confirm", "reason", "allow_close_position_api"}
+        if (not ({"confirm", "reason"} <= body.keys() <= allowed)
+                or body.get("confirm") is not True):
+            raise HTTPException(400, "手动平仓必须提供 confirm=true 与平仓原因，且不允许额外字段")
+        reason = body.get("reason")
+        if (not isinstance(reason, str) or not reason.strip() or len(reason) > 200
+                or not reason.isprintable() or any(ord(char) < 32 for char in reason)):
+            raise HTTPException(400, "平仓原因须为 1 至 200 个可见字符且不含控制字符")
+        if "allow_close_position_api" in body and type(body["allow_close_position_api"]) is not bool:
+            raise HTTPException(400, "allow_close_position_api 必须为布尔值")
+        return
+    if resource == "positions":
+        value = {
+            "target_sha256": hashlib.sha256(identity.encode()).hexdigest()[:16],
+            "allow_close_position_api": bool(body.get("allow_close_position_api", False)),
+        }
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if resource == "external-positions":
         # Six-part raw identity, matching crossex-exec bfb2861 external.checked_identity.
         # Ownership, catalog freshness and remote positions remain upstream decisions.
@@ -376,6 +401,12 @@ def _validate_update(resource: str, action: str, body: dict) -> None:
 def _audit_parameters(resource: str, identity: str, body: dict) -> str:
     # Log meaningful numeric changes, and fingerprints/counts for untrusted identifiers.
     # No arbitrary strings, request headers, session cookies, or upstream bodies enter logs.
+    if resource == "positions":
+        value = {
+            "target_sha256": hashlib.sha256(identity.encode()).hexdigest()[:16],
+            "allow_close_position_api": bool(body.get("allow_close_position_api", False)),
+        }
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if resource == "external-positions":
         identity = json.dumps(body["identity"], sort_keys=True, separators=(",", ":"))
     elif resource == "external-liabilities":
@@ -422,9 +453,22 @@ async def admin_proxy(request: Request, resource: str, identity: str = "", actio
                                                 headers={"X-Api-Token": token}, json=body)
         if response.status_code == 409:
             status = 409
+            if resource == "positions" and action == "close":
+                # 平仓 409 仅透传契约白名单拒绝码，严禁把未知上游诊断字段直接返回浏览器。
+                allowed_409 = {"pair_not_active", "pair_unowned", "live_required", "engine_halted", "engine_shutting_down"}
+                code = None
+                try:
+                    parsed_409 = json.loads(response.content, parse_constant=reject_json_constant)
+                    if isinstance(parsed_409, dict) and isinstance(parsed_409.get("error"), str):
+                        if parsed_409["error"] in allowed_409:
+                            code = parsed_409["error"]
+                except (ValueError, UnicodeError, RecursionError):
+                    code = None
+                return JSONResponse({"error": code or "conflict"}, status_code=409)
             # Preserve the upstream concurrency contract, without copying its headers.
             return Response(content=response.content, status_code=409, media_type="application/json")
-        if response.status_code != 200:
+        ok_statuses = (202,) if (resource == "positions" and action == "close") else (200,)
+        if response.status_code not in ok_statuses:
             status = response.status_code if 400 <= response.status_code <= 599 else 502
             try:
                 error = response.json().get("error")
@@ -433,8 +477,16 @@ async def admin_proxy(request: Request, resource: str, identity: str = "", actio
                 message = None
             raise HTTPException(status, message or "实盘服务响应异常，请刷新核实操作结果")
         data = json.loads(response.content, parse_constant=reject_json_constant)
-        status = 200
-        return {"available": True, "data": data}
+        if resource == "positions" and action == "close":
+            if (not isinstance(data, dict) or data.get("accepted") is not True
+                    or data.get("pair_id") != identity or data.get("execution_status") != "pending"):
+                status = 502
+                raise HTTPException(502, "实盘服务返回异常受理状态，请刷新持仓核实结果")
+        status = response.status_code
+        payload = {"available": True, "data": data}
+        if status == 202:
+            return JSONResponse(payload, status_code=202)
+        return payload
     except HTTPException as error:
         status = error.status_code
         raise
@@ -490,3 +542,10 @@ async def post_external_liabilities(request: Request, action: str) -> dict | Res
     if action not in {"register", "unregister"}:
         raise HTTPException(400, "负债额度登记操作无效")
     return await admin_proxy(request, "external-liabilities", action=action)
+
+
+@router.post("/positions/{pair_id}/close", dependencies=[Depends(require_admin_session)], response_model=None)
+async def post_position_close(request: Request, pair_id: str) -> dict | Response:
+    if not re.fullmatch(r"[0-9a-f]{32}", pair_id):
+        raise HTTPException(400, "持仓对标识无效")
+    return await admin_proxy(request, "positions", pair_id, "close")

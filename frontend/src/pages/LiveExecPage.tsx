@@ -1,7 +1,7 @@
 import { Alert, Button, Card, Col, Descriptions, Empty, Row, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useState } from "react";
-import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveOpeningSkipReason, LivePeriod, LivePosition, LiveSummary, LiveTrade } from "../api/liveExec";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LiveOpeningSkipReason, LivePeriod, LivePosition, LiveSummary, LiveTrade } from "../api/liveExec";
 import { isPageHidden } from "../utils/pageVisibility";
 import { ProfitHistogram } from "./liveExec/ProfitHistogram";
 import { useLiveExec } from "./liveExec/useLiveExec";
@@ -11,6 +11,8 @@ import { useLiveExecAdmin } from "./liveExec/useLiveExecAdmin";
 import { LiveExternalPositions } from "./liveExec/LiveExternalPositions";
 import { LiveExternalLiabilities } from "./liveExec/LiveExternalLiabilities";
 import { LiveProgramRisk } from "./liveExec/LiveProgramRisk";
+import { LiveTradingDesk, type DeskFeedback } from "./liveExec/LiveTradingDesk";
+import { LiveManualCloseModal, type ManualCloseTarget } from "./liveExec/LiveManualCloseModal";
 import { PollingStatus, oldestHealth } from "./liveExec/PollingStatus";
 import type { PollingHealth } from "./liveExec/usePollingHealth";
 import "./liveExec/liveExec.css";
@@ -18,7 +20,8 @@ import { remotePositionView } from "./liveExec/remotePositionView";
 
 const reasons: Record<string, string> = {
   converged: "收敛止盈", stop_loss: "止损", max_hold: "超时", pre_funding: "结算前平仓",
-  stale: "行情中断", one_leg: "单腿处理", halt: "熔断",
+  stale: "行情中断", one_leg: "单腿处理", halt: "熔断", manual: "手动平仓", manual_close: "手动平仓",
+  repair_failed: "残仓处理",
 };
 const states = { opening: "开仓中", open: "持仓中", closing: "平仓中", one_leg: "单腿处理中" };
 const openingSkipReasons: { key: LiveOpeningSkipReason; label: string; explanation: string }[] = [
@@ -176,16 +179,63 @@ function GroupTable({ title, rows, exitReason = false }: { title: string; rows: 
 }
 
 export function LiveExecPage() {
-  const { summary, positions, trades, stats, error, health, writesBlocked, loadingMore, canLoadMore, loadMore, refreshSummary } = useLiveExec();
+  const { summary, positions, trades, stats, error, health, writesBlocked, loadingMore, canLoadMore, loadMore, refreshSummary, refreshPositions } = useLiveExec();
   const management = useLiveExecAdmin();
   const allWritesBlocked = writesBlocked || management.writesBlocked;
   const [now, setNow] = useState(Date.now);
+  const [closeTarget, setCloseTarget] = useState<ManualCloseTarget | null>(null);
+  const [deskFeedback, setDeskFeedback] = useState<DeskFeedback | null>(null);
+  const followUpTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
   const remote = management.data["remote-positions"];
   const external = remotePositionView(remote, management.data["external-positions"], now);
+  const closeDisabled = allWritesBlocked || !management.hasAdminSession || summary?.halted === true || summary?.mode !== "live";
   useEffect(() => {
+    mountedRef.current = true;
     const timer = window.setInterval(() => { if (!isPageHidden()) setNow(Date.now()); }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      mountedRef.current = false;
+      window.clearInterval(timer);
+      if (followUpTimerRef.current !== null) {
+        window.clearTimeout(followUpTimerRef.current);
+        followUpTimerRef.current = null;
+      }
+    };
   }, []);
+  const handleManualRefresh = useCallback(() => {
+    void refreshPositions();
+    void management.refresh(true);
+  }, [refreshPositions, management.refresh]);
+  const handleRequestClose = useCallback((position: LivePosition, preferDustApi: boolean) => {
+    setDeskFeedback(null);
+    setCloseTarget({ position, preferDustApi });
+  }, []);
+  const handleRefreshCloseTarget = useCallback((nextPosition: LivePosition | null) => {
+    if (!mountedRef.current) return;
+    setCloseTarget(prev => (prev && nextPosition ? { ...prev, position: nextPosition } : null));
+  }, []);
+  const handleCloseAccepted = useCallback((res: LiveManualCloseResponse, position: LivePosition) => {
+    if (!mountedRef.current) return;
+    setCloseTarget(null);
+    const shortReq = res.request_id ? `（单号 ${res.request_id.slice(0, 8)}）` : "";
+    const modeNote = res.allow_close_position_api ? " · 含 CrossEx 残仓授权" : "";
+    setDeskFeedback({
+      type: res.idempotent ? "info" : "success",
+      message: res.idempotent
+        ? `${position.symbol ?? position.id} 已有平仓指令待执行${shortReq}，正在刷新持仓`
+        : `已受理 ${position.symbol ?? position.id} 整对手动平仓${shortReq}${modeNote}，待协调器执行`,
+    });
+    void refreshPositions();
+    void management.refresh(true);
+    if (followUpTimerRef.current !== null) window.clearTimeout(followUpTimerRef.current);
+    followUpTimerRef.current = window.setTimeout(() => {
+      followUpTimerRef.current = null;
+      if (mountedRef.current && !isPageHidden()) {
+        void refreshPositions();
+        void management.refresh(false, ["external-positions", "remote-positions", "external-liabilities"]);
+      }
+    }, 2500);
+  }, [refreshPositions, management.refresh]);
   const positionColumns: ColumnsType<LivePosition> = [
     { title: "币种", dataIndex: "symbol", render: (value: string | null) => value ?? "—" },
     { width: 440, title: "两腿（交易所 / 通道 / 方向 / 数量 / 开仓价 / 标记价）", key: "legs", render: (_, row) => row.legs?.map((leg, index) => <div key={index}>{leg.exchange ?? "—"} / {leg.route ?? "—"} / {side(leg.side)} / {price(leg.qty)} / {price(leg.entry_price)} / {price(leg.mark_price)}</div>) ?? "—" },
@@ -201,11 +251,60 @@ export function LiveExecPage() {
     { title: "距止损（bp）", dataIndex: "stop_distance_bps", render: (v: number | null) => number(v) },
     { width: 180, title: "距最长持仓到期", key: "expiry", render: (_, row) => countdown(row.max_hold_at, now) },
     { title: "状态", dataIndex: "status", render: (value: LivePosition["status"]) => value ? <Tag color={value === "one_leg" ? "red" : "blue"}>{states[value] ?? "未知状态"}</Tag> : "—" },
+    {
+      title: "操作", key: "actions", width: 136, fixed: "right",
+      render: (_, row) => {
+        const hasCross = Boolean(row.legs?.some(l => l.route === "crossex"));
+        return (
+          <div className="live-table-actions">
+            <button
+              type="button"
+              className="desk-pill-btn desk-pill-close"
+              disabled={closeDisabled}
+              onClick={() => handleRequestClose(row, false)}
+            >
+              平仓
+            </button>
+            {hasCross && (
+              <button
+                type="button"
+                className="desk-pill-btn desk-pill-dust"
+                disabled={closeDisabled}
+                onClick={() => handleRequestClose(row, true)}
+              >
+                平仓·清残
+              </button>
+            )}
+          </div>
+        );
+      },
+    },
   ];
   const vs = stats?.vs_sim;
   return <Space className="live-exec-page" direction="vertical" size="middle" style={{ width: "100%", padding: 16 }}>
     <Typography.Title level={3}>实盘</Typography.Title>
     <div className="live-notice-slot">{error && <Alert type="warning" showIcon message={`实盘服务未连接（${failureLabel(error)}）`} />}</div>
+    <LiveTradingDesk
+      summary={summary}
+      positions={positions}
+      remoteRows={external.rows}
+      remoteFresh={external.fresh}
+      writesBlocked={allWritesBlocked}
+      hasAdminSession={management.hasAdminSession}
+      feedback={deskFeedback}
+      onDismissFeedback={() => setDeskFeedback(null)}
+      onRequestClose={handleRequestClose}
+      onManualRefresh={handleManualRefresh}
+    />
+    <LiveManualCloseModal
+      target={closeTarget}
+      disabled={closeDisabled}
+      preflightClose={refreshPositions}
+      onRefreshTarget={handleRefreshCloseTarget}
+      onCancel={() => setCloseTarget(null)}
+      onAccepted={handleCloseAccepted}
+      onConflictRefresh={handleManualRefresh}
+    />
     <Summary health={health.summary} writesBlocked={allWritesBlocked} data={summary} flatten={management.data["external-positions"]?.flatten_status}
       hasAdminSession={management.hasAdminSession} refreshSummary={refreshSummary} />
     <LiveProgramRisk health={oldestHealth(health.summary, management.health["external-positions"], management.health["remote-positions"])} summary={summary} registry={management.data["external-positions"]} snapshot={remote} now={now} />

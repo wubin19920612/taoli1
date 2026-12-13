@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { getLiveExec, type LiveExecResult, type LiveResource, type LiveResources, type LiveSummary, type LiveTrade } from "../../api/liveExec";
+import { getLiveExec, type LiveExecResult, type LivePosition, type LiveResource, type LiveResources, type LiveSummary, type LiveTrade } from "../../api/liveExec";
 import { isPageHidden } from "../../utils/pageVisibility";
 import { usePollingHealth } from "./usePollingHealth";
 
@@ -20,7 +20,9 @@ export function useLiveExec() {
   const [hasMore, setHasMore] = useState(true);
   const loadMoreRef = useRef<(before: string) => void>(() => undefined);
   const refreshSummaryRef = useRef<() => Promise<LiveSummary | null>>(async () => null);
+  const refreshPositionsRef = useRef<() => Promise<{ summary: LiveSummary | null; positions: LivePosition[] | null }>>(async () => ({ summary: null, positions: null }));
   const refreshSummary = useCallback(() => refreshSummaryRef.current(), []);
+  const refreshPositions = useCallback(() => refreshPositionsRef.current(), []);
 
   useEffect(() => {
     let active = true;
@@ -69,6 +71,14 @@ export function useLiveExec() {
     const refresh = (keys: LiveResource[]) => keys.forEach(key => { void load(key); });
     loadMoreRef.current = before => { void load("trades", before); };
     refreshSummaryRef.current = () => load("summary", undefined, true);
+    refreshPositionsRef.current = async () => {
+      const [nextSummary, nextPositions] = await Promise.all([
+        load("summary", undefined, true),
+        load("positions", undefined, true),
+        load("trades", undefined, false),
+      ]);
+      return { summary: nextSummary, positions: nextPositions };
+    };
     refresh(resources);
     const fast = window.setInterval(() => refresh(["summary", "positions"]), 5000);
     const slow = window.setInterval(() => refresh(["trades", "stats"]), 30000);
@@ -83,6 +93,7 @@ export function useLiveExec() {
     return () => {
       active = false;
       refreshSummaryRef.current = async () => null;
+      refreshPositionsRef.current = async () => ({ summary: null, positions: null });
       window.clearInterval(fast); window.clearInterval(slow);
       pending.forEach(controller => controller.abort());
       document.removeEventListener("visibilitychange", onVisibility);
@@ -97,6 +108,6 @@ export function useLiveExec() {
   const trades = data("trades") ?? [];
   const cursor = trades[trades.length - 1]?.closed_at;
   return { summary: data("summary"), positions: data("positions") ?? [], trades, stats: data("stats"),
-    error, health, writesBlocked, loadingMore, refreshSummary, canLoadMore: hasMore && Boolean(cursor) && !health.trades.unsafe,
+    error, health, writesBlocked, loadingMore, refreshSummary, refreshPositions, canLoadMore: hasMore && Boolean(cursor) && !health.trades.unsafe,
     loadMore: () => { if (cursor) loadMoreRef.current(cursor); } };
 }

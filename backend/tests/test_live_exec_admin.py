@@ -30,6 +30,8 @@ LIABILITY_WRITES = [
     ("POST", "external-liabilities/register", LIABILITY_BODY),
     ("POST", "external-liabilities/unregister", {**LIABILITY_IDENTITY, "expected_revision": 1}),
 ]
+POSITION_ID = "9e0322a9a6764c89afa08d8297a04918"
+POSITION_CLOSE_BODY = {"confirm": True, "reason": "人工核对手动平仓"}
 READS = ("config", "config/audit", "universe", "mappings", "external-positions", "remote-positions", "external-liabilities")
 WRITES = [
     ("PUT", "config", {"order_usd_max": 30, "expected_version": 2}),
@@ -44,6 +46,7 @@ WRITES = [
     *LIABILITY_WRITES,
     ("POST", "opening/pause", {"expected_paused": False}),
     ("POST", "opening/resume", {"expected_paused": True}),
+    ("POST", f"positions/{POSITION_ID}/close", POSITION_CLOSE_BODY),
 ]
 CSRF = {"Origin": "https://radar.test", "X-Live-Exec-CSRF": "1"}
 REAL_CLIENT = httpx.AsyncClient
@@ -92,6 +95,13 @@ def context(monkeypatch, audit_capture):
 
     def success(request):
         calls.append(request)
+        if request.url.path.startswith("/api/v1/positions/") and request.url.path.endswith("/close"):
+            pid = request.url.path.split("/")[4]
+            return httpx.Response(202, json={
+                "pair_id": pid, "request_id": "req-ok", "accepted": True,
+                "idempotent": False, "state": "CLOSING", "exit_reason": "manual_close",
+                "execution_status": "pending",
+            })
         return httpx.Response(200, json={"example": None, "market_key": "hyperliquid|future|xyz:XYZ"})
 
     install(success)
@@ -147,8 +157,12 @@ def test_production_https_origin_behind_plain_http_proxy(context):
 def test_write_passes_exact_path_body_admin_token_and_audits(context, caplog, method, path, body):
     _, client, calls, _ = context
     response = client.request(method, f"/api/live-exec/{path}", json=body)
-    assert response.status_code == 200
-    assert response.json()["data"]["market_key"] == "hyperliquid|future|xyz:XYZ"
+    if path.startswith("positions/") and path.endswith("/close"):
+        assert response.status_code == 202
+        assert response.json()["data"]["accepted"] is True
+    else:
+        assert response.status_code == 200
+        assert response.json()["data"]["market_key"] == "hyperliquid|future|xyz:XYZ"
     sent = calls[0]
     assert sent.url.path == f"/api/v1/{path}"
     assert sent.method == method
@@ -383,6 +397,8 @@ def test_action_preconditions_required_and_conflicts_preserved(context, caplog, 
         payload = {"error": "revision_conflict", "revision": body["expected_revision"] + 1}
     elif path.startswith("universe/"):
         payload = {"error": "status_conflict", "current_status": "u1:" + "b" * 64}
+    elif path.startswith("positions/"):
+        payload = {"error": "pair_not_active"}
     else:
         payload = {"error": "mapping_conflict", "current_status": "rejected", "current_multiplier": "0.001"}
     raw = json.dumps(payload, separators=(",", ":")).encode()
@@ -639,3 +655,83 @@ def test_liability_strict_json_query_and_method_boundary(context, method, path, 
     for action in ("unlock", "REGISTER", "register/extra"):
         assert client.post(f"/api/live-exec/external-liabilities/{action}", json=body).status_code in (400, 404)
     assert not calls
+
+
+def test_position_close_forwards_202_and_redacts_audit(context, caplog):
+    _, client, calls, install = context
+    upstream_data = {
+        "pair_id": POSITION_ID, "request_id": "req-123", "accepted": True, "idempotent": False,
+        "state": "CLOSING", "exit_reason": "manual_close", "execution_status": "pending",
+        "allow_close_position_api": True,
+    }
+
+    def accepted(request):
+        calls.append(request)
+        return httpx.Response(202, json=upstream_data, headers={"Set-Cookie": "bad=1", "X-Upstream": ADMIN_TOKEN})
+
+    install(accepted)
+    body = {"confirm": True, "reason": "private-manual-close-note", "allow_close_position_api": True}
+    resp = client.post(f"/api/live-exec/positions/{POSITION_ID}/close", json=body)
+    assert resp.status_code == 202
+    assert resp.json() == {"available": True, "data": upstream_data}
+    assert "set-cookie" not in resp.headers and "x-upstream" not in resp.headers
+    assert len(calls) == 1
+    assert calls[0].url.path == f"/api/v1/positions/{POSITION_ID}/close"
+    assert calls[0].headers["X-Api-Token"] == ADMIN_TOKEN
+    assert json.loads(calls[0].content) == body
+    fingerprint = hashlib.sha256(POSITION_ID.encode()).hexdigest()[:16]
+    assert fingerprint in caplog.text
+    assert '"allow_close_position_api":true' in caplog.text
+    assert "status=202" in caplog.text
+    assert POSITION_ID not in caplog.text
+    assert "private-manual-close-note" not in caplog.text
+    assert ADMIN_TOKEN not in caplog.text
+
+
+def test_position_close_validation_and_upstream_error_mapping(context):
+    _, client, calls, install = context
+    for bad_id in ("p1", "9E0322A9A6764C89AFA08D8297A04918", "bad.id", "a" * 33, "bad space", "bad%2fid"):
+        assert client.post(f"/api/live-exec/positions/{bad_id}/close", json=POSITION_CLOSE_BODY).status_code in (400, 404)
+    for bad_body in (
+        {"confirm": False, "reason": "ok"},
+        {"confirm": 1, "reason": "ok"},
+        {"reason": "ok"},
+        {"confirm": True},
+        {"confirm": True, "reason": "   "},
+        {"confirm": True, "reason": "x" * 201},
+        {"confirm": True, "reason": "bad\nline"},
+        {"confirm": True, "reason": "ok", "allow_close_position_api": "yes"},
+        {"confirm": True, "reason": "ok", "allow_close_position_api": 1},
+        {"confirm": True, "reason": "ok", "extra": True},
+    ):
+        assert client.post(f"/api/live-exec/positions/{POSITION_ID}/close", json=bad_body).status_code == 400
+    assert not calls
+
+    # 200 或异常受理体（accepted=false / pair_id 不符 / execution_status 不符）均必须被 502 拦截，绝不伪报成功
+    for bad_status, bad_payload in (
+        (200, {"pair_id": POSITION_ID, "accepted": True, "execution_status": "pending"}),
+        (202, {"pair_id": POSITION_ID, "accepted": False, "execution_status": "pending"}),
+        (202, {"pair_id": "0" * 32, "accepted": True, "execution_status": "pending"}),
+        (202, {"pair_id": POSITION_ID, "accepted": True, "execution_status": "done"}),
+    ):
+        install(lambda request, st=bad_status, pl=bad_payload: (calls.append(request), httpx.Response(st, json=pl))[1])
+        resp_bad = client.post(f"/api/live-exec/positions/{POSITION_ID}/close", json=POSITION_CLOSE_BODY)
+        assert resp_bad.status_code == (200 if False else 502)
+
+    def not_found(request):
+        calls.append(request)
+        return httpx.Response(404, json={"error": "pair_not_found"})
+
+    install(not_found)
+    resp404 = client.post(f"/api/live-exec/positions/{POSITION_ID}/close", json=POSITION_CLOSE_BODY)
+    assert resp404.status_code == 404
+    assert "未找到该持仓对" in resp404.json()["detail"]
+
+    # 409 仅透传白名单拒绝码，剥离任意上游诊断字段
+    install(lambda request: (calls.append(request), httpx.Response(409, json={"error": "pair_not_active", "secret_diag": "leak"}))[1])
+    resp409 = client.post(f"/api/live-exec/positions/{POSITION_ID}/close", json=POSITION_CLOSE_BODY)
+    assert resp409.status_code == 409 and resp409.json() == {"error": "pair_not_active"}
+
+    install(lambda request: (calls.append(request), httpx.Response(409, json={"error": "raw_internal_error", "detail": "leak"}))[1])
+    resp409_unknown = client.post(f"/api/live-exec/positions/{POSITION_ID}/close", json=POSITION_CLOSE_BODY)
+    assert resp409_unknown.status_code == 409 and resp409_unknown.json() == {"error": "conflict"}

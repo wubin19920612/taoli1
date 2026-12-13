@@ -29,3 +29,698 @@
 .live-exec-page .ant-card-head-title {
   white-space: nowrap;
 }
+
+/* ============================================================
+   CrossEx 快捷操控台（紧凑金融终端质感，明/暗双主题精致适配）
+   ============================================================ */
+.live-desk-shell {
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03);
+  overflow: hidden;
+}
+
+.live-desk-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  background: rgba(248, 250, 252, 0.72);
+  flex-wrap: wrap;
+}
+
+.live-desk-topbar-left,
+.live-desk-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.desk-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+  flex: none;
+}
+
+.desk-status-dot.is-ok {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18);
+}
+
+.desk-status-dot.is-warn {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.2);
+}
+
+.desk-status-dot.is-danger {
+  background: #f43f5e;
+  box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.22);
+}
+
+.desk-status-dot.is-idle {
+  background: #94a3b8;
+}
+
+.desk-title {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: #0f172a;
+}
+
+.desk-meta-pill {
+  font-size: 12px;
+  line-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.05);
+  color: #475569;
+  font-weight: 500;
+}
+
+.desk-lock-pill {
+  font-size: 11px;
+  line-height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-weight: 600;
+}
+
+.desk-head-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.desk-head-btn:hover:not(:disabled) {
+  border-color: #2563eb;
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.04);
+}
+
+.desk-head-btn-muted,
+.desk-head-btn:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+  background: rgba(148, 163, 184, 0.08);
+  border-style: dashed;
+}
+
+.live-desk-feedback {
+  padding: 10px 18px 0;
+}
+
+.live-desk-grid {
+  display: grid;
+  grid-template-columns: minmax(250px, 340px) minmax(0, 1fr);
+  gap: 18px;
+  padding: 16px 20px;
+  align-items: center;
+}
+
+@media (max-width: 960px) {
+  .live-desk-grid {
+    grid-template-columns: 1fr;
+    gap: 14px;
+    padding: 14px 16px;
+  }
+}
+
+.live-desk-brand {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 16px;
+  border-right: 1px solid rgba(15, 23, 42, 0.07);
+}
+
+@media (max-width: 960px) {
+  .live-desk-brand {
+    padding-right: 0;
+    padding-bottom: 12px;
+    border-right: none;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  }
+}
+
+.desk-venue-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.desk-brand-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.14), rgba(14, 165, 233, 0.08));
+  color: #2563eb;
+  flex: none;
+}
+
+.desk-venue-name-wrap {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.25;
+}
+
+.desk-venue-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.desk-venue-sub {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.desk-margin-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.desk-margin-main {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.desk-currency {
+  font-size: 13px;
+  font-weight: 600;
+  color: #475569;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.desk-equity-num {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #0f172a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.desk-margin-subrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #64748b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.desk-margin-subrow strong {
+  color: #1e293b;
+  font-weight: 600;
+}
+
+.desk-sep {
+  opacity: 0.45;
+}
+
+/* 右侧紧凑行清单（与截图一脉相承，视觉层次更克制精致） */
+.live-desk-ledger {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.desk-ledger-row {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.15fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.05);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.desk-ledger-row:hover {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.18);
+}
+
+.desk-ledger-row-muted {
+  background: rgba(248, 250, 252, 0.55);
+}
+
+@media (max-width: 640px) {
+  .desk-ledger-row {
+    grid-template-columns: 1fr auto;
+    row-gap: 4px;
+  }
+  .desk-row-mid {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
+
+.desk-row-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.desk-row-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #1e293b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.desk-row-mid {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+}
+
+.desk-row-qty {
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.desk-row-pnl {
+  font-size: 12px;
+  min-width: 72px;
+  text-align: right;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.desk-pos {
+  color: #047857 !important;
+}
+
+.desk-neg {
+  color: #e11d48 !important;
+}
+
+.desk-row-actions,
+.live-table-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+/* 1-char 语义微徽章（复刻截图「保 / 余 / 现」语言） */
+.desk-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  flex: none;
+}
+
+.desk-badge-margin {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+
+.desk-badge-ok,
+.desk-badge-long {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+}
+
+.desk-badge-danger,
+.desk-badge-short {
+  background: rgba(244, 63, 94, 0.14);
+  color: #e11d48;
+}
+
+.desk-badge-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+.desk-badge-info {
+  background: rgba(14, 165, 233, 0.14);
+  color: #0284c7;
+}
+
+.desk-badge-ext {
+  background: rgba(139, 92, 246, 0.13);
+  color: #7c3aed;
+}
+
+/* 行内胶囊操作按钮（复刻截图「划 / 补 / 卖」紧凑感并做精致微交互） */
+.desk-pill-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 22px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: #ffffff;
+  color: #334155;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.desk-pill-close:hover:not(:disabled) {
+  border-color: #2563eb;
+  color: #2563eb;
+  background: rgba(37, 99, 235, 0.06);
+  transform: translateY(-0.5px);
+}
+
+.desk-pill-dust {
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.desk-pill-dust:hover:not(:disabled) {
+  border-color: #d97706;
+  background: rgba(245, 158, 11, 0.14);
+  transform: translateY(-0.5px);
+}
+
+.desk-pill-dust-hot {
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #e11d48;
+  background: rgba(244, 63, 94, 0.08);
+}
+
+.desk-pill-dust-hot:hover:not(:disabled) {
+  border-color: #e11d48;
+  background: rgba(244, 63, 94, 0.16);
+  transform: translateY(-0.5px);
+}
+
+.desk-pill-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.desk-readonly-tag {
+  font-size: 11px;
+  line-height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.14);
+  color: #64748b;
+  font-weight: 500;
+}
+
+.desk-empty-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(248, 250, 252, 0.6);
+  border: 1px dashed rgba(15, 23, 42, 0.1);
+}
+
+.desk-empty-text {
+  font-size: 12.5px;
+  color: #64748b;
+}
+
+/* 确认弹窗样式 */
+.live-close-summary {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.03);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-close-summary-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.live-close-legs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.live-close-leg-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.live-close-leg-venue {
+  font-weight: 700;
+}
+
+.live-close-leg-raw {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.live-close-reason-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.live-close-leg-route {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.15);
+  font-size: 11px;
+}
+
+.live-close-leg-notional {
+  margin-left: auto;
+  font-weight: 600;
+}
+
+.live-close-dust-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(15, 23, 42, 0.02);
+}
+
+.live-close-dust-box.is-armed {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+/* ============================================================
+   WinMemPulse 深海暗夜金融终端适配（.taoli-theme-dark）
+   ============================================================ */
+.taoli-theme-dark .live-desk-shell {
+  border-color: rgba(148, 163, 184, 0.16);
+  background: linear-gradient(160deg, #111a2e 0%, #0d1526 100%);
+  box-shadow: 0 8px 28px rgba(2, 6, 23, 0.45), inset 0 1px 0 rgba(148, 163, 184, 0.08);
+}
+
+.taoli-theme-dark .live-desk-topbar {
+  border-bottom-color: rgba(148, 163, 184, 0.12);
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.taoli-theme-dark .desk-title,
+.taoli-theme-dark .desk-venue-name,
+.taoli-theme-dark .desk-equity-num,
+.taoli-theme-dark .desk-row-qty {
+  color: #f1f5f9;
+}
+
+.taoli-theme-dark .desk-venue-sub,
+.taoli-theme-dark .desk-margin-subrow,
+.taoli-theme-dark .desk-row-pnl,
+.taoli-theme-dark .desk-empty-text {
+  color: #94a3b8;
+}
+
+.taoli-theme-dark .desk-currency,
+.taoli-theme-dark .desk-row-code,
+.taoli-theme-dark .desk-margin-subrow strong {
+  color: #e2e8f0;
+}
+
+.taoli-theme-dark .desk-meta-pill {
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+}
+
+.taoli-theme-dark .desk-lock-pill {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.taoli-theme-dark .desk-brand-icon {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(16, 185, 129, 0.14));
+  color: #38bdf8;
+}
+
+.taoli-theme-dark .live-desk-brand {
+  border-color: rgba(148, 163, 184, 0.12);
+}
+
+.taoli-theme-dark .desk-head-btn {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+}
+
+.taoli-theme-dark .desk-head-btn:hover:not(:disabled) {
+  border-color: #38bdf8;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.taoli-theme-dark .desk-ledger-row {
+  background: rgba(15, 23, 42, 0.56);
+  border-color: rgba(148, 163, 184, 0.11);
+}
+
+.taoli-theme-dark .desk-ledger-row:hover {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.taoli-theme-dark .desk-ledger-row-muted {
+  background: rgba(15, 23, 42, 0.34);
+}
+
+.taoli-theme-dark .desk-badge-margin {
+  background: rgba(56, 189, 248, 0.18);
+  color: #38bdf8;
+}
+
+.taoli-theme-dark .desk-badge-ok,
+.taoli-theme-dark .desk-badge-long {
+  background: rgba(16, 185, 129, 0.2);
+  color: #34d399;
+}
+
+.taoli-theme-dark .desk-badge-danger,
+.taoli-theme-dark .desk-badge-short {
+  background: rgba(244, 63, 94, 0.2);
+  color: #fb7185;
+}
+
+.taoli-theme-dark .desk-badge-warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+
+.taoli-theme-dark .desk-badge-info {
+  background: rgba(56, 189, 248, 0.22);
+  color: #7dd3fc;
+}
+
+.taoli-theme-dark .live-close-leg-raw {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+.taoli-theme-dark .desk-badge-ext {
+  background: rgba(167, 139, 250, 0.2);
+  color: #c4b5fd;
+}
+
+.taoli-theme-dark .desk-pill-btn {
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #e2e8f0;
+}
+
+.taoli-theme-dark .desk-pill-close:hover:not(:disabled) {
+  border-color: #38bdf8;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.taoli-theme-dark .desk-pill-dust {
+  border-color: rgba(251, 191, 36, 0.38);
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.taoli-theme-dark .desk-pill-dust-hot {
+  border-color: rgba(251, 113, 133, 0.48);
+  color: #fb7185;
+  background: rgba(244, 63, 94, 0.16);
+}
+
+.taoli-theme-dark .desk-pos {
+  color: #34d399 !important;
+}
+
+.taoli-theme-dark .desk-neg {
+  color: #fb7185 !important;
+}
+
+.taoli-theme-dark .desk-readonly-tag {
+  background: rgba(148, 163, 184, 0.14);
+  color: #94a3b8;
+}
+
+.taoli-theme-dark .desk-empty-row {
+  background: rgba(15, 23, 42, 0.42);
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+.taoli-theme-dark .live-close-summary,
+.taoli-theme-dark .live-close-dust-box {
+  background: rgba(15, 23, 42, 0.65);
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+.taoli-theme-dark .live-close-dust-box.is-armed {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.1);
+}
