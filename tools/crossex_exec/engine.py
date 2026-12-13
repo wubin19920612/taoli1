@@ -82,6 +82,8 @@ from .market import REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrum
 from .prewarm import LIVE_FUNDING_TTL, Prewarmer
 from .open_interest import check_gate_send_oi, is_oi_routed, record_oi_failure
 from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
+
+_ORIG_UNIVERSE_MAPPINGS = Universe.mappings
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
 from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
@@ -844,7 +846,14 @@ class Engine:
         self._ws_maker_adverse_subreasons = Counter()
         self._ws_maker_unsent_reasons = Counter()
         self._ws_maker_dwell_ms = deque(maxlen=64)
+        self._ws_maker_send_stages_ms = {
+            k: deque(maxlen=128) for k in (
+                'lock_wait', 'prewrite_checks', 'intent_commit',
+                'authorize', 'release', 'total_execute',
+            )
+        }
         self._ws_stale_prefetch = Counter()
+        self._ws_stale_prefetch_err_sub = Counter()
         self._ws_stale_prefetch_ms = deque(maxlen=64)
         self._stale_prefetch_lock = threading.Lock()
         self._stale_prefetch_inflight = {}
@@ -863,6 +872,7 @@ class Engine:
         self._ws_bus_shadow = Counter()
         self._ws_f1_shadow = Counter()
         self._ws_optw3_diag = Counter()
+        self._optw3_confirmed_cache = None
         self._ws_peer_prefetch_lock = threading.Lock()
         self._ws_peer_prefetch_closed = False
         self._ws_peer_prefetch_gen = 0
@@ -882,6 +892,7 @@ class Engine:
             'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review', 'first_enqueue_to_review')}
         self._ws_recent = {}
         self._ws_preflight_retry = OrderedDict()
+        self._ws_bitget_settings_retry = OrderedDict()
         self._ws_retry_ready = set()
         self._ws_indep_reject = OrderedDict()
         self._ws_post_gate_funding_reject = OrderedDict()
@@ -982,6 +993,8 @@ class Engine:
         self.executor.pair_risk_journal = lambda: self._risk_journal(False)
         if hasattr(accounts, 'register_fee_change_callback'):
             accounts.register_fee_change_callback(self._on_fee_change)
+        if hasattr(accounts, 'register_bitget_settings_callback'):
+            accounts.register_bitget_settings_callback(self._on_bitget_settings_ready)
 
     def alert(self,reason,*,details=None,event_kind=None):
         with self._alert_lock:
@@ -1757,7 +1770,7 @@ class Engine:
                         raise ValueError('total_notional_limit')
             return available
 
-    def fetch_opening_books(self,instruments,*,timings=None,timeout_seconds=None):
+    def fetch_opening_books(self,instruments,*,timings=None,timeout_seconds=None,errors=None):
         # Both legs are refreshed together under the shared public limiter.
         try:
             fetch=getattr(self.market,'opening_books',None)
@@ -1765,6 +1778,8 @@ class Engine:
                 options = {'timings': timings}
                 if timeout_seconds is not None:
                     options['deadline'] = time.monotonic() + float(timeout_seconds)
+                if errors is not None:
+                    options['errors'] = errors
                 books = fetch(instruments, **_supported_options(fetch, **options))
             else:
                 books = self.market.books(instruments)
@@ -2428,11 +2443,40 @@ class Engine:
         return None
 
     def _optw3_confirmed_map(self):
-        confirmed = {}
         universe = getattr(self, 'universe', None)
         mappings_fn = getattr(universe, 'mappings', None)
         if not callable(mappings_fn):
-            return confirmed
+            return {}
+        store = getattr(self, 'store', None)
+        cache_key = None
+        if (isinstance(universe, Universe)
+                and getattr(universe, 'store', None) is store
+                and method_unhooked(universe, 'mappings', _ORIG_UNIVERSE_MAPPINGS)
+                and '_decisions_ro' not in getattr(universe, '__dict__', {})
+                and isinstance(store, Store)
+                and method_unhooked(store, 'meta', _ORIG_STORE_META)
+                and 'mapping_snapshot' not in getattr(store, '__dict__', {})
+                and 'symbol_mappings_snapshot' not in getattr(store, '__dict__', {})):
+            try:
+                with store.lock:
+                    if not store.db.in_transaction or store._in_clean_read_snapshot() or store._in_clean_prewrite_txn():
+                        rows = store.db.execute(
+                            "SELECT key, rev FROM meta_revision "
+                            "WHERE key IN ('mapping', 'universe_decisions', 'symbol_mappings')"
+                        ).fetchall()
+                        rev_map = {r[0]: r[1] for r in rows}
+                        cache_key = (
+                            id(universe), id(store), id(store.db),
+                            rev_map.get('mapping', 0),
+                            rev_map.get('universe_decisions', 0),
+                            rev_map.get('symbol_mappings', 0),
+                        )
+                        cached = getattr(self, '_optw3_confirmed_cache', None)
+                        if cached is not None and cached[0] == cache_key:
+                            return cached[1]
+            except Exception:
+                cache_key = None
+        confirmed = {}
         try:
             for mapping in mappings_fn():
                 if isinstance(mapping, dict) and mapping.get('status') == 'confirmed':
@@ -2444,6 +2488,10 @@ class Engine:
                             confirmed[mk] = (base, dec(qm))
         except Exception:
             return {}
+        if cache_key is not None:
+            frozen = MappingProxyType(confirmed)
+            self._optw3_confirmed_cache = (cache_key, frozen)
+            return frozen
         return confirmed
 
     def _optw3_leg_ref_factor(self, inst, base, confirmed):
@@ -6528,6 +6576,7 @@ class Engine:
             if old is not None:
                 old(None)
             self._ws_preflight_retry.clear()
+            self._ws_bitget_settings_retry.clear()
             self._ws_indep_reject.clear()
             self._ws_post_gate_funding_reject.clear()
             self._ws_retry_ready.clear()
@@ -6628,6 +6677,45 @@ class Engine:
             revision = self._ws_recent.get(key)
             if versions and revision and len(revision) > 2 and versions(key) != revision[2]:
                 self._requeue_ws_preflight(key, candidate, legs)
+
+    def _remember_bitget_settings_retry(self, candidate, legs, seen_ver):
+        retry = getattr(self, '_ws_bitget_settings_retry', None)
+        if retry is None:
+            return
+        key = (candidate.buy_key, candidate.sell_key)
+        with self._ws_retry_lock:
+            now = self.clock()
+            for old_key, (old_cand, _) in list(retry.items()):
+                if not 0 <= now - old_cand.received_at <= 1:
+                    del retry[old_key]
+            if not 0 <= now - candidate.received_at <= 1:
+                return
+            retry[key] = (candidate, tuple(legs))
+            retry.move_to_end(key)
+            if len(retry) > 32:
+                retry.popitem(last=False)
+            if (getattr(self.accounts, '_bitget_settings_version', 0) != seen_ver
+                    and getattr(self.accounts, '_bitget_settings_cache', None) is not None
+                    and getattr(self.accounts, '_bitget_leverage_writes_inflight', 0) == 0
+                    and not getattr(self, 'shutdown_requested', False)
+                    and not getattr(self, 'stops', None)):
+                entry = retry.pop(key, None)
+                if entry is not None:
+                    self._requeue_ws_preflight(key, entry[0], entry[1])
+
+    def _on_bitget_settings_ready(self):
+        retry = getattr(self, '_ws_bitget_settings_retry', None)
+        if retry is None or getattr(self, 'shutdown_requested', False) or getattr(self, 'stops', None):
+            return
+        with self._ws_retry_lock:
+            if not retry:
+                return
+            now = self.clock()
+            items = list(retry.items())
+            retry.clear()
+            for key, (candidate, legs) in items:
+                if 0 <= now - candidate.received_at <= 1:
+                    self._requeue_ws_preflight(key, candidate, legs)
 
     def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None, sample_times=None):
         is_v2 = self._uses_v2_baseline(instruments)
@@ -6848,6 +6936,9 @@ class Engine:
         dwell_samples = getattr(self, '_ws_maker_dwell_ms', None)
         if dwell_samples:
             lifecycle['resting_dwell_ms'] = summary(dwell_samples)
+        send_stages = getattr(self, '_ws_maker_send_stages_ms', None)
+        if send_stages and any(send_stages.values()):
+            lifecycle['send_stages_ms'] = {k: summary(v) for k, v in send_stages.items() if v}
         if lifecycle:
             stages['maker_lifecycle'] = lifecycle
         prefetch_lock = getattr(self, '_stale_prefetch_lock', None)
@@ -6856,16 +6947,27 @@ class Engine:
             with prefetch_lock:
                 counts = getattr(self, '_ws_stale_prefetch', None)
                 latency = getattr(self, '_ws_stale_prefetch_ms', None)
+                err_sub = getattr(self, '_ws_stale_prefetch_err_sub', None)
                 if counts or latency or ws_ts_gaps:
                     out_counts = dict(counts or {})
                     if ws_ts_gaps:
                         out_counts['ws_ts_fault_gaps'] = int(ws_ts_gaps)
-                    stages['stale_prefetch'] = dict(counts=out_counts,
-                                                    latency_ms=summary(latency or deque()))
+                    pf_out = dict(counts=out_counts, latency_ms=summary(latency or deque()))
+                    if err_sub:
+                        pf_out['rest_error_subreasons'] = dict(err_sub)
+                    stages['stale_prefetch'] = pf_out
         try:
             ws_markets = getattr(self, 'ws_markets', {})
             if ws_markets and hasattr(self.accounts, 'fee_coverage_for'):
                 stages['fee_coverage'] = self.accounts.fee_coverage_for(ws_markets.values())
+        except Exception:
+            pass
+        try:
+            if hasattr(self.accounts, 'bitget_settings_diag'):
+                bg_diag = self.accounts.bitget_settings_diag()
+                if any(v for k, v in bg_diag.items()
+                       if k not in ('cache_present', 'writes_inflight', 'version', 'snapshot_skip_hook')):
+                    stages['bitget_settings'] = bg_diag
         except Exception:
             pass
         optw3_diag = getattr(self, '_ws_optw3_diag', None)
@@ -6967,6 +7069,11 @@ class Engine:
             optw3_fp = optw3_policy_fingerprint()
             if any(m != 'off' for _, m in optw3_fp):
                 revision += (optw3_fp,)
+            if (os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') != '0'
+                    and any(leg.market.exchange == 'bitget' for leg in legs)):
+                bg_ver = getattr(self.accounts, '_bitget_settings_version', 0)
+                if type(bg_ver) is int and bg_ver > 0:
+                    revision += (('bitget_settings', bg_ver),)
             optw3_ff_now = optw3_funding_fingerprint()
             with self._ws_retry_lock:
                 duplicate = self._ws_recent.get(key) == revision
@@ -7647,6 +7754,7 @@ class Engine:
                 f1_reject = (candidate is not None
                              and self._f1_shadow_reject(candidate, instruments, baseline, values, out=f1_ctx))
                 pending_leverage = None
+                bg_ver_before = getattr(self.accounts, '_bitget_settings_version', 0)
                 try:
                     if (item is not None or hot or nonblocking_shadow) and isinstance(self.accounts, Accounts):
                         self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=True)
@@ -7659,6 +7767,8 @@ class Engine:
                     pending_leverage = mismatch
                 except BitgetLeverageSkipped as error:
                     book_screening.close()  # record_leverage_outcome writes its audit
+                    if error.cause == 'settings_cache_miss' and candidate is not None and not claimed and ws_legs:
+                        self._remember_bitget_settings_retry(candidate, ws_legs, bg_ver_before)
                     outcome = 'leverage_set_skipped'
                     record_leverage_outcome(self.store, error, exchange='bitget', symbol=error.symbol,
                                             step='check_instruments', outcome=outcome)
@@ -7861,8 +7971,13 @@ class Engine:
                 if self.clock()-now > 120:
                     raise AdmissionError('open_gate_changed')
                 claim_ws = (identity, context) if (candidate is not None and not claimed) else None
+                maker_hint = baseline_hints[0] if baseline_hints else None
+                maker_opts = dict(item=item, context=context, claim_ws=claim_ws)
+                if (maker_hint is not None
+                        and 'baseline_hint' in inspect.signature(self._open_maker_pair).parameters):
+                    maker_opts['baseline_hint'] = maker_hint
                 return self._open_maker_pair(identity, base, instruments, books, fill, funding, turnovers,
-                                             evidence, config, item=item, context=context, claim_ws=claim_ws)
+                                             evidence, config, **maker_opts)
             open_stack.enter_context(self._opening_inflight())
             allowed = self.can_open()
             if not allowed and self._certify_refresh_pending_locally() and self.can_open():
@@ -8091,37 +8206,48 @@ class Engine:
         self.check_new_risk(values)
         if not self.can_open():
             raise ValueError('open_gate_changed')
+        prewrite_err = None
         with self.store.transaction():
-            if self.account_cache.version != account_version:
-                raise ValueError('open_gate_changed')
-            self.check_send_config(pair, instruments)
-            active = self.store.pairs(active=True)
-            if len(active) >= min(3, values['max_open_pairs']) or any(p['base'] == pair['base'] for p in active):
-                raise ValueError('position_limit')
-            self.check_cached_volumes(instruments, values)
-            if self.fees_for(instruments) != fees:
-                raise ValueError('fees_changed')
-            limits = self.opening_limits.restricted(values)
-            self._check_funding(limits, pair['funding'], values=values, now=self.clock(),
-                                instruments=instruments,
-                                allow_favorable=(pair.get('optw3_funding_grant') is not None), record_diag=False)
-            exposure = self.limits.exposure(self.account_cache.read())
-            planned = dec(pair['fill']['quantity']) * sum(map(dec, pair['fill']['limits']))
-            if exposure + planned > min(self.limits.total, dec(values['max_total_open_usd'])):
-                raise ValueError('total_notional_limit')
-            now = self.clock()
-            for leg in pair['sizing']['oi_legs_used']:
-                if not 0 <= dec(now) - dec(pair['open_interests'][leg]['at']) <= 300:
-                    raise AdmissionError('oi_missing')
-            if any(not 0 <= now-row['captured_at'] <= 300
-                   or dec(row['next'])-dec(now) < open_buffer_seconds(row) for row in pair['funding']):
-                raise AdmissionError('funding_unknown_or_near')
-            limits.books(pair['last_books'], now)
-            if (self._current_pause_epoch() != item.pause_epoch or self._last_stop_mtime_ns is not None
-                    or self.store.meta('state') in ('HALTING', 'HALTED') or self.clock() >= item.expires_at):
-                raise ValueError('open_gate_changed')
-            self.store.pair(pair)
-            self.store.complete_watch_open(item.trigger_id, pair['id'])
+            txn_start = getattr(getattr(self.store, 'db', None), 'total_changes', None)
+            try:
+                if self.account_cache.version != account_version:
+                    raise ValueError('open_gate_changed')
+                self.check_send_config(pair, instruments)
+                active = self.store.pairs(active=True)
+                if len(active) >= min(3, values['max_open_pairs']) or any(p['base'] == pair['base'] for p in active):
+                    raise ValueError('position_limit')
+                self.check_cached_volumes(instruments, values)
+                if self.fees_for(instruments) != fees:
+                    raise ValueError('fees_changed')
+                limits = self.opening_limits.restricted(values)
+                self._check_funding(limits, pair['funding'], values=values, now=self.clock(),
+                                    instruments=instruments,
+                                    allow_favorable=(pair.get('optw3_funding_grant') is not None), record_diag=False)
+                exposure = self.limits.exposure(self.account_cache.read())
+                planned = dec(pair['fill']['quantity']) * sum(map(dec, pair['fill']['limits']))
+                if exposure + planned > min(self.limits.total, dec(values['max_total_open_usd'])):
+                    raise ValueError('total_notional_limit')
+                now = self.clock()
+                for leg in pair['sizing']['oi_legs_used']:
+                    if not 0 <= dec(now) - dec(pair['open_interests'][leg]['at']) <= 300:
+                        raise AdmissionError('oi_missing')
+                if any(not 0 <= now-row['captured_at'] <= 300
+                       or dec(row['next'])-dec(now) < open_buffer_seconds(row) for row in pair['funding']):
+                    raise AdmissionError('funding_unknown_or_near')
+                limits.books(pair['last_books'], now)
+                if (self._current_pause_epoch() != item.pause_epoch or self._last_stop_mtime_ns is not None
+                        or self.store.meta('state') in ('HALTING', 'HALTED') or self.clock() >= item.expires_at):
+                    raise ValueError('open_gate_changed')
+            except Exception as exc:
+                if txn_start is not None and self.store.db.total_changes == txn_start:
+                    prewrite_err = exc
+                else:
+                    raise
+            if prewrite_err is None:
+                self.store.pair(pair)
+                self.store.complete_watch_open(item.trigger_id, pair['id'])
+        if prewrite_err is not None:
+            raise prewrite_err
 
     def new_intent(self,pair,leg,quantity,price,reduce,estimate=None):
         i=Instrument.load(pair['instruments'][leg])
@@ -8138,13 +8264,17 @@ class Engine:
                 self.ws_latency['local_receipt_to_write'].append(max(stamps) - pair['received_at'] * 1000)
 
     def _claim_ws(self, identity, context):
+        duplicate = False
         with self.store.transaction():
             if not self.store.claim(identity, context):
-                raise AdmissionError('duplicate_trigger')
-            self.store.event('TRIGGER', dict(id=identity, **context))
+                duplicate = True
+            else:
+                self.store.event('TRIGGER', dict(id=identity, **context))
+        if duplicate:
+            raise AdmissionError('duplicate_trigger')
 
     def _open_maker_pair(self, identity, base, instruments, books, quote, funding, turnovers, evidence, config, *,
-                         item=None, context=None, claim_ws=None):
+                         item=None, context=None, claim_ws=None, baseline_hint=None):
         values, reservation = config['values'], dict(quote['reservation'])
         if quote.get('optw3_funding_grant') is not None:
             reservation['optw3_funding_grant'] = deepcopy(quote['optw3_funding_grant'])
@@ -8152,65 +8282,88 @@ class Engine:
         fees = quote['taker_fees']
         fill = dict(quote, buy=dict(vwap=quote['limits'][0]), sell=dict(vwap=quote['limits'][1]),
                     fee_a=fees[0], fee_b=fees[1], convergence_fraction=values['convergence_fraction'])
+        send_stages = getattr(self, '_ws_maker_send_stages_ms', None)
         with self._opening_inflight():
             # 在持有 executor.lock 与写事务之前预热并先验单合约冷却，确保事务内复查命中 O(1) 缓存且锁外完成潜在重放。
             self._check_instrument_cooldowns(instruments)
+            prewrite_err = None
+            t_enter = time.monotonic()
+            t_locked = t_checked = None
             with self.executor.lock, self.store.transaction():
-                now = self.clock()
-                active = self.store.pairs(active=True)
-                if (not self.can_open() or self.settings.read() != config or len(active) >= min(3, values['max_open_pairs'])
-                        or any(p['base'] == base for p in active)):
-                    raise ValueError('open_gate_changed')
-                self._check_instrument_cooldowns(instruments, now, allow_replay=False)
-                epoch = self._current_pause_epoch()
-                if item and (epoch != item.pause_epoch or now >= item.expires_at):
-                    raise ValueError('open_gate_changed')
-                anchor = require_program_proof(self.store, self.account_cache.read(), now) if self.live else self.store.meta('external_income')
-                if instruments[0].spec.quote != instruments[1].spec.quote:
-                    # 跨币种 maker 入场必原子持久化已核验的交易级 FX 证据，便于 /positions 与 /trades 重建入场价差。
-                    if fill.get('fx_band') is not None:
-                        fill['fx_band'] = deepcopy(require_trading_fx(fill['fx_band'], now, coin='USDC'))
-                    else:
-                        fill['fx_band'] = deepcopy(self._trading_fx_band(instruments, now))
-                if claim_ws is not None:
-                    self._claim_ws(*claim_ws)
-                expires_at = now + float(values['maker_ttl_seconds'])
-                if quote.get('optw3_funding_grant') is not None:
-                    stress_raw = values.get('funding_stress_seconds')
-                    stress_eff = max(600, stress_raw if type(stress_raw) is int else 0)
-                    f_deadline = min(float(row['next']) for row in funding) - 7200.0 - float(stress_eff)
-                    expires_at = min(expires_at, f_deadline)
-                    if expires_at <= now:
+                t_locked = time.monotonic()
+                txn_start = getattr(getattr(self.store, 'db', None), 'total_changes', None)
+                try:
+                    now = self.clock()
+                    active = self.store.pairs(active=True)
+                    if (not self.can_open() or self.settings.read() != config or len(active) >= min(3, values['max_open_pairs'])
+                            or any(p['base'] == base for p in active)):
                         raise ValueError('open_gate_changed')
-                pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
-                            entry_mode='maker_taker', maker_phase='POST_SENT', maker_reservation=reservation,
-                            certified_proof_anchor=deepcopy(anchor), expires_at=expires_at,
-                            watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
-                            open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
-                            instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
-                            funding_exit_deadline=float(earliest_exit_deadline(funding)), turnovers=turnovers,
-                            config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
-                            remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
-                            next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
-                            **(context or {}))
-                if quote.get('optw3_funding_grant') is not None:
-                    pair['optw3_funding_grant'] = deepcopy(quote['optw3_funding_grant'])
-                    self._record_optw3_diag('live_rescued:favorable_funding')
-                maker_aster_bucket = self._aster_bucket(instruments, turnovers)
-                if maker_aster_bucket is not None:
-                    self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
-                intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
-                              role='maker_open', time_in_force='POC')
-                pair['maker_cid'] = intent['cid']
-                self.store.pair(pair)
-                self.executor.prepare(intent)
-                if item:
-                    self.store.complete_watch_open(identity, pair['id'])
+                    self._check_instrument_cooldowns(instruments, now, allow_replay=False)
+                    epoch = self._current_pause_epoch()
+                    if item and (epoch != item.pause_epoch or now >= item.expires_at):
+                        raise ValueError('open_gate_changed')
+                    anchor = require_program_proof(self.store, self.account_cache.read(), now) if self.live else self.store.meta('external_income')
+                    if instruments[0].spec.quote != instruments[1].spec.quote:
+                        # 跨币种 maker 入场必原子持久化已核验的交易级 FX 证据，便于 /positions 与 /trades 重建入场价差。
+                        if fill.get('fx_band') is not None:
+                            fill['fx_band'] = deepcopy(require_trading_fx(fill['fx_band'], now, coin='USDC'))
+                        else:
+                            fill['fx_band'] = deepcopy(self._trading_fx_band(instruments, now))
+                    expires_at = now + float(values['maker_ttl_seconds'])
+                    if quote.get('optw3_funding_grant') is not None:
+                        stress_raw = values.get('funding_stress_seconds')
+                        stress_eff = max(600, stress_raw if type(stress_raw) is int else 0)
+                        f_deadline = min(float(row['next']) for row in funding) - 7200.0 - float(stress_eff)
+                        expires_at = min(expires_at, f_deadline)
+                        if expires_at <= now:
+                            raise ValueError('open_gate_changed')
+                    if claim_ws is not None:
+                        self._claim_ws(*claim_ws)
+                except Exception as exc:
+                    if txn_start is not None and self.store.db.total_changes == txn_start:
+                        prewrite_err = exc
+                    else:
+                        raise
+                t_checked = time.monotonic()
+                if prewrite_err is None:
+                    pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
+                                entry_mode='maker_taker', maker_phase='POST_SENT', maker_reservation=reservation,
+                                certified_proof_anchor=deepcopy(anchor), expires_at=expires_at,
+                                watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
+                                open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
+                                instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
+                                funding_exit_deadline=float(earliest_exit_deadline(funding)), turnovers=turnovers,
+                                config_at_open=config, sizing=quote['sizing'], open_interests=quote['open_interests'],
+                                remaining=['0','0'], last_books=[b.to_dict() for b in books], last_good=[b.received_at for b in books],
+                                next_track=now+3, single_failure=False, repair_attempts=0, round=0, H_filled='0', hedge_attempts=0,
+                                **(context or {}))
+                    if quote.get('optw3_funding_grant') is not None:
+                        pair['optw3_funding_grant'] = deepcopy(quote['optw3_funding_grant'])
+                        self._record_optw3_diag('live_rescued:favorable_funding')
+                    maker_aster_bucket = self._aster_bucket(instruments, turnovers)
+                    if maker_aster_bucket is not None:
+                        self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
+                    intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
+                                  role='maker_open', time_in_force='POC')
+                    pair['maker_cid'] = intent['cid']
+                    self.store.pair(pair)
+                    self.executor.prepare(intent)
+                    if item:
+                        self.store.complete_watch_open(identity, pair['id'])
+            t_committed = time.monotonic()
+            if send_stages is not None and t_locked is not None and t_checked is not None:
+                send_stages['lock_wait'].append((t_locked - t_enter) * 1000.0)
+                send_stages['prewrite_checks'].append((t_checked - t_locked) * 1000.0)
+                if prewrite_err is None:
+                    send_stages['intent_commit'].append((t_committed - t_checked) * 1000.0)
+            if prewrite_err is not None:
+                raise prewrite_err
             if item:
                 self._watch.pop(item.key, None)
             maker_reject = {}
             _reject_reason = self._sanitize_reject_reason
             def authorize(order):
+                t_auth = time.monotonic()
                 try:
                     current = self.store.get_pair(pair['id']) or {}
                     if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
@@ -8231,11 +8384,16 @@ class Engine:
                     if not self._can_open({order['cid']}, reserved_pair=pair['id']):
                         raise ValueError('open_gate_changed')
                     def release():
+                        t_rel = time.monotonic()
                         try:
                             self.check_order(order)
                             if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
                                 raise ValueError('open_gate_changed')
-                            used_books = self._maker_release(pair, order, instruments, books)
+                            rel_opts = ({'baseline_hint': baseline_hint}
+                                        if baseline_hint is not None
+                                        and 'baseline_hint' in inspect.signature(self._maker_release).parameters
+                                        else {})
+                            used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
                             # _maker_release 读盘/费率后复核账户快照 10s TTL、停机状态、订单限额，并在退出 SQLite 快照后纯内存复核最终时钟下的所有截止线。
                             snap_post = self.account_cache.read()
                             if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
@@ -8267,13 +8425,22 @@ class Engine:
                             maker_reject['stage'] = 'release'
                             maker_reject['reason'] = _reject_reason(error)
                             raise
+                        finally:
+                            if send_stages is not None:
+                                send_stages['release'].append((time.monotonic() - t_rel) * 1000.0)
                     return release
                 except Exception as error:
                     if 'reason' not in maker_reject:
                         maker_reject['stage'] = 'send'
                         maker_reject['reason'] = _reject_reason(error)
                     raise
+                finally:
+                    if send_stages is not None:
+                        send_stages['authorize'].append((time.monotonic() - t_auth) * 1000.0)
+            t_exec = time.monotonic()
             order = self.executor.execute_maker_open(intent, authorize_send=authorize)
+            if send_stages is not None:
+                send_stages['total_execute'].append((time.monotonic() - t_exec) * 1000.0)
         self._record_ws_write(pair, [order])
         if order['state'] in ('UNSENT','REJECTED','SHADOW'):
             if order['state'] == 'UNSENT':
@@ -8325,7 +8492,7 @@ class Engine:
             raise ValueError('open_gate_changed')
         return tightened
 
-    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None):
+    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None, baseline_hint=None):
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
         reservation = pair['maker_reservation']
@@ -8335,7 +8502,11 @@ class Engine:
         baseline = dec(pair['baseline_at_open'])
         if posting:
             self._check_instrument_cooldowns(instruments, allow_replay=False)
-            state = self._require_pair_baseline(pair['base'], instruments, persist_unchanged=False)
+            req_opts = dict(persist_unchanged=False)
+            if (baseline_hint is not None
+                    and method_unhooked(self, '_require_pair_baseline', _ORIG_ENGINE_REQUIRE_PAIR_BASELINE)):
+                req_opts['baseline_hint'] = baseline_hint
+            state = self._require_pair_baseline(pair['base'], instruments, **req_opts)
             limits.flat(state)
         has_f_grant = pair.get('optw3_funding_grant') is not None
         crypto_rel_ok = self._optw3_cex_crypto_eligible(instruments)
@@ -9421,7 +9592,7 @@ class Engine:
         try:
             if is_live:
                 live_ctx = (mode, pair_id, maker_cid, gen, expected_epoch,
-                            ws_session, phase3_version, values, instruments, task_fault_ver)
+                            ws_session, phase3_version, values, instruments, task_fault_ver, sync_token)
                 future = pool.submit(self._run_hedge_shadow_prefetch, hedge_inst, dict(reservation),
                                      remaining_qty, max_age, timeout, live_ctx)
             else:
@@ -9468,7 +9639,8 @@ class Engine:
                             and pend['ws_session'] == ws_session
                             and pend['phase3_version'] == phase3_version
                             and pend['expected_epoch'] == expected_epoch
-                            and pend['fault_ver'] == task_fault_ver):
+                            and pend['fault_ver'] == task_fault_ver
+                            and (sync_token is None or pend.get('token') is sync_token)):
                         pend['submit_failed'] = True
                         should_notify = True
             if should_notify:
@@ -9479,8 +9651,12 @@ class Engine:
 
     def _run_hedge_shadow_prefetch(self, hedge_inst, reservation, remaining_qty, max_age, timeout,
                                    live_ctx=None):
+        sync_token = None
         if live_ctx is not None:
-            if len(live_ctx) >= 10:
+            if len(live_ctx) >= 11:
+                (mode, pair_id, maker_cid, gen, expected_epoch,
+                 ws_session, phase3_version, values, instruments, task_fault_ver, sync_token) = live_ctx[:11]
+            elif len(live_ctx) >= 10:
                 (mode, pair_id, maker_cid, gen, expected_epoch,
                  ws_session, phase3_version, values, instruments, task_fault_ver) = live_ctx[:10]
             else:
@@ -9494,20 +9670,29 @@ class Engine:
         lock = getattr(self, '_stale_prefetch_lock', None)
         counts = getattr(self, '_ws_stale_prefetch', None)
         latency = getattr(self, '_ws_stale_prefetch_ms', None)
+        err_sub = getattr(self, '_ws_stale_prefetch_err_sub', None)
         if lock is None or counts is None or latency is None:
             return
         started = time.monotonic()
         elapsed_ms = None
         outcome = 'rest_error'
+        rest_err_kind = None
         rest_book = None
         fetched_mono = None
         should_wake = False
+        timings_out = []
+        errors_out = []
         try:
-            rest_book = self.fetch_opening_books([hedge_inst], timeout_seconds=timeout)[0]
+            if method_unhooked(self, 'fetch_opening_books', _ORIG_ENGINE_FETCH_OPENING_BOOKS):
+                rest_book = self.fetch_opening_books(
+                    [hedge_inst], timings=timings_out, timeout_seconds=timeout, errors=errors_out
+                )[0]
+            else:
+                rest_book = self.fetch_opening_books([hedge_inst], timeout_seconds=timeout)[0]
             fetched_mono = time.monotonic()
-            elapsed_ms = (fetched_mono - started) * 1000
             if rest_book is None:
                 raise ValueError('rest_book_none')
+            elapsed_ms = (fetched_mono - started) * 1000
             nu_kw = {}
             if mode == 'live' and hedge_inst.spec.quote != 'USDT' and 'hedge_exec_max_usd' in reservation:
                 if reservation.get('hedge_leg') != 1 or instruments is None or values is None:
@@ -9527,11 +9712,26 @@ class Engine:
                 outcome = 'rest_stale'
             else:
                 outcome = 'rest_fresh_adverse'
-        except Exception:
-            pass
+        except Exception as exc:
+            t_row = timings_out[0] if timings_out and isinstance(timings_out[0], dict) else None
+            err_cls = errors_out[0] if errors_out and isinstance(errors_out[0], type) else None
+            if t_row and t_row.get('limiter_blocked'):
+                rest_err_kind = 'rest_err_limiter'
+            elif (err_cls is not None and issubclass(err_cls, TimeoutError)) or isinstance(exc, TimeoutError):
+                rest_err_kind = 'rest_err_timeout'
+            elif (err_cls is not None and issubclass(err_cls, OSError)) or isinstance(exc, OSError):
+                rest_err_kind = 'rest_err_http'
+            elif ((err_cls is not None and issubclass(err_cls, (ValueError, KeyError, TypeError, IndexError, ArithmeticError)))
+                  or (isinstance(exc, (ValueError, KeyError, TypeError, IndexError, ArithmeticError))
+                      and str(exc) != 'rest_book_none')):
+                rest_err_kind = 'rest_err_parse'
+            else:
+                rest_err_kind = 'rest_err_other'
         finally:
             with lock:
                 counts[outcome] += 1
+                if outcome == 'rest_error' and rest_err_kind is not None and err_sub is not None:
+                    err_sub[rest_err_kind] += 1
                 if elapsed_ms is not None:
                     latency.append(elapsed_ms)
                 if (mode == 'live'
@@ -9578,8 +9778,9 @@ class Engine:
                             and pend['ws_session'] == ws_session
                             and pend['phase3_version'] == phase3_version
                             and pend['expected_epoch'] == expected_epoch
-                            and (task_fault_ver is None or pend['fault_ver'] == task_fault_ver)):
-                        # 仅同身份/同水位任务先发布缓存再标记完成并唤醒复查，防止旧任务干扰新窗口。
+                            and (task_fault_ver is None or pend['fault_ver'] == task_fault_ver)
+                            and (sync_token is None or pend.get('token') is sync_token)):
+                        # 仅同身份/同水位/同令牌任务先发布缓存再标记完成并唤醒复查，防止旧任务干扰新窗口。
                         pend['completed'] = True
                         should_wake = True
         if should_wake:
@@ -9757,6 +9958,8 @@ class Engine:
                     if phase == 'RESTING' and row['state'] != 'UNKNOWN':
                         self._cancel_maker(pair, row, 'maker_status_unavailable')
                         return
+                # 订单轮询可能经历网络阻塞，后续成交停留与微量超时判定须使用最新时钟。
+                now = self.clock()
             if row['state'] == 'UNKNOWN':
                 pair['maker_phase'] = 'RECOVERY'
                 self.alert('unknown_order')
@@ -11642,6 +11845,7 @@ _ORIG_ENGINE_WS_BASELINE_READY = Engine._ws_baseline_ready
 _ORIG_ENGINE_REQUIRE_PAIR_BASELINE = Engine._require_pair_baseline
 _ORIG_ENGINE_OPENING_REVIEW = Engine.opening_review
 _ORIG_ENGINE_REVIEW_ENTRY = Engine._review_entry
+_ORIG_ENGINE_FETCH_OPENING_BOOKS = Engine.fetch_opening_books
 _ORIG_SIZE_PLAN = size_plan
 _ORIG_POLICY_REVIEW = review
 _ORIG_CALL_SIZE_PLAN = _call_size_plan

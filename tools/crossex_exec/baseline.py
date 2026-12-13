@@ -821,12 +821,22 @@ class Baseline:
     def diag_metrics(self) -> dict:
         if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') == '0':
             return {}
+        from .storage import _proof_diag_snapshot
+        proofs = getattr(self.store, '_no_future_after', None)
+        proof_diag, proof_keys = _proof_diag_snapshot(proofs) if isinstance(proofs, dict) else ({}, 0)
         with self._diag_lock, self._cache.lock:
             out = dict(self._diag, hot_evicted=getattr(self._cache, 'hot_evictions', 0))
             if self._round_metrics:
                 out.update(self._round_metrics)
                 if hasattr(self._cache, '_diag_snapshot_locked'):
                     out.update(self._cache._diag_snapshot_locked())
+                out['proof_keys'] = proof_keys
+            if proof_diag:
+                for k, v in proof_diag.items():
+                    if v:
+                        out['proof_' + k] = v
+                if 'proof_keys' not in out:
+                    out['proof_keys'] = proof_keys
             return out
 
     def _count_diag(self, name):
@@ -1256,8 +1266,6 @@ class Baseline:
                 missing_rev = bool(need_rev and entry.reversed_stats is None and entry.stats.get('count'))
                 if not left_expired and not missing_rev:
                     continue
-                if now >= entry.until:
-                    _remember_window_proof(self.store._no_future_after, key, rev, entry.since, now)
                 work.append((key, entry, rev, bool(need_rev)))
         slid = 0
         for key, entry, rev, need_rev in work:
@@ -1267,6 +1275,13 @@ class Baseline:
             round_at = self._inflight_round_at()
             if round_at is not None and now >= round_at:
                 break
+            with self._cache.lock:
+                cur_entry = self._cache.entries.get(key)
+            if cur_entry is None or cur_entry.token != entry.token:
+                continue
+            if now >= entry.until:
+                # 仅在确认未被预算/抢占中断且缓存条目 token 仍未变更时发布滑窗证明，避免预发布污染槽位。
+                _remember_window_proof(self.store._no_future_after, key, rev, entry.since, now)
             try:
                 with localcontext() as slide_ctx:
                     slide_ctx.clear_flags()
@@ -1606,7 +1621,7 @@ class Baseline:
         from .public_store import _ORIG_STORE_BASELINE_STATE, state_row
         from .storage import (Store, _ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_META_WITH_REVISION,
                               _ORIG_STORE_BASELINE_SAMPLES, _ORIG_STORE_META, _ORIG_STORE_CACHED_META,
-                              _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT, _remember_window_proof)
+                              _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
         store = self.store
         if not (isinstance(store, Store)
                 and method_unhooked(store, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)
@@ -1648,8 +1663,6 @@ class Baseline:
                         state = self._read_only_state(
                             key, hint.stats, state_row(row[:10]), now, hint.revision, truncated=truncated,
                             check_recovery=not is_v2, _stamps_bytes=hint.stamps_bytes)
-                        if hint.no_future and (now > hint.until or (now == hint.until and cur_rev != hint.revision)):
-                            _remember_window_proof(store._no_future_after, key, cur_rev, hint.since, now)
         if state is None:
             self._count_diag('reuse_miss')
             return None

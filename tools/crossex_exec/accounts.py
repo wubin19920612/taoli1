@@ -358,12 +358,23 @@ class _LeverageAttempt:
         if _contract_occupied(positions, self.symbol, 'total' if self.exchange == 'bitget' else 'position_qty'):
             raise ValueError('leverage_set_skipped')
         self.require_no_orders()
+        prewrite_err = None
         with self.store.transaction():
-            self.deadline()
-            now = self.clock()
-            recent = self.window(now)
-            entry = dict(exchange=self.exchange, symbol=self.symbol, at=now, failed_at=now)
-            self.store.set_meta('leverage_set_window', recent + [entry])
+            txn_start = getattr(getattr(self.store, 'db', None), 'total_changes', None)
+            try:
+                self.deadline()
+                now = self.clock()
+                recent = self.window(now)
+            except Exception as exc:
+                if txn_start is not None and self.store.db.total_changes == txn_start:
+                    prewrite_err = exc
+                else:
+                    raise
+            if prewrite_err is None:
+                entry = dict(exchange=self.exchange, symbol=self.symbol, at=now, failed_at=now)
+                self.store.set_meta('leverage_set_window', recent + [entry])
+        if prewrite_err is not None:
+            raise prewrite_err
         self.reservation = entry
         # A STOP may arrive while persisting the reservation. can_open also
         # reads the executor, so call it after releasing the journal lock.
@@ -442,9 +453,20 @@ class Accounts:
         self.bitget_symbol_configs = {}
         self._bitget_settings_lock = threading.Lock()
         self._bitget_settings_cache = None
+        self._bitget_settings_cache_mono = None
+        self._bitget_settings_cache_owner = None
         self._bitget_settings_epoch = 0
         self._bitget_settings_seq = 0
         self._bitget_settings_cache_seq = 0
+        self._bitget_leverage_writes_inflight = 0
+        self._bitget_settings_version = 0
+        self._bitget_settings_callbacks = []
+        self._bitget_settings_diag = dict(
+            snapshot_publish=0, snapshot_skip_write=0, snapshot_skip_stale=0, snapshot_skip_hook=0,
+            snapshot_invalidate=0, prewarm_publish=0, prewarm_skip_write=0, confirm_publish=0,
+            cache_hit=0, cache_miss=0, cache_miss_write_inflight=0, cache_miss_stale=0,
+            cache_miss_owner=0, stale_response_rejected=0,
+        )
         self.last_ensure_wrote = False
         self._dual_lock = threading.Lock()
         self._dual_pool = None
@@ -795,7 +817,64 @@ class Accounts:
             b = self.bitget.account()
             bg_acct['account'] = b
             self._check_open()
-            bitget_settings(self.bitget.settings(), self.bitget.mode)
+            bg = self.bitget
+            bg_mode = getattr(bg, 'mode', None)
+            can_cache = self._native_bitget_settings(bg)
+            read_epoch = req_seq = start_wall = start_mono = None
+            if can_cache:
+                with self._bitget_settings_lock:
+                    if self._bitget_leverage_writes_inflight == 0:
+                        read_epoch = self._bitget_settings_epoch
+                        self._bitget_settings_seq += 1
+                        req_seq = self._bitget_settings_seq
+                        start_wall = self.clock()
+                        start_mono = time.monotonic()
+                    else:
+                        self._bitget_settings_diag['snapshot_skip_write'] += 1
+            else:
+                with self._bitget_settings_lock:
+                    self._bitget_settings_diag['snapshot_skip_hook'] += 1
+            try:
+                settings_data = bg.settings()
+                bitget_settings(settings_data, bg_mode)
+            except Exception:
+                if req_seq is not None:
+                    with self._bitget_settings_lock:
+                        if (self._bitget_leverage_writes_inflight == 0
+                                and self._bitget_settings_epoch == read_epoch
+                                and self._bitget_settings_cache_seq <= req_seq):
+                            self._invalidate_bitget_settings_locked()
+                            self._bitget_settings_diag['snapshot_invalidate'] += 1
+                raise
+            callbacks = ()
+            if req_seq is not None:
+                end_wall = self.clock()
+                end_mono = time.monotonic()
+                if (0 <= end_wall - start_wall < 60
+                        and 0 <= end_mono - start_mono < 60
+                        and isinstance(settings_data, dict)):
+                    cached_copy = deepcopy(settings_data)
+                    with self._bitget_settings_lock:
+                        if (self._bitget_leverage_writes_inflight == 0
+                                and self.bitget is bg
+                                and getattr(self.bitget, 'mode', None) == bg_mode
+                                and self._bitget_settings_epoch == read_epoch
+                                and self._bitget_settings_cache_seq < req_seq):
+                            self._bitget_settings_cache = (start_wall, cached_copy)
+                            self._bitget_settings_cache_mono = start_mono
+                            self._bitget_settings_cache_owner = (bg, bg_mode)
+                            self._bitget_settings_cache_seq = req_seq
+                            self._bitget_settings_version += 1
+                            self._bitget_settings_diag['snapshot_publish'] += 1
+                            callbacks = tuple(self._bitget_settings_callbacks)
+                        elif self._bitget_leverage_writes_inflight > 0:
+                            self._bitget_settings_diag['snapshot_skip_write'] += 1
+                else:
+                    with self._bitget_settings_lock:
+                        self._bitget_settings_diag['snapshot_skip_stale'] += 1
+                        self._bitget_settings_diag['stale_response_rejected'] += 1
+            if callbacks:
+                self._notify_bitget_settings_ready(callbacks)
             return b
 
         cross_res, bg_res = self._run_dual(read_cross_account, read_bitget_account)
@@ -888,26 +967,82 @@ class Accounts:
                 raise failure from None
         return dict(result,complete=True)
 
+    def register_bitget_settings_callback(self, cb):
+        """注册 Bitget 设置缓存成功发布后的无参回调（锁外通知）。"""
+        with self._bitget_settings_lock:
+            self._bitget_settings_callbacks.append(cb)
+
+    @staticmethod
+    def _notify_bitget_settings_ready(callbacks):
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def _native_bitget_settings(self, bitget=None):
+        bg = self.bitget if bitget is None else bitget
+        return (getattr(type(bg), 'settings', None) is _BITGET_SETTINGS
+                and 'settings' not in getattr(bg, '__dict__', {}))
+
+    def bitget_settings_diag(self):
+        with self._bitget_settings_lock:
+            out = dict(self._bitget_settings_diag)
+            out['cache_present'] = self._bitget_settings_cache is not None
+            out['writes_inflight'] = self._bitget_leverage_writes_inflight
+            out['version'] = self._bitget_settings_version
+            return out
+
     def prewarm_bitget_settings(self, symbol):
         return self._bitget_leverage(symbol, allow_missing=True, publish=True)
 
     def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False,
-                         cache_only=False, publish=False):
+                         cache_only=False, publish=False, for_write_confirm=False):
         cached = None
-        can_cache = publish or (getattr(type(self.bitget), 'settings', None) is _BITGET_SETTINGS
-                     and 'settings' not in getattr(self.bitget, '__dict__', {}))
+        bg = self.bitget
+        bg_mode = getattr(bg, 'mode', None)
+        can_cache = publish or self._native_bitget_settings(bg)
+        start_wall = start_mono = None
+        skip_publish = False
         with self._bitget_settings_lock:
             self.bitget_symbol_configs.pop(symbol, None)
             read_epoch = self._bitget_settings_epoch
             entry = self._bitget_settings_cache
-            if (use_cached_settings and deadline is None and (can_cache or cache_only)
-                    and entry is not None and 0 <= self.clock() - entry[0] < 60):
-                cached = entry
-                req_seq = self._bitget_settings_cache_seq
-            else:
-                self._bitget_settings_seq += 1
-                req_seq = self._bitget_settings_seq
+            now_wall = self.clock()
+            now_mono = time.monotonic()
+            write_active = self._bitget_leverage_writes_inflight > 0
+            if use_cached_settings and deadline is None and (can_cache or cache_only):
+                if write_active:
+                    self._bitget_settings_diag['cache_miss_write_inflight'] += 1
+                elif entry is not None:
+                    owner = self._bitget_settings_cache_owner
+                    owner_ok = owner is None or (owner[0] is bg and owner[1] == bg_mode)
+                    mono = self._bitget_settings_cache_mono
+                    wall_ok = 0 <= now_wall - entry[0] < 60
+                    mono_ok = mono is None or (0 <= now_mono - mono < 60)
+                    if owner_ok and wall_ok and mono_ok:
+                        cached = entry
+                        req_seq = self._bitget_settings_cache_seq
+                        self._bitget_settings_diag['cache_hit'] += 1
+                    elif not owner_ok:
+                        self._bitget_settings_diag['cache_miss_owner'] += 1
+                    else:
+                        self._bitget_settings_diag['cache_miss_stale'] += 1
+            if cached is None:
+                if write_active and not for_write_confirm:
+                    # 杠杆写入期间禁止非确认读取争抢发布序号或失效缓存。
+                    skip_publish = True
+                    req_seq = self._bitget_settings_cache_seq
+                    if publish:
+                        self._bitget_settings_diag['prewarm_skip_write'] += 1
+                else:
+                    self._bitget_settings_seq += 1
+                    req_seq = self._bitget_settings_seq
+                start_wall = now_wall
+                start_mono = now_mono
         if cache_only and cached is None:
+            with self._bitget_settings_lock:
+                self._bitget_settings_diag['cache_miss'] += 1
             raise BitgetLeverageSkipped(symbol, 'settings_cache_miss')
         try:
             try:
@@ -916,39 +1051,75 @@ class Accounts:
                     # _bitget_config_leverage reads it without mutating it.
                     data = cached[1]
                 else:
-                    data = self.bitget.settings() if deadline is None else self.bitget.settings(deadline=deadline())
+                    data = bg.settings() if deadline is None else bg.settings(deadline=deadline())
             except Exception:
                 raise BitgetLeverageSkipped(symbol, 'settings_read_failed') from None
-            leverage = _bitget_config_leverage(data, self.bitget.mode, symbol, allow_missing)
+            leverage = _bitget_config_leverage(data, bg_mode, symbol, allow_missing)
             if deadline is not None:
                 deadline()
         except Exception:
-            if cached is None and can_cache:
+            if cached is None and can_cache and not skip_publish:
                 with self._bitget_settings_lock:
-                    if self._bitget_settings_epoch == read_epoch and self._bitget_settings_cache_seq <= req_seq:
+                    if ((for_write_confirm or self._bitget_leverage_writes_inflight == 0)
+                            and self._bitget_settings_epoch == read_epoch
+                            and self._bitget_settings_cache_seq <= req_seq):
                         self._invalidate_bitget_settings_locked()
             raise
-        confirmed = deadline is not None and not allow_missing and _opening_leverage_allowed(leverage)
+        confirmed = (for_write_confirm or (deadline is not None and not allow_missing)) and _opening_leverage_allowed(leverage)
+        end_wall = self.clock() if cached is None else None
+        end_mono = time.monotonic() if cached is None else None
+        fresh_response = (
+            cached is None
+            and 0 <= end_wall - start_wall < 60
+            and 0 <= end_mono - start_mono < 60
+        )
+        cached_copy = deepcopy(data) if (cached is None and can_cache and not skip_publish and fresh_response) else None
+        callbacks = ()
         with self._bitget_settings_lock:
-            if self._bitget_settings_epoch != read_epoch or self._bitget_settings_cache_seq > req_seq:
-                raise BitgetLeverageSkipped(symbol, 'settings_cache_miss' if cache_only else 'settings_read_failed')
-            if cached is None and can_cache:
-                if confirmed:
-                    self._bitget_settings_epoch += 1
-                self._bitget_settings_cache = (self.clock(), deepcopy(data))
-                self._bitget_settings_cache_seq = req_seq
-            if leverage is not None:
-                self.bitget_symbol_configs[symbol] = dict(marginMode='crossed', leverage=str(leverage))
+            if not skip_publish:
+                if self._bitget_settings_epoch != read_epoch or self._bitget_settings_cache_seq > req_seq:
+                    raise BitgetLeverageSkipped(symbol, 'settings_cache_miss' if cache_only else 'settings_read_failed')
+                if cached is None and can_cache:
+                    write_ok = for_write_confirm or self._bitget_leverage_writes_inflight == 0
+                    owner_ok = self.bitget is bg and getattr(self.bitget, 'mode', None) == bg_mode
+                    if write_ok and owner_ok and fresh_response:
+                        if confirmed:
+                            self._bitget_settings_epoch += 1
+                            self._bitget_settings_diag['confirm_publish'] += 1
+                        elif publish:
+                            self._bitget_settings_diag['prewarm_publish'] += 1
+                        self._bitget_settings_cache = (start_wall, cached_copy)
+                        self._bitget_settings_cache_mono = start_mono
+                        self._bitget_settings_cache_owner = (bg, bg_mode)
+                        self._bitget_settings_cache_seq = req_seq
+                        self._bitget_settings_version += 1
+                        if self._bitget_leverage_writes_inflight == 0:
+                            callbacks = tuple(self._bitget_settings_callbacks)
+                    elif not write_ok and publish:
+                        self._bitget_settings_diag['prewarm_skip_write'] += 1
+                    elif not fresh_response:
+                        self._bitget_settings_diag['stale_response_rejected'] += 1
+            if leverage is not None and (not skip_publish or self._bitget_leverage_writes_inflight == 0):
+                if self._bitget_settings_epoch == read_epoch or confirmed:
+                    self.bitget_symbol_configs[symbol] = dict(marginMode='crossed', leverage=str(leverage))
+        if callbacks:
+            self._notify_bitget_settings_ready(callbacks)
         return leverage
 
     def _invalidate_bitget_settings_locked(self):
+        had_cache = self._bitget_settings_cache is not None
         self._bitget_settings_epoch += 1
         self._bitget_settings_cache = None
+        self._bitget_settings_cache_mono = None
+        self._bitget_settings_cache_owner = None
         self._bitget_settings_cache_seq = self._bitget_settings_seq
+        if had_cache:
+            self._bitget_settings_version += 1
 
-    def _read_leverage(self, exchange, symbol, deadline, *, allow_missing=False):
+    def _read_leverage(self, exchange, symbol, deadline, *, allow_missing=False, for_write_confirm=False):
         if exchange == 'bitget':
-            return self._bitget_leverage(symbol, deadline, allow_missing=allow_missing)
+            return self._bitget_leverage(symbol, deadline, allow_missing=allow_missing,
+                                         for_write_confirm=for_write_confirm)
         # Serialize bulk fee refreshes with exact-symbol observations, so an
         # older in-flight leverage response cannot overwrite a confirmed value.
         if not self._leverage_lock.acquire(timeout=max(0, deadline() - time.monotonic())):
@@ -1017,18 +1188,36 @@ class Accounts:
                 current['step'] = 'set_and_confirm'
                 target = targets.get((exchange, symbol), TARGET_LEVERAGE)
                 attempt = _LeverageAttempt(exchange, symbol, venue, store, can_open, self.clock, deadline, before, target)
+                notify_callbacks = ()
                 try:
                     if exchange == 'bitget':
                         with self._bitget_settings_lock:
+                            self._bitget_leverage_writes_inflight += 1
                             self._invalidate_bitget_settings_locked()
-                    attempt.set_and_confirm(self._read_leverage)
+                        if (getattr(type(self), '_read_leverage', None) is Accounts._read_leverage
+                                and '_read_leverage' not in self.__dict__):
+                            read_fn = lambda ex, sym, dl, *, allow_missing=False: self._read_leverage(
+                                ex, sym, dl, allow_missing=allow_missing, for_write_confirm=True)
+                        else:
+                            read_fn = self._read_leverage
+                    else:
+                        read_fn = self._read_leverage
+                    attempt.set_and_confirm(read_fn)
                 except Exception:
-                    if exchange == 'bitget' and attempt.sent:
+                    if exchange == 'bitget':
                         with self._bitget_settings_lock:
                             self._invalidate_bitget_settings_locked()
                     raise
                 finally:
+                    if exchange == 'bitget':
+                        with self._bitget_settings_lock:
+                            self._bitget_leverage_writes_inflight = max(0, self._bitget_leverage_writes_inflight - 1)
+                            if (self._bitget_leverage_writes_inflight == 0
+                                    and self._bitget_settings_cache is not None):
+                                notify_callbacks = tuple(self._bitget_settings_callbacks)
                     any_sent = any_sent or attempt.sent
+                if notify_callbacks:
+                    self._notify_bitget_settings_ready(notify_callbacks)
             current.update(exchange=None, symbol=None, step='finish')
             deadline()
         except Exception as error:

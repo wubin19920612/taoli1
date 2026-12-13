@@ -469,6 +469,7 @@ def _baseline_edit_clean(revision, previous):
 
 
 _WINDOW_PROOF_LIMIT = 16384
+_WINDOW_PROOF_PER_KEY_LIMIT = 8
 _WINDOW_PROOF_LOCK = threading.Lock()
 
 
@@ -476,6 +477,10 @@ class _ProofMap(OrderedDict):
     """保持 O(1) LRU 移动与淘汰，同时维持普通 dict 的无序相等语义。"""
     __eq__ = dict.__eq__
     __ne__ = dict.__ne__
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._diag = {}
 
     def copy(self):
         return dict(self)
@@ -489,56 +494,106 @@ def _touch_proof_key(proofs, key, recent):
         proofs[key] = recent
 
 
-def _clear_window_proofs(proofs):
+def _touch_inner_proof(proofs, key, recent, proof):
+    if len(recent) > 1 and next(reversed(recent)) != proof:
+        updated = dict(recent)
+        updated[proof] = updated.pop(proof)
+        if isinstance(proofs, OrderedDict):
+            proofs[key] = updated
+            proofs.move_to_end(key)
+        else:
+            proofs.pop(key, None)
+            proofs[key] = updated
+    else:
+        _touch_proof_key(proofs, key, recent)
+
+
+def _clear_window_proofs(proofs, *, cause=None):
     with _WINDOW_PROOF_LOCK:
+        had_items = bool(proofs)
         proofs.clear()
+        if cause is not None:
+            diag = getattr(proofs, '_diag', None)
+            if diag is not None and had_items:
+                diag[cause] = diag.get(cause, 0) + 1
+
+
+def _proof_diag_snapshot(proofs):
+    with _WINDOW_PROOF_LOCK:
+        diag = getattr(proofs, '_diag', None)
+        return (dict(diag) if diag else {}), len(proofs)
 
 
 def _proven_window_since(source, key, revision, until):
     proofs = getattr(source, '_no_future_after', None)
     if not isinstance(proofs, dict):
         return None
+    proof = (revision, until)
     with _WINDOW_PROOF_LOCK:
         recent = proofs.get(key)
         if not recent:
             return None
-        since = recent.get((revision, until))
+        since = recent.get(proof)
         if since is not None:
-            _touch_proof_key(proofs, key, recent)
+            _touch_inner_proof(proofs, key, recent, proof)
         return since
 
 
 def _window_proven(proofs, key, previous):
+    proof = (previous.revision, previous.until)
     with _WINDOW_PROOF_LOCK:
         recent = proofs.get(key)
         if not recent:
             return False
-        since = recent.get((previous.revision, previous.until))
+        since = recent.get(proof)
         if since is not None and since <= previous.since:
-            # 命中热键时刷新 LRU 位置，避免被冷键轮询挤出。
-            _touch_proof_key(proofs, key, recent)
+            # 命中热键与热槽时同步刷新外层与内层 LRU，避免活跃窗口锚点被挤出。
+            _touch_inner_proof(proofs, key, recent, proof)
             return True
         return False
 
 
-def _remember_window_proof(proofs, key, revision, since, until):
+def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_insert=None):
     # Keep a few exact bounds: an in-flight round and an on-demand read may
     # advance independently. A narrow read cannot certify a wider entry.
     proof = (revision, until)
     with _WINDOW_PROOF_LOCK:
+        diag = getattr(proofs, '_diag', None)
         recent = proofs.get(key)
-        if recent is not None and proof in recent and since >= recent[proof]:
-            _touch_proof_key(proofs, key, recent)
+        if recent is not None and proof in recent:
+            if since >= recent[proof]:
+                _touch_inner_proof(proofs, key, recent, proof)
+                return
+            updated = dict(recent)
+            updated.pop(proof, None)
+            updated[proof] = since
+            if isinstance(proofs, OrderedDict):
+                proofs[key] = updated
+                proofs.move_to_end(key)
+            else:
+                proofs.pop(key, None)
+                proofs[key] = updated
             return
         if recent is None:
+            if max_keys_for_insert is not None and len(proofs) >= max_keys_for_insert:
+                if diag is not None:
+                    diag['zero_empty_skipped'] = diag.get('zero_empty_skipped', 0) + 1
+                return
             while len(proofs) >= _WINDOW_PROOF_LIMIT:
                 if isinstance(proofs, OrderedDict):
                     proofs.popitem(last=False)
                 else:
                     proofs.pop(next(iter(proofs)))
+                if diag is not None:
+                    diag['key_evict'] = diag.get('key_evict', 0) + 1
             proofs[key] = {proof: since}
         else:
-            updated = {**dict(list(recent.items())[-3:]), proof: since}
+            keep = _WINDOW_PROOF_PER_KEY_LIMIT - 1
+            items = list(recent.items())
+            evicted = max(0, len(items) - keep)
+            if evicted and diag is not None:
+                diag['slot_evict'] = diag.get('slot_evict', 0) + evicted
+            updated = {**dict(items[-keep:] if keep > 0 else ()), proof: since}
             if isinstance(proofs, OrderedDict):
                 proofs[key] = updated
                 proofs.move_to_end(key)
@@ -1020,6 +1075,15 @@ class Store(PublicStore):
             and self.db.total_changes == self._read_snap_start_changes
         )
 
+    def _in_clean_prewrite_txn(self):
+        return (
+            self._in_store_txn
+            and self.db.in_transaction
+            and self.db.total_changes == self._txn_start_changes
+            and not self._txn_baseline_dirty
+            and not self._txn_meta_dirty
+        )
+
     def _invalidate_review_on_write_locked(self):
         self._local_write_seq += 1
         self._review_reads.clear()
@@ -1033,7 +1097,7 @@ class Store(PublicStore):
                 self._queue_floor_changes_locked({None})
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
-            _clear_window_proofs(self._no_future_after)
+            _clear_window_proofs(self._no_future_after, cause='dv_clear')
             self._review_reads.clear()
             self._last_data_version = dv
         return dv, self.db.total_changes, self._local_write_seq
@@ -1273,7 +1337,12 @@ class Store(PublicStore):
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
-                _clear_window_proofs(self._no_future_after)
+                rb_cause = (
+                    'rollback_baseline_dirty' if self._txn_baseline_dirty else
+                    'rollback_other_dirty' if self.db.total_changes != self._txn_start_changes else
+                    'rollback_empty'
+                )
+                _clear_window_proofs(self._no_future_after, cause=rb_cause)
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
                 if self.db.in_transaction:
@@ -1367,9 +1436,11 @@ class Store(PublicStore):
         ).fetchone()[0]
 
     def orders_version(self):
-        """返回基于 orders 表触发器的精确只读缓存版本；处于未提交写事务内或已关闭时返回 None。"""
+        """返回基于 orders 表触发器的精确只读缓存版本；处于已写入未提交事务或已关闭时返回 None。"""
         with self.lock:
-            if self.closed or (self.db.in_transaction and not self._in_clean_read_snapshot()):
+            if (self.closed or (self.db.in_transaction
+                                and not self._in_clean_read_snapshot()
+                                and not self._in_clean_prewrite_txn())):
                 return None
             return self._table_version_locked('orders')
 
@@ -1397,9 +1468,11 @@ class Store(PublicStore):
         return versions
 
     def orders_pairs_version(self):
-        """返回基于 orders+pairs 表触发器的联合精确只读缓存版本；处于未提交写事务内或已关闭时返回 None。"""
+        """返回基于 orders+pairs 表触发器的联合精确只读缓存版本；处于已写入未提交事务或已关闭时返回 None。"""
         with self.lock:
-            if self.closed or (self.db.in_transaction and not self._in_clean_read_snapshot()):
+            if (self.closed or (self.db.in_transaction
+                                and not self._in_clean_read_snapshot()
+                                and not self._in_clean_prewrite_txn())):
                 return None
             return self._orders_pairs_versions_locked(self._review_cache_valid_locked())
 
@@ -2040,7 +2113,7 @@ class Store(PublicStore):
             sql += ' AND cid NOT IN (' + ','.join('?' for _ in ignore_cids) + ')'
             args.extend(ignore_cids)
         with self.lock:
-            if (not ignore_cids and not self.db.in_transaction
+            if (not ignore_cids and (not self.db.in_transaction or self._in_clean_prewrite_txn())
                     and method_unhooked(self, 'recent_rejections', _ORIG_STORE_RECENT_REJECTIONS)):
                 version = self._table_version_locked('orders')
                 key = (_TABLE_CACHE, 'max_send_activity_ms')
@@ -2514,7 +2587,7 @@ class Store(PublicStore):
                 and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
             with self.lock:
-                if not self.db.in_transaction:
+                if not self.db.in_transaction or self._in_clean_prewrite_txn():
                     version = self._table_version_locked('pairs')
                     key = (_TABLE_CACHE, 'active_pairs')
                     cached = self._ro_cache.get(key)
@@ -2990,8 +3063,10 @@ class BaselineReader:
                     zero_empty.update(key for key in zero_keys if key not in nonempty)
             # Probe future bounds in bulk; publish only after validating the returned rows.
             if zero_verified is not None:
+                proof_cap = _WINDOW_PROOF_LIMIT - 2048
                 for key in zero_empty:
-                    _remember_window_proof(self._no_future_after, key, revisions[key], since, until)
+                    _remember_window_proof(self._no_future_after, key, revisions[key], since, until,
+                                           max_keys_for_insert=proof_cap)
             candidates = revisions.keys() - sub_set
             if zero_verified is not None:
                 candidates -= zero_empty
