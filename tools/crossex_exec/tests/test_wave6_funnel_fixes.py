@@ -425,15 +425,14 @@ class TestWave61BitgetSettingsCache(unittest.TestCase):
         self.assertIn(key2, eng._ws_bitget_settings_retry)
         self.assertIn(key, eng._ws_retry_ready)
         self.assertIn(key2, eng._ws_retry_ready)
-        # 释放第一个槽位 -> 恢复第一个候选
-        bus._pending.clear()
-        eng._drain_ws_preflight_retries()
-        self.assertIn(key, bus._pending)
-        self.assertIn(key2, eng._ws_retry_ready)
-        # 释放第二个槽位 -> 恢复第二个候选
-        bus._pending.clear()
-        eng._drain_ws_preflight_retries()
-        self.assertIn(key2, bus._pending)
+        # 释放两个槽位（每次 1 个）-> 两个候选均应恢复，不依赖 set 哈希迭代顺序
+        restored = []
+        for _ in range(2):
+            bus._pending.clear()
+            eng._drain_ws_preflight_retries()
+            self.assertEqual(len(bus._pending), 1)
+            restored.extend(bus._pending.keys())
+        self.assertEqual(set(restored), {key, key2})
         self.assertEqual(len(eng._ws_bitget_settings_retry), 0)
         self.assertEqual(len(eng._ws_retry_ready), 0)
 
