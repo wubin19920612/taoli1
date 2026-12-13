@@ -29,30 +29,28 @@ def unsub_ack(feed):
 
 
 class SlotTests(unittest.TestCase):
-    def test_reap_lifecycle_with_and_without_fast_path(self):
-        for flag in ("0", "1"):
-            with self.subTest(flag=flag), patch.dict(os.environ, CROSSEX_OPTW_WS_REAP_FLAG=flag):
-                a, b, c = [instrument("binance", base) for base in ("BTC", "ETH", "SOL")]
-                engine = ws.WsBooks([a, b, c], shard_size=1)
-                feeds = [active_feed(engine, inst) for inst in (a, b, c)]
-                with engine._lock:
-                    self.assertFalse(engine._reap_disabled_locked())
-                    with patch.object(engine, "_slot_occupied_locked", wraps=engine._slot_occupied_locked) as visit:
-                        self.assertFalse(engine._reap_disabled_locked())
-                        self.assertEqual(visit.call_count, 0 if flag == "1" else 3)
-                engine.reconcile({c.market.key: c})
-                self.assertTrue(engine._has_disabled)
-                unsub_ack(feeds[0])
-                self.assertNotIn(a.market.key, engine._index)
-                self.assertEqual(engine.occupancy()["unsub_pending"], 1)
-                self.assertTrue(engine._has_disabled)
-                unsub_ack(feeds[1])
-                self.assertFalse(engine._has_disabled)
-                engine.unsubscribe(c.market.key)
-                self.assertTrue(engine._has_disabled)
-                unsub_ack(feeds[2])
-                self.assertFalse(engine._has_disabled)
-                self.assertFalse(engine._index)
+    def test_reap_lifecycle_fast_path(self):
+        a, b, c = [instrument("binance", base) for base in ("BTC", "ETH", "SOL")]
+        engine = ws.WsBooks([a, b, c], shard_size=1)
+        feeds = [active_feed(engine, inst) for inst in (a, b, c)]
+        with engine._lock:
+            self.assertFalse(engine._reap_disabled_locked())
+            with patch.object(engine, "_slot_occupied_locked", wraps=engine._slot_occupied_locked) as visit:
+                self.assertFalse(engine._reap_disabled_locked())
+                self.assertEqual(visit.call_count, 0)
+        engine.reconcile({c.market.key: c})
+        self.assertTrue(engine._has_disabled)
+        unsub_ack(feeds[0])
+        self.assertNotIn(a.market.key, engine._index)
+        self.assertEqual(engine.occupancy()["unsub_pending"], 1)
+        self.assertTrue(engine._has_disabled)
+        unsub_ack(feeds[1])
+        self.assertFalse(engine._has_disabled)
+        engine.unsubscribe(c.market.key)
+        self.assertTrue(engine._has_disabled)
+        unsub_ack(feeds[2])
+        self.assertFalse(engine._has_disabled)
+        self.assertFalse(engine._index)
 
     def test_status_tracks_pending_and_ack_admission(self):
         a, b = instrument("binance"), instrument("binance", "ETH")
@@ -270,21 +268,16 @@ def quote_inputs(venues=("binance", "bitget")):
 
 
 class MakerMemoTests(unittest.TestCase):
-    def parity(self, args, error=None):
-        outcomes, calls = [], []
-        for flag in ("0", "1"):
-            with patch.dict(os.environ, CROSSEX_OPTW_MAKER_MEMO=flag), \
-                    patch.object(maker, "_reserved_edge", wraps=maker._reserved_edge) as edge:
-                if error is None:
-                    outcomes.append(maker.quote_maker(**args))
-                else:
-                    with self.assertRaisesRegex(ValueError, error) as raised:
-                        maker.quote_maker(**args)
-                    exc = raised.exception
-                    outcomes.append((type(exc), exc.args, repr(vars(exc))))
-                calls.append(edge.call_count)
-        self.assertEqual(outcomes[0], outcomes[1])
-        return outcomes[1], calls
+    def run_quote(self, args, error=None):
+        with patch.object(maker, "_reserved_edge", wraps=maker._reserved_edge) as edge:
+            if error is None:
+                outcome = maker.quote_maker(**args)
+            else:
+                with self.assertRaisesRegex(ValueError, error) as raised:
+                    maker.quote_maker(**args)
+                exc = raised.exception
+                outcome = (type(exc), exc.args, repr(vars(exc)))
+            return outcome, edge.call_count
 
     def test_quote_parity_for_both_legs_fx_and_rebates(self):
         for venues in (("binance", "bitget"), ("binance", "hyperliquid"), ("hyperliquid", "binance")):
@@ -292,10 +285,10 @@ class MakerMemoTests(unittest.TestCase):
                 with self.subTest(venues=venues, leg=leg):
                     args = quote_inputs(venues)
                     args["maker_fees"].pop(args["instruments"][1 - leg].market.key)
-                    quote, (off, on) = self.parity(args)
+                    quote, calls = self.run_quote(args)
                     self.assertEqual(quote["maker_leg"], leg)
                     self.assertEqual(quote["reservation"]["maker_fee_rate"], "0")
-                    self.assertLess(on, off)
+                    self.assertEqual(calls, 1)
 
     def test_multiplier_multilevel_step_down_and_rejection(self):
         args = quote_inputs()
@@ -307,15 +300,15 @@ class MakerMemoTests(unittest.TestCase):
         args["taker_fees"] = [0, 0]
         args["books"][1].bids = [["100.25", ".1"], ["100.23", "10"]]
         args["values"]["min_excess_bps"] = 20
-        quote, (off, on) = self.parity(args)
+        quote, calls = self.run_quote(args)
         q = Decimal(quote["quantity"])
         self.assertLess(q, Decimal(quote["sizing"]["stepped_down_from"]))
         self.assertEqual(q, Decimal(quote["reservation"]["reserved_leg_native_qty"][1]) * 1000)
-        self.assertLess(on, off)
+        self.assertGreaterEqual(calls, 1)
         args["values"]["min_excess_bps"] = 22
-        self.parity(args, "^review_rejected$")
+        self.run_quote(args, "^review_rejected$")
         args["open_interests"] = [None, None]
-        self.parity(args, "^oi_missing$")
+        self.run_quote(args, "^oi_missing$")
 
     def test_distinct_decimal_scales_within_one_candidate(self):
         args = quote_inputs()
@@ -334,8 +327,8 @@ class MakerMemoTests(unittest.TestCase):
             return size_plan(*a, edge_check=check, **kw)
 
         with patch.object(maker, "size_plan", size_with_repeated_scale):
-            _, calls = self.parity(args)
-        self.assertEqual(calls, [3, 2])
+            _, calls = self.run_quote(args)
+        self.assertEqual(calls, 2)
 
     def test_failed_pricing_is_retried_at_the_same_depth(self):
         args = quote_inputs()
@@ -354,4 +347,4 @@ class MakerMemoTests(unittest.TestCase):
             return size_plan(*a, edge_check=check, **kw)
 
         with patch.object(maker, "size_plan", retry_plan):
-            self.parity(args)
+            self.run_quote(args)

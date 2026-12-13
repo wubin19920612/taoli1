@@ -468,15 +468,13 @@ def test_disabled_schema_and_lazy_enable(monkeypatch):
             'baseline_state_revision', 'sqlite_autoindex_baseline_state_revision_1',
             'baseline_state_rev_ins', 'baseline_state_rev_upd', 'baseline_state_rev_del'}
 
-@pytest.mark.parametrize('metrics', ['0', '1'])
-def test_native_floor_notifications(tmp_path, monkeypatch, metrics):
-    monkeypatch.setenv('CROSSEX_OPTW_LOCK_METRICS', metrics)
+def test_native_floor_notifications(tmp_path, monkeypatch):
     monkeypatch.setenv(FLAG, '1')
     path = tmp_path / 'journal.db'
     with Store(path) as store:
         lock = path_lock(path)
         assert lock is store.lock
-        assert type(lock if metrics == '0' else lock._lock) is type(threading.RLock())
+        assert type(lock._lock) is type(threading.RLock())
         calls = []
         marks = []
         store.register_floor_invalidator(lambda keys: calls.append((keys, lock._is_owned())), marks.append)

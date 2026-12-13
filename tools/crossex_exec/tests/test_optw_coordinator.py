@@ -22,7 +22,7 @@ from tools.crossex_exec.tests.benchmarks.benchmark_latency import instruments
 def test_stop_obeys_review_cache_lock_deadline_and_retries(tmp_path):
     with Store(tmp_path / 'stop.db') as store:
         engine = cli.Engine(store, Mock(), Mock())
-        coord = cli.Phase3Coordinator(engine, store, {'CROSSEX_OPTW_COLD_PREFETCH': '1'}, ())
+        coord = cli.Phase3Coordinator(engine, store, {}, ())
         acquired = threading.Event()
 
         def hold():
@@ -172,13 +172,17 @@ def test_steady_sql_with_native_stop_locks(running):
             store.db.set_trace_callback(None)
         return statements
     fast = trace_refresh()
-    coord._refresh_fast = False
-    legacy = trace_refresh()
+    orig_store = coord.store
+    coord.store = Mock(wraps=orig_store)
+    try:
+        legacy = trace_refresh()
+    finally:
+        coord.store = orig_store
     assert len(fast) <= 2 and len(fast) < len(legacy), (fast, legacy)
     print(f'steady_refresh_sql baseline={len(legacy)} optw={len(fast)}')
 
 
-def test_projection_read_failure_and_disabled_switch(running, monkeypatch):
+def test_projection_read_failure_and_non_store_fallback(running, monkeypatch):
     coord, _ = running
     coord.refresh()
     read = Mock(wraps=coord._read_plan_settings)
@@ -186,15 +190,10 @@ def test_projection_read_failure_and_disabled_switch(running, monkeypatch):
     monkeypatch.setattr(coord.store, 'orders_pairs_version', Mock(side_effect=RuntimeError('read failed')))
     coord.refresh()
     read.assert_called_once()
-    coord._refresh_fast = False
-    coord.refresh()
-    coord.refresh()
-    assert read.call_count == 3
-    coord._refresh_fast = True
     monkeypatch.setattr(coord, 'store', Mock(wraps=coord.store))
     coord.refresh()
     coord.refresh()
-    assert read.call_count == 5
+    assert read.call_count == 3
 
 
 def test_catalog_signature_reuse_requires_published_identity_and_revision(running, monkeypatch):
@@ -352,13 +351,14 @@ def test_cold_prefetch_lifecycle_and_empty_gate(monkeypatch):
         finally:
             release.set()
             coord.stop()
-        monkeypatch.setenv('CROSSEX_OPTW_COLD_PREFETCH', '0')
-        off = cli.Phase3Coordinator(engine, store, {}, ())
+        no_prefetch_engine = SimpleNamespace(phase3_mode=3, can_open=lambda: True, ingest=Mock(),
+                                             last_ingest_yielded=True)
+        off = cli.Phase3Coordinator(no_prefetch_engine, store, {}, ())
         try:
             assert off._cold_prefetch is None
             rows.append({'id':'direct'})
-            cli.consume_triggers(engine, store, poller, rows, cold_prefetch=off._cold_prefetch)
-            assert engine.ingest.call_args.args == ({'id':'direct'},)
+            cli.consume_triggers(no_prefetch_engine, store, poller, rows, cold_prefetch=off._cold_prefetch)
+            assert no_prefetch_engine.ingest.call_args.args == ({'id':'direct'},)
         finally:
             off.stop()
 
@@ -429,9 +429,7 @@ def test_offline_benchmark_compare():
         assert result['gil_switch_ms'] == pytest.approx(5 if mode == 'baseline' else 1)
         assert result['writer_interval'] == .3
         assert result['parent_cpu_seconds'] > 0
-        assert (result['child_cpu_seconds'] > 0) == (mode == 'optw')
-        assert result['cpu_seconds'] == result['total_cpu_seconds'] == (
-            result['parent_cpu_seconds'] + result['child_cpu_seconds'])
+        assert result['cpu_seconds'] == result['total_cpu_seconds'] == result['parent_cpu_seconds']
     ratios = results['optw_over_baseline']
     for metric in ('parent_cpu_seconds', 'total_cpu_seconds', 'cpu_seconds'):
         assert ratios[metric] == results['optw'][metric] / results['baseline'][metric]
@@ -487,20 +485,20 @@ def test_due_shadow_served_between_slow_ws_reviews(monkeypatch):
 def test_env_file_applies_only_explicit_optw_switches(monkeypatch, tmp_path):
     from tools.crossex_exec import security
     env_file = tmp_path / 'options.env'
-    env_file.write_text('CROSSEX_OPTW_LOCK_METRICS=0\nCROSSEX_OPTW_REFRESH_FAST=0\nOTHER_SETTING=file\n')
+    env_file.write_text('CROSSEX_OPTW_WS_BURST_MAX=2\nCROSSEX_OPTW_P4A_FAST_PATH=0\nOTHER_SETTING=file\n')
     env_file.chmod(0o600)
     if os.name == 'nt':
         monkeypatch.setattr(security.stat, 'S_IMODE', lambda _: 0o600)
-    monkeypatch.setenv('CROSSEX_OPTW_LOCK_METRICS', '1')
-    monkeypatch.setenv('CROSSEX_OPTW_REFRESH_FAST', '1')
-    monkeypatch.setenv('CROSSEX_OPTW_COLD_PREFETCH', '0')
+    monkeypatch.setenv('CROSSEX_OPTW_WS_BURST_MAX', '4')
+    monkeypatch.setenv('CROSSEX_OPTW_P4A_FAST_PATH', '1')
+    monkeypatch.setenv('CROSSEX_OPTW_REJECT_PREFLIGHT', '0')
     monkeypatch.setenv('OTHER_SETTING', 'original')
     def check(config, args):
         with Store(':memory:') as store:
-            assert not hasattr(store.lock, 'samples')
             coord = cli.Phase3Coordinator(SimpleNamespace(), store, {}, ())
-            assert not coord._refresh_fast
-        assert os.environ['CROSSEX_OPTW_COLD_PREFETCH'] == '0'
+            assert coord._burst_max == 2
+        assert os.environ['CROSSEX_OPTW_P4A_FAST_PATH'] == '0'
+        assert os.environ['CROSSEX_OPTW_REJECT_PREFLIGHT'] == '0'
         assert os.environ['OTHER_SETTING'] == 'original'
         return 0
     monkeypatch.setattr(cli, 'run_maintenance', check)

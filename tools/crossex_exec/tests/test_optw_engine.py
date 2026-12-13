@@ -197,19 +197,16 @@ class DirectSizePlanTests(EngineFixture):
                 dict(order_usd_max=70, depth_fraction='.1', oi_fraction='.01'), 300, now, 37)
         edge = Mock(return_value=True)
         options = dict(edge_check=edge, depth_band_bps=7)
-        with patch.dict(os.environ, CROSSEX_OPTW_DIRECT_SIZE_PLAN='1'):
-            with patch.object(inspect, 'signature', side_effect=AssertionError('unexpected reflection')):
-                native = module._call_size_plan(*args, **options)
-            edge.assert_called_once()
-            def narrow(common, books, oi, values, available, at, *, hard_leg_usd):
-                return module._ORIG_SIZE_PLAN(common, books, oi, values, available, at, hard_leg_usd=hard_leg_usd)
-            with patch.object(module, 'size_plan', narrow):
-                self.assertEqual(module._call_size_plan(*args, **options), native)
-        with (patch.dict(os.environ, CROSSEX_OPTW_DIRECT_SIZE_PLAN='0'),
+        with patch.object(inspect, 'signature', side_effect=AssertionError('unexpected reflection')):
+            native = module._call_size_plan(*args, **options)
+        edge.assert_called_once()
+        def narrow(common, books, oi, values, available, at, *, hard_leg_usd):
+            return module._ORIG_SIZE_PLAN(common, books, oi, values, available, at, hard_leg_usd=hard_leg_usd)
+        with (patch.object(module, 'size_plan', narrow),
               patch.object(inspect, 'signature', wraps=inspect.signature) as signature):
             self.assertEqual(module._call_size_plan(*args, **options), native)
-            signature.assert_called_once_with(module._ORIG_SIZE_PLAN)
-        self.assertEqual(edge.call_count, 2)
+            signature.assert_called_once_with(narrow)
+        self.assertEqual(edge.call_count, 1)
         self.assertEqual(native['constraints']['order_usd_max'], '37')
 
 
@@ -858,13 +855,19 @@ def test_ws_rejection_sql(sim, monkeypatch):
     books[0].asks, books[1].bids, books[1].asks = [['101','10']], [['100.01','10']], [['100.02','10']]
     with patch('time.time', side_effect=eng.clock):
         candidate = feed_ws(eng, books).bus.pop()
-        def trace(enabled):
-            monkeypatch.setenv('CROSSEX_OPTW_REVIEW_READ_CACHE', str(int(enabled)))
+        def trace(cached_enabled):
+            from contextlib import nullcontext
             eng._ws_recent.clear()
             sql = []
             store.db.set_trace_callback(sql.append)
+            guard = (nullcontext() if cached_enabled
+                     else patch.object(store, 'review_read_cache', lambda: nullcontext()))
             try:
-                assert eng.ingest_ws(candidate) is None
+                if not cached_enabled:
+                    store._ro_cache.clear()
+                    store._review_reads.clear()
+                with guard:
+                    assert eng.ingest_ws(candidate) is None
                 assert eng._ws_review_reason == 'review_rejected'
             finally:
                 store.db.set_trace_callback(None)

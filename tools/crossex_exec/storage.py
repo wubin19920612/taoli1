@@ -311,8 +311,6 @@ def _path_resources(path):
         if lock is None:
             lock = threading.RLock()
             _PATH_LOCKS[key] = lock
-        if os.environ.get('CROSSEX_OPTW_LOCK_METRICS', '1') == '0':
-            return lock, state
         measured = _MEASURED_PATH_LOCKS.get(key)
         if measured is None:
             measured = _MeasuredRLock(lock)
@@ -1008,8 +1006,7 @@ class Store(PublicStore):
         """Reuse verified reads across screening passes until the database changes."""
         tid = threading.get_ident()
         with self._floor_delivery(), self.lock:
-            entered = (os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
-                       and not self.closed and not self.db.in_transaction
+            entered = (not self.closed and not self.db.in_transaction
                        and self._review_cache_tid in (None, tid))
             if entered:
                 if self._review_cache_depth == 0:
@@ -1889,7 +1886,6 @@ class Store(PublicStore):
         if (pair_id is None and isinstance(states, (tuple, list, set, frozenset))
                 and not exclude_states and sent_since is None and accounting_pending is None
                 and reduce_only is None and 1 <= page_size <= 512
-                and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
                 and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
             if frozenset(states) == NONTERMINAL:
@@ -1920,7 +1916,6 @@ class Store(PublicStore):
             args.extend(ignore_cids)
         with self.lock:
             if (not ignore_cids and not self.db.in_transaction
-                    and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
                     and method_unhooked(self, 'recent_rejections', _ORIG_STORE_RECENT_REJECTIONS)):
                 version = self._table_version_locked('orders')
                 key = (_TABLE_CACHE, 'max_send_activity_ms')
@@ -2376,7 +2371,7 @@ class Store(PublicStore):
         yield from self._pages('pairs', where, excluded, page_size)
 
     def pairs(self, active=False):
-        if (active and os.environ.get('CROSSEX_OPTW_REVIEW_READ_CACHE', '1') != '0'
+        if (active
                 and method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
                 and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):

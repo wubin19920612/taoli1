@@ -90,11 +90,9 @@ def skips(engine):
     return [json.loads(row['value'])['reason'] for row in engine.store.events() if row['kind'] == 'SKIP']
 
 
-@pytest.mark.parametrize('enabled, mixed', [(True, False), (True, True), (False, False)])
-def test_service_shadow_resumes_on_worker_wake(desk, monkeypatch, enabled, mixed):
+@pytest.mark.parametrize('mixed', [False, True])
+def test_service_shadow_resumes_on_worker_wake(desk, monkeypatch, mixed):
     engine, legs, calls, delay = desk
-    if not enabled:
-        monkeypatch.setenv('CROSSEX_OPTW_SHADOW_PREFETCH', '0')
     if mixed:
         feed(engine, engine.market.books(legs))
         engine.ws_markets = {legs[1].market.key: legs[1]}
@@ -148,7 +146,7 @@ def test_service_shadow_resumes_on_worker_wake(desk, monkeypatch, enabled, mixed
         return seq, set()
 
     coord.hub.wait_next = wait
-    delay[0] = .15 if enabled else 0
+    delay[0] = .15
     try:
         coord.run(poller, False, lambda: stopped)
         assert len(coord._timings['shadow_ms']) == 2
@@ -157,23 +155,18 @@ def test_service_shadow_resumes_on_worker_wake(desk, monkeypatch, enabled, mixed
         assert len(engine.store.all_orders()) == 2, engine.store.events()[-3:]
         assert engine.store.pairs()[0]['state'] == 'SHADOW'
         main = threading.current_thread()
-        if enabled:
-            ingest.assert_called_once_with(row, nonblocking_shadow=True)
-            assert main_reads == []
-            assert all(thread is not main for _, _, thread in calls)
-            assert {kind for kind, _, _ in calls} == {'fee', 'funding', 'oi', 'books'}
-            assert [keys for kind, keys, _ in calls if kind == 'books'] == [
-                tuple(i.market.key for i in (legs[:1] if mixed else legs))]
-            if mixed:
-                assert any(call.args[0] == legs[1:] and call.kwargs.get('build_books', True)
-                           for call in snapshot.call_args_list)
-            metrics = coord.metrics()['shadow_prefetch']
-            assert metrics['counts'] == dict(deferred=1, ready=1)
-            assert metrics['e2e_ms']['count'] == 1 and metrics['e2e_ms']['max'] >= 150
-        else:
-            ingest.assert_called_once_with(row)
-            assert ('books', tuple(i.market.key for i in legs), main) in calls
-            assert 'shadow_prefetch' not in coord.metrics()
+        ingest.assert_called_once_with(row, nonblocking_shadow=True)
+        assert main_reads == []
+        assert all(thread is not main for _, _, thread in calls)
+        assert {kind for kind, _, _ in calls} == {'fee', 'funding', 'oi', 'books'}
+        assert [keys for kind, keys, _ in calls if kind == 'books'] == [
+            tuple(i.market.key for i in (legs[:1] if mixed else legs))]
+        if mixed:
+            assert any(call.args[0] == legs[1:] and call.kwargs.get('build_books', True)
+                       for call in snapshot.call_args_list)
+        metrics = coord.metrics()['shadow_prefetch']
+        assert metrics['counts'] == dict(deferred=1, ready=1)
+        assert metrics['e2e_ms']['count'] == 1 and metrics['e2e_ms']['max'] >= 150
     finally:
         assert coord.stop()
 

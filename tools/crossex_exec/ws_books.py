@@ -1120,7 +1120,6 @@ class WsBooks:
         self._lifecycle = threading.Lock()
         self._shards = []
         self._has_disabled = True
-        self._reap_flag = os.getenv("CROSSEX_OPTW_WS_REAP_FLAG", "1") != "0"
         self._index = {}
         self._dirty = set()
         self._pending_adds = {}
@@ -1509,7 +1508,7 @@ class WsBooks:
             return out
 
     def _reap_disabled_locked(self):
-        if self._reap_flag and not self._has_disabled:
+        if not self._has_disabled:
             return False
         reaped = False
         remaining_disabled = False

@@ -28,13 +28,11 @@ if __name__ != '__mp_main__':
     from tools.crossex_exec.engine import Engine
     from tools.crossex_exec.policy import Instrument
     from tools.crossex_exec.prewarm import Prewarmer
-    from tools.crossex_exec.storage import Store, _MeasuredRLock
+    from tools.crossex_exec.storage import Store
     from tools.crossex_exec.ws_books import WsBooks, _book
 
 
-FLAGS = ('REFRESH_FAST', 'COLD_PREFETCH',
-         'WS_SNAPSHOT_REUSE', 'WS_REAP_FLAG', 'MAKER_MEMO', 'DIRECT_SIZE_PLAN', 'LOCK_METRICS',
-         'REVIEW_READ_CACHE')
+FLAGS = ('WS_SNAPSHOT_REUSE',)
 REVIEW_LATENCIES = ('enqueue_to_review', 'local_receipt_to_review', 'first_enqueue_to_review')
 LATENCIES = (*REVIEW_LATENCIES, 'rx_to_enqueue')
 
@@ -181,9 +179,6 @@ def measure(mode, args, path):
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, switches))
         store = stack.enter_context(Store(path))
-        if not enabled:
-            # Benchmark-only observer: comparable bounded lock samples with the flag off.
-            store.lock = _MeasuredRLock(store.lock)
         store.db.execute('PRAGMA synchronous=FULL')
         bases = ['COIN'+str(n) for n in range(96)]
         writer_keys = ['LOAD'+str(n) for n in range(args.keys)]

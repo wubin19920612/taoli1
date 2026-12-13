@@ -17,7 +17,6 @@ from tools.crossex_exec.storage import Store, path_lock
 from tools.crossex_exec.stops import StopLocks
 
 
-METRICS = 'CROSSEX_OPTW_LOCK_METRICS'
 NOW = 120000
 V1 = ('BTC', 'binance', 'bitget')
 V2 = (*V1, 'BTCUSDT', 'BTCUSDT', 'USDT', 'USDT')
@@ -760,15 +759,6 @@ class ReviewReadTests(StoreTests):
             writer.close()
         with store.review_read_cache():
             self.assertEqual(store.meta_with_revision('test')[1], 3)
-        with patch.dict(os.environ, CROSSEX_OPTW_REVIEW_READ_CACHE='0'):
-            trace.clear()
-            with store.review_read_cache():
-                self.assertFalse(store._review_cache_valid_locked())
-                store.pairs(active=True)
-                store.recent_rejections(NOW, ())
-            self.assertNotIn('PRAGMA data_version', trace)
-            self.assertTrue(any('max(rowid)' in q for q in trace))
-            self.assertTrue(any('SELECT count(*)' in q for q in trace))
         with patch.object(store, 'meta', return_value='hook'):
             self.assertEqual(store.meta_if_changed('test', (3, True)), (None, 'hook', True))
 
@@ -781,7 +771,7 @@ class LockTests(StoreTests):
             lock.release()
             return True
 
-        with patch.dict(os.environ, {METRICS: '1'}), ThreadPoolExecutor(1) as pool:
+        with ThreadPoolExecutor(1) as pool:
             # wait(0) splits a nested acquisition into two timed intervals.
             for tick in range(6):
                 with self.subTest(tick=tick):
@@ -805,10 +795,9 @@ class LockTests(StoreTests):
             self.assertTrue(pool.submit(try_from_other_thread, lock).result(timeout=2))
 
     def test_contention_records_only_completed_outer_acquisitions(self):
-        with patch.dict(os.environ, {METRICS: '1'}):
-            store = self.open_store()
-            # Store initialization has a real transaction. Start with a fresh lock.
-            store.lock = path_lock(':memory:')
+        store = self.open_store()
+        # Store initialization has a real transaction. Start with a fresh lock.
+        store.lock = path_lock(':memory:')
         trace = []
         store.db.set_trace_callback(trace.append)
         empty = dict(count=0, p50_ms=0., p95_ms=0., p99_ms=0., max_ms=0.)
@@ -854,11 +843,10 @@ class LockTests(StoreTests):
         self.assertEqual(store.lock_metrics()['wait_ms']['count'], 256)
         self.assertEqual(trace, [])
 
-    def test_condition_and_disabled_native_lock_share_path_exclusion(self):
-        with patch.dict(os.environ, {METRICS: '1'}):
-            store = self.open_store()
-            lock = store.lock
-            self.assertIs(lock, path_lock(store._baseline_path))
+    def test_condition_and_shared_path_lock_preserve_exclusion(self):
+        store = self.open_store()
+        lock = store.lock
+        self.assertIs(lock, path_lock(store._baseline_path))
         condition = threading.Condition(lock)
         before = store.lock_metrics()['hold_ms']['count']
         with lock, condition:
@@ -866,16 +854,12 @@ class LockTests(StoreTests):
             self.assertTrue(lock._is_owned())
         self.assertEqual(store.lock_metrics()['hold_ms']['count'], before + 2)
 
-        with patch.dict(os.environ, {METRICS: '0'}):
-            disabled = self.open_store()
-            native = path_lock(store._baseline_path)
-            self.assertIs(type(disabled.lock), type(threading.RLock()))
-            self.assertIs(type(native), type(threading.RLock()))
-            with disabled.lock:
-                self.assertEqual(disabled.lock_metrics()['hold_ms']['count'], 0)
-            with ThreadPoolExecutor(1) as pool, native:
-                self.assertFalse(pool.submit(lock.acquire, False).result(timeout=2))
-            self.assertEqual(store.lock_metrics()['wait_ms']['count'], before + 2)
+        other = self.open_store()
+        self.assertIs(other.lock, path_lock(other._baseline_path))
+        self.assertIs(type(lock._lock), type(threading.RLock()))
+        with ThreadPoolExecutor(1) as pool, lock._lock:
+            self.assertFalse(pool.submit(lock.acquire, False).result(timeout=2))
+        self.assertEqual(store.lock_metrics()['wait_ms']['count'], before + 2)
 
 
 class AdjacentReviewTests(StoreTests):

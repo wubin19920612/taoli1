@@ -565,7 +565,7 @@ def _call_size_plan(common, books, interests, values, available, now, hard_leg_u
         options['allow_step_down'] = False
     if edge_check is not None:
         options['edge_check'] = edge_check
-    if size_plan is not _ORIG_SIZE_PLAN or os.getenv('CROSSEX_OPTW_DIRECT_SIZE_PLAN', '1') == '0':
+    if size_plan is not _ORIG_SIZE_PLAN:
         options = _supported_options(size_plan, **options)
     return size_plan(common, books, interests, values, available, now, **options)
 
@@ -6249,9 +6249,7 @@ class Engine:
             item = min(self._watch.values(), key=lambda candidate: candidate.next_at, default=None)
             if item is None or item.next_at > now or not self.can_open():
                 return False
-            nonblocking = (self.phase3_mode == 3
-                           and os.environ.get('CROSSEX_OPTW_SHADOW_PREFETCH', '1') != '0'
-                           and os.environ.get('CROSSEX_OPTW_COLD_PREFETCH', '1') != '0')
+            nonblocking = self.phase3_mode == 3
             if nonblocking:
                 wp = self._watch_prefetch
                 pending_job = wp.get(item.key)

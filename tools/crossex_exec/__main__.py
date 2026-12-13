@@ -652,8 +652,6 @@ class Phase3Coordinator:
         def option(name, default):
             return config.get(name, os.environ.get(name, default))
 
-        self._refresh_fast = option('CROSSEX_OPTW_REFRESH_FAST', '1') != '0'
-        self._shadow_prefetch = option('CROSSEX_OPTW_SHADOW_PREFETCH', '1') != '0'
         self._projection = None
         self._projection_wall = None
         self._catalog_stamp = None
@@ -665,8 +663,7 @@ class Phase3Coordinator:
         except (TypeError, ValueError, OverflowError):
             self._burst_max, self._burst_seconds = 1, 0
         self._cold_prefetch = None
-        if (option('CROSSEX_OPTW_COLD_PREFETCH', '1') != '0'
-                and callable(getattr(engine, 'cold_shadow_prefetch_spec', None))
+        if (callable(getattr(engine, 'cold_shadow_prefetch_spec', None))
                 and callable(getattr(engine, 'prefetch_cold_instruments', None))):
             self._cold_prefetch = _ColdPrefetch(engine, self.hub)
         self._timings = {name: deque(maxlen=256) for name in
@@ -973,7 +970,7 @@ class Phase3Coordinator:
         # MarketData.publish_mapping replaces the dict under lock. Other providers
         # (including mutable test catalogs) retain the structural comparison.
         stamp = None
-        if (self._refresh_fast and type(engine.market) is MarketData and type(catalog) is dict
+        if (type(engine.market) is MarketData and type(catalog) is dict
                 and type(self.store) is Store):
             try:
                 with self.store.lock:
@@ -1210,7 +1207,7 @@ class Phase3Coordinator:
 
     def _refresh_projection(self, mode):
         store, engine = self.store, self.engine
-        if not self._refresh_fast or type(store) is not Store:
+        if type(store) is not Store:
             return None
         try:
             market = engine.market
@@ -1541,7 +1538,7 @@ class Phase3Coordinator:
             options = {'budget_seconds': .001} if self.ws else {}
             if consume_triggers is _ORIG_CONSUME_TRIGGERS:
                 options.update(seen_ids=self.seen_triggers, cold_prefetch=self._cold_prefetch)
-                if self.ws and self._shadow_prefetch and self._cold_prefetch is not None:
+                if self.ws and self._cold_prefetch is not None:
                     options['nonblocking_shadow'] = True
             consume_triggers(engine, store, poller, pending_rows, **options)
             ms = (burst_clock() - started) * 1000
