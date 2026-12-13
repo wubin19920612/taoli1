@@ -999,8 +999,9 @@ class Accounts:
         return self._bitget_leverage(symbol, allow_missing=True, publish=True)
 
     def _bitget_leverage(self, symbol, deadline=None, *, allow_missing=False, use_cached_settings=False,
-                         cache_only=False, publish=False, for_write_confirm=False):
+                         cache_only=False, publish=False, for_write_confirm=False, allow_snapshot_cache=True):
         cached = None
+        cached_mono = None
         bg = self.bitget
         bg_mode = getattr(bg, 'mode', None)
         can_cache = publish or self._native_bitget_settings(bg)
@@ -1021,13 +1022,14 @@ class Accounts:
                     owner = self._bitget_settings_cache_owner
                     owner_ok = owner is None or (owner[0] is bg and owner[1] == bg_mode)
                     src = self._bitget_settings_cache_source
-                    # cache_only 热路径复用 snapshot 与 leverage 缓存；非 cache_only 冷路径/写后复核仅消费显式 leverage 缓存。
-                    source_ok = cache_only or src != 'snapshot'
+                    # cache_only 热路径按 allow_snapshot_cache 决定是否复用 snapshot 缓存；写后复核显式禁用 snapshot 源。
+                    source_ok = (cache_only and allow_snapshot_cache) or src != 'snapshot'
                     mono = self._bitget_settings_cache_mono
                     wall_ok = 0 <= now_wall - entry[0] < 60
                     mono_ok = mono is None or (0 <= now_mono - mono < 60)
                     if owner_ok and source_ok and wall_ok and mono_ok:
                         cached = entry
+                        cached_mono = mono
                         req_seq = self._bitget_settings_cache_seq
                         self._bitget_settings_diag['cache_hit'] += 1
                     elif not owner_ok:
@@ -1072,12 +1074,14 @@ class Accounts:
                         self._invalidate_bitget_settings_locked()
             raise
         confirmed = (for_write_confirm or (deadline is not None and not allow_missing)) and _opening_leverage_allowed(leverage)
+        end_wall = self.clock()
+        end_mono = time.monotonic()
         if cached is None:
-            end_wall = self.clock()
-            end_mono = time.monotonic()
             fresh_response = 0 <= end_wall - start_wall < 60 and 0 <= end_mono - start_mono < 60
         else:
-            fresh_response = True
+            # 缓存命中在解析后也必须再次复核 60s 双时钟上限，防止解析跨越到期边界后仍放行。
+            fresh_response = (0 <= end_wall - cached[0] < 60
+                              and (cached_mono is None or 0 <= end_mono - cached_mono < 60))
         cached_copy = deepcopy(data) if (cached is None and can_cache and not skip_publish and fresh_response) else None
         callbacks = ()
         with self._bitget_settings_lock:
@@ -1089,10 +1093,13 @@ class Accounts:
                     raise BitgetLeverageSkipped(symbol, 'settings_cache_miss' if cache_only else 'settings_read_failed')
                 return leverage
             if not fresh_response:
-                self._bitget_settings_diag['stale_response_rejected'] += 1
-                if write_ok and self._bitget_settings_epoch == read_epoch and self._bitget_settings_cache_seq <= req_seq:
-                    self._invalidate_bitget_settings_locked()
-                raise BitgetLeverageSkipped(symbol, 'settings_read_failed')
+                if cached is None:
+                    self._bitget_settings_diag['stale_response_rejected'] += 1
+                    if write_ok and self._bitget_settings_epoch == read_epoch and self._bitget_settings_cache_seq <= req_seq:
+                        self._invalidate_bitget_settings_locked()
+                    raise BitgetLeverageSkipped(symbol, 'settings_read_failed')
+                self._bitget_settings_diag['cache_miss_stale'] += 1
+                raise BitgetLeverageSkipped(symbol, 'settings_cache_miss' if cache_only else 'settings_read_failed')
             if not owner_ok:
                 raise BitgetLeverageSkipped(symbol, 'settings_read_failed')
             if not write_ok:
@@ -1157,14 +1164,15 @@ class Accounts:
         finally:
             self._leverage_lock.release()
 
-    def check_instruments(self,instruments,*,use_cached_settings=False,cache_only=False):
+    def check_instruments(self,instruments,*,use_cached_settings=False,cache_only=False,allow_snapshot_cache=True):
         mismatches = []
         for i in instruments:
             if i.market.key not in self.fees_by_market:
                 raise ValueError('actual_fee_missing')
             if i.market.exchange=='bitget':
                 leverage = self._bitget_leverage(i.symbol, allow_missing=True,
-                                                 use_cached_settings=use_cached_settings, cache_only=cache_only)
+                                                 use_cached_settings=use_cached_settings, cache_only=cache_only,
+                                                 allow_snapshot_cache=allow_snapshot_cache)
                 if not self.risk_confirmed:
                     raise ValueError('bitget_risk_units_unconfirmed')
                 exchange = 'bitget'
@@ -1194,6 +1202,9 @@ class Accounts:
             for exchange, symbol in contracts:
                 current.update(exchange=exchange, symbol=symbol, step='read_leverage')
                 attempt = None
+                if exchange == 'bitget':
+                    with self._bitget_settings_lock:
+                        self.bitget_symbol_configs.pop(symbol, None)
                 deadline()
                 _check_leverage_cooldown(store, self.clock())
                 if not can_open():

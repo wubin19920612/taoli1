@@ -85,9 +85,11 @@ from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_map
 
 _ORIG_UNIVERSE_MAPPINGS = Universe.mappings
 _ORIG_UNIVERSE_DECISIONS_RO = Universe._decisions_ro
+_ORIG_UNIVERSE_MAPPING_LEG_ALLOWED = Universe._mapping_leg_allowed
 _ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
 _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
 _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
+_ORIG_ACCOUNTS_CHECK_INSTRUMENTS = Accounts.check_instruments
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
 from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
@@ -2460,6 +2462,7 @@ class Engine:
                 and getattr(universe, 'store', None) is store
                 and method_unhooked(universe, 'mappings', _ORIG_UNIVERSE_MAPPINGS)
                 and method_unhooked(universe, '_decisions_ro', _ORIG_UNIVERSE_DECISIONS_RO)
+                and method_unhooked(universe, '_mapping_leg_allowed', _ORIG_UNIVERSE_MAPPING_LEG_ALLOWED)
                 and isinstance(store, Store)
                 and method_unhooked(store, 'meta', _ORIG_STORE_META)
                 and method_unhooked(store, 'mapping_snapshot', _ORIG_STORE_MAPPING_SNAPSHOT)
@@ -6743,9 +6746,13 @@ class Engine:
                 return
             now = self.clock()
             self._expire_ws_retries(now)
+            bus_full = False
             for key, (candidate, legs) in list(retry.items()):
-                if not self._requeue_ws_preflight(key, candidate, legs):
-                    break
+                if bus_full:
+                    # 总线已满时继续为剩余等待候选标记 ready，确保空出槽位后按顺序全部恢复。
+                    self._ws_retry_ready.add(key)
+                elif not self._requeue_ws_preflight(key, candidate, legs):
+                    bus_full = True
 
     def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None, sample_times=None):
         is_v2 = self._uses_v2_baseline(instruments)
@@ -7986,7 +7993,12 @@ class Engine:
                 self._check_review_risk(values)
                 if not self.can_open():
                     raise AdmissionError('open_gate_changed')
-                self.accounts.check_instruments(instruments, use_cached_settings=True, cache_only=(item is not None))
+                post_check_opts = dict(use_cached_settings=True, cache_only=(item is not None))
+                if (isinstance(self.accounts, Accounts)
+                        and method_unhooked(self.accounts, 'check_instruments', _ORIG_ACCOUNTS_CHECK_INSTRUMENTS)):
+                    # 杠杆写后复核严禁消费普通后台 snapshot 缓存，只认显式确认的 leverage 源。
+                    post_check_opts['allow_snapshot_cache'] = False
+                self.accounts.check_instruments(instruments, **post_check_opts)
                 review_options.pop('allow_snapshot_retry', None)
                 review_options.pop('prefetched_book_attempt', None)
                 review_options.pop('prefetched_cold_books', None)
@@ -8978,6 +8990,11 @@ class Engine:
             pending = getattr(self, '_stale_sync_pending', None)
             if gen is not None and pending is not None:
                 pending.pop(gen, None)
+            if gen is not None:
+                cached_rec = self._stale_prefetch_cache.get(gen)
+                if cached_rec is not None and getattr(cached_rec, 'sync_token', None) is not None:
+                    # WS 恢复清除同步宽限窗时同步清理绑定旧令牌的预取缓存，杜绝跨窗口复用。
+                    del self._stale_prefetch_cache[gen]
 
     def _try_live_rest_bridge(self, pair, hedge_inst, now, max_age, *, fault=False):
         """统一 RESTING 续命门禁：每次原子重读 WS 状态，严守零故障、代次/epoch 匹配、无截断连续/累计上限与纯叶锁隔离。"""
@@ -9075,12 +9092,12 @@ class Engine:
             if self._stale_prefetch_cache.get(candidate_gen) is not candidate_rec:
                 return None, 'cache_miss'
             pending = getattr(self, '_stale_sync_pending', None)
-            if pending is not None and candidate_gen in pending:
-                pend_entry = pending[candidate_gen]
-                rec_sync_tok = getattr(candidate_rec, 'sync_token', None)
-                if rec_sync_tok is not None and rec_sync_tok is not pend_entry.get('token'):
-                    # 旧宽限窗令牌的预取结果禁止跨窗口救援新宽限窗。
-                    return None, 'cache_miss'
+            pend_entry = pending.get(candidate_gen) if pending is not None else None
+            rec_sync_tok = getattr(candidate_rec, 'sync_token', None)
+            if rec_sync_tok is not None and (pend_entry is None or rec_sync_tok is not pend_entry.get('token')):
+                # 绑定旧宽限窗令牌的预取结果禁止在窗口清除或切换后跨窗口救援。
+                return None, 'cache_miss'
+            if pend_entry is not None:
                 if time.monotonic() >= pend_entry['deadline_mono']:
                     # 宽限窗已逾期：即使迟到 REST 刚落盘也不得再续住挂单（fail-closed）。
                     pending.pop(candidate_gen, None)
@@ -9757,9 +9774,10 @@ class Engine:
                 err_cls, err_msg = raw_et, ''
             else:
                 err_cls, err_msg = None, ''
-            if ((t_row and t_row.get('limiter_blocked'))
-                    or (err_cls is not None and err_cls.__name__ == 'RateLimited')
-                    or type(exc).__name__ == 'RateLimited'):
+            if ((err_cls is not None and err_cls.__name__ == 'RateLimited')
+                    or type(exc).__name__ == 'RateLimited'
+                    or (err_cls is ValueError and err_msg in ('rate_limited', 'dex_rate_limited'))
+                    or (t_row and t_row.get('limiter_blocked') and t_row.get('queue_wait_ms') is None)):
                 rest_err_kind = 'rest_err_limiter'
             elif (err_cls is not None and issubclass(err_cls, TimeoutError)) or isinstance(exc, TimeoutError):
                 rest_err_kind = 'rest_err_timeout'
@@ -9784,7 +9802,12 @@ class Engine:
                 pend = pending_map.get(gen) if (pending_map is not None and gen is not None) else None
                 sync_token_current = (
                     sync_token is None
-                    or (pend is not None and pend.get('token') is sync_token)
+                    or (pend is not None
+                        and pend.get('token') is sync_token
+                        and not pend.get('completed')
+                        and not pend.get('submit_failed')
+                        and fetched_mono is not None
+                        and fetched_mono < pend['deadline_mono'])
                 )
                 if (mode == 'live'
                         and gen is not None
@@ -9830,8 +9853,9 @@ class Engine:
                             and pend['expected_epoch'] == expected_epoch
                             and (task_fault_ver is None or pend['fault_ver'] == task_fault_ver)
                             and (sync_token is None or pend.get('token') is sync_token)):
-                        # 仅同身份/同水位/同令牌任务先发布缓存再标记完成并唤醒复查，防止旧任务干扰新窗口。
-                        pend['completed'] = True
+                        # 仅同身份/同水位/同令牌且未超时的任务标记完成；已过截止线的迟到返回仍唤醒主循环以便即刻计 live_sync_timeout 并撤单。
+                        if (fetched_mono is None or fetched_mono < pend['deadline_mono']) and time.monotonic() < pend['deadline_mono']:
+                            pend['completed'] = True
                         should_wake = True
         if should_wake:
             self._notify_maker_step()

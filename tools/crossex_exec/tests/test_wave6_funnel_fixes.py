@@ -326,6 +326,37 @@ class TestWave61BitgetSettingsCache(unittest.TestCase):
         self.assertEqual(ctx2.exception.cause, 'settings_read_failed')
         self.assertNotIn('ETHUSDT', acct.bitget_symbol_configs)
 
+        # P1-01 补充：缓存命中在解析期间跨过 60.01s 边界必须拒放，且 allow_snapshot_cache=False 拒收 snapshot 源
+        now_box[0] = 500.0
+        bg1.http._settings_fn = lambda: _bitget_settings_payload('ETHUSDT', '2')
+        acct.bitget = bg1
+        acct.snapshot()
+        with self.assertRaises(BitgetLeverageSkipped) as ctx3:
+            acct.check_instruments([inst], use_cached_settings=True, cache_only=True, allow_snapshot_cache=False)
+        self.assertEqual(ctx3.exception.cause, 'settings_cache_miss')
+        # 解析期间时钟跨过 60.01s
+        now_box[0] = 559.99
+        orig_cfg_lev = accounts_mod._bitget_config_leverage
+        def crossing_parse(*args, **kwargs):
+            now_box[0] = 560.01
+            return orig_cfg_lev(*args, **kwargs)
+        with patch.object(accounts_mod, '_bitget_config_leverage', crossing_parse):
+            with self.assertRaises(BitgetLeverageSkipped) as ctx4:
+                acct.check_instruments([inst], use_cached_settings=True, cache_only=True)
+        self.assertEqual(ctx4.exception.cause, 'settings_cache_miss')
+        self.assertNotIn('ETHUSDT', acct.bitget_symbol_configs)
+
+        # P2-01 补充：ensure_opening_leverage 入口冷却/can_open 提前失败也必须清除旧 bitget_symbol_configs
+        now_box[0] = 600.0
+        acct.snapshot()
+        acct.check_instruments([inst], use_cached_settings=True, cache_only=True)
+        self.assertEqual(acct.bitget_symbol_configs['ETHUSDT']['leverage'], '2')
+        store_cd = Store(':memory:')
+        self.addCleanup(store_cd.close)
+        with self.assertRaisesRegex(ValueError, 'leverage_set_skipped'):
+            acct.ensure_opening_leverage([('bitget', 'ETHUSDT')], store_cd, lambda: False, instruments=(inst,))
+        self.assertNotIn('ETHUSDT', acct.bitget_symbol_configs)
+
     def test_bitget_settings_recovery_requeue_in_engine(self):
         store = Store(':memory:')
         self.addCleanup(store.close)
@@ -377,18 +408,34 @@ class TestWave61BitgetSettingsCache(unittest.TestCase):
         self.assertEqual(bus._pending, {})
         self.assertEqual(hub_notified, [])
 
-        # P2-02: 总线满时保留候选直到腾出槽位后经 _drain_ws_preflight_retries 入队
+        # P2-02: 总线满时多个等待候选全部标为 ready，依次释放槽位后两个候选均可恢复
+        inst_c = _make_inst('binance', 'SOL', 'USDT', 'SOLUSDT')
+        inst_d = _make_inst('bitget', 'SOL', 'USDT', 'SOLUSDT')
+        key2 = (inst_c.market.key, inst_d.market.key)
+        cand2 = Candidate(*key2, NOW, NOW, NOW, (), SimpleNamespace(epochs=(2, 2), revisions=(1, 1)))
+        bus._crossings[key2] = SimpleNamespace(epochs=(2, 2), first_seen_at=NOW)
+        bus._instruments[inst_c.market.key] = inst_c
+        bus._instruments[inst_d.market.key] = inst_d
         bus.capacity = 1
         bus._pending[('other', 'pair')] = object()
         eng._ws_bitget_settings_retry[key] = (cand, (inst_a, inst_b))
+        eng._ws_bitget_settings_retry[key2] = (cand2, (inst_c, inst_d))
         eng._on_bitget_settings_ready()
         self.assertIn(key, eng._ws_bitget_settings_retry)
+        self.assertIn(key2, eng._ws_bitget_settings_retry)
         self.assertIn(key, eng._ws_retry_ready)
+        self.assertIn(key2, eng._ws_retry_ready)
+        # 释放第一个槽位 -> 恢复第一个候选
         bus._pending.clear()
         eng._drain_ws_preflight_retries()
         self.assertIn(key, bus._pending)
-        self.assertNotIn(key, eng._ws_bitget_settings_retry)
-        self.assertNotIn(key, eng._ws_retry_ready)
+        self.assertIn(key2, eng._ws_retry_ready)
+        # 释放第二个槽位 -> 恢复第二个候选
+        bus._pending.clear()
+        eng._drain_ws_preflight_retries()
+        self.assertIn(key2, bus._pending)
+        self.assertEqual(len(eng._ws_bitget_settings_retry), 0)
+        self.assertEqual(len(eng._ws_retry_ready), 0)
 
 
 class TestWave62BaselineProofs(unittest.TestCase):
@@ -667,6 +714,8 @@ class TestWave63LatencyAndTelemetry(unittest.TestCase):
         self.assertIn(inst_a.market.key, eng._optw3_confirmed_map())
         with patch.object(store, 'universe_decisions_snapshot', return_value={'PEPE': {'category': 'commodity'}}):
             self.assertEqual(dict(eng._optw3_confirmed_map()), {})
+        with patch.object(eng.universe, '_mapping_leg_allowed', return_value=False):
+            self.assertEqual(dict(eng._optw3_confirmed_map()), {})
 
     def test_stale_prefetch_sync_token_isolation_and_rest_error_subreasons(self):
         store = Store(':memory:')
@@ -783,6 +832,30 @@ class TestWave63LatencyAndTelemetry(unittest.TestCase):
         self.assertEqual(status, 'cache_miss')
         self.assertEqual(eng._ws_stale_prefetch['live_sync_rescued'], 0)
 
+        # 4) P1-02 补充：宽限窗已过期（deadline_mono 已过）但 pending 尚存时，迟到 REST 不得发布；
+        #    且即使 WS 恢复清除 pending 后，携带旧 sync_token 的缓存也不得在下一次失鲜中复用
+        eng._stale_prefetch_cache.clear()
+        eng._stale_sync_pending[gen] = {
+            'token': tok_a, 'deadline_mono': time.monotonic() - 0.05,
+            'pair_id': 'p9', 'maker_cid': 'c9', 'market_key': inst_h.market.key,
+            'ws_session': 's1', 'phase3_version': 1, 'expected_epoch': (1, 1),
+            'fault_ver': 0, 'completed': False, 'submit_failed': False,
+        }
+        eng._run_hedge_shadow_prefetch(inst_h, resv, dec('1'), 1.0, 0.5, live_ctx=live_ctx_a)
+        self.assertNotIn(gen, eng._stale_prefetch_cache)
+        # 即使手动注入带 tok_a 的记录，在 pending 被清除后再次失鲜也必须拒绝复用
+        eng._stale_sync_pending.pop(gen, None)
+        eng._stale_prefetch_cache[gen] = engine_mod._StalePrefetchRecord(
+            gen, 'p9', 'c9', inst_h.market.key, 's1', 1, (1, 1),
+            fresh_book, time.monotonic(), False, dec('1'), tok_a,
+        )
+        with (patch.object(engine_mod, '_safe_stale_prefetch_mode', return_value='live'),
+              patch.object(eng, '_live_hedge_ws_status', return_value=('contract_quiet', 1.1, 1.1, (1, 1))),
+              patch.object(eng, '_bus_hedge_fault_flags', return_value=(False, False))):
+            book_out2, status2 = eng._try_live_rest_bridge(pair, inst_h, NOW, 1.0)
+        self.assertIsNone(book_out2)
+        self.assertEqual(status2, 'cache_miss')
+
     def test_p2_04_real_market_batch_error_types_classified_end_to_end(self):
         """P2-04 回归：经真实 MarketData.opening_books -> batch() -> PublicClient._perform() 的错误必须精准归类。"""
         from tools.crossex_exec.market import MarketData
@@ -814,6 +887,29 @@ class TestWave63LatencyAndTelemetry(unittest.TestCase):
             self.assertEqual(eng._ws_stale_prefetch_err_sub[expected_sub], 1,
                              f'expected {expected_sub}, got {dict(eng._ws_stale_prefetch_err_sub)}')
         self.assertEqual(eng._ws_stale_prefetch_err_sub.get('rest_err_other', 0), 0)
+
+        # P2-04 补充：短暂等待限流后实际发出并报网络错误应计 rest_err_http；dex_rate_limited 应计 rest_err_limiter
+        eng._ws_stale_prefetch_err_sub.clear()
+        def fake_opening_books(insts, *, timings=None, deadline=None, errors=None, error_types=None):
+            if timings is not None:
+                timings.append({'queue_wait_ms': 12.0, 'wire_ms': 40.0, 'limiter_blocked': True})
+            if error_types is not None:
+                error_types.append((ValueError, 'network_error'))
+            return [None]
+        with patch.object(md, 'opening_books', side_effect=fake_opening_books):
+            eng._run_hedge_shadow_prefetch(inst_h, {'hedge_leg': 1}, dec('1'), 1.0, 0.5)
+        self.assertEqual(eng._ws_stale_prefetch_err_sub['rest_err_http'], 1)
+        self.assertEqual(eng._ws_stale_prefetch_err_sub.get('rest_err_limiter', 0), 0)
+
+        def fake_dex_rl(insts, *, timings=None, deadline=None, errors=None, error_types=None):
+            if timings is not None:
+                timings.append({'queue_wait_ms': 0.0, 'wire_ms': 15.0, 'limiter_blocked': False})
+            if error_types is not None:
+                error_types.append((ValueError, 'dex_rate_limited'))
+            return [None]
+        with patch.object(md, 'opening_books', side_effect=fake_dex_rl):
+            eng._run_hedge_shadow_prefetch(inst_h, {'hedge_leg': 1}, dec('1'), 1.0, 0.5)
+        self.assertEqual(eng._ws_stale_prefetch_err_sub['rest_err_limiter'], 1)
 
     def test_maker_release_passes_baseline_hint_and_rejects_on_cooldown(self):
         td = tempfile.TemporaryDirectory()
