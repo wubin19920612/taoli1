@@ -20,8 +20,8 @@ from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
-from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
-                       record_leverage_outcome, remote_positions)
+from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, isolated_margin_coverage,
+                       local_positions, position_attributes, record_leverage_outcome, remote_positions)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
 from .adapters import Bitget, CrossEx
 from .execution import Executor, NONTERMINAL
@@ -4959,13 +4959,20 @@ class Engine:
         return catalog_digest([store.meta('mapping', {}).get('at'), store.meta('universe_decisions', {}),
                                store.meta('symbol_mappings', {})])
 
-    def _manual_leverage(self, inst):
+    def _manual_actual_leverage(self, inst):
         if inst.market.exchange == 'bitget':
-            row = getattr(self.accounts, 'bitget_symbol_configs', {}).get(inst.symbol, {})
+            row = (getattr(self.accounts, 'bitget_symbol_configs', None) or {}).get(inst.symbol) or {}
             value = row.get('leverage') if row.get('marginMode') == 'crossed' else None
         else:
-            value = getattr(self.accounts, 'leverages', {}).get(inst.symbol)
-        return 'verified' if value is not None and 1 <= dec(value) <= 3 else 'needs_setup'
+            value = (getattr(self.accounts, 'leverages', None) or {}).get(inst.symbol)
+        try:
+            actual = dec(value) if value is not None else None
+        except (ValueError, TypeError, ArithmeticError):
+            return None
+        return actual if actual is not None and 1 <= actual <= 3 else None
+
+    def _manual_leverage(self, inst):
+        return 'verified' if self._manual_actual_leverage(inst) is not None else 'needs_setup'
 
     def _manual_ws(self, inst):
         if self.ws_books is not None:
@@ -5037,20 +5044,49 @@ class Engine:
 
     @staticmethod
     def _manual_margin(snapshot):
-        if 'accounts_margin' in snapshot:
-            return snapshot['accounts_margin']
-        result = {}
+        result = dict(snapshot.get('accounts_margin', {}))
         for route, row in snapshot.get('raw_accounts', {}).items():
+            if route in result:
+                continue
             cross = route == 'crossex'
             eq = row.get('margin_balance' if cross else 'effEquity')
             free = row.get('available_margin' if cross else 'available')
             if free is None:
                 free = row.get('available_balance' if cross else 'availableBalance')
-            if free is None and row.get('initial_margin' if cross else 'imr') is not None:
+            if free is None and eq is not None and row.get('initial_margin' if cross else 'imr') is not None:
                 free = dec(eq) - dec(row['initial_margin' if cross else 'imr'])
             result[route] = dict(available_margin_usd=free, equity_usd=eq,
                                  maintenance_margin_usd=row.get('maintenance_margin' if cross else 'mmr'),
                                  captured_at=snapshot['captured_at'])
+        if 'crossex' in result:
+            row = result['crossex']
+            raw = snapshot.get('raw_accounts', {}).get('crossex', {})
+            proof = snapshot.get('margin_coverage') or {}
+            if not proof and snapshot.get('raw_positions', {}).get('crossex'):
+                try:
+                    proof = isolated_margin_coverage(snapshot, snapshot['captured_at']).get('margin_coverage', {})
+                except (KeyError, ValueError, TypeError, ArithmeticError):
+                    raise ValueError('margin_unverified') from None
+            if proof.get('method') == 'isolated_reserve_unknown':
+                raise ValueError('margin_unverified')
+            # The coverage proof already deducts isolated collateral and positive PnL.
+            bounds = [src['cross_balance_lower_usd'] for src in (proof, raw, row, snapshot)
+                      if src.get('cross_balance_lower_usd') is not None]
+            if bounds:
+                try:
+                    equity = min(map(dec, bounds))
+                    if row.get('equity_usd') is not None:
+                        equity = min(equity, dec(row['equity_usd']))
+                    free = row.get('available_margin_usd')
+                    if raw.get('initial_margin') is not None:
+                        with risk_decimal_context(rounding=ROUND_FLOOR):
+                            cap = equity - max(dec(0), dec(raw['initial_margin']))
+                        free = cap if free is None else min(cap, dec(free))
+                    mm = row.get('maintenance_margin_usd')
+                    result['crossex'] = dict(row, equity_usd=equity, available_margin_usd=min(equity, dec(free)),
+                        maintenance_margin_usd=mm if mm is not None else proof.get('maintenance_usd'))
+                except (ValueError, TypeError, ArithmeticError):
+                    raise ValueError('margin_unverified') from None
         return result
 
     def _manual_caps(self, config, base, owner=None):
@@ -5135,35 +5171,61 @@ class Engine:
                 if leg['oi_usd'] is not None and usd > dec(leg['oi_usd'])*dec(pair['config_at_open']['values']['oi_fraction']):
                     raise ValueError('oi_fraction_exceeded')
                 lev = dec(leg['leverage'])
-                if self._manual_leverage(i) == 'verified':
-                    actual = (self.accounts.bitget_symbol_configs[i.symbol]['leverage']
-                              if leg['route'] == 'bitget' else self.accounts.leverages[i.symbol])
-                    lev = min(lev, dec(actual))
+                actual = self._manual_actual_leverage(i)
+                if actual is None and pair['mode'] == 'live':
+                    raise ValueError('leverage_setup_failed')
+                if actual is not None:
+                    lev = min(lev, actual)
                 legs.append(dict(leg, est_initial_margin_usd=usd/lev + usd*dec(fees[n])*2))
-        manual_open_policy._accounts(legs, self._manual_margin(self.account_cache.read()), now)
+        snapshot = self.account_cache.read()
+        if pair.setdefault('manual_snapshot_version', snapshot['snapshot_version']) != snapshot['snapshot_version']:
+            raise ValueError('release_rejected')
+        manual_open_policy._accounts(legs, self._manual_margin(snapshot), now)
         return pricing
 
+    def _require_manual_opening(self, pair):
+        latest = self.store.get_pair(pair['id'])
+        if (latest is None or latest.get('state') != 'OPENING'
+                or latest.get('manual_close_requested') or latest.get('exit_reason')):
+            raise ValueError('release_rejected')
+
     def _manual_gate(self, pair, orders, instruments):
+        self._require_manual_opening(pair)
         slot = self.store.get_open_slot() or {}
         if (slot.get('owner_pair_id') != pair['id'] or slot.get('generation') != pair['admission_generation']
-                or slot.get('request_id') != pair['manual_request_id'] or not self.live
+                or slot.get('request_id') != pair['manual_request_id'] or not self.live or pair.get('mode') != 'live'
                 or exec_settings.manual_open_mode(self._manual_config, self.store) != 'live'
-                or self.store.meta('live_mode') is not True or self._refresh_pending()
-                or self.clock()*1000 > slot['expires_ms']):
+                or self.store.meta('live_mode') is not True or (self.limits.program_scope and self._refresh_pending())):
             raise ValueError('release_rejected')
+        request = self.store.get_manual_open_request(pair['manual_request_id'])
+        if not request or request['state'] != 'EXECUTING' or request['pair_id'] != pair['id']:
+            raise ValueError('release_rejected')
+        deadline = min(request['start_deadline_ms'], slot['expires_ms'])
+        if self.clock()*1000 >= deadline:
+            raise ValueError('start_deadline_exceeded')
         self._manual_caps(pair['config_at_open'], pair['base'], pair['id'])
         if not self.can_open({o['cid'] for o in orders}):
             raise ValueError('open_gate_changed')
         pricing = self.check_send_size(pair, orders, instruments)
         pair['fill'].update(pricing)
         pair['funding_exit_deadline'] = float(earliest_exit_deadline(pair['funding']))
-        self.store.pair(pair)
+        with self.store.transaction():
+            self._require_manual_opening(pair)
+            self.store.pair(pair)
         for order in orders:
             self.check_order(order)
         previous = pair['last_books']
         pricing = self._manual_guard(pair, orders, instruments)
         if previous != pair['last_books']:
             raise ValueError('release_rejected')
+        self._require_manual_opening(pair)
+        now = self.clock()
+        if now*1000 >= deadline:
+            raise ValueError('start_deadline_exceeded')
+        manual_open_policy._check_books(instruments, pair['last_books'], pair['config_at_open']['values'], now)
+        manual_open_policy._funding(pair['funding'], now, self._funding_ttl)
+        for order in orders:
+            self.limits.recheck_open_ttl(order['cid'], now)
         return pricing
 
     def _manual_transition(self, row, state, error=None, result=None):
@@ -5207,9 +5269,9 @@ class Engine:
         caps = self._manual_caps(plan['config_at_open'], plan['base'])
         try:
             snapshot = self.account_cache.read()
-            if self._refresh_pending():
-                raise ValueError
             if self.limits.program_scope:
+                if self._refresh_pending():
+                    raise ValueError
                 require_program_proof(self.store, snapshot, self.clock())
                 if not program_contracts(self.store).issubset(map(tuple, snapshot.get('program_contracts', []))):
                     raise ValueError
@@ -5300,8 +5362,11 @@ class Engine:
         fill.update(self._manual_guard(pair, intents, insts))
         return pair, intents, insts
 
+    def _has_manual_store(self):
+        return hasattr(self.store, 'active_manual_open_requests') and hasattr(self.store, 'get_open_slot')
+
     def run_manual_open(self):
-        if not self.store.active_manual_open_requests(('ACCEPTED',)):
+        if not self._has_manual_store() or not self.store.active_manual_open_requests(('ACCEPTED',)):
             return
         claim = self._manual_claim()
         if not claim:
@@ -5371,7 +5436,8 @@ class Engine:
             net[n] += dec(o.get('filled', 0))*mult[n]*(-1 if o['reduce_only'] else 1)
         legs = [dict(leg=n, order_state=o['state'], requested_common_qty=fmt_decimal(dec(o['quantity'])*mult[n]),
                      filled_common_qty=fmt_decimal(dec(o.get('filled',0))*mult[n]),
-                     average_fill_price=o.get('vwap'), fee_usd=o.get('fee') if o['instrument']['spec']['quote']=='USDT' else None,
+                     average_fill_price=o.get('vwap'),
+                     fee_usd=o.get('fee') if not o.get('accounting_pending') and o['instrument']['spec']['quote']=='USDT' else None,
                      accounting_pending=bool(o.get('accounting_pending'))) for n,o in enumerate(entries)]
         result = dict(legs=legs, unhedged_common_qty=fmt_decimal(abs(net[0]-net[1])),
                       filled_ratio=fmt_decimal(min(net)/dec(row['plan']['common_qty'])))
@@ -5390,16 +5456,23 @@ class Engine:
         at = snapshot.get('captured_at', 0)
         latest = max(max(float(o.get('fill_observed_at',0)), float(o.get('terminal_ms') or 0)/1000,
                          float(o.get('fill_ms') or 0)/1000) for o in orders)
+        waiting = pair.get('maker_position_wait')
+        if waiting and (pair['state'] != 'CLOSED' or any(net)):
+            return 'VERIFYING', result
+        if waiting:
+            latest = max(latest, float(pair.get('remote_captured_at') or 0))
         if (not 0 <= now-at <= 10 or at <= latest or pair.get('remote_pending')
-                or store.meta('account_snapshot_error') or pair.get('maker_position_wait')
+                or store.meta('account_snapshot_error') or type(snapshot.get('snapshot_version')) is not int
                 or snapshot.get('snapshot_version') != store.meta('account_snapshot_version')
-                or 'positions' not in snapshot):
+                or not isinstance(snapshot.get('positions'), dict)):
             return 'VERIFYING', result
         for n in (0, 1):
             key = self.position_key(pair, n)
             if self.limits.program_scope and key.split('|')[:2] not in snapshot.get('program_contracts', []):
                 return 'VERIFYING', result
             observed = dec(snapshot['positions'].get(key, 0))*mult[n]
+            if waiting and observed:
+                return 'VERIFYING', result
             if observed > net[n]:
                 return 'ATTENTION', result
             if observed < net[n]:
@@ -5419,16 +5492,26 @@ class Engine:
                     shadow=result.get('shadow', False))
 
     def reconcile_manual_open_requests(self):
+        if not self._has_manual_store():
+            return
         with self._coordinator_lock, self.executor.lock, self.store.lock:
             for row in self.store.active_manual_open_requests(('EXECUTING','VERIFYING','RECOVERING','ATTENTION')):
                 if self._pair_owned(row['pair_id']):
                     continue
                 with self.store.transaction():
                     state, result = self._manual_projection(self.store, row, self.clock())
+                    if state == 'RECOVERED_FLAT':
+                        pair = self.store.get_pair(row['pair_id'])
+                        if pair.pop('maker_position_wait', False):
+                            pair.pop('maker_position_deadline', None)
+                            pair['maker_observed_remaining'] = ['0', '0']
+                            self.store.pair(pair)
                     if state != row['state'] or result != row['result']:
                         self._manual_transition(row, state, 'release_rejected' if state=='REJECTED' else None, result)
 
     def recover_manual_open_on_startup(self):
+        if not self._has_manual_store():
+            return
         with self._coordinator_lock, self.executor.lock, self.store.transaction():
             for row in self.store.active_manual_open_requests():
                 pid = row['pair_id']
@@ -5453,30 +5536,28 @@ class Engine:
                      and p.get('maker_phase') not in (None, 'DONE')), None)
 
     def can_open(self,ignore_cids=()):
-        pair_id = None
-        if ignore_cids:
+        return self._can_open(ignore_cids)
+
+    def _opening_block(self, pair_id=None, *, ignore_cids=()):
+        manual = self._has_manual_store()
+        slot = self.store.get_open_slot() if manual else None
+        if slot and pair_id is None and ignore_cids:
             ids = {(self.executor.order(cid) or {}).get('pair_id') for cid in ignore_cids}
             if len(ids) == 1:
                 pair_id = ids.pop()
-        return self._can_open(ignore_cids, opening_pair=pair_id)
-
-    def _opening_block(self, pair_id=None):
-        slot = self.store.meta('open_slot')
         if slot and slot['owner_pair_id'] == pair_id and slot.get('origin') == 'manual':
             owner = self.store.get_pair(pair_id)
             if owner is None or owner.get('origin') == 'manual':
                 return None
         if self.store.meta('auto_opening_paused', False):
             return 'auto_opening_paused'
-        if hasattr(self.store, 'active_manual_open_requests') and self.store.active_manual_open_requests(
-                ('ACCEPTED', 'DISPATCHING', 'EXECUTING')):
+        if (manual and self.store.cached_meta('manual_open_active', False)
+                and self.store.active_manual_open_requests(('ACCEPTED', 'DISPATCHING', 'EXECUTING'))):
             return 'manual_open_pending'
         if slot and slot['owner_pair_id'] != pair_id:
             return 'opening_in_progress'
 
     def _can_open(self, ignore_cids=(), *, reserved_pair=None, opening_pair=None):
-        if self._opening_block(opening_pair or reserved_pair):
-            return False
         if self.shutdown_requested or not self._runtime_current():
             return False
         if getattr(getattr(self, 'settings', None), 'ceilings', None):
@@ -5529,22 +5610,28 @@ class Engine:
                     rejected += order['state'] == 'REJECTED' or order.get('rejected', False)
         if (exposed or self.risk != 'RUN' or self._equity_admin_active or self.stops
                 or self.executor.pending_writes or (recent and dec(rejected)/recent > dec('.3'))
-                or any(o['cid'] not in ignore_cids for o in self.executor.iter_orders(states=(*NONTERMINAL, 'INTENT')))):
+                or any(o['cid'] not in ignore_cids and not (o['state'] == 'INTENT' and o['cid'] in self.executor.owned)
+                       for o in self.executor.iter_orders(states=(*NONTERMINAL, 'INTENT')))):
             return False
         store = self.store
-        if (type(store) is Store and store._review_cache_tid == threading.get_ident()
+        if (type(store) is Store
                 and method_unhooked(store, 'meta', _ORIG_STORE_META)
                 and method_unhooked(store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
                 and method_unhooked(store, 'cached_meta', _ORIG_STORE_CACHED_META)):
-            # Read all five opening gates at the same SQLite snapshot, including
-            # commits from other connections since the previous screening read.
+            # Include manual admission in the existing gate read. Only a busy
+            # gate needs the detailed owner/request checks below.
             with store.lock:
                 flags = {key: json.loads(value) for key, value in store.db.execute(
                     "SELECT key,value FROM meta WHERE key IN "
-                    "('single_failures','position_mismatch','daily_loss_day','flatten_requested','state')")}
+                    "('single_failures','position_mismatch','daily_loss_day','flatten_requested','state',"
+                    "'manual_open_active','open_slot','auto_opening_paused')")}
             meta = flags.get
+            check_block = meta('manual_open_active') or meta('open_slot') or meta('auto_opening_paused')
         else:
             meta = getattr(store, 'cached_meta', store.meta)
+            check_block = True
+        if check_block and self._opening_block(opening_pair or reserved_pair, ignore_cids=ignore_cids):
+            return False
         return (meta('single_failures', 0) < 3 and not meta('position_mismatch')
                 and meta('daily_loss_day') != day(self.clock()) and not meta('flatten_requested')
                 and meta('state') not in ('HALTED', 'HALTING') and 0 <= self.clock()-self.last_reconcile < 60)
@@ -10274,9 +10361,9 @@ class Engine:
                 q=dec(o.get('filled',0))
                 inst_o=Instrument.load(o['instrument'])
                 remaining[o['leg']]+=q*inst_o.multiplier*(-1 if o['reduce_only'] else 1)
-                if o.get('accounting_pending'):
+                if o.get('accounting_pending') or (q and o.get('fee') is None):
                     pending=True
-                if q and o.get('vwap') is not None:
+                if q and o.get('vwap') is not None and o.get('fee') is not None:
                     coin=inst_o.spec.quote
                     flow=q*dec(o['vwap'])*(1 if o['side']=='sell' else -1)-dec(o['fee'])
                     net_by_coin[coin]=net_by_coin.get(coin,dec(0))+flow

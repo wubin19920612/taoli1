@@ -39,6 +39,14 @@ _PATH_FLOOR_STATES = WeakValueDictionary()
 _MEASURED_PATH_LOCKS = WeakValueDictionary()
 _PATH_LOCK_GUARD = threading.Lock()
 _RAW_META_CACHE = object()
+_ACTIVE_MANUAL_STATES = ('ACCEPTED', 'DISPATCHING', 'EXECUTING', 'VERIFYING', 'RECOVERING', 'ATTENTION')
+_SEND_ACTIVITY = "coalesce(json_extract(value,'$.sent_ms'),json_extract(value,'$.sent_persisted_ms'),0)"
+_COUNTABLE_ORDER = "coalesce(json_type(value,'$.post_only_cancelled'),'') != 'true'"
+_REJECTION = """CASE WHEN json_extract(value,'$.state')='REJECTED'
+                     OR coalesce(json_type(value,'$.state'),'') != 'text'
+                     OR json_extract(value,'$.rejected')
+                     OR coalesce(json_type(value,'$.rejected'),'false') NOT IN
+                        ('false','true','integer','real') THEN 1 END"""
 _TABLE_CACHE = object()
 _META_MISSING = object()
 _IMMUTABLE_SCALAR_TYPES = (str, int, float, bool)
@@ -841,6 +849,10 @@ class Store(PublicStore):
             CREATE INDEX IF NOT EXISTS events_reconcile_id ON events(id) WHERE kind='RECONCILE';
         ''')
         with self.lock:
+            # Cover the hourly admission counts without parsing the entire
+            # order journal on every review, authorization and release.
+            self.db.execute(f"""CREATE INDEX IF NOT EXISTS orders_rejection_window
+                ON orders({_SEND_ACTIVITY}, cid, {_REJECTION}) WHERE {_COUNTABLE_ORDER}""")
             if self.db.execute(
                 "SELECT 1 FROM schema_migrations WHERE name='pair_extra_refs_v1'"
             ).fetchone() is None:
@@ -857,6 +869,10 @@ class Store(PublicStore):
                     self.db.execute(
                         "INSERT OR IGNORE INTO schema_migrations(name) VALUES ('pair_extra_refs_v1')"
                     )
+            # Older journals may already have accepted requests when upgraded.
+            if self.meta('manual_open_active') is None:
+                with self.transaction():
+                    self.set_meta('manual_open_active', self._has_active_manual_request())
             self.initialize_public()
             self._last_data_version = self.db.execute("PRAGMA data_version").fetchone()[0]
             self._floor_state.stores.add(self)
@@ -1503,6 +1519,8 @@ class Store(PublicStore):
                     :session_binding_hash,:boot_id,:state,:revision,:plan_json,:result_json,:error_code,
                     :reason,:created_ms,:accepted_ms,:start_deadline_ms,:updated_ms)
             """, data)
+            if data['state'] in _ACTIVE_MANUAL_STATES:
+                self.set_meta('manual_open_active', True)
             return self.get_manual_open_request(data['request_id'])
 
     def cas_manual_open_request(self, request_id, expected_revision, *, state, updated_ms,
@@ -1515,13 +1533,23 @@ class Store(PublicStore):
         fields = dict(state=state, updated_ms=updated_ms, error_code=error_code, **extra)
         assignments = ', '.join(f'{key}=?' for key in fields)
         with self.transaction():
-            return self.db.execute(
+            changed = self.db.execute(
                 f'UPDATE manual_open_requests SET {assignments}, revision=revision+1 '
                 'WHERE request_id=? AND revision=?',
                 (*fields.values(), request_id, expected_revision)).rowcount == 1
+            if changed:
+                active = state in _ACTIVE_MANUAL_STATES or self._has_active_manual_request()
+                if self.meta('manual_open_active') != active:
+                    self.set_meta('manual_open_active', active)
+            return changed
 
-    def active_manual_open_requests(self, states=('ACCEPTED', 'DISPATCHING', 'EXECUTING',
-                                                  'VERIFYING', 'RECOVERING', 'ATTENTION')):
+    def _has_active_manual_request(self):
+        placeholders = ','.join('?' for _ in _ACTIVE_MANUAL_STATES)
+        return self.db.execute(
+            f'SELECT 1 FROM manual_open_requests WHERE state IN ({placeholders}) LIMIT 1',
+            _ACTIVE_MANUAL_STATES).fetchone() is not None
+
+    def active_manual_open_requests(self, states=_ACTIVE_MANUAL_STATES):
         states = tuple(states)
         with self.lock:
             placeholders = ','.join('?' for _ in states)
@@ -1990,11 +2018,12 @@ class Store(PublicStore):
                 and reduce_only is None and 1 <= page_size <= 512
                 and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
-            if frozenset(states) == NONTERMINAL:
+            state_set = frozenset(states)
+            if state_set == NONTERMINAL or state_set == NONTERMINAL | {'INTENT'}:
                 with self.lock:
                     if not self.db.in_transaction:
                         version = self._table_version_locked('orders')
-                        cache_key = (_TABLE_CACHE, 'nonterminal')
+                        cache_key = (_TABLE_CACHE, state_set)
                         cached = self._ro_cache.get(cache_key)
                         if cached is None or cached[0] != version:
                             exists = self.db.execute('SELECT 1 FROM orders WHERE ' + where + ' LIMIT 1',
@@ -2005,13 +2034,7 @@ class Store(PublicStore):
         yield from self._pages('orders', where, params, page_size)
 
     def recent_rejections(self, since, ignore_cids):
-        sql = """SELECT count(*), count(CASE WHEN json_extract(value,'$.state')='REJECTED'
-                                  OR coalesce(json_type(value,'$.state'),'') != 'text'
-                                  OR json_extract(value,'$.rejected')
-                                  OR coalesce(json_type(value,'$.rejected'),'false') NOT IN
-                                     ('false','true','integer','real') THEN 1 END)
-                 FROM orders WHERE coalesce(json_extract(value,'$.sent_ms'),json_extract(value,'$.sent_persisted_ms'),0)>=?
-                 AND coalesce(json_type(value,'$.post_only_cancelled'),'') != 'true'"""
+        sql = f"SELECT count(*), count({_REJECTION}) FROM orders WHERE {_SEND_ACTIVITY}>=? AND {_COUNTABLE_ORDER}"
         args = [since]
         if ignore_cids:
             sql += ' AND cid NOT IN (' + ','.join('?' for _ in ignore_cids) + ')'

@@ -108,13 +108,20 @@ def _check_books(insts, books, values, now):
         raise ValueError('depth_insufficient') from None
 
 
-def _funding(rows, now):
+def _check_mapping_ratio(common_books):
+    mids = [dec(b['asks'][0][0]) + dec(b['bids'][0][0]) for b in common_books]
+    if max(mids) > min(mids)*dec('1.01'):
+        raise ValueError('mapping_ratio_mismatch')
+
+
+def _funding(rows, now, ttl=None):
     if not rows or len(rows) != 2:
         raise ValueError('funding_unknown_or_near')
     for r in rows:
         try:
             if (r['history_ok'] is not True or dec(r['interval']) <= 0
                     or not 0 <= dec(now)-dec(r['captured_at']) <= 300
+                    or (ttl is not None and dec(now)-dec(r['captured_at']) >= dec(ttl))
                     or dec(r['next'])-dec(now) < open_buffer_seconds(r)):
                 raise ValueError
             dec(r['rate'])
@@ -132,7 +139,7 @@ def _upper(i, fx_band, now):
 
 def _review(pair, orders, fees, now, fx_band, funding_ttl, cap, frozen, minimum, *, sending):
     """Both preflight and send use the same common-unit walks and native limits."""
-    _funding(pair.get('funding'), now)
+    _funding(pair.get('funding'), now, funding_ttl)
     try:
         ctx = policy.validate_common_send_safety(pair, orders, fees, now, fx_band=fx_band,
                                                  funding_ttl=funding_ttl, max_leg_usd=cap)
@@ -194,7 +201,8 @@ def _review(pair, orders, fees, now, fx_band, funding_ttl, cap, frozen, minimum,
 def _accounts(legs, accounts, now):
     result = []
     for route in sorted({leg['route'] for leg in legs}):
-        required = sum(dec(leg['est_initial_margin_usd']) for leg in legs if leg['route'] == route)
+        with risk_decimal_context(rounding=ROUND_CEILING):
+            required = sum(dec(leg['est_initial_margin_usd']) for leg in legs if leg['route'] == route)
         try:
             row = accounts[route]
             free = dec(row['available_margin_usd'])
@@ -208,9 +216,12 @@ def _accounts(legs, accounts, now):
                 if mm < 0:
                     raise ValueError
                 # Conservatively bound incremental maintenance by the entire IM reserve.
-                after = equity/(mm+required)
-                if multiple is None and mm:
-                    multiple = equity/mm
+                with risk_decimal_context(rounding=ROUND_CEILING):
+                    combined = mm + required
+                with risk_decimal_context(rounding=ROUND_FLOOR):
+                    after = equity/combined
+                    if mm:
+                        multiple = equity/mm if multiple is None else min(multiple, equity/mm)
             else:
                 after = dec(row['margin_multiple_after_est'])
                 if multiple is None:
@@ -284,9 +295,7 @@ def build_manual_open_plan(instruments, books, fees, funding, fx_band, accounts_
             limits.append(price)
             unit.append(max(top, price)*_upper(i, fx_band, now)/i.multiplier)
         if mapping:
-            mids = [dec(b['asks'][0][0])+dec(b['bids'][0][0]) for b in common]
-            if max(mids) > min(mids)*dec('1.01'):
-                raise ValueError('mapping_ratio_mismatch')
+            _check_mapping_ratio(common)
         if kind == 'common_base_qty':
             q = size
             if q % step:
@@ -389,6 +398,8 @@ def evaluate_manual_send_guard(pair, orders, fees, now, *, fx_band=None, funding
         insts = [policy.Instrument.load(r) for r in pair['instruments']]
         values = pair.get('config_at_open', {}).get('values', {})
         _check_books(insts, pair.get('last_books') or [], values, now)
+        if any(i.mapping_id for i in insts):
+            _check_mapping_ratio(pair['last_books'])
         for i, order, side in zip(insts, orders, ('buy', 'sell')):
             if (dec(order['quantity'])*i.multiplier != dec(guard['common_qty'])
                     or order.get('side', side) != side or order.get('reduce_only')

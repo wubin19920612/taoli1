@@ -10,6 +10,7 @@ import pytest
 from tools.fill_sim.core import dec
 from tools.crossex_exec.engine import Engine
 from tools.crossex_exec.manual_open import ManualOpenService, ManualOpenError
+from tools.crossex_exec.manual_open_policy import build_manual_open_plan, evaluate_manual_send_guard
 from tools.crossex_exec.ownership import program_contracts, retain_crash_claims
 from tools.crossex_exec.quote_worker import ManualQuoteWorker, QuoteCache
 from tools.crossex_exec.storage import Store
@@ -387,3 +388,178 @@ def test_rebuild_missing_slot(env):
     x.e.recover_manual_open_on_startup()
     assert x.s.get_open_slot()['owner_pair_id'] == p['id']
     assert verify(x)['state'] == 'OPENED'
+
+
+@pytest.mark.parametrize('phase', ['check_pair', 'check_release'])
+def test_close_requested_during_gate(env, phase):
+    x = env
+    accept(x)
+    original = getattr(x.e.executor, phase)
+    checked = []
+
+    def close_during_check(orders):
+        check = x.e.check_send_size
+
+        def request_close(pair, *args, **kwargs):
+            latest = x.s.get_pair(pair['id'])
+            x.s.pair(dict(latest, manual_close_requested=True))
+            return check(pair, *args, **kwargs)
+
+        x.e.check_send_size = request_close
+        try:
+            return original(orders)
+        except ValueError as exc:
+            checked.append(str(exc))
+            raise
+
+    setattr(x.e.executor, phase, close_during_check)
+    x.e.run_manual_open()
+    assert checked == ['release_rejected']
+    assert x.s.get_pair(x.row()['pair_id'])['manual_close_requested']
+    assert not x.v.sent and len(x.e.executor.orders(states=('UNSENT',))) == 2
+
+
+def test_unknown_fee_keeps_repair_and_restart_safe(env):
+    x = env
+    accept(x)
+    x.v.amounts = ['0.4', '0']
+    fills = x.v.fills
+    x.v.fills = lambda o: dict(fills(o), fee=None, accounting_pending=True)
+    pair = x.e.run_manual_open()
+    assert len(x.v.sent) == 3 and x.v.sent[-1]['reduce_only']
+    assert not any(map(dec, pair['remaining'])) and pair['net_usd'] is None
+    x.e.recover_manual_open_on_startup()
+    status = verify(x)
+    assert status['state'] == 'VERIFYING' and x.s.get_open_slot()
+    leg = status['legs'][0]
+    assert leg['fee_usd'] is None and leg['accounting_pending'] and leg['filled_common_qty'] == '0.4'
+    x.v.fills = fills
+    x.e.executor.recover()
+    x.e.recover_manual_open_on_startup()
+    assert verify(x)['state'] == 'RECOVERED_FLAT'
+    assert len(x.v.sent) == 3 and not x.s.get_open_slot()
+
+
+@pytest.mark.parametrize('fault,code', [('deadline', 'start_deadline_exceeded'), ('book', 'book_stale'),
+                                       ('funding', 'funding_unknown_or_near')])
+def test_final_release_time(env, fault, code):
+    x = env
+    accept(x)
+    release = x.e.executor.check_release
+    errors = []
+
+    def inject(orders):
+        assert all(x.s.order(o['cid'])['state'] == 'SENT' for o in orders)
+        guard = x.e._manual_guard
+        reviews = 0
+
+        def advance_after_review(pair, *args):
+            nonlocal reviews
+            result = guard(pair, *args)
+            reviews += 1
+            if reviews == 1:
+                return result
+            if fault == 'deadline':
+                x.clock[0] = x.row()['start_deadline_ms']/1000
+            elif fault == 'book':
+                x.clock[0] += 1.1
+            else:
+                pair['funding'][1]['captured_at'] = x.clock[0] - x.e._funding_ttl
+            return result
+
+        x.e._manual_guard = advance_after_review
+        try:
+            return release(orders)
+        except ValueError as exc:
+            errors.append(str(exc))
+            raise
+
+    x.e.executor.check_release = inject
+    x.e.run_manual_open()
+    assert errors == [code]
+    assert not x.v.sent and not x.s.get_open_slot()
+
+
+def test_send_guard_rechecks_mapping_in_common_units():
+    now = 10000
+    insts = [replace(_inst('binance'), mapping_id='eth', quantity_multiplier='10'),
+             replace(_inst('okx'), mapping_id='eth')]
+    plan = build_manual_open_plan(
+        insts, [_book('999.9', '1000', now), _book('100.8', '100.9', now)], ['.0002']*2,
+        [_funding(now), _funding(now)], None,
+        dict(crossex=dict(available_margin_usd='300', equity_usd='500', maintenance_margin_usd='50',
+                           captured_at=now)),
+        dict(effective_max_pairs=3, manual_max_open_pairs=1, effective_leg_cap_usd=150, effective_total_cap_usd=600),
+        dict(kind='common_base_qty', value='0.4'), '10', '0', None, None, False, now, ['verified']*2,
+        1, 2, [None, None])['plan']
+    opts = dict(current_pause_epoch=1, current_stop_epoch=2, ws_epochs=[None, None])
+    evaluate_manual_send_guard(plan, plan['orders'], plan['fees'], now, **opts)
+    plan['last_books'][1].update(bids=[['101.1', '100']], asks=[['101.2', '100']])
+    with pytest.raises(ValueError, match='mapping_ratio_mismatch'):
+        evaluate_manual_send_guard(plan, plan['orders'], plan['fees'], now, **opts)
+
+
+def test_closed_wait_requires_new_matching_flat_snapshot(env):
+    x = env
+    accept(x)
+    x.v.amounts = ['0.4', '0']
+    pair = x.e.run_manual_open()
+    assert pair['state'] == 'CLOSED'
+    key = x.e.position_key(pair, 0)
+    x.s.pair(dict(pair, maker_position_wait=True, maker_position_deadline=x.clock[0]+3,
+                  maker_observed_remaining=['0.4', '0']))
+    x.publish()
+    x.e.reconcile_manual_open_requests()
+    assert x.row()['state'] == 'VERIFYING' and x.s.get_open_slot()
+    x.v.positions[key] = '0.4'
+    assert verify(x)['state'] == 'VERIFYING'
+    x.v.positions[key] = '0'
+    x.publish()
+    x.s.set_meta('account_snapshot_version', x.s.meta('account_snapshot_version')+1)
+    x.e.reconcile_manual_open_requests()
+    assert x.s.get_pair(pair['id'])['maker_position_wait'] and x.s.get_open_slot()
+    assert verify(x)['state'] == 'RECOVERED_FLAT'
+    saved = x.s.get_pair(pair['id'])
+    assert not saved.get('maker_position_wait') and 'maker_position_deadline' not in saved
+    assert not x.s.get_open_slot() and not x.s.cached_meta('manual_open_active')
+
+
+@pytest.mark.parametrize('leverage', [None, '0.99', '3.01'])
+def test_live_requires_measured_leverage(env, leverage):
+    x = env
+    accept(x)
+    x.e.accounts.leverages[x.m.insts[1].symbol] = leverage
+    x.e.run_manual_open()
+    assert x.row()['error_code'] == 'leverage_setup_failed'
+    assert not x.v.sent and not x.s.get_open_slot()
+
+
+def test_combined_margin_uses_isolated_reserve_bound(env):
+    x = env
+    accept(x)
+    snapshot = x.e.account_cache.read()
+    snapshot['margin_coverage'] = dict(cross_balance_lower_usd='220', maintenance_usd='50')
+    snapshot['raw_accounts']['crossex']['initial_margin'] = '100'
+    x.e.account_cache.publish(snapshot)
+    margin = x.e._manual_margin(snapshot)['crossex']
+    assert margin['equity_usd'] == 220 and margin['available_margin_usd'] == 120
+    x.e.run_manual_open()
+    assert x.row()['error_code'] == 'margin_insufficient' and not x.v.sent
+
+
+def test_dedicated_snapshot_pending_and_inactive_fast_path(env):
+    x = env
+    trace = []
+    x.s.db.set_trace_callback(trace.append)
+    try:
+        assert x.e.can_open() and x.e._opening_block() is None
+    finally:
+        x.s.db.set_trace_callback(None)
+    assert not any('manual_open_requests' in sql for sql in trace)
+    accept(x)
+    assert x.s.cached_meta('manual_open_active') and not x.e.can_open()
+    x.e.account_cache.publish(x.e.account_cache.read())
+    assert x.e._refresh_pending() and not x.e.limits.program_scope
+    x.e.run_manual_open()
+    assert len(x.v.sent) == 2 and verify(x)['state'] == 'OPENED'
+    assert not x.s.cached_meta('manual_open_active')
