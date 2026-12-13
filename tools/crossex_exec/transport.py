@@ -157,7 +157,12 @@ class APIError(Exception):
             '40009','40012','40014','40018','40036','40037','40040','40041','40042','40043',
             '40017','40762','40757','429','429000','TOO_MANY_REQUESTS',
             'INVALID_KEY','INVALID_SIGNATURE','IP_FORBIDDEN','FORBIDDEN','READ_ONLY',
-            'INVALID_PARAM_VALUE','MISSING_REQUIRED_PARAM','INVALID_REQUEST_BODY'} else None
+            'INVALID_PARAM_VALUE','MISSING_REQUIRED_PARAM','INVALID_REQUEST_BODY',
+            'TRADE_ORDER_NOT_FOUND_ERROR','ORDER_NOT_FOUND','TRADE_ORDER_DUPLICATE_ERROR',
+            'TRADE_INVALID_ORDER_QTY','TRADE_INVALID_LIMIT_PRICE','TRADE_INSUFFICIENT_AVAILABLE_ERROR',
+            'TRADE_INVALID_ORDER_NOTIONAL','TRADE_ORDER_MIN_NOTIONAL','TRADE_ORDER_AMOUNT_MIN_ERROR',
+            'OPEN_ORDERS_CAN_NOT_DELETE_POSITION','CAN_NOT_DELETE_LARGE_POSITION','CAN_NOT_DELETE_POSITION',
+            'TRADE_REBASE_TASK_STARTED'} else None
         self.venue_reject_code = (venue_reject_code if isinstance(venue_reject_code, str)
                                   and venue_reject_code in _VENUE_REJECT_CODE_ALLOWLIST else None)
         super().__init__(self.kind)
@@ -639,7 +644,7 @@ class Transport:
             else:
                 self.paused = time.monotonic() + 60
 
-    def _result(self, response, group):
+    def _result(self, response, group, *, method=None, path=None):
         status = response.status
         if status == 429:
             self._pause(group)
@@ -681,6 +686,14 @@ class Transport:
                 kind = 'duplicate'
             elif code in ('TRADE_INVALID_ORDER_QTY','TRADE_INVALID_LIMIT_PRICE','TRADE_INSUFFICIENT_AVAILABLE_ERROR',
                           '40017','40762','40757'):
+                kind = 'rejected'
+            elif (self.venue == 'gate' and 400 <= status < 500 and method == 'POST'
+                  and ((path == '/api/v4/crossex/position'
+                        and code in ('OPEN_ORDERS_CAN_NOT_DELETE_POSITION', 'CAN_NOT_DELETE_LARGE_POSITION',
+                                     'CAN_NOT_DELETE_POSITION', 'TRADE_REBASE_TASK_STARTED'))
+                       or (path == '/api/v4/crossex/orders'
+                           and code in ('TRADE_ORDER_AMOUNT_MIN_ERROR', 'TRADE_REBASE_TASK_STARTED',
+                                        'TRADE_INVALID_ORDER_NOTIONAL', 'TRADE_ORDER_MIN_NOTIONAL')))):
                 kind = 'rejected'
             venue_reject_code = (_extract_allowlisted_venue_reject_code(data, code, gateway_code, raw_body=raw)
                                  if kind == 'rejected' and self.venue == 'gate' else None)
@@ -734,7 +747,7 @@ class Transport:
                     raw_sock = owner.slot.conn.sock
                     response = self._send(owner.slot.conn, method, path, query, payload, None, deadline)
                 status = response.status
-                result = self._result(response, group)
+                result = self._result(response, group, method=method, path=path)
                 reusable = (owner.slot.conn.sock is raw_sock and raw_sock is not None
                             and not response.will_close and not response.trailing_bytes)
                 return result

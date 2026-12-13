@@ -21,7 +21,7 @@ from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient
 from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_positions, position_attributes,
-                       record_leverage_outcome)
+                       record_leverage_outcome, remote_positions)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
 from .adapters import Bitget, CrossEx
 from .execution import Executor, NONTERMINAL
@@ -871,6 +871,7 @@ class Engine:
         self._tick_slots = [0., 0., 0., 0.]
         self._active_tick_slots = None
         self._recovery_backoff_logged = {}
+        self._dispatching_close_pair_id = None
         self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
             'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review', 'first_enqueue_to_review')}
@@ -1045,20 +1046,35 @@ class Engine:
     @contextmanager
     def _risk_journal(self, batch):
         """同一门内合并权益、债务和告警写入。拒单产生的停止锁也必须提交。"""
+        tls = getattr(self, '_risk_journal_depth', None)
+        if tls is None:
+            tls = self._risk_journal_depth = threading.local()
+        depth = getattr(tls, 'depth', 0)
         if not batch:
             with self.store.lock:
-                yield
+                tls.depth = depth + 1
+                try:
+                    yield
+                finally:
+                    tls.depth = depth
             return
         refusal = None
         with self.store.transaction():
+            tls.depth = depth + 1
             try:
                 yield
             except Exception as error:
                 refusal = error
+            finally:
+                tls.depth = depth
         if refusal is not None:
             raise refusal
 
     def check_order(self,intent):
+        if 'close_position_api' in intent and type(intent['close_position_api']) is not bool:
+            raise ValueError('invalid_close_position_intent')
+        if intent.get('close_position_api') is True:
+            self._verify_close_position_before_send(intent)
         with self._risk_journal(False):
             self.external.check_order(intent)
             if not intent['reduce_only'] and self.limits.program_scope:
@@ -4232,10 +4248,12 @@ class Engine:
                 with self.store.lock:
                     self._equity_admin_active=False
 
-    def manual_close_admin(self, pair_id, *, confirm, reason, source='admin_api', lock_timeout=0.15):
+    def manual_close_admin(self, pair_id, *, confirm, reason, source='admin_api', lock_timeout=0.15,
+                           allow_close_position_api=False):
         """管理接口受理单对仓位手动平仓：统一截止时间有界持锁，原子落盘请求与审计，由协调器安全执行平仓。"""
         import sqlite3
-        if (confirm is not True or not isinstance(pair_id, str) or not (1 <= len(pair_id) <= 64)
+        if (confirm is not True or type(allow_close_position_api) is not bool
+                or not isinstance(pair_id, str) or not (1 <= len(pair_id) <= 64)
                 or not isinstance(reason, str)):
             raise ValueError('invalid_body')
         cleaned_reason = reason.strip()
@@ -4270,6 +4288,27 @@ class Engine:
                     except Exception as error:
                         raise ValueError('pair_unowned') from error
                     if pair.get('manual_close_requested'):
+                        if allow_close_position_api and not pair.get('manual_close_allow_close_position_api'):
+                            now = self.clock()
+                            pair['manual_close_allow_close_position_api'] = True
+                            pair['next_close'] = 0
+                            self.store.pair(pair)
+                            self.store.event('MANUAL_CLOSE_REQUESTED', dict(
+                                pair_id=pair['id'], request_id=pair.get('manual_close_request_id'),
+                                reason=cleaned_reason, source=source, at=now, state=pair['state'],
+                                maker_phase=pair.get('maker_phase'), exit_reason=pair.get('exit_reason'),
+                                allow_close_position_api=True, upgraded=True))
+                            self._recovery_backoff_logged.pop(pair['id'], None)
+                            return dict(
+                                pair_id=pair['id'],
+                                request_id=pair.get('manual_close_request_id'),
+                                accepted=True,
+                                idempotent=False,
+                                state=pair['state'],
+                                exit_reason=pair.get('exit_reason'),
+                                execution_status='pending',
+                                allow_close_position_api=True,
+                            )
                         return dict(
                             pair_id=pair['id'],
                             request_id=pair.get('manual_close_request_id'),
@@ -4278,6 +4317,7 @@ class Engine:
                             state=pair['state'],
                             exit_reason=pair.get('exit_reason'),
                             execution_status='pending',
+                            allow_close_position_api=bool(pair.get('manual_close_allow_close_position_api')),
                         )
                     now = self.clock()
                     request_id = uuid.uuid4().hex
@@ -4285,6 +4325,7 @@ class Engine:
                     pair['manual_close_request_id'] = request_id
                     pair['manual_close_requested_at'] = now
                     pair['manual_close_reason'] = cleaned_reason
+                    pair['manual_close_allow_close_position_api'] = bool(allow_close_position_api)
                     if not pair.get('exit_reason') or pair.get('exit_reason') == 'converged':
                         pair['exit_reason'] = 'manual_close'
                     pair['next_close'] = 0
@@ -4292,7 +4333,8 @@ class Engine:
                     self.store.event('MANUAL_CLOSE_REQUESTED', dict(
                         pair_id=pair['id'], request_id=request_id, reason=cleaned_reason,
                         source=source, at=now, state=pair['state'],
-                        maker_phase=pair.get('maker_phase'), exit_reason=pair.get('exit_reason')))
+                        maker_phase=pair.get('maker_phase'), exit_reason=pair.get('exit_reason'),
+                        allow_close_position_api=bool(allow_close_position_api)))
                     self._recovery_backoff_logged.pop(pair['id'], None)
                     return dict(
                         pair_id=pair['id'],
@@ -4302,6 +4344,7 @@ class Engine:
                         state=pair['state'],
                         exit_reason=pair.get('exit_reason'),
                         execution_status='pending',
+                        allow_close_position_api=bool(allow_close_position_api),
                     )
             except sqlite3.OperationalError as error:
                 if 'locked' in str(error).lower() or 'busy' in str(error).lower():
@@ -4991,6 +5034,10 @@ class Engine:
                if o['instrument']['market']['exchange']=='bitget'}
         known_cross={o['cid'] for o in self.executor.iter_orders(states=NONTERMINAL)
                      if o['instrument']['market']['exchange']!='bitget'}
+        known_cross_oids={(o['instrument']['symbol'], str(o['oid']))
+                          for o in self.executor.iter_orders(states=NONTERMINAL)
+                          if o['instrument']['market']['exchange']!='bitget'
+                          and o.get('close_position_api') is True and o.get('oid')}
         # Even a failed account/mode check cannot strand a durable INTENT or SENT.
         if self.limits.program_scope:
             retain_crash_claims(self.store)
@@ -5003,6 +5050,15 @@ class Engine:
             self.refresh_pair(pair)
             if self.needs_recovery(pair):
                 self.recover_pair(pair)
+        # 合并订单与 pair 恢复后新确认的可信 OID 及恢复单，避免刚绑定的自有挂单被误判为外单。
+        known |= {o['cid'] for o in self.executor.iter_orders(states=NONTERMINAL)
+                  if o['instrument']['market']['exchange']=='bitget'}
+        known_cross |= {o['cid'] for o in self.executor.iter_orders(states=NONTERMINAL)
+                        if o['instrument']['market']['exchange']!='bitget'}
+        known_cross_oids |= {(o['instrument']['symbol'], str(o['oid']))
+                             for o in self.executor.iter_orders(states=NONTERMINAL)
+                             if o['instrument']['market']['exchange']!='bitget'
+                             and o.get('close_position_api') is True and o.get('oid')}
         started=self.clock()
         try:
             validate = self.accounts.validate_startup
@@ -5020,7 +5076,7 @@ class Engine:
             if self.store.meta('state')!='HALTING':
                 raise ValueError('foreign_bitget_unfilled_orders')
             self.alert('foreign_bitget_unfilled_orders')
-        if self._unknown_cross_orders(self.snapshot.get('crossex_open_orders',()), known_cross):
+        if self._unknown_cross_orders(self.snapshot.get('crossex_open_orders',()), known_cross, known_cross_oids):
             if self.store.meta('state')!='HALTING':
                 raise ValueError('foreign_crossex_unfilled_orders')
             self.alert('foreign_crossex_unfilled_orders')
@@ -5048,9 +5104,14 @@ class Engine:
         if self.store.meta('state')!='HALTED':
             self.start_background(bases)
 
-    def _unknown_cross_orders(self, orders, known):
+    def _unknown_cross_orders(self, orders, known, known_oids=frozenset()):
         registered = {r['identity']['symbol'] for r in self.external.records().values() if r['registered']}
-        return any(o.get('text') not in known and o.get('symbol') not in registered for o in orders)
+        return any(
+            o.get('text') not in known
+            and (o.get('symbol'), str(o.get('order_id'))) not in known_oids
+            and o.get('symbol') not in registered
+            for o in orders
+        )
 
     def totals(self,*,program=True):
         if program and self.limits.program_scope:
@@ -9752,12 +9813,14 @@ class Engine:
 
     def save_remote(self,pair,snapshot):
         with risk_decimal_context(rounding=ROUND_FLOOR):
+            raw_quantities=[str(dec(snapshot['positions'].get(self.position_key(pair,n),0))*Instrument.load(pair['instruments'][n]).multiplier) for n in (0,1)]
             if self.limits.program_scope:
                 snapshot=bounded_pair_positions(self.store,pair,snapshot)
             quantities=[str(dec(snapshot['positions'].get(self.position_key(pair,n),0))*Instrument.load(pair['instruments'][n]).multiplier) for n in (0,1)]
             if any(dec(q)<0 for q in quantities):
                 raise ValueError('negative_remote_position')
-            pair.update(remote_remaining=quantities,remote_captured_at=snapshot.get('captured_at',self.clock()),remote_pending=False)
+            pair.update(remote_remaining=quantities,remote_raw_remaining=raw_quantities,
+                        remote_captured_at=snapshot.get('captured_at',self.clock()),remote_pending=False)
             self.store.pair(pair)
 
     def clear_repair_locks(self,pair):
@@ -9902,6 +9965,153 @@ class Engine:
                 books[n] = instruments[n].common_book(book)
         return books
 
+    def _can_use_crossex_close_position(self, pair, leg, native, rem_common, *,
+                                        ignore_cid=None, allow_remote_pending=False,
+                                        batch_pair_id=None, batch_cids=()):
+        """仅当满足以下全部条件时，允许走 POST /crossex/position：
+        1) 专属账户模式（非共享 program_scope 且无外部合约记录），或共享账户下由管理接口显式授权本 pair；
+        2) CrossEx 全账户该 (symbol, position_side) 100% 独占归属本 pair（远端总量==本地净成交==授权量）；
+        3) 快照新鲜（<=10s）、无外部仓位/挂单/其他活跃对/其他未终结单重叠（同批异合约减仓单除外）。"""
+        if native.market.exchange == 'bitget' or rem_common <= 0 or (pair.get('remote_pending') and not allow_remote_pending):
+            return False
+        if self.store.meta('position_mismatch') or self.executor.pending_writes:
+            return False
+        # P0 共享账户默认禁用无限价全平端点；仅允许专属账户自动使用，或共享账户经管理接口显式授权的单对手动平仓。
+        if self.limits.program_scope or self.external.records():
+            if not (pair.get('manual_close_requested') is True
+                    and pair.get('manual_close_allow_close_position_api') is True):
+                return False
+        captured = pair.get('remote_captured_at')
+        if type(captured) not in (int, float) or not (0 <= self.clock() - captured <= 10):
+            return False
+        raw_rem = pair.get('remote_raw_remaining')
+        local_rem = pair.get('remaining')
+        if (not isinstance(raw_rem, list) or len(raw_rem) != 2
+                or not isinstance(local_rem, list) or len(local_rem) != 2):
+            return False
+        # P0 三者严格相等证明：全账户原始远端总量 == 本 pair 本地已确认净持仓 == 授权平仓量
+        if dec(raw_rem[leg]) != rem_common or dec(local_rem[leg]) != rem_common:
+            return False
+        if self.external.forbidden('crossex', native.symbol):
+            return False
+        pos_side = 'long' if leg == 0 else 'short'
+        single_mode = getattr(getattr(self.accounts, 'cross', None), 'mode', 'DUAL') == 'SINGLE'
+        # 1) 严禁同合约存在已登记外部仓位记录（external.records 键为 digest，按 identity 核对）
+        for rec in (self.external.records() or {}).values():
+            if not isinstance(rec, dict) or not rec.get('registered'):
+                continue
+            ident = rec.get('identity')
+            if not isinstance(ident, dict) or ident.get('symbol') != native.symbol:
+                continue
+            if single_mode or ident.get('position_side') == pos_side:
+                return False
+        # 2) SINGLE 模式下检查本 pair 另一条腿是否共享同一 symbol
+        if single_mode:
+            other_inst = Instrument.load(pair['instruments'][1 - leg])
+            if other_inst.symbol == native.symbol and dec(raw_rem[1 - leg]) != 0:
+                return False
+        # 3) 严禁与其他活跃 pair 共享同一 CrossEx 仓位键（或 SINGLE 模式同 symbol）
+        for other in self.store.pairs(active=True):
+            if other['id'] == pair['id']:
+                continue
+            for n in (0, 1):
+                o_inst = Instrument.load(other['instruments'][n])
+                if o_inst.market.exchange == 'bitget':
+                    continue
+                same_target = (o_inst.symbol == native.symbol and (single_mode or (('long' if n == 0 else 'short') == pos_side)))
+                if same_target and (dec(other.get('remaining', ['0', '0'])[n]) != 0
+                                    or dec(other.get('remote_remaining', ['0', '0'])[n]) != 0):
+                    return False
+        # 4) 严禁同合约或本 pair 存在其他任何 NONTERMINAL 或 INTENT 订单
+        #    仅豁免当前 CID 自身，以及同一 _close_pair 批次内已核验且目标合约不同的另一条减仓单
+        for order in self.executor.iter_orders(states=(*NONTERMINAL, 'INTENT')):
+            ocid = order.get('cid')
+            if ignore_cid is not None and ocid == ignore_cid:
+                continue
+            if (batch_pair_id == pair['id'] and ocid in batch_cids
+                    and order.get('pair_id') == pair['id'] and order.get('reduce_only') is True
+                    and order.get('instrument', {}).get('symbol') != native.symbol):
+                continue
+            if order.get('pair_id') == pair['id'] or order.get('instrument', {}).get('symbol') == native.symbol:
+                return False
+        return True
+
+    def _verify_close_position_before_send(self, intent):
+        """发单前最后一道独立复核：核对完整合约/路由/方向一致、防 TOCTOU，并实时重读远端仓位/方向与挂单。"""
+        if intent.get('reduce_only') is not True or intent.get('close_position_api') is not True:
+            raise ValueError('invalid_close_position_intent')
+        pair = self.store.get_pair(intent['pair_id'])
+        if pair is None or pair.get('state') in ('CLOSED', 'SHADOW', 'SKIPPED'):
+            raise ValueError('close_position_precondition_failed')
+        leg = intent.get('leg')
+        if type(leg) is not int or leg not in (0, 1):
+            raise ValueError('invalid_close_position_intent')
+        # P1：严格核验 intent 的完整 instrument、交易路由与平仓方向与 pair['instruments'][leg] 完全一致
+        if intent.get('instrument') != pair['instruments'][leg]:
+            raise ValueError('invalid_close_position_intent')
+        native = Instrument.load(pair['instruments'][leg])
+        if native.market.exchange == 'bitget':
+            raise ValueError('invalid_close_position_intent')
+        expected_pos_side = 'long' if leg == 0 else 'short'
+        expected_side = 'sell' if leg == 0 else 'buy'
+        if intent.get('position_side') != expected_pos_side or intent.get('side') != expected_side:
+            raise ValueError('invalid_close_position_intent')
+        common = native.common()
+        rem = dec(pair['remote_remaining'][leg])
+        intent_common = dec(intent['quantity']) * native.multiplier
+        if rem <= 0 or intent_common != rem:
+            raise ValueError('close_position_precondition_failed')
+        # 仅允许真正低于 min_notional、min_qty 或 qty_step（含步长取整后低于 min_qty）的整腿残仓走无限价全平端点
+        step = dec(common.spec.qty_step)
+        floored_qty = (intent_common / step).to_integral_value(rounding=ROUND_FLOOR) * step
+        below_min = (floored_qty <= 0
+                     or floored_qty < dec(common.spec.min_qty)
+                     or intent_common * (dec(intent['price']) / native.multiplier) < dec(common.spec.min_notional))
+        if not below_min:
+            raise ValueError('close_position_precondition_failed')
+        batch = getattr(self, '_dispatching_close_batch', None)
+        in_batch = batch is not None and batch[0] == pair['id'] and intent['cid'] in batch[1]
+        if not self._can_use_crossex_close_position(
+                pair, leg, native, rem, ignore_cid=intent['cid'],
+                allow_remote_pending=in_batch,
+                batch_pair_id=batch[0] if in_batch else None,
+                batch_cids=batch[1] if in_batch else ()):
+            raise ValueError('close_position_precondition_failed')
+        # P0 实时重读远端仓位、方向与挂单（仅当当前线程处于 _risk_journal 锁内预检时延后至真正发单前；
+        # 绝不因其他后台线程的 store.db.in_transaction 而跳过发单线程的实时重读！）
+        tls = getattr(self, '_risk_journal_depth', None)
+        in_local_risk_journal = getattr(tls, 'depth', 0) > 0 if tls is not None else False
+        if self.live and not in_local_risk_journal:
+            cross = getattr(self.accounts, 'cross', None)
+            try:
+                if cross is not None and hasattr(cross, 'positions'):
+                    live_pos = remote_positions(cross.positions(), [])
+                elif hasattr(self.accounts, 'position_snapshot'):
+                    snap = self.accounts.position_snapshot()
+                    live_pos = snap['positions'] if isinstance(snap, dict) and isinstance(snap.get('positions'), dict) else None
+                else:
+                    live_pos = None
+            except Exception as error:
+                raise ValueError('close_position_live_check_unavailable') from error
+            if live_pos is None:
+                raise ValueError('close_position_live_check_unavailable')
+            target_key = f'crossex|{native.symbol}|{expected_pos_side}'
+            opposite_side = 'short' if expected_pos_side == 'long' else 'long'
+            opposite_key = f'crossex|{native.symbol}|{opposite_side}'
+            live_native = live_pos.get(target_key)
+            if live_native is None or dec(live_native) * native.multiplier != rem:
+                raise ValueError('close_position_live_mismatch')
+            if getattr(cross, 'mode', 'DUAL') == 'SINGLE' and opposite_key in live_pos:
+                raise ValueError('close_position_live_mismatch')
+            if cross is None or not hasattr(cross, 'open_orders'):
+                raise ValueError('close_position_open_orders_unavailable')
+            try:
+                open_rows = cross.open_orders()
+            except Exception as error:
+                raise ValueError('close_position_open_orders_unavailable') from error
+            if any(o.get('symbol') == native.symbol for o in open_rows):
+                raise ValueError('close_position_open_orders_present')
+
     def reduction_intent(self,pair,leg,quantity,bps,book=None):
         with risk_decimal_context(rounding=ROUND_FLOOR):
             native=Instrument.load(pair['instruments'][leg])
@@ -9913,9 +10123,20 @@ class Engine:
             if i.spec.max_qty is not None:
                 caps.append(dec(i.spec.max_qty))
             authorized = min(caps)
-            quantity=(authorized/step).to_integral_value(rounding=ROUND_FLOOR)*step
-            if quantity<=0 or quantity<dec(i.spec.min_qty):
-                raise ValueError('reduction_below_min')
+            floored_qty = (authorized/step).to_integral_value(rounding=ROUND_FLOOR)*step
+            raw_full_close = rem > 0 and requested >= rem and authorized == rem
+            full_close = raw_full_close and floored_qty == rem
+            below_min_qty = floored_qty <= 0 or floored_qty < dec(i.spec.min_qty)
+            can_close_pos = False
+            if below_min_qty:
+                # 低于 minSize 或 qty_step 时，仅当满足 CrossEx 独占整腿全平条件，用未取整精确仓位走 POST /crossex/position
+                if raw_full_close and self._can_use_crossex_close_position(pair, leg, native, rem):
+                    can_close_pos = True
+                    quantity = rem
+                else:
+                    raise ValueError('reduction_below_min')
+            else:
+                quantity = floored_qty
             if book is None:
                 book, = self._reduction_books(pair, [native])
             if book:
@@ -9933,9 +10154,8 @@ class Engine:
                 deepest=levels[-1][0]
             grid = i.price_grid() if getattr(i, 'price_grid_kind', None) else None
             price = reduction_limit_price(deepest, side, i.tick, bps, grid=grid)
-            full_close = rem > 0 and requested >= rem and authorized == rem and quantity == rem
             below_min_notional = quantity*dec(price)<dec(i.spec.min_notional)
-            if below_min_notional and not full_close:
+            if below_min_notional and not (full_close or can_close_pos):
                 raise ValueError('reduction_below_min_notional')
             skew=book_skew_ms(pair['last_books'])
             pair['close_book_skew_ms']=float(skew) if skew is not None else None
@@ -9943,8 +10163,11 @@ class Engine:
             native_qty = dec(intent['quantity'])
             if native_qty <= 0 or native_qty * native.multiplier > authorized or native_qty * native.multiplier > rem:
                 raise ValueError('reduction_exceeds_authorized')
-            if below_min_notional and native_qty * native.multiplier != rem:
-                raise ValueError('reduction_below_min_notional')
+            if (below_min_notional or below_min_qty) and native_qty * native.multiplier != rem:
+                raise ValueError('reduction_below_min' if below_min_qty else 'reduction_below_min_notional')
+            if (below_min_notional or below_min_qty) and (
+                    can_close_pos or (full_close and self._can_use_crossex_close_position(pair, leg, native, rem))):
+                intent['close_position_api'] = True
             return intent
 
     def reduce(self,pair,leg,quantity,bps,*,defer_confirm=False):
@@ -10290,7 +10513,11 @@ class Engine:
             # balanced snapshot looking like proof that this close is hedged.
             pair.update(remote_pending=True,close_repair=True)
             self.store.pair(pair)
-            result=self.executor.execute_pair(intents)
+            self._dispatching_close_batch = (pair['id'], frozenset(i['cid'] for i in intents))
+            try:
+                result=self.executor.execute_pair(intents)
+            finally:
+                self._dispatching_close_batch = None
             self.refresh_pair(pair)
             if not self.resolve_exposure(pair):
                 return

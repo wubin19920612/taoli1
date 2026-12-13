@@ -202,13 +202,17 @@ class Management:
             return equity_view(self.equity_admin(confirm=True,reason=reason,source='admin_api'))
         if route[0]=='positions' and len(route)==3 and route[2]=='close':
             reason=body.get('reason')
-            if (set(body)!={'confirm','reason'} or body['confirm'] is not True
+            allowed_keys={'confirm','reason','allow_close_position_api'}
+            allow_cp = body.get('allow_close_position_api', False)
+            if (not {'confirm','reason'}.issubset(body) or not set(body).issubset(allowed_keys)
+                    or body['confirm'] is not True or type(allow_cp) is not bool
                     or not isinstance(reason,str) or not reason.strip() or len(reason)>200
                     or not reason.isprintable() or any(ord(c)<32 for c in reason)):
                 raise ValueError('invalid_body')
             if self.close_admin is None:
                 raise OSError('running_executor_required')
-            result = self.close_admin(route[1], confirm=True, reason=reason.strip(), source='admin_api')
+            kw = {'allow_close_position_api': allow_cp} if allow_cp else {}
+            result = self.close_admin(route[1], confirm=True, reason=reason.strip(), source='admin_api', **kw)
             if self.wake_hub is not None:
                 self.wake_hub.notify('manual_close')
             return result

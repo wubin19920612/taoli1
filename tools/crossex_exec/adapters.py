@@ -54,7 +54,7 @@ def _extract_venue_rejection(raw_reason):
             for raw_code in raw_codes:
                 if type(raw_code) in (int, str):
                     cleaned_code = str(raw_code).strip()
-                    if (cleaned_code and cleaned_code.isascii() and len(cleaned_code) <= 32
+                    if (cleaned_code and cleaned_code.isascii() and len(cleaned_code) <= 48
                             and re.fullmatch(r'[A-Za-z0-9_.:-]+', cleaned_code)
                             and str(REDACTOR.clean(cleaned_code)) == cleaned_code):
                         if cleaned_code == '-5018':
@@ -93,11 +93,27 @@ def validate_intent(i):
         raise ValueError('invalid_direction')
     if type(i['reduce_only']) is not bool or min(dec(i['quantity']),dec(i['price'])) <= 0:
         raise ValueError('invalid_order')
+    if 'close_position_api' in i:
+        if type(i['close_position_api']) is not bool:
+            raise ValueError('invalid_close_position_intent')
+        if i['close_position_api']:
+            if not i['reduce_only']:
+                raise ValueError('invalid_close_position_intent')
+            market = i.get('instrument', {}).get('market')
+            if isinstance(market, dict) and market.get('exchange') == 'bitget':
+                raise ValueError('invalid_close_position_intent')
+            expected_side = 'sell' if i['position_side'] == 'long' else 'buy'
+            if i['side'] != expected_side:
+                raise ValueError('invalid_close_position_intent')
 
 
 def checked_status(data, i, *, gate):
     oid, cid, qty = ('order_id','text','executed_qty') if gate else ('orderId','clientOid','cumExecQty')
-    if (data.get('symbol') != i['instrument']['symbol'] or data.get(cid) != i['cid']
+    if gate and i.get('close_position_api') is True:
+        if (data.get('symbol') != i['instrument']['symbol']
+                or not i.get('oid') or str(data.get(oid)) != i['oid']):
+            raise APIError('invalid_response')
+    elif (data.get('symbol') != i['instrument']['symbol'] or data.get(cid) != i['cid']
             or (i.get('oid') and str(data.get(oid)) != i['oid'])):
         raise APIError('invalid_response')
     if not gate and data.get('category') != 'USDT-FUTURES':
@@ -217,6 +233,21 @@ class CrossEx:
 
     def place(self, i, before_send=None, lease=None):
         validate_intent(i)
+        if i.get('close_position_api') is True:
+            if not i['reduce_only']:
+                raise ValueError('invalid_close_position_intent')
+            data = self.http.request(
+                'POST', '/api/v4/crossex/position',
+                body=dict(
+                    symbol=i['instrument']['symbol'],
+                    position_side='NONE' if self.mode == 'SINGLE' else i['position_side'].upper(),
+                ),
+                before_send=before_send, group='write',
+                **({'lease': lease} if lease is not None else {}),
+            )
+            if not isinstance(data, dict) or not data.get('order_id'):
+                raise APIError('invalid_response')
+            return identifier(data['order_id'])
         tif = i.get('time_in_force', 'IOC')
         if (tif not in ('IOC', 'POC') or i['reduce_only'] and tif != 'IOC'
                 or i.get('role') == 'maker_open' and tif != 'POC'):
@@ -232,14 +263,21 @@ class CrossEx:
         return identifier(data['order_id'])
 
     def detail(self, i, deadline=None):
+        close_pos = i.get('close_position_api') is True
+        if close_pos and not i.get('oid'):
+            # POST /crossex/position 无客户端 text 字段；ACK 丢失时缺少交易所可验证请求关联，
+            # 必须 fail-closed 维持 UNKNOWN，禁止通过时间窗启发式绑定外部/手工订单。
+            raise APIError('unknown')
         try:
             data = self.http.request('GET','/api/v4/crossex/orders/'+quote(identifier(i.get('oid') or i['cid'])),deadline=deadline)
         except APIError as err:
             symbol = i.get('instrument', {}).get('symbol')
-            if err.kind != 'not_found' or not symbol or not i.get('cid'):
+            if err.kind != 'not_found' or not symbol or (not close_pos and not i.get('cid')):
                 raise
             path = '/api/v4/crossex/history_orders'
-            params = dict(symbol=symbol, text=i['cid'], limit=100)
+            params = dict(symbol=symbol, limit=100)
+            if not close_pos:
+                params['text'] = i['cid']
             if i.get('oid'):
                 params['order_id'] = i['oid']
             if i.get('created_at') is not None:
@@ -248,8 +286,11 @@ class CrossEx:
                 data = self.http.request('GET', path, dict(params, page=page), deadline=deadline)
                 try:
                     rows, _ = page_rows(data, path, cursor=False, limit=100)
-                    matches = [r for r in rows if r.get('text') == i['cid']
-                               and (not i.get('oid') or str(r.get('order_id')) == i['oid'])]
+                    if close_pos:
+                        matches = [r for r in rows if str(r.get('order_id')) == i['oid']]
+                    else:
+                        matches = [r for r in rows if r.get('text') == i['cid']
+                                   and (not i.get('oid') or str(r.get('order_id')) == i['oid'])]
                 except (ValueError, AttributeError):
                     raise APIError('invalid_response') from None
                 if len(matches) == 1:
@@ -263,6 +304,8 @@ class CrossEx:
         return checked_status(data,i,gate=True)
 
     def cancel(self, i, *, deadline=None):
+        if i.get('close_position_api') is True and not i.get('oid'):
+            raise APIError('unknown')
         return self.http.request('DELETE','/api/v4/crossex/orders/'+quote(identifier(i.get('oid') or i['cid'])),
                                  group='write', deadline=deadline)
 
@@ -282,6 +325,8 @@ class CrossEx:
         raise APIError('invalid_response')
 
     def fills(self, i):
+        if not i.get('oid'):
+            raise APIError('unknown')
         end = int(time.time() * 1000) + 1000
         rows = self._order_history(i, '/api/v4/crossex/history_trades', end)
         summary = summarize_fills(rows, i, True)
@@ -363,6 +408,8 @@ class Bitget:
 
     def place(self, i, before_send=None, lease=None):
         validate_intent(i)
+        if i.get('close_position_api'):
+            raise ValueError('invalid_close_position_intent')
         raw_tif = i.get('time_in_force', 'ioc')
         if raw_tif in ('IOC', 'ioc'):
             tif = 'ioc'

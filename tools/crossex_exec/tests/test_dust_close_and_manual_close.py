@@ -589,6 +589,8 @@ class ManualCloseAdminAPITests(unittest.TestCase):
         self.assertEqual(st, 400)
         st, _ = self._req(port, 'POST', f'/api/v1/positions/{pid}/close', {'confirm': True, 'reason': 'bad\nline'})
         self.assertEqual(st, 400)
+        st, _ = self._req(port, 'POST', f'/api/v1/positions/{pid}/close', {'confirm': True, 'reason': 'ok', 'allow_close_position_api': 'yes'})
+        self.assertEqual(st, 400)
         st, body = self._req(port, 'POST', f'/api/v1/positions/{pid}/close', {'confirm': True, 'reason': 'missing'})
         self.assertEqual(st, 404)
         self.assertEqual(body['error'], 'pair_not_found')
@@ -851,6 +853,389 @@ class ManualCloseAdminAPITests(unittest.TestCase):
         st, body = self._req(port, 'POST', f'/api/v1/positions/{pid}/close', {'confirm': True, 'reason': 'x'})
         self.assertEqual(st, 503)
         self.assertEqual(body['error'], 'temporarily_unavailable')
+
+
+class CrossExClosePositionAPITests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_crossex_adapter_close_position_endpoint_detail_fallback_and_fail_closed(self):
+        from tools.crossex_exec.adapters import CrossEx, checked_status
+
+        calls = []
+        class FakeHTTP:
+            def __init__(self):
+                self.mode = 'live'
+                self.order_resp = {'order_id': '2243999000111222', 'text': ''}
+                self.detail_not_found = False
+                self.history_rows = [{
+                    'order_id': '2243999000111222', 'text': '', 'symbol': 'ASTER_FUTURE_CC_USDT',
+                    'state': 'FILLED', 'executed_qty': '39', 'executed_avg_price': '0.07105',
+                }]
+            def request(self, method, path, params=None, body=None, before_send=None, group='query', deadline=None, lease=None):
+                calls.append((method, path, params, body))
+                if before_send:
+                    before_send()
+                    if hasattr(before_send, 'on_send'):
+                        before_send.on_send()
+                if method == 'POST' and path == '/api/v4/crossex/position':
+                    return self.order_resp
+                if method == 'GET' and path.startswith('/api/v4/crossex/orders/'):
+                    if self.detail_not_found:
+                        raise APIError('not_found', http_status=422)
+                    return self.history_rows[0]
+                if method == 'GET' and path == '/api/v4/crossex/history_orders':
+                    return self.history_rows
+                if method == 'DELETE':
+                    return {}
+                raise AssertionError((method, path))
+
+        http = FakeHTTP()
+        http.trades_rows = [{
+            'order_id': '2243999000111222', 'symbol': 'ASTER_FUTURE_CC_USDT',
+            'transaction_id': 'tr-001', 'qty': '39', 'price': '0.07105',
+            'fee': '0.00097', 'fee_coin': 'USDT', 'create_time': '1797149101000',
+            'match_role': 'TAKER',
+        }]
+        orig_req = http.request
+        def _req_with_trades(method, path, params=None, body=None, before_send=None, group='query', deadline=None, lease=None):
+            if method == 'GET' and path == '/api/v4/crossex/history_trades':
+                calls.append((method, path, params, body))
+                return http.trades_rows
+            return orig_req(method, path, params, body, before_send, group, deadline, lease)
+        http.request = _req_with_trades
+
+        adapter = CrossEx(http, mode='DUAL')
+        intent = {
+            'cid': 'ce-dust0001',
+            'instrument': {'symbol': 'ASTER_FUTURE_CC_USDT', 'spec': {'quote': 'USDT'}},
+            'side': 'buy', 'position_side': 'short', 'quantity': '39', 'price': '0.07106',
+            'reduce_only': True, 'close_position_api': True, 'created_at': 1797149100.0,
+        }
+        # 1) place 走 POST /api/v4/crossex/position（不验 text == cid，支持空 text，返回 order_id）
+        oid = adapter.place(intent)
+        self.assertEqual(oid, '2243999000111222')
+        self.assertEqual(calls[-1][0], 'POST')
+        self.assertEqual(calls[-1][1], '/api/v4/crossex/position')
+        self.assertEqual(calls[-1][3], {'symbol': 'ASTER_FUTURE_CC_USDT', 'position_side': 'SHORT'})
+
+        # 2) SINGLE 模式下 position_side 为 NONE
+        CrossEx(http, mode='SINGLE').place(intent)
+        self.assertEqual(calls[-1][3], {'symbol': 'ASTER_FUTURE_CC_USDT', 'position_side': 'NONE'})
+
+        # 3) reduce_only=False、非 bool、Bitget 合约或方向不一致均必须拒绝
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            adapter.place(dict(intent, reduce_only=False))
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            adapter.place(dict(intent, close_position_api='false'))
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            adapter.place(dict(intent, side='sell'))  # short 平仓必须为 buy
+        bg_intent = dict(intent, instrument={'symbol': 'CCUSDT', 'market': {'exchange': 'bitget'}, 'spec': {'quote': 'USDT'}})
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            adapter.place(bg_intent)
+        from tools.crossex_exec.adapters import Bitget
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            Bitget(http).place(bg_intent)
+
+        # 4) cancel / fills 缺 oid 必须 fail-closed 抛 unknown
+        with self.assertRaises(APIError) as ctx_c:
+            adapter.cancel(intent)
+        self.assertEqual(ctx_c.exception.kind, 'unknown')
+        with self.assertRaises(APIError) as ctx_f:
+            adapter.fills(intent)
+        self.assertEqual(ctx_f.exception.kind, 'unknown')
+
+        # 5) ACK 丢失（oid=None）：即使历史中存在同合约同方向非 ce-* 手工单也绝不启发式绑定，严格保持 UNKNOWN
+        srv_row = {
+            'order_id': '2243999000111222', 'text': '', 'symbol': 'ASTER_FUTURE_CC_USDT',
+            'side': 'BUY', 'reduce_only': 'true', 'position_side': 'SHORT',
+            'create_time': '1797149100500', 'state': 'FILLED', 'executed_qty': '39',
+            'executed_avg_price': '0.07105',
+        }
+        http.history_rows = [srv_row]
+        with self.assertRaises(APIError) as ctx_lost:
+            adapter.detail(intent)
+        self.assertEqual(ctx_lost.exception.kind, 'unknown')
+
+        # 6) 有 oid 时 detail、history_orders 回退、以及真实 fills() 记账全闭环
+        acked = dict(intent, oid=oid, filled='39')
+        st = adapter.detail(acked)
+        self.assertEqual(st['oid'], oid)
+        http.detail_not_found = True
+        st_hist = adapter.detail(acked)
+        self.assertEqual(st_hist['filled'], '39')
+        self.assertNotIn('text', calls[-1][2])
+        self.assertEqual(calls[-1][2]['order_id'], oid)
+        fill_summary = adapter.fills(acked)
+        self.assertFalse(fill_summary['accounting_pending'])
+        self.assertEqual(fill_summary['fee'], '0.00097')
+        self.assertEqual(fill_summary['vwap'], '0.07105')
+
+        # 7) checked_status 对 order_id 不匹配仍拒绝
+        with self.assertRaises(APIError):
+            checked_status(dict(srv_row, order_id='9999'), acked, gate=True)
+
+    def test_engine_sole_ownership_gates_for_crossex_close_position_and_unknown_api_code(self):
+        world = _make_world(self.tmp.name, min_notional='5', qty_step='1', min_qty='1', price='0.07057')
+        self.addCleanup(world.close)
+        world.engine.limits.scope = 'dedicated_account'
+        # leg 0 是 binance (crossex)，leg 1 是 bitget
+        insts = [i.dump() for i in world.instruments]
+        book0 = Book([['0.07057', '10000']], [['0.07067', '10000']], world.now, world.now)
+        book1 = Book([['0.07057', '10000']], [['0.07067', '10000']], world.now, world.now)
+        pid = '44444444444444444444444444444444'
+        world.venues[0].quantity = dec('39')
+        pair = dict(
+            id=pid, trigger_id='t-cp', base='CC', state='CLOSING',
+            opened_at=world.now - 20, instruments=insts,
+            funding=[{'next': world.now + 7200}, {'next': world.now + 7200}],
+            remaining=['39', '0'], remote_remaining=['39', '0'], remote_raw_remaining=['39', '0'],
+            remote_captured_at=world.now, remote_pending=False,
+            last_books=[book0.to_dict(), book1.to_dict()], last_good=[world.now, world.now],
+            exit_reason='repair_failed', repair_stopped=True,
+        )
+        world.store.pair(pair)
+
+        # 1) 专属账户 CrossEx 独占残仓（raw == remote == local == 39）+ 新鲜快照 -> 标记 close_position_api=True
+        i_ok = world.engine.reduction_intent(pair, 0, 39, 13, book0)
+        self.assertTrue(i_ok.get('close_position_api'))
+
+        # 1b) 低于 min_qty (minSize=50) 或低于 qty_step (rem=0.5 < step=1) 的独占残仓均允许用精确仓位走 POST /crossex/position
+        p_minq = dict(pair)
+        p_minq['instruments'] = [
+            replace(world.instruments[0], spec=replace(world.instruments[0].spec, min_qty='50')).dump(),
+            insts[1],
+        ]
+        i_minq = world.engine.reduction_intent(p_minq, 0, 39, 13, book0)
+        self.assertTrue(i_minq.get('close_position_api'))
+
+        p_substep = dict(pair, remaining=['0.5', '0'], remote_remaining=['0.5', '0'], remote_raw_remaining=['0.5', '0'])
+        i_sub = world.engine.reduction_intent(p_substep, 0, dec('0.5'), 13, book0)
+        self.assertTrue(i_sub.get('close_position_api'))
+        self.assertEqual(i_sub['quantity'], '0.5')
+        # 步长取整后低于 min_qty（rem=1.5, step=1, min_qty=1.1, min_notional=0.01）：reduction_intent 与 check_order 必须一致放行
+        p_floor_minq = dict(
+            pair,
+            instruments=[
+                replace(world.instruments[0], spec=replace(world.instruments[0].spec, qty_step='1', min_qty='1.1', min_notional='0.01')).dump(),
+                insts[1],
+            ],
+            remaining=['1.5', '0'], remote_remaining=['1.5', '0'], remote_raw_remaining=['1.5', '0'],
+        )
+        world.store.pair(p_floor_minq)
+        world.venues[0].quantity = dec('1.5')
+        i_fmin = world.engine.reduction_intent(p_floor_minq, 0, dec('1.5'), 13, book0)
+        self.assertTrue(i_fmin.get('close_position_api'))
+        world.engine.check_order(i_fmin)
+        world.store.pair(pair)
+        world.venues[0].quantity = dec('39')
+
+        # 1c) 共享账户（program_scope=True）默认禁用自动全平；仅经 Admin 手动平单显式传 allow_close_position_api=True 才放行该 pair
+        world.engine.limits.scope = 'program'
+        try:
+            self.assertFalse(world.engine.reduction_intent(pair, 0, 39, 13, book0).get('close_position_api'))
+            res1 = world.engine.manual_close_admin(pid, confirm=True, reason='normal manual close')
+            self.assertFalse(res1['allow_close_position_api'])
+            self.assertFalse(world.engine.reduction_intent(world.store.get_pair(pid), 0, 39, 13, book0).get('close_position_api'))
+            res2 = world.engine.manual_close_admin(pid, confirm=True, reason='explicit dust close', allow_close_position_api=True)
+            self.assertFalse(res2['idempotent'])
+            self.assertTrue(res2['allow_close_position_api'])
+            self.assertTrue(world.engine.reduction_intent(world.store.get_pair(pid), 0, 39, 13, book0).get('close_position_api'))
+        finally:
+            world.engine.limits.scope = 'dedicated_account'
+            world.store.pair(pair)
+
+        # 2) Bitget 腿绝不标记 close_position_api
+        p_bg = dict(pair, remaining=['0', '39'], remote_remaining=['0', '39'], remote_raw_remaining=['0', '39'])
+        i_bg = world.engine.reduction_intent(p_bg, 1, 39, 13, book1)
+        self.assertFalse(i_bg.get('close_position_api'))
+
+        # 3) 混合外部仓位（raw=139 != owned=39）与本地/远端不一致（local=39 != remote=30）均拒绝 close_position_api
+        self.assertFalse(world.engine.reduction_intent(dict(pair, remote_raw_remaining=['139', '0']), 0, 39, 13, book0).get('close_position_api'))
+        self.assertFalse(world.engine.reduction_intent(dict(pair, remaining=['39', '0'], remote_remaining=['30', '0'], remote_raw_remaining=['30', '0']), 0, 30, 13, book0).get('close_position_api'))
+
+        # 4) 过期快照（>10s）与外部合约禁止（external.forbidden）绝不标记 close_position_api
+        self.assertFalse(world.engine.reduction_intent(dict(pair, remote_captured_at=world.now - 15), 0, 39, 13, book0).get('close_position_api'))
+        orig_forbidden = world.engine.external.forbidden
+        world.engine.external.forbidden = lambda route, sym: sym == world.instruments[0].symbol
+        try:
+            self.assertFalse(world.engine.reduction_intent(pair, 0, 39, 13, book0).get('close_position_api'))
+        finally:
+            world.engine.external.forbidden = orig_forbidden
+
+        # 5) 另一活跃 pair 共享同一 CrossEx (symbol, side) 或 SINGLE 模式同 symbol 对向仓 -> 绝不标记 close_position_api
+        other = dict(pair, id='55555555555555555555555555555555', trigger_id='t-cp2', remaining=['10', '0'], remote_remaining=['10', '0'])
+        world.store.pair(other)
+        self.assertFalse(world.engine.reduction_intent(pair, 0, 39, 13, book0).get('close_position_api'))
+        other['state'] = 'CLOSED'
+        world.store.pair(other)
+
+        world.accounts.cross.mode = 'SINGLE'
+        try:
+            p_same = dict(pair, instruments=[insts[0], insts[0]], remaining=['39', '10'],
+                          remote_remaining=['39', '10'], remote_raw_remaining=['39', '10'])
+            self.assertFalse(world.engine.reduction_intent(p_same, 0, 39, 13, book0).get('close_position_api'))
+        finally:
+            world.accounts.cross.mode = 'DUAL'
+
+        # 6) 发单前复核：篡改 intent 目标合约/方向、远端仓位漂移/SINGLE 反手、出现远端挂单 -> check_order 阻断发单
+        tampered_sym = dict(i_ok, instrument=dict(i_ok['instrument'], symbol='OTHER_FUTURE_BTC_USDT'))
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            world.engine.check_order(tampered_sym)
+        tampered_dir = dict(i_ok, side='buy', position_side='short')
+        with self.assertRaisesRegex(ValueError, '^invalid_close_position_intent$'):
+            world.engine.check_order(tampered_dir)
+
+        world.store.pair(dict(pair, remote_raw_remaining=['49', '0']))
+        with self.assertRaisesRegex(ValueError, '^close_position_precondition_failed$'):
+            world.engine.check_order(i_ok)
+        world.store.pair(pair)
+
+        # 模拟外部 IOC 成交导致远端实仓数量漂移（39 -> 49），即使 10s 内缓存仍为 39 也必须被实时重读拦下
+        world.venues[0].quantity = dec('49')
+        with self.assertRaisesRegex(ValueError, '^close_position_live_mismatch$'):
+            world.engine.check_order(i_ok)
+        # 模拟 SINGLE 模式下外部反手（多变空） -> 实时重读方向不符拦截
+        world.accounts.cross.mode = 'SINGLE'
+        world.accounts.cross.positions = lambda: [{'symbol': world.instruments[0].symbol, 'position_side': 'NONE', 'position_qty': '-39', 'margin_mode': 'CROSS'}]
+        try:
+            with self.assertRaisesRegex(ValueError, '^close_position_live_mismatch$'):
+                world.engine.check_order(i_ok)
+        finally:
+            delattr(world.accounts.cross, 'positions')
+            world.accounts.cross.mode = 'DUAL'
+        world.venues[0].quantity = dec('39')
+
+        world.accounts.cross.open_orders = lambda: [{'symbol': world.instruments[0].symbol, 'order_id': '999'}]
+        with self.assertRaisesRegex(ValueError, '^close_position_open_orders_present$'):
+            world.engine.check_order(i_ok)
+        world.accounts.cross.open_orders = lambda: []
+
+        # 7) 启动恢复：合并恢复后新确认的可信 OID 到 known_cross_oids，不被误报外单
+        self.assertFalse(world.engine._unknown_cross_orders(
+            [{'symbol': world.instruments[0].symbol, 'order_id': '888777', 'text': ''}],
+            set(),
+            {(world.instruments[0].symbol, '888777')},
+        ))
+        self.assertTrue(world.engine._unknown_cross_orders(
+            [{'symbol': world.instruments[0].symbol, 'order_id': '999999', 'text': ''}],
+            set(),
+            {(world.instruments[0].symbol, '888777')},
+        ))
+
+        # 8) Executor UNKNOWN 落库保留白名单 api_code 且 execute_pair 批次预检先拦截 CID 冲突（绝不先发另一腿）
+        def unknown_place(order, before_send=None, lease=None):
+            if before_send:
+                before_send()
+                before_send.on_send()
+            raise APIError('unknown', http_status=422, api_code='TRADE_INVALID_ORDER_NOTIONAL')
+        orig_place = world.venues[0].place
+        world.venues[0].place = unknown_place
+        row = world.engine.executor.execute(i_ok, defer_confirm=True)
+        self.assertEqual(row['state'], 'UNKNOWN')
+        self.assertEqual(row['venue_reject_code'], 'TRADE_INVALID_ORDER_NOTIONAL')
+        with self.assertRaisesRegex(ValueError, '^cid_intent_mismatch$'):
+            world.engine.executor.prepare(dict(i_ok, close_position_api=False))
+        # 双腿批次重放含冲突 CID：必须在持久化新腿与发单之前报错，对端绝不发出 POST
+        peer_calls = []
+        orig_bg_place = world.venues[1].place
+        world.venues[1].place = lambda *a, **kw: peer_calls.append(a)
+        try:
+            fresh_peer = world.engine.new_intent(pair, 1, dec('10'), dec('0.07067'), True)
+            with self.assertRaisesRegex(ValueError, '^cid_intent_mismatch$'):
+                world.engine.executor.execute_pair([fresh_peer, dict(i_ok, close_position_api=False)])
+            self.assertEqual(peer_calls, [])
+            self.assertIsNone(world.engine.executor.order(fresh_peer['cid']))
+        finally:
+            world.venues[0].place = orig_place
+            world.venues[1].place = orig_bg_place
+
+    def test_two_leg_close_with_crossex_dust_does_not_self_block_and_transport_gate_rejects(self):
+        # 1) 双腿平仓：CrossEx 腿为低于 min_notional 残仓（close_position_api=True），Bitget 腿为正常平仓单，
+        #    同批另一腿 INTENT 不得误拦 CrossEx 全平，双腿完整平清！
+        world = _make_world(self.tmp.name, min_notional='5', qty_step='1', min_qty='1', price='0.07057')
+        self.addCleanup(world.close)
+        world.engine.limits.scope = 'dedicated_account'
+        insts = [i.dump() for i in world.instruments]
+        book0 = Book([['0.07057', '10000']], [['0.07067', '10000']], world.now, world.now)
+        book1 = Book([['0.07057', '10000']], [['0.07067', '10000']], world.now, world.now)
+        pid = '66666666666666666666666666666666'
+        world.venues[0].quantity = dec('39')   # $2.75 < $5 -> close_position_api=True
+        world.venues[1].quantity = dec('100')  # $7.06 >= $5 -> normal IOC
+        world.store.save_order(dict(
+            cid='op-leg0', pair_id=pid, leg=0, instrument=insts[0],
+            side='buy', position_side='long', quantity='39', price='0.07057',
+            reduce_only=False, state='TERMINAL', filled='39', vwap='0.07057', fee='0', accounting_pending=False,
+        ), 'TERMINAL')
+        world.store.save_order(dict(
+            cid='op-leg1', pair_id=pid, leg=1, instrument=insts[1],
+            side='sell', position_side='short', quantity='100', price='0.07067',
+            reduce_only=False, state='TERMINAL', filled='100', vwap='0.07067', fee='0', accounting_pending=False,
+        ), 'TERMINAL')
+        pair = dict(
+            id=pid, trigger_id='t-2leg', base='CC', state='CLOSING',
+            opened_at=world.now - 20, instruments=insts,
+            funding=[{'next': world.now + 7200}, {'next': world.now + 7200}],
+            remaining=['39', '100'], remote_remaining=['39', '100'], remote_raw_remaining=['39', '100'],
+            remote_captured_at=world.now, remote_pending=False, close_repair=False,
+            last_books=[book0.to_dict(), book1.to_dict()], last_good=[world.now, world.now],
+            exit_reason='manual_close',
+        )
+        world.store.pair(pair)
+        world.engine.close_pair(world.store.get_pair(pid), 'manual_close')
+        final = world.store.get_pair(pid)
+        self.assertEqual(final['state'], 'CLOSED')
+        self.assertEqual([v.quantity for v in world.venues], [0, 0])
+        close_orders = [o for o in world.engine.executor.orders(pair_id=pid) if o['reduce_only']]
+        self.assertTrue(any(o['leg'] == 0 and o.get('close_position_api') is True and o['state'] == 'TERMINAL' for o in close_orders))
+        self.assertFalse(any(o['state'] == 'UNSENT' for o in close_orders))
+
+        # 2) Transport._result：按端点 + 4xx 精确映射 Gate CrossEx 未建单拒绝标签，并保留白名单 api_code；5xx 仍保 unknown
+        from tools.crossex_exec.transport import Transport
+        tr = object.__new__(Transport)
+        tr.venue = 'gate'
+        tr._pause = lambda group: None
+
+        class FakeHeaders:
+            def get_all(self, name, default=None):
+                return default or []
+
+        class FakeResp:
+            def __init__(self, status, payload):
+                self.status = status
+                self.headers = FakeHeaders()
+                self.length = None
+                self.chunked = False
+                self._buf = json.dumps(payload).encode('utf-8')
+                self._done = False
+            def read(self, n=-1):
+                if self._done:
+                    return b''
+                self._done = True
+                return self._buf
+
+        for label, path in (
+            ('OPEN_ORDERS_CAN_NOT_DELETE_POSITION', '/api/v4/crossex/position'),
+            ('CAN_NOT_DELETE_LARGE_POSITION', '/api/v4/crossex/position'),
+            ('CAN_NOT_DELETE_POSITION', '/api/v4/crossex/position'),
+            ('TRADE_REBASE_TASK_STARTED', '/api/v4/crossex/position'),
+            ('TRADE_ORDER_AMOUNT_MIN_ERROR', '/api/v4/crossex/orders'),
+            ('TRADE_REBASE_TASK_STARTED', '/api/v4/crossex/orders'),
+        ):
+            with self.assertRaises(APIError) as ctx:
+                tr._result(FakeResp(400, {'label': label, 'message': 'rejected'}), 'write', method='POST', path=path)
+            self.assertEqual(ctx.exception.kind, 'rejected')
+            self.assertEqual(ctx.exception.api_code, label)
+            from tools.crossex_exec.adapters import _extract_venue_rejection
+            self.assertEqual(_extract_venue_rejection({'code': ctx.exception.api_code})[0], label)
+
+        with self.assertRaises(APIError) as ctx500:
+            tr._result(FakeResp(500, {'label': 'OPEN_ORDERS_CAN_NOT_DELETE_POSITION'}), 'write', method='POST', path='/api/v4/crossex/position')
+        self.assertEqual(ctx500.exception.kind, 'unknown')
+        with self.assertRaises(APIError) as ctx_wrong_ep:
+            tr._result(FakeResp(400, {'label': 'OPEN_ORDERS_CAN_NOT_DELETE_POSITION'}), 'write', method='POST', path='/api/v4/crossex/orders')
+        self.assertEqual(ctx_wrong_ep.exception.kind, 'unknown')
 
 
 if __name__ == '__main__':

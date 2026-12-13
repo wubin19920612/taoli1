@@ -385,16 +385,25 @@ def test_retreating_cumulative_fill_never_hedges(desk):
     assert world.venues[1].quantity==0
 
 
-@pytest.mark.parametrize('below_min', [False, 'notional', 'qty'])
+@pytest.mark.parametrize('below_min', [False, 'notional', 'qty', 'unaligned_step', 'shared_below_min_qty'])
 def test_reduction_failure_preserves_owned_residual(desk, below_min):
     world, tape = desk
     if below_min == 'notional':
-        # 严格整腿全量平仓（.01 == remote_remaining[0]）豁免本地 min_notional，仍尝试发 reduce_only IOC；
+        # 严格整腿全量平仓（.01 == remote_remaining[0]）豁免本地 min_notional，仍尝试发 reduce_only；
         # 远端零成交时必须继续保留 repair_stopped 与归属残仓。
         world.instruments[0].spec = replace(world.instruments[0].spec, min_notional='1.5')
     elif below_min == 'qty':
-        # 低于 min_qty 不可发单，本地拒绝后同样保留 repair_stopped 与归属残仓。
+        # 专属账户低于 min_qty 的 CrossEx 独占整腿残仓允许走 POST /crossex/position（零成交仍保留锁与归属残仓）。
+        world.engine.limits.scope = 'dedicated_account'
         world.instruments[0].spec = replace(world.instruments[0].spec, min_qty='.02')
+    elif below_min == 'unaligned_step':
+        # 专属账户低于 qty_step 的 CrossEx 独占整腿残仓使用未取整精确仓位走 POST /crossex/position（零成交仍保留锁与归属残仓）。
+        world.engine.limits.scope = 'dedicated_account'
+        world.instruments[0].spec = replace(world.instruments[0].spec, qty_step='.02', min_qty='.02')
+    elif below_min == 'shared_below_min_qty':
+        # 共享账户（program_scope）禁止自动走 POST /crossex/position，低于 min_qty 本地拒绝且保留锁与归属残仓。
+        world.engine.limits.scope = 'program'
+        world.instruments[0].spec = replace(world.instruments[0].spec, qty_step='.02', min_qty='.02')
     pair = reserve(world)
     tape.match('.01')
     world.fractions[0] = dec(0)
@@ -402,7 +411,7 @@ def test_reduction_failure_preserves_owned_residual(desk, below_min):
     assert pair['repair_stopped'] and not world.engine.can_open()
     assert list(map(dec, pair['remote_remaining'])) == [dec('.01'), dec(0)]
     reductions = [o for o in world.engine.executor.orders(pair_id=pair['id']) if o['reduce_only']]
-    assert len(reductions) == (0 if below_min == 'qty' else 3)
+    assert len(reductions) == (0 if below_min == 'shared_below_min_qty' else 3)
     assert all(o['leg'] == 0 for o in reductions)
 
 

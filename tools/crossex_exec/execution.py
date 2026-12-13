@@ -99,16 +99,33 @@ class Executor:
         with self.ownership(intents):
             return self._execute_pair(intents)
 
+    @staticmethod
+    def _assert_same_intent(existing, i):
+        fields = ('pair_id', 'leg', 'instrument', 'side', 'position_side', 'quantity', 'price',
+                  'reduce_only', 'role')
+        if (any(existing.get(k) != i.get(k) for k in fields)
+                or existing.get('time_in_force', 'IOC') != i.get('time_in_force', 'IOC')
+                or bool(existing.get('close_position_api')) != bool(i.get('close_position_api'))):
+            raise ValueError('cid_intent_mismatch')
+
     def _execute_pair(self, intents):
         t0 = time.monotonic()
         timing = {}
-        # Validation and BOTH intent records/events are one atomic preparation.
+        # Validation, CID idempotency check, and BOTH intent records/events are one atomic preparation.
         with self.lock:
             fresh=[]
+            seen={}
             for i in intents:
+                cid = i['cid']
+                if cid in seen:
+                    self._assert_same_intent(seen[cid], i)
+                existing = self.order(cid)
+                if existing is not None:
+                    self._assert_same_intent(existing, i)
                 self.external.check_order(i)
                 validate_intent(i)
-                if self.order(i['cid']) is None:
+                seen[cid] = i
+                if existing is None:
                     fresh.append(dict(i,state='INTENT',filled='0',oid=None,accounting_pending=True))
             if fresh:
                 self.store.save_orders(fresh,'INTENT')
@@ -248,11 +265,7 @@ class Executor:
         with self.lock:
             existing=self.order(i['cid'])
             if existing is not None:
-                fields = ('pair_id', 'leg', 'instrument', 'side', 'position_side', 'quantity', 'price',
-                          'reduce_only', 'role')
-                if (any(existing.get(k) != i.get(k) for k in fields)
-                        or existing.get('time_in_force', 'IOC') != i.get('time_in_force', 'IOC')):
-                    raise ValueError('cid_intent_mismatch')
+                self._assert_same_intent(existing, i)
             self.external.check_order(i)
             validate_intent(i)
             if existing is None:
@@ -363,6 +376,11 @@ class Executor:
                                 i['venue_reject_code'] = cleaned_code
                     self.save(i,'REJECTED')
                     return i
+                raw_code = getattr(error, 'venue_reject_code', None) or getattr(error, 'api_code', None)
+                if isinstance(raw_code, str) and raw_code.strip():
+                    cleaned_code, _ = _extract_venue_rejection({'code': raw_code})
+                    if cleaned_code is not None:
+                        i['venue_reject_code'] = cleaned_code
                 i.update(state='UNKNOWN',reason=kind)
                 self.save(i,'UNKNOWN')
             return i if defer_confirm else self.confirm(i)
