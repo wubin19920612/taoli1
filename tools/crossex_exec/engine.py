@@ -5014,7 +5014,10 @@ class Engine:
             if (inst.mapping_id or '') != mapping:
                 raise ValueError('mapping_unconfirmed')
             self.external.check_order(dict(instrument=inst.dump()))
-        check_dex_open_switches(instruments, config['values'], maker_open=False)
+        try:
+            check_dex_open_switches(instruments, config['values'], maker_open=False)
+        except ValueError:
+            raise ValueError('dex_disabled') from None
         self._check_instrument_cooldowns(instruments)
         return instruments
 
@@ -5115,16 +5118,47 @@ class Engine:
         pause, stop = self._current_pause_epoch()
         if self._last_stop_mtime_ns is not None:
             raise ValueError('opening_paused')
-        funding = self._manual_funding(insts)
+        try:
+            funding = self._manual_funding(insts)
+        except (ValueError, OSError):
+            raise ValueError('funding_unknown_or_near') from None
         try:
             turnovers = self.market.turnovers(insts)
         except (ValueError, OSError):
             turnovers = [None, None]
+        # 全部慢网络预取（费率与 OI 原始载荷）前置到抓取盘口之前，避免把新鲜盘口拖过 1s 红线
+        try:
+            fees = self.fees_for(insts, self.clock())
+        except ValueError:
+            if hasattr(self.accounts, 'fees'):
+                try:
+                    self.accounts.fees(insts, prune=False, max_age_seconds=3600, refresh_leverage=False)
+                except (ValueError, OSError):
+                    pass
+            try:
+                fees = self.fees_for(insts, self.clock())
+            except ValueError:
+                raise ValueError('fees_unavailable') from None
+        oi_payloads = None
+        has_payload_api = hasattr(self.market, 'open_interest_payloads')
+        if has_payload_api:
+            try:
+                oi_payloads = self.market.open_interest_payloads(insts, timeout=4)
+            except (ValueError, OSError, TimeoutError):
+                oi_payloads = None
         books, epochs = self._manual_books(insts)
         common = [Book(b['bids'], b['asks'], b['received_at'], b.get('exchange_at')) for b in books]
-        try:
-            oi = self.market.open_interests(insts, common)
-        except (ValueError, OSError):
+        if oi_payloads is not None:
+            try:
+                oi = value_open_interests(insts, common, oi_payloads, self.clock())
+            except (ValueError, OSError):
+                oi = [None, None]
+        elif not has_payload_api:
+            try:
+                oi = self.market.open_interests(insts, common)
+            except (ValueError, OSError):
+                oi = [None, None]
+        else:
             oi = [None, None]
         native = []
         with risk_decimal_context():
@@ -5137,8 +5171,12 @@ class Engine:
         caps = self._manual_caps(config, insts[0].base)
         caps['current_open_usd'] = self.limits.exposure(snapshot)
         now = self.clock()
+        try:
+            fx_band = self._trading_fx_band(insts, now)
+        except ValueError:
+            raise ValueError('fx_unavailable') from None
         result = manual_open_policy.build_manual_open_plan(
-            insts, native, self.fees_for(insts, now), funding, self._trading_fx_band(insts, now),
+            insts, native, fees, funding, fx_band,
             self._manual_margin(snapshot), caps, payload['size'], payload['max_slippage_bps'],
             payload['min_net_spread_bps'], oi, turnovers, False, now,
             [self._manual_leverage(i) for i in insts], pause, stop, epochs, values=config['values'],

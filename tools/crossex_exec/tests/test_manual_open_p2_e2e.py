@@ -612,3 +612,38 @@ def test_closed_wait_deadline_escalates_to_attention(env):
     x.e.reconcile_manual_open_requests()
     assert x.row()['state'] == 'ATTENTION'
     assert x.e.project_manual_open_status(x.s, x.row(), x.clock[0])['requires_attention'] is True
+
+
+def test_preflight_fetches_fees_and_oi_payloads_before_books(env):
+    x = env
+    order = []
+    orig_books = x.e._manual_books
+
+    def slow_oi_payloads(insts, timeout=4):
+        order.append('oi')
+        x.clock[0] += 1.5
+        return [None, None]
+
+    def warm_fees(insts, **kwargs):
+        order.append('fees')
+        x.clock[0] += 1.2
+        for i in insts:
+            x.e.accounts.fee_snapshots[i.market.key] = SimpleNamespace(rate=dec('0.0002'), captured_at=x.clock[0])
+
+    def wrapped_books(insts, **kwargs):
+        order.append('books')
+        books, epochs = orig_books(insts, **kwargs)
+        for b in books:
+            b['received_at'] = b['exchange_at'] = x.clock[0]
+        return books, epochs
+
+    x.e.accounts.fee_snapshots.clear()
+    x.e.accounts.fees = warm_fees
+    x.m.open_interest_payloads = slow_oi_payloads
+    x.e._manual_books = wrapped_books
+    res = x.e.compute_manual_preflight(dict(
+        catalog_revision=x.e._manual_revision(x.s),
+        pair_ref=f'{x.m.insts[0].market.key}/{x.m.insts[1].market.key}',
+        size=dict(kind='notional_usdt', value='40'), max_slippage_bps='10', min_net_spread_bps='0'))
+    assert order == ['fees', 'oi', 'books']
+    assert res['quote_hash'] and 'oi_missing' in res['warning_codes']
