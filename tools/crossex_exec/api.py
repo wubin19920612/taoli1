@@ -100,6 +100,7 @@ class _BoundedServer(HTTPServer):
 
 _Server = _BoundedServer
 MANUAL = '/api/v1/manual-open/'
+SLOW_READS = frozenset({'universe', 'mappings', 'config/audit'})
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -209,7 +210,10 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path.startswith(MANUAL) and parsing_body:
                 return self.reply(400, {'error': 'invalid_body'})
             return self.reply(400, {'error': 'invalid_query'})
-        slot = service.admin_write_slot if route else service.manual_read_slot if manual else service.monitor_read_slot
+        slot = (service.admin_write_slot if route
+                else service.manual_read_slot if manual
+                else service.catalog_read_slot if endpoint in SLOW_READS
+                else service.monitor_read_slot)
         if not slot.acquire(timeout=1.0 if manual or route else 1.8):
             return self.reply(503, {'error': 'busy' if manual or route else 'temporarily_unavailable'})
         try:
@@ -299,6 +303,7 @@ class APIService:
                                  if any(s in k for s in ('KEY', 'SECRET', 'PASSPHRASE', 'TOKEN'))))
         self.monitor_read_slot = threading.BoundedSemaphore(1)
         self.read_slot = self.monitor_read_slot
+        self.catalog_read_slot = threading.BoundedSemaphore(1)
         self.manual_read_slot = threading.BoundedSemaphore(1)
         self.admin_write_slot = threading.BoundedSemaphore(1)
         self.manual_open_service = manual_open_service or ManualOpenService(

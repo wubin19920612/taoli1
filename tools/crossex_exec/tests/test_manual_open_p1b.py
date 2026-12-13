@@ -101,6 +101,15 @@ def test_concurrent_slow_monitor_reads_do_not_503_or_starve_manual(service):
         assert [f.result()[0] for f in mon] == [200] * 6
 
 
+def test_slow_catalog_slot_does_not_block_monitor_or_manual(service):
+    with service.catalog_read_slot:
+        start = time.perf_counter()
+        assert call(service, 'summary')[0] == 200
+        assert call(service, 'positions')[0] == 200
+        assert call(service, ROOT + 'candidates?q=btc')[0] == 200
+        assert time.perf_counter() - start < .25
+
+
 def test_admission(service):
     status, data = call(service, ROOT+'candidates?q=btc')
     assert status == 200 and data['items'][0]['pair_ref'] == REF
