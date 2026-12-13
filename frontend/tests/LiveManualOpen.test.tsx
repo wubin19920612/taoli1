@@ -412,4 +412,46 @@ describe("LiveManualOpenDrawer & LiveTradingDesk Phase 2", () => {
       confirm: true,
     })).rejects.toBeInstanceOf(LiveAdminSessionError);
   });
+
+  it("publishes fast 5s safety snapshots first during 30s admin refresh so remote snapshot stays fresh", async () => {
+    const order: string[] = [];
+    let releaseUniverse!: () => void;
+    const universePending = new Promise<void>(resolve => { releaseUniverse = resolve; });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/auth/sessions")) {
+        return jsonResponse([{ current: true }]);
+      }
+      const resource = url.split("/api/live-exec/")[1]?.split("?")[0] ?? "";
+      order.push(resource);
+      if (resource === "universe") {
+        await universePending;
+      }
+      const data = resource === "remote-positions"
+        ? { available: true, stale: false, snapshot_at: new Date().toISOString(), snapshot_version: 10, positions: [] }
+        : resource === "external-positions"
+          ? { status: "ok", contracts: [], projection: { positions: {} } }
+          : resource === "external-liabilities"
+            ? { revision: 1, items: [] }
+            : {};
+      return jsonResponse({ available: true, data });
+    });
+    const { useLiveExecAdmin } = await import("../src/pages/liveExec/useLiveExecAdmin");
+    const { renderHook } = await import("@testing-library/react");
+    const { result } = renderHook(useLiveExecAdmin);
+    await waitFor(() => {
+      expect(result.current.data["remote-positions"]?.snapshot_version).toBe(10);
+    });
+    expect(order.slice(0, 3)).toEqual(["external-positions", "remote-positions", "external-liabilities"]);
+    expect(result.current.health["remote-positions"].unsafe).toBe(false);
+    expect(result.current.health["external-positions"].unsafe).toBe(false);
+    expect(result.current.health["external-liabilities"].unsafe).toBe(false);
+    releaseUniverse();
+    await waitFor(() => {
+      expect(order).toEqual([
+        "external-positions", "remote-positions", "external-liabilities",
+        "config", "universe", "mappings", "config/audit",
+      ]);
+    });
+  });
 });

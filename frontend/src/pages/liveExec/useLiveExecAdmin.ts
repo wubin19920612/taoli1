@@ -6,9 +6,10 @@ import { usePollingHealth } from "./usePollingHealth";
 import { remoteSnapshotFresh } from "./remotePositionView";
 
 type Data = { [K in LiveAdminResource]: LiveAdminResources[K] | null };
-const resources: LiveAdminResource[] = ["config", "universe", "mappings", "config/audit", "external-positions", "remote-positions", "external-liabilities"];
-const healthKeys = [...resources, "session"] as const;
 const snapshotResources: LiveAdminResource[] = ["external-positions", "remote-positions", "external-liabilities"];
+// 先拉取 3 个 5 秒实时安全快照，避免每 30 秒全量刷新时被慢接口 universe/mappings/audit 拖超 10 秒快照红线
+const resources: LiveAdminResource[] = [...snapshotResources, "config", "universe", "mappings", "config/audit"];
+const healthKeys = [...resources, "session"] as const;
 
 export function useLiveExecAdmin() {
   const { health, record, invalidate, writesBlocked } = usePollingHealth(healthKeys);
@@ -45,10 +46,24 @@ export function useLiveExecAdmin() {
       if (controller.signal.aborted || !mounted.current) return;
       if (hasSession !== null) setHasAdminSession(hasSession);
       record("session", hasSession === true ? undefined : "session_unverified");
-      const nextData: Partial<Data> = {};
-      const nextErrors: Partial<Record<LiveAdminResource, string | undefined>> = {};
-      const successes: { resource: LiveAdminResource; at: number }[] = [];
+      let nextData: Partial<Data> = {};
+      let nextErrors: Partial<Record<LiveAdminResource, string | undefined>> = {};
+      let successes: { resource: LiveAdminResource; at: number }[] = [];
+      const flushBatch = () => {
+        if (!Object.keys(nextData).length && !Object.keys(nextErrors).length && !successes.length) return;
+        const batchData = nextData;
+        const batchErrors = nextErrors;
+        const batchSuccesses = successes;
+        nextData = {};
+        nextErrors = {};
+        successes = [];
+        setData(old => ({ ...old, ...batchData }));
+        setErrors(old => ({ ...old, ...batchErrors }));
+        batchSuccesses.forEach(({ resource, at }) => record(resource, undefined, at));
+      };
       // The upstream has a bounded read slot; serialize the management reads.
+      // 三项实时快照完成后立即原子提交，绝不等待后续慢配置/宇宙目录拖过 10s 窗口。
+      const lastSnapshot = snapshotResources[snapshotResources.length - 1];
       for (const resource of keys) {
         const result = await getLiveExecAdmin(resource, controller.signal);
         if (controller.signal.aborted || !mounted.current) return;
@@ -59,12 +74,9 @@ export function useLiveExecAdmin() {
           && !remoteSnapshotFresh(result.data as LiveAdminResources["remote-positions"], Date.now()))
           record(resource, "remote_snapshot_invalid");
         else successes.push({ resource, at: Date.now() });
+        if (!force && resource === lastSnapshot) flushBatch();
       }
-      // Publish this round once so income proof never renders with the previous snapshot.
-      // Failed resources keep their previous observations; consumers still verify versions.
-      setData(old => ({ ...old, ...nextData }));
-      setErrors(old => ({ ...old, ...nextErrors }));
-      successes.forEach(({ resource, at }) => record(resource, undefined, at));
+      flushBatch();
     } finally {
       if (current.current === controller) {
         current.current = null;

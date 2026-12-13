@@ -183,6 +183,14 @@ export function LiveExecPage() {
   const { summary, positions, trades, stats, error, health, writesBlocked, loadingMore, canLoadMore, loadMore, refreshSummary, refreshPositions } = useLiveExec();
   const management = useLiveExecAdmin();
   const allWritesBlocked = writesBlocked || management.writesBlocked;
+  // 操控台开/平仓严格绑定 6 项 5 秒实时安全源，避免被 30 秒慢历史/审计表（trades/stats/universe/mappings/audit）周期尾巴误锁
+  const deskWritesBlocked = health.summary.unsafe
+    || health.positions.unsafe
+    || management.health["external-positions"].unsafe
+    || management.health["remote-positions"].unsafe
+    || management.health["external-liabilities"].unsafe
+    || management.health.session.unsafe
+    || !management.hasAdminSession;
   const [now, setNow] = useState(Date.now);
   const [closeTarget, setCloseTarget] = useState<ManualCloseTarget | null>(null);
   const [manualOpenVisible, setManualOpenVisible] = useState(false);
@@ -191,9 +199,9 @@ export function LiveExecPage() {
   const mountedRef = useRef(true);
   const remote = management.data["remote-positions"];
   const external = remotePositionView(remote, management.data["external-positions"], now);
-  const closeDisabled = allWritesBlocked || !management.hasAdminSession || summary?.halted === true || summary?.mode !== "live";
+  const closeDisabled = deskWritesBlocked || !management.hasAdminSession || summary?.halted === true || summary?.mode !== "live";
   const globalPaused = summary?.opening_paused === true || (summary?.opening_paused == null && summary?.stop_file === true);
-  const openDisabled = allWritesBlocked
+  const openDisabled = deskWritesBlocked
     || !management.hasAdminSession
     || summary?.halted === true
     || (summary?.mode !== "live" && summary?.mode !== "shadow")
@@ -207,7 +215,7 @@ export function LiveExecPage() {
         ? "全局开仓已暂停（STOP 生效），请先恢复或改用仅暂停自动策略"
         : summary?.manual_open_enabled === false
           ? "服务端手动开仓总闸未开启"
-          : allWritesBlocked
+          : deskWritesBlocked
             ? "等待最新安全快照就绪"
             : "等待执行模式就绪";
   useEffect(() => {
@@ -343,7 +351,7 @@ export function LiveExecPage() {
       positions={positions}
       remoteRows={external.rows}
       remoteFresh={external.fresh}
-      writesBlocked={allWritesBlocked}
+      writesBlocked={deskWritesBlocked}
       hasAdminSession={management.hasAdminSession}
       feedback={deskFeedback}
       onDismissFeedback={() => setDeskFeedback(null)}
