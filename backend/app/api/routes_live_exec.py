@@ -14,6 +14,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
+from app.api import live_exec_manual_open
 from app.core.security import require_session
 
 router = APIRouter(prefix="/live-exec")
@@ -319,12 +320,6 @@ def _validate_update(resource: str, action: str, body: dict) -> None:
         if "allow_close_position_api" in body and type(body["allow_close_position_api"]) is not bool:
             raise HTTPException(400, "allow_close_position_api 必须为布尔值")
         return
-    if resource == "positions":
-        value = {
-            "target_sha256": hashlib.sha256(identity.encode()).hexdigest()[:16],
-            "allow_close_position_api": bool(body.get("allow_close_position_api", False)),
-        }
-        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if resource == "external-positions":
         # Six-part raw identity, matching crossex-exec bfb2861 external.checked_identity.
         # Ownership, catalog freshness and remote positions remain upstream decisions.
@@ -532,7 +527,7 @@ async def post_external_positions(request: Request, action: str) -> dict | Respo
 
 @router.post("/opening/{action}", dependencies=[Depends(require_admin_session)], response_model=None)
 async def post_opening(request: Request, action: str) -> dict | Response:
-    if action not in {"pause", "resume"}:
+    if action not in {"pause", "resume", "auto-pause", "auto-resume"}:
         raise HTTPException(404, "开仓操作无效")
     return await admin_proxy(request, "opening", action=action)
 
@@ -549,3 +544,6 @@ async def post_position_close(request: Request, pair_id: str) -> dict | Response
     if not re.fullmatch(r"[0-9a-f]{32}", pair_id):
         raise HTTPException(400, "持仓对标识无效")
     return await admin_proxy(request, "positions", pair_id, "close")
+
+
+router.include_router(live_exec_manual_open.create_router(require_admin_session, _body))
