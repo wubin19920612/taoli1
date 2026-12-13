@@ -105,13 +105,14 @@ export function LiveManualOpenDrawer({
     || (mo.candidates?.submission_enabled === false);
 
   const blockEnterSubmit = (e: KeyboardEvent<HTMLDivElement>) => {
-    // 禁止 Enter 误触发真钱提交
-    if (e.key === "Enter" && (mo.phase === "review" || mo.phase === "submitting")) {
+    // 非编辑态（复核/提交/504核实）一律禁止 Enter 误触发真钱提交
+    if (e.key === "Enter" && mo.phase !== "edit" && mo.phase !== "preflighting") {
       e.preventDefault();
     }
   };
 
-  const canCloseDrawer = mo.phase !== "submitting";
+  // 允许随时关闭抽屉以便操作同页应急平仓；在途单号保留于 sessionStorage，重开抽屉可自动恢复追踪
+  const canCloseDrawer = true;
   const reasonCount = Array.from(mo.draft.reason).length;
   const dualNotionalPreview = mo.draft.sizeKind === "notional_usdt" && Number.isFinite(Number(mo.draft.sizeValue)) && Number(mo.draft.sizeValue) > 0
     ? (Number(mo.draft.sizeValue) * 2).toFixed(2)
@@ -338,6 +339,17 @@ export function LiveManualOpenDrawer({
           </div>
         )}
 
+        {/* 过期但无 preview 时的兜底重检操作区 */}
+        {mo.phase === "expired" && !preview && (
+          <div className="mo-section">
+            <Alert type="warning" showIcon message={mo.error ?? "预检报价已过期，请重新预检"} />
+            <div className="mo-actions-row">
+              <Button onClick={mo.resetToEdit}>返回修改</Button>
+              <Button type="primary" disabled={disabled} onClick={() => void mo.runPreflight()}>重新预检</Button>
+            </div>
+          </div>
+        )}
+
         {/* 阶段 2：抽屉内锁定复核确认态（不叠弹窗） */}
         {(mo.phase === "review" || mo.phase === "expired" || mo.phase === "submitting") && preview && (
           <div className="mo-section" data-testid="mo-review-panel">
@@ -364,14 +376,14 @@ export function LiveManualOpenDrawer({
                       <span className="mo-leg-notional mo-mono">{fmtStr(leg.notional_usd, " U")}</span>
                     </div>
                     <div className="mo-leg-grid mo-mono">
-                      <span>原生量 {fmtStr(leg.native_qty)}</span>
-                      <span>VWAP {fmtStr(leg.vwap)}</span>
+                      <span>原生量 {fmtStr(leg.native_qty)}{isMultiplierNonOne(leg.quantity_multiplier) ? ` (×${leg.quantity_multiplier})` : ""}</span>
+                      <span>预估 VWAP {fmtStr(leg.vwap)}</span>
                       <span>冻结限价 <strong>{fmtStr(leg.limit_price)}</strong></span>
                       <span>滑点 {fmtStr(leg.slippage_bps, "bp")}</span>
                       <span>限价深度 {fmtStr(leg.depth_usd_within_limit, " U")}</span>
-                      <span>费 {fmtStr(leg.fee_usd, " U")}</span>
+                      <span>预估费 {fmtStr(leg.fee_usd, " U")}</span>
                       <span>杠杆 {fmtStr(leg.leverage, "x")} ({leg.leverage_status})</span>
-                      <span>资金费 {fmtStr(leg.funding_rate)} / {fmtFundingCountdown(leg.next_funding_at_ms, mo.status?.server_time_ms)}</span>
+                      <span>资金费 {fmtStr(leg.funding_rate)}{leg.funding_interval_s ? ` (${Math.round(leg.funding_interval_s / 3600)}h)` : ""} / {fmtFundingCountdown(leg.next_funding_at_ms, mo.status?.server_time_ms)}</span>
                       <span>OI {fmtStr(leg.oi_usd, " U")}</span>
                       <span>24h量 {fmtStr(leg.turnover_24h_usd, " U")}</span>
                     </div>
@@ -393,9 +405,9 @@ export function LiveManualOpenDrawer({
                 {preview.accounts.map(acc => (
                   <div key={acc.route} className="mo-acc-row mo-mono">
                     <span className="mo-acc-name">{acc.route.toUpperCase()}</span>
-                    <span>可用 {fmtStr(acc.available_margin_usd, " U")}</span>
-                    <span>增量IM {fmtStr(acc.est_incremental_margin_usd, " U")}</span>
-                    <span>开后倍数 <strong>{fmtStr(acc.margin_multiple_after_est, "x")}</strong></span>
+                    <span>预估可用 {fmtStr(acc.available_margin_usd, " U")}</span>
+                    <span>预估IM {fmtStr(acc.est_incremental_margin_usd, " U")}</span>
+                    <span>开后预估倍数 <strong>{fmtStr(acc.margin_multiple_after_est, "x")}</strong></span>
                   </div>
                 ))}
               </div>

@@ -90,7 +90,9 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
       {autoPaused !== null && (
         <>
           <Tag color={autoPaused ? "gold" : "cyan"}>
-            {autoPaused ? "自动策略：已暂停（手动可开）" : "自动策略：运行中"}
+            {autoPaused
+              ? (paused !== true && data?.manual_open_enabled !== false ? "自动策略：已暂停（手动可开）" : "自动策略：已暂停")
+              : "自动策略：运行中"}
           </Tag>
           <Button aria-label={autoActionLabel} disabled={disabled || busy} loading={busy} onClick={() => {
             if (disabled || writing.current) return;

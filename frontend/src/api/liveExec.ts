@@ -778,13 +778,14 @@ export function manualOpenErrorText(code: string | null | undefined, fallback?: 
 
 function throwManualOpenHttpError(status: number, body: unknown): never {
   const obj = isObject(body) ? body : {};
-  const code = typeof obj.error === "string" ? obj.error : status === 504 ? "upstream_timeout" : "temporarily_unavailable";
+  const rawCode = typeof obj.error === "string" ? obj.error : typeof obj.code === "string" ? obj.code : null;
+  const code = rawCode ?? (status === 504 ? "upstream_timeout" : "temporarily_unavailable");
   const detail = typeof obj.detail === "string" ? obj.detail : undefined;
   const retryPolicy = typeof obj.retry_policy === "string" ? obj.retry_policy : null;
   const blocking = Array.isArray(obj.blocking_codes)
     ? obj.blocking_codes.filter((item): item is string => typeof item === "string")
     : [];
-  // 严格隔离上游 401：仅非“实盘服务认证失败”时判定为本站管理员会话失效
+  // 严格隔离上游 401：兼容 error/code/detail，仅在非上游认证失败时才判定为本站管理员会话失效
   if (status === 401 && detail !== "实盘服务认证失败" && code !== "upstream_auth_failed") {
     throw new LiveAdminSessionError();
   }
@@ -925,7 +926,10 @@ export async function getManualOpenRequestStatus(
     return { found: false };
   }
   if (!response.ok) throwManualOpenHttpError(response.status, body);
-  if (!isObject(body) || body.available !== true || !isObject(body.data)) {
+  if (!isObject(body) || body.available !== true || !isObject(body.data)
+      || body.data.client_request_id !== requestId
+      || typeof body.data.state !== "string"
+      || !Array.isArray(body.data.legs)) {
     throw new ManualOpenApiError(502, "invalid_upstream_response", "查态响应格式异常");
   }
   return { found: true, data: body.data as unknown as ManualOpenStatusResponse };

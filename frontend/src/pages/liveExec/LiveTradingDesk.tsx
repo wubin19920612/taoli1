@@ -126,18 +126,19 @@ export function LiveTradingDesk({
           ? "等待最新安全快照就绪"
           : "";
 
-  // 新开禁用条件严格独立于应急平仓，绝不因暂停新开导致应急平仓失效
+  // 新开禁用条件严格独立于应急平仓，兼容仅返 stop_file 的旧摘要，绝不因暂停新开导致应急平仓失效
+  const globalPaused = summary?.opening_paused === true || (summary?.opening_paused == null && summary?.stop_file === true);
   const openDisabled = writesBlocked
     || !hasAdminSession
     || summary?.halted === true
     || (summary?.mode !== "live" && summary?.mode !== "shadow")
-    || summary?.opening_paused === true
+    || globalPaused
     || summary?.manual_open_enabled === false;
   const openDisabledTip = !hasAdminSession
     ? "管理员会话未验证"
     : summary?.halted === true
       ? "引擎已熔断停机"
-      : summary?.opening_paused === true
+      : globalPaused
         ? "全局开仓已暂停（STOP 生效）"
         : summary?.manual_open_enabled === false
           ? "服务端手动开仓总闸未开启"

@@ -192,17 +192,18 @@ export function LiveExecPage() {
   const remote = management.data["remote-positions"];
   const external = remotePositionView(remote, management.data["external-positions"], now);
   const closeDisabled = allWritesBlocked || !management.hasAdminSession || summary?.halted === true || summary?.mode !== "live";
+  const globalPaused = summary?.opening_paused === true || (summary?.opening_paused == null && summary?.stop_file === true);
   const openDisabled = allWritesBlocked
     || !management.hasAdminSession
     || summary?.halted === true
     || (summary?.mode !== "live" && summary?.mode !== "shadow")
-    || summary?.opening_paused === true
+    || globalPaused
     || summary?.manual_open_enabled === false;
   const openDisabledReason = !management.hasAdminSession
     ? "管理员会话未验证，无法发起手动开仓"
     : summary?.halted === true
       ? "实盘引擎已熔断停机"
-      : summary?.opening_paused === true
+      : globalPaused
         ? "全局开仓已暂停（STOP 生效），请先恢复或改用仅暂停自动策略"
         : summary?.manual_open_enabled === false
           ? "服务端手动开仓总闸未开启"

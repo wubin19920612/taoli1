@@ -123,12 +123,17 @@ export function useManualOpen({
   // preflight_token 仅驻留内存 Ref，绝不落 sessionStorage / localStorage
   const preflightTokenRef = useRef<string | null>(null);
   const deadlineMonoRef = useRef<number | null>(null);
+  const timeoutUnlockMonoRef = useRef<number | null>(null);
   const serverOffsetRef = useRef<number>(0);
   const lastBootIdRef = useRef<string | null>(null);
   const expiresAtMsRef = useRef<number | null>(null);
   const writingRef = useRef(false);
   const mountedRef = useRef(true);
   const generationRef = useRef(0);
+  const catalogGenRef = useRef(0);
+  const catalogAbortRef = useRef<AbortController | null>(null);
+  const phaseRef = useRef<ManualOpenPhase>(phase);
+  phaseRef.current = phase;
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const terminalNotifiedRef = useRef<string | null>(null);
@@ -166,7 +171,7 @@ export function useManualOpen({
           if (payload.type === "active" && typeof payload.id === "string") {
             setOtherTabActiveId(payload.id);
           } else if (payload.type === "cleared") {
-            setOtherTabActiveId(null);
+            setOtherTabActiveId(prev => (payload.id === null || prev === payload.id ? null : prev));
           }
         };
         channelRef.current = ch;
@@ -177,31 +182,60 @@ export function useManualOpen({
     return () => {
       mountedRef.current = false;
       clearPoll();
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
       channelRef.current?.close();
       channelRef.current = null;
     };
   }, [clearPoll]);
 
   const loadCandidates = useCallback(async (q = searchQuery) => {
+    catalogGenRef.current += 1;
+    const cGen = catalogGenRef.current;
+    catalogAbortRef.current?.abort();
+    const ac = new AbortController();
+    catalogAbortRef.current = ac;
     setCandidatesLoading(true);
     setCandidatesError(null);
-    const ac = new AbortController();
     try {
       const data = await getManualOpenCandidates({ q, limit: 100 }, ac.signal);
-      if (!mountedRef.current) return;
-      setCandidates(data);
+      if (!mountedRef.current || catalogGenRef.current !== cGen) return;
+      setCandidates(prevCat => {
+        // 若目录版本变更且当前在未提交复核/预检态，立即作废旧预检防止新旧标的/版本错位
+        if (prevCat && prevCat.catalog_revision !== data.catalog_revision
+            && (phaseRef.current === "review" || phaseRef.current === "preflighting")) {
+          generationRef.current += 1;
+          clearPoll();
+          preflightTokenRef.current = null;
+          deadlineMonoRef.current = null;
+          setRemainingMs(0);
+          setPhase("expired");
+          setError("合约目录已更新，旧预检报价已作废，请重新预检");
+        }
+        return data;
+      });
       setDraft(prev => {
         if (prev.pair_ref && data.items.some(it => it.pair_ref === prev.pair_ref)) return prev;
+        if (phaseRef.current === "review" || phaseRef.current === "preflighting") {
+          generationRef.current += 1;
+          clearPoll();
+          preflightTokenRef.current = null;
+          deadlineMonoRef.current = null;
+          setRemainingMs(0);
+          setPhase("expired");
+          setError("原所选标的已不在候选目录中，请重新选择并预检");
+        }
         const firstEnabled = data.items.find(it => !it.disabled_reason) ?? data.items[0];
         return firstEnabled ? { ...prev, pair_ref: firstEnabled.pair_ref } : prev;
       });
     } catch (err) {
-      if (!mountedRef.current) return;
-      setCandidatesError(err instanceof Error ? err.message : "加载候选标的失败");
+      if (!mountedRef.current || catalogGenRef.current !== cGen) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setCandidatesError(err instanceof Error ? err.message : "加载候选目录失败");
     } finally {
-      if (mountedRef.current) setCandidatesLoading(false);
+      if (mountedRef.current && catalogGenRef.current === cGen) setCandidatesLoading(false);
     }
-  }, [searchQuery]);
+  }, [clearPoll, searchQuery]);
 
   const anchorDeadline = useCallback((st: ManualOpenStatusResponse) => {
     serverOffsetRef.current = st.server_time_ms - Date.now();
@@ -210,9 +244,11 @@ export function useManualOpen({
     if (st.expires_at_ms != null && Number.isFinite(st.expires_at_ms)) {
       const rem = Math.max(0, st.expires_at_ms - st.server_time_ms);
       deadlineMonoRef.current = performance.now() + rem;
+      timeoutUnlockMonoRef.current = performance.now() + rem + 2000;
       setRemainingMs(rem);
     } else {
       deadlineMonoRef.current = null;
+      timeoutUnlockMonoRef.current = null;
       setRemainingMs(0);
     }
   }, []);
@@ -261,8 +297,15 @@ export function useManualOpen({
                 setError("原预检尚未受理且仍在有效期内，可使用原请求号原样重提（服务端幂等保护）");
                 return;
               }
+              if (unexpired) {
+                // 页面刷新后丢失内存令牌但原单仍在有效期内：严禁提前解锁新预检，继续只读查态直至过期或被受理
+                setCanResubmitSameKey(false);
+                setError("原预检仍在有效期内（本地令牌已因刷新清除），持续只读核实中，过期后才可重新预检...");
+                pollTimerRef.current = window.setTimeout(() => void run(), isPageHidden() ? 3000 : 1000);
+                return;
+              }
               setTimeoutConfirmedMissing(true);
-              setError("原预检已过期或本地令牌已失效，确认未受理，请重新预检");
+              setError("原预检已超过有效期且未被受理，可安全重新预检");
               writeStoredInflight(null);
               broadcast("cleared", targetId);
               return;
@@ -280,11 +323,9 @@ export function useManualOpen({
           pollTimerRef.current = window.setTimeout(() => void run(), delay);
           return;
         }
-        // 404 处理：仅在确认 server_time > expires_at + 2000ms 后才允许新预检（防 504 误双开）
+        // 404 处理：基于单调时钟锚定的 expires_at + 2000ms（免疫本机墙钟跳变），且 tracking 态不因首次 404 立刻清在途
         if (mode === "verifying_timeout") {
-          const estServerNow = Date.now() + serverOffsetRef.current;
-          const exp = expiresAtMsRef.current;
-          if (exp !== null && estServerNow > exp + 2000) {
+          if (timeoutUnlockMonoRef.current !== null && performance.now() >= timeoutUnlockMonoRef.current) {
             setTimeoutConfirmedMissing(true);
             setCanResubmitSameKey(false);
             setError("已超过原预检有效期 + 2s 且服务端无该单号记录，确认未受理，可安全重新预检");
@@ -295,10 +336,8 @@ export function useManualOpen({
           pollTimerRef.current = window.setTimeout(() => void run(), isPageHidden() ? 3000 : 1200);
           return;
         }
-        // 常规 tracking 遇 404（例如重启前未落盘）
-        setError("服务端未找到该请求记录，请刷新持仓核实");
-        writeStoredInflight(null);
-        broadcast("cleared", targetId);
+        setError("暂未查到该单号记录，保留原单号继续核实并请对照右侧持仓");
+        pollTimerRef.current = window.setTimeout(() => void run(), isPageHidden() ? 4000 : 2000);
       } catch (err) {
         if (!mountedRef.current || generationRef.current !== gen) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
@@ -320,6 +359,12 @@ export function useManualOpen({
       serverOffsetRef.current = stored.estimated_server_offset_ms;
       expiresAtMsRef.current = stored.expires_at_ms;
       lastBootIdRef.current = stored.boot_id;
+      if (stored.expires_at_ms != null) {
+        const rem = Math.max(0, stored.expires_at_ms - (Date.now() + stored.estimated_server_offset_ms));
+        timeoutUnlockMonoRef.current = performance.now() + rem + 2000;
+      } else {
+        timeoutUnlockMonoRef.current = performance.now() + 17000;
+      }
       setRequestId(stored.client_request_id);
       if (stored.pair_ref) {
         setDraft(prev => ({ ...prev, pair_ref: stored.pair_ref }));
@@ -330,9 +375,26 @@ export function useManualOpen({
     }
   }, [open]);
 
-  // 复核态单调钟倒计时 + 切后台立即作废未提交报价
+  // 预检期与复核态监听可见性：切后台立即作废未提交预检/报价；复核态单调钟倒计时
   useEffect(() => {
-    if (phase !== "review") return;
+    if (phase !== "review" && phase !== "preflighting") return;
+    const onVis = () => {
+      if (isPageHidden()) {
+        generationRef.current += 1;
+        clearPoll();
+        preflightTokenRef.current = null;
+        deadlineMonoRef.current = null;
+        setRemainingMs(0);
+        setPhase("expired");
+        setError("页面曾切换至后台，为防止陈旧报价误下单已自动作废未提交预检，请重新预检");
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    if (phase !== "review") {
+      return () => {
+        document.removeEventListener("visibilitychange", onVis);
+      };
+    }
     const tick = () => {
       if (deadlineMonoRef.current == null) return;
       const rem = Math.max(0, Math.round(deadlineMonoRef.current - performance.now()));
@@ -345,21 +407,11 @@ export function useManualOpen({
     };
     tick();
     const timer = window.setInterval(tick, 200);
-    const onVis = () => {
-      if (isPageHidden()) {
-        preflightTokenRef.current = null;
-        deadlineMonoRef.current = null;
-        setRemainingMs(0);
-        setPhase("expired");
-        setError("页面曾切换至后台，为防止陈旧报价误下单已自动作废未提交预检，请重新预检");
-      }
-    };
-    document.addEventListener("visibilitychange", onVis);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [phase]);
+  }, [clearPoll, phase]);
 
   // 任意参数变更立即销毁旧预检与旧幂等键
   const updateDraft = useCallback((patch: Partial<ManualOpenDraft>) => {
@@ -477,6 +529,12 @@ export function useManualOpen({
         setStatus(latest);
         anchorDeadline(latest);
         if (latest.state === "READY") {
+          if (isPageHidden()) {
+            preflightTokenRef.current = null;
+            setPhase("expired");
+            setError("页面处于后台，已自动作废未提交预检，请返回前台重新预检");
+            return;
+          }
           setPhase("review");
           return;
         }
@@ -509,6 +567,16 @@ export function useManualOpen({
     if (writingRef.current) return;
     if (disabledRef.current) {
       setError("写操作已禁用，无法提交");
+      return;
+    }
+    if (isPageHidden()) {
+      preflightTokenRef.current = null;
+      setPhase("expired");
+      setError("页面处于后台，禁止提交未核实报价，请重新预检");
+      return;
+    }
+    if (otherTabActiveId && otherTabActiveId !== requestId) {
+      setError(`另一标签页存在在途开仓单号（${otherTabActiveId.slice(0, 8)}），禁止跨标签并发提交`);
       return;
     }
     const token = preflightTokenRef.current;
