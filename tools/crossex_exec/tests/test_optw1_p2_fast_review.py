@@ -1058,13 +1058,11 @@ def test_exposure_guards_bypass_warm_result(risk, monkeypatch, hook):
     assert len(projections) == (1 if hook == 'transaction' else 2)
 
 
-@pytest.mark.parametrize('first, second, enabled, reuse', [
-    (3, 3, '1', True), ('3', '3', '1', True), ('3', 3, '1', False), (3, '3', '1', False),
-    (True, True, '1', False), (1, True, '1', False), (3, 3, '0', False), ('3', '3', '0', True),
+@pytest.mark.parametrize('first, second, reuse', [
+    (3, 3, True), ('3', '3', True), ('3', 3, False), (3, '3', False),
+    (True, True, False), (1, True, False),
 ])
-def test_hyperliquid_wire_n_reuse(monkeypatch, first, second, enabled, reuse):
-    monkeypatch.setenv('CROSSEX_OPTW_WS_SNAPSHOT_REUSE', '1')
-    monkeypatch.setenv('CROSSEX_OPTW_P2_WS_HL_REUSE', enabled)
+def test_hyperliquid_wire_n_reuse(first, second, reuse):
     state = ws_books._State(1, instrument('hyperliquid'))
     def book(n, stamp):
         row = dict(levels=[[dict(px=p, sz='1', n=n)] for p in ('1', '2')])

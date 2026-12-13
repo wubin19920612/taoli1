@@ -32,7 +32,7 @@ if __name__ != '__mp_main__':
     from tools.crossex_exec.ws_books import WsBooks, _book
 
 
-FLAGS = ('WS_SNAPSHOT_REUSE',)
+FLAGS = ()
 REVIEW_LATENCIES = ('enqueue_to_review', 'local_receipt_to_review', 'first_enqueue_to_review')
 LATENCIES = (*REVIEW_LATENCIES, 'rx_to_enqueue')
 
@@ -101,12 +101,6 @@ def publish_books(ws, done, arrival_seconds, start_gate):
         states.append((shard.active, raw, state))
     # Adjacent legs arrive together, in bursts of eight opportunities.
     states.sort(key=lambda entry: (entry[1], entry[0].shard.exchange))
-    book_options = {}
-    if 'snapshot_reuse' in inspect.signature(_book).parameters:
-        reuse = getattr(ws, '_snapshot_reuse', False)
-        if reuse is None:  # Native feeds resolve this lazily on the first frame.
-            reuse = os.environ.get('CROSSEX_OPTW_WS_SNAPSHOT_REUSE', '0') == '1'
-        book_options['snapshot_reuse'] = reuse
     seq = 0
     start_gate.wait()
     while not done.is_set():
@@ -119,7 +113,7 @@ def publish_books(ws, done, arrival_seconds, start_gate):
             else:
                 row = dict(bids=[['100.02', qty]], asks=[['100.03', qty]])
             at = time.time()
-            view = _book(ex, state, row, {}, at, feed.epoch, int(at * 1000), **book_options)
+            view = _book(ex, state, row, {}, at, feed.epoch, int(at * 1000))
             if view is not None:
                 ws._publish(feed, raw, state, view)
             if index % 16 == 15 and done.wait(arrival_seconds):

@@ -49,7 +49,7 @@ from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_
 from .baseline_cache import arithmetic_context
 from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
                        BASELINE_HINT_SQL, VerifiedBaselineHint, _ORIG_BASELINE_REQUIRE, _ORIG_BASELINE_REQUIRE_V2,
-                       _baseline_revision_clean, _round_ready, instrument_cooldown_active,
+                       _ORIGINAL_WINDOW_TRUNCATED, _baseline_revision_clean, _round_ready, instrument_cooldown_active,
                        normalize_stored_instrument_cooldowns, pair_key, pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
                         SKIP_REASONS, REVIEW_SKIP_REASONS, exec_trigger_reason)
@@ -411,9 +411,7 @@ def _reject_matches(rec, warmer, ws, epochs, versions, config, stop, token, ctx,
 
 
 _ORIG_KEY_TOKEN = Store.indep_reject_key_token
-_ORIG_BASELINE_WINDOW_TRUNCATED = Baseline._is_window_truncated
 _ORIG_TIME = time.time
-_ORIG_CACHED_META = _ORIG_STORE_CACHED_META
 _NATIVE_BASELINE = Baseline
 _BASELINE_WRITERS = {name: getattr(Baseline, name) for name in (
     'record', 'record_v2', '_record', '_clear_quotes', '_record_round', '_record_states',
@@ -4891,7 +4889,7 @@ class Engine:
         if (type(store) is Store and store._review_cache_tid == threading.get_ident()
                 and method_unhooked(store, 'meta', _ORIG_STORE_META)
                 and method_unhooked(store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
-                and method_unhooked(store, 'cached_meta', _ORIG_CACHED_META)):
+                and method_unhooked(store, 'cached_meta', _ORIG_STORE_CACHED_META)):
             # Read all five opening gates at the same SQLite snapshot, including
             # commits from other connections since the previous screening read.
             with store.lock:
@@ -5845,7 +5843,7 @@ class Engine:
                 and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META)
                 and (_ORIG_STORE_READ_META_REVISION is None
                      or method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION))
-                and method_unhooked(self.baseline, '_is_window_truncated', _ORIG_BASELINE_WINDOW_TRUNCATED))
+                and method_unhooked(self.baseline, '_is_window_truncated', _ORIGINAL_WINDOW_TRUNCATED))
         with getattr(self.store, 'lock', nullcontext()):
             in_txn = bool(getattr(getattr(self.store, 'db', None), 'in_transaction', False))
             if fast and not in_txn:

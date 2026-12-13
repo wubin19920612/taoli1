@@ -73,35 +73,34 @@ class SlotTests(unittest.TestCase):
 
 
 class SnapshotTests(unittest.TestCase):
-    def test_feed_reads_snapshot_switch_once(self):
-        flag = "CROSSEX_OPTW_WS_SNAPSHOT_REUSE"
+    def test_feed_reuses_snapshot_by_default_without_env_switch(self):
         inst = instrument("binance")
         stamp = int(time.time() * 1000)
-        with patch.dict(os.environ, {flag: "1"}), patch.object(os.environ, "get", wraps=os.environ.get) as reads:
+        with patch.object(os.environ, "get", wraps=os.environ.get) as reads:
             engine = ws.WsBooks([inst])
             feed = active_feed(engine, inst)
             deliver(feed, snapshot(inst, stamp, u=10))
-            os.environ[flag] = "0"
             with patch.object(ws, "_apply", wraps=ws._apply) as parse:
                 deliver(feed, snapshot(inst, stamp+1, u=11))
                 parse.assert_not_called()
-            self.assertEqual(sum(call.args[0] == flag for call in reads.call_args_list), 1)
+            self.assertEqual(sum(call.args[0] == "CROSSEX_OPTW_WS_SNAPSHOT_REUSE" for call in reads.call_args_list), 0)
 
-    def test_snapshot_reuse_defaults_off(self):
-        with patch.dict(os.environ):
-            os.environ.pop("CROSSEX_OPTW_WS_SNAPSHOT_REUSE", None)
-            for ex in ("binance", "bitget"):
-                with self.subTest(exchange=ex), patch.object(ws, "_snapshot_items") as cache_items, \
-                        patch.object(ws, "_apply", wraps=ws._apply) as parse:
-                    state = ws._State(0, instrument(ex))
-                    bid, ask = ("b", "a") if ex == "binance" else ("bids", "asks")
-                    for update, qty in enumerate(("1", "1", "2"), 1):
-                        row = {bid: [["99", qty]], ask: [["101", qty]], "u": update}
-                        state.view = ws._book(ex, state, row, {}, update, 1, update)
-                        self.assertEqual(state.view.asks[0][1], Decimal(qty))
-                        self.assertIsNone(state.slot.snapshot)
-                    cache_items.assert_not_called()
-                    self.assertEqual(parse.call_count, 6)
+    def test_snapshot_reuse_always_active_across_exchanges(self):
+        for ex in ("binance", "bitget"):
+            with self.subTest(exchange=ex), patch.object(ws, "_apply", wraps=ws._apply) as parse:
+                state = ws._State(0, instrument(ex))
+                bid, ask = ("b", "a") if ex == "binance" else ("bids", "asks")
+                views = []
+                for update, qty in enumerate(("1", "1", "2"), 1):
+                    row = {bid: [["99", qty]], ask: [["101", qty]], "u": update}
+                    state.view = ws._book(ex, state, row, {}, update, 1, update)
+                    self.assertEqual(state.view.asks[0][1], Decimal(qty))
+                    self.assertIsNotNone(state.slot.snapshot)
+                    views.append(state.view)
+                self.assertIs(views[1].bids, views[0].bids)
+                self.assertIs(views[1].asks, views[0].asks)
+                self.assertIsNot(views[2].asks, views[1].asks)
+                self.assertEqual(parse.call_count, 4)
 
     def test_active_and_warming_feeds_share_one_previous_frame_per_slot(self):
         inst = instrument("binance")
@@ -110,51 +109,48 @@ class SnapshotTests(unittest.TestCase):
         warming = feed_for(engine, inst, warming=True)
         deliver(warming, ack(warming, warming.wire.commands()[0]))
         stamp = int(time.time() * 1000)
-        with patch.dict(os.environ, CROSSEX_OPTW_WS_SNAPSHOT_REUSE="1"), \
-                patch.object(ws, "_apply", wraps=ws._apply) as parse:
+        with patch.object(ws, "_apply", wraps=ws._apply) as parse:
             for u, (feed, parses) in enumerate(((active, 2), (warming, 2), (active, 2), (active, 0)), 10):
                 parse.reset_mock()
                 deliver(feed, snapshot(inst, stamp, u=u))
                 self.assertEqual(parse.call_count, parses)
 
     def test_reuse_one_side_and_notify_on_depth_change(self):
-        for flag in ("0", "1"):
-            with self.subTest(flag=flag), patch.dict(os.environ, CROSSEX_OPTW_WS_SNAPSHOT_REUSE=flag):
-                buy, sell = instrument("binance", tick="1"), instrument("bybit", tick="1")
-                pair = buy.market.key, sell.market.key
-                bus = CandidateBus(enter_bps=10, exit_bps=1,
-                                   compatible=lambda a, b: (a.market.key, b.market.key) == pair)
-                engine = ws.WsBooks([buy, sell], bus=bus)
-                b, s = active_feed(engine, buy), active_feed(engine, sell)
-                state = b.states[buy.market.raw_symbol]
-                stamp = int(time.time() * 1000) - 50
+        buy, sell = instrument("binance", tick="1"), instrument("bybit", tick="1")
+        pair = buy.market.key, sell.market.key
+        bus = CandidateBus(enter_bps=10, exit_bps=1,
+                           compatible=lambda a, b: (a.market.key, b.market.key) == pair)
+        engine = ws.WsBooks([buy, sell], bus=bus)
+        b, s = active_feed(engine, buy), active_feed(engine, sell)
+        state = b.states[buy.market.raw_symbol]
+        stamp = int(time.time() * 1000) - 50
 
-                def update(step, price="99.6", qty="1", second="3"):
-                    deliver(b, snapshot(buy, stamp + step, [[price, qty], ["90", second]],
-                                        [["101.9", "1"]], u=10 + step), (stamp + step) / 1000)
-                    return state.view
+        def update(step, price="99.6", qty="1", second="3"):
+            deliver(b, snapshot(buy, stamp + step, [[price, qty], ["90", second]],
+                                [["101.9", "1"]], u=10 + step), (stamp + step) / 1000)
+            return state.view
 
-                old = update(0)
-                deliver(s, snapshot(sell, stamp + 1, [["100", "1"]], [["102.1", "1"]]), (stamp + 1) / 1000)
-                rev = state.revision
-                with patch.object(bus, "check_top", wraps=bus.check_top) as check, \
-                        patch.object(ws, "_apply", wraps=ws._apply) as parse:
-                    same = update(2)
-                    self.assertEqual(parse.call_count, 0 if flag == "1" else 2)
-                    self.assertEqual(same.bids is old.bids, flag == "1")
-                    wake = bus.hub.wake_seq
-                    changed = update(3, second="7")
-                    self.assertGreater(bus.hub.wake_seq, wake)
-                    self.assertEqual(bus.pop().received_at, (stamp + 3) / 1000)
-                    for step, fields in [(4, dict(second="7", qty="1.0001")),
-                                         (5, dict(second="7", qty="1.0001", price="99.6001"))]:
-                        newer = update(step, **fields)
-                        self.assertIsNot(newer.bids, changed.bids)
-                        self.assertEqual(newer.asks is changed.asks, flag == "1")
-                        changed = newer
-                    self.assertEqual(parse.call_count, 3 if flag == "1" else 8)
-                    self.assertEqual(check.call_count, 4)
-                    self.assertEqual(state.revision, rev + 4)
+        old = update(0)
+        deliver(s, snapshot(sell, stamp + 1, [["100", "1"]], [["102.1", "1"]]), (stamp + 1) / 1000)
+        rev = state.revision
+        with patch.object(bus, "check_top", wraps=bus.check_top) as check, \
+                patch.object(ws, "_apply", wraps=ws._apply) as parse:
+            same = update(2)
+            self.assertEqual(parse.call_count, 0)
+            self.assertIs(same.bids, old.bids)
+            wake = bus.hub.wake_seq
+            changed = update(3, second="7")
+            self.assertGreater(bus.hub.wake_seq, wake)
+            self.assertEqual(bus.pop().received_at, (stamp + 3) / 1000)
+            for step, fields in [(4, dict(second="7", qty="1.0001")),
+                                 (5, dict(second="7", qty="1.0001", price="99.6001"))]:
+                newer = update(step, **fields)
+                self.assertIsNot(newer.bids, changed.bids)
+                self.assertIs(newer.asks, changed.asks)
+                changed = newer
+            self.assertEqual(parse.call_count, 3)
+            self.assertEqual(check.call_count, 4)
+            self.assertEqual(state.revision, rev + 4)
 
     def test_cache_key_epochs_spec_multiplier_context_and_raw_scale(self):
         state = ws._State(0, instrument("okx"))
@@ -166,7 +162,7 @@ class SnapshotTests(unittest.TestCase):
             stamp += 1
             return ws._book("okx", state, row, {}, 1, feed_epoch, stamp)
 
-        with patch.dict(os.environ, CROSSEX_OPTW_WS_SNAPSHOT_REUSE="1"), localcontext() as ctx:
+        with localcontext() as ctx:
             old = book()
             self.assertIs(book().bids, old.bids)
             state.epoch += 1
@@ -205,24 +201,22 @@ class SnapshotTests(unittest.TestCase):
             state.view = ws._book("bybit", state, row, {"type": kind}, 1, 1, u)
             return state.view
 
-        with patch.dict(os.environ, CROSSEX_OPTW_WS_SNAPSHOT_REUSE="1"):
-            old = book(10)
-            self.assertIs(book(11).bids, old.bids)
-            delta = book(12, "delta", [["99", "0"]], [])
-            self.assertEqual(delta.bids[-1][0], Decimal("94"))
-            new = book(13)
-            self.assertIsNot(new.asks, old.asks)
-            self.assertEqual(new.bids, old.bids)
-            with self.assertRaisesRegex(ValueError, "empty_or_crossed_book"):
-                book(14, a=[["99", "1"]])
-            with self.assertRaisesRegex(ValueError, "bybit_regression"):
-                book(12)
+        old = book(10)
+        self.assertIs(book(11).bids, old.bids)
+        delta = book(12, "delta", [["99", "0"]], [])
+        self.assertEqual(delta.bids[-1][0], Decimal("94"))
+        new = book(13)
+        self.assertIsNot(new.asks, old.asks)
+        self.assertEqual(new.bids, old.bids)
+        with self.assertRaisesRegex(ValueError, "empty_or_crossed_book"):
+            book(14, a=[["99", "1"]])
+        with self.assertRaisesRegex(ValueError, "bybit_regression"):
+            book(12)
 
     def test_non_string_and_unusual_shapes_take_full_parser(self):
         state = ws._State(0, instrument("binance"))
         rows = dict(b=[["99", "1"]], a=[["101", "1"]])
-        with patch.dict(os.environ, CROSSEX_OPTW_WS_SNAPSHOT_REUSE="1"), \
-                patch.object(ws, "_apply", wraps=ws._apply) as parse:
+        with patch.object(ws, "_apply", wraps=ws._apply) as parse:
             for u, ask in enumerate([["101", "1"], ["101", 1], ["101", "1", "extra"], ["101", "1"]]):
                 rows["a"] = [ask]
                 ws._book("binance", state, dict(rows, u=u), {}, 1, 1, 1000)
@@ -233,19 +227,18 @@ class SnapshotTests(unittest.TestCase):
     def test_okx_duplicate_stale_and_extra_wire_fields(self):
         state = ws._State(0, instrument("okx"))
         row = dict(bids=[["99", "10", "0", "2"]], asks=[["101", "10", "0", "1"]])
-        with patch.dict(os.environ, CROSSEX_OPTW_WS_SNAPSHOT_REUSE="1"):
-            state.view = ws._book("okx", state, row, {}, 1, 1, 1000)
-            with patch.object(ws, "_apply", wraps=ws._apply) as parse:
-                self.assertIsNone(ws._book("okx", state, row, {}, 1, 1, 1000))
-                row["bids"][0][3] = "3"
-                view = ws._book("okx", state, row, {}, 2, 1, 1001)
-                self.assertIsNot(view.bids, state.view.bids)
-                self.assertIs(view.asks, state.view.asks)
-                self.assertEqual(parse.call_count, 1)
-                self.assertIsNone(ws._book("okx", state, row, {}, 3, 1, 999))
-                with self.assertRaisesRegex(ValueError, "missing_exchange_time"):
-                    ws._book("okx", state, row, {}, 3, 1, 0)
-                self.assertEqual(parse.call_count, 1)
+        state.view = ws._book("okx", state, row, {}, 1, 1, 1000)
+        with patch.object(ws, "_apply", wraps=ws._apply) as parse:
+            self.assertIsNone(ws._book("okx", state, row, {}, 1, 1, 1000))
+            row["bids"][0][3] = "3"
+            view = ws._book("okx", state, row, {}, 2, 1, 1001)
+            self.assertIsNot(view.bids, state.view.bids)
+            self.assertIs(view.asks, state.view.asks)
+            self.assertEqual(parse.call_count, 1)
+            self.assertIsNone(ws._book("okx", state, row, {}, 3, 1, 999))
+            with self.assertRaisesRegex(ValueError, "missing_exchange_time"):
+                ws._book("okx", state, row, {}, 3, 1, 0)
+            self.assertEqual(parse.call_count, 1)
 
 
 def quote_inputs(venues=("binance", "bitget")):

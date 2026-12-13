@@ -329,12 +329,10 @@ def _exchange_stamp(ex, row, envelope):
     return _integer(row[{"gate": "t", "binance": "T", "aster": "T"}.get(ex, "ts")])
 
 
-def _snapshot_items(rows, limit, ex, dict_keys, *, hl_int_n=None):
+def _snapshot_items(rows, limit, ex, dict_keys):
     """Freeze only supported wire shapes, including every raw field and its scale."""
     if type(rows) is not list or len(rows) > limit:
         return None
-    if hl_int_n is None and os.environ.get("CROSSEX_OPTW_P4A_FAST_PATH", "1") != "0":
-        hl_int_n = os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0"
     items = []
     for row in rows:
         if type(row) is list and len(row) == 2 and ex not in DEX_WS_URLS:
@@ -346,9 +344,7 @@ def _snapshot_items(rows, limit, ex, dict_keys, *, hl_int_n=None):
             items.append(tuple(row))
         elif (ex == "hyperliquid" and type(row) is dict and row.keys() == {"px", "sz", "n"}
               and type(row["px"]) is str and type(row["sz"]) is str
-              and (type(row["n"]) is str or (type(row["n"]) is int
-                   and (hl_int_n if hl_int_n is not None else
-                        os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0")))):
+              and (type(row["n"]) is str or type(row["n"]) is int)):
             items.append((dict_keys, row["px"], row["sz"], (type(row["n"]), row["n"])))
         elif (type(row) is dict and ex in ("gate", "hyperliquid", "lighter") and len(row) == 2
               and dict_keys[0] in row and dict_keys[1] in row):
@@ -361,7 +357,7 @@ def _snapshot_items(rows, limit, ex, dict_keys, *, hl_int_n=None):
     return tuple(items)
 
 
-def _book(ex, state, row, envelope, received_at, shard_epoch, stamp, snapshot_reuse=None):
+def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
     """先校验序列并应用整个消息，确认双边完整后才发布不可变投影。"""
     is_depth = ex in ("gate", "bybit", "lighter")
     slot = state.slot
@@ -452,16 +448,13 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp, snapshot_re
     dict_keys = ("px", "sz") if ex == "hyperliquid" else (("price", "size") if ex == "lighter" else ("p", "s"))
     max_rows = 2000 if ex == "lighter" else 100
     key = raw_bids = raw_asks = None
-    if snapshot_reuse is None:
-        snapshot_reuse = os.environ.get("CROSSEX_OPTW_WS_SNAPSHOT_REUSE", "0") == "1"
-    if (not delta and snapshot_reuse
+    if (not delta
             and type(envelope) is dict and envelope.get("type") != "delta"
             and envelope.get("action", "snapshot") == "snapshot"):
         if os.environ.get("CROSSEX_OPTW_P4A_FAST_PATH", "1") != "0":
-            hl_int_n = ex == "hyperliquid" and os.environ.get("CROSSEX_OPTW_P2_WS_HL_REUSE", "1") != "0"
-            raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys, hl_int_n=hl_int_n)
+            raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys)
             if raw_bids is not None:
-                raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys, hl_int_n=hl_int_n)
+                raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys)
         else:
             raw_bids = _snapshot_items(bid_levels, level_slice or max_rows, ex, dict_keys)
             raw_asks = _snapshot_items(ask_levels, level_slice or max_rows, ex, dict_keys)
@@ -993,10 +986,7 @@ class _Feed:
             raise ws_wire.ProtocolError("topic_symbol_mismatch")
         try:
             stamp = _exchange_stamp(self.ex, row, msg)
-            if self.engine._snapshot_reuse is None:
-                self.engine._snapshot_reuse = os.environ.get("CROSSEX_OPTW_WS_SNAPSHOT_REUSE", "0") == "1"
-            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp,
-                         snapshot_reuse=self.engine._snapshot_reuse)
+            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp)
         except DATA_ERRORS:
             if not state.ack:
                 state.discard_staged()
@@ -1112,7 +1102,6 @@ class WsBooks:
         if capacity is not None and (type(capacity) is not int or capacity < 0):
             raise ValueError("invalid_capacity")
         self._budgets = budgets
-        self._snapshot_reuse = None
         self.bus = bus or CandidateBus()
         self._urls = dict(ALL_URLS, **(urls or {}))
         self._context = ssl_context

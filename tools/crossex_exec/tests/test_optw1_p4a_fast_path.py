@@ -238,22 +238,20 @@ def test_uncacheable_bid_parses_both_sides(monkeypatch, flag, scans):
     with patch.object(ws_books, '_snapshot_items', wraps=ws_books._snapshot_items) as freeze, \
          patch.object(ws_books, '_apply', wraps=ws_books._apply) as apply:
         view = ws_books._book('binance', state, dict(b=[['99', 2]], a=[['101', '3']], u=1),
-                              {}, 1, 1, 1000, snapshot_reuse=True)
+                              {}, 1, 1, 1000)
     assert freeze.call_count == scans and apply.call_count == 2
     assert view.bids[0] == (99, 2) and view.asks[0] == (101, 3)
 
 
-@pytest.mark.parametrize('flag,reads', [('0', 4), ('1', 1)])
-def test_hl_switch_between_frames(monkeypatch, flag, reads):
-    monkeypatch.setenv(FLAG, flag)
+def test_hl_int_n_reused_without_env_lookup():
     rows = [dict(px='99', sz='2', n=1)] * 4
-    key = 'CROSSEX_OPTW_P2_WS_HL_REUSE'
-    for enabled in ('1', '0', '1'):
-        monkeypatch.setenv(key, enabled)
-        with patch.object(os.environ, 'get', wraps=os.environ.get) as env:
-            result = ws_books._snapshot_items(rows, 100, 'hyperliquid', ('px', 'sz'))
-        assert (result is not None) == (enabled == '1')
-        assert sum(c.args[0] == key for c in env.call_args_list) == (reads if enabled == '1' else 1)
+    bool_rows = [dict(px='99', sz='2', n=True)]
+    with patch.object(os.environ, 'get', wraps=os.environ.get) as env:
+        result = ws_books._snapshot_items(rows, 100, 'hyperliquid', ('px', 'sz'))
+        rejected = ws_books._snapshot_items(bool_rows, 100, 'hyperliquid', ('px', 'sz'))
+    assert result is not None and len(result) == 4
+    assert rejected is None
+    assert env.call_count == 0
 
 
 
