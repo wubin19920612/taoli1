@@ -1,5 +1,7 @@
 """Optional authenticated loopback/bridge HTTP reader, isolated from execution."""
+from concurrent.futures import ThreadPoolExecutor
 import errno
+import re
 import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -11,6 +13,7 @@ from .api_data import JournalView, query_options
 from ._parse import strict_object
 from .security import REDACTOR, Redactor
 from .management import Management, READS, WriteConflict, write_route
+from .manual_open import ManualOpenError, ManualOpenService
 
 
 PORT = 8795
@@ -45,11 +48,40 @@ def _log(logger, kind, **fields):
             pass  # Optional diagnostics must never propagate into execution.
 
 
-class _Server(HTTPServer):
-    # One bounded handler per listener; no unbounded client thread creation.
+class _BoundedServer(HTTPServer):
     allow_reuse_address = False
     request_queue_size = 8
     timeout = .2
+
+    def __init__(self, *args, **kwargs):
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='exec-http')
+        self.capacity = threading.BoundedSemaphore(4)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # Apply backpressure before enqueueing sockets in the executor.
+        while not self.service.stopped.is_set():
+            if self.capacity.acquire(timeout=.05):
+                try:
+                    self.pool.submit(self._handle, request, client_address)
+                except RuntimeError:
+                    self.capacity.release()
+                    self.shutdown_request(request)
+                return
+        self.shutdown_request(request)
+
+    def _handle(self, request, address):
+        try:
+            self.finish_request(request, address)
+        except Exception:
+            self.handle_error(request, address)
+        finally:
+            self.capacity.release()
+            self.shutdown_request(request)
+
+    def server_close(self):
+        super().server_close()
+        self.pool.shutdown(wait=False)
 
     def server_bind(self):
         # HTTPServer.server_bind calls getfqdn (reverse DNS). Bind numeric IPs
@@ -64,6 +96,10 @@ class _Server(HTTPServer):
 
     def handle_error(self, request, client_address):
         self.service.log('api_request_failed')  # Never print exception/headers/path.
+
+
+_Server = _BoundedServer
+MANUAL = '/api/v1/manual-open/'
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -121,12 +157,20 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(401, {'error': 'unauthorized'})
         if len(self.path) > 2048 or self.headers.get('Transfer-Encoding'):
             return self.reply(400, {'error': 'invalid_request'})
+        parsing_body = False
         try:
             url = urlsplit(self.path)
             if url.scheme or url.netloc or url.fragment:
                 raise ValueError('invalid_request')
             endpoint = ENDPOINTS.get(url.path)
             route = write_route(self.command, url.path)
+            manual = url.path.startswith(MANUAL)
+            if manual:
+                suffix = url.path[len(MANUAL):]
+                if self.command == 'POST' and suffix in ('preflight', 'requests'):
+                    route = ('manual-open', suffix)
+                elif suffix == 'candidates' or re.fullmatch('requests/[0-9a-f]{32}', suffix):
+                    endpoint = suffix
             if self.command != 'GET' and route is None:
                 return self.reply(405, {'error': 'method_not_allowed'})
             if route is not None and not admin:
@@ -139,7 +183,9 @@ class _Handler(BaseHTTPRequestHandler):
             if any(len(v) != 1 for v in values.values()):
                 raise ValueError('invalid_request')
             query = {k: v[0] for k, v in values.items()}
-            query_options(endpoint, query)
+            if endpoint != 'candidates':
+                query_options(endpoint, query)
+            parsing_body = True
             lengths = self.headers.get_all('Content-Length', [])
             if len(lengths) > 1:
                 raise ValueError('invalid_body')
@@ -159,15 +205,40 @@ class _Handler(BaseHTTPRequestHandler):
                     raise ValueError('invalid_body')
             elif length:
                 raise ValueError('invalid_body')
-        except (ValueError, TypeError, OverflowError, OSError):
+        except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+            if self.path.startswith(MANUAL) and parsing_body:
+                return self.reply(400, {'error': 'invalid_body'})
             return self.reply(400, {'error': 'invalid_query'})
-        if not service.read_slot.acquire(blocking=False):
-            return self.reply(503, {'error': 'temporarily_unavailable'})
+        slot = service.admin_write_slot if route else service.manual_read_slot if manual else service.monitor_read_slot
+        if not slot.acquire(timeout=1.0 if manual or route else .025):
+            return self.reply(503, {'error': 'busy' if manual or route else 'temporarily_unavailable'})
         try:
+            status = 200
             try:
-                if route is not None:
+                if manual:
+                    handler = service.manual_open_service
+                    if route:
+                        def single(name):
+                            headers = self.headers.get_all(name, [])
+                            return headers[0] if len(headers) == 1 else None
+                        bindings = dict(idempotency_key=single('Idempotency-Key'),
+                                        actor_scope_hash=single('X-Live-Exec-Actor-Hash'),
+                                        session_binding_hash=single('X-Live-Exec-Session-Hash'))
+                        if suffix == 'preflight':
+                            status, value = 202, handler.start_preflight(body, **bindings)
+                        else:
+                            status, value = handler.accept_request(body, **bindings)
+                    elif endpoint == 'candidates':
+                        value = handler.list_candidates(query)
+                    else:
+                        value = handler.get_status(endpoint.split('/')[1])
+                        if value is None:
+                            return self.reply(404, {'error': 'request_not_found'})
+                elif route is not None:
                     try:
                         value = service.management.write(route, body)
+                        if route[0] == 'positions' and route[-1] == 'close':
+                            status = 202
                     except WriteConflict as error:
                         return self.reply(409, service.clean(error.response))
                     except KeyError as error:
@@ -197,17 +268,22 @@ class _Handler(BaseHTTPRequestHandler):
                 # and redaction failures must never leak a traceback or a partial body.
                 value = service.clean(value)
                 json.dumps(value, allow_nan=False)
+            except ManualOpenError as error:
+                result = dict(error=error.code)
+                if error.blocking_codes is not None:
+                    result['blocking_codes'] = error.blocking_codes
+                return self.reply(error.status, result)
             except BaseException:
                 service.log('api_read_failed')
                 return self.reply(503, {'error': 'temporarily_unavailable'})
-            status = 202 if (route is not None and route[0] == 'positions' and len(route) == 3 and route[2] == 'close') else 200
             return self.reply(status, value)
         finally:
-            service.read_slot.release()
+            slot.release()
 
 
 class APIService:
-    def __init__(self, config, path, logger, equity_admin=None, external_admin=None, wake_hub=None, close_admin=None):
+    def __init__(self, config, path, logger, equity_admin=None, external_admin=None, wake_hub=None, close_admin=None,
+                 manual_open_service=None):
         self.token = config['CROSSEX_EXEC_API_TOKEN'].encode('utf-8')
         self.admin_token = config.get('CROSSEX_EXEC_ADMIN_TOKEN', '').encode('utf-8')
         if self.admin_token and hmac.compare_digest(self.admin_token, self.token):
@@ -221,7 +297,12 @@ class APIService:
         self.redactor = Redactor()
         self.redactor.register(*(v for k, v in config.items()
                                  if any(s in k for s in ('KEY', 'SECRET', 'PASSPHRASE', 'TOKEN'))))
-        self.read_slot = threading.BoundedSemaphore(1)
+        self.monitor_read_slot = threading.BoundedSemaphore(1)
+        self.read_slot = self.monitor_read_slot
+        self.manual_read_slot = threading.BoundedSemaphore(1)
+        self.admin_write_slot = threading.BoundedSemaphore(1)
+        self.manual_open_service = manual_open_service or ManualOpenService(
+            path, config, stop_file=self.view.stop_file, wake_hub=wake_hub)
         self.stopped, self.ready = threading.Event(), threading.Event()
         self.servers, self.addresses, self.threads = [], [], []
         self.lock = threading.Lock()
@@ -294,14 +375,16 @@ class APIService:
             self.log('api_close_failed')
 
 
-def start_api(config, path, *, logger=None, equity_admin=None, external_admin=None, wake_hub=None, close_admin=None):
+def start_api(config, path, *, logger=None, equity_admin=None, external_admin=None, wake_hub=None, close_admin=None,
+              manual_open_service=None):
     token = config.get('CROSSEX_EXEC_API_TOKEN', '')
     if not token.strip():
         _log(logger, 'api_disabled_no_token')
         return None
     service = None
     try:
-        service = APIService(config, path, logger,equity_admin,external_admin, wake_hub, close_admin=close_admin)
+        service = APIService(config, path, logger,equity_admin,external_admin, wake_hub, close_admin=close_admin,
+                             manual_open_service=manual_open_service)
         service.start()
         return service
     except BaseException:

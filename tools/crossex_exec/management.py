@@ -99,7 +99,8 @@ def write_route(method, path):
     if method == 'PUT' and path == '/api/v1/config':
         return ('config',)
     if method == 'POST':
-        if path in ('/api/v1/opening/pause', '/api/v1/opening/resume'):
+        if path in ('/api/v1/opening/pause', '/api/v1/opening/resume',
+                    '/api/v1/opening/auto-pause', '/api/v1/opening/auto-resume'):
             return ('opening', path.rsplit('/', 1)[1])
         if path in ('/api/v1/external-positions/register','/api/v1/external-positions/unregister'):
             return ('external-positions',path.rsplit('/',1)[1])
@@ -244,18 +245,33 @@ class Management:
                         # Best effort: preserve the original filesystem error.
                         pass
                     raise
+            if route[0] == 'opening' and self.wake_hub is not None:
+                self.wake_hub.notify('opening')
             return result
 
     def _opening(self, store, action, body):
         expected = body.get('expected_paused')
-        if set(body) != {'expected_paused'} or type(expected) is not bool or action not in ('pause', 'resume'):
+        if (set(body) != {'expected_paused'} or type(expected) is not bool
+                or action not in ('pause', 'resume', 'auto-pause', 'auto-resume')):
             raise ValueError('invalid_body')
+        if action.startswith('auto-'):
+            current = store.meta('auto_opening_paused', False)
+            paused = action == 'auto-pause'
+            if current is not expected or paused == current:
+                raise WriteConflict('AUTO_OPENING_CONFLICT', dict(error='opening_conflict', auto_opening_paused=current),
+                                    dict(expected_paused=expected), action=action)
+            store.set_meta('auto_opening_paused', paused)
+            store.set_meta('pause_epoch', store.meta('pause_epoch', 0) + 1)
+            store.event('AUTO_OPENING_PAUSED' if paused else 'AUTO_OPENING_RESUMED',
+                        dict(at=time.time(), source='admin_api', auto_opening_paused=paused))
+            return dict(auto_opening_paused=paused)
         if self.stop_file is None:
             raise OSError('stop_file_unavailable')
         current, paused = self.stop_file.exists(), action == 'pause'
         if expected != current or paused == current:
             raise WriteConflict('OPENING_CONFLICT', dict(error='opening_conflict', paused=current),
                                 dict(expected_paused=expected), action=action)
+        store.set_meta('pause_epoch', store.meta('pause_epoch', 0) + 1)
         payload = dict(at=time.time(), source='admin_api')
         # Pause publishes STOP before commit, so a failed commit stays safe.
         # Resume only removes STOP in write() after this audit is committed.

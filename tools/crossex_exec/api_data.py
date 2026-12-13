@@ -14,6 +14,7 @@ from .limits import DEFAULT_VAR, MAX_LEG_USD, MAX_TOTAL_USD, MAX_EQUITY_DROP_USD
 from .admission import SKIP_REASONS
 from .public_store import public_read
 from .quote_pricing import native_cashflow_lower_usdt, require_trading_fx, trading_fx_band
+from . import settings
 from .settings import ENTRY_MODES, SCHEMA, RISK_NAMES
 
 
@@ -635,11 +636,13 @@ def position(pair, orders, now, *, current_fx=None):
     next_funding = min(funding) if len(funding) == 2 and all(v is not None for v in funding) else None
     opened = number(pair.get('opened_at'))
     return dict(id=text_field(pair.get('id')), symbol=_symbol(pair), opened_at=utc(opened),
+                origin=pair.get('origin') or 'auto', exit_profile=pair.get('exit_profile') or 'auto',
                 held_seconds=elapsed(opened, now), legs=legs, entry_spread_bps=entry,
                 current_spread_bps=spread, unrealized_usd=pnl, unrealized_bps=pnl_bps,
                 next_funding_at=utc(next_funding),
                 stop_distance_bps=entry+50-spread if entry is not None and spread is not None else None,
-                max_hold_at=utc(opened+7200) if opened is not None else None, status=status, **observations(pair))
+                max_hold_at=utc(opened+7200) if opened is not None and pair.get('exit_profile') != 'manual_v1' else None,
+                status=status, **observations(pair))
 
 
 def trade(pair, orders, simulation=None):
@@ -682,6 +685,7 @@ def trade(pair, orders, simulation=None):
     raw_exit = pair.get('exit_reason')
     exit_reason = EXIT_REASONS.get(raw_exit) if isinstance(raw_exit, str) else None
     return dict(id=text_field(pair.get('id')), symbol=_symbol(pair),
+                origin=pair.get('origin') or 'auto', exit_profile=pair.get('exit_profile') or 'auto',
                 pair='|'.join(sorted(exchanges)) if all(exchanges) else None,
                 opened_at=utc(pair.get('opened_at')), closed_at=utc(pair.get('closed_at')),
                 held_seconds=elapsed(pair.get('opened_at'), pair.get('closed_at')), legs=legs,
@@ -798,6 +802,7 @@ def statistics(rows, tiers, days):
 class JournalView:
     def __init__(self, path, config, *, clock=time.time):
         self.path, self.clock = Path(path), clock
+        self.config = config
         self.sim_path = config.get('FILL_SIM_DB')
         self.stop_file = Path(config.get('CROSSEX_STOP_FILE', DEFAULT_VAR+'/STOP'))
         self.mode = 'live' if config.get('CROSSEX_LIVE_ENABLED', '0') == '1' else 'shadow'
@@ -831,6 +836,9 @@ class JournalView:
         rows, active, closed, sim_pairs = [], [], [], []
         with readonly(self.path, budget) as conn:
             conn.execute('BEGIN')
+            # Keep the exact v1 schema for pre-manual installations.
+            manual_fields = any(k.startswith('CROSSEX_MANUAL_') for k in self.config) or bool(
+                conn.execute("SELECT 1 FROM meta WHERE key IN ('manual_open_mode','auto_opening_paused')").fetchone())
             if endpoint=='remote-positions':
                 from .remote_view import remote_view
                 return remote_view(conn,budget,now)
@@ -885,9 +893,11 @@ class JournalView:
                         "SELECT key,value FROM meta WHERE key IN ('state','stop_reason','live_mode','account_equity_baseline',"
                         "'account_equity_current','actual_fees','flatten_requested','baseline_status','pair_cooldowns','opening_skip_counts','runtime_config',"
                         "'halt_reason','account_refresh','equity_baseline_revision','liabilities','stop_locks',"
-                        "'external_income','account_snapshot_version','account_snapshot_error')"
+                        "'external_income','account_snapshot_version','account_snapshot_error','auto_opening_paused')"
                     )
                 }
+                from .management import ReadStore
+                meta['manual_open_mode'] = settings.manual_open_mode(self.config, ReadStore(conn, budget))
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline_state'").fetchone():
                     meta['baseline_status']=public_read(conn,'baseline_status',budget=budget)
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='triggers_watching'").fetchone():
@@ -898,10 +908,20 @@ class JournalView:
                     row = conn.execute('SELECT at,value FROM events WHERE kind=? ORDER BY id DESC LIMIT 1', (kind,)).fetchone()
                     events[kind] = (row[0], budget.decode(row[1])) if row else (None, {})
         # Release the execution DB snapshot before optional simulation reads / JSON work.
+        if not manual_fields:
+            for row in rows:
+                if row['origin'] == row['exit_profile'] == 'auto':
+                    row.pop('origin')
+                    row.pop('exit_profile')
         if endpoint == 'positions':
             return rows
         if endpoint == 'summary':
-            return self.summary(active, closed, meta, events, now)
+            summary = self.summary(active, closed, meta, events, now)
+            if not manual_fields and not any(p['origin'] == 'manual' for p in active):
+                for key in ('manual_open_mode', 'manual_open_enabled', 'auto_opening_paused', 'risk_stop_reasons'):
+                    summary.pop(key)
+                summary['caps'].pop('manual_max_open_pairs')
+            return summary
         sim = simulations(self.sim_path, sim_pairs, budget)
         for row in rows:
             result = sim.get(row['id'])
@@ -960,6 +980,17 @@ class JournalView:
         snapshot_age=now-captured if captured is not None else None
         snapshot_fresh=snapshot_age is not None and 0<=snapshot_age<=10
         income=meta.get('external_income') or {}
+        caps = settings.effective_caps(current, config=self.config)
+        reasons = [code for code, blocked in (
+            ('account_snapshot_stale', not snapshot_fresh or not fresh),
+            ('external_refresh_pending', income.get('reason') == 'external_refresh_pending'),
+            ('risk_stopped', reconcile.get('risk') != 'RUN'),
+            ('flatten_pending', meta.get('flatten_requested')),
+            ('stop_locked', meta.get('stop_locks')),
+            ('engine_halting', state == 'HALTING'), ('engine_halted', state == 'HALTED'),
+        ) if blocked]
+        if stopped and stopped not in reasons:
+            reasons.append(stopped)
         proof_at=number(income.get('captured_at'))
         program_verified=(income.get('verified') is True and income.get('scope')=='program'
             and income.get('accounting_basis')=='own_fills_funding_marks'
@@ -975,7 +1006,12 @@ class JournalView:
         return dict(generated_at=utc(now), mode=('live' if meta['live_mode'] else 'shadow')
                     if isinstance(meta.get('live_mode'), bool) else self.mode,
                     halted=halted, halt_reason=halt_reason, stop_file=stop, opening_paused=stop, opening_paused_reason=paused,
-                    caps=dict(self.caps, max_pairs=3, open_pairs=len(active),
+                    auto_opening_paused=bool(meta.get('auto_opening_paused', False)),
+                    manual_open_enabled=settings.manual_open_enabled(self.config),
+                    manual_open_mode=settings.manual_open_mode(self.config, type('_MetaView', (), {'meta': staticmethod(meta.get)})()),
+                    risk_stop_reasons=reasons,
+                    caps=dict(self.caps, max_pairs=caps['effective_max_pairs'], open_pairs=len(active),
+                              manual_max_open_pairs=caps['manual_max_open_pairs'],
                               total_open_usd=complete_sum(l['notional_usd'] for p in active for l in p['legs'])),
                     config_version=(meta.get('runtime_config') or {}).get('version',0),
                     program_risk=program_risk,
