@@ -4471,13 +4471,21 @@ class Engine:
         details = exception_details(error)
         self.background_error('exec-baseline-v2', details['error_type'], details['location'])
 
-    def _persist_baseline_round(self, mids, bases, started, observations, sample_now):
+    def _persist_baseline_round(self, mids, bases, started, observations, sample_now, *, on_published=None):
         if (self._baseline_worker is None and os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'
                 and self._native_baseline_writer()):
             pinned = self._sync_baseline_hot_keys(started)
+            kw = dict(active=self._baseline_write_active,
+                      quotes_valid=lambda: started <= self.clock() <= started + 20,
+                      on_v2_error=self._baseline_v2_error)
+            if on_published is not None:
+                try:
+                    if 'on_published' in inspect.signature(self.baseline.record_pipeline).parameters:
+                        kw['on_published'] = on_published
+                except (TypeError, ValueError):
+                    pass
             self.baseline.record_pipeline(
-                mids, bases, started, observations, sample_now, pinned, active=self._baseline_write_active,
-                quotes_valid=lambda: started <= self.clock() <= started + 20, on_v2_error=self._baseline_v2_error)
+                mids, bases, started, observations, sample_now, pinned, **kw)
             return
         try:
             self._record_baseline(mids, bases, started, started + 20 if mids else None)
@@ -4498,11 +4506,47 @@ class Engine:
     def _refresh_baseline_round(self):
         bases=self.bases or ()
         started=self.clock()
+        acquire = getattr(self.baseline, 'acquire_inflight_round', None)
+        use_token = callable(acquire)
+        prune_outside = _p4a_enabled()
+        if use_token:
+            release_outer = acquire(started)
+            def _on_published():
+                release_outer()
+                if _p4b_enabled():
+                    bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
+                    hub = getattr(bus, 'hub', None)
+                    if hub is not None and hasattr(hub, 'notify'):
+                        try:
+                            hub.notify('floor_refresh')
+                        except Exception:
+                            pass
+            try:
+                try:
+                    mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])
+                except Exception:
+                    # Even a whole-round failure invalidates the old reference set.
+                    self._persist_baseline_round({}, bases, started, None, started)
+                    raise
+                if not 0<=self.clock()-started<=20:
+                    mids={}
+                try:
+                    observations, sample_now = self._capture_v2_observations(started)
+                except Exception as error:
+                    observations, sample_now = (), started
+                    self._baseline_v2_error(error)
+                self._persist_baseline_round(mids, bases, started, observations, sample_now, on_published=_on_published)
+                if not prune_outside:
+                    self._prune_history_if_due()
+            finally:
+                release_outer()
+            if prune_outside:
+                self._prune_history_if_due()
+            return
         inflight = getattr(self.baseline, 'inflight_round', None)
         guard = inflight(started) if callable(inflight) else nullcontext()
         if not (hasattr(guard, '__enter__') and hasattr(guard, '__exit__')):
             guard = nullcontext()
-        prune_outside = _p4a_enabled()
         with guard:
             try:
                 mids,bases=self.market.sample_quotes(self.settings.read()['values']['sampling_min_quote_volume_usd'])

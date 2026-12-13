@@ -388,7 +388,7 @@ class BaselineWorkerClient:
         return stamp
 
     def _enqueue(self, msg, fallback, *, validated=False, stamp=None):
-        from .baseline import BASELINE_SAMPLE_RETENTION_SECONDS
+        from .storage import _effective_sample_retention_seconds
 
         if not validated:
             stamp = self._validate_enqueue(msg)
@@ -396,7 +396,7 @@ class BaselineWorkerClient:
         if len(self._pending_replays) > 1200:
             latest = max((at for _, at, _, _ in self._pending_replays if at is not None), default=None)
             if latest is not None:
-                cutoff = latest - BASELINE_SAMPLE_RETENTION_SECONDS
+                cutoff = latest - _effective_sample_retention_seconds()
                 self._pending_replays = deque(item for item in self._pending_replays
                                              if item[1] is None or item[1] >= cutoff)
         self.rounds_fallback += 1

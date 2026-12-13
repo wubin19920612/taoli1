@@ -8,12 +8,54 @@ import math
 import os
 import sys
 import threading
+import zlib
 
 
 CACHE_BYTES = 96*1024*1024
 CACHE_ENTRIES = 16384
 MAX_WINDOW_BYTES = 128*1024
 _UINT32_REBASE = 0xFFFF_0000
+_COLD_COMPRESS_MIN_COUNT = 32
+_COLD_COMPRESS_MAX_COUNT = 65535
+
+
+def _cache_compress_enabled() -> bool:
+    return os.environ.get('CROSSEX_OPTW_BASELINE_CACHE_COMPRESS', '0') == '1'
+
+
+def _pack_cold_window(vbytes, stamps_bytes, order, base_seq, count):
+    """纯 C 速标准库 100% 无损压缩：8-lane 字节重排时间戳 + 归一化 uint16 序 + zlib(level=1)。"""
+    if (count < _COLD_COMPRESS_MIN_COUNT or count > _COLD_COMPRESS_MAX_COUNT
+            or len(stamps_bytes) != count * 8 or len(order) != count):
+        return None
+    try:
+        norm = array('H', (s - base_seq for s in order)) if base_seq else array('H', order)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    sb_shuf = b''.join(stamps_bytes[k::8] for k in range(8))
+    ord16 = norm.tobytes()
+    blob = len(vbytes).to_bytes(4, 'little') + len(stamps_bytes).to_bytes(4, 'little') + vbytes + sb_shuf + ord16
+    return zlib.compress(blob, 1)
+
+
+def _unpack_cold_window(compressed, count):
+    """在锁外 100% 逐字节无损还原 vbytes、stamps_bytes、offsets_bytes 与 uint32 order_bytes。"""
+    raw = zlib.decompress(compressed)
+    lv = int.from_bytes(raw[:4], 'little')
+    ls = int.from_bytes(raw[4:8], 'little')
+    vbytes = raw[8:8 + lv]
+    shuf = raw[8 + lv:8 + lv + ls]
+    ord16_b = raw[8 + lv + ls:]
+    n_s = ls // 8
+    sb_out = bytearray(ls)
+    for k in range(8):
+        sb_out[k::8] = shuf[k * n_s:(k + 1) * n_s]
+    ord16 = array('H')
+    ord16.frombytes(ord16_b)
+    order_bytes = array('I', ord16).tobytes()
+    parts = vbytes.split(b'\n') if count else []
+    offsets_bytes = _build_offsets(parts).tobytes()
+    return vbytes, bytes(sb_out), offsets_bytes, order_bytes
 
 
 def view_enabled():
@@ -264,6 +306,8 @@ class Window:
     no_future: bool = False
     short_views: tuple = (None, None)  # Forward and reverse share the parent revision/context.
     short_at: float | None = None
+    compressed: bytes = b''
+    token: object | None = None
 
     def stamps_array(self):
         stamps = array('d')
@@ -324,10 +368,22 @@ class WindowCache:
     def get(self, key):
         with self.lock:
             value = self.entries.get(key)
-            if value is not None:
-                self.entries.move_to_end(key)
-                return replace(value, stats=dict(value.stats), reversed_stats=(
-                    dict(value.reversed_stats) if value.reversed_stats is not None else None))
+            if value is None:
+                return None
+            self.entries.move_to_end(key)
+            stats_copy = dict(value.stats)
+            rev_copy = dict(value.reversed_stats) if value.reversed_stats is not None else None
+            if not value.compressed:
+                return replace(value, stats=stats_copy, reversed_stats=rev_copy)
+            comp = value.compressed
+            count = value.count
+            snap = value
+        # 冷键解压放在锁外，零阻塞其他读写线程；返回与未压缩完全一致的 Window 视图并保留 token。
+        vbytes, stamps_bytes, offsets_bytes, order_bytes = _unpack_cold_window(comp, count)
+        return replace(snap, payload=vbytes, stamps_bytes=stamps_bytes,
+                       offsets_bytes=offsets_bytes, order_bytes=order_bytes,
+                       base_off=0, base_seq=0, compressed=b'',
+                       stats=stats_copy, reversed_stats=rev_copy)
 
     def retain(self, bases, *, include_v2=True):
         bases = set(bases)
@@ -344,7 +400,9 @@ class WindowCache:
 
     def prune_expired_v2(self, cutoff):
         """回收已完全滑出 6h 窗口且不再更新的 V2 缓存项，释放字节预算并重新开放新键准入。"""
+        compress_on = _cache_compress_enabled()
         with self.lock:
+            removed_any = False
             for key in tuple(self.entries):
                 if not key.startswith('v2|'):
                     continue
@@ -354,7 +412,34 @@ class WindowCache:
                     self.bytes -= self.entries.pop(key).charge
                     self._hot_keys.discard(key)
                     self._short_view_keys.discard(key)
+                    removed_any = True
+            if removed_any:
+                if not compress_on or (self.bytes <= int(self.budget * 0.85) and len(self.entries) < CACHE_ENTRIES):
                     self.admit_new = True
+
+    def prune_stale_cold(self, cutoff):
+        """回收所有已滑出 6h 窗口的失活非热键（含 V1/V2），并在占用回落至 85% 水位以下时恢复准入防永久锁死。"""
+        with self.lock:
+            for key in tuple(self.entries):
+                if key in self._hot_keys:
+                    continue
+                entry = self.entries[key]
+                latest = entry.stats.get('latest_at')
+                if entry.until < cutoff or (latest is not None and latest < cutoff):
+                    self.bytes -= self.entries.pop(key).charge
+                    self._short_view_keys.discard(key)
+            if (not self.admit_new and self.bytes <= int(self.budget * 0.85)
+                    and len(self.entries) < CACHE_ENTRIES):
+                self.admit_new = True
+
+    def _diag_snapshot_locked(self):
+        comp_cnt = sum(1 for e in self.entries.values() if e.compressed)
+        return dict(
+            cache_entries=len(self.entries),
+            cache_compressed=comp_cnt,
+            cache_bytes=self.bytes,
+            cache_admit_new=self.admit_new,
+        )
 
     def put(self, key, since, until, revision, rows, stats, *, evict=False):
         if not rows:
@@ -370,12 +455,18 @@ class WindowCache:
 
     @staticmethod
     def _matches_expected(old, expected):
-        return (old is not None and old.revision == expected.revision
+        if old is None:
+            return False
+        if old.token is not None or expected.token is not None:
+            identity_ok = old.token is expected.token
+        else:
+            identity_ok = old.payload is expected.payload
+        return (old.revision == expected.revision
                 and old.since == expected.since and old.until == expected.until
                 and old.context == expected.context
                 and old.no_future == expected.no_future
                 and old.reversed_stats == expected.reversed_stats
-                and old.payload is expected.payload)
+                and identity_ok)
 
     def put_columns(self, key, since, until, revision, stamps, val_strs, stats, *, evict=False,
                     values_dec=None, no_future=False, expected_entry=None):
@@ -429,6 +520,7 @@ class WindowCache:
                 return
             if self._admission_closed(key, evict):
                 return
+            is_pinned_hint = key in self._hot_keys
         stamps_bytes = stamps_arr.tobytes()
         offsets_bytes = offsets.tobytes()
         order_bytes = order.tobytes()
@@ -436,9 +528,26 @@ class WindowCache:
         # allocator overhead as well as all binary buffers. The entry limit is separate.
         # Legacy Decimal result strings can be large even for a one-row window.
         data_bytes = len(vbytes) + len(stamps_bytes) + len(offsets_bytes) + len(order_bytes)
-        charge = data_bytes + 4096 + 4*len(key) + sum(4*len(v) for v in stats.values() if isinstance(v, str))
-        entry = Window(since, until, revision, vbytes, dict(stats), arithmetic_context(), charge,
-                       None, stamps_bytes, offsets_bytes, order_bytes, base_off, base_seq, count, no_future)
+        key_stats_overhead = 4*len(key) + sum(4*len(v) for v in stats.values() if isinstance(v, str))
+        raw_charge = data_bytes + 4096 + key_stats_overhead
+        tok = object()
+        comp = None
+        if _cache_compress_enabled() and not is_pinned_hint:
+            cand = _pack_cold_window(vbytes, stamps_bytes, order, base_seq, count)
+            if cand is not None and len(cand) + 1536 < data_bytes + 4096:
+                comp = cand
+        ctx = arithmetic_context()
+        if comp is not None:
+            charge = len(comp) + 1536 + key_stats_overhead
+            entry = Window(since, until, revision, b'', dict(stats), ctx, charge,
+                           None, b'', b'', b'', 0, 0, count, no_future, compressed=comp, token=tok)
+            ret_token = comp
+        else:
+            charge = raw_charge
+            entry = Window(since, until, revision, vbytes, dict(stats), ctx, charge,
+                           None, stamps_bytes, offsets_bytes, order_bytes, base_off, base_seq, count, no_future,
+                           token=tok)
+            ret_token = vbytes
         with self.lock:
             enabled = view_enabled()
             if not enabled and self._short_view_keys:
@@ -451,6 +560,13 @@ class WindowCache:
                         self.bytes -= drop
                 self._short_view_keys.clear()
             pinned = key in self._hot_keys
+            if pinned and entry.compressed:
+                # 若锁外压缩期间该键刚升为热键，改存未压缩版本保证 WS 热路径零解压开销。
+                charge = raw_charge
+                entry = Window(since, until, revision, vbytes, dict(stats), ctx, charge,
+                               None, stamps_bytes, offsets_bytes, order_bytes, base_off, base_seq, count, no_future,
+                               token=tok)
+                ret_token = vbytes
             hot = evict or pinned
             old = self.entries.get(key)
             if expected_entry is not None and not self._matches_expected(old, expected_entry):
@@ -483,15 +599,21 @@ class WindowCache:
                 self._short_view_keys.discard(victim)
             self.entries[key] = entry
             self.bytes += charge
-            return vbytes
+            return ret_token
 
-    def touch(self, key, since, until, revision, *, payload, stamps_bytes, no_future=False):
+    def touch(self, key, since, until, revision, *, payload, stamps_bytes, no_future=False, token=None):
         """无新增样本且窗口首尾未变时推进缓存时间边界，避免静默键 until 漂移过旧。"""
         with self.lock:
             entry = self.entries.get(key)
-            if (entry is None or entry.payload is not payload
-                    or not entry.stamps_bytes or entry.stamps_bytes is not stamps_bytes
-                    or entry.revision != revision
+            if entry is None:
+                return
+            if entry.compressed:
+                if token is None or entry.token is not token:
+                    return
+            else:
+                if entry.payload is not payload or not entry.stamps_bytes or entry.stamps_bytes is not stamps_bytes:
+                    return
+            if (entry.revision != revision
                     or not (entry.since <= since <= entry.until <= until)
                     or (entry.stats['first_at'] is not None and entry.stats['first_at'] < since)
                     or (entry.stats['latest_at'] is not None and entry.stats['latest_at'] > until)):
@@ -499,11 +621,21 @@ class WindowCache:
             self.entries.move_to_end(key)
             self.entries[key] = replace(entry, since=since, until=until, no_future=entry.no_future or no_future)
 
-    def put_reversed(self, key, revision, context, reversed_stats, *, payload):
+    def put_reversed(self, key, revision, context, reversed_stats, *, payload, token=None):
         """Publish only to the exact window used, even if its revision spans multiple windows."""
         with self.lock:
             entry = self.entries.get(key)
-            if (entry is None or entry.payload is not payload or entry.revision != revision
+            if entry is None:
+                return
+            if token is not None and entry.token is not None:
+                if entry.token is not token:
+                    return
+            elif entry.compressed:
+                if entry.compressed is not payload:
+                    return
+            elif entry.payload is not payload:
+                return
+            if (entry.revision != revision
                     or entry.context != context or entry.reversed_stats is not None):
                 return
             extra = sum(4*len(value) for value in reversed_stats.values())
@@ -524,7 +656,7 @@ class WindowCache:
     def short_view(self, key, parent, reverse, lo, hi, now):
         with self.lock:
             entry = self.entries.get(key)
-            if entry is None or entry.stamps_bytes is not parent.stamps_bytes:
+            if entry is None or entry.compressed or entry.stamps_bytes is not parent.stamps_bytes:
                 return None
             last = entry.short_at
             if last is None or now > last:
@@ -541,7 +673,7 @@ class WindowCache:
         view = ShortView(lo, hi, values, center, charge)
         with self.lock:
             entry = self.entries.get(key)
-            if (entry is None or entry.stamps_bytes is not parent.stamps_bytes
+            if (entry is None or entry.compressed or entry.stamps_bytes is not parent.stamps_bytes
                     or (entry.short_at is not None and now < entry.short_at)):
                 return
             views = list(entry.short_views)

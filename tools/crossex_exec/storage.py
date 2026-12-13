@@ -422,6 +422,41 @@ def _catalog_index(obj):
     return obj.get('at', 0), MappingProxyType(_IsolatedIndex(by_symbol))
 
 
+def _effective_sample_retention_seconds() -> int:
+    """读取有效样本留存秒数：若模块常量被单测 patch 则优先遵从；否则读取可配环境变量 [25200, 86400]，默认 36000。"""
+    if BASELINE_SAMPLE_RETENTION_SECONDS != 36000:
+        return int(BASELINE_SAMPLE_RETENTION_SECONDS)
+    raw = os.environ.get('CROSSEX_BASELINE_SAMPLE_RETENTION_SECONDS')
+    if not isinstance(raw, str):
+        return 36000
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return 36000
+    norm = text.lstrip('0') or '0'
+    if len(norm) > 6:
+        return 36000
+    val = int(norm)
+    return val if 25200 <= val <= 86400 else 36000
+
+
+def _prune_cluster_seconds(retention: int) -> int:
+    """读取同 key 聚合裁剪延迟秒数 [0, 1800]（默认 0 保持旧行为；开启时保证留存减去延迟仍高于 6h 窗口至少 600s）。"""
+    raw = os.environ.get('CROSSEX_OPTW_BASELINE_PRUNE_CLUSTER_SECONDS')
+    if not isinstance(raw, str):
+        return 0
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal():
+        return 0
+    norm = text.lstrip('0') or '0'
+    if len(norm) > 5:
+        return 0
+    val = int(norm)
+    if not (0 <= val <= 1800):
+        return 0
+    max_safe = max(0, int(retention) - int(WINDOW_SECONDS) - 600)
+    return min(val, max_safe)
+
+
 def _baseline_edit_clean(revision, previous):
     return (revision[1] == previous.revision[1]
             or (revision[2] is not None and revision[2] < previous.since))
@@ -1945,7 +1980,10 @@ class Store(PublicStore):
             raise ValueError('invalid_baseline_prune_limit')
         # A restart can leave millions of expired rows. Never delete them in a
         # single account-blocking transaction. Tombstone revisions prevent ABA.
-        cutoff = float(now - BASELINE_SAMPLE_RETENTION_SECONDS)
+        retention = _effective_sample_retention_seconds()
+        cluster_lag = _prune_cluster_seconds(retention)
+        cutoff = float(now - retention)
+        cutoff_bucket = int(cutoff // SAMPLE_SECONDS)
         window_start = float(now - WINDOW_SECONDS)
         total = 0
         outside = None
@@ -1960,17 +1998,59 @@ class Store(PublicStore):
                     prev_ok = type(prev) in (int, float) and math.isfinite(prev)
                     max_row = self.db.execute('SELECT MAX(at) FROM baseline_samples').fetchone()
                     max_at = max_row[0] if max_row else None
-                    # 仅当 cutoff 严格早于当前 6h 窗口、未发生时钟回拨或跨步前跳（>= 4h 缓冲）、
+                    # 仅当 cutoff 严格早于当前 6h 窗口、未发生时钟回拨或跨步前跳（>= retention - 6h 缓冲）、
                     # 且库内存在保留样本满足 cutoff < max_at - 6h（防首次无水位遇大跨度前跳删光全表仍保活旧地板）时，才保留地板。
-                    max_step = float(BASELINE_SAMPLE_RETENTION_SECONDS - WINDOW_SECONDS)
+                    max_step = float(retention - WINDOW_SECONDS)
                     outside = (math.isfinite(cutoff) and math.isfinite(window_start)
                                and cutoff < window_start
                                and (not prev_ok or 0 <= cutoff - prev < max_step)
                                and max_at is not None and math.isfinite(max_at)
                                and cutoff < max_at - WINDOW_SECONDS)
-                removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
-                    '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
-                    (cutoff, limit)).rowcount
+                if cluster_lag > 0:
+                    # 有界种子集：通过 at 索引仅扫描至多 min(cluster_limit, 256) 行最老过期样本，按 pair_key 去重后走 PK 范围同叶页聚合删除。
+                    # 单次 IN 占位符严格封顶 900（< SQLITE_MAX_VARIABLE_NUMBER=999），外层循环仍保持 max_rows 总量约束。
+                    cluster_limit = min(limit, 900)
+                    seed_limit = min(cluster_limit, 256)
+                    seeds = self.db.execute(
+                        'SELECT rowid, pair_key FROM baseline_samples INDEXED BY baseline_samples_at '
+                        'WHERE at < ? ORDER BY at, rowid LIMIT ?',
+                        (cutoff - cluster_lag, seed_limit),
+                    ).fetchall()
+                    if not seeds:
+                        break
+                    seed_keys = []
+                    seen_keys = set()
+                    max_keys = max(1, min(32, cluster_limit // 8))
+                    for _, pk in seeds:
+                        if pk not in seen_keys:
+                            seen_keys.add(pk)
+                            seed_keys.append(pk)
+                            if len(seed_keys) >= max_keys:
+                                break
+                    target_rowids = []
+                    for pk in seed_keys:
+                        rem = cluster_limit - len(target_rowids)
+                        if rem <= 0:
+                            break
+                        found = self.db.execute(
+                            'SELECT rowid FROM baseline_samples '
+                            'WHERE pair_key=? AND bucket<=? AND at<? LIMIT ?',
+                            (pk, cutoff_bucket, cutoff, rem),
+                        ).fetchall()
+                        if found:
+                            target_rowids.extend(r[0] for r in found)
+                    if not target_rowids:
+                        # 兜底：若存在 bucket 错位（bucket > cutoff_bucket 但 at < cutoff）的历史行，直接按种子 rowid 删除防空转。
+                        target_rowids = [r[0] for r in seeds[:cluster_limit]]
+                    placeholders = ','.join('?' for _ in target_rowids)
+                    removed = self.db.execute(
+                        f'DELETE FROM baseline_samples WHERE rowid IN ({placeholders})',
+                        target_rowids,
+                    ).rowcount
+                else:
+                    removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
+                        '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
+                        (cutoff, limit)).rowcount
                 if removed and not outside:
                     self._record_floor_changes_locked({None})
                 if removed and not total:
@@ -1979,7 +2059,10 @@ class Store(PublicStore):
                     if not prev_ok or cutoff > prev:
                         self._set_meta_locked('baseline_samples_pruned_before', cutoff, outside_window=outside)
             total += removed
-            if removed < limit:
+            if cluster_lag > 0:
+                if removed <= 0:
+                    break
+            elif removed < limit:
                 break
         return total
 
@@ -2688,7 +2771,8 @@ class BaselineReader:
             grouped[key] = _aligned_samples(matches)
         return grouped
 
-    def iter_baseline_windows(self, keys, since, until, entries, active=lambda: True, zero_verified=None):
+    def iter_baseline_windows(self, keys, since, until, entries, active=lambda: True, zero_verified=None,
+                              diag_counts=None):
         """单次 WAL 快照内批量取 revision 与增量样本；全量回退逐 key 流式返回，维持有界内存。"""
         if (not self.db.in_transaction
                 or not method_unhooked(self, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)):
@@ -2699,6 +2783,7 @@ class BaselineReader:
                     rev, inc, rows = self.baseline_window(key, since, until, entries.get(key))
                 yield key, rev, inc, rows
             return
+        miss_reasons = {} if diag_counts is not None else None
         with self.lock:
             if not active():
                 return
@@ -2723,6 +2808,13 @@ class BaselineReader:
                                 self.db, key, entry.since, until)))):
                         inc_keys.add(key)
                         continue
+                    if miss_reasons is not None:
+                        if not (entry.since <= since <= entry.until <= until and rev[0] >= entry.revision[0]):
+                            miss_reasons[key] = 'fs_time_order'
+                        else:
+                            miss_reasons[key] = 'fs_unproven'
+                elif miss_reasons is not None:
+                    miss_reasons[key] = 'fs_no_entry' if entry is None else 'fs_edit_dirty'
                 if rev == (0, 0, None):
                     if zero_verified is not None and key in zero_verified:
                         zero_empty.add(key)
@@ -2799,6 +2891,9 @@ class BaselineReader:
                 elif key in zero_empty:
                     rows = []
                 else:
+                    if diag_counts is not None:
+                        cause = 'fs_inc_mismatch' if key in inc_keys else miss_reasons.get(key, 'fs_other')
+                        diag_counts[cause] = diag_counts.get(cause, 0) + 1
                     rows, aligned = _aligned_samples(_window_samples(self.db, key, since, until))
                 if aligned and key in no_future:
                     _remember_window_proof(self._no_future_after, key, rev, since, until)

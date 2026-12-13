@@ -22,8 +22,8 @@ from zlib import crc32
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
 from ._parse import method_unhooked, strict_nonneg_float as _finite_nonneg_float
-from .baseline_cache import (WindowCache, LazySortedValues, advance_window,
-                             arithmetic_context, view_enabled)
+from .baseline_cache import (WindowCache, LazySortedValues, _cache_compress_enabled,
+                             advance_window, arithmetic_context, view_enabled)
 
 
 BATCH_URLS = {
@@ -825,29 +825,48 @@ class Baseline:
             out = dict(self._diag, hot_evicted=getattr(self._cache, 'hot_evictions', 0))
             if self._round_metrics:
                 out.update(self._round_metrics)
+                if hasattr(self._cache, '_diag_snapshot_locked'):
+                    out.update(self._cache._diag_snapshot_locked())
             return out
 
     def _count_diag(self, name):
         with self._diag_lock:
             self._diag[name] += 1
 
+    def acquire_inflight_round(self, at):
+        """注册独立令牌的在途采样轮次，返回幂等释放函数（防重复时间戳误删与双重释放）。"""
+        if at is None:
+            return lambda: None
+        entry = (object(), at)
+        with self._inflight_lock:
+            self._inflight_rounds.append(entry)
+        released = False
+
+        def release():
+            nonlocal released
+            with self._inflight_lock:
+                if released:
+                    return
+                released = True
+                try:
+                    self._inflight_rounds.remove(entry)
+                except ValueError:
+                    pass
+
+        return release
+
     @contextmanager
     def inflight_round(self, at):
         """标记在途采样轮次时间戳，避免并发 on-demand 读取提前推高缓存窗口边界。"""
-        if at is None:
-            yield
-            return
-        with self._inflight_lock:
-            self._inflight_rounds.append(at)
+        release = self.acquire_inflight_round(at)
         try:
             yield
         finally:
-            with self._inflight_lock:
-                self._inflight_rounds.remove(at)
+            release()
 
     def _inflight_round_at(self):
         with self._inflight_lock:
-            return min(self._inflight_rounds) if self._inflight_rounds else None
+            return min(at for _, at in self._inflight_rounds) if self._inflight_rounds else None
 
     def record(self, mids, bases, at=None, *, active=lambda: True, quotes_valid=lambda: True):
         with self._record_lock:
@@ -995,9 +1014,16 @@ class Baseline:
                 if reader is not None and hasattr(reader, 'iter_baseline_windows'):
                     entries = {key: self._cache.get(key) for key in batch}
                     p4b_hot_rev = not v2 and os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+                    fs_diag = {} if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else None
+                    iter_kw = dict(active=active, zero_verified=self._zero_verified)
+                    if fs_diag is not None:
+                        try:
+                            if 'diag_counts' in inspect.signature(reader.iter_baseline_windows).parameters:
+                                iter_kw['diag_counts'] = fs_diag
+                        except (TypeError, ValueError):
+                            pass
                     for key, revision, incremental, added in reader.iter_baseline_windows(
-                            batch, now - WINDOW_SECONDS, now, entries, active=active,
-                            zero_verified=self._zero_verified):
+                            batch, now - WINDOW_SECONDS, now, entries, **iter_kw):
                         want_rev = p4b_hot_rev and self._cache.is_hot(key)
                         result = self._calculate(
                             key, now, reverse=want_rev, speculative_reverse=want_rev,
@@ -1007,6 +1033,10 @@ class Baseline:
                         if result is None:
                             return
                         computed.append((key, *result))
+                    if fs_diag:
+                        with self._diag_lock:
+                            for cause, cnt in fs_diag.items():
+                                self._diag[cause] += cnt
                     if len(computed) != len(batch):
                         return
                 else:
@@ -1309,7 +1339,7 @@ class Baseline:
             payload = entry.payload
             if cacheable and (entry.until < now or (no_future and not entry.no_future and entry.until == now)):
                 self._cache.touch(key, since, now, revision, payload=payload, stamps_bytes=entry.stamps_bytes,
-                                  no_future=no_future)
+                                  no_future=no_future, token=entry.token)
         elif incremental:
             if diagnostics:
                 self._count_diag('cache_slide')
@@ -1395,7 +1425,8 @@ class Baseline:
                             center = median(rev_values)
                             reversed_stats = dict(baseline_bps=str(center), mad_bps=str(median(abs(v-center) for v in rev_values)))
                         if cacheable and payload is not None:
-                            self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload)
+                            self._cache.put_reversed(key, revision, context, reversed_stats, payload=payload,
+                                                     token=entry.token if unchanged and entry is not None else None)
             except ArithmeticError:
                 if not speculative_reverse:
                     raise
@@ -1744,18 +1775,27 @@ class Baseline:
         return hot
 
     def record_pipeline(self, mids, bases, now, observations, sample_now, hot_keys, *,
-                        active, quotes_valid, on_v2_error):
+                        active, quotes_valid, on_v2_error, on_published=None):
         """Serialize sampling rounds while leaving admission free to read committed buckets."""
-        with self._record_lock, self.inflight_round(now):
+        with self._record_lock:
+            release_inflight = self.acquire_inflight_round(now)
+            published = [False]
             try:
                 self._pipeline_round(mids, bases, now, observations, sample_now, hot_keys,
-                                     active, quotes_valid, on_v2_error)
+                                     active, quotes_valid, on_v2_error,
+                                     release_inflight=release_inflight, on_published=on_published,
+                                     published_flag=published)
             except BaseException:
-                self._clear_quotes(now, active)
+                # 仅在 baseline_quotes 尚未提交时清盘口；成功提交后的尾部维护/通知异常严禁撤销已发布的有效盘口。
+                if not published[0]:
+                    self._clear_quotes(now, active)
                 raise
+            finally:
+                release_inflight()
 
     def _pipeline_round(self, mids, bases, now, observations, sample_now, hot_keys,
-                        active, quotes_valid, on_v2_error):
+                        active, quotes_valid, on_v2_error, *, release_inflight=None, on_published=None,
+                        published_flag=None):
         round_mono_start = time.monotonic()
         v2_keys = set()
         v1_ok = False
@@ -1808,12 +1848,14 @@ class Baseline:
             self._record_key_states(v1, now, active, reader, before_batch=revoke_if_expired, pipeline=True)
         states_ms = round((time.monotonic() - states_mono_start) * 1000.0, 1)
         # V1/V2 样本与基线状态均已提交，立即发布本轮参考快照 baseline_quotes，
-        # 避免后续 20,000 行过期样本清理等后台维护耗时跨过 20s 窗口误将鲜活参考盘口清空。
+        # 避免后续过期样本清理等后台维护耗时跨过 20s 窗口误将鲜活参考盘口清空。
         with active_transaction(self.store, active) as accepted:
             if not accepted:
                 return
             valid = valid and quotes_valid()
             self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
+        if published_flag is not None:
+            published_flag[0] = True
         publish_ms = round((time.monotonic() - round_mono_start) * 1000.0, 1)
         with self._diag_lock:
             self._round_metrics['rounds'] = int(self._round_metrics.get('rounds', 0)) + 1
@@ -1824,6 +1866,15 @@ class Baseline:
             self._round_metrics['max_publish_ms'] = max(
                 float(self._round_metrics.get('max_publish_ms', 0.0)), publish_ms
             )
+        # 本轮样本与状态已发布完成：在进入尾部裁剪/WAL 维护前即刻释放 inflight_round 并投递非阻塞唤醒信号，
+        # 彻底避免维护阶段阻塞 slide_cached_for_floors（15s TTL）与 WS 缓存写入；隔离通知异常不影响后续维护。
+        if callable(release_inflight):
+            release_inflight()
+        if callable(on_published):
+            try:
+                on_published()
+            except Exception:
+                self._count_diag('on_published_error')
         if len(self._zero_verified) > 16384:
             keep = set(v1) | set(v2) | set(hot_keys)
             self._zero_verified.intersection_update(keep)
@@ -1833,6 +1884,8 @@ class Baseline:
             if v1_ok:
                 self.store.prune_baseline_states(bases, active, include_v2=False)
             self._cache.prune_expired_v2(now - WINDOW_SECONDS)
+            if _cache_compress_enabled() and hasattr(self._cache, 'prune_stale_cold'):
+                self._cache.prune_stale_cold(now - WINDOW_SECONDS)
             with active_transaction(self.store, active) as accepted:
                 if accepted:
                     rows = [
