@@ -705,6 +705,27 @@ class Store(PublicStore):
             PRAGMA busy_timeout=5000;
             PRAGMA journal_size_limit=16777216;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS manual_open_requests (
+                request_id TEXT PRIMARY KEY CHECK(length(request_id)=32),
+                body_sha256 TEXT NOT NULL,
+                preflight_id TEXT NOT NULL UNIQUE,
+                quote_hash TEXT NOT NULL,
+                pair_id TEXT NOT NULL UNIQUE,
+                actor_scope_hash TEXT NOT NULL,
+                session_binding_hash TEXT NOT NULL,
+                boot_id TEXT NOT NULL,
+                state TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                plan_json TEXT NOT NULL,
+                result_json TEXT,
+                error_code TEXT,
+                reason TEXT NOT NULL,
+                created_ms INTEGER NOT NULL,
+                accepted_ms INTEGER NOT NULL,
+                start_deadline_ms INTEGER NOT NULL,
+                updated_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_mor_state ON manual_open_requests(state, updated_ms);
             CREATE TABLE IF NOT EXISTS meta_revision (key TEXT PRIMARY KEY, rev INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS meta_insert AFTER INSERT ON meta BEGIN
                 INSERT INTO meta_revision(key,rev) VALUES (NEW.key,1)
@@ -1453,6 +1474,87 @@ class Store(PublicStore):
                 and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)):
             return self._read_meta_revision(key, None, default, copy_value=False)[1]
         return self.cached_meta(key, default)
+
+    @staticmethod
+    def _manual_request(row):
+        if row is None:
+            return None
+        return dict(row, plan=json.loads(row['plan_json']),
+                    result=json.loads(row['result_json']) if row['result_json'] is not None else None)
+
+    def get_manual_open_request(self, request_id):
+        with self.lock:
+            return self._manual_request(self.db.execute(
+                'SELECT * FROM manual_open_requests WHERE request_id=?', (request_id,)).fetchone())
+
+    def insert_manual_open_request(self, record):
+        data = dict(result_json=None, error_code=None, revision=0)
+        data.update(record)
+        for key in ('plan', 'result'):
+            if key in record and record[key] is not None:
+                data[key + '_json'] = json.dumps(record[key], allow_nan=False, separators=(',', ':'))
+        with self.transaction():
+            self.db.execute("""
+                INSERT INTO manual_open_requests (
+                    request_id, body_sha256, preflight_id, quote_hash, pair_id, actor_scope_hash,
+                    session_binding_hash, boot_id, state, revision, plan_json, result_json, error_code,
+                    reason, created_ms, accepted_ms, start_deadline_ms, updated_ms)
+                VALUES (:request_id,:body_sha256,:preflight_id,:quote_hash,:pair_id,:actor_scope_hash,
+                    :session_binding_hash,:boot_id,:state,:revision,:plan_json,:result_json,:error_code,
+                    :reason,:created_ms,:accepted_ms,:start_deadline_ms,:updated_ms)
+            """, data)
+            return self.get_manual_open_request(data['request_id'])
+
+    def cas_manual_open_request(self, request_id, expected_revision, *, state, updated_ms,
+                                result=None, error_code=None, extra_fields=None):
+        extra = dict(extra_fields or {})
+        if extra.keys() - {'start_deadline_ms', 'plan_json', 'result_json'}:
+            raise ValueError('invalid_request_fields')
+        if result is not None:
+            extra['result_json'] = json.dumps(result, allow_nan=False, separators=(',', ':'))
+        fields = dict(state=state, updated_ms=updated_ms, error_code=error_code, **extra)
+        assignments = ', '.join(f'{key}=?' for key in fields)
+        with self.transaction():
+            return self.db.execute(
+                f'UPDATE manual_open_requests SET {assignments}, revision=revision+1 '
+                'WHERE request_id=? AND revision=?',
+                (*fields.values(), request_id, expected_revision)).rowcount == 1
+
+    def active_manual_open_requests(self, states=('ACCEPTED', 'DISPATCHING', 'EXECUTING',
+                                                  'VERIFYING', 'RECOVERING', 'ATTENTION')):
+        states = tuple(states)
+        with self.lock:
+            placeholders = ','.join('?' for _ in states)
+            return [self._manual_request(row) for row in self.db.execute(
+                f'SELECT * FROM manual_open_requests WHERE state IN ({placeholders}) '
+                'ORDER BY accepted_ms, request_id', states)]
+
+    # Admission only. Never publish these contracts to the ownership journal.
+    def get_open_slot(self):
+        return self.meta('open_slot')
+
+    def set_open_slot(self, slot):
+        if not slot.get('owner_pair_id'):
+            raise ValueError('invalid_open_slot')
+        with self.transaction():
+            current = self.get_open_slot()
+            if current is not None and current != slot:
+                raise ValueError('opening_in_progress')
+            self.set_meta('open_slot', slot)
+
+    def release_open_slot(self, owner_pair_id=None):
+        with self.transaction():
+            slot = self.get_open_slot()
+            if slot is None or (owner_pair_id is not None and slot['owner_pair_id'] != owner_pair_id):
+                return False
+            self.set_meta('open_slot', None)
+            return True
+
+    def next_open_generation(self):
+        with self.transaction():
+            generation = self.meta('open_generation', 0) + 1
+            self.set_meta('open_generation', generation)
+            return generation
 
     def meta(self, key, default=None):
         if key in PUBLIC_KEYS:

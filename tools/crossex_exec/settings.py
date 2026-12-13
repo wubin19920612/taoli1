@@ -104,6 +104,58 @@ def deployment_ceilings(config=None) -> dict[str, int | float]:
     return ceilings
 
 
+def _manual_env(config, name, default):
+    value = (os.environ if config is None else config).get('CROSSEX_MANUAL_' + name, default)
+    return default if value is None or str(value).strip() == '' else value
+
+
+def manual_open_enabled(config=None):
+    return _manual_env(config, 'OPEN_ENABLED', '0') == '1'
+
+
+def manual_open_mode(config=None, store=None):
+    if not manual_open_enabled(config):
+        return 'off'
+    modes = ('off', 'shadow', 'live')
+    env = _manual_env(config, 'OPEN_MODE', 'off')
+    local = store.meta('manual_open_mode') if store is not None else None
+    if local is None:
+        local = env
+    if env not in modes or local not in modes:
+        return 'off'
+    return modes[min(modes.index(env), modes.index(local))]
+
+
+def manual_max_open_pairs(config=None, effective_max_pairs=3):
+    count = int(_manual_env(config, 'MAX_OPEN_PAIRS', '1'))
+    return max(0, min(3, int(effective_max_pairs), count))
+
+
+def manual_min_net_spread_floor_bps(config=None):
+    return max(dec(0), dec(_manual_env(config, 'MIN_NET_SPREAD_FLOOR_BPS', '0')))
+
+
+def manual_quote_ttl_seconds(config=None):
+    return max(3, min(15, int(_manual_env(config, 'QUOTE_TTL_SECONDS', '8'))))
+
+
+def effective_caps(values, config=None, limits=None):
+    config = os.environ if config is None else config
+    ceilings = deployment_ceilings(config)
+
+    def cap(name, hard):
+        value = dec(values.get(name, SCHEMA[name]['default']))
+        deploy = dec(config[DEPLOYMENT_CEILING_ENV[name]]) if name in ceilings else dec(hard)
+        return min(dec(hard), value, deploy, dec(getattr(limits, 'deploy_ceilings', {}).get(name, hard)))
+
+    pairs = int(cap('max_open_pairs', 3))
+    return dict(effective_leg_cap_usd=min(cap('order_usd_max', 150),
+                                        dec(getattr(limits, 'leg', config.get('CROSSEX_MAX_LEG_USD', 150)))),
+                effective_total_cap_usd=min(cap('max_total_open_usd', 600),
+                                            dec(getattr(limits, 'total', config.get('CROSSEX_MAX_TOTAL_USD', 600)))),
+                effective_max_pairs=pairs, manual_max_open_pairs=manual_max_open_pairs(config, pairs))
+
+
 def deployment_ceiling_breaches(values, ceilings) -> dict[str, dict]:
     breaches = {}
     for name, ceiling in ceilings.items():
