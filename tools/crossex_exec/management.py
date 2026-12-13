@@ -135,8 +135,10 @@ class ReadStore:
 
 
 class Management:
-    def __init__(self, path, equity_admin=None, external_admin=None, *, stop_file=None, env_mode=None, wake_hub=None):
+    def __init__(self, path, equity_admin=None, external_admin=None, *, stop_file=None, env_mode=None, wake_hub=None,
+                 config=None):
         self.env_mode, self.wake_hub = env_mode, wake_hub
+        self.config = dict(config) if config is not None else None
         self.path = Path(path)
         self.stop_file = Path(stop_file) if stop_file is not None else None
         self.equity_admin=equity_admin
@@ -160,7 +162,7 @@ class Management:
                     flatten_status=store.meta('flatten_status'),projection=store.meta('program_projection'),
                     external_liability_allowances=allowances)
             if endpoint == 'config':
-                return Settings(store).describe()
+                return Settings(store, config=self.config).describe()
             if endpoint == 'config/audit':
                 return [dict(row,at=utc(row['at'])) for row in Settings(store).audit()]
             if endpoint == 'universe':
@@ -312,7 +314,7 @@ class Management:
             if type(expected) is not int or expected < 0:
                 raise ValueError('invalid_expected_version')
             changes = validate({k: v for k, v in body.items() if k != 'expected_version'})
-            settings = Settings(store)
+            settings = Settings(store, config=self.config)
             current = settings.read()
             if current['fallback']:
                 raise ValueError('config_unreadable')

@@ -23,13 +23,13 @@
 ```text
 python -m unittest discover -s tools/crossex_exec/tests -v
 python -m unittest discover -s tools/fill_sim/tests -v
-python -m tools.crossex_exec report --db /home/ubuntu/wubin/crossex-exec/var/crossex-exec.db
+python -m tools.crossex_exec report --db /opt/crossex-exec/var/crossex-exec.db
 ```
 
 未来经独立验收后，Linux 服务入口是：
 
 ```text
-python3 -m tools.crossex_exec run --env-file /home/ubuntu/wubin/crossex-exec/crossex-exec.env
+python3 -m tools.crossex_exec run --env-file /opt/crossex-exec/crossex-exec.env
 ```
 
 `run` 会读账户鉴权接口，因此不属于本次会话的允许运行范围。没有真实费率或账户核对资料时拒绝开仓；不会采用公开默认手续费替代真实手续费。`report` 只读业务数据，不访问网络，但 SQLite 打开时会检查已有表结构。
@@ -170,7 +170,7 @@ python3 -m tools.crossex_exec run --env-file /home/ubuntu/wubin/crossex-exec/cro
 
 ## 部署模板
 
-独立目录为 `/opt/crossex-exec`。模板使用专用低权系统用户 `User=crossex-exec`、`Group=crossex-exec`；`WorkingDirectory` 为 `/opt/crossex-exec`，`ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /opt/crossex-exec/crossex-exec.env`（启动前由 `ExecStartPre` 确认数据库与 `.env` 就位）。env、SQLite、STOP、锁文件及 `ReadWritePaths` 均位于 `/opt/crossex-exec/var`；由于 `limits.py` 的无参数默认值仍保留旧路径 `/home/ubuntu/...`，启用 `ProtectHome=yes` 后必须显式传入 `--env-file` 及 `CROSSEX_DB`、`CROSSEX_STOP_FILE`（维护命令同理）。保留 `Restart=on-failure`、`RestartSec=10`、`StartLimitIntervalSec=0`、`UMask=0077`。
+独立目录为 `/opt/crossex-exec`。模板使用专用低权系统用户 `User=crossex-exec`、`Group=crossex-exec`；`WorkingDirectory` 为 `/opt/crossex-exec`，`ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /opt/crossex-exec/crossex-exec.env`（启动前由 `ExecStartPre` 确认 `.env` 就位；新机首次启动会自动初始化 SQLite 库，成熟生产节点可按需追加 `ExecStartPre=/usr/bin/test -f /opt/crossex-exec/var/crossex-exec.db` 防误建空库）。`.env` 位于安装根目录 `/opt/crossex-exec/crossex-exec.env`，SQLite、STOP、锁文件及 `ReadWritePaths` 位于 `/opt/crossex-exec/var`；由于 `limits.py` 的无参数默认值仍保留旧路径 `/home/ubuntu/...`，启用 `ProtectHome=yes` 后必须显式传入 `--env-file` 及 `CROSSEX_DB`、`CROSSEX_STOP_FILE`（维护命令同理）。保留 `Restart=on-failure`、`RestartSec=10`、`StartLimitIntervalSec=0`、`UMask=0077`。
 
 以后单独授权部署时，按固定提交归档，包内必须同时包含两个模块，保留顶层 `tools/`：
 
@@ -186,7 +186,9 @@ cd /opt/crossex-exec
 sudo -u crossex-exec /usr/bin/python3 -m tools.crossex_exec --help
 ```
 
-首次配置才从 `tools/crossex_exec/deploy/crossex-exec.env.example` 创建 `crossex-exec.env`；已有配置保留。由 `crossex-exec` 持有，文件权限必须 **0600**（`security.py:load_env` 强制校验非符号链接、同属主与 `0600`），目录只向需要的服务用户开放。没有 systemd `EnvironmentFile`，应用自己打开文件验证权限；`--env-file` 仅自动将 `CROSSEX_OPTW_*`、`CROSSEX_OPTW2_*`、`CROSSEX_OPTW3_*`、`CROSSEX_BASELINE_*` 前缀注入 `os.environ`，进程/分配器级参数（如 `MALLOC_ARENA_MAX=2`、`CROSSEX_GIL_SWITCH_MS=2`、`CROSSEX_WS_DEX_PEERS`、`CROSSEX_PREWARM_GLOBAL_GAP_SECONDS`）需放在 systemd `Environment=` 中。初始 `CROSSEX_LIVE_ENABLED=0`、空白名单不产生开仓意图，六项 `CROSSEX_DEPLOY_*` 资金/止损硬顶留空即不启用，模板默认填入保守安全上限；`BITGET_RISK_RATE_CONFIRMED` 和真实费率等仍按原验收要求处理。代码依赖 `tools/fill_sim`，但不要求启动 fill-sim 服务；`FILL_SIM_DB` 只是可选对照库。
+首次配置才从 `tools/crossex_exec/deploy/crossex-exec.env.example` 创建 `crossex-exec.env`；已有配置保留。由 `crossex-exec` 持有，文件权限必须 **0600**（`security.py:load_env` 强制校验非符号链接、同属主与 `0600`），目录只向需要的服务用户开放。没有 systemd `EnvironmentFile`，应用自己打开文件验证权限；`--env-file` 会自动将 `CROSSEX_OPTW_*`、`CROSSEX_OPTW2_*`、`CROSSEX_OPTW3_*`、`CROSSEX_BASELINE_*` 前缀注入 `os.environ`，`CROSSEX_DEPLOY_*` 同时透传给 `Engine` 与 `APIService`/`Management`，`CROSSEX_GIL_SWITCH_MS` 优先取 `.env` 再回退进程环境；其余分配器或进程级参数（如 `MALLOC_ARENA_MAX=2`、`CROSSEX_WS_DEX_PEERS`、`CROSSEX_PREWARM_GLOBAL_GAP_SECONDS`）需放在 systemd `Environment=` 中。
+
+安全首启与硬顶对齐：初始 `CROSSEX_LIVE_ENABLED=0` 保持影子模式不发实盘单；注意 **`CROSSEX_BASES` 为空表示不限制币种（按动态成交额覆盖全部合规合约），而非禁止开仓**，如需限定币种请显式填入白名单。六项 `CROSSEX_DEPLOY_*` 资金/止损硬顶留空即不启用，模板默认填入保守上限（`15/15/300/3/20/100`）；新库运行时默认值 `order_usd_max=50`、`max_total_open_usd=600` 高于模板硬顶，因 `Settings.update` 校验合并后的全量配置，首次切实盘前必须在单次原子 `PUT /api/v1/config` 中同时下调两项（如 `{"expected_version":0,"order_usd_max":15,"max_total_open_usd":300}`），否则 `can_open()` 会拒绝开仓。`BITGET_RISK_RATE_CONFIRMED` 和真实费率等仍按原验收要求处理。代码依赖 `tools/fill_sim`，但不要求启动 fill-sim 服务；`FILL_SIM_DB` 只是可选对照库。
 
 确认配置、资源和只读账户访问已获授权后，才安装 `tools/crossex_exec/deploy/crossex-exec.service` 到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 并启动服务。`ProtectHome=yes` / `ProtectSystem=strict` 仅放行 `/opt/crossex-exec/var` 写入；`PYTHONDONTWRITEBYTECODE=1` 避免在代码目录写缓存。
 

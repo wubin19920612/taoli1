@@ -871,13 +871,16 @@ def test_ws_rejection_sql(sim, monkeypatch):
                 assert eng._ws_review_reason == 'review_rejected'
             finally:
                 store.db.set_trace_callback(None)
-            return len(sql)
+            return sql
         trace(False)  # warm the same baseline, risk journal and revision caches
-        baseline = trace(False)
+        baseline_sql = trace(False)
         trace(True)
-        cached = trace(True)
-    if hasattr(store, 'review_read_cache'):
-        assert cached <= baseline * .90, (cached, baseline)
+        cached_sql = trace(True)
+    baseline, cached = len(baseline_sql), len(cached_sql)
+    assert cached <= baseline * .90, (cached, baseline)
+    assert sum('FROM meta' in q for q in cached_sql) < sum('FROM meta' in q for q in baseline_sql), (
+        cached_sql, baseline_sql)
+    assert any('PRAGMA data_version' in q for q in cached_sql), cached_sql
     print(f'ws_rejection_sql baseline={baseline} cached={cached}')
 
 

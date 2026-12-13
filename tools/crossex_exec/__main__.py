@@ -924,7 +924,7 @@ class Phase3Coordinator:
             return {}
 
     def _refresh_floors(self, *, slide_budget_seconds=None, should_yield=None):
-        if isinstance(self.engine, Engine) and self.ws is not None:
+        if self.ws is not None and isinstance(Engine, type) and isinstance(self.engine, Engine):
             more = bool(self.engine.sync_bus_floors(
                 slide_budget_seconds=slide_budget_seconds, should_yield=should_yield))
             if more:

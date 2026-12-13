@@ -854,12 +854,13 @@ class LockTests(StoreTests):
             self.assertTrue(lock._is_owned())
         self.assertEqual(store.lock_metrics()['hold_ms']['count'], before + 2)
 
-        other = self.open_store()
-        self.assertIs(other.lock, path_lock(other._baseline_path))
-        self.assertIs(type(lock._lock), type(threading.RLock()))
-        with ThreadPoolExecutor(1) as pool, lock._lock:
-            self.assertFalse(pool.submit(lock.acquire, False).result(timeout=2))
-        self.assertEqual(store.lock_metrics()['wait_ms']['count'], before + 2)
+        with Store(store._baseline_path) as other:
+            self.assertIs(other.lock, lock)
+            self.assertIs(other.lock, path_lock(store._baseline_path))
+            self.assertIs(type(lock._lock), type(threading.RLock()))
+            with ThreadPoolExecutor(1) as pool, other.lock:
+                self.assertFalse(pool.submit(lock.acquire, False).result(timeout=2))
+        self.assertGreater(store.lock_metrics()['wait_ms']['count'], before + 2)
 
 
 class AdjacentReviewTests(StoreTests):

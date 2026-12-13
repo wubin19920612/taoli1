@@ -280,7 +280,16 @@ class MakerMemoTests(unittest.TestCase):
                     args["maker_fees"].pop(args["instruments"][1 - leg].market.key)
                     quote, calls = self.run_quote(args)
                     self.assertEqual(quote["maker_leg"], leg)
-                    self.assertEqual(quote["reservation"]["maker_fee_rate"], "0")
+                    res = quote["reservation"]
+                    self.assertEqual(res["maker_fee_rate"], "0")
+                    self.assertGreater(Decimal(quote["quantity"]), 0)
+                    self.assertGreater(Decimal(quote["maker_price"]), 0)
+                    self.assertEqual(quote["hedge_limit_price"], res["hedge_limit_price"])
+                    self.assertGreater(Decimal(res["hedge_limit_price"]), 0)
+                    self.assertGreaterEqual(Decimal(quote["net_bps"]), Decimal(quote["target_net_bps"]))
+                    self.assertEqual(len(res["reserved_leg_native_qty"]), 2)
+                    self.assertEqual(Decimal(quote["quantity"]),
+                                     Decimal(res["reserved_leg_native_qty"][0]) * Decimal(args["instruments"][0].quantity_multiplier))
                     self.assertEqual(calls, 1)
 
     def test_multiplier_multilevel_step_down_and_rejection(self):
@@ -293,11 +302,23 @@ class MakerMemoTests(unittest.TestCase):
         args["taker_fees"] = [0, 0]
         args["books"][1].bids = [["100.25", ".1"], ["100.23", "10"]]
         args["values"]["min_excess_bps"] = 20
-        quote, calls = self.run_quote(args)
+        size_plan = maker.size_plan
+        checks = []
+
+        def count_checks(*a, edge_check, **kw):
+            def wrapped(q, fills, limits):
+                checks.append(fills[1]["deepest"])
+                return edge_check(q, fills, limits)
+            return size_plan(*a, edge_check=wrapped, **kw)
+
+        with patch.object(maker, "size_plan", count_checks):
+            quote, calls = self.run_quote(args)
         q = Decimal(quote["quantity"])
         self.assertLess(q, Decimal(quote["sizing"]["stepped_down_from"]))
         self.assertEqual(q, Decimal(quote["reservation"]["reserved_leg_native_qty"][1]) * 1000)
-        self.assertGreaterEqual(calls, 1)
+        # Final pricing() reuses the memoized winning depth instead of calling _reserved_edge a 3rd time.
+        self.assertEqual(calls, len(set(checks)))
+        self.assertEqual(calls, 2)
         args["values"]["min_excess_bps"] = 22
         self.run_quote(args, "^review_rejected$")
         args["open_interests"] = [None, None]

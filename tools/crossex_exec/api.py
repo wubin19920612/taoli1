@@ -205,7 +205,7 @@ class APIService:
         self.bind = parse_bind(config.get('CROSSEX_EXEC_API_BIND'))
         self.view = JournalView(path, config)
         self.management = Management(path,equity_admin,external_admin,stop_file=self.view.stop_file,
-                                     env_mode=config.get('CROSSEX_PHASE3_MODE'), wake_hub=wake_hub)
+                                     env_mode=config.get('CROSSEX_PHASE3_MODE'), wake_hub=wake_hub, config=config)
         self.logger = logger
         self.redactor = Redactor()
         self.redactor.register(*(v for k, v in config.items()

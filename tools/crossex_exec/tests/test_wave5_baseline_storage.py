@@ -328,6 +328,16 @@ class TestWave5InflightLifecycleAndDiagnostics(unittest.TestCase):
                 self.assertIsNone(observed['inflight_during_prune'])
                 self.assertIn('floor_refresh', observed['hub_before_prune'])
                 self.assertIsNone(bl._inflight_round_at())
+
+                # Verify **kwargs wrappers on _persist_baseline_round still receive on_published.
+                hub_events.clear()
+                observed.clear()
+                orig_persist = eng._persist_baseline_round
+                eng._persist_baseline_round = lambda *a, **kw: orig_persist(*a, **kw)
+                with patch.object(store, 'prune_expired_baseline_samples', side_effect=spy_prune):
+                    eng._refresh_baseline_round()
+                self.assertIsNone(observed['inflight_during_prune'])
+                self.assertIn('floor_refresh', observed['hub_before_prune'])
             finally:
                 store.close()
 

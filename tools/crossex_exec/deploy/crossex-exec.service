@@ -9,7 +9,6 @@ Type=simple
 User=crossex-exec
 Group=crossex-exec
 WorkingDirectory=/opt/crossex-exec
-ExecStartPre=/usr/bin/test -f /opt/crossex-exec/var/crossex-exec.db
 ExecStartPre=/usr/bin/test -f /opt/crossex-exec/crossex-exec.env
 ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /opt/crossex-exec/crossex-exec.env
 Restart=on-failure
@@ -29,12 +28,13 @@ ReadWritePaths=/opt/crossex-exec/var
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 StandardOutput=journal
 StandardError=journal
-# Process-level runtime/allocator env vars must be set here (not only in --env-file).
+# Process-only allocator and prewarm/WS env vars (not auto-forwarded from --env-file).
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=MALLOC_ARENA_MAX=2
-Environment=CROSSEX_GIL_SWITCH_MS=2
 Environment=CROSSEX_PREWARM_GLOBAL_GAP_SECONDS=0.30
 Environment=CROSSEX_WS_DEX_PEERS=3
+# Default GIL switch interval (overridden if CROSSEX_GIL_SWITCH_MS is also set in --env-file).
+Environment=CROSSEX_GIL_SWITCH_MS=2
 
 [Install]
 WantedBy=multi-user.target

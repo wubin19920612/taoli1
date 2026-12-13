@@ -225,3 +225,37 @@ class DeploymentAdmissionTests(unittest.TestCase):
             self.assertTrue(engine.can_open())
             engine.check_send_config({}, [])
             alert.assert_not_called()
+
+    def test_management_and_api_service_enforce_file_config_ceilings_without_process_env(self):
+        import tempfile
+        from tools.crossex_exec.api import APIService
+        from tools.crossex_exec.management import Management
+
+        file_cfg = dict(
+            CAPS,
+            CROSSEX_EXEC_API_TOKEN='read-tok',
+            CROSSEX_EXEC_ADMIN_TOKEN='admin-tok',
+            CROSSEX_EXEC_API_BIND='127.0.0.1:8795',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / 'caps.db'
+            with Store(db_path):
+                pass
+            with patch.dict(os.environ, {}, clear=True):
+                svc = APIService(file_cfg, db_path, lambda *a, **kw: None)
+                try:
+                    described = svc.management.get('config')
+                    self.assertEqual(described['deployment_ceilings'], SAFE)
+                    version = described['version']
+                    with self.assertRaisesRegex(ValueError, '^deployment_cap_exceeded$'):
+                        svc.management.write(('config',), dict(expected_version=version, order_usd_max=16,
+                                                               max_total_open_usd=300))
+                    updated = svc.management.write(('config',), dict(expected_version=version, order_usd_max=15,
+                                                                     max_total_open_usd=300))
+                    self.assertEqual(updated['values']['order_usd_max'], 15)
+                    self.assertEqual(updated['values']['max_total_open_usd'], 300)
+                finally:
+                    svc.close()
+                # Backward-compatible Management(path) without config keeps os.environ fallback.
+                mgmt_default = Management(db_path)
+                self.assertNotIn('deployment_ceilings', mgmt_default.get('config'))

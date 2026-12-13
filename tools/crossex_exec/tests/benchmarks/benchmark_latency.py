@@ -1,4 +1,4 @@
-"""Offline steady-state WS latency through Phase3Coordinator.run. Run with python -m tools.crossex_exec.tests.benchmarks.benchmark_latency."""
+"""Offline steady-state WS latency through Phase3Coordinator.run (retired always-on OptW switches are active in both groups; compare isolates WS burst and optional GIL switch interval). Run with python -m tools.crossex_exec.tests.benchmarks.benchmark_latency."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, redirect_stdout

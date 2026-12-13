@@ -4441,11 +4441,7 @@ class Engine:
                       quotes_valid=lambda: started <= self.clock() <= started + 20,
                       on_v2_error=self._baseline_v2_error)
             if on_published is not None:
-                try:
-                    if 'on_published' in inspect.signature(self.baseline.record_pipeline).parameters:
-                        kw['on_published'] = on_published
-                except (TypeError, ValueError):
-                    pass
+                kw.update(_supported_options(self.baseline.record_pipeline, on_published=on_published))
             self.baseline.record_pipeline(
                 mids, bases, started, observations, sample_now, pinned, **kw)
             return
@@ -4497,12 +4493,7 @@ class Engine:
                 except Exception as error:
                     observations, sample_now = (), started
                     self._baseline_v2_error(error)
-                persist_kw = {}
-                try:
-                    if 'on_published' in inspect.signature(self._persist_baseline_round).parameters:
-                        persist_kw['on_published'] = _on_published
-                except (TypeError, ValueError):
-                    pass
+                persist_kw = _supported_options(self._persist_baseline_round, on_published=_on_published)
                 self._persist_baseline_round(mids, bases, started, observations, sample_now, **persist_kw)
                 if not prune_outside:
                     self._prune_history_if_due()
