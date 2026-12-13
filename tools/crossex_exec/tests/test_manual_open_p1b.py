@@ -88,6 +88,19 @@ def test_isolation(service, slot):
         list(pool.map(summary, range(6)))
 
 
+def test_concurrent_slow_monitor_reads_do_not_503_or_starve_manual(service):
+    orig = service.view.get
+    def slow_get(endpoint, query):
+        time.sleep(.08)
+        return orig(endpoint, query)
+    service.view.get = slow_get
+    with ThreadPoolExecutor(7) as pool:
+        mon = [pool.submit(call, service, ep) for ep in ('summary', 'positions', 'trades', 'stats', 'summary', 'positions')]
+        man = pool.submit(call, service, ROOT + 'candidates?q=btc')
+        assert man.result()[0] == 200
+        assert [f.result()[0] for f in mon] == [200] * 6
+
+
 def test_admission(service):
     status, data = call(service, ROOT+'candidates?q=btc')
     assert status == 200 and data['items'][0]['pair_ref'] == REF

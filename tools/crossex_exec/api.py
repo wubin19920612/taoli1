@@ -54,8 +54,8 @@ class _BoundedServer(HTTPServer):
     timeout = .2
 
     def __init__(self, *args, **kwargs):
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='exec-http')
-        self.capacity = threading.BoundedSemaphore(4)
+        self.pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix='exec-http')
+        self.capacity = threading.BoundedSemaphore(8)
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
@@ -210,7 +210,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {'error': 'invalid_body'})
             return self.reply(400, {'error': 'invalid_query'})
         slot = service.admin_write_slot if route else service.manual_read_slot if manual else service.monitor_read_slot
-        if not slot.acquire(timeout=1.0 if manual or route else .025):
+        if not slot.acquire(timeout=1.0 if manual or route else 1.8):
             return self.reply(503, {'error': 'busy' if manual or route else 'temporarily_unavailable'})
         try:
             status = 200
