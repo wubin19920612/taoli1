@@ -477,9 +477,10 @@ class MarketData:
             self.pool.shutdown(wait=False)
             self.opening_pool.shutdown(wait=False)
 
-    def batch(self,items,priority=1,partial=False,*,opening_books=False,timings=None,deadline=None,errors=None):
+    def batch(self,items,priority=1,partial=False,*,opening_books=False,timings=None,deadline=None,errors=None,error_types=None):
         """Optional errors follow job order, with None for a successful result."""
         failed_jobs = []
+        failed_details = [] if error_types is not None else None
         queue,pool=(self.opening_queue,self.opening_pool) if opening_books else (self.queue,self.pool)
         with queue.lock:
             jobs=[queue.submit(ex,url,priority,convert,opening_book=opening_books) for ex,url,convert in items]
@@ -499,8 +500,15 @@ class MarketData:
             except Exception as error:
                 if errors is not None:
                     failed_jobs.append((len(results), type(error)))
+                if failed_details is not None:
+                    failed_details.append((len(results), type(error), str(error)[:48]))
                 if not partial:
                     _publish_job_errors(errors, failed_jobs, len(results)+1)
+                    if failed_details is not None:
+                        kinds = [None] * (len(results) + 1)
+                        for idx, etype, emsg in failed_details:
+                            kinds[idx] = (etype, emsg)
+                        _extend_diagnostics(error_types, kinds)
                     raise ValueError('public_data_unavailable') from None
                 results.append(None)
             if opening_books and timings is not None:
@@ -509,6 +517,11 @@ class MarketData:
                 timings.append(dict(queue_wait_ms=None if sent is None else round((sent-j.queued_at)*1000,1),
                                     wire_ms=None if returned is None else round((returned-sent)*1000,1),
                                     limiter_blocked=j.limiter_blocked))
+        if failed_details is not None:
+            kinds = [None] * len(results)
+            for idx, etype, emsg in failed_details:
+                kinds[idx] = (etype, emsg)
+            _extend_diagnostics(error_types, kinds)
         if type(errors) is _DeferredBatchErrors:
             return _PartialBatch(results, failed_jobs) if failed_jobs else results
         _publish_job_errors(errors, failed_jobs, len(results))
@@ -667,12 +680,14 @@ class MarketData:
     def books(self,instruments):
         return self._books(instruments,parse_book)
 
-    def opening_books(self,instruments,*,timings=None,deadline=None,errors=None):
+    def opening_books(self,instruments,*,timings=None,deadline=None,errors=None,error_types=None):
         options = {}
         if deadline is not None:
             options['deadline'] = deadline
         if errors is not None:
             options['errors'] = errors
+        if error_types is not None:
+            options['error_types'] = error_types
         return self._books(instruments,parse_execution_book,opening_books=True,timings=timings,**options)
 
     def peer_reference_books(self, instruments, *, deadline=None, errors=None, mono_out=None):
@@ -711,10 +726,12 @@ class MarketData:
                               priority=0,partial=True,**batch_options)
         timings_out = batch_options.get('timings')
         errors_out = batch_options.get('errors')
+        error_types_out = batch_options.get('error_types')
         cex_items = []
         cex_indices = []
         cex_timings = [] if timings_out is not None else None
         cex_errors = [] if errors_out is not None else None
+        cex_error_types = [] if error_types_out is not None else None
         for idx, i in enumerate(instruments):
             if i.market.exchange not in DEX_EXCHANGES:
                 cex_indices.append(idx)
@@ -726,16 +743,21 @@ class MarketData:
             cex_opts['timings'] = cex_timings
         if cex_errors is not None:
             cex_opts['errors'] = cex_errors
+        if cex_error_types is not None:
+            cex_opts['error_types'] = cex_error_types
         cex_results = self.batch(cex_items, priority=0, partial=True, **cex_opts) if cex_items else []
         results = [None] * len(instruments)
         per_timing = [None] * len(instruments)
         per_error = [None] * len(instruments)
+        per_error_type = [None] * len(instruments)
         for pos, idx in enumerate(cex_indices):
             results[idx] = cex_results[pos]
             if cex_timings is not None and pos < len(cex_timings):
                 per_timing[idx] = cex_timings[pos]
             if cex_errors is not None and pos < len(cex_errors):
                 per_error[idx] = cex_errors[pos]
+            if cex_error_types is not None and pos < len(cex_error_types):
+                per_error_type[idx] = cex_error_types[pos]
         deadline = batch_options.get('deadline')
         for idx, i in enumerate(instruments):
             ex = i.market.exchange
@@ -755,12 +777,15 @@ class MarketData:
                 results[idx] = parse_hl_l2_book(i.market.raw_symbol, raw_data, self.clock())
             except Exception as exc:
                 results[idx] = None
-                per_error[idx] = type(exc)
+                per_error[idx] = 'timeout' if isinstance(exc, TimeoutError) else 'request_failed'
+                per_error_type[idx] = (type(exc), str(exc)[:48])
             per_timing[idx] = dict(queue_wait_ms=0.0, wire_ms=round((time.monotonic() - t0) * 1000, 1), limiter_blocked=False)
         if timings_out is not None:
             timings_out.extend(per_timing)
         if errors_out is not None:
             errors_out.extend(per_error)
+        if error_types_out is not None:
+            error_types_out.extend(per_error_type)
         return results
 
     def baseline_quotes(self,bases):

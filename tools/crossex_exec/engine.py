@@ -84,6 +84,10 @@ from .open_interest import check_gate_send_oi, is_oi_routed, record_oi_failure
 from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
 
 _ORIG_UNIVERSE_MAPPINGS = Universe.mappings
+_ORIG_UNIVERSE_DECISIONS_RO = Universe._decisions_ro
+_ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
+_ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
+_ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
 from .external_accounting import ExternalAccounting
 from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
@@ -398,7 +402,8 @@ _HedgeShadowPrefetch = namedtuple(
 )
 _StalePrefetchRecord = namedtuple(
     '_StalePrefetchRecord',
-    'gen pair_id maker_cid market_key ws_session phase3_version expected_epoch book fetched_mono adverse remaining_qty',
+    'gen pair_id maker_cid market_key ws_session phase3_version expected_epoch book fetched_mono adverse remaining_qty sync_token',
+    defaults=(None,),
 )
 
 
@@ -1770,7 +1775,7 @@ class Engine:
                         raise ValueError('total_notional_limit')
             return available
 
-    def fetch_opening_books(self,instruments,*,timings=None,timeout_seconds=None,errors=None):
+    def fetch_opening_books(self,instruments,*,timings=None,timeout_seconds=None,errors=None,error_types=None):
         # Both legs are refreshed together under the shared public limiter.
         try:
             fetch=getattr(self.market,'opening_books',None)
@@ -1780,6 +1785,8 @@ class Engine:
                     options['deadline'] = time.monotonic() + float(timeout_seconds)
                 if errors is not None:
                     options['errors'] = errors
+                if error_types is not None:
+                    options['error_types'] = error_types
                 books = fetch(instruments, **_supported_options(fetch, **options))
             else:
                 books = self.market.books(instruments)
@@ -2452,11 +2459,12 @@ class Engine:
         if (isinstance(universe, Universe)
                 and getattr(universe, 'store', None) is store
                 and method_unhooked(universe, 'mappings', _ORIG_UNIVERSE_MAPPINGS)
-                and '_decisions_ro' not in getattr(universe, '__dict__', {})
+                and method_unhooked(universe, '_decisions_ro', _ORIG_UNIVERSE_DECISIONS_RO)
                 and isinstance(store, Store)
                 and method_unhooked(store, 'meta', _ORIG_STORE_META)
-                and 'mapping_snapshot' not in getattr(store, '__dict__', {})
-                and 'symbol_mappings_snapshot' not in getattr(store, '__dict__', {})):
+                and method_unhooked(store, 'mapping_snapshot', _ORIG_STORE_MAPPING_SNAPSHOT)
+                and method_unhooked(store, 'symbol_mappings_snapshot', _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT)
+                and method_unhooked(store, 'universe_decisions_snapshot', _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT)):
             try:
                 with store.lock:
                     if not store.db.in_transaction or store._in_clean_read_snapshot() or store._in_clean_prewrite_txn():
@@ -6590,8 +6598,17 @@ class Engine:
             if not 0 <= now - candidate.received_at <= 1:
                 del self._ws_preflight_retry[key]
                 self._ws_indep_reject.pop(key, None)
-                self._ws_retry_ready.discard(key)
+                if key not in self._ws_bitget_settings_retry:
+                    self._ws_retry_ready.discard(key)
                 self.ws_diag_counts['stale_dropped'] += 1
+        bg_retry = getattr(self, '_ws_bitget_settings_retry', None)
+        if bg_retry:
+            for key, (candidate, _) in list(bg_retry.items()):
+                if not 0 <= now - candidate.received_at <= 1:
+                    del bg_retry[key]
+                    if key not in self._ws_preflight_retry:
+                        self._ws_retry_ready.discard(key)
+                    self.ws_diag_counts['stale_dropped'] += 1
 
     def _ws_prewarm_updated(self, source, keys):
         with self._ws_retry_lock:
@@ -6608,8 +6625,11 @@ class Engine:
             if not self._ws_retry_ready or os.environ.get('CROSSEX_OPTW_REJECT_PREFLIGHT') == '0':
                 return
             self._expire_ws_retries(self.clock())
+            bg_retry = getattr(self, '_ws_bitget_settings_retry', None)
             for key in list(self._ws_retry_ready):
                 entry = self._ws_preflight_retry.get(key)
+                if entry is None and bg_retry is not None:
+                    entry = bg_retry.get(key)
                 if entry is None:
                     self._ws_retry_ready.discard(key)
                     continue
@@ -6618,11 +6638,14 @@ class Engine:
 
     def _requeue_ws_preflight(self, key, candidate, legs):
         self._ws_indep_reject.pop(key, None)
+        bg_retry = getattr(self, '_ws_bitget_settings_retry', None)
         # CandidateBus.pop still checks epochs and live FX. Insert only while
         # this exact crossing is active, and never overwrite a newer WS hint.
         bus = self.ws_books.bus if self.ws_books is not None else None
         if bus is None:
             self._ws_preflight_retry.pop(key, None)
+            if bg_retry is not None:
+                bg_retry.pop(key, None)
             self._ws_retry_ready.discard(key)
             return True
         with bus._lock:
@@ -6631,10 +6654,14 @@ class Engine:
                     or crossing.first_seen_at != candidate.first_seen_at
                     or any(bus._instruments.get(i.market.key) != i for i in legs)):
                 self._ws_preflight_retry.pop(key, None)
+                if bg_retry is not None:
+                    bg_retry.pop(key, None)
                 self._ws_retry_ready.discard(key)
                 return True
             if not 0 <= self.clock() - candidate.received_at <= 1:
                 self._ws_preflight_retry.pop(key, None)
+                if bg_retry is not None:
+                    bg_retry.pop(key, None)
                 self._ws_retry_ready.discard(key)
                 self.ws_diag_counts['stale_dropped'] += 1
                 return True
@@ -6643,6 +6670,8 @@ class Engine:
             self._ws_recent[key] = None
             if key in bus._pending:
                 self._ws_preflight_retry.pop(key, None)
+                if bg_retry is not None:
+                    bg_retry.pop(key, None)
                 self._ws_retry_ready.discard(key)
                 return True
             if len(bus._pending) >= bus.capacity:
@@ -6651,6 +6680,8 @@ class Engine:
                 return False
             bus._pending[key] = candidate
             self._ws_preflight_retry.pop(key, None)
+            if bg_retry is not None:
+                bg_retry.pop(key, None)
             self._ws_retry_ready.discard(key)
         bus.hub.notify('candidate')
         return True
@@ -6682,26 +6713,26 @@ class Engine:
         retry = getattr(self, '_ws_bitget_settings_retry', None)
         if retry is None:
             return
+        # 锁外读取停止状态，避免在 _ws_retry_lock 内嵌套获取 store.lock。
+        stops_active = bool(getattr(self, 'stops', None))
         key = (candidate.buy_key, candidate.sell_key)
         with self._ws_retry_lock:
             now = self.clock()
-            for old_key, (old_cand, _) in list(retry.items()):
-                if not 0 <= now - old_cand.received_at <= 1:
-                    del retry[old_key]
+            self._expire_ws_retries(now)
             if not 0 <= now - candidate.received_at <= 1:
                 return
             retry[key] = (candidate, tuple(legs))
             retry.move_to_end(key)
             if len(retry) > 32:
-                retry.popitem(last=False)
+                evicted_key, _ = retry.popitem(last=False)
+                if evicted_key not in self._ws_preflight_retry:
+                    self._ws_retry_ready.discard(evicted_key)
             if (getattr(self.accounts, '_bitget_settings_version', 0) != seen_ver
                     and getattr(self.accounts, '_bitget_settings_cache', None) is not None
                     and getattr(self.accounts, '_bitget_leverage_writes_inflight', 0) == 0
                     and not getattr(self, 'shutdown_requested', False)
-                    and not getattr(self, 'stops', None)):
-                entry = retry.pop(key, None)
-                if entry is not None:
-                    self._requeue_ws_preflight(key, entry[0], entry[1])
+                    and not stops_active):
+                self._requeue_ws_preflight(key, candidate, tuple(legs))
 
     def _on_bitget_settings_ready(self):
         retry = getattr(self, '_ws_bitget_settings_retry', None)
@@ -6711,11 +6742,10 @@ class Engine:
             if not retry:
                 return
             now = self.clock()
-            items = list(retry.items())
-            retry.clear()
-            for key, (candidate, legs) in items:
-                if 0 <= now - candidate.received_at <= 1:
-                    self._requeue_ws_preflight(key, candidate, legs)
+            self._expire_ws_retries(now)
+            for key, (candidate, legs) in list(retry.items()):
+                if not self._requeue_ws_preflight(key, candidate, legs):
+                    break
 
     def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None, sample_times=None):
         is_v2 = self._uses_v2_baseline(instruments)
@@ -9047,6 +9077,10 @@ class Engine:
             pending = getattr(self, '_stale_sync_pending', None)
             if pending is not None and candidate_gen in pending:
                 pend_entry = pending[candidate_gen]
+                rec_sync_tok = getattr(candidate_rec, 'sync_token', None)
+                if rec_sync_tok is not None and rec_sync_tok is not pend_entry.get('token'):
+                    # 旧宽限窗令牌的预取结果禁止跨窗口救援新宽限窗。
+                    return None, 'cache_miss'
                 if time.monotonic() >= pend_entry['deadline_mono']:
                     # 宽限窗已逾期：即使迟到 REST 刚落盘也不得再续住挂单（fail-closed）。
                     pending.pop(candidate_gen, None)
@@ -9536,6 +9570,7 @@ class Engine:
                 existing = inflight.get(pair_id)
                 if existing is not None:
                     counts['skipped_inflight'] += 1
+                    existing_sync_tok = existing[9] if len(existing) > 9 else None
                     same_owner = (
                         existing[2] == gen
                         and existing[3] == market_key
@@ -9543,6 +9578,7 @@ class Engine:
                         and existing[5] == phase3_version
                         and existing[6] == expected_epoch
                         and existing[7] == task_fault_ver
+                        and (existing_sync_tok is None or existing_sync_tok is sync_token)
                     )
                     if bypass_cooldown and not same_owner:
                         _mark_sync_failed_locked()
@@ -9581,7 +9617,7 @@ class Engine:
                     last_at[pair_id] = now
                     inflight[pair_id] = (
                         now + timeout, token, gen, market_key, ws_session,
-                        phase3_version, expected_epoch, task_fault_ver, _PREFETCH_SUBMITTING,
+                        phase3_version, expected_epoch, task_fault_ver, _PREFETCH_SUBMITTING, sync_token,
                     )
                     if is_live and bypass_cooldown:
                         counts['live_sync_submit'] += 1
@@ -9619,7 +9655,7 @@ class Engine:
                 else:
                     inflight[pair_id] = (
                         now + timeout, token, gen, market_key, ws_session,
-                        phase3_version, expected_epoch, task_fault_ver, future,
+                        phase3_version, expected_epoch, task_fault_ver, future, sync_token,
                     )
             counts['triggered'] += 1
 
@@ -9681,11 +9717,11 @@ class Engine:
         fetched_mono = None
         should_wake = False
         timings_out = []
-        errors_out = []
+        error_types_out = []
         try:
             if method_unhooked(self, 'fetch_opening_books', _ORIG_ENGINE_FETCH_OPENING_BOOKS):
                 rest_book = self.fetch_opening_books(
-                    [hedge_inst], timings=timings_out, timeout_seconds=timeout, errors=errors_out
+                    [hedge_inst], timings=timings_out, timeout_seconds=timeout, error_types=error_types_out
                 )[0]
             else:
                 rest_book = self.fetch_opening_books([hedge_inst], timeout_seconds=timeout)[0]
@@ -9714,12 +9750,22 @@ class Engine:
                 outcome = 'rest_fresh_adverse'
         except Exception as exc:
             t_row = timings_out[0] if timings_out and isinstance(timings_out[0], dict) else None
-            err_cls = errors_out[0] if errors_out and isinstance(errors_out[0], type) else None
-            if t_row and t_row.get('limiter_blocked'):
+            raw_et = error_types_out[0] if error_types_out else None
+            if isinstance(raw_et, tuple) and len(raw_et) == 2 and isinstance(raw_et[0], type):
+                err_cls, err_msg = raw_et[0], str(raw_et[1] or '')
+            elif isinstance(raw_et, type):
+                err_cls, err_msg = raw_et, ''
+            else:
+                err_cls, err_msg = None, ''
+            if ((t_row and t_row.get('limiter_blocked'))
+                    or (err_cls is not None and err_cls.__name__ == 'RateLimited')
+                    or type(exc).__name__ == 'RateLimited'):
                 rest_err_kind = 'rest_err_limiter'
             elif (err_cls is not None and issubclass(err_cls, TimeoutError)) or isinstance(exc, TimeoutError):
                 rest_err_kind = 'rest_err_timeout'
-            elif (err_cls is not None and issubclass(err_cls, OSError)) or isinstance(exc, OSError):
+            elif ((err_cls is not None and issubclass(err_cls, OSError))
+                  or isinstance(exc, OSError)
+                  or (err_cls is ValueError and (err_msg == 'network_error' or err_msg.startswith('http_')))):
                 rest_err_kind = 'rest_err_http'
             elif ((err_cls is not None and issubclass(err_cls, (ValueError, KeyError, TypeError, IndexError, ArithmeticError)))
                   or (isinstance(exc, (ValueError, KeyError, TypeError, IndexError, ArithmeticError))
@@ -9734,6 +9780,12 @@ class Engine:
                     err_sub[rest_err_kind] += 1
                 if elapsed_ms is not None:
                     latency.append(elapsed_ms)
+                pending_map = getattr(self, '_stale_sync_pending', None)
+                pend = pending_map.get(gen) if (pending_map is not None and gen is not None) else None
+                sync_token_current = (
+                    sync_token is None
+                    or (pend is not None and pend.get('token') is sync_token)
+                )
                 if (mode == 'live'
                         and gen is not None
                         and pair_id is not None
@@ -9751,13 +9803,13 @@ class Engine:
                             self._stale_adverse_cache[gen] = _StalePrefetchRecord(
                                 gen, pair_id, maker_cid, hedge_inst.market.key,
                                 ws_session, phase3_version, expected_epoch,
-                                rest_book, fetched_mono, True, remaining_qty,
+                                rest_book, fetched_mono, True, remaining_qty, sync_token,
                             )
                             self._stale_prefetch_cache.pop(gen, None)
                             self._stale_fault_ver = getattr(self, '_stale_fault_ver', 0) + 1
                             counts['live_adverse_wake'] += 1
                             should_wake = True
-                        elif gen not in self._stale_adverse_cache:
+                        elif gen not in self._stale_adverse_cache and sync_token_current:
                             prev = self._stale_prefetch_cache.get(gen)
                             if prev is None or fetched_mono >= prev.fetched_mono:
                                 if gen not in self._stale_prefetch_cache and len(self._stale_prefetch_cache) >= 4:
@@ -9766,11 +9818,9 @@ class Engine:
                                 self._stale_prefetch_cache[gen] = _StalePrefetchRecord(
                                     gen, pair_id, maker_cid, hedge_inst.market.key,
                                     ws_session, phase3_version, expected_epoch,
-                                    rest_book, fetched_mono, False, remaining_qty,
+                                    rest_book, fetched_mono, False, remaining_qty, sync_token,
                                 )
                 if mode == 'live' and gen is not None:
-                    pending_map = getattr(self, '_stale_sync_pending', None)
-                    pend = pending_map.get(gen) if pending_map is not None else None
                     if (pend is not None
                             and pend['pair_id'] == pair_id
                             and pend['maker_cid'] == maker_cid
@@ -10004,6 +10054,8 @@ class Engine:
                 self._cancel_maker(pair,row,'fill_lock_cancel')
             elif seen and now-pair.setdefault('oldest_unhedged_at', now) >= 1:
                 self._cancel_maker(pair,row,'dust_timeout')
+            elif phase == 'RESTING' and now >= pair['expires_at']:
+                self._cancel_maker(pair,row,'maker_ttl')
             else:
                 mode = _safe_stale_prefetch_mode()
                 hedge_inst = instruments[hedge_leg]

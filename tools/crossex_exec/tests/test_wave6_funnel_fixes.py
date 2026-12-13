@@ -269,20 +269,62 @@ class TestWave61BitgetSettingsCache(unittest.TestCase):
         self.assertGreaterEqual(diag['prewarm_skip_write'], 1)
         self.assertGreaterEqual(diag['snapshot_skip_write'], 1)
         self.assertGreaterEqual(diag['cache_miss_write_inflight'], 1)
-        # 确认完成后热路径 cache_only 立即可命中
+        # 确认完成后热路径 cache_only 立即可命中，且 bitget_symbol_configs 保持 3x
         acct.check_instruments([inst], use_cached_settings=True, cache_only=True)
+        self.assertEqual(acct.bitget_symbol_configs['ETHUSDT'], {'marginMode': 'crossed', 'leverage': '3'})
 
-        # 审计（finish）失败时必须在释放写屏障前失效缓存（fail-closed）
+        # P2-01: 写后确认成功、审计尚未结束时并发执行 prewarm，不得把 bitget_symbol_configs 清成 {}
         lev_state['val'] = '20'
-        readback_started['n'] = 1  # 跳过阻塞
+        readback_started['n'] = 1
+        orig_finish = _LeverageAttempt.finish
+        def finish_with_prewarm(attempt_self, err):
+            if err is None:
+                acct.prewarm_bitget_settings('ETHUSDT')
+            return orig_finish(attempt_self, err)
+        with patch.object(_LeverageAttempt, 'finish', finish_with_prewarm):
+            acct.ensure_opening_leverage([('bitget', 'ETHUSDT')], store, lambda: True, instruments=(inst,))
+        self.assertEqual(acct.bitget_symbol_configs['ETHUSDT'], {'marginMode': 'crossed', 'leverage': '3'})
+
+        # P2-01: 审计（finish）失败时必须在释放写屏障前同时失效缓存和 bitget_symbol_configs（fail-closed）
+        lev_state['val'] = '20'
         with patch.object(_LeverageAttempt, 'finish', side_effect=RuntimeError('audit_boom')):
             with self.assertRaisesRegex(ValueError, 'leverage_set_failed'):
                 acct.ensure_opening_leverage([('bitget', 'ETHUSDT')], store, lambda: True, instruments=(inst,))
         self.assertEqual(acct._bitget_leverage_writes_inflight, 0)
         self.assertIsNone(acct._bitget_settings_cache)
+        self.assertNotIn('ETHUSDT', acct.bitget_symbol_configs)
         with self.assertRaises(BitgetLeverageSkipped) as ctx2:
             acct.check_instruments([inst], use_cached_settings=True, cache_only=True)
         self.assertEqual(ctx2.exception.cause, 'settings_cache_miss')
+
+    def test_p1_01_stale_response_and_owner_swap_rejected_by_check_instruments(self):
+        """P1-01 回归：61s 过期响应与请求期间切换 Bitget 实例均必须拒绝杠杆放行与配置落盘。"""
+        now_box = [100.0]
+        def slow_settings():
+            now_box[0] += 61.0
+            return _bitget_settings_payload('ETHUSDT', '2')
+        acct, bg1, _, inst, _ = self._make_accounts(slow_settings, now_ref=now_box)
+        self.addCleanup(acct.close)
+
+        with self.assertRaises(BitgetLeverageSkipped) as ctx:
+            acct.check_instruments([inst])
+        self.assertEqual(ctx.exception.cause, 'settings_read_failed')
+        self.assertNotIn('ETHUSDT', acct.bitget_symbol_configs)
+        self.assertEqual(acct.bitget_settings_diag()['stale_response_rejected'], 1)
+
+        # 请求期间替换 Bitget 实例（新实例为 20x，旧实例返回 3x）：必须拒绝放行
+        now_box[0] = 300.0
+        bg2_http = _FakeBitgetHTTP(lambda: _bitget_settings_payload('ETHUSDT', '20'))
+        bg2 = Bitget(bg2_http, mode='one_way_mode')
+        def swap_settings():
+            acct.bitget = bg2
+            return _bitget_settings_payload('ETHUSDT', '3')
+        bg1.http._settings_fn = swap_settings
+        acct.bitget = bg1
+        with self.assertRaises(BitgetLeverageSkipped) as ctx2:
+            acct.check_instruments([inst])
+        self.assertEqual(ctx2.exception.cause, 'settings_read_failed')
+        self.assertNotIn('ETHUSDT', acct.bitget_symbol_configs)
 
     def test_bitget_settings_recovery_requeue_in_engine(self):
         store = Store(':memory:')
@@ -334,6 +376,19 @@ class TestWave61BitgetSettingsCache(unittest.TestCase):
         eng._on_bitget_settings_ready()
         self.assertEqual(bus._pending, {})
         self.assertEqual(hub_notified, [])
+
+        # P2-02: 总线满时保留候选直到腾出槽位后经 _drain_ws_preflight_retries 入队
+        bus.capacity = 1
+        bus._pending[('other', 'pair')] = object()
+        eng._ws_bitget_settings_retry[key] = (cand, (inst_a, inst_b))
+        eng._on_bitget_settings_ready()
+        self.assertIn(key, eng._ws_bitget_settings_retry)
+        self.assertIn(key, eng._ws_retry_ready)
+        bus._pending.clear()
+        eng._drain_ws_preflight_retries()
+        self.assertIn(key, bus._pending)
+        self.assertNotIn(key, eng._ws_bitget_settings_retry)
+        self.assertNotIn(key, eng._ws_retry_ready)
 
 
 class TestWave62BaselineProofs(unittest.TestCase):
@@ -599,6 +654,20 @@ class TestWave63LatencyAndTelemetry(unittest.TestCase):
         c3 = eng._optw3_confirmed_map()
         self.assertEqual(dict(c3), {})
 
+        # P2-03: monkeypatch universe_decisions_snapshot 时必须绕过缓存，不得返回旧映射
+        store.set_meta('symbol_mappings', {
+            'm1': {
+                'id': 'm1', 'base': 'PEPE', 'status': 'confirmed', 'available': True, 'at': NOW,
+                'legs': [
+                    {'market_key': inst_a.market.key, 'quantity_multiplier': '1000'},
+                    {'market_key': inst_b.market.key, 'quantity_multiplier': '1'},
+                ],
+            }
+        })
+        self.assertIn(inst_a.market.key, eng._optw3_confirmed_map())
+        with patch.object(store, 'universe_decisions_snapshot', return_value={'PEPE': {'category': 'commodity'}}):
+            self.assertEqual(dict(eng._optw3_confirmed_map()), {})
+
     def test_stale_prefetch_sync_token_isolation_and_rest_error_subreasons(self):
         store = Store(':memory:')
         self.addCleanup(store.close)
@@ -646,6 +715,105 @@ class TestWave63LatencyAndTelemetry(unittest.TestCase):
         self.assertEqual(diag['rest_error_subreasons'], {
             'rest_err_timeout': 1, 'rest_err_http': 1, 'rest_err_parse': 1,
         })
+
+    def test_p1_02_stale_sync_token_cannot_reuse_publish_or_rescue_new_window(self):
+        """P1-02 回归：旧宽限窗 token A 的在途任务/缓存不得复用、发布或救援新宽限窗 token B。"""
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        inst_h = _make_inst('binance', 'ETH', 'USDT', 'ETHUSDT')
+        market = SimpleNamespace(mapping={inst_h.market.key: inst_h}, close=lambda: None)
+        eng = Engine(store, market, SimpleNamespace(cross=Mock(), bitget=Mock(), close=lambda: None), clock=lambda: NOW,
+                     config={'CROSSEX_RISK_SCOPE': 'dedicated_account'})
+        self.addCleanup(eng.close)
+
+        tok_a = object()
+        tok_b = object()
+        gen = 9
+        pair = {'id': 'p9', 'maker_cid': 'c9'}
+        eng.ws_session = 's1'
+        eng.phase3_version = 1
+        eng._stale_prefetch_active_gen[('p9', 'c9')] = gen
+        eng._stale_sync_pending[gen] = {
+            'token': tok_b, 'deadline_mono': time.monotonic() + 5,
+            'pair_id': 'p9', 'maker_cid': 'c9', 'market_key': inst_h.market.key,
+            'ws_session': 's1', 'phase3_version': 1, 'expected_epoch': (1, 1),
+            'fault_ver': 0, 'completed': False, 'submit_failed': False,
+        }
+        # 1) token A 仍在途时，token B 提交不得复用（live_sync_wait 保持 0 且 B 标记 submit_failed）
+        eng._stale_prefetch_inflight['p9'] = (
+            time.monotonic() + 5, object(), gen, inst_h.market.key,
+            's1', 1, (1, 1), 0, engine_mod._PREFETCH_SUBMITTING, tok_a,
+        )
+        eng._maybe_submit_hedge_shadow_prefetch(
+            pair, inst_h, {'hedge_leg': 1}, dec('1'), 1.0,
+            mode='live', gen=gen, expected_epoch=(1, 1),
+            ws_session='s1', phase3_version=1, values={}, instruments=[inst_h],
+            bypass_cooldown=True, sync_token=tok_b, fault_ver=0,
+        )
+        self.assertEqual(eng._ws_stale_prefetch['live_sync_wait'], 0)
+        self.assertTrue(eng._stale_sync_pending[gen]['submit_failed'])
+
+        # 2) token A 返回新鲜盘口时不得发布进 _stale_prefetch_cache，也不得标记 B completed
+        eng._stale_sync_pending[gen]['submit_failed'] = False
+        fresh_book = Book(
+            bids=[(dec('100'), dec('10'))], asks=[(dec('100.01'), dec('10'))],
+            received_at=NOW, exchange_at=NOW,
+        )
+        eng.fetch_opening_books = Mock(return_value=[fresh_book])
+        resv = {
+            'hedge_leg': 1, 'hedge_limit_price': '99',
+        }
+        live_ctx_a = ('live', 'p9', 'c9', gen, (1, 1), 's1', 1, {}, [inst_h], 0, tok_a)
+        eng._run_hedge_shadow_prefetch(inst_h, resv, dec('1'), 1.0, 0.5, live_ctx=live_ctx_a)
+        self.assertEqual(eng._ws_stale_prefetch['rest_fresh_ok'], 1)
+        self.assertNotIn(gen, eng._stale_prefetch_cache)
+        self.assertNotIn(gen, eng._stale_adverse_cache)
+        self.assertFalse(eng._stale_sync_pending[gen]['completed'])
+
+        # 3) 即使缓存中存在携带 tok_a 的记录，窗口 B 消费时也必须拒绝（cache_miss）
+        eng._stale_prefetch_cache[gen] = engine_mod._StalePrefetchRecord(
+            gen, 'p9', 'c9', inst_h.market.key, 's1', 1, (1, 1),
+            fresh_book, time.monotonic(), False, dec('1'), tok_a,
+        )
+        with (patch.object(engine_mod, '_safe_stale_prefetch_mode', return_value='live'),
+              patch.object(eng, '_live_hedge_ws_status', return_value=('contract_quiet', 1.1, 1.1, (1, 1))),
+              patch.object(eng, '_bus_hedge_fault_flags', return_value=(False, False))):
+            book_out, status = eng._try_live_rest_bridge(pair, inst_h, NOW, 1.0)
+        self.assertIsNone(book_out)
+        self.assertEqual(status, 'cache_miss')
+        self.assertEqual(eng._ws_stale_prefetch['live_sync_rescued'], 0)
+
+    def test_p2_04_real_market_batch_error_types_classified_end_to_end(self):
+        """P2-04 回归：经真实 MarketData.opening_books -> batch() -> PublicClient._perform() 的错误必须精准归类。"""
+        from tools.crossex_exec.market import MarketData
+        from tools.fill_sim.network import RateLimited
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        inst_h = _make_inst('binance', 'ETH', 'USDT', 'ETHUSDT')
+        md = MarketData(store, clock=lambda: NOW)
+        self.addCleanup(md.close)
+        transport_mock = Mock()
+        md.client.transport = transport_mock
+        eng = Engine(store, md, SimpleNamespace(cross=Mock(), bitget=Mock(), close=lambda: None), clock=lambda: NOW,
+                     config={'CROSSEX_RISK_SCOPE': 'dedicated_account'})
+        self.addCleanup(eng.close)
+
+        for side_eff, expected_sub in (
+            (TimeoutError('wire_timeout'), 'rest_err_timeout'),
+            (OSError('connection reset'), 'rest_err_http'),
+            ({'bad': 'payload'}, 'rest_err_parse'),
+            (ValueError('rate_limited'), 'rest_err_limiter'),
+        ):
+            transport_mock.reset_mock()
+            if isinstance(side_eff, Exception):
+                transport_mock.side_effect = side_eff
+            else:
+                transport_mock.side_effect = None
+                transport_mock.return_value = side_eff
+            eng._run_hedge_shadow_prefetch(inst_h, {'hedge_leg': 1}, dec('1'), 1.0, 0.5)
+            self.assertEqual(eng._ws_stale_prefetch_err_sub[expected_sub], 1,
+                             f'expected {expected_sub}, got {dict(eng._ws_stale_prefetch_err_sub)}')
+        self.assertEqual(eng._ws_stale_prefetch_err_sub.get('rest_err_other', 0), 0)
 
     def test_maker_release_passes_baseline_hint_and_rejects_on_cooldown(self):
         td = tempfile.TemporaryDirectory()
