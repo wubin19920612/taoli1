@@ -6,25 +6,35 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/home/ubuntu/wubin/crossex-exec
-ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /home/ubuntu/wubin/crossex-exec/crossex-exec.env
+User=crossex-exec
+Group=crossex-exec
+WorkingDirectory=/opt/crossex-exec
+ExecStartPre=/usr/bin/test -f /opt/crossex-exec/var/crossex-exec.db
+ExecStartPre=/usr/bin/test -f /opt/crossex-exec/crossex-exec.env
+ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /opt/crossex-exec/crossex-exec.env
 Restart=on-failure
 RestartSec=10
-# Provisional shadow cap; see README measurements and Linux acceptance boundary.
-MemoryMax=192M
+Nice=0
+# Production 1.9 GiB host memory envelope (see README and Tokyo steady-state measurements).
+MemoryHigh=768M
+MemoryMax=896M
+CPUQuota=130%
 TimeoutStopSec=180
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/home/ubuntu/wubin/crossex-exec/var
+ProtectHome=yes
+ReadWritePaths=/opt/crossex-exec/var
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 StandardOutput=journal
 StandardError=journal
+# Process-level runtime/allocator env vars must be set here (not only in --env-file).
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=MALLOC_ARENA_MAX=2
+Environment=CROSSEX_GIL_SWITCH_MS=2
+Environment=CROSSEX_PREWARM_GLOBAL_GAP_SECONDS=0.30
+Environment=CROSSEX_WS_DEX_PEERS=3
 
 [Install]
 WantedBy=multi-user.target

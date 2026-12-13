@@ -168,9 +168,9 @@ python3 -m tools.crossex_exec run --env-file /home/ubuntu/wubin/crossex-exec/cro
 - 告警写本地事件表，并由 CLI 输出即时 JSON 到 journal；同一 HALTING 周期内按原因及数值去重，`EQUITY_HALT`/`UNHEDGED` 与 `ALERT` 共用一次判断，首次或数值变化才输出。后台线程最外层异常记录固定工作线程名和异常类型，同类型每 60 秒最多一次，不输出异常正文或 traceback。没有发送飞书、邮件等外部通知。状态 JSON 每 300 秒输出。
 - `flock` 防止两个服务实例共享同一数据库；停机尝试减仓，无法清完则以失败退出供恢复处理。进程崩溃、OOM 或交易所不可用时仍可能留下真实敞口。
 
-## 部署模板（本次未安装）
+## 部署模板
 
-独立目录为 `/home/ubuntu/wubin/crossex-exec`。模板使用 `User=ubuntu`、`Group=ubuntu`；`WorkingDirectory` 就是此目录，`ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /home/ubuntu/wubin/crossex-exec/crossex-exec.env`。env、SQLite、STOP、锁文件及 `ReadWritePaths` 均使用该目录下的既有布局。保留 `Restart=on-failure`、`RestartSec=10`、`StartLimitIntervalSec=0`、`UMask=0077`。
+独立目录为 `/opt/crossex-exec`。模板使用专用低权系统用户 `User=crossex-exec`、`Group=crossex-exec`；`WorkingDirectory` 为 `/opt/crossex-exec`，`ExecStart=/usr/bin/python3 -m tools.crossex_exec run --env-file /opt/crossex-exec/crossex-exec.env`（启动前由 `ExecStartPre` 确认数据库与 `.env` 就位）。env、SQLite、STOP、锁文件及 `ReadWritePaths` 均位于 `/opt/crossex-exec/var`；由于 `limits.py` 的无参数默认值仍保留旧路径 `/home/ubuntu/...`，启用 `ProtectHome=yes` 后必须显式传入 `--env-file` 及 `CROSSEX_DB`、`CROSSEX_STOP_FILE`（维护命令同理）。保留 `Restart=on-failure`、`RestartSec=10`、`StartLimitIntervalSec=0`、`UMask=0077`。
 
 以后单独授权部署时，按固定提交归档，包内必须同时包含两个模块，保留顶层 `tools/`：
 
@@ -179,18 +179,18 @@ python3 -m tools.crossex_exec run --env-file /home/ubuntu/wubin/crossex-exec/cro
 git archive --format=tar --output=crossex-exec.tar <FULL_SHA> tools/crossex_exec tools/fill_sim
 
 # 将归档放到目标机器后，在独立目录解包；不要改变 tools/ 层级。
-sudo install -d -o ubuntu -g ubuntu -m 0750 /home/ubuntu/wubin/crossex-exec
-sudo -u ubuntu tar -xf /path/to/crossex-exec.tar -C /home/ubuntu/wubin/crossex-exec
-sudo install -d -o ubuntu -g ubuntu -m 0700 /home/ubuntu/wubin/crossex-exec/var
-cd /home/ubuntu/wubin/crossex-exec
-sudo -u ubuntu /usr/bin/python3 -m tools.crossex_exec --help
+sudo install -d -o crossex-exec -g crossex-exec -m 0750 /opt/crossex-exec
+sudo -u crossex-exec tar -xf /path/to/crossex-exec.tar -C /opt/crossex-exec
+sudo install -d -o crossex-exec -g crossex-exec -m 0700 /opt/crossex-exec/var
+cd /opt/crossex-exec
+sudo -u crossex-exec /usr/bin/python3 -m tools.crossex_exec --help
 ```
 
-首次配置才从 `tools/crossex_exec/deploy/crossex-exec.env.example` 创建 `crossex-exec.env`；已有配置保留。由 `ubuntu` 持有，文件权限必须 **0600**，目录只向需要的服务用户开放。没有 systemd `EnvironmentFile`，应用自己打开文件验证权限。初始 `CROSSEX_LIVE_ENABLED=0`、空白名单不产生开仓意图；`BITGET_RISK_RATE_CONFIRMED` 和真实费率等仍按原验收要求处理。代码依赖 `tools/fill_sim`，但不要求启动 fill-sim 服务；`FILL_SIM_DB` 只是可选对照库。
+首次配置才从 `tools/crossex_exec/deploy/crossex-exec.env.example` 创建 `crossex-exec.env`；已有配置保留。由 `crossex-exec` 持有，文件权限必须 **0600**（`security.py:load_env` 强制校验非符号链接、同属主与 `0600`），目录只向需要的服务用户开放。没有 systemd `EnvironmentFile`，应用自己打开文件验证权限；`--env-file` 仅自动将 `CROSSEX_OPTW_*`、`CROSSEX_OPTW2_*`、`CROSSEX_OPTW3_*`、`CROSSEX_BASELINE_*` 前缀注入 `os.environ`，进程/分配器级参数（如 `MALLOC_ARENA_MAX=2`、`CROSSEX_GIL_SWITCH_MS=2`、`CROSSEX_WS_DEX_PEERS`、`CROSSEX_PREWARM_GLOBAL_GAP_SECONDS`）需放在 systemd `Environment=` 中。初始 `CROSSEX_LIVE_ENABLED=0`、空白名单不产生开仓意图，六项 `CROSSEX_DEPLOY_*` 资金/止损硬顶留空即不启用，模板默认填入保守安全上限；`BITGET_RISK_RATE_CONFIRMED` 和真实费率等仍按原验收要求处理。代码依赖 `tools/fill_sim`，但不要求启动 fill-sim 服务；`FILL_SIM_DB` 只是可选对照库。
 
-确认配置、资源和只读账户访问已获授权后，才安装 `tools/crossex_exec/deploy/crossex-exec.service` 到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 并启动影子服务。`run` 即使 LIVE=0 也会读取鉴权接口，本次未执行这些步骤。`ProtectHome=read-only` / `ProtectSystem=strict` 仅放行 `var` 写入；`PYTHONDONTWRITEBYTECODE=1` 避免在代码目录写缓存。
+确认配置、资源和只读账户访问已获授权后，才安装 `tools/crossex_exec/deploy/crossex-exec.service` 到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 并启动服务。`ProtectHome=yes` / `ProtectSystem=strict` 仅放行 `/opt/crossex-exec/var` 写入；`PYTHONDONTWRITEBYTECODE=1` 避免在代码目录写缓存。
 
-内存建议：模板暂设 **`MemoryMax=192M`**，用于后续影子实机验收。Windows 离线探针含 2000 条 SHADOW 历史、4000 订单、每腿每侧 50 档：活动仓位零结果的 Python 分配峰值由 **92.06 MiB 降至 0.0022 MiB**；完整分页遍历仓位/订单分别约 **0.72/0.20 MiB**；增加三条活动仓位后查询约 **0.16 MiB**，探针进程峰值工作集约 **41 MiB**。复现：`python -m tools.crossex_exec.tests.memory_probe`。相对约 500MB 可用余量，192MiB 留出约 300MB 给宿主机与其他服务；它是有余量的起始建议，不是 Linux RSS 上限证明。原 80M 没有完整负载验收依据，不再使用。
+内存与 CPU 配额：针对 1.9 GiB 生产主机（如东京节点实盘验收基线），模板默认设为 **`MemoryHigh=768M`、`MemoryMax=896M`、`CPUQuota=130%`**，配合 `CROSSEX_OPTW_BASELINE_CACHE_COMPRESS=1` 与 `CROSSEX_BASELINE_CACHE_MB=160` 保持热态 `VmRSS ~260–280 MiB`、零 Swap 且为宿主机与其他常驻服务留出充足余量；离线内存探针复现仍可用 `python -m tools.crossex_exec.tests.memory_probe`。
 
 运行路径按 SQL 筛选活动仓位、pair ID、非终态/待记账状态和最近发送窗口；历史按仓位 64 条、订单 128 条的 rowid 页读取，聚合保留 Decimal 口径，不丢历史亏损、敞口或未确认订单。`all_orders()` 只保留为显式物化导出兼容入口，运行期不调用。只读 API 仍保留 2 秒/8MiB 预算，过量历史返回不可用，不将部分结果冒充完整统计。
 
