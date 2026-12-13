@@ -36,6 +36,9 @@ from .background import exception_details
 from .limits import DEFAULT_VAR, DEFAULT_ENV
 from .reporting import report
 from .api import start_api
+from .manual_open import ManualOpenService
+from .quote_worker import ManualQuoteWorker, QuoteCache
+from .settings import manual_quote_ttl_seconds
 from .equity import EquityAdmin
 from tools.fill_sim.network import ShadowAPI
 from .management import phase3_runtime
@@ -614,6 +617,12 @@ class Phase3Coordinator:
         self.engine, self.store, self.config = engine, store, config
         self.transports = transports
         self.hub = WakeHub()
+        self._manual_warm = (0, ())
+        def warm(instruments):
+            self._manual_warm = (time.monotonic()+15, tuple(instruments))
+            self.next_catalog = 0
+            self.hub.notify('opening')
+        engine.manual_prewarm = warm
         self._on_account_publish = lambda: self.hub.notify('account_refresh')
         self.engine.on_account_publish = self._on_account_publish
         self.seen_triggers = _SeenTriggers(4096)
@@ -813,6 +822,10 @@ class Phase3Coordinator:
             except Exception:
                 complete = False
 
+        until, warm = self._manual_warm
+        if time.monotonic() < until:
+            for inst in warm:
+                add_inst(inst)
         try:
             for pair in self.store.pairs(active=True):
                 raw_insts = pair.get('instruments') if isinstance(pair, dict) else None
@@ -1701,7 +1714,7 @@ class Phase3Coordinator:
                 next_tick = mono() + .2
             if self.ws is None:
                 seq, wake_kinds = self.hub.wait_next(seq, max(0, next_tick - mono()) if next_tick > mono() else .1)
-                if 'manual_close' in wake_kinds:
+                if wake_kinds.intersection(('manual_close', 'manual_open', 'opening')):
                     next_tick = 0
                     maker_step_due = True
                     more = False
@@ -1712,7 +1725,7 @@ class Phase3Coordinator:
                     if floor_due < wait_due:
                         wait_due = floor_due
                 seq, wake_kinds = self.hub.wait_next(seq, 0 if (more or floor_refresh_due) else max(0, wait_due - mono()))
-                if 'manual_close' in wake_kinds:
+                if wake_kinds.intersection(('manual_close', 'manual_open', 'opening')):
                     next_tick = 0
                     maker_step_due = True
                     more = False
@@ -1893,12 +1906,22 @@ def main(argv=None):
             signal.signal(signal.SIGINT,stop)
             source=ShadowAPI(config.get('TAOLI_BASE_URL','http://127.0.0.1:8000'),
                              config.get('TAOLI_API_TOKEN',''),limit=200,status='open',poll_interval=0.25)
-            api_service=None
+            api_service=quote_worker=None
+            refresh_job = None
+            def request_refresh():
+                nonlocal refresh_job
+                if refresh_job is None or refresh_job.done():
+                    refresh_job = engine._cold_prefetch_pool.submit(engine.refresh_accounts)
+            engine.request_account_refresh = request_refresh
             poller = ShadowPoller(source, coordinator.hub, is_seen=coordinator.seen_triggers.contains,
                                   interval_fn=lambda: 1.0 if engine.phase3_mode > 0 else 0.25)
             try:
                 engine.startup(tuple(filter(None,config.get('CROSSEX_BASES','').split(','))))
-                api_service=start_api(config,path,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin,
+                cache = QuoteCache(ttl_seconds=manual_quote_ttl_seconds(config))
+                quote_worker = ManualQuoteWorker(cache, engine.compute_manual_preflight)
+                manual = ManualOpenService(path, config, wake_hub=coordinator.hub, quote_worker=quote_worker,
+                    catalog_provider=engine.manual_open_catalog, status_projector=engine.project_manual_open_status)
+                api_service=start_api(config,path,manual_open_service=manual,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin,
                                       wake_hub=coordinator.hub,close_admin=engine.manual_close_admin)
                 poller.thread.start()
                 coordinator.run(poller, live, lambda: shutdown)
@@ -1906,6 +1929,8 @@ def main(argv=None):
                     return finish_shutdown(engine)
                 return 0
             finally:
+                if quote_worker is not None:
+                    quote_worker.stop()
                 poller.stop()
                 coordinator.stop()
                 if api_service is not None:

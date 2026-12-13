@@ -574,6 +574,7 @@ class HardLimits:
         use_exposure_rows = hasattr(self.store, 'exposure_rows') and unhooked_iter_orders
         snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
         with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
+            slot = self.store.get_open_slot() if hasattr(self.store, 'get_open_slot') else None
             now = _MISSING
             now_d = None
             _immutable_snapshot = False
@@ -643,6 +644,7 @@ class HardLimits:
                     full_key = None
                 else:
                     full_key = (self.store, snapshot['snapshot_version'], *versions,
+                                (slot or {}).get('owner_pair_id'), (slot or {}).get('reserved_usd'),
                                 db.total_changes, bool(self.program_scope), dec_ctx)
                 cached = self._exposure_full_cache
                 if full_key is not None and cached is not None and cached[0] == full_key and cached[1] is snapshot:
@@ -831,6 +833,23 @@ class HardLimits:
                 raise ValueError('negative_notional')
             for key, (qty, price) in positions.items():
                 notionals[key] = max(notionals.get(key, dec(0)), converted(key, max(qty, dec(0)) * price))
+            # A slot is admission capacity only. Credit the owner's journaled
+            # notional once, without introducing any position/ownership key.
+            if slot and slot['owner_pair_id'] != (intent or {}).get('pair_id'):
+                reserved = dec(slot['reserved_usd'])
+                if reserved < 0:
+                    raise ValueError('invalid_open_slot')
+                credit = zero
+                for row in self.store.iter_orders(pair_id=slot['owner_pair_id'],
+                                                  exclude_states=('SHADOW', 'UNSENT')):
+                    key, delta, upper, active, planned, filled, limit, *_ = _exposure_fields(row)
+                    if not row['reduce_only']:
+                        credit += converted(key, filled * upper)
+                        if active:
+                            credit += converted(key, max(zero, planned - filled) * limit)
+                    else:
+                        credit -= converted(key, filled * positions[key][1])
+                pending += max(zero, reserved - max(zero, credit))
             result = sum(notionals.values(), dec(0)) + pending
             if full_key is not None:
                 try:

@@ -25,7 +25,9 @@ from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, local_
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
 from .adapters import Bitget, CrossEx
 from .execution import Executor, NONTERMINAL
-from . import maker
+from . import maker, manual_open_policy, settings as exec_settings
+from .manual_open import _catalog, _digest as catalog_digest
+from .manual_open_policy import fmt_decimal
 from .inventory import leg_inventory, replay_pair_cashflows
 from . import limits as limits_module
 from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
@@ -813,6 +815,9 @@ class Engine:
     def __init__(self,store,market,accounts,*,live=False,stop_file=DEFAULT_VAR+'/STOP',clock=time.time,alert_sink=None,config=None):
         self.store,self.market,self.accounts,self.live,self.clock=store,market,accounts,live,clock
         self.stop_file=Path(stop_file)
+        self._manual_config = config
+        self.manual_prewarm = None
+        self.request_account_refresh = None
         self.risk='STOP'
         self.shutdown_requested = False
         self.last_reconcile=0
@@ -968,6 +973,8 @@ class Engine:
                                check_release=self.check_release,alert=self.alert,clock=clock)
 
         self.executor.batch_sent = lambda: self.phase3_mode >= 2
+        self.executor.batch_can_open = lambda intents: self.executor.can_open(
+            ignore_cids={i['cid'] for i in intents})
         self.executor.checked_order_gate = self.check_order
         self.executor.checked_pair_gate = self.check_pair
         self.executor.checked_release_gate = self.check_release
@@ -1241,6 +1248,8 @@ class Engine:
         limits=self.opening_limits.restricted(config['values']) if config else self.opening_limits
         self.check_send_config(pair,instruments)
         self._check_instrument_cooldowns(instruments)
+        if pair.get('origin') == 'manual':
+            return self._manual_gate(pair, orders, instruments)
         self._check_watch_epoch(pair)
         if config:
             if 'watch_pause_epoch' in pair or 'ws_epochs' in pair or pair.get('nonblocking_shadow'):
@@ -1330,6 +1339,8 @@ class Engine:
                 self.check_send_config(pair,instruments)
                 self._check_instrument_cooldowns(instruments)
                 ordered = sorted(intents, key=lambda o: o['leg'])
+                if pair.get('origin') == 'manual':
+                    return self._manual_gate(pair, ordered, instruments)
                 config = pair.get('config_at_open')
                 limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
                 hot = 'ws_epochs' in pair or self.phase3_mode >= 2 and self._ws_legs(instruments)
@@ -1659,6 +1670,8 @@ class Engine:
 
     def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None):
         config=pair.get('config_at_open')
+        if pair.get('origin') == 'manual':
+            return self._manual_guard(pair, orders, instruments)
         if not config and stage == 'send':
             # stage='send' 无 config_at_open 的旧父单紧随 _check_outlier 后由 check_order 完成盘口与硬限额复核。
             return
@@ -4941,14 +4954,529 @@ class Engine:
         if 'watch_pause_epoch' in pair and self._current_pause_epoch() != tuple(pair['watch_pause_epoch']):
             raise ValueError('open_gate_changed')
 
+    @staticmethod
+    def _manual_revision(store):
+        return catalog_digest([store.meta('mapping', {}).get('at'), store.meta('universe_decisions', {}),
+                               store.meta('symbol_mappings', {})])
+
+    def _manual_leverage(self, inst):
+        if inst.market.exchange == 'bitget':
+            row = getattr(self.accounts, 'bitget_symbol_configs', {}).get(inst.symbol, {})
+            value = row.get('leverage') if row.get('marginMode') == 'crossed' else None
+        else:
+            value = getattr(self.accounts, 'leverages', {}).get(inst.symbol)
+        return 'verified' if value is not None and 1 <= dec(value) <= 3 else 'needs_setup'
+
+    def _manual_ws(self, inst):
+        if self.ws_books is not None:
+            books, token = self.ws_books.read_books([inst], self.clock(), max_age=1., max_skew_ms=300.)
+            if books and books[0]:
+                epoch, = token.epochs
+                if epoch[0] != inst.market.key:
+                    raise ValueError('release_rejected')
+                return books[0], [self.ws_session, *epoch]
+        return None, None
+
+    def manual_open_catalog(self, store, query):
+        def items():
+            cache = {}
+            for item in _catalog(store, self.clock):
+                for leg in (item['buy_leg'], item['sell_leg']):
+                    key = leg['market_key']
+                    if key not in cache:
+                        inst = self.market.mapping.get(key)
+                        if not inst:
+                            break
+                        ready = self._manual_ws(inst)[0] is not None
+                        source = 'ws' if ready or leg['exchange'] in ('lighter', 'hyperliquid') else 'rest'
+                        cache[key] = dict(ws_ready=ready, book_source=source,
+                                          leverage_status=self._manual_leverage(inst))
+                    leg.update(cache[key])
+                else:
+                    yield item
+        return dict(items=items(), catalog_revision=self._manual_revision(store))
+
+    def _manual_resolve(self, ref, config):
+        left, right, mapping = manual_open_policy.parse_pair_ref(ref)
+        try:
+            instruments = self.universe.resolve([self.market.mapping[k] for k in (left, right)])
+        except KeyError:
+            raise ValueError('market_unavailable') from None
+        for inst in instruments:
+            validate_resolved_market(inst.market, inst, self.store)
+            if (inst.mapping_id or '') != mapping:
+                raise ValueError('mapping_unconfirmed')
+            self.external.check_order(dict(instrument=inst.dump()))
+        check_dex_open_switches(instruments, config['values'], maker_open=False)
+        self._check_instrument_cooldowns(instruments)
+        return instruments
+
+    def _manual_books(self, instruments, *, frozen=None):
+        books, epochs, missing = [], [], []
+        for n, inst in enumerate(instruments):
+            book, epoch = self._manual_ws(inst)
+            epochs.append(epoch)
+            if book:
+                books.append(dict(book.to_dict(), book_source='ws', market_key=inst.market.key))
+            elif inst.market.exchange in ('lighter', 'hyperliquid'):
+                if frozen is None and self.manual_prewarm:
+                    self.manual_prewarm(instruments)
+                raise ValueError('lighter_ws_unavailable' if inst.market.exchange == 'lighter' else 'book_stale')
+            elif frozen is not None:
+                books.append(frozen[n])
+            else:
+                missing.append(n)
+                books.append(None)
+        if missing:
+            fresh = self.fetch_opening_books([instruments[n] for n in missing])
+            for n, book in zip(missing, fresh):
+                if not book:
+                    raise ValueError('book_stale')
+                books[n] = dict(book.to_dict(), book_source='rest', market_key=instruments[n].market.key)
+        return books, epochs
+
+    @staticmethod
+    def _manual_margin(snapshot):
+        if 'accounts_margin' in snapshot:
+            return snapshot['accounts_margin']
+        result = {}
+        for route, row in snapshot.get('raw_accounts', {}).items():
+            cross = route == 'crossex'
+            eq = row.get('margin_balance' if cross else 'effEquity')
+            free = row.get('available_margin' if cross else 'available')
+            if free is None:
+                free = row.get('available_balance' if cross else 'availableBalance')
+            if free is None and row.get('initial_margin' if cross else 'imr') is not None:
+                free = dec(eq) - dec(row['initial_margin' if cross else 'imr'])
+            result[route] = dict(available_margin_usd=free, equity_usd=eq,
+                                 maintenance_margin_usd=row.get('maintenance_margin' if cross else 'mmr'),
+                                 captured_at=snapshot['captured_at'])
+        return result
+
+    def _manual_caps(self, config, base, owner=None):
+        caps = exec_settings.effective_caps(config['values'], self._manual_config, self.limits)
+        pairs = [p for p in self.store.pairs(active=True) if p['id'] != owner]
+        if any(p['base'] == base for p in pairs):
+            raise ValueError('base_occupied')
+        caps.update(open_pairs=len(pairs), manual_open_pairs=sum(p.get('origin') == 'manual' for p in pairs))
+        if len(pairs) >= caps['effective_max_pairs']:
+            raise ValueError('position_limit')
+        if caps['manual_open_pairs'] >= caps['manual_max_open_pairs']:
+            raise ValueError('manual_position_limit')
+        return caps
+
+    def _manual_funding(self, instruments, fallback=None):
+        if hasattr(self.market, 'phase3_funding'):
+            return self.market.phase3_funding(instruments, self.clock(), cache_only=fallback is not None,
+                                              current_ttl=self._funding_ttl)
+        return fallback if fallback is not None else self.market.funding(instruments)
+
+    def compute_manual_preflight(self, payload):
+        if payload['catalog_revision'] != self._manual_revision(self.store):
+            raise ValueError('catalog_changed')
+        config = self.settings.read()
+        insts = self._manual_resolve(payload['pair_ref'], config)
+        pause, stop = self._current_pause_epoch()
+        if self._last_stop_mtime_ns is not None:
+            raise ValueError('opening_paused')
+        funding = self._manual_funding(insts)
+        try:
+            turnovers = self.market.turnovers(insts)
+        except (ValueError, OSError):
+            turnovers = [None, None]
+        books, epochs = self._manual_books(insts)
+        common = [Book(b['bids'], b['asks'], b['received_at'], b.get('exchange_at')) for b in books]
+        try:
+            oi = self.market.open_interests(insts, common)
+        except (ValueError, OSError):
+            oi = [None, None]
+        native = []
+        with risk_decimal_context():
+            for i, book in zip(insts, books):
+                raw = dict(book)
+                for side in ('bids', 'asks'):
+                    raw[side] = [[str(dec(p)*i.multiplier), str(dec(q)/i.multiplier)] for p, q in book[side]]
+                native.append(raw)
+        snapshot = self.account_cache.read()
+        caps = self._manual_caps(config, insts[0].base)
+        caps['current_open_usd'] = self.limits.exposure(snapshot)
+        now = self.clock()
+        result = manual_open_policy.build_manual_open_plan(
+            insts, native, self.fees_for(insts, now), funding, self._trading_fx_band(insts, now),
+            self._manual_margin(snapshot), caps, payload['size'], payload['max_slippage_bps'],
+            payload['min_net_spread_bps'], oi, turnovers, False, now,
+            [self._manual_leverage(i) for i in insts], pause, stop, epochs, values=config['values'],
+            funding_ttl=self._funding_ttl, floor=exec_settings.manual_min_net_spread_floor_bps(self._manual_config))
+        legs = result['preview']['legs']
+        result['plan'].update(mode=exec_settings.manual_open_mode(self._manual_config, self.store), config_at_open=config, base=insts[0].base, legs=legs,
+                              reserved_usd=fmt_decimal(sum(dec(l['notional_usd']) for l in legs)))
+        return result
+
+    def _manual_guard(self, pair, orders, instruments):
+        pause, stop = self._current_pause_epoch()
+        if self._last_stop_mtime_ns is not None:
+            raise ValueError('opening_paused')
+        books, epochs = self._manual_books(instruments, frozen=pair['last_books'])
+        pair['last_books'] = books
+        pair['funding'] = self._manual_funding(instruments, pair['funding'])
+        now = self.clock()
+        fees = self.fees_for(instruments, now)
+        fx = self._trading_fx_band(instruments, now)
+        pricing = manual_open_policy.evaluate_manual_send_guard(
+            pair, orders, fees, now, fx_band=fx, funding_ttl=self._funding_ttl, max_leg_usd=self.limits.leg,
+            current_pause_epoch=pause, current_stop_epoch=stop, ws_epochs=epochs)
+        legs = []
+        with risk_decimal_context(rounding=ROUND_CEILING):
+            for n, (i, order, book, leg) in enumerate(zip(instruments, orders, books, pair['legs'])):
+                px = dec(order['price'])
+                if n:
+                    px = max(px, dec(book['bids'][0][0])*i.multiplier)
+                usd = dec(order['quantity'])*px*manual_open_policy._upper(i, fx, now)
+                if leg['oi_usd'] is not None and usd > dec(leg['oi_usd'])*dec(pair['config_at_open']['values']['oi_fraction']):
+                    raise ValueError('oi_fraction_exceeded')
+                lev = dec(leg['leverage'])
+                if self._manual_leverage(i) == 'verified':
+                    actual = (self.accounts.bitget_symbol_configs[i.symbol]['leverage']
+                              if leg['route'] == 'bitget' else self.accounts.leverages[i.symbol])
+                    lev = min(lev, dec(actual))
+                legs.append(dict(leg, est_initial_margin_usd=usd/lev + usd*dec(fees[n])*2))
+        manual_open_policy._accounts(legs, self._manual_margin(self.account_cache.read()), now)
+        return pricing
+
+    def _manual_gate(self, pair, orders, instruments):
+        slot = self.store.get_open_slot() or {}
+        if (slot.get('owner_pair_id') != pair['id'] or slot.get('generation') != pair['admission_generation']
+                or slot.get('request_id') != pair['manual_request_id'] or not self.live
+                or exec_settings.manual_open_mode(self._manual_config, self.store) != 'live'
+                or self.store.meta('live_mode') is not True or self._refresh_pending()
+                or self.clock()*1000 > slot['expires_ms']):
+            raise ValueError('release_rejected')
+        self._manual_caps(pair['config_at_open'], pair['base'], pair['id'])
+        if not self.can_open({o['cid'] for o in orders}):
+            raise ValueError('open_gate_changed')
+        pricing = self.check_send_size(pair, orders, instruments)
+        pair['fill'].update(pricing)
+        pair['funding_exit_deadline'] = float(earliest_exit_deadline(pair['funding']))
+        self.store.pair(pair)
+        for order in orders:
+            self.check_order(order)
+        previous = pair['last_books']
+        pricing = self._manual_guard(pair, orders, instruments)
+        if previous != pair['last_books']:
+            raise ValueError('release_rejected')
+        return pricing
+
+    def _manual_transition(self, row, state, error=None, result=None):
+        if not self.store.cas_manual_open_request(row['request_id'], row['revision'], state=state,
+                updated_ms=int(self.clock()*1000), error_code=error, result=result):
+            raise ValueError('manual_revision_changed')
+        if state in ('OPENED', 'RECOVERED_FLAT', 'NO_FILL', 'REJECTED', 'EXPIRED'):
+            self.store.release_open_slot(row['pair_id'])
+
+    def _manual_admission(self, row, *, dispatch=False):
+        plan = row['plan']
+        mode = exec_settings.manual_open_mode(self._manual_config, self.store)
+        if mode == 'off' or mode != plan['mode']:
+            raise ValueError('manual_open_disabled')
+        if mode == 'live' and (not self.live or self.store.meta('live_mode') is not True):
+            raise ValueError('live_required')
+        if self.shutdown_requested:
+            raise ValueError('engine_shutting_down')
+        if self.store.meta('state') in ('HALTED', 'HALTING'):
+            raise ValueError('engine_halted')
+        if self.store.meta('flatten_requested'):
+            raise ValueError('flatten_pending')
+        if self._observe_stop_file():
+            raise ValueError('opening_paused')
+        guard = plan['manual_guard']
+        if (guard['pause_epoch'], guard['stop_epoch']) != self._current_pause_epoch():
+            raise ValueError('release_rejected')
+        if self.risk != 'RUN':
+            raise ValueError('risk_stopped')
+        if self.store.meta('position_mismatch'):
+            raise ValueError('position_mismatch')
+        if self.stops or self.store.meta('stop_locks'):
+            raise ValueError('stop_locked')
+        slot = self.store.get_open_slot()
+        if ((not dispatch and slot) or (dispatch and (not slot or slot['owner_pair_id'] != row['pair_id']))
+                or self.executor.pending_writes or self.active_maker_pair()
+                or next(self.executor.iter_orders(states=(*NONTERMINAL, 'INTENT')), None)
+                or next(self.executor.iter_orders(accounting_pending=True), None)):
+            raise ValueError('opening_in_progress')
+        self._check_open_config(plan['config_at_open'])
+        caps = self._manual_caps(plan['config_at_open'], plan['base'])
+        try:
+            snapshot = self.account_cache.read()
+            if self._refresh_pending():
+                raise ValueError
+            if self.limits.program_scope:
+                require_program_proof(self.store, snapshot, self.clock())
+                if not program_contracts(self.store).issubset(map(tuple, snapshot.get('program_contracts', []))):
+                    raise ValueError
+        except (KeyError, TypeError, ValueError, ExternalUnverifiable):
+            raise ValueError('snapshot_pending') from None
+        if dispatch and not self._can_open(opening_pair=row['pair_id']):
+            raise ValueError('release_rejected')
+        used = self.limits.exposure(snapshot)
+        if not dispatch:
+            used += dec(plan['reserved_usd'])
+        if used > caps['effective_total_cap_usd']:
+            raise ValueError('total_notional_limit')
+
+    def _manual_claim(self):
+        with self._coordinator_lock, self.executor.lock, self.store.transaction():
+            row = next(iter(self.store.active_manual_open_requests(('ACCEPTED',))), None)
+            if not row:
+                return
+            ms = int(self.clock()*1000)
+            maker = self.active_maker_pair()
+            if ms >= row['start_deadline_ms']:
+                if row['error_code'] == 'snapshot_pending':
+                    self._manual_transition(row, 'REJECTED', 'snapshot_pending')
+                else:
+                    self._manual_transition(row, 'EXPIRED', 'maker_busy_timeout' if maker or
+                        row['error_code'] == 'maker_busy_timeout' else 'start_deadline_exceeded')
+                return
+            if maker and maker.get('maker_phase') == 'RESTING':
+                if row['error_code'] != 'maker_busy_timeout':
+                    self._manual_transition(row, 'ACCEPTED', 'maker_busy_timeout')
+                return
+            try:
+                self._manual_admission(row)
+            except ValueError as exc:
+                code = self._sanitize_reject_reason(exc)
+                if code == 'snapshot_pending':
+                    if row['error_code'] != code:
+                        self._manual_transition(row, 'ACCEPTED', code)
+                    return 'refresh'
+                self._manual_transition(row, 'REJECTED', code)
+                return
+            plan = row['plan']
+            generation = self.store.next_open_generation()
+            self.store.set_open_slot(dict(owner_pair_id=row['pair_id'], origin='manual', request_id=row['request_id'],
+                base=plan['base'], contracts=[[l['route'], l['execution_symbol']] for l in plan['legs']],
+                reserved_usd=plan['reserved_usd'], generation=generation, acquired_ms=ms, expires_ms=row['start_deadline_ms']))
+            self._manual_transition(row, 'DISPATCHING')
+            return self.store.get_manual_open_request(row['request_id']), generation
+
+    def _manual_prepare(self, row, generation):
+        plan = row['plan']
+        insts = self._manual_resolve(plan['pair_ref'], plan['config_at_open'])
+        if [i.dump() for i in insts] != plan['instruments']:
+            raise ValueError('catalog_changed')
+        if plan['mode'] == 'live':
+            def allowed():
+                with self.executor.lock, self.store.lock:
+                    try:
+                        self._manual_admission(row, dispatch=True)
+                        return self.clock()*1000 < row['start_deadline_ms']
+                    except ValueError:
+                        return False
+            try:
+                contracts = [(l['route'], l['execution_symbol']) for l in plan['legs']]
+                self.accounts.ensure_opening_leverage(contracts, self.store, allowed, instruments=insts)
+                if isinstance(self.accounts, Accounts):
+                    self.accounts.check_instruments(insts)
+            except Exception:
+                raise ValueError('leverage_setup_failed') from None
+        funding = self._manual_funding(insts)
+        books, epochs = self._manual_books(insts)
+        if epochs != plan['manual_guard']['ws_epochs']:
+            raise ValueError('release_rejected')
+        now = self.clock()
+        q = dec(plan['common_qty'])
+        fill = dict(quantity=str(q), buy=walk(books[0]['asks'], quantity=q), sell=walk(books[1]['bids'], quantity=q))
+        pair = dict(plan, id=row['pair_id'], state='OPENING', trigger_id='manual:'+row['request_id'],
+                    manual_request_id=row['request_id'], manual_reason=row['reason'], admission_generation=generation,
+                    baseline_at_open=None, excess_at_open=None, last_books=books, funding=funding,
+                    funding_exit_deadline=float(earliest_exit_deadline(funding)), opened_at=now, fill=fill,
+                    last_good=[b['received_at'] for b in books], remaining=['0','0'], next_track=now+3,
+                    single_failure=False, repair_attempts=0, round=0, turnovers=[l['turnover_24h_usd'] for l in plan['legs']])
+        intents = []
+        for n, order in enumerate(pair.pop('orders')):
+            intent = self.new_intent(pair, n, q, dec(order['price'])/insts[n].multiplier, False)
+            intent.update(order)
+            intents.append(intent)
+        fill.update(self._manual_guard(pair, intents, insts))
+        return pair, intents, insts
+
+    def run_manual_open(self):
+        if not self.store.active_manual_open_requests(('ACCEPTED',)):
+            return
+        claim = self._manual_claim()
+        if not claim:
+            return
+        if claim == 'refresh':
+            if self.request_account_refresh:
+                self.request_account_refresh()
+            return
+        row, generation = claim
+        try:
+            pair, intents, insts = self._manual_prepare(row, generation)
+            with self._coordinator_lock, self.executor.lock, self.store.transaction():
+                self._manual_admission(row, dispatch=True)
+                if (self.clock()*1000 >= row['start_deadline_ms']
+                        or self.store.get_open_slot()['generation'] != generation):
+                    raise ValueError('start_deadline_exceeded')
+                self.check_send_config(pair, insts)
+                self._check_instrument_cooldowns(insts)
+                pricing = self._manual_guard(pair, intents, insts)
+                if pair['mode'] == 'shadow':
+                    pair['state'] = 'SHADOW'
+                    self.store.pair(pair)
+                    self.store.save_orders([dict(i, state='SHADOW', reason='manual_shadow', filled='0',
+                                                  accounting_pending=False) for i in intents], 'SHADOW')
+                    self._manual_transition(row, 'NO_FILL', result=dict(shadow=True, pricing=pricing))
+                    return pair
+                self.store.pair(pair)
+                for intent in intents:
+                    self.executor.prepare(intent)
+                self._manual_transition(row, 'EXECUTING')
+        except Exception as exc:
+            with self._coordinator_lock, self.executor.lock, self.store.transaction():
+                self._manual_transition(row, 'REJECTED', self._sanitize_reject_reason(exc))
+            return
+        try:
+            with self._coordinator_lock:
+                self.executor.execute_pair(intents)
+                pair = self.store.get_pair(pair['id'])
+                self.refresh_pair(pair)
+                if pair['state'] == 'OPEN' and len(set(map(dec, pair['remaining']))) > 1:
+                    self.balance(pair)
+                self.reconcile_manual_open_requests()
+                return pair
+        finally:
+            if self.request_account_refresh:
+                self.request_account_refresh()
+
+    def _manual_projection(self, store, row, now):
+        state, result = row['state'], row.get('result') or {}
+        pid = row['pair_id']
+        if state not in ('EXECUTING', 'RECOVERING', 'VERIFYING', 'ATTENTION'):
+            return state, result
+        if isinstance(store, Store):
+            pair, orders = store.get_pair(pid), list(store.iter_orders(pair_id=pid))
+        else:
+            raw = store.conn.execute('SELECT value FROM pairs WHERE id=?', (pid,)).fetchone()
+            pair = store.budget.decode_exact(raw[0]) if raw else None
+            orders = [store.budget.decode_exact(r[0]) for r in store.conn.execute(
+                "SELECT value FROM orders WHERE json_extract(value,'$.pair_id')=?", (pid,))]
+        entries = sorted((o for o in orders if not o['reduce_only']), key=lambda o:o['leg'])
+        if not pair or [o['leg'] for o in entries] != [0, 1]:
+            return 'ATTENTION', result
+        mult = [Instrument.load(i).multiplier for i in pair['instruments']]
+        net = [dec(0), dec(0)]
+        for o in orders:
+            n = o['leg']
+            net[n] += dec(o.get('filled', 0))*mult[n]*(-1 if o['reduce_only'] else 1)
+        legs = [dict(leg=n, order_state=o['state'], requested_common_qty=fmt_decimal(dec(o['quantity'])*mult[n]),
+                     filled_common_qty=fmt_decimal(dec(o.get('filled',0))*mult[n]),
+                     average_fill_price=o.get('vwap'), fee_usd=o.get('fee') if o['instrument']['spec']['quote']=='USDT' else None,
+                     accounting_pending=bool(o.get('accounting_pending'))) for n,o in enumerate(entries)]
+        result = dict(legs=legs, unhedged_common_qty=fmt_decimal(abs(net[0]-net[1])),
+                      filled_ratio=fmt_decimal(min(net)/dec(row['plan']['common_qty'])))
+        if (pair.get('repair_stopped') or pair.get('position_mismatch') or store.meta('position_mismatch')
+                or min(net) < 0):
+            return 'ATTENTION', result
+        if any(o['state'] in (*NONTERMINAL, 'INTENT') for o in orders) or net[0] != net[1]:
+            return 'RECOVERING', result
+        if self.executor.pending_writes or pair.get('accounting_pending') or any(o.get('accounting_pending') for o in orders):
+            return 'VERIFYING', result
+        if not any(dec(o.get('filled',0)) for o in entries):
+            return ('REJECTED' if all(o['state']=='UNSENT' for o in entries) else 'NO_FILL'), result
+        if net[0] and any(o['state'] != 'TERMINAL' for o in entries):
+            return 'RECOVERING', result
+        snapshot = store.meta('account_snapshot') or {}
+        at = snapshot.get('captured_at', 0)
+        latest = max(max(float(o.get('fill_observed_at',0)), float(o.get('terminal_ms') or 0)/1000,
+                         float(o.get('fill_ms') or 0)/1000) for o in orders)
+        if (not 0 <= now-at <= 10 or at <= latest or pair.get('remote_pending')
+                or store.meta('account_snapshot_error') or pair.get('maker_position_wait')
+                or snapshot.get('snapshot_version') != store.meta('account_snapshot_version')
+                or 'positions' not in snapshot):
+            return 'VERIFYING', result
+        for n in (0, 1):
+            key = self.position_key(pair, n)
+            if self.limits.program_scope and key.split('|')[:2] not in snapshot.get('program_contracts', []):
+                return 'VERIFYING', result
+            observed = dec(snapshot['positions'].get(key, 0))*mult[n]
+            if observed > net[n]:
+                return 'ATTENTION', result
+            if observed < net[n]:
+                return 'VERIFYING', result
+        return ('OPENED' if net[0] else 'RECOVERED_FLAT'), result
+
+    def project_manual_open_status(self, store, row, now):
+        state, result = self._manual_projection(store, row, now)
+        terminal = state in ('EXPIRED', 'REJECTED', 'OPENED', 'NO_FILL', 'RECOVERED_FLAT')
+        return dict(client_request_id=row['request_id'], pair_id=row['pair_id'], state=state,
+                    state_revision=row['revision'], terminal=terminal, server_time_ms=int(now*1000),
+                    boot_id=row['boot_id'], expires_at_ms=row['start_deadline_ms'], error_code=row['error_code'],
+                    warning_codes=[], required_acks=[], preview=None, legs=result.get('legs', []),
+                    unhedged_common_qty=result.get('unhedged_common_qty'), filled_ratio=result.get('filled_ratio'),
+                    recovery_state=state if state in ('RECOVERING','ATTENTION') else None,
+                    requires_attention=state=='ATTENTION', exit_profile='manual_v1', poll_after_ms=0 if terminal else 300,
+                    shadow=result.get('shadow', False))
+
+    def reconcile_manual_open_requests(self):
+        with self._coordinator_lock, self.executor.lock, self.store.lock:
+            for row in self.store.active_manual_open_requests(('EXECUTING','VERIFYING','RECOVERING','ATTENTION')):
+                if self._pair_owned(row['pair_id']):
+                    continue
+                with self.store.transaction():
+                    state, result = self._manual_projection(self.store, row, self.clock())
+                    if state != row['state'] or result != row['result']:
+                        self._manual_transition(row, state, 'release_rejected' if state=='REJECTED' else None, result)
+
+    def recover_manual_open_on_startup(self):
+        with self._coordinator_lock, self.executor.lock, self.store.transaction():
+            for row in self.store.active_manual_open_requests():
+                pid = row['pair_id']
+                pair = self.store.get_pair(pid)
+                if row['state'] in ('ACCEPTED','DISPATCHING'):
+                    if not next(self.store.iter_orders(pair_id=pid), None):
+                        self._manual_transition(row, 'EXPIRED', 'restart_before_send')
+                        continue
+                    self._manual_transition(row, 'EXECUTING')
+                if pair:
+                    if not self.store.get_open_slot():
+                        plan = row['plan']
+                        self.store.set_open_slot(dict(owner_pair_id=pid, origin='manual', request_id=row['request_id'],
+                            base=pair['base'], contracts=[[l['route'], l['execution_symbol']] for l in plan['legs']],
+                            reserved_usd=plan['reserved_usd'], generation=self.store.next_open_generation(),
+                            acquired_ms=int(self.clock()*1000), expires_ms=row['start_deadline_ms']))
+                    self.refresh_pair(pair)
+        self.reconcile_manual_open_requests()
+
     def active_maker_pair(self):
         return next((p for p in self.store.iter_pairs(active=True) if p.get('entry_mode') == 'maker_taker'
                      and p.get('maker_phase') not in (None, 'DONE')), None)
 
     def can_open(self,ignore_cids=()):
-        return self._can_open(ignore_cids)
+        pair_id = None
+        if ignore_cids:
+            ids = {(self.executor.order(cid) or {}).get('pair_id') for cid in ignore_cids}
+            if len(ids) == 1:
+                pair_id = ids.pop()
+        return self._can_open(ignore_cids, opening_pair=pair_id)
 
-    def _can_open(self, ignore_cids=(), *, reserved_pair=None):
+    def _opening_block(self, pair_id=None):
+        slot = self.store.meta('open_slot')
+        if slot and slot['owner_pair_id'] == pair_id and slot.get('origin') == 'manual':
+            owner = self.store.get_pair(pair_id)
+            if owner is None or owner.get('origin') == 'manual':
+                return None
+        if self.store.meta('auto_opening_paused', False):
+            return 'auto_opening_paused'
+        if hasattr(self.store, 'active_manual_open_requests') and self.store.active_manual_open_requests(
+                ('ACCEPTED', 'DISPATCHING', 'EXECUTING')):
+            return 'manual_open_pending'
+        if slot and slot['owner_pair_id'] != pair_id:
+            return 'opening_in_progress'
+
+    def _can_open(self, ignore_cids=(), *, reserved_pair=None, opening_pair=None):
+        if self._opening_block(opening_pair or reserved_pair):
+            return False
         if self.shutdown_requested or not self._runtime_current():
             return False
         if getattr(getattr(self, 'settings', None), 'ceilings', None):
@@ -5001,7 +5529,7 @@ class Engine:
                     rejected += order['state'] == 'REJECTED' or order.get('rejected', False)
         if (exposed or self.risk != 'RUN' or self._equity_admin_active or self.stops
                 or self.executor.pending_writes or (recent and dec(rejected)/recent > dec('.3'))
-                or any(o['cid'] not in ignore_cids for o in self.executor.iter_orders(states=NONTERMINAL))):
+                or any(o['cid'] not in ignore_cids for o in self.executor.iter_orders(states=(*NONTERMINAL, 'INTENT')))):
             return False
         store = self.store
         if (type(store) is Store and store._review_cache_tid == threading.get_ident()
@@ -5042,6 +5570,7 @@ class Engine:
         if self.limits.program_scope:
             retain_crash_claims(self.store)
         self.executor.recover()
+        self.recover_manual_open_on_startup()
         for pair in self.store.pairs(active=True):
             if pair.get('maker_phase') not in (None,'DONE'):
                 pair['maker_phase']='RECOVERY'
@@ -5456,6 +5985,9 @@ class Engine:
                 return 'open_gate_changed'
             if not check_can_open:
                 return None
+            blocked = self._opening_block()
+            if blocked:
+                return blocked
             opened = self.can_open()
             if stop_seen():
                 return 'stop_file'
@@ -7369,21 +7901,24 @@ class Engine:
             return
         intents=[self.new_intent(pair,n,fill['quantity'],fill['limits'][n],False) for n in (0,1)]
         audit = dict(pair_id=pair['id'], fill_sim_estimate=fill, funding=funding, turnovers=turnovers)
-        if candidate is not None:
-            # 触发、审核、配对和两个 INTENT 同时提交。SENT 仍由原有屏障单独落盘。
-            with self.executor.lock, self.store.transaction():
-                if not claimed:
-                    self._claim_ws(identity, context)
-                self.store.pair(pair)
-                self.store.event('REVIEW', audit)
-                for order in intents:
-                    self.executor.prepare(order)
-        else:
+        with self.executor.lock, self.store.transaction():
+            blocked = self._opening_block()
+            if blocked:
+                if item is not None:
+                    self._watch.pop(item.key, None)
+                    pair['state'] = 'SKIPPED'
+                    self.store.pair(pair)
+                self.store.skip(identity, blocked, stage='send')
+                return
+            if candidate is not None and not claimed:
+                self._claim_ws(identity, context)
             if item is None:
                 self.store.pair(pair)
             else:
                 self._watch.pop(item.key)
             self.store.event('REVIEW', audit)
+            for order in intents:
+                self.executor.prepare(order)
         results=self.executor.execute_pair(intents)
         open_stack.close()
         self._record_ws_write(pair, results)
@@ -9834,7 +10369,14 @@ class Engine:
             for reason in ('unhedged_position','repair_stopped'):
                 self.stops.discard(reason,pair['id'])
 
+    def _pair_owned(self, pid):
+        with self.executor.lock:
+            return bool(self.executor.owned) and any(
+                o['cid'] in self.executor.owned for o in self.executor.iter_orders(pair_id=pid))
+
     def needs_recovery(self,pair):
+        if self._pair_owned(pair['id']):
+            return False
         return (next(self.executor.iter_orders(pair_id=pair['id'],states=NONTERMINAL),None) is not None
                 or pair['state']=='UNKNOWN' or len(set(self.quantities(pair)))>1
                 or pair.get('remote_pending') or (pair.get('exit_reason') and pair['state']!='CLOSED')
@@ -9893,7 +10435,8 @@ class Engine:
                 if latest and snapshot.get('captured_at',started) <= latest:
                     raise ValueError('account_snapshot_stale')
             self.save_remote(pair,snapshot)
-            if pair.get('entry_mode') == 'maker_taker' or pair.get('maker_position_wait'):
+            if (pair.get('entry_mode') == 'maker_taker' or pair.get('maker_position_wait')
+                    or pair.get('origin') == 'manual'):
                 with risk_decimal_context(rounding=ROUND_FLOOR):
                     pair['maker_observed_remaining'] = [
                         str(dec(snapshot['positions'].get(self.position_key(pair, n), 0)) * Instrument.load(raw).multiplier)
@@ -9906,8 +10449,13 @@ class Engine:
             'unresolved':[o['cid'] for o in self.executor.iter_orders(pair_id=pair['id'],states=NONTERMINAL)]})
         self.refresh_pair(pair)
         local = list(map(dec, pair['remaining']))
-        if (pair.get('maker_phase') == 'DONE' and pair.get('entry_mode') == 'maker_taker'
-                and local[0] == local[1] > 0 and self.quantities(pair) != local
+        manual = pair.get('origin') == 'manual' and pair.get('maker_phase') in (None, 'DONE')
+        if manual and (self.executor.pending_writes or next(self.executor.iter_orders(
+                pair_id=pair['id'], states=(*NONTERMINAL, 'INTENT')), None)):
+            return False
+        if ((manual and list(map(dec, pair['maker_observed_remaining'])) != local
+             or pair.get('maker_phase') == 'DONE' and pair.get('entry_mode') == 'maker_taker'
+             and local[0] == local[1] > 0 and self.quantities(pair) != local)
                 and not next(self.executor.iter_orders(pair_id=pair['id'], states=(*NONTERMINAL, 'INTENT')), None)):
             pair['maker_position_wait'] = True
         if pair.get('maker_position_wait'):
@@ -10143,7 +10691,8 @@ class Engine:
                 pair['last_books'][leg]=book.to_dict()
                 pair['last_good'][leg]=book.received_at
             else:
-                book=Book(**pair['last_books'][leg])
+                raw=pair['last_books'][leg]
+                book=Book(raw['bids'], raw['asks'], raw['received_at'], raw.get('exchange_at'))
             side='sell' if leg==0 else 'buy'
             levels=book.bids if leg==0 else book.asks
             estimate=None
@@ -10217,7 +10766,8 @@ class Engine:
                 min_qty = dec(common.spec.min_qty)
                 min_notional = dec(common.spec.min_notional)
                 raw_book = pair['last_books'][leg]
-                book = Book(**raw_book) if raw_book else None
+                book = Book(raw_book['bids'], raw_book['asks'], raw_book['received_at'],
+                            raw_book.get('exchange_at')) if raw_book else None
                 cand_set = set()
                 if min_qty > diff:
                     cand_set.add((min_qty / step).to_integral_value(rounding=ROUND_CEILING) * step)
@@ -10319,7 +10869,8 @@ class Engine:
                 self.unhedged(pair)
                 return
             exposure=abs(self.quantities(pair)[0]-self.quantities(pair)[1])
-            if result['state']=='UNKNOWN' or exposure>=abs(a-b):
+            if (result['state']=='UNKNOWN' or exposure > abs(a-b)
+                    or (exposure == abs(a-b) and pair.get('origin') != 'manual')):
                 break
         if len(set(self.quantities(pair)))>1:
             pair['repair_stopped']=True
@@ -10604,7 +11155,10 @@ class Engine:
                 books, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
                                                      max_skew_ms=float(limits.book_skew_ms))
             if not books or any(b is None for b in books):
-                books=[i.common_book(b) for i,b in zip(instruments,self.market.books(instruments))]
+                try:
+                    books=[i.common_book(b) if b else None for i,b in zip(instruments,self.market.books(instruments))]
+                except Exception:
+                    books=[None, None]
         self.save_tracking_upnl(pair,books,now)
         for n,b in enumerate(books):
             if b:
@@ -10620,7 +11174,8 @@ class Engine:
             self.close_pair(pair,'stale_exit')
             return
         age=now-pair['opened_at']
-        if age>=7200:
+        profile = pair.get('exit_profile') or ('manual_v1' if pair.get('origin') == 'manual' else 'auto')
+        if profile == 'auto' and age>=7200:
             self.close_pair(pair,'max_age')
             return
         try:
@@ -10664,13 +11219,11 @@ class Engine:
             if funding_due:
                 self.close_pair(pair,'funding_exit')
                 return
-        if not all(books):
-            return
         a,b=self.quantities(pair)
         if a!=b:
             self.balance(pair)
             return
-        if not a:
+        if not a or not all(books):
             return
         try:
             sell=walk(books[0].bids,quantity=a)
@@ -10685,7 +11238,7 @@ class Engine:
             entry_spread=(entry[1]/entry[0]-1)*10000
             notional=a*entry[0]
             pnl=a*(dec(sell['vwap'])-entry[0]+entry[1]-dec(buy['vwap']))
-            reason=exit_reason(age=age,spread=spread,entry_spread=entry_spread,pnl=pnl,
+            reason=exit_reason(exit_profile=profile,age=age,spread=spread,entry_spread=entry_spread,pnl=pnl,
                                notional=notional,next_funding=next_funding,stale_age=stale,
                                baseline_at_open=pair.get('baseline_at_open'),excess_at_open=pair.get('excess_at_open'),
                                convergence_fraction=(pair.get('config_at_open') or {}).get('values', {}).get(
@@ -10743,6 +11296,10 @@ class Engine:
                             self.refresh_pair(p)
                             p['maker_position_wait'] = True
                         p.update(maker_phase='DONE', exit_reason=reason)
+                        self.store.pair(p)
+                    if p.get('origin') == 'manual' and p.get('maker_phase') in (None, 'DONE'):
+                        self.refresh_pair(p)
+                        p['maker_position_wait'] = True
                         self.store.pair(p)
                     self.close_pair(p,reason)
                 except Exception:
@@ -10837,7 +11394,9 @@ class Engine:
                 detail[0] = elapsed
                 detail[1] = detail[3] = detail[2] = 0.
             self._active_tick_slots = detail
-            return self._tick()
+            self._tick()
+        self.reconcile_manual_open_requests()
+        self.run_manual_open()
 
     def _tick(self):
         if self.store.meta('state')=='HALTED':
@@ -10847,7 +11406,8 @@ class Engine:
         defer = exclusive and managed['maker_phase'] != 'RECOVERY' and self.clock() < managed['expires_at']+5
         self.stops.flush()
         self.roll_daily_upnl({},self.clock())
-        pending={o['pair_id'] for o in self.executor.iter_orders(states=NONTERMINAL)}
+        pending={o['pair_id'] for o in self.executor.iter_orders(states=NONTERMINAL)
+                 if not self._pair_owned(o['pair_id'])}
         skip = set()
         if exclusive:
             if managed['maker_phase'] in ('POST_SENT','RESTING','CANCEL_PENDING'):
@@ -10864,7 +11424,7 @@ class Engine:
             if stale_pid not in live_ids:
                 self._recovery_backoff_logged.pop(stale_pid, None)
         for p in chain(active,(self.store.get_pair(pid) for pid in pending-active_ids)):
-            if p is None or p.get('maker_phase') not in (None,'DONE'):
+            if p is None or self._pair_owned(p['id']) or p.get('maker_phase') not in (None,'DONE'):
                 continue
             self.refresh_pair(p)
             if p['id'] in pending or self.needs_recovery(p):
@@ -10895,7 +11455,7 @@ class Engine:
             self.flatten_all('circuit_breaker')
             return
         for p in self.store.pairs(active=True):
-            if p.get('maker_phase') not in (None,'DONE'):
+            if self._pair_owned(p['id']) or p.get('maker_phase') not in (None,'DONE'):
                 continue
             if not defer and self.clock()-self.last_reconcile>=60:
                 if detail is not None:
@@ -10917,7 +11477,7 @@ class Engine:
         if self.clock()-self.last_accounting_retry>=60:
             pending_pairs=set()
             for o in self.store.iter_orders(states=('TERMINAL',),accounting_pending=True):
-                if o['cid'] in skip:
+                if o['cid'] in skip or self._pair_owned(o['pair_id']):
                     continue
                 self.executor.account(o)
                 pending_pairs.add(o['pair_id'])

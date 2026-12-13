@@ -30,6 +30,7 @@ class Executor:
         self.external=ExternalRegistry(store,clock)
         self.poll_interval,self.confirm_timeout=poll_interval,confirm_timeout
         self.can_open=can_open
+        self.batch_can_open = None
         self.check_order=check_order
         self.check_pair,self.clock=check_pair,clock
         self.check_release=check_release
@@ -169,7 +170,7 @@ class Executor:
                                     self.check_order(i)
                             if self.check_pair:
                                 self.check_pair(intents)
-                            if not self.can_open():
+                            if not (self.batch_can_open(intents) if self.batch_can_open else self.can_open()):
                                 raise APIError('rejected')
                         except Exception as error:
                             # Commit preflight stop locks. A failed SENT insert always rolls back both legs.
