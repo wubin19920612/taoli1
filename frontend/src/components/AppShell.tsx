@@ -10,6 +10,7 @@ import {
   HolderOutlined,
   KeyOutlined,
   LineChartOutlined,
+  MoonOutlined,
   NotificationOutlined,
   NodeIndexOutlined,
   OrderedListOutlined,
@@ -121,6 +122,7 @@ const pageFeatures: Partial<Record<PageKey, OptionalFeature>> = {
   "gate-twap": "gate_twap"
 };
 const appearanceModeStorageKey = "taoli1:appearance-mode";
+const appearanceModeExplicitKey = "taoli1:appearance-mode-explicit.v1";
 const navigationOrderStorageKey = "taoli1:navigation-order.v1";
 const floatingWatchVisibleStorageKey = "taoli1:floating-watch-visible.v1";
 const standaloneFloatingWatchParam = "floating_watch";
@@ -143,7 +145,57 @@ const defaultNavigationItems: NavigationItem[] = [
 const defaultNavigationOrder = defaultNavigationItems.map((item) => item.key);
 const navigationItemsByKey = new Map(defaultNavigationItems.map((item) => [item.key, item]));
 
-type AppearanceMode = "quiet" | "standard";
+type AppearanceMode = "dark" | "quiet" | "standard";
+
+const darkTheme: ThemeConfig = {
+  algorithm: theme.darkAlgorithm,
+  token: {
+    colorPrimary: "#10b981",
+    colorInfo: "#38bdf8",
+    colorSuccess: "#34d399",
+    colorWarning: "#fbbf24",
+    colorError: "#f87171",
+    colorLink: "#38bdf8",
+    colorTextBase: "#f1f5f9",
+    colorBgBase: "#0b1120",
+    colorBgLayout: "#0b1120",
+    colorBgContainer: "#111a2e",
+    colorBgElevated: "#16223a",
+    colorBorder: "rgba(148, 163, 184, 0.18)",
+    colorBorderSecondary: "rgba(148, 163, 184, 0.12)",
+    borderRadius: 8
+  },
+  components: {
+    Button: {
+      primaryShadow: "0 2px 10px rgba(16, 185, 129, 0.28)"
+    },
+    Menu: {
+      darkItemBg: "#080e1c",
+      darkItemColor: "#94a3b8",
+      darkItemHoverBg: "rgba(148, 163, 184, 0.10)",
+      darkItemHoverColor: "#f8fafc",
+      darkItemSelectedBg: "rgba(16, 185, 129, 0.18)",
+      darkItemSelectedColor: "#6ee7b7"
+    },
+    Segmented: {
+      itemColor: "#94a3b8",
+      itemHoverColor: "#f1f5f9",
+      itemSelectedBg: "#1e293b",
+      itemSelectedColor: "#6ee7b7",
+      trackBg: "rgba(15, 23, 42, 0.88)"
+    },
+    Table: {
+      headerBg: "#152038",
+      headerColor: "#cbd5e1",
+      headerSplitColor: "rgba(148, 163, 184, 0.14)",
+      rowHoverBg: "#1a2844",
+      borderColor: "rgba(148, 163, 184, 0.12)"
+    },
+    Card: {
+      headerBg: "transparent"
+    }
+  }
+};
 
 const quietTheme: ThemeConfig = {
   token: {
@@ -184,9 +236,19 @@ function initialAppearanceMode(): AppearanceMode {
     return "standard";
   }
   try {
-    return window.localStorage.getItem(appearanceModeStorageKey) === "quiet"
-      ? "quiet"
-      : "standard";
+    const saved = window.localStorage.getItem(appearanceModeStorageKey);
+    const explicit = window.localStorage.getItem(appearanceModeExplicitKey) === "1";
+    if (saved === "dark" || saved === "quiet") {
+      return saved;
+    }
+    if (saved === "standard" && explicit) {
+      return "standard";
+    }
+    // 桌面客户端主窗默认携带 ?theme=dark；若用户未显式切回原配色，则自动启用深海暗夜量化终端主题
+    if (new URLSearchParams(window.location.search).get(HUD_THEME_QUERY_PARAM) === "dark") {
+      return "dark";
+    }
+    return "standard";
   } catch {
     return "standard";
   }
@@ -291,6 +353,7 @@ export function AppShell() {
     [navigationOrder, disabledFeatures]
   );
   const quietMode = appearanceMode === "quiet";
+  const darkMode = appearanceMode === "dark";
   const pageFeature = pageFeatures[page];
   const pageDisabled = pageFeature !== undefined && disabledFeatures.includes(pageFeature);
 
@@ -309,13 +372,24 @@ export function AppShell() {
     return () => { cancelled = true; };
   }, []);
 
+  const handleAppearanceModeChange = (nextMode: AppearanceMode) => {
+    setAppearanceMode(nextMode);
+    try {
+      window.localStorage.setItem(appearanceModeStorageKey, nextMode);
+      window.localStorage.setItem(appearanceModeExplicitKey, "1");
+    } catch {
+      // The selected mode still applies for this session when storage is unavailable.
+    }
+  };
+
   useEffect(() => {
+    if (standaloneFloatingWatch) return;
     try {
       window.localStorage.setItem(appearanceModeStorageKey, appearanceMode);
     } catch {
       // The selected mode still applies for this session when storage is unavailable.
     }
-  }, [appearanceMode]);
+  }, [appearanceMode, standaloneFloatingWatch]);
 
   useEffect(() => {
     try {
@@ -401,6 +475,16 @@ export function AppShell() {
     };
   }, [standaloneFloatingWatch]);
 
+  useEffect(() => {
+    const darkActive = !standaloneFloatingWatch && darkMode;
+    document.documentElement.classList.toggle("taoli-theme-dark", darkActive);
+    document.body.classList.toggle("taoli-theme-dark", darkActive);
+    return () => {
+      document.documentElement.classList.remove("taoli-theme-dark");
+      document.body.classList.remove("taoli-theme-dark");
+    };
+  }, [darkMode, standaloneFloatingWatch]);
+
   if (standaloneFloatingWatch) {
     const hudMode = isHudStandaloneContext();
     const closeStandaloneWindow = () => {
@@ -426,7 +510,7 @@ export function AppShell() {
           borderRadius: 8
         }
       }
-      : (quietMode ? quietTheme : undefined);
+      : (darkMode ? darkTheme : quietMode ? quietTheme : undefined);
     return (
       <ConfigProvider theme={standaloneTheme}>
         <main className={`floating-watch-standalone-shell${hudMode ? " floating-watch-hud-shell" : ` app-shell-${appearanceMode}`}`}>
@@ -442,7 +526,7 @@ export function AppShell() {
   }
 
   return (
-    <ConfigProvider theme={quietMode ? quietTheme : undefined}>
+    <ConfigProvider theme={darkMode ? darkTheme : quietMode ? quietTheme : undefined}>
       <Layout className={`app-shell app-shell-${appearanceMode}`}>
         <Layout.Sider breakpoint="xl" collapsedWidth={0} width={216} className="app-sider">
           <div className="brand">
@@ -500,10 +584,11 @@ export function AppShell() {
                   aria-label="显示配色"
                   value={appearanceMode}
                   options={[
+                    { label: "暗夜", value: "dark", icon: <MoonOutlined /> },
                     { label: "低调", value: "quiet", icon: <EyeInvisibleOutlined /> },
                     { label: "原配色", value: "standard", icon: <BgColorsOutlined /> }
                   ]}
-                  onChange={(value) => setAppearanceMode(value as AppearanceMode)}
+                  onChange={(value) => handleAppearanceModeChange(value as AppearanceMode)}
                 />
               </Tooltip>
             </Space>

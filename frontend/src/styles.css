@@ -7820,3 +7820,473 @@ body.taoli-hud-transparent #root {
   border-top: 0;
   border-radius: 0 0 13px 13px;
 }
+
+/* ============================================================
+   全站主窗口 · WinMemPulse 同款「深海暗夜量化终端」主题 (.app-shell-dark)
+   严格限定在 html/body.taoli-theme-dark 与 .app-shell-dark 作用域，零影响原浅色/低调主题
+   ============================================================ */
+html.taoli-theme-dark,
+body.taoli-theme-dark {
+  color-scheme: dark;
+  background: #0b1120;
+  color: #f1f5f9;
+}
+
+html.taoli-theme-dark ::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+html.taoli-theme-dark ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+
+html.taoli-theme-dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+html.taoli-theme-dark ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app-shell-dark,
+.app-shell-dark .ant-layout {
+  background: #0b1120;
+  color: #f1f5f9;
+}
+
+/* 左侧边栏：深邃夜空 + 翡翠绿微光激活态 */
+.app-shell-dark .app-sider {
+  background: #080e1c !important;
+  border-right: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.app-shell-dark .app-sider .brand {
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.app-shell-dark .app-sider .brand .ant-typography {
+  color: #f8fafc;
+}
+
+.app-shell-dark .app-sider .ant-menu-dark {
+  background: transparent;
+}
+
+.app-shell-dark .app-sider .ant-menu-dark .ant-menu-item {
+  border-radius: 8px;
+  margin-inline: 8px;
+  width: calc(100% - 16px);
+}
+
+.app-shell-dark .app-sider .ant-menu-dark .ant-menu-item-selected {
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.24) 0%, rgba(56, 189, 248, 0.12) 100%) !important;
+  color: #6ee7b7 !important;
+  box-shadow: inset 2px 0 0 #34d399;
+}
+
+/* 顶部栏：WinMemPulse 玻璃顶栏 */
+.app-shell-dark .app-header {
+  background: rgba(11, 17, 32, 0.88);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  backdrop-filter: blur(10px);
+}
+
+.app-shell-dark .app-header .ant-typography {
+  color: #f8fafc;
+}
+
+/* 主内容画布：1:1 复刻 WinMemPulse 双角翡翠/天蓝极微氛围光 */
+.app-shell-dark .app-content {
+  background:
+    radial-gradient(circle at 8% 0%, rgba(16, 185, 129, 0.08), transparent 36%),
+    radial-gradient(circle at 92% 0%, rgba(56, 189, 248, 0.07), transparent 34%),
+    #0b1120;
+}
+
+/* 一级业务卡片统一深海夜空玻璃 */
+.app-shell-dark .instrument-query-card,
+.app-shell-dark .instrument-market-table,
+.app-shell-dark .instrument-trend-section,
+.app-shell-dark .toolbar,
+.app-shell-dark .metric-row,
+.app-shell-dark .blocked-strip,
+.app-shell-dark .opportunity-table,
+.app-shell-dark .panel,
+.app-shell-dark .pair-query-panel,
+.app-shell-dark .pair-metric-card,
+.app-shell-dark .pair-position-card,
+.app-shell-dark .pair-market-data-card,
+.app-shell-dark .pair-chart-card,
+.app-shell-dark .pair-oi-card,
+.app-shell-dark .pair-day-compare-card,
+.app-shell-dark .pair-price-card,
+.app-shell-dark .pair-hourly-volume-card,
+.app-shell-dark .pair-detail-card,
+.app-shell-dark .pair-premium-card,
+.app-shell-dark .premium-detail-card,
+.app-shell-dark .premium-metric-card,
+.app-shell-dark .floating-watch-panel {
+  background: #111a2e;
+  border-color: rgba(148, 163, 184, 0.16);
+  color: #f1f5f9;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+
+/* 二级区块 / 子面板 / 空态 / 代码块 */
+.app-shell-dark .instrument-section-nav,
+.app-shell-dark .instrument-saved-symbol,
+.app-shell-dark .instrument-market-data-head,
+.app-shell-dark .instrument-market-expanded,
+.app-shell-dark .instrument-market-diagnostic-missing,
+.app-shell-dark .instrument-market-diagnostic-content,
+.app-shell-dark .instrument-index-component-head,
+.app-shell-dark .instrument-index-empty,
+.app-shell-dark .instrument-trade-market-head,
+.app-shell-dark .instrument-trade-action-grid-spot,
+.app-shell-dark .instrument-trade-metrics,
+.app-shell-dark .instrument-transfer-grid-head,
+.app-shell-dark .instrument-hl-limitations,
+.app-shell-dark .pair-query-range-group,
+.app-shell-dark .pair-saved-group,
+.app-shell-dark .pair-monitor-stats .ant-statistic,
+.app-shell-dark .pair-monitor-chart,
+.app-shell-dark .pair-monitor-empty,
+.app-shell-dark .pair-market-data-grid > span,
+.app-shell-dark .pair-oi-empty,
+.app-shell-dark .pair-day-compare-empty,
+.app-shell-dark .pair-chart-empty,
+.app-shell-dark .pair-hourly-volume-empty,
+.app-shell-dark .pair-diagnostic-empty,
+.app-shell-dark .pair-diagnostic-metrics > div,
+.app-shell-dark .pair-diagnostic-notes,
+.app-shell-dark .pair-funding-summary-panel,
+.app-shell-dark .pair-funding-chart-empty,
+.app-shell-dark .pair-funding-diff-latest,
+.app-shell-dark .pair-premium-empty,
+.app-shell-dark .premium-chart-empty,
+.app-shell-dark .spread-stat-tile,
+.app-shell-dark .spread-history-chart,
+.app-shell-dark .spread-history-descriptions,
+.app-shell-dark .spread-history-empty,
+.app-shell-dark .index-component-market-row,
+.app-shell-dark .index-component-stack,
+.app-shell-dark .gate-market-grid > div,
+.app-shell-dark .gate-job-event,
+.app-shell-dark .announcement-research-item,
+.app-shell-dark .funding-expanded-row,
+.app-shell-dark .astro-preview-json,
+.app-shell-dark .template-preview pre,
+.app-shell-dark .pair-warning-summary,
+.app-shell-dark .pair-summary-range,
+.app-shell-dark .floating-watch-header,
+.taoli-theme-dark .navigation-order-item {
+  background: #16223a;
+  border-color: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+}
+
+.app-shell-dark .instrument-diagnostic-scope {
+  background: rgba(56, 189, 248, 0.12);
+  border-left-color: #38bdf8;
+  color: #cbd5e1;
+}
+
+.app-shell-dark .instrument-diagnostic-scope strong {
+  color: #7dd3fc;
+}
+
+.app-shell-dark .instrument-section-nav a {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+}
+
+.app-shell-dark .instrument-section-nav a:hover,
+.app-shell-dark .instrument-section-nav a:focus-visible {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(52, 211, 153, 0.45);
+  color: #6ee7b7;
+}
+
+/* 表格与跨市场差价暗夜精雕 */
+.app-shell-dark .instrument-spread-table,
+.app-shell-dark .account-connections-summary {
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+.app-shell-dark .instrument-spread-table .ant-table-thead > tr > th.ant-table-cell,
+.app-shell-dark .pair-funding-diff-card .ant-table-thead > tr > th {
+  background: #152038;
+  color: #cbd5e1;
+  border-bottom-color: rgba(148, 163, 184, 0.16);
+}
+
+.app-shell-dark .instrument-spread-table .ant-table-tbody > tr > td.ant-table-cell {
+  border-bottom-color: rgba(148, 163, 184, 0.10);
+}
+
+.app-shell-dark .instrument-spread-table .ant-table-tbody > tr.ant-table-row:hover > td.ant-table-cell,
+.app-shell-dark .instrument-market-compact-row:hover {
+  background: #1a2844;
+}
+
+.app-shell-dark .instrument-market-data-row-stale,
+.app-shell-dark .instrument-trade-market-row-issue,
+.app-shell-dark .floating-watch-account-position-stale {
+  background: rgba(245, 158, 11, 0.10);
+}
+
+.app-shell-dark .instrument-spread-quote-price,
+.app-shell-dark .instrument-summary-band strong,
+.app-shell-dark .instrument-index-card-title strong,
+.app-shell-dark .pair-metric-card strong,
+.app-shell-dark .pair-position-card strong,
+.app-shell-dark .premium-metric-card strong,
+.app-shell-dark .floating-watch-row-title {
+  color: #f8fafc;
+}
+
+.app-shell-dark .instrument-spread-quote dd {
+  color: #e2e8f0;
+}
+
+.app-shell-dark .instrument-spread-quote dt,
+.app-shell-dark .instrument-spread-quote-updated,
+.app-shell-dark .instrument-spread-quote-side,
+.app-shell-dark .instrument-spread-column-title small,
+.app-shell-dark .instrument-spread-value small,
+.app-shell-dark .instrument-spread-range-row span,
+.app-shell-dark .instrument-spread-range small,
+.app-shell-dark .instrument-summary-band span,
+.app-shell-dark .instrument-index-card-title span,
+.app-shell-dark .instrument-index-source,
+.app-shell-dark .instrument-spread-market-note,
+.app-shell-dark .instrument-trade-action > small,
+.app-shell-dark .floating-watch-row-sub {
+  color: #94a3b8;
+}
+
+.app-shell-dark .instrument-spread-open-pill {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+.app-shell-dark .instrument-spread-open-pill.instrument-rate-positive {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.36);
+  color: #6ee7b7;
+}
+
+.app-shell-dark .instrument-spread-open-pill.instrument-rate-negative {
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.36);
+  color: #fca5a5;
+}
+
+.app-shell-dark .instrument-spread-close-value {
+  color: #7dd3fc;
+}
+
+.app-shell-dark .instrument-rate-positive,
+.app-shell-dark .instrument-spread-quote dd.instrument-rate-negative,
+.app-shell-dark .instrument-trade-normal,
+.app-shell-dark .floating-watch-value-positive {
+  color: #34d399;
+}
+
+.app-shell-dark .instrument-rate-negative,
+.app-shell-dark .instrument-spread-quote dd.instrument-rate-positive,
+.app-shell-dark .floating-watch-value-negative {
+  color: #f87171;
+}
+
+.app-shell-dark .instrument-spread-range small.instrument-history-warning {
+  color: #fbbf24;
+}
+
+/* 差价类型、市场类型、充提状态深海亮色徽章 */
+.app-shell-dark .instrument-spread-type-tag--ff.ant-tag,
+.app-shell-dark .instrument-market-type-tag--future.ant-tag {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.app-shell-dark .instrument-spread-type-tag--sf.ant-tag,
+.app-shell-dark .instrument-market-type-tag--spot.ant-tag,
+.app-shell-dark .instrument-transfer-state-enabled {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(52, 211, 153, 0.36);
+}
+
+.app-shell-dark .instrument-spread-type-tag--ss.ant-tag {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.36);
+}
+
+.app-shell-dark .instrument-spread-type-tag--reverse-sf.ant-tag,
+.app-shell-dark .instrument-transfer-state-paused {
+  color: #fca5a5;
+  background: rgba(248, 113, 113, 0.16);
+  border-color: rgba(248, 113, 113, 0.36);
+}
+
+.app-shell-dark .instrument-transfer-state-unknown {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+/* 价差查询 & 溢价指数保存标签与交易所徽章 */
+.app-shell-dark .pair-saved-tag-same,
+.app-shell-dark .pair-saved-tag-custom,
+.app-shell-dark .premium-saved-tag,
+.app-shell-dark .pair-saved-badge {
+  background: #16223a;
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+}
+
+.app-shell-dark .pair-saved-tag:hover,
+.app-shell-dark .premium-saved-tag:hover {
+  background: #1c2b48;
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.app-shell-dark .pair-saved-tag.pair-saved-tag-active,
+.app-shell-dark .pair-monitor-row-selected > td {
+  background: rgba(16, 185, 129, 0.16) !important;
+  border-color: rgba(52, 211, 153, 0.48);
+  color: #6ee7b7;
+}
+
+.app-shell-dark .pair-day-compare-time .ant-input-group-addon,
+.app-shell-dark .premium-query-bar .ant-input-number-group-addon {
+  background: #16223a;
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.app-shell-dark .pair-exchange-aster,
+.app-shell-dark .pair-exchange-hyperliquid {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+.app-shell-dark .pair-exchange-gate,
+.app-shell-dark .pair-exchange-bybit,
+.app-shell-dark .pair-exchange-binance-alpha {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+
+.app-shell-dark .pair-exchange-rh-lighter {
+  background: rgba(244, 63, 94, 0.18);
+  color: #fda4af;
+}
+
+.app-shell-dark .pair-exchange-arcus {
+  background: rgba(167, 139, 250, 0.18);
+  color: #c4b5fd;
+}
+
+.app-shell-dark .pair-exchange-bitget {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
+.app-shell-dark .pair-exchange-okx,
+.app-shell-dark .pair-exchange-default {
+  background: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+.app-shell-dark .pair-metric-volume-higher {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+}
+
+.app-shell-dark .pair-metric-volume-lower {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}
+
+.app-shell-dark .pair-metric-volume-lower .pair-metric-volume-status {
+  background: rgba(245, 158, 11, 0.28);
+  color: #fef3c7;
+}
+
+.app-shell-dark .pair-metric-volume-neutral,
+.app-shell-dark .pair-metric-volume-unknown {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+}
+
+.app-shell-dark .pair-metric-volume-unknown .pair-metric-volume-status {
+  background: rgba(148, 163, 184, 0.24);
+  color: #e2e8f0;
+}
+
+/* SVG 折线图与 PairChartV2 暗夜网格与高对比文字 */
+.app-shell-dark .pair-monitor-chart rect {
+  fill: #16223a;
+}
+
+.app-shell-dark .pair-monitor-grid-line {
+  stroke: rgba(148, 163, 184, 0.14);
+}
+
+.app-shell-dark .pair-monitor-zero-line {
+  stroke: rgba(148, 163, 184, 0.32);
+}
+
+.app-shell-dark .pair-monitor-axis-label {
+  fill: #94a3b8;
+}
+
+.app-shell-dark .pair-v2-legend,
+.app-shell-dark .pair-v2-funding-summary,
+.app-shell-dark .pair-v2-empty {
+  color: #cbd5e1;
+}
+
+.app-shell-dark .pair-v2-tooltip {
+  background: rgba(15, 23, 42, 0.94);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: #f1f5f9;
+}
+
+.app-shell-dark .index-component-market-components .index-component-reference-match {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+.app-shell-dark .instrument-index-card {
+  border-color: rgba(148, 163, 184, 0.14);
+}
+
+/* 网页内嵌浮窗在暗夜模式下同步深海玻璃质感 */
+.app-shell-dark .floating-watch-row-trading {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.app-shell-dark .floating-watch-row-main:hover {
+  background: #1a2844;
+}
+
+.app-shell-dark .floating-watch-astro-type {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+
+@media (max-width: 640px) {
+  .app-shell-dark .instrument-spread-table tbody tr.ant-table-row > td:nth-child(6),
+  .app-shell-dark .instrument-spread-table tbody tr.ant-table-row > td:nth-child(7),
+  .app-shell-dark .instrument-spread-table tbody tr.ant-table-row > td:nth-child(8) {
+    background: #16223a;
+  }
+}

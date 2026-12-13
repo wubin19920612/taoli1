@@ -83,18 +83,41 @@ export function PairChartV2({ templateLines, result, points, labels, loading, on
   const title = ratioMode ? "价格比值曲线（左 ÷ 右）" : "价差曲线";
   const atHistoryCap = (result?.hours ?? 0) >= MAX_CHART_HOURS;
 
-  useEffect(() => {
-    if (!host.current) return;
-    const chart = createChart(host.current, {
-      autoSize: true,
+function chartThemeOptions(dark: boolean) {
+  return dark
+    ? {
+      layout: { background: { type: ColorType.Solid, color: "#111a2e" }, textColor: "#94a3b8", panes: { enableResize: false } },
+      grid: { vertLines: { color: "rgba(148, 163, 184, 0.08)" }, horzLines: { color: "rgba(148, 163, 184, 0.12)" } },
+      leftPriceScale: { visible: true, borderColor: "rgba(148, 163, 184, 0.18)" },
+      rightPriceScale: { visible: true, borderColor: "rgba(148, 163, 184, 0.18)" },
+      timeScale: { timeVisible: true, secondsVisible: true, tickMarkFormatter: tickTime, borderColor: "rgba(148, 163, 184, 0.18)" }
+    }
+    : {
       layout: { background: { type: ColorType.Solid, color: "#ffffff" }, textColor: "#64748b", panes: { enableResize: false } },
       grid: { vertLines: { color: "#f1f5f9" }, horzLines: { color: "#e2e8f0" } },
       leftPriceScale: { visible: true, borderColor: "#e2e8f0" },
       rightPriceScale: { visible: true, borderColor: "#e2e8f0" },
-      timeScale: { timeVisible: true, secondsVisible: true, tickMarkFormatter: tickTime, borderColor: "#e2e8f0" },
+      timeScale: { timeVisible: true, secondsVisible: true, tickMarkFormatter: tickTime, borderColor: "#e2e8f0" }
+    };
+}
+
+  useEffect(() => {
+    if (!host.current) return;
+    const isDark = () => typeof document !== "undefined" && document.documentElement.classList.contains("taoli-theme-dark");
+    const chart = createChart(host.current, {
+      autoSize: true,
+      ...chartThemeOptions(isDark()),
       localization: { timeFormatter: localTime }, crosshair: { mode: CrosshairMode.Normal }
     });
     chartRef.current = chart;
+    const observer = typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+      ? new MutationObserver(() => {
+        chart.applyOptions(chartThemeOptions(isDark()));
+      })
+      : null;
+    if (observer && typeof document !== "undefined") {
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    }
     const line = (color: string, priceScaleId: string, paneIndex = 0) => chart.addSeries(LineSeries, {
       color, priceScaleId, lineWidth: 1, lastValueVisible: true, priceLineVisible: false
     }, paneIndex);
@@ -113,6 +136,7 @@ export function PairChartV2({ templateLines, result, points, labels, loading, on
     const hover = (event: { time?: Time; point?: { x: number; y: number } }) => setHoverTime(event.point && typeof event.time === "number" ? event.time : null);
     chart.subscribeCrosshairMove(hover);
     return () => {
+      observer?.disconnect();
       chart.unsubscribeCrosshairMove(hover);
       chart.remove();
       chartRef.current = null;

@@ -143,6 +143,34 @@ describe("AppShell", () => {
     expect(window.localStorage.getItem("taoli1:appearance-mode")).toBe("standard");
   });
 
+  it("switches to the dark terminal theme, applies root class, and honors ?theme=dark only when no saved preference exists", async () => {
+    const { container, unmount } = render(<AppShell />);
+    await userEvent.click(screen.getByText("暗夜"));
+
+    expect(container.querySelector(".app-shell-dark")).toBeTruthy();
+    expect(document.documentElement.classList.contains("taoli-theme-dark")).toBe(true);
+    expect(window.localStorage.getItem("taoli1:appearance-mode")).toBe("dark");
+    unmount();
+    expect(document.documentElement.classList.contains("taoli-theme-dark")).toBe(false);
+
+    // 即使旧版曾自动写入过未显式标记的 standard，桌面端带 ?theme=dark 仍自动启用暗夜主题
+    window.localStorage.setItem("taoli1:appearance-mode", "standard");
+    window.localStorage.removeItem("taoli1:appearance-mode-explicit.v1");
+    window.history.replaceState({}, "", "/?theme=dark");
+    const darkByUrl = render(<AppShell />);
+    expect(darkByUrl.container.querySelector(".app-shell-dark")).toBeTruthy();
+    expect(document.documentElement.classList.contains("taoli-theme-dark")).toBe(true);
+    // 用户主动切回原配色后写入显式标记，下次即使带 ?theme=dark 也尊重用户选择
+    await userEvent.click(screen.getByText("原配色"));
+    expect(window.localStorage.getItem("taoli1:appearance-mode-explicit.v1")).toBe("1");
+    darkByUrl.unmount();
+
+    const respectSaved = render(<AppShell />);
+    expect(respectSaved.container.querySelector(".app-shell-standard")).toBeTruthy();
+    respectSaved.unmount();
+    window.history.replaceState({}, "", "/");
+  });
+
   it("manually reorders navigation items and restores the saved order", async () => {
     const firstRender = render(<AppShell />);
 
