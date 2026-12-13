@@ -191,6 +191,11 @@ export function LiveExecPage() {
     || management.health["external-liabilities"].unsafe
     || management.health.session.unsafe
     || !management.hasAdminSession;
+  // 打开手动开仓抽屉本身为只读操作，真正预检与发单由东京引擎实时强校验，故仅依赖 summary/positions/session 轻门禁
+  const openWritesBlocked = health.summary.unsafe
+    || health.positions.unsafe
+    || management.health.session.unsafe
+    || !management.hasAdminSession;
   const [now, setNow] = useState(Date.now);
   const [closeTarget, setCloseTarget] = useState<ManualCloseTarget | null>(null);
   const [manualOpenVisible, setManualOpenVisible] = useState(false);
@@ -201,7 +206,7 @@ export function LiveExecPage() {
   const external = remotePositionView(remote, management.data["external-positions"], now);
   const closeDisabled = deskWritesBlocked || !management.hasAdminSession || summary?.halted === true || summary?.mode !== "live";
   const globalPaused = summary?.opening_paused === true || (summary?.opening_paused == null && summary?.stop_file === true);
-  const openDisabled = deskWritesBlocked
+  const openDisabled = openWritesBlocked
     || !management.hasAdminSession
     || summary?.halted === true
     || (summary?.mode !== "live" && summary?.mode !== "shadow")
@@ -215,7 +220,7 @@ export function LiveExecPage() {
         ? "全局开仓已暂停（STOP 生效），请先恢复或改用仅暂停自动策略"
         : summary?.manual_open_enabled === false
           ? "服务端手动开仓总闸未开启"
-          : deskWritesBlocked
+          : openWritesBlocked
             ? "等待最新安全快照就绪"
             : "等待执行模式就绪";
   useEffect(() => {
@@ -352,6 +357,7 @@ export function LiveExecPage() {
       remoteRows={external.rows}
       remoteFresh={external.fresh}
       writesBlocked={deskWritesBlocked}
+      openWritesBlocked={openWritesBlocked}
       hasAdminSession={management.hasAdminSession}
       feedback={deskFeedback}
       onDismissFeedback={() => setDeskFeedback(null)}

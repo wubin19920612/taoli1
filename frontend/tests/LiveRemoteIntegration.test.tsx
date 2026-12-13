@@ -108,8 +108,8 @@ describe("第十三轮完整远端持仓接入", () => {
     "never infers empty or enables writes from %s", async state => {
       if (state === "no_snapshot") remote = { available: false, positions: [], snapshot_at: null, snapshot_version: null, stale: true };
       if (state === "stale") remote.stale = true;
-      if (state === "future") remote.snapshot_at = "2026-11-12T00:00:01Z";
-      if (state === "aged") remote.snapshot_at = "2026-11-11T23:59:49Z";
+      if (state === "future") remote.snapshot_at = "2026-11-12T00:00:05Z";
+      if (state === "aged") remote.snapshot_at = "2026-11-11T23:59:39Z";
       if (state === "missing_time") delete remote.snapshot_at;
       if (state === "missing_version") delete remote.snapshot_version;
       if (state === "read_failure") remoteError = "upstream_http_503";
@@ -211,7 +211,7 @@ describe("第十三轮完整远端持仓接入", () => {
 
   it("expires displayed evidence locally and rechecks freshness before submitting an open confirmation", async () => {
     render(<LiveExecPage />); await flush(); await open(); setReason();
-    await act(async () => { await vi.advanceTimersByTimeAsync(11000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(21000); });
     expect(ui().getByText(/快照已过期/)).toBeTruthy(); noEnabledActions();
     expect((dialog().getByRole("button", { name: "确认提交" }) as HTMLButtonElement).disabled).toBe(true);
     await confirm(); expect(writes).toHaveLength(0);

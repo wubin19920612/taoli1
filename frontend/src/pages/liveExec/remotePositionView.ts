@@ -18,10 +18,16 @@ function registrableIdentity(row: Partial<LiveExternalIdentity>): LiveExternalId
   return Object.fromEntries(identityFields.map(key => [key, row[key]])) as unknown as LiveExternalIdentity;
 }
 
+// 东京 account_refresh 单轮耗时 3.8–4.8s 且 snapshot_at 记刷新起点，叠加 5s 轮询天然可达 14–15s；
+// 强校验服务端 available && !stale && snapshot_version > 0，客户端本地兜底窗口设为 20s 并容忍 ±3s 轻微时钟抖动。
+export const REMOTE_SNAPSHOT_MAX_AGE_MS = 20000;
+export const REMOTE_SNAPSHOT_FUTURE_SKEW_MS = 3000;
+
 export function remoteSnapshotFresh(snapshot: LiveRemotePositions | null | undefined, now: number): boolean {
   const at = typeof snapshot?.snapshot_at === "string" ? Date.parse(snapshot.snapshot_at) : NaN;
   return snapshot?.available === true && snapshot.stale === false && Number.isSafeInteger(snapshot.snapshot_version)
-    && snapshot.snapshot_version! > 0 && Number.isFinite(at) && now >= at && now - at <= 10000;
+    && snapshot.snapshot_version! > 0 && Number.isFinite(at)
+    && now - at >= -REMOTE_SNAPSHOT_FUTURE_SKEW_MS && now - at <= REMOTE_SNAPSHOT_MAX_AGE_MS;
 }
 
 function rowEvidence(row: LiveRemotePosition, snapshot: LiveRemotePositions): boolean {

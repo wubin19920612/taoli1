@@ -96,6 +96,7 @@ export function LiveTradingDesk({
   remoteRows,
   remoteFresh,
   writesBlocked,
+  openWritesBlocked,
   hasAdminSession,
   feedback,
   onDismissFeedback,
@@ -108,6 +109,7 @@ export function LiveTradingDesk({
   remoteRows: ExternalPositionRow[] | null;
   remoteFresh: boolean;
   writesBlocked: boolean;
+  openWritesBlocked?: boolean;
   hasAdminSession: boolean;
   feedback: DeskFeedback | null;
   onDismissFeedback: () => void;
@@ -128,7 +130,8 @@ export function LiveTradingDesk({
 
   // 新开禁用条件严格独立于应急平仓，兼容仅返 stop_file 的旧摘要，绝不因暂停新开导致应急平仓失效
   const globalPaused = summary?.opening_paused === true || (summary?.opening_paused == null && summary?.stop_file === true);
-  const openDisabled = writesBlocked
+  const effectiveOpenBlocked = openWritesBlocked ?? writesBlocked;
+  const openDisabled = effectiveOpenBlocked
     || !hasAdminSession
     || summary?.halted === true
     || (summary?.mode !== "live" && summary?.mode !== "shadow")
@@ -144,7 +147,7 @@ export function LiveTradingDesk({
           ? "服务端手动开仓总闸未开启"
           : summary?.mode !== "live" && summary?.mode !== "shadow"
             ? "等待执行模式就绪"
-            : writesBlocked
+            : effectiveOpenBlocked
               ? "等待最新安全快照就绪"
               : "打开手动双腿开仓抽屉（实时预检 + 二次确认）";
 

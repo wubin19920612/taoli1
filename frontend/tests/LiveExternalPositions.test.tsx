@@ -63,7 +63,7 @@ describe("外部持仓确认与显示", () => {
   it("rechecks the clock inside submit even before the next UI render", async () => {
     render(<LiveExternalPositions snapshot={remoteSnapshot} registry={registry} rows={[baseRow]} refresh={refresh} />);
     await open(); fireEvent.change(screen.getByLabelText("操作说明"), { target: { value: "核实登记" } });
-    vi.setSystemTime(new Date(Date.parse(remoteAt) + 10001));
+    vi.setSystemTime(new Date(Date.parse(remoteAt) + 20001));
     await confirm(); expect(fetch).not.toHaveBeenCalled();
     expect(within(screen.getByRole("dialog")).getByText(/快照.*重新确认/)).toBeTruthy();
   });

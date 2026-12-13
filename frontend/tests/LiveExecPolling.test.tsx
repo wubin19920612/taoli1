@@ -45,7 +45,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 describe("实盘轮询稳定性", () => {
   it.each([
     { available: false }, { stale: true },
-    { snapshot_at: "2026-11-11T23:59:49Z" }, { snapshot_at: null },
+    { snapshot_at: "2026-11-11T23:59:39Z" }, { snapshot_at: null },
   ])("blocks every write for an HTTP-successful invalid remote snapshot: %j", async invalid => {
     render(<LiveExecPage />); await flush();
     const names = [/恢复开仓/, /登记额度/, /提交参数修改/, /^排除 /, /^判断类别 /, /^确认映射 /, /^拒绝映射 /];
@@ -78,10 +78,10 @@ describe("实盘轮询稳定性", () => {
     expect(screen.getByText("数据或会话状态已变化，写操作已禁用，请刷新后重新确认")).toBeTruthy();
   });
 
-  it("expires remote evidence after ten seconds even while the next read is pending", async () => {
+  it("expires remote evidence after twenty seconds even while the next read is pending", async () => {
     const { result } = renderHook(useLiveExecAdmin); await flush();
     blocked.add("remote-positions");
-    await advance(10000);
+    await advance(20000);
     expect(result.current.writesBlocked).toBe(false);
     await advance(1000);
     expect(result.current.health["remote-positions"].unsafe).toBe(true);
