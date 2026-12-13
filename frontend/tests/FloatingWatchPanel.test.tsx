@@ -1876,4 +1876,31 @@ describe("FloatingWatchPanel", () => {
       Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: prevHeight });
     }
   });
+
+  it("renders expanded WinMemPulse HUD meters, energy bars, and bottom action dock with clean main panel navigation", async () => {
+    window.history.replaceState({}, "", "/?floating_watch=standalone&theme=hud");
+    const openSpy = vi.spyOn(window, "open").mockReturnValue({ focus: vi.fn() } as unknown as Window);
+    const prevHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 468 });
+
+    try {
+      render(<FloatingWatchPanel visible standalone hudMode onClose={vi.fn()} />);
+      const overview = await screen.findByLabelText("盯盘实时概览");
+      expect(within(overview).getByText("最优标的价差")).not.toBeNull();
+      expect(await within(overview).findByText(/\+0\.990%/)).not.toBeNull();
+
+      const refreshBtn = screen.getByRole("button", { name: "立即刷新" });
+      const mainBtn = screen.getByRole("button", { name: "主面板" });
+      expect(refreshBtn).not.toBeNull();
+      await userEvent.click(mainBtn);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      const dest = String(openSpy.mock.calls[0][0]);
+      expect(dest).toContain("page=dashboard");
+      expect(dest).not.toContain("floating_watch=");
+      expect(dest).not.toContain("theme=");
+    } finally {
+      openSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: prevHeight });
+    }
+  });
 });

@@ -1729,24 +1729,27 @@ body {
 
 .instrument-spread-quote {
   display: grid;
-  gap: 5px;
+  gap: 3px;
   font-variant-numeric: tabular-nums;
 }
 
 .instrument-spread-quote-price {
-  color: #172026;
-  font-size: 15px;
+  color: #0f1f1c;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
 }
 
 .instrument-spread-quote-side {
   display: none;
   color: #66736f;
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .instrument-spread-quote dl {
   display: grid;
-  gap: 4px;
+  gap: 2px;
   margin: 0;
 }
 
@@ -1754,63 +1757,66 @@ body {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
   align-items: baseline;
-  gap: 8px;
+  gap: 6px;
 }
 
 .instrument-spread-quote dt {
-  color: #66736f;
-  font-size: 12px;
+  color: #687a74;
+  font-size: 11px;
   text-align: left;
+  white-space: nowrap;
 }
 
 .instrument-spread-quote dd {
   margin: 0;
-  color: #263d34;
-  font-size: 13px;
+  color: #203730;
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 11.5px;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
 
 .instrument-spread-quote dd.instrument-rate-positive {
-  color: #9f2724;
+  color: #b42318;
 }
 
 .instrument-spread-quote dd.instrument-rate-negative {
-  color: #08765c;
+  color: #057a55;
 }
 
 .instrument-spread-quote-updated {
-  color: #66736f;
-  font-size: 11px;
+  color: #7c8d87;
+  font-size: 10.5px;
 }
 
 .instrument-spread-type-tag.ant-tag {
   display: inline-grid;
-  gap: 3px;
-  min-width: 132px;
+  gap: 2px;
+  min-width: 0;
+  width: 100%;
   max-width: 100%;
   margin-inline-end: 0;
-  padding: 5px 8px;
+  padding: 5px 7px;
   border-width: 1px;
   border-style: solid;
-  border-radius: 4px;
-  line-height: 1.2;
+  border-radius: 6px;
+  line-height: 1.22;
 }
 
 .instrument-spread-type-tag span strong {
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 1.2;
 }
 
 .instrument-spread-type-tag span {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  line-height: 1.25;
-  white-space: nowrap;
+  line-height: 1.22;
+  white-space: normal;
 }
 
 .instrument-spread-type-tag b {
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1.25;
   overflow-wrap: anywhere;
 }
@@ -1827,12 +1833,34 @@ body {
   color: #708079;
   font-size: 10px;
   font-weight: 400;
-  white-space: nowrap;
+  white-space: normal;
+  line-height: 1.2;
 }
 
 .instrument-spread-value strong {
-  font-size: 15px;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 14px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
+}
+
+.instrument-spread-open-pill {
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: rgba(241, 246, 244, 0.72);
+  border: 1px solid rgba(15, 118, 110, 0.12);
+}
+
+.instrument-spread-open-pill.instrument-rate-positive {
+  background: rgba(16, 185, 129, 0.10);
+  border-color: rgba(16, 185, 129, 0.28);
+  color: #047857;
+}
+
+.instrument-spread-open-pill.instrument-rate-negative {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(239, 68, 68, 0.24);
+  color: #b91c1c;
 }
 
 .instrument-spread-range {
@@ -1844,7 +1872,7 @@ body {
 .instrument-spread-range-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  gap: 6px;
+  gap: 4px;
   align-items: baseline;
 }
 
@@ -1853,11 +1881,14 @@ body {
   color: #708079;
   font-size: 10px;
   font-weight: 400;
-  white-space: nowrap;
+  white-space: normal;
+  line-height: 1.25;
 }
 
 .instrument-spread-range-row strong {
-  font-size: 15px;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2430,11 +2461,45 @@ body {
 }
 
 .instrument-spread-table {
-  border-top: 1px solid #e5ebe9;
+  border-top: 1px solid #dfe8e5;
+}
+
+.instrument-spread-table .ant-table-content {
+  overflow-x: auto;
+}
+
+.instrument-spread-table .ant-table-content > table {
+  width: 100%;
+  min-width: 960px;
+}
+
+.instrument-spread-table .ant-table-thead > tr > th.ant-table-cell {
+  background: #f3f7f6;
+  color: #364943;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 8px 7px;
+  border-bottom: 1px solid #dbe5e2;
+}
+
+.instrument-spread-table .ant-table-tbody > tr > td.ant-table-cell {
+  padding: 9px 7px;
+  vertical-align: top;
+  border-bottom: 1px solid #edf2f0;
+  transition: background-color 140ms ease;
+}
+
+.instrument-spread-table .ant-table-tbody > tr.ant-table-row:hover > td.ant-table-cell {
+  background: #f5fbf9;
+}
+
+.instrument-spread-table .instrument-market-cell {
+  gap: 2px;
 }
 
 .instrument-spread-table .instrument-market-cell .ant-space {
   flex-wrap: wrap;
+  row-gap: 2px;
 }
 
 .instrument-spread-table .instrument-market-cell span {
@@ -2444,6 +2509,36 @@ body {
 
 .instrument-spread-table .instrument-market-cell > span {
   font-size: 11px;
+}
+
+.instrument-spread-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  align-items: stretch;
+}
+
+.instrument-spread-action-primary {
+  width: 100%;
+  font-weight: 600;
+}
+
+.instrument-spread-action-sub {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px;
+  align-items: center;
+}
+
+.instrument-spread-action-sub .ant-btn {
+  padding-inline: 5px;
+}
+
+@media (max-width: 1120px) {
+  .instrument-spread-action-sub .ant-btn {
+    padding-inline: 3px;
+    font-size: 11px;
+  }
 }
 
 @media (max-width: 1279px) {
@@ -7160,116 +7255,461 @@ body {
 
 /* ============================================================
    Desktop Dual-State HUD Mode (?floating_watch=standalone&theme=hud)
-   严格限定在 .floating-watch-hud-* 与 .login-hud-shell 下，零影响网页浅色主界面
+   1:1 复刻 WinMemPulse 深海半透明玻璃 + 双彩条 + 能量条排行 + 发光胶囊
+   严格限定在 .taoli-hud-transparent / .floating-watch-hud-* / .login-hud-shell
    ============================================================ */
+html.taoli-hud-transparent,
+body.taoli-hud-transparent,
+body.taoli-hud-transparent #root {
+  background: transparent !important;
+  overflow: hidden;
+}
+
 .floating-watch-standalone-shell.floating-watch-hud-shell {
   min-height: 100vh;
   height: 100vh;
   padding: 0;
-  background: #12171d;
-  color: #e6eef2;
+  background: transparent;
+  color: #f1f5f9;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
+/* 与桌面端 28px 融合顶眉零缝隙拼合为完整 13px 大圆角深海半透明玻璃卡片 */
 .floating-watch-panel.floating-watch-hud-panel {
   width: 100%;
   height: 100%;
-  background: #12171d;
-  border: 1px solid #27333f;
+  background: rgba(12, 19, 34, 0.90);
+  border: 1px solid rgba(148, 163, 184, 0.34);
   border-top: 0;
-  border-radius: 0;
+  border-radius: 0 0 13px 13px;
   box-shadow: none;
-  color: #e6eef2;
+  color: #f1f5f9;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
 .floating-watch-hud-panel .floating-watch-body {
-  padding: 8px 10px 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 4px 12px 12px;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
+  overflow: hidden;
 }
 
+.floating-watch-hud-panel .floating-watch-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.floating-watch-hud-panel .floating-watch-list::-webkit-scrollbar {
+  width: 5px;
+}
+
+.floating-watch-hud-panel .floating-watch-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
+
+.floating-watch-hud-panel .floating-watch-list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* 顶部双指标摘要与霓虹进度条（对标 WinMemPulse 物理内存 + CPU 负载双条） */
+.floating-watch-hud-overview {
+  display: grid;
+  gap: 8px;
+  padding: 2px 0 4px;
+}
+
+.hud-meter-block {
+  display: grid;
+  gap: 4px;
+}
+
+.hud-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
+.hud-meter-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: #f1f5f9;
+  white-space: nowrap;
+}
+
+.hud-meter-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+.hud-meter-dot-emerald {
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
+}
+
+.hud-meter-dot-sky {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.7);
+}
+
+.hud-meter-dot-neg {
+  background: #f87171;
+  box-shadow: 0 0 6px rgba(248, 113, 113, 0.7);
+}
+
+.hud-meter-summary {
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-meter-summary-emerald {
+  color: #34d399;
+}
+
+.hud-meter-summary-sky {
+  color: #38bdf8;
+}
+
+.hud-meter-summary-neg {
+  color: #f87171;
+}
+
+.hud-meter-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(30, 41, 59, 0.92);
+  overflow: hidden;
+}
+
+.hud-meter-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 260ms ease;
+}
+
+.hud-meter-fill-emerald {
+  background: linear-gradient(90deg, #10b981, #34d399);
+}
+
+.hud-meter-fill-sky {
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+}
+
+.hud-meter-fill-neg {
+  background: linear-gradient(90deg, #ef4444, #f87171);
+}
+
+/* WinMemPulse 暗槽胶囊分段切换栏 */
 .floating-watch-hud-panel .ant-segmented {
-  background: #0d1116;
-  border: 1px solid #222c36;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 8px;
   padding: 2px;
 }
 
-.floating-watch-hud-panel .ant-segmented-item-selected {
-  background: #1c2630;
-  color: #2dd4bf;
-  font-weight: 600;
-}
-
-.floating-watch-hud-panel .floating-watch-row {
-  background: #182028;
-  border: 1px solid #232e39;
+.floating-watch-hud-panel .ant-segmented-item {
+  color: #94a3b8;
+  font-size: 11.5px;
   border-radius: 6px;
 }
 
-.floating-watch-hud-panel .floating-watch-row:hover {
-  background: #1d2731;
-  border-color: #324252;
+.floating-watch-hud-panel .ant-segmented-item:hover {
+  color: #e2e8f0;
+}
+
+.floating-watch-hud-panel .ant-segmented-item-selected {
+  background: #1e293b;
+  color: #6ee7b7;
+  font-weight: 700;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+/* 按比例发光背景能量条列表行（1:1 复刻 WinMemPulse Top 5 能量条） */
+.floating-watch-hud-panel .floating-watch-row,
+.floating-watch-hud-panel .floating-watch-account-position {
+  flex: 0 0 auto;
+  position: relative;
+  overflow: hidden;
+  background: rgba(15, 23, 42, 0.42);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  border-radius: 6px;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.floating-watch-hud-panel .floating-watch-hud-energy::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: var(--hud-bar-pct, 36%);
+  border-radius: 5px;
+  pointer-events: none;
+  z-index: 0;
+  transition: width 260ms ease;
+}
+
+.floating-watch-hud-panel .hud-energy-positive::before,
+.floating-watch-hud-panel .hud-energy-neutral::before {
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.floating-watch-hud-panel .hud-energy-positive.is-top::before,
+.floating-watch-hud-panel .hud-energy-neutral.is-top::before {
+  background: rgba(52, 211, 153, 0.24);
+}
+
+.floating-watch-hud-panel .hud-energy-negative::before {
+  background: rgba(248, 113, 113, 0.16);
+}
+
+.floating-watch-hud-panel .hud-energy-negative.is-top::before {
+  background: rgba(248, 113, 113, 0.26);
+}
+
+.floating-watch-hud-panel .hud-energy-sky::before {
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.floating-watch-hud-panel .hud-energy-sky.is-top::before {
+  background: rgba(56, 189, 248, 0.25);
+}
+
+.floating-watch-hud-panel .floating-watch-row > *,
+.floating-watch-hud-panel .floating-watch-account-position > * {
+  position: relative;
+  z-index: 1;
+}
+
+.floating-watch-hud-panel .floating-watch-row:hover,
+.floating-watch-hud-panel .floating-watch-account-position:hover {
+  border-color: rgba(148, 163, 184, 0.34);
+  background: rgba(30, 41, 59, 0.56);
 }
 
 .floating-watch-hud-panel .floating-watch-row-trading {
-  border-left: 2px solid #2dd4bf;
+  border-left: 2px solid #34d399;
+}
+
+.floating-watch-hud-panel .hud-rank {
+  color: #94a3b8;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  margin-right: 2px;
 }
 
 .floating-watch-hud-panel .floating-watch-row-title {
-  color: #eef4f7;
+  color: #f1f5f9;
+  font-weight: 600;
+}
+
+.floating-watch-hud-panel .is-top .floating-watch-row-title {
+  color: #ffffff;
 }
 
 .floating-watch-hud-panel .floating-watch-row-sub {
-  color: #889cae;
+  color: #94a3b8;
   font-variant-numeric: tabular-nums;
 }
 
 .floating-watch-hud-panel .floating-watch-value {
   font-family: "Cascadia Mono", Consolas, monospace;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
 .floating-watch-hud-panel .floating-watch-value-positive {
-  color: #34d399;
+  color: #6ee7b7;
 }
 
 .floating-watch-hud-panel .floating-watch-value-negative {
-  color: #f87171;
+  color: #fca5a5;
 }
 
-/* 34px 折叠态单行紧凑实时摘要条（对标 WinMemPulse 胶囊） */
+.floating-watch-hud-panel .floating-watch-astro-metrics,
+.floating-watch-hud-panel .floating-watch-account-position-metrics {
+  background: rgba(11, 17, 32, 0.58);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 6px;
+}
+
+/* 彻底覆写浅色主题深字/浅底 hover 继承，保证深海 HUD 全卡片高对比度 */
+.floating-watch-hud-panel .floating-watch-row-main,
+.floating-watch-hud-panel .floating-watch-row-main:hover,
+.floating-watch-hud-panel .floating-watch-astro-row-main:hover {
+  background: transparent;
+  color: #f1f5f9;
+}
+
+.floating-watch-hud-panel .floating-watch-astro-link,
+.floating-watch-hud-panel .floating-watch-astro-spread strong,
+.floating-watch-hud-panel .floating-watch-astro-funding strong,
+.floating-watch-hud-panel .floating-watch-astro-metrics strong,
+.floating-watch-hud-panel .floating-watch-account-position-title strong,
+.floating-watch-hud-panel .floating-watch-account-position-metrics strong,
+.floating-watch-hud-panel .floating-watch-hidden-position strong {
+  color: #f1f5f9;
+}
+
+.floating-watch-hud-panel .floating-watch-astro-link:hover:not(:disabled) {
+  color: #6ee7b7;
+}
+
+.floating-watch-hud-panel .floating-watch-astro-type {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.34);
+  color: #7dd3fc;
+}
+
+.floating-watch-hud-panel .floating-watch-astro-metrics > span,
+.floating-watch-hud-panel .floating-watch-account-position-metrics small,
+.floating-watch-hud-panel .floating-watch-account-position-title small,
+.floating-watch-hud-panel .floating-watch-account-position-route,
+.floating-watch-hud-panel .floating-watch-account-position-basis,
+.floating-watch-hud-panel .floating-watch-account-position-update,
+.floating-watch-hud-panel .floating-watch-position-toolbar .ant-typography,
+.floating-watch-hud-panel .floating-watch-hidden-position small,
+.floating-watch-hud-panel .ant-empty-description {
+  color: #94a3b8;
+}
+
+.floating-watch-hud-panel .floating-watch-astro-metrics .floating-watch-value-positive strong,
+.floating-watch-hud-panel .floating-watch-account-position-metrics .floating-watch-value-positive strong {
+  color: #6ee7b7;
+}
+
+.floating-watch-hud-panel .floating-watch-astro-metrics .floating-watch-value-negative strong,
+.floating-watch-hud-panel .floating-watch-account-position-metrics .floating-watch-value-negative strong {
+  color: #fca5a5;
+}
+
+.floating-watch-hud-panel .floating-watch-position-toolbar .ant-btn {
+  color: #cbd5e1;
+}
+
+.floating-watch-hud-panel .floating-watch-hidden-position {
+  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+.floating-watch-hud-panel .floating-watch-row > .ant-btn:hover,
+.floating-watch-hud-panel .floating-watch-account-position-head .ant-btn:hover {
+  background: rgba(148, 163, 184, 0.16);
+}
+
+/* 底部 58%/42% 双主按钮动作坞（1:1 复刻 WinMemPulse 一键优化 + 主面板） */
+.floating-watch-hud-dock {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: 58fr 42fr;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.hud-dock-btn {
+  height: 30px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: filter 140ms ease, background 140ms ease, border-color 140ms ease, transform 90ms ease;
+}
+
+.hud-dock-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.hud-dock-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.hud-dock-primary {
+  border: 0;
+  background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: 0 3px 10px rgba(16, 185, 129, 0.26);
+}
+
+.hud-dock-primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.hud-dock-ghost {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(30, 41, 59, 0.86);
+  color: #e2e8f0;
+  font-weight: 500;
+}
+
+.hud-dock-ghost:hover:not(:disabled) {
+  background: rgba(51, 65, 85, 0.94);
+  border-color: rgba(148, 163, 184, 0.55);
+  color: #ffffff;
+}
+
+/* 38px 折叠态发光左胶囊（与桌面端 36px 圆弧右耳物理单边界无缝拼接） */
 .floating-watch-hud-strip {
   width: 100%;
   height: 100vh;
-  min-height: 28px;
-  padding: 0 8px 0 10px;
-  background: linear-gradient(180deg, #171e26 0%, #12171d 100%);
-  border: 1px solid #27333f;
+  min-height: 32px;
+  padding: 3px 6px 5px 12px;
+  background: rgba(13, 20, 36, 0.91);
+  border-top: 1px solid rgba(52, 211, 153, 0.64);
+  border-left: 1px solid rgba(52, 211, 153, 0.64);
+  border-bottom: 1px solid rgba(52, 211, 153, 0.64);
   border-right: 0;
+  border-radius: 19px 0 0 19px;
   display: flex;
   align-items: center;
   gap: 0;
   overflow: hidden;
-  color: #e6eef2;
+  color: #f1f5f9;
   font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
-  font-size: 12px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
 
 .hud-strip-item {
-  position: relative;
+  flex: 1 1 0;
   border: 0;
   background: transparent;
   color: inherit;
   height: 100%;
-  padding: 0 8px 0 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  padding: 0 7px 0 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
   font-family: inherit;
-  font-size: 12px;
+  font-size: 11.5px;
   white-space: nowrap;
   cursor: pointer;
   min-width: 0;
@@ -7284,8 +7724,23 @@ body {
 }
 
 .hud-strip-sep {
-  padding-left: 9px;
-  border-left: 1px solid #25303b;
+  padding-left: 8px;
+  border-left: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+.hud-strip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.hud-strip-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
 .hud-strip-dot {
@@ -7304,43 +7759,47 @@ body {
   background: #f87171;
 }
 
-.hud-strip-item::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 8px;
-  bottom: 0;
-  height: 2px;
-  border-radius: 999px;
-  background: #38bdf8;
-  opacity: 0.65;
-}
-
-.hud-strip-sep::after {
-  left: 9px;
-}
-
-.hud-strip-tone-positive::after {
-  background: #34d399;
-}
-
-.hud-strip-tone-negative::after {
-  background: #f87171;
-}
-
 .hud-strip-label {
-  color: #8fa3b4;
+  color: #94a3b8;
   font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hud-strip-val {
-  color: #f1f6f9;
+  color: #f8fafc;
   font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.hud-strip-track {
+  display: block;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(51, 65, 85, 0.8);
+  overflow: hidden;
+}
+
+.hud-strip-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #38bdf8;
+  transition: width 260ms ease;
+}
+
+.hud-strip-tone-positive .hud-strip-fill {
+  background: #34d399;
+}
+
+.hud-strip-tone-negative .hud-strip-fill {
+  background: #f87171;
 }
 
 .hud-strip-msg {
-  font-size: 12px;
-  color: #93a7b8;
+  font-size: 11.5px;
+  color: #94a3b8;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -7351,12 +7810,13 @@ body {
   font-weight: 600;
 }
 
-/* 展开态 HUD 紧凑暗色登录页 */
+/* 展开态 HUD 紧凑深海玻璃登录页 */
 .login-hud-shell {
   min-height: 100vh;
-  padding: 18px 18px 20px;
-  background: #12171d;
-  color: #e6eef2;
-  border: 1px solid #27333f;
+  padding: 16px 18px 20px;
+  background: rgba(12, 19, 34, 0.92);
+  color: #f1f5f9;
+  border: 1px solid rgba(148, 163, 184, 0.34);
   border-top: 0;
+  border-radius: 0 0 13px 13px;
 }

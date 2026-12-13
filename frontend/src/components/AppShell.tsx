@@ -390,6 +390,17 @@ export function AppShell() {
     };
   }, [standaloneFloatingWatch]);
 
+  useEffect(() => {
+    const hudActive = standaloneFloatingWatch && isHudStandaloneContext();
+    if (!hudActive) return undefined;
+    document.documentElement.classList.add("taoli-hud-transparent");
+    document.body.classList.add("taoli-hud-transparent");
+    return () => {
+      document.documentElement.classList.remove("taoli-hud-transparent");
+      document.body.classList.remove("taoli-hud-transparent");
+    };
+  }, [standaloneFloatingWatch]);
+
   if (standaloneFloatingWatch) {
     const hudMode = isHudStandaloneContext();
     const closeStandaloneWindow = () => {
@@ -408,11 +419,11 @@ export function AppShell() {
       ? {
         algorithm: theme.darkAlgorithm,
         token: {
-          colorPrimary: "#2dd4bf",
-          colorBgBase: "#12171d",
-          colorBgContainer: "#182028",
-          colorBorder: "#27333f",
-          borderRadius: 6
+          colorPrimary: "#10b981",
+          colorBgBase: "#0c1322",
+          colorBgContainer: "#111b30",
+          colorBorder: "rgba(148, 163, 184, 0.28)",
+          borderRadius: 8
         }
       }
       : (quietMode ? quietTheme : undefined);

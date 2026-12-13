@@ -563,6 +563,19 @@ function navigateFromWatch(url: URL, standalone: boolean, preserveStandalone = f
   window.dispatchEvent(new Event("taoli1:navigate"));
 }
 
+function openMainDashboard(standalone: boolean): void {
+  const url = new URL(window.location.href);
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set("page", "dashboard");
+  navigateFromWatch(url, standalone, true);
+}
+
+function clampBarRatio(value: number, max: number, floor = 0.14): number {
+  if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return floor;
+  return Math.max(floor, Math.min(1, Math.abs(value) / max));
+}
+
 function openInstrument(symbol: string, standalone: boolean): void {
   const url = new URL(window.location.href);
   url.searchParams.set("page", "instrument");
@@ -961,7 +974,7 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
   const hudStripItems = useMemo(() => {
     if (!visible || !hudMode || !compactStrip) return [];
     if (mode === "symbols") {
-      return settings.symbols.slice(0, 2).map((symbol) => {
+      const items = settings.symbols.slice(0, 2).map((symbol) => {
         const st = instruments[symbol];
         const bestSpread = st?.result?.spreads.length
           ? Math.max(...st.result.spreads.map((s) => s.executable_spread_pct))
@@ -971,12 +984,15 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
           label: symbol.replace(/USDT$/, ""),
           value: st?.error ? "异常" : signedPct(bestSpread),
           tone: tone(bestSpread),
+          rawAbs: typeof bestSpread === "number" && Number.isFinite(bestSpread) ? Math.abs(bestSpread) : 0,
           onClick: () => openInstrument(symbol, standalone)
         };
       });
+      const maxAbs = Math.max(0.5, ...items.map((i) => i.rawAbs));
+      return items.map((i) => ({ ...i, ratio: clampBarRatio(i.rawAbs, maxAbs, 0.22) }));
     }
     if (mode === "pairs") {
-      return presets.slice(0, 2).map((preset) => {
+      const items = presets.slice(0, 2).map((preset) => {
         const st = pairs[preset.id];
         const current = st?.result?.current;
         const spread = current?.open_spread_pct ?? current?.spread_pct ?? null;
@@ -985,46 +1001,71 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
           label: `${preset.leg1_symbol.replace(/USDT$/, "")}/${preset.leg2_symbol.replace(/USDT$/, "")}`,
           value: st?.error ? "异常" : signedPct(spread),
           tone: tone(spread),
+          rawAbs: typeof spread === "number" && Number.isFinite(spread) ? Math.abs(spread) : 0,
           onClick: () => openPair(preset, standalone)
         };
       });
+      const maxAbs = Math.max(0.5, ...items.map((i) => i.rawAbs));
+      return items.map((i) => ({ ...i, ratio: clampBarRatio(i.rawAbs, maxAbs, 0.22) }));
     }
     if (mode === "astro") {
       const ordered = [...tradingAstroPairs, ...runningAstroPairs.filter((p) => !astroHasPosition(p))];
-      return ordered.slice(0, 2).map((pair, idx) => {
+      const items = ordered.slice(0, 2).map((pair, idx) => {
         const live = astroMetrics(pair, astroInstruments);
         const ratioMode = pair.type?.trim().toUpperCase().endsWith("R") === true;
         const route = astroNavigationRoute(pair, astroInstruments);
         const label = (pair.name || "Astro").split(/\s+/)[0].slice(0, 10);
         const value = live.value ? astroSpreadMetric(live.value.openMetric) : "刷新中";
+        const rawAbs = live.value && Number.isFinite(live.value.openMetric) ? Math.abs(live.value.openMetric) : 0;
         return {
           key: `astro:${pair.id || idx}`,
           label,
           value,
           tone: live.value && !ratioMode ? tone(live.value.openMetric) : "neutral",
+          rawAbs,
           onClick: () => {
             if (route) openAstroPair(route, standalone);
           }
         };
       });
+      const maxAbs = Math.max(0.5, ...items.map((i) => i.rawAbs));
+      return items.map((i) => ({ ...i, ratio: clampBarRatio(i.rawAbs, maxAbs, 0.28) }));
     }
     if (visibleAccountPositions.length === 0) return [];
     const first = visibleAccountPositions[0];
+    const hasTotalPnl = visibleAccountPositions.some(
+      (item) => typeof item.unrealized_pnl_usdt === "number" && Number.isFinite(item.unrealized_pnl_usdt)
+    );
+    const totalPnl = visibleAccountPositions.reduce(
+      (sum, item) => sum + (typeof item.unrealized_pnl_usdt === "number" && Number.isFinite(item.unrealized_pnl_usdt) ? item.unrealized_pnl_usdt : 0),
+      0
+    );
     return [
       {
         key: "pos:count",
         label: "持仓",
         value: `${visibleAccountPositions.length} 笔`,
-        tone: "positive" as const,
+        tone: "neutral" as const,
+        ratio: Math.min(1, Math.max(0.25, visibleAccountPositions.length / 6)),
         onClick: undefined
       },
-      {
-        key: `pos:${first.id}`,
-        label: first.symbol.replace(/USDT$/, ""),
-        value: first.side === "long" ? "多" : "空",
-        tone: first.side === "long" ? ("positive" as const) : ("negative" as const),
-        onClick: () => openInstrument(first.symbol, standalone)
-      }
+      hasTotalPnl
+        ? {
+          key: "pos:total-pnl",
+          label: "总盈亏",
+          value: positionPnl(totalPnl),
+          tone: tone(totalPnl),
+          ratio: 0.68,
+          onClick: undefined
+        }
+        : {
+          key: `pos:${first.id}`,
+          label: first.symbol.replace(/USDT$/, ""),
+          value: first.side === "long" ? "多" : "空",
+          tone: first.side === "long" ? ("positive" as const) : ("negative" as const),
+          ratio: 0.68,
+          onClick: () => openInstrument(first.symbol, standalone)
+        }
     ];
   }, [
     astroInstruments,
@@ -1038,6 +1079,227 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
     settings.symbols,
     standalone,
     tradingAstroPairs,
+    visible,
+    visibleAccountPositions
+  ]);
+
+  const hudOverview = useMemo(() => {
+    if (!visible || !hudMode) return null;
+
+    // 严格仅从当前活跃 mode 计算顶部实时双指标与能量条基准，绝不混用未刷新模式的过期或已失败缓存
+    const symbolScores = settings.symbols.map((symbol) => {
+      const st = instruments[symbol];
+      if (!st || st.error || !st.result?.spreads.length) return null;
+      return Math.max(...st.result.spreads.map((s) => s.executable_spread_pct));
+    });
+    const validSymbolSpreads = symbolScores.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+    const maxSymbolAbs = Math.max(0.05, ...validSymbolSpreads.map((v) => Math.abs(v)));
+    let topSymbolIdx = -1;
+    let topSymbolAbs = -1;
+    symbolScores.forEach((v, i) => {
+      if (typeof v === "number" && Number.isFinite(v) && Math.abs(v) > topSymbolAbs) {
+        topSymbolAbs = Math.abs(v);
+        topSymbolIdx = i;
+      }
+    });
+
+    const pairScores = presets.map((preset) => {
+      const st = pairs[preset.id];
+      if (!st || st.error) return null;
+      const cur = st.result?.current;
+      const val = cur?.open_spread_pct ?? cur?.spread_pct ?? null;
+      return typeof val === "number" && Number.isFinite(val) ? val : null;
+    });
+    const validPairSpreads = pairScores.filter((v): v is number => v !== null);
+    const maxPairAbs = Math.max(0.05, ...validPairSpreads.map((v) => Math.abs(v)));
+    let topPairIdx = -1;
+    let topPairAbs = -1;
+    pairScores.forEach((v, i) => {
+      if (v !== null && Math.abs(v) > topPairAbs) {
+        topPairAbs = Math.abs(v);
+        topPairIdx = i;
+      }
+    });
+
+    const astroScores = runningAstroPairs.map((pair) => {
+      const pos = astroPositionMetrics(pair);
+      const astroProfit = finiteNumber(pair.profit);
+      const live = astroMetrics(pair, astroInstruments);
+      const localProfit = astroProfit === null && live.value
+        ? astroLocalProfitEstimate(pair, live.value, pos)
+        : null;
+      const est = astroProfit ?? localProfit?.value ?? null;
+      return {
+        est,
+        score: est !== null ? Math.abs(est) : Math.max(pos.buyNotional, pos.sellNotional)
+      };
+    });
+    const maxAstroAbs = Math.max(1, ...astroScores.map((s) => s.score));
+    let topAstroIdx = -1;
+    let topAstroScore = -1;
+    astroScores.forEach((s, i) => {
+      if (s.score > topAstroScore) {
+        topAstroScore = s.score;
+        topAstroIdx = i;
+      }
+    });
+
+    const posScores = visibleAccountPositions.map((item) => Math.abs(item.unrealized_pnl_usdt ?? item.notional_usdt ?? 0));
+    const maxPosAbs = Math.max(1, ...posScores);
+    let topPosIdx = -1;
+    let topPosScore = -1;
+    posScores.forEach((s, i) => {
+      if (s > topPosScore) {
+        topPosScore = s;
+        topPosIdx = i;
+      }
+    });
+
+    let primary: { label: string; summary: string; ratio: number; tone: string };
+    let secondary: { label: string; summary: string; ratio: number; tone: string };
+
+    if (mode === "symbols") {
+      const best = validSymbolSpreads.length ? Math.max(...validSymbolSpreads) : null;
+      const tradingCount = settings.symbols.filter((s) => tradingSymbols.has(astroSymbol(s))).length;
+      primary = error
+        ? { label: "标的价差同步", summary: "同步异常 · 请刷新", ratio: 0.25, tone: "neg" }
+        : best !== null
+          ? {
+            label: "最优标的价差",
+            summary: `${signedPct(best)} · ${validSymbolSpreads.length}/${Math.max(1, settings.symbols.length)} 活跃`,
+            ratio: Math.max(0.14, Math.min(1, Math.abs(best) / 0.8)),
+            tone: best < 0 ? "neg" : "emerald"
+          }
+          : {
+            label: "最优标的价差",
+            summary: settings.symbols.length ? "等待刷新…" : "暂无关注标的",
+            ratio: 0.16,
+            tone: "emerald"
+          };
+      secondary = {
+        label: "标的监控状态",
+        summary: `${settings.symbols.length} 关注 · ${tradingCount} 交易中`,
+        ratio: settings.symbols.length > 0
+          ? Math.max(0.18, Math.min(1, validSymbolSpreads.length / settings.symbols.length))
+          : 0.14,
+        tone: "sky"
+      };
+    } else if (mode === "pairs") {
+      const best = validPairSpreads.length ? Math.max(...validPairSpreads) : null;
+      primary = error
+        ? { label: "交易对价差同步", summary: "同步异常 · 请刷新", ratio: 0.25, tone: "neg" }
+        : best !== null
+          ? {
+            label: "最优对价差",
+            summary: `${signedPct(best)} · ${validPairSpreads.length}/${Math.max(1, presets.length)} 活跃`,
+            ratio: Math.max(0.14, Math.min(1, Math.abs(best) / 0.8)),
+            tone: best < 0 ? "neg" : "emerald"
+          }
+          : {
+            label: "最优对价差",
+            summary: presets.length ? "等待刷新…" : "暂无关注交易对",
+            ratio: 0.16,
+            tone: "emerald"
+          };
+      secondary = {
+        label: "交易对覆盖",
+        summary: `${presets.length} 组监控 · 10s 轮询`,
+        ratio: presets.length > 0
+          ? Math.max(0.18, Math.min(1, validPairSpreads.length / presets.length))
+          : 0.14,
+        tone: "sky"
+      };
+    } else if (mode === "astro") {
+      const validEsts = astroScores.map((s) => s.est).filter((v): v is number => v !== null);
+      const totalEst = validEsts.reduce((sum, v) => sum + v, 0);
+      primary = astroError
+        ? { label: "Astro 状态同步", summary: "读取失败 · 请检查", ratio: 0.25, tone: "neg" }
+        : validEsts.length > 0
+          ? {
+            label: "Astro 预估盈亏",
+            summary: `${astroProfitUsdt(totalEst)} · ${validEsts.length} 卡片`,
+            ratio: Math.max(0.18, Math.min(1, Math.abs(totalEst) / 200)),
+            tone: totalEst < 0 ? "neg" : "emerald"
+          }
+          : {
+            label: "Astro 运行监控",
+            summary: `${runningAstroPairs.length} 运行 · ${tradingAstroPairs.length} 持仓`,
+            ratio: runningAstroPairs.length > 0 ? 0.45 : 0.16,
+            tone: "emerald"
+          };
+      secondary = {
+        label: "策略持仓占比",
+        summary: `${tradingAstroPairs.length}/${Math.max(1, runningAstroPairs.length)} 持仓中`,
+        ratio: runningAstroPairs.length > 0
+          ? Math.max(0.16, Math.min(1, tradingAstroPairs.length / runningAstroPairs.length))
+          : 0.14,
+        tone: "sky"
+      };
+    } else {
+      const hasPosPnl = visibleAccountPositions.some(
+        (item) => typeof item.unrealized_pnl_usdt === "number" && Number.isFinite(item.unrealized_pnl_usdt)
+      );
+      const totalPosPnl = visibleAccountPositions.reduce(
+        (sum, item) => sum + (typeof item.unrealized_pnl_usdt === "number" && Number.isFinite(item.unrealized_pnl_usdt) ? item.unrealized_pnl_usdt : 0),
+        0
+      );
+      const totalNotional = visibleAccountPositions.reduce(
+        (sum, item) => sum + (typeof item.notional_usdt === "number" && Number.isFinite(item.notional_usdt) ? Math.abs(item.notional_usdt) : 0),
+        0
+      );
+      primary = accountPositionError
+        ? { label: "账户持仓同步", summary: "读取失败 · 请检查", ratio: 0.25, tone: "neg" }
+        : visibleAccountPositions.length > 0
+          ? {
+            label: "账户实时总盈亏",
+            summary: `${hasPosPnl ? positionPnl(totalPosPnl) : "同步中"} · ${visibleAccountPositions.length} 笔`,
+            ratio: Math.max(0.18, Math.min(1, hasPosPnl ? Math.abs(totalPosPnl) / 250 : 0.35)),
+            tone: hasPosPnl && totalPosPnl < 0 ? "neg" : "emerald"
+          }
+          : {
+            label: "账户实时总盈亏",
+            summary: "当前无可见持仓",
+            ratio: 0.14,
+            tone: "emerald"
+          };
+      secondary = {
+        label: "可见名义仓位",
+        summary: `${astroPositionUsdt(totalNotional)} · ${configuredPositionAccountCount}/${positionAccountCount} 账户`,
+        ratio: positionAccountCount > 0
+          ? Math.max(0.16, Math.min(1, configuredPositionAccountCount / positionAccountCount))
+          : 0.14,
+        tone: "sky"
+      };
+    }
+
+    return {
+      primary,
+      secondary,
+      maxSymbolAbs,
+      topSymbolIdx,
+      maxPairAbs,
+      topPairIdx,
+      maxPosAbs,
+      topPosIdx,
+      maxAstroAbs,
+      topAstroIdx
+    };
+  }, [
+    accountPositionError,
+    astroError,
+    astroInstruments,
+    configuredPositionAccountCount,
+    error,
+    hudMode,
+    instruments,
+    mode,
+    pairs,
+    positionAccountCount,
+    presets,
+    runningAstroPairs,
+    settings.symbols,
+    tradingAstroPairs.length,
+    tradingSymbols,
     visible,
     visibleAccountPositions
   ]);
@@ -1181,9 +1443,9 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
     return (
       <div className="floating-watch-hud-strip" role="region" aria-label="盯盘实时胶囊">
         {activeModeError ? (
-          <span className="hud-strip-msg hud-strip-warn">行情异常 · 点展开查看</span>
+          <span className="hud-strip-msg hud-strip-warn">● 行情异常 · 悬停展开查看</span>
         ) : hudStripItems.length === 0 ? (
-          <span className="hud-strip-msg">{loading ? "同步行情中…" : "taoli1 · 暂无关注"}</span>
+          <span className="hud-strip-msg">{loading ? "● 同步行情中…" : "● taoli1 · 暂无关注"}</span>
         ) : (
           hudStripItems.map((item, idx) => (
             <button
@@ -1193,9 +1455,19 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
               onClick={item.onClick}
               disabled={!item.onClick}
             >
-              <span className="hud-strip-dot" aria-hidden="true" />
-              <span className="hud-strip-label">{item.label}</span>
-              <span className="hud-strip-val">{item.value}</span>
+              <span className="hud-strip-top">
+                <span className="hud-strip-left">
+                  <span className="hud-strip-dot" aria-hidden="true" />
+                  <span className="hud-strip-label">{item.label}</span>
+                </span>
+                <span className="hud-strip-val">{item.value}</span>
+              </span>
+              <span className="hud-strip-track" aria-hidden="true">
+                <span
+                  className="hud-strip-fill"
+                  style={{ width: `${Math.round(item.ratio * 100)}%` }}
+                />
+              </span>
             </button>
           ))
         )}
@@ -1258,6 +1530,44 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
       ) : null}
       {!collapsed ? (
         <div className="floating-watch-body">
+          {hudMode && hudOverview ? (
+            <div className="floating-watch-hud-overview" aria-label="盯盘实时概览">
+              <div className="hud-meter-block">
+                <div className="hud-meter-head">
+                  <span className="hud-meter-title">
+                    <span className={`hud-meter-dot hud-meter-dot-${hudOverview.primary.tone}`} aria-hidden="true" />
+                    <span>{hudOverview.primary.label}</span>
+                  </span>
+                  <span className={`hud-meter-summary hud-meter-summary-${hudOverview.primary.tone}`}>
+                    {hudOverview.primary.summary}
+                  </span>
+                </div>
+                <div className="hud-meter-track" aria-hidden="true">
+                  <div
+                    className={`hud-meter-fill hud-meter-fill-${hudOverview.primary.tone}`}
+                    style={{ width: `${Math.round(hudOverview.primary.ratio * 100)}%` }}
+                  />
+                </div>
+              </div>
+              <div className="hud-meter-block">
+                <div className="hud-meter-head">
+                  <span className="hud-meter-title">
+                    <span className={`hud-meter-dot hud-meter-dot-${hudOverview.secondary.tone}`} aria-hidden="true" />
+                    <span>{hudOverview.secondary.label}</span>
+                  </span>
+                  <span className={`hud-meter-summary hud-meter-summary-${hudOverview.secondary.tone}`}>
+                    {hudOverview.secondary.summary}
+                  </span>
+                </div>
+                <div className="hud-meter-track" aria-hidden="true">
+                  <div
+                    className={`hud-meter-fill hud-meter-fill-${hudOverview.secondary.tone}`}
+                    style={{ width: `${Math.round(hudOverview.secondary.ratio * 100)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
           <Segmented
             block
             size="small"
@@ -1286,17 +1596,28 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
           ) ? <Spin className="floating-watch-loading" /> : null}
           {mode === "symbols" ? (
             <div className="floating-watch-list">
-              {settings.symbols.map((symbol) => {
+              {settings.symbols.map((symbol, idx) => {
                 const state = instruments[symbol];
                 const range = instrumentPriceRange(state?.result ?? null);
                 const isTrading = tradingSymbols.has(astroSymbol(symbol));
                 const bestSpread = state?.result?.spreads.length
                   ? Math.max(...state.result.spreads.map((spread) => spread.executable_spread_pct))
                   : null;
+                const spreadTone = tone(bestSpread);
+                const hudRowStyle = hudMode && hudOverview
+                  ? ({
+                    "--hud-bar-pct": `${Math.round(clampBarRatio(bestSpread ?? 0, hudOverview.maxSymbolAbs, 0.12) * 100)}%`
+                  } as CSSProperties)
+                  : undefined;
                 return (
-                  <div className={`floating-watch-row${isTrading ? " floating-watch-row-trading" : ""}`} key={symbol}>
+                  <div
+                    className={`floating-watch-row${isTrading ? " floating-watch-row-trading" : ""}${hudMode ? ` floating-watch-hud-energy hud-energy-${spreadTone}${hudOverview?.topSymbolIdx === idx ? " is-top" : ""}` : ""}`}
+                    style={hudRowStyle}
+                    key={symbol}
+                  >
                     <button className="floating-watch-row-main" type="button" onClick={() => openInstrument(symbol, standalone)}>
                       <span className="floating-watch-row-title floating-watch-symbol-title">
+                        {hudMode ? <span className="hud-rank" aria-hidden="true">{idx + 1}.</span> : null}
                         <span>{symbol.replace(/USDT$/, "")}</span>
                         {isTrading ? (
                           <span className="floating-watch-trading-status">
@@ -1306,7 +1627,7 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
                         ) : null}
                       </span>
                       <span className="floating-watch-row-sub">{range ? `${price(range.min)} - ${price(range.max)}` : state?.error || "等待刷新"}</span>
-                      <span className={`floating-watch-value floating-watch-value-${tone(bestSpread)}`}>{signedPct(bestSpread)}</span>
+                      <span className={`floating-watch-value floating-watch-value-${spreadTone}`}>{signedPct(bestSpread)}</span>
                     </button>
                     <Tooltip title="取消关注">
                       <Button
@@ -1326,16 +1647,29 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
             </div>
           ) : mode === "pairs" ? (
             <div className="floating-watch-list">
-              {presets.map((preset) => {
+              {presets.map((preset, idx) => {
                 const state = pairs[preset.id];
                 const current = state?.result?.current;
                 const spread = current?.open_spread_pct ?? current?.spread_pct ?? null;
+                const spreadTone = tone(spread);
+                const hudRowStyle = hudMode && hudOverview
+                  ? ({
+                    "--hud-bar-pct": `${Math.round(clampBarRatio(spread ?? 0, hudOverview.maxPairAbs, 0.12) * 100)}%`
+                  } as CSSProperties)
+                  : undefined;
                 return (
-                  <div className="floating-watch-row floating-watch-pair-row" key={preset.id}>
+                  <div
+                    className={`floating-watch-row floating-watch-pair-row${hudMode ? ` floating-watch-hud-energy hud-energy-${spreadTone}${hudOverview?.topPairIdx === idx ? " is-top" : ""}` : ""}`}
+                    style={hudRowStyle}
+                    key={preset.id}
+                  >
                     <button className="floating-watch-row-main" type="button" onClick={() => openPair(preset, standalone)}>
-                      <span className="floating-watch-row-title">{preset.leg1_symbol.replace(/USDT$/, "")} / {preset.leg2_symbol.replace(/USDT$/, "")}</span>
+                      <span className="floating-watch-row-title">
+                        {hudMode ? <span className="hud-rank" aria-hidden="true">{idx + 1}. </span> : null}
+                        {preset.leg1_symbol.replace(/USDT$/, "")} / {preset.leg2_symbol.replace(/USDT$/, "")}
+                      </span>
                       <span className="floating-watch-row-sub">{pairLegLabel(preset, 1)} {price(current?.leg1.price)} → {pairLegLabel(preset, 2)} {price(current?.leg2.price)}</span>
-                      <span className={`floating-watch-value floating-watch-value-${tone(spread)}`}>{state?.error ? "异常" : signedPct(spread)}</span>
+                      <span className={`floating-watch-value floating-watch-value-${spreadTone}`}>{state?.error ? "异常" : signedPct(spread)}</span>
                     </button>
                     <Tooltip title="取消关注">
                       <Button
@@ -1378,8 +1712,19 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
                 const profitTone = tone(estimatedProfit);
                 const ratioMode = pair.type?.trim().toUpperCase().endsWith("R") === true;
                 const navigationRoute = astroNavigationRoute(pair, astroInstruments);
+                const astroScore = estimatedProfit !== null ? Math.abs(estimatedProfit) : Math.max(position.buyNotional, position.sellNotional);
+                const astroEnergyTone = profitTone === "negative" ? "negative" : "sky";
+                const astroStyle = hudMode && hudOverview
+                  ? ({
+                    "--hud-bar-pct": `${Math.round(clampBarRatio(astroScore, hudOverview.maxAstroAbs, 0.14) * 100)}%`
+                  } as CSSProperties)
+                  : undefined;
                 return (
-                  <div className="floating-watch-row floating-watch-astro-row" key={pair.id || `${pair.name || "astro"}-${index}`}>
+                  <div
+                    className={`floating-watch-row floating-watch-astro-row${hudMode ? ` floating-watch-hud-energy hud-energy-${astroEnergyTone}${hudOverview?.topAstroIdx === index ? " is-top" : ""}` : ""}`}
+                    style={astroStyle}
+                    key={pair.id || `${pair.name || "astro"}-${index}`}
+                  >
                     <div className="floating-watch-row-main floating-watch-astro-row-main">
                       <span className="floating-watch-row-title floating-watch-astro-title" title={pair.name || "未命名卡片"}>
                         <button
@@ -1527,7 +1872,7 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
                   message={accountStatusLabel(account)}
                 />
               ))}
-              {!managingHiddenPositions ? visibleAccountPositions.map((accountPosition) => {
+              {!managingHiddenPositions ? visibleAccountPositions.map((accountPosition, idx) => {
                 const sideLabel = accountPosition.side === "long" ? "多" : "空";
                 const estimatedRoi = accountPosition.estimated_fields.includes("roi_pct");
                 const estimatedMark = accountPosition.estimated_fields.includes("mark_price");
@@ -1536,9 +1881,17 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
                 const multiplier = accountPosition.contract_multiplier === null
                   ? "--"
                   : `${price(accountPosition.contract_multiplier)} ${accountPosition.quantity_unit}/张`;
+                const posScore = Math.abs(accountPosition.unrealized_pnl_usdt ?? accountPosition.notional_usdt ?? 0);
+                const posEnergyTone = tone(accountPosition.unrealized_pnl_usdt) === "negative" ? "negative" : "positive";
+                const posStyle = hudMode && hudOverview
+                  ? ({
+                    "--hud-bar-pct": `${Math.round(clampBarRatio(posScore, hudOverview.maxPosAbs, 0.14) * 100)}%`
+                  } as CSSProperties)
+                  : undefined;
                 return (
                   <article
-                    className={`floating-watch-account-position floating-watch-account-position-${accountPosition.freshness}`}
+                    className={`floating-watch-account-position floating-watch-account-position-${accountPosition.freshness}${hudMode ? ` floating-watch-hud-energy hud-energy-${posEnergyTone}${hudOverview?.topPosIdx === idx ? " is-top" : ""}` : ""}`}
+                    style={posStyle}
                     key={accountPosition.id}
                   >
                     <div className="floating-watch-account-position-head">
@@ -1632,15 +1985,35 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
                 ) : null}
             </div>
           )}
-          <div className="floating-watch-footer">
-            <Typography.Text type="secondary">
-              {mode === "astro"
-                ? "每 10 秒同步 Astro 运行状态"
-                : mode === "positions"
-                  ? "每 10 秒查询已配置账户 · 屏蔽仅影响本浮窗"
-                  : "每 10 秒刷新 · 点击行查看详情"}
-            </Typography.Text>
-          </div>
+          {hudMode ? (
+            <div className="floating-watch-hud-dock">
+              <button
+                type="button"
+                className="hud-dock-btn hud-dock-primary"
+                disabled={loading}
+                onClick={() => void refresh(mode, true)}
+              >
+                {loading ? "同步中..." : "立即刷新"}
+              </button>
+              <button
+                type="button"
+                className="hud-dock-btn hud-dock-ghost"
+                onClick={() => openMainDashboard(standalone)}
+              >
+                主面板
+              </button>
+            </div>
+          ) : (
+            <div className="floating-watch-footer">
+              <Typography.Text type="secondary">
+                {mode === "astro"
+                  ? "每 10 秒同步 Astro 运行状态"
+                  : mode === "positions"
+                    ? "每 10 秒查询已配置账户 · 屏蔽仅影响本浮窗"
+                    : "每 10 秒刷新 · 点击行查看详情"}
+              </Typography.Text>
+            </div>
+          )}
         </div>
       ) : null}
     </aside>

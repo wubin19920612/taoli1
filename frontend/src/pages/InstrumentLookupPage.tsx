@@ -1894,7 +1894,7 @@ export function InstrumentLookupPage() {
     {
       title: "差价类型",
       dataIndex: "opportunity_type",
-      width: 150,
+      width: "10.5%",
       sorter: true,
       render: (_, spread) => (
         <SpreadTypeTag spread={spread} />
@@ -1903,12 +1903,12 @@ export function InstrumentLookupPage() {
     {
       title: "买入市场",
       key: "buy_market",
-      width: 160,
+      width: "10.5%",
       sorter: true,
       render: (_, spread) => (
         <Tooltip title={`价格倍率 ${spread.buy_price_multiplier ?? 1}x · 数量乘数 ${spread.buy_contract_size_multiplier ?? "-"} · ${spread.buy_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.buy_data_source ?? "未提供"}`}>
           <div className="instrument-market-cell">
-            <Space size={6}>
+            <Space size={4}>
               <Typography.Text strong>{exchangeLabels[spread.buy_exchange] ?? spread.buy_exchange}</Typography.Text>
               <MarketTypeTag value={spread.buy_market_type} />
             </Space>
@@ -1921,7 +1921,7 @@ export function InstrumentLookupPage() {
     {
       title: <span className="instrument-spread-column-title">买入 Ask<small>盘口卖一 · 归一价格</small></span>,
       dataIndex: "buy_ask",
-      width: 220,
+      width: "15.5%",
       align: "right",
       render: (_, spread) => (
         <SpreadQuoteCell
@@ -1934,12 +1934,12 @@ export function InstrumentLookupPage() {
     {
       title: "卖出市场",
       key: "sell_market",
-      width: 160,
+      width: "10.5%",
       sorter: true,
       render: (_, spread) => (
         <Tooltip title={`价格倍率 ${spread.sell_price_multiplier ?? 1}x · 数量乘数 ${spread.sell_contract_size_multiplier ?? "-"} · ${spread.sell_is_estimated ? "预估行情" : "非预估行情"} · 来源 ${spread.sell_data_source ?? "未提供"}`}>
           <div className="instrument-market-cell">
-            <Space size={6}>
+            <Space size={4}>
               <Typography.Text strong>{exchangeLabels[spread.sell_exchange] ?? spread.sell_exchange}</Typography.Text>
               <MarketTypeTag value={spread.sell_market_type} />
             </Space>
@@ -1952,7 +1952,7 @@ export function InstrumentLookupPage() {
     {
       title: <span className="instrument-spread-column-title">卖出 Bid<small>盘口买一 · 归一价格</small></span>,
       dataIndex: "sell_bid",
-      width: 220,
+      width: "15.5%",
       align: "right",
       render: (_, spread) => (
         <SpreadQuoteCell
@@ -1965,12 +1965,12 @@ export function InstrumentLookupPage() {
     {
       title: <span className="instrument-spread-column-title">开仓价差<small>卖 Bid − 买 Ask</small></span>,
       dataIndex: "executable_spread_pct",
-      width: 130,
+      width: "8.5%",
       align: "right",
       sorter: true,
       render: (value: number, spread) => spread.quoteUnavailable ? "—" : (
         <Tooltip title={`买入 Ask ${price(spread.buy_ask)} · 卖出 Bid ${price(spread.sell_bid)}；未扣手续费及滑点`}>
-          <div className={`instrument-spread-value instrument-rate-${tone(value)}`}>
+          <div className={`instrument-spread-value instrument-spread-open-pill instrument-rate-${tone(value)}`}>
             <strong>{signedPct(value)}</strong>
             <small>{spread.reference_only ? "参考价差，非成交报价" : "买 Ask → 卖 Bid"}</small>
           </div>
@@ -1980,7 +1980,7 @@ export function InstrumentLookupPage() {
     {
       title: <span className="instrument-spread-column-title">平仓价差<small>卖 Ask − 买 Bid</small></span>,
       dataIndex: "close_spread_pct",
-      width: 130,
+      width: "8%",
       align: "right",
       sorter: true,
       render: (value: number, spread) => spread.quoteUnavailable ? "—" : (
@@ -1995,7 +1995,7 @@ export function InstrumentLookupPage() {
     {
       title: <span className="instrument-spread-column-title">24h 最大/最小价差<small>同分钟收盘价 · 预估</small></span>,
       key: "max_spread_24h",
-      width: 180,
+      width: "11.5%",
       align: "right",
       sorter: true,
       render: (_, spread) => {
@@ -2039,24 +2039,14 @@ export function InstrumentLookupPage() {
     {
       title: "操作",
       key: "action",
-      width: 180,
+      width: "9.5%",
       render: (_, spread) => {
         const blocker = pairSpreadBlocker(spread);
         return (
-          <Space size={4}>
-            <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : blocker ?? "在价差查询查看走势图"}>
-              <span>
-                <Button
-                  aria-label={`价差查询 ${result?.symbol ?? ""} ${spread.id}`}
-                  size="small"
-                  icon={<LineChartOutlined />}
-                  disabled={spread.quoteUnavailable || Boolean(blocker)}
-                  onClick={() => openPairSpread(spread)}
-                />
-              </span>
-            </Tooltip>
+          <div className="instrument-spread-actions">
             <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : spread.astro_blocker ? `${spread.astro_blocker}；人工建卡仅提示，不会拦截` : "按当前方向创建卡片"}>
               <Button
+                className="instrument-spread-action-primary"
                 size="small"
                 type="primary"
                 icon={<PlusOutlined />}
@@ -2066,17 +2056,30 @@ export function InstrumentLookupPage() {
                 建卡
               </Button>
             </Tooltip>
-            <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "交换买卖方向，按反向盘口创建卡片"}>
-              <Button
-                size="small"
-                icon={<SwapOutlined />}
-                disabled={spread.quoteUnavailable || switchingInstrument}
-                onClick={() => void openAstroPreview(spread, true)}
-              >
-                反向
-              </Button>
-            </Tooltip>
-          </Space>
+            <div className="instrument-spread-action-sub">
+              <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : blocker ?? "在价差查询查看走势图"}>
+                <span>
+                  <Button
+                    aria-label={`价差查询 ${result?.symbol ?? ""} ${spread.id}`}
+                    size="small"
+                    icon={<LineChartOutlined />}
+                    disabled={spread.quoteUnavailable || Boolean(blocker)}
+                    onClick={() => openPairSpread(spread)}
+                  />
+                </span>
+              </Tooltip>
+              <Tooltip title={spread.quoteUnavailable ? "行情暂不可用，等待刷新" : "交换买卖方向，按反向盘口创建卡片"}>
+                <Button
+                  size="small"
+                  icon={<SwapOutlined />}
+                  disabled={spread.quoteUnavailable || switchingInstrument}
+                  onClick={() => void openAstroPreview(spread, true)}
+                >
+                  反向
+                </Button>
+              </Tooltip>
+            </div>
+          </div>
         );
       }
     }
@@ -2314,7 +2317,6 @@ export function InstrumentLookupPage() {
             dataSource={visibleInstrumentSpreads}
             pagination={false}
             size="small"
-            scroll={{ x: 1510 }}
           />
         </section>
       ) : null}

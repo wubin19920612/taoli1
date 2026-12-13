@@ -6,6 +6,7 @@ export const FLOATING_WATCH_NAVIGATE_MESSAGE = "taoli1:floating-watch-navigate";
 export const HUD_THEME_QUERY_PARAM = "theme";
 export const HUD_THEME_QUERY_VALUE = "hud";
 export const HUD_READY_TITLE = "TAOLI_HUD_READY|v1";
+export const HUD_AUTH_TITLE = "TAOLI_HUD_AUTH|v1";
 
 function hasHudParams(url: URL): boolean {
   return (

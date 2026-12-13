@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ConfigProvider, theme } from "antd";
 import { AUTH_REQUIRED_EVENT, clearLegacyPasswords, loginReturnPath } from "../api/auth";
 import { LoginPage } from "../pages/LoginPage";
-import { HUD_READY_TITLE, isHudStandaloneContext } from "../utils/floatingWatch";
+import { HUD_AUTH_TITLE, isHudStandaloneContext } from "../utils/floatingWatch";
 
 const HUD_COMPACT_MAX_HEIGHT = 56;
 
@@ -33,7 +33,9 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!login || !hudMode) return undefined;
-    document.title = HUD_READY_TITLE;
+    document.title = HUD_AUTH_TITLE;
+    document.documentElement.classList.add("taoli-hud-transparent");
+    document.body.classList.add("taoli-hud-transparent");
     let checking = false;
     const syncCompact = () => setCompactStrip(window.innerHeight <= HUD_COMPACT_MAX_HEIGHT);
     const recheckSession = async () => {
@@ -65,6 +67,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
     window.addEventListener("focus", recheckSession);
     document.addEventListener("visibilitychange", onVisible);
     return () => {
+      document.documentElement.classList.remove("taoli-hud-transparent");
+      document.body.classList.remove("taoli-hud-transparent");
       window.removeEventListener("resize", onResize);
       window.removeEventListener("focus", recheckSession);
       document.removeEventListener("visibilitychange", onVisible);
@@ -86,11 +90,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
         theme={{
           algorithm: theme.darkAlgorithm,
           token: {
-            colorPrimary: "#2dd4bf",
-            colorBgBase: "#12171d",
-            colorBgContainer: "#182028",
-            colorBorder: "#27333f",
-            borderRadius: 6
+            colorPrimary: "#10b981",
+            colorBgBase: "#0c1322",
+            colorBgContainer: "#111b30",
+            colorBorder: "rgba(148, 163, 184, 0.28)",
+            borderRadius: 8
           }
         }}
       >
