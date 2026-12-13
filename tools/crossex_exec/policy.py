@@ -497,47 +497,107 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
         return result
 
 
-def send_review(pair, orders, fees, now, *, fx_band=None, funding_ttl=None, max_leg_usd=None):
-    """Pure last-moment check: no account or market network calls in workers."""
+def _check_common_send_inputs(pair, orders, fees, now, fx_band, funding_ttl):
     if len(orders)!=2 or len(fees)!=2:
         raise ValueError('opening_pair_missing')
-    with risk_decimal_context(rounding=ROUND_HALF_EVEN):
-        books=pair.get('last_books')
-        if not isinstance(books, (list, tuple)) or len(books) != 2:
+    books=pair.get('last_books')
+    if not isinstance(books, (list, tuple)) or len(books) != 2:
+        raise ValueError('send_book_stale')
+    for b in books:
+        if not _book_timestamps_fresh(b, now, 2):
             raise ValueError('send_book_stale')
-        for b in books:
-            if not _book_timestamps_fresh(b, now, 2):
-                raise ValueError('send_book_stale')
-        if any(f is None or isinstance(f, bool) or not 0<=dec(f)<dec('.02') for f in fees):
-            raise ValueError('send_fees_missing')
-        validate_pair_books_sides(books, require_both_sides=False)
-        insts = [Instrument.load(i) for i in pair['instruments']]
-        multipliers=[i.multiplier for i in insts]
-        quantities=[dec(o['quantity'])*m for o,m in zip(orders,multipliers)]
-        fills=[walk(books[0]['asks'],quantity=quantities[0]),walk(books[1]['bids'],quantity=quantities[1])]
-        if quantities[0]!=quantities[1]:
-            raise ValueError('opening_quantity_mismatch')
-        funding=pair['funding']
-        def _funding_fresh(s):
-            age = dec(now) - dec(s['captured_at'])
-            return (0 <= age < dec(funding_ttl)) if funding_ttl is not None else (0 <= age <= 300)
-        if any(not isinstance(s, dict) or s.get('history_ok') is not True
-               or s.get('captured_at') is None or isinstance(s.get('captured_at'), bool)
-               or s.get('next') is None or isinstance(s.get('next'), bool)
-               or not _funding_fresh(s)
-               or dec(s['next'])-dec(now)<open_buffer_seconds(s) for s in funding):
-            raise ValueError('send_funding_stale')
-        bq, sq = insts[0].spec.quote, insts[1].spec.quote
-        gross = entry_gross_bps(bq, sq, fills[0]['vwap'], fills[1]['vwap'], fx_band=fx_band, now=now)
-        cross_bounds = (
-            (quote_usdt_bounds(bq, fx_band, now=now), quote_usdt_bounds(sq, fx_band, now=now))
-            if bq != sq else None
-        )
+    if any(f is None or isinstance(f, bool) or not 0<=dec(f)<dec('.02') for f in fees):
+        raise ValueError('send_fees_missing')
+    validate_pair_books_sides(books, require_both_sides=False)
+    insts = [Instrument.load(i) for i in pair['instruments']]
+    multipliers=[i.multiplier for i in insts]
+    quantities=[dec(o['quantity'])*m for o,m in zip(orders,multipliers)]
+    fills=[walk(books[0]['asks'],quantity=quantities[0]),walk(books[1]['bids'],quantity=quantities[1])]
+    if quantities[0]!=quantities[1]:
+        raise ValueError('opening_quantity_mismatch')
+    funding=pair['funding']
+    def _funding_fresh(s):
+        age = dec(now) - dec(s['captured_at'])
+        return (0 <= age < dec(funding_ttl)) if funding_ttl is not None else (0 <= age <= 300)
+    if any(not isinstance(s, dict) or s.get('history_ok') is not True
+           or s.get('captured_at') is None or isinstance(s.get('captured_at'), bool)
+           or s.get('next') is None or isinstance(s.get('next'), bool)
+           or not _funding_fresh(s)
+           or dec(s['next'])-dec(now)<open_buffer_seconds(s) for s in funding):
+        raise ValueError('send_funding_stale')
+    bq, sq = insts[0].spec.quote, insts[1].spec.quote
+    gross = entry_gross_bps(bq, sq, fills[0]['vwap'], fills[1]['vwap'], fx_band=fx_band, now=now)
+    cross_bounds = (
+        (quote_usdt_bounds(bq, fx_band, now=now), quote_usdt_bounds(sq, fx_band, now=now))
+        if bq != sq else None
+    )
+    return books, dict(insts=insts, multipliers=multipliers, quantities=quantities, fills=fills,
+                       funding=funding, bq=bq, sq=sq, gross=gross, cross_bounds=cross_bounds)
+
+
+def _send_config(pair, bq, sq):
+    values = pair.get('config_at_open', {}).get('values', {})
+    fx_buf = entry_fx_buffer_bps(bq, sq, values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
+    return values, fx_buf
+
+
+def _send_funding_cost(ctx, now, values):
+    return _review_funding_cost(ctx['funding'], now, values.get('funding_stress_seconds', -1),
+                                ctx['fills'], pricing_bounds=ctx['cross_bounds'])
+
+
+def _check_send_leg_notional_cap(books, orders, ctx, values, now, fx_band, max_leg_usd):
+    insts = ctx['insts']
+    bq, sq = ctx['bq'], ctx['sq']
+    # 卖出腿在高安全精度上下文内独立重算盘口买档可执行名义额，杜绝调用方低 prec（如 prec=3）截断绕过 150 USD / CROSSEX_MAX_LEG_USD。
+    with risk_decimal_context(rounding=ROUND_CEILING):
+        raw_cap = values.get('order_usd_max', 150)
+        leg_cap = min(dec(150), dec(150 if raw_cap is None else raw_cap))
+        if max_leg_usd is not None:
+            leg_cap = min(leg_cap, dec(max_leg_usd))
+        else:
+            env_leg = os.environ.get('CROSSEX_MAX_LEG_USD')
+            if env_leg is not None and str(env_leg).strip() != '':
+                leg_cap = min(leg_cap, dec(env_leg))
+        def _cap_upper(coin):
+            if coin in NATIVE_USD:
+                return dec(1)
+            vfx = require_trading_fx(fx_band, now, coin=coin)
+            return max(dec(vfx['ask_max']), dec(vfx['upper']))
+        bu, su = _cap_upper(bq), _cap_upper(sq)
+        q1_hi = dec(orders[1]['quantity']) * dec(insts[1].quantity_multiplier)
+        sell_walk_hi = walk(books[1]['bids'], quantity=q1_hi)
+        if dec(sell_walk_hi['qty']) != q1_hi:
+            raise ValueError('send_size_changed')
+        buy_usd = (dec(orders[0]['quantity']) * dec(orders[0]['price'])) * bu
+        sell_usd = max(dec(sell_walk_hi['notional']), dec(orders[1]['quantity']) * dec(orders[1]['price'])) * su
+        if buy_usd > leg_cap or sell_usd > leg_cap:
+            raise ValueError('leg_notional_limit')
+        return leg_cap
+
+
+def validate_common_send_safety(pair, orders, fees, now, *, fx_band=None, funding_ttl=None, max_leg_usd=None):
+    """Validate executable size, costs and caps independently of the entry strategy."""
+    with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+        books, ctx = _check_common_send_inputs(pair, orders, fees, now, fx_band, funding_ttl)
+        values, fx_buf = _send_config(pair, ctx['bq'], ctx['sq'])
+        ctx.update(values=values, fx_buf=fx_buf, cost=_send_funding_cost(ctx, now, values),
+                   fee_bps=2 * sum(map(dec, fees)) * 10000)
+        ctx['leg_cap'] = _check_send_leg_notional_cap(books, orders, ctx, values, now, fx_band, max_leg_usd)
+        return ctx
+
+
+def evaluate_auto_send_review(pair, orders, fees, now, *, fx_band=None, funding_ttl=None, max_leg_usd=None):
+    """Interleave strategy checks with common safety checks in legacy rejection order."""
+    with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+        books, ctx = _check_common_send_inputs(pair, orders, fees, now, fx_band, funding_ttl)
+        fills, multipliers, quantities = ctx['fills'], ctx['multipliers'], ctx['quantities']
+        bq, sq, gross = ctx['bq'], ctx['sq'], ctx['gross']
+        funding, cross_bounds = ctx['funding'], ctx['cross_bounds']
         excess=gross-dec(pair['baseline_at_open'])
-        values = pair.get('config_at_open', {}).get('values', {})
-        fx_buf = entry_fx_buffer_bps(bq, sq, values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
+        values, fx_buf = _send_config(pair, bq, sq)
         frac = _convergence_fraction(values.get('convergence_fraction', pair.get('fill', {}).get('convergence_fraction', '0.5')))
-        cost = _review_funding_cost(funding, now, values.get('funding_stress_seconds', -1), fills, pricing_bounds=cross_bounds)
+        cost = _send_funding_cost(ctx, now, values)
         minimum = dec(values.get('min_excess_bps', 15))
         min_target = dec(values.get('min_target_net_bps', 5))
         fee_bps = 2 * sum(map(dec, fees)) * 10000
@@ -556,33 +616,18 @@ def send_review(pair, orders, fees, now, *, fx_band=None, funding_ttl=None, max_
                                               limit_fills, pricing_bounds=cross_bounds)
             if excess_limit * frac - fee_bps - cost_limit - fx_buf <= 0:
                 raise ValueError('send_spread_or_limit_changed')
-        # 卖出腿在高安全精度上下文内独立重算盘口买档可执行名义额，杜绝调用方低 prec（如 prec=3）截断绕过 150 USD / CROSSEX_MAX_LEG_USD。
-        with risk_decimal_context(rounding=ROUND_CEILING):
-            raw_cap = values.get('order_usd_max', 150)
-            leg_cap = min(dec(150), dec(150 if raw_cap is None else raw_cap))
-            if max_leg_usd is not None:
-                leg_cap = min(leg_cap, dec(max_leg_usd))
-            else:
-                env_leg = os.environ.get('CROSSEX_MAX_LEG_USD')
-                if env_leg is not None and str(env_leg).strip() != '':
-                    leg_cap = min(leg_cap, dec(env_leg))
-            def _cap_upper(coin):
-                if coin in NATIVE_USD:
-                    return dec(1)
-                vfx = require_trading_fx(fx_band, now, coin=coin)
-                return max(dec(vfx['ask_max']), dec(vfx['upper']))
-            bu, su = _cap_upper(bq), _cap_upper(sq)
-            q1_hi = dec(orders[1]['quantity']) * dec(insts[1].quantity_multiplier)
-            sell_walk_hi = walk(books[1]['bids'], quantity=q1_hi)
-            if dec(sell_walk_hi['qty']) != q1_hi:
-                raise ValueError('send_size_changed')
-            buy_usd = (dec(orders[0]['quantity']) * dec(orders[0]['price'])) * bu
-            sell_usd = max(dec(sell_walk_hi['notional']), dec(orders[1]['quantity']) * dec(orders[1]['price'])) * su
-            if buy_usd > leg_cap or sell_usd > leg_cap:
-                raise ValueError('leg_notional_limit')
+        _check_send_leg_notional_cap(books, orders, ctx, values, now, fx_band, max_leg_usd)
         return dict(buy=fills[0],sell=fills[1],gross_bps=float(gross),net_bps=float(net),
                     excess_bps=str(excess),funding_cost_bps=str(cost),target_net_bps=str(target_net),
                     target_spread_bps=str(dec(pair['baseline_at_open']) + excess * (1 - frac)))
+
+
+def send_review(pair, orders, fees, now, *, fx_band=None, funding_ttl=None, max_leg_usd=None):
+    """Manual orders require the dedicated guard planned for P2."""
+    if pair.get('origin') == 'manual':
+        raise ValueError('manual_guard_required')
+    return evaluate_auto_send_review(pair, orders, fees, now, fx_band=fx_band,
+                                     funding_ttl=funding_ttl, max_leg_usd=max_leg_usd)
 
 
 def _opening_cost(orders, leg, quantity, fill, side, fee_key, rate):
@@ -719,10 +764,12 @@ def close_net_bps(pair, books, fees, quantity, now=None, accrued_funding_usd=dec
 
 def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale_age,
                 baseline_at_open=None, excess_at_open=None, convergence_fraction=None,
-                converged_pnl_ok=True, funding_exit_due=None):
+                converged_pnl_ok=True, funding_exit_due=None, exit_profile='auto'):
+    if exit_profile not in ('auto', 'manual_v1'):
+        raise ValueError('invalid_exit_profile')
     if stale_age>=60:
         return 'stale_exit'
-    if age>=7200:
+    if exit_profile == 'auto' and age>=7200:
         return 'max_age'
     if funding_exit_due is not None and type(funding_exit_due) is not bool:
         raise ValueError('invalid_funding_exit_due')
@@ -732,6 +779,8 @@ def exit_reason(*, age, spread, entry_spread, pnl, notional, next_funding, stale
         return 'loss_limit'
     if dec(spread)>=dec(entry_spread)+50:
         return 'adverse_spread'
+    if exit_profile == 'manual_v1':
+        return None
     if baseline_at_open is not None and excess_at_open is not None:
         frac = dec('0.5') if convergence_fraction is None else dec(convergence_fraction)
         target = dec(baseline_at_open) + dec(excess_at_open) * (1-frac)
