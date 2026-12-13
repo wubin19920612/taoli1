@@ -1418,7 +1418,10 @@ def create_app(
             app.state.astro_alert_service,
             alert_sender=preadd_alert_sender,
         )
-        app.state.history_repo = OpportunityHistoryRepository(db)
+        app.state.history_repo = OpportunityHistoryRepository(
+            db,
+            max_auto_vacuum_bytes=app_settings.history_auto_vacuum_max_db_bytes,
+        )
         app.state.index_component_repo = IndexComponentRepository(db)
         app.state.announcement_repo = AnnouncementRepository(db)
         text_alert_sender = (
