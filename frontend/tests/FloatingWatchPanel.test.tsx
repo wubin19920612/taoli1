@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as apiClient from "../src/api/client";
 import { FloatingWatchPanel } from "../src/components/FloatingWatchPanel";
+import { isHudStandaloneContext, HUD_READY_TITLE } from "../src/utils/floatingWatch";
 
 const preset = {
   id: "binance|future||BTC|okx|future||BTC",
@@ -1826,5 +1827,53 @@ describe("FloatingWatchPanel", () => {
       expect(panel.style.top).toBe("292px");
     });
     rectSpy.mockRestore();
+  });
+
+  it("renders compact HUD strip at 34px height, sets handshake title, keeps 10s polling alive, preserves hook order on visibility toggle, and strips theme=hud on navigation", async () => {
+    window.history.replaceState({}, "", "/?floating_watch=standalone&theme=hud");
+    const openSpy = vi.spyOn(window, "open").mockReturnValue({ focus: vi.fn() } as unknown as Window);
+    const prevHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 34 });
+
+    try {
+      expect(isHudStandaloneContext()).toBe(true);
+      expect(isHudStandaloneContext("/login?next=%2F%3Ffloating_watch%3Dstandalone%26theme%3Dhud")).toBe(true);
+      expect(isHudStandaloneContext("/login?next=https%3A%2F%2Fevil.test%2F%3Ffloating_watch%3Dstandalone%26theme%3Dhud")).toBe(false);
+
+      // 验证普通浮窗显隐切换不会触发 React Hook 顺序异常
+      const view = render(<FloatingWatchPanel visible={false} standalone hudMode onClose={vi.fn()} />);
+      view.rerender(<FloatingWatchPanel visible standalone hudMode onClose={vi.fn()} />);
+      expect(document.title).toBe(HUD_READY_TITLE);
+
+      const strip = await screen.findByRole("region", { name: "盯盘实时胶囊" });
+      expect(await within(strip).findByText("+0.990%")).not.toBeNull();
+      expect(screen.queryByRole("button", { name: "关闭独立关注窗口" })).toBeNull();
+
+      await userEvent.click(within(strip).getByText("BTC"));
+      expect(openSpy).toHaveBeenCalledTimes(1);
+      const dest = String(openSpy.mock.calls[0][0]);
+      expect(dest).toContain("page=instrument");
+      expect(dest).not.toContain("floating_watch=");
+      expect(dest).not.toContain("theme=");
+
+      // 验证 34px 可见紧凑胶囊态下 10s 轮询持续触发第二次请求
+      view.unmount();
+      vi.useFakeTimers();
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      const before = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes("/settings/floating-watch")).length;
+      const pollView = render(<FloatingWatchPanel visible standalone hudMode onClose={vi.fn()} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const afterFirst = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes("/settings/floating-watch")).length;
+      expect(afterFirst).toBe(before + 1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      const afterSecond = vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes("/settings/floating-watch")).length;
+      expect(afterSecond).toBe(before + 2);
+      pollView.unmount();
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.useRealTimers();
+    } finally {
+      openSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: prevHeight });
+    }
   });
 });

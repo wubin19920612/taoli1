@@ -7157,3 +7157,206 @@ body {
     flex-basis: auto;
   }
 }
+
+/* ============================================================
+   Desktop Dual-State HUD Mode (?floating_watch=standalone&theme=hud)
+   严格限定在 .floating-watch-hud-* 与 .login-hud-shell 下，零影响网页浅色主界面
+   ============================================================ */
+.floating-watch-standalone-shell.floating-watch-hud-shell {
+  min-height: 100vh;
+  height: 100vh;
+  padding: 0;
+  background: #12171d;
+  color: #e6eef2;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.floating-watch-panel.floating-watch-hud-panel {
+  width: 100%;
+  height: 100%;
+  background: #12171d;
+  border: 1px solid #27333f;
+  border-top: 0;
+  border-radius: 0;
+  box-shadow: none;
+  color: #e6eef2;
+}
+
+.floating-watch-hud-panel .floating-watch-body {
+  padding: 8px 10px 10px;
+  gap: 8px;
+}
+
+.floating-watch-hud-panel .ant-segmented {
+  background: #0d1116;
+  border: 1px solid #222c36;
+  padding: 2px;
+}
+
+.floating-watch-hud-panel .ant-segmented-item-selected {
+  background: #1c2630;
+  color: #2dd4bf;
+  font-weight: 600;
+}
+
+.floating-watch-hud-panel .floating-watch-row {
+  background: #182028;
+  border: 1px solid #232e39;
+  border-radius: 6px;
+}
+
+.floating-watch-hud-panel .floating-watch-row:hover {
+  background: #1d2731;
+  border-color: #324252;
+}
+
+.floating-watch-hud-panel .floating-watch-row-trading {
+  border-left: 2px solid #2dd4bf;
+}
+
+.floating-watch-hud-panel .floating-watch-row-title {
+  color: #eef4f7;
+}
+
+.floating-watch-hud-panel .floating-watch-row-sub {
+  color: #889cae;
+  font-variant-numeric: tabular-nums;
+}
+
+.floating-watch-hud-panel .floating-watch-value {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.floating-watch-hud-panel .floating-watch-value-positive {
+  color: #34d399;
+}
+
+.floating-watch-hud-panel .floating-watch-value-negative {
+  color: #f87171;
+}
+
+/* 34px 折叠态单行紧凑实时摘要条（对标 WinMemPulse 胶囊） */
+.floating-watch-hud-strip {
+  width: 100%;
+  height: 100vh;
+  min-height: 28px;
+  padding: 0 8px 0 10px;
+  background: linear-gradient(180deg, #171e26 0%, #12171d 100%);
+  border: 1px solid #27333f;
+  border-right: 0;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  overflow: hidden;
+  color: #e6eef2;
+  font-family: "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.hud-strip-item {
+  position: relative;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  height: 100%;
+  padding: 0 8px 0 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.hud-strip-item:disabled {
+  cursor: default;
+}
+
+.hud-strip-item:hover:not(:disabled) .hud-strip-val {
+  color: #ffffff;
+}
+
+.hud-strip-sep {
+  padding-left: 9px;
+  border-left: 1px solid #25303b;
+}
+
+.hud-strip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #38bdf8;
+  flex: 0 0 auto;
+}
+
+.hud-strip-tone-positive .hud-strip-dot {
+  background: #34d399;
+}
+
+.hud-strip-tone-negative .hud-strip-dot {
+  background: #f87171;
+}
+
+.hud-strip-item::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: #38bdf8;
+  opacity: 0.65;
+}
+
+.hud-strip-sep::after {
+  left: 9px;
+}
+
+.hud-strip-tone-positive::after {
+  background: #34d399;
+}
+
+.hud-strip-tone-negative::after {
+  background: #f87171;
+}
+
+.hud-strip-label {
+  color: #8fa3b4;
+  font-weight: 500;
+}
+
+.hud-strip-val {
+  color: #f1f6f9;
+  font-weight: 700;
+}
+
+.hud-strip-msg {
+  font-size: 12px;
+  color: #93a7b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-strip-warn {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+/* 展开态 HUD 紧凑暗色登录页 */
+.login-hud-shell {
+  min-height: 100vh;
+  padding: 18px 18px 20px;
+  background: #12171d;
+  color: #e6eef2;
+  border: 1px solid #27333f;
+  border-top: 0;
+}

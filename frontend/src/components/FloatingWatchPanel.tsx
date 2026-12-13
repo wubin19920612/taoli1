@@ -39,6 +39,8 @@ import type {
 import {
   FLOATING_WATCH_NAVIGATE_MESSAGE,
   FLOATING_WATCH_UPDATED_EVENT,
+  HUD_READY_TITLE,
+  HUD_THEME_QUERY_PARAM,
   removeFloatingWatchPair,
   removeFloatingWatchSymbol
 } from "../utils/floatingWatch";
@@ -524,6 +526,9 @@ function pairLegLabel(preset: PairSpreadPreset, side: 1 | 2): string {
 
 function navigateFromWatch(url: URL, standalone: boolean, preserveStandalone = false): void {
   url.searchParams.delete(STANDALONE_QUERY_PARAM);
+  if (url.searchParams.get(HUD_THEME_QUERY_PARAM) === "hud") {
+    url.searchParams.delete(HUD_THEME_QUERY_PARAM);
+  }
   const destination = `${url.pathname}${url.search}${url.hash}`;
   if (standalone) {
     try {
@@ -654,12 +659,18 @@ type FloatingWatchPanelProps = {
   visible: boolean;
   onClose: () => void;
   standalone?: boolean;
+  hudMode?: boolean;
 };
 
-export function FloatingWatchPanel({ visible, onClose, standalone = false }: FloatingWatchPanelProps) {
+const HUD_COMPACT_MAX_HEIGHT = 56;
+
+export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMode = false }: FloatingWatchPanelProps) {
   const [mode, setMode] = useState<WatchMode>("symbols");
   const [collapsed, setCollapsed] = useState(
     () => !standalone && window.localStorage.getItem(COLLAPSED_STORAGE_KEY) === "1"
+  );
+  const [compactStrip, setCompactStrip] = useState(
+    () => hudMode && typeof window !== "undefined" && window.innerHeight <= HUD_COMPACT_MAX_HEIGHT
   );
   const [position, setPosition] = useState<SavedPosition | null>(loadPosition);
   const [settings, setSettings] = useState<FloatingWatchSettings>(emptySettings);
@@ -816,6 +827,19 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
   }, []);
 
   useEffect(() => {
+    if (!hudMode) {
+      setCompactStrip(false);
+      return undefined;
+    }
+    // 向桌面端发出轻量被动能力信号，表示当前云端支持 34px 真实可见紧凑布局
+    document.title = HUD_READY_TITLE;
+    const syncCompact = () => setCompactStrip(window.innerHeight <= HUD_COMPACT_MAX_HEIGHT);
+    syncCompact();
+    window.addEventListener("resize", syncCompact);
+    return () => window.removeEventListener("resize", syncCompact);
+  }, [hudMode]);
+
+  useEffect(() => {
     if (!visible || collapsed) return undefined;
     let stopped = false;
     let timer: number | undefined;
@@ -932,6 +956,91 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
     () => new Set((accountPositions?.accounts ?? []).map((account) => account.account_id)).size,
     [accountPositions]
   );
+
+  // 必须位于条件 return 之前以保证每次渲染 Hook 调用顺序一致
+  const hudStripItems = useMemo(() => {
+    if (!visible || !hudMode || !compactStrip) return [];
+    if (mode === "symbols") {
+      return settings.symbols.slice(0, 2).map((symbol) => {
+        const st = instruments[symbol];
+        const bestSpread = st?.result?.spreads.length
+          ? Math.max(...st.result.spreads.map((s) => s.executable_spread_pct))
+          : null;
+        return {
+          key: `sym:${symbol}`,
+          label: symbol.replace(/USDT$/, ""),
+          value: st?.error ? "异常" : signedPct(bestSpread),
+          tone: tone(bestSpread),
+          onClick: () => openInstrument(symbol, standalone)
+        };
+      });
+    }
+    if (mode === "pairs") {
+      return presets.slice(0, 2).map((preset) => {
+        const st = pairs[preset.id];
+        const current = st?.result?.current;
+        const spread = current?.open_spread_pct ?? current?.spread_pct ?? null;
+        return {
+          key: `pair:${preset.id}`,
+          label: `${preset.leg1_symbol.replace(/USDT$/, "")}/${preset.leg2_symbol.replace(/USDT$/, "")}`,
+          value: st?.error ? "异常" : signedPct(spread),
+          tone: tone(spread),
+          onClick: () => openPair(preset, standalone)
+        };
+      });
+    }
+    if (mode === "astro") {
+      const ordered = [...tradingAstroPairs, ...runningAstroPairs.filter((p) => !astroHasPosition(p))];
+      return ordered.slice(0, 2).map((pair, idx) => {
+        const live = astroMetrics(pair, astroInstruments);
+        const ratioMode = pair.type?.trim().toUpperCase().endsWith("R") === true;
+        const route = astroNavigationRoute(pair, astroInstruments);
+        const label = (pair.name || "Astro").split(/\s+/)[0].slice(0, 10);
+        const value = live.value ? astroSpreadMetric(live.value.openMetric) : "刷新中";
+        return {
+          key: `astro:${pair.id || idx}`,
+          label,
+          value,
+          tone: live.value && !ratioMode ? tone(live.value.openMetric) : "neutral",
+          onClick: () => {
+            if (route) openAstroPair(route, standalone);
+          }
+        };
+      });
+    }
+    if (visibleAccountPositions.length === 0) return [];
+    const first = visibleAccountPositions[0];
+    return [
+      {
+        key: "pos:count",
+        label: "持仓",
+        value: `${visibleAccountPositions.length} 笔`,
+        tone: "positive" as const,
+        onClick: undefined
+      },
+      {
+        key: `pos:${first.id}`,
+        label: first.symbol.replace(/USDT$/, ""),
+        value: first.side === "long" ? "多" : "空",
+        tone: first.side === "long" ? ("positive" as const) : ("negative" as const),
+        onClick: () => openInstrument(first.symbol, standalone)
+      }
+    ];
+  }, [
+    astroInstruments,
+    compactStrip,
+    hudMode,
+    instruments,
+    mode,
+    pairs,
+    presets,
+    runningAstroPairs,
+    settings.symbols,
+    standalone,
+    tradingAstroPairs,
+    visible,
+    visibleAccountPositions
+  ]);
 
   if (!visible) return null;
 
@@ -1066,13 +1175,42 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
     }
   };
 
+  if (hudMode && compactStrip) {
+    const activeModeError = error
+      || (mode === "astro" ? astroError : mode === "positions" ? accountPositionError : "");
+    return (
+      <div className="floating-watch-hud-strip" role="region" aria-label="盯盘实时胶囊">
+        {activeModeError ? (
+          <span className="hud-strip-msg hud-strip-warn">行情异常 · 点展开查看</span>
+        ) : hudStripItems.length === 0 ? (
+          <span className="hud-strip-msg">{loading ? "同步行情中…" : "taoli1 · 暂无关注"}</span>
+        ) : (
+          hudStripItems.map((item, idx) => (
+            <button
+              key={item.key}
+              type="button"
+              className={`hud-strip-item hud-strip-tone-${item.tone}${idx > 0 ? " hud-strip-sep" : ""}`}
+              onClick={item.onClick}
+              disabled={!item.onClick}
+            >
+              <span className="hud-strip-dot" aria-hidden="true" />
+              <span className="hud-strip-label">{item.label}</span>
+              <span className="hud-strip-val">{item.value}</span>
+            </button>
+          ))
+        )}
+      </div>
+    );
+  }
+
   return (
     <aside
       ref={panelRef}
-      className={`floating-watch-panel${collapsed ? " floating-watch-panel-collapsed" : ""}${standalone ? " floating-watch-panel-standalone" : ""}`}
+      className={`floating-watch-panel${collapsed ? " floating-watch-panel-collapsed" : ""}${standalone ? " floating-watch-panel-standalone" : ""}${hudMode ? " floating-watch-hud-panel" : ""}`}
       style={panelStyle}
       aria-label={standalone ? "独立关注窗口" : "关注浮窗"}
     >
+      {!hudMode ? (
       <div className="floating-watch-header" onPointerDown={startDrag}>
         {!standalone ? <span className="floating-watch-drag" aria-hidden="true"><DragOutlined /></span> : null}
         <PushpinOutlined />
@@ -1117,6 +1255,7 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false }: Flo
           </Tooltip>
         </span>
       </div>
+      ) : null}
       {!collapsed ? (
         <div className="floating-watch-body">
           <Segmented

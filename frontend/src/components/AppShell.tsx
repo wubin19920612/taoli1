@@ -19,7 +19,7 @@ import {
   SettingOutlined,
   UndoOutlined
 } from "@ant-design/icons";
-import { Button, ConfigProvider, Layout, Menu, Modal, Segmented, Space, Spin, Tooltip, Typography } from "antd";
+import { Button, ConfigProvider, Layout, Menu, Modal, Segmented, Space, Spin, Tooltip, Typography, theme } from "antd";
 import type { ThemeConfig } from "antd";
 import {
   lazy,
@@ -37,7 +37,9 @@ import { getFeatures, getFloatingWatchSettings } from "../api/client";
 import type { OptionalFeature } from "../api/types";
 import {
   FLOATING_WATCH_NAVIGATE_MESSAGE,
-  FLOATING_WATCH_UPDATED_EVENT
+  FLOATING_WATCH_UPDATED_EVENT,
+  HUD_THEME_QUERY_PARAM,
+  isHudStandaloneContext
 } from "../utils/floatingWatch";
 
 type PageKey =
@@ -389,23 +391,38 @@ export function AppShell() {
   }, [standaloneFloatingWatch]);
 
   if (standaloneFloatingWatch) {
+    const hudMode = isHudStandaloneContext();
     const closeStandaloneWindow = () => {
       window.close();
       window.setTimeout(() => {
         if (window.closed) return;
         const url = new URL(window.location.href);
         url.searchParams.delete(standaloneFloatingWatchParam);
+        url.searchParams.delete(HUD_THEME_QUERY_PARAM);
         if (!url.searchParams.has("page")) url.searchParams.set("page", "dashboard");
         window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
         setStandaloneFloatingWatch(false);
       }, 0);
     };
+    const standaloneTheme = hudMode
+      ? {
+        algorithm: theme.darkAlgorithm,
+        token: {
+          colorPrimary: "#2dd4bf",
+          colorBgBase: "#12171d",
+          colorBgContainer: "#182028",
+          colorBorder: "#27333f",
+          borderRadius: 6
+        }
+      }
+      : (quietMode ? quietTheme : undefined);
     return (
-      <ConfigProvider theme={quietMode ? quietTheme : undefined}>
-        <main className={`floating-watch-standalone-shell app-shell-${appearanceMode}`}>
+      <ConfigProvider theme={standaloneTheme}>
+        <main className={`floating-watch-standalone-shell${hudMode ? " floating-watch-hud-shell" : ` app-shell-${appearanceMode}`}`}>
           <FloatingWatchPanel
             visible
             standalone
+            hudMode={hudMode}
             onClose={closeStandaloneWindow}
           />
         </main>
