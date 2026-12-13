@@ -24,7 +24,7 @@ UNFILLED_CANCEL_REASONS = frozenset((
     'maker_adverse_book', 'maker_ttl', 'maker_hedge_book_stale',
     'post_only_rejected', 'maker_rejected', 'maker_risk_gate',
     'maker_stopped', 'funding_near', 'maker_unfilled',
-    'maker_status_unavailable',
+    'maker_status_unavailable', 'manual_close',
 ))
 EXIT_REASONS = {
     'converged': 'converged', 'loss_limit': 'stop_loss', 'adverse_spread': 'stop_loss',
@@ -32,8 +32,8 @@ EXIT_REASONS = {
     'stale_exit': 'stale', 'one_leg': 'one_leg', 'unhedged_position': 'one_leg',
     'repair_failed': 'one_leg', 'unknown_order': 'one_leg',
     'circuit_breaker': 'halt', 'account_equity_drop': 'halt', 'startup_equity_drop': 'halt',
-    'margin_ratio': 'halt', 'shutdown': 'halt',
-    **{v: v for v in ('stop_loss', 'max_hold', 'pre_funding', 'stale', 'halt')},
+    'margin_ratio': 'halt', 'shutdown': 'halt', 'manual_close': 'manual',
+    **{v: v for v in ('stop_loss', 'max_hold', 'pre_funding', 'stale', 'halt', 'manual')},
 }
 REASONS = frozenset((
     'actual_fees_unavailable', 'accounting_pending', 'entry_accounting_unknown',

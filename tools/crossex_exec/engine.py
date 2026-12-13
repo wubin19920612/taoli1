@@ -804,6 +804,11 @@ class _ColdMarketReads:
         self.market._lighter_fail_gen = value
 
 
+MANUAL_CLOSE_REFUSALS = frozenset((
+    'live_required', 'engine_halted', 'engine_shutting_down', 'pair_not_active', 'pair_unowned',
+))
+
+
 class Engine:
     def __init__(self,store,market,accounts,*,live=False,stop_file=DEFAULT_VAR+'/STOP',clock=time.time,alert_sink=None,config=None):
         self.store,self.market,self.accounts,self.live,self.clock=store,market,accounts,live,clock
@@ -865,6 +870,7 @@ class Engine:
         self._ws_peer_prefetch_diag = Counter()
         self._tick_slots = [0., 0., 0., 0.]
         self._active_tick_slots = None
+        self._recovery_backoff_logged = {}
         self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
             'local_receipt_to_review', 'local_receipt_to_write', 'rx_to_enqueue', 'enqueue_to_review', 'first_enqueue_to_review')}
@@ -4225,6 +4231,84 @@ class Engine:
             finally:
                 with self.store.lock:
                     self._equity_admin_active=False
+
+    def manual_close_admin(self, pair_id, *, confirm, reason, source='admin_api', lock_timeout=0.15):
+        """管理接口受理单对仓位手动平仓：统一截止时间有界持锁，原子落盘请求与审计，由协调器安全执行平仓。"""
+        import sqlite3
+        if (confirm is not True or not isinstance(pair_id, str) or not (1 <= len(pair_id) <= 64)
+                or not isinstance(reason, str)):
+            raise ValueError('invalid_body')
+        cleaned_reason = reason.strip()
+        if (not cleaned_reason or len(cleaned_reason) > 200
+                or not cleaned_reason.isprintable() or any(ord(c) < 32 for c in cleaned_reason)):
+            raise ValueError('invalid_body')
+        deadline = time.monotonic() + max(0.0, float(lock_timeout))
+        if not self._coordinator_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError('coordinator_busy')
+        try:
+            if not self.live:
+                raise ValueError('live_required')
+            if self.shutdown_requested:
+                raise ValueError('engine_shutting_down')
+            budget = (self.store.bounded_write_budget(deadline)
+                      if hasattr(self.store, 'bounded_write_budget') else nullcontext())
+            try:
+                with budget, self.store.transaction():
+                    if self.store.meta('state') == 'HALTED':
+                        raise ValueError('engine_halted')
+                    pair = self.store.get_pair(pair_id)
+                    if pair is None:
+                        raise KeyError('pair_not_found')
+                    if pair.get('state') in ('CLOSED', 'SHADOW', 'SKIPPED'):
+                        raise ValueError('pair_not_active')
+                    instruments = pair.get('instruments')
+                    if not isinstance(instruments, list) or len(instruments) != 2:
+                        raise ValueError('pair_unowned')
+                    try:
+                        for raw in instruments:
+                            Instrument.load(raw)
+                    except Exception as error:
+                        raise ValueError('pair_unowned') from error
+                    if pair.get('manual_close_requested'):
+                        return dict(
+                            pair_id=pair['id'],
+                            request_id=pair.get('manual_close_request_id'),
+                            accepted=True,
+                            idempotent=True,
+                            state=pair['state'],
+                            exit_reason=pair.get('exit_reason'),
+                            execution_status='pending',
+                        )
+                    now = self.clock()
+                    request_id = uuid.uuid4().hex
+                    pair['manual_close_requested'] = True
+                    pair['manual_close_request_id'] = request_id
+                    pair['manual_close_requested_at'] = now
+                    pair['manual_close_reason'] = cleaned_reason
+                    if not pair.get('exit_reason') or pair.get('exit_reason') == 'converged':
+                        pair['exit_reason'] = 'manual_close'
+                    pair['next_close'] = 0
+                    self.store.pair(pair)
+                    self.store.event('MANUAL_CLOSE_REQUESTED', dict(
+                        pair_id=pair['id'], request_id=request_id, reason=cleaned_reason,
+                        source=source, at=now, state=pair['state'],
+                        maker_phase=pair.get('maker_phase'), exit_reason=pair.get('exit_reason')))
+                    self._recovery_backoff_logged.pop(pair['id'], None)
+                    return dict(
+                        pair_id=pair['id'],
+                        request_id=request_id,
+                        accepted=True,
+                        idempotent=False,
+                        state=pair['state'],
+                        exit_reason=pair.get('exit_reason'),
+                        execution_status='pending',
+                    )
+            except sqlite3.OperationalError as error:
+                if 'locked' in str(error).lower() or 'busy' in str(error).lower():
+                    raise TimeoutError('coordinator_busy') from error
+                raise
+        finally:
+            self._coordinator_lock.release()
 
     def invalidate_external_income(self,reason):
         # A failed new administrative observation cannot leave a prior proof
@@ -7702,7 +7786,8 @@ class Engine:
     def _maker_stopped(self, pair):
         return (self.risk not in ('RUN', 'REFRESH_PENDING') or self.shutdown_requested or not self._runtime_current()
                 or self._observe_stop_file() or self.store.meta('state') in ('HALTING','HALTED')
-                or self.store.meta('flatten_requested') or self._current_pause_epoch() != tuple(pair['watch_pause_epoch']))
+                or self.store.meta('flatten_requested') or self._current_pause_epoch() != tuple(pair['watch_pause_epoch'])
+                or bool(pair.get('manual_close_requested')))
 
     def _maker_risk_breached(self, pair):
         try:
@@ -8472,7 +8557,7 @@ class Engine:
                     gap = dec(current['M_final']) - dec(current['H_filled'])
                     if not gap:
                         current['maker_phase'] = 'SETTLING'
-                    elif gap < dec(current['fill']['min_hedgeable_qty']) or current['hedge_attempts'] >= 2:
+                    elif current.get('manual_close_requested') or gap < dec(current['fill']['min_hedgeable_qty']) or current['hedge_attempts'] >= 2:
                         current['maker_phase'] = 'REDUCING'
                     current.pop('pending_hedge_cid')
                     current.pop('pending_hedge_deadline')
@@ -8929,6 +9014,7 @@ class Engine:
                                 or any(not 0 <= now - s.get('captured_at', -1e9) < self._funding_ttl for s in pair['funding'])):
                             funding_near = True
                 reason = ('maker_risk_gate' if self._maker_risk_breached(pair) else
+                          'manual_close' if pair.get('manual_close_requested') else
                           'maker_stopped' if self._maker_stopped(pair) else 'maker_ttl' if now >= pair['expires_at'] else
                           'funding_near' if funding_near else None)
                 if reason:
@@ -9564,7 +9650,12 @@ class Engine:
                                 buy=dict(vwap=str(buy), notional=str(left*buy), qty=str(left)),
                                 sell=dict(vwap=str(sell), notional=str(right*sell), qty=str(right)))
         else:
-            pair['exit_reason'] = pair.get('cancel_reason') or 'maker_unfilled'
+            if pair.get('manual_close_requested'):
+                pair.setdefault('exit_reason', 'manual_close')
+            elif dec(pair.get('M_final', 0)) > 0:
+                pair.setdefault('exit_reason', 'one_leg')
+            else:
+                pair['exit_reason'] = pair.get('exit_reason') or pair.get('cancel_reason') or 'maker_unfilled'
         pair['maker_phase'] = 'DONE'
         self.refresh_pair(pair)
 
@@ -9686,11 +9777,40 @@ class Engine:
                 or pair.get('remote_pending') or (pair.get('exit_reason') and pair['state']!='CLOSED')
                 or pair.get('repair_stopped',False))
 
-    def recover_pair(self,pair):
-        self.store.event('RECOVERY_ATTEMPT',dict(pair_id=pair['id']))
+    def _is_backoff_idle(self, pair, now, *, pending_ids=()):
+        """仅当 pair 处于稳定退避且无任何待恢复/待落盘订单时返回 True，避免高频空转刷盘。"""
+        if self.store.meta('state') in ('HALTING', 'HALTED'):
+            return False
+        if pair['state'] == 'UNKNOWN' or pair.get('remote_pending') or pair.get('maker_position_wait'):
+            return False
+        if not (pair.get('exit_reason') or pair.get('repair_stopped')):
+            return False
+        next_close = pair.get('next_close', 0)
+        if not (now < next_close):
+            return False
+        if pair['id'] in pending_ids or self.executor.pending_writes:
+            return False
+        if next(self.executor.iter_orders(pair_id=pair['id'], states=(*NONTERMINAL, 'INTENT')), None) is not None:
+            return False
+        return True
+
+    def recover_pair(self, pair, *, allow_backoff_throttle=False, pending_ids=()):
+        pid = pair['id']
+        now = self.clock()
+        if allow_backoff_throttle and self._is_backoff_idle(pair, now, pending_ids=pending_ids):
+            next_close = pair.get('next_close', 0)
+            prev = self._recovery_backoff_logged.get(pid)
+            if prev is not None and prev[0] == next_close and 0 <= now - prev[1] < 2.5:
+                return
+            self.store.event('RECOVERY_ATTEMPT', dict(pair_id=pid))
+            self._recovery_backoff_logged[pid] = (next_close, now)
+            self.close_pair(pair, pair.get('exit_reason', 'repair_failed' if pair.get('repair_stopped') else 'unknown_order'))
+            return
+        self._recovery_backoff_logged.pop(pid, None)
+        self.store.event('RECOVERY_ATTEMPT', dict(pair_id=pid))
         if (pair.get('exit_reason') or self.store.meta('state')=='HALTING'
                 or pair.get('repair_stopped')
-                or next(self.executor.iter_orders(pair_id=pair['id'],states=NONTERMINAL),None) is not None):
+                or next(self.executor.iter_orders(pair_id=pid,states=NONTERMINAL),None) is not None):
             self.close_pair(pair,pair.get('exit_reason','repair_failed' if pair.get('repair_stopped') else 'unknown_order'))
         else:
             self.balance(pair)
@@ -9787,7 +9907,9 @@ class Engine:
             native=Instrument.load(pair['instruments'][leg])
             i=native.common()
             step=dec(i.spec.qty_step)
-            caps = [dec(quantity), dec(pair['remote_remaining'][leg])]
+            requested = dec(quantity)
+            rem = dec(pair['remote_remaining'][leg])
+            caps = [requested, rem]
             if i.spec.max_qty is not None:
                 caps.append(dec(i.spec.max_qty))
             authorized = min(caps)
@@ -9811,14 +9933,18 @@ class Engine:
                 deepest=levels[-1][0]
             grid = i.price_grid() if getattr(i, 'price_grid_kind', None) else None
             price = reduction_limit_price(deepest, side, i.tick, bps, grid=grid)
-            if quantity*dec(price)<dec(i.spec.min_notional):
+            full_close = rem > 0 and requested >= rem and authorized == rem and quantity == rem
+            below_min_notional = quantity*dec(price)<dec(i.spec.min_notional)
+            if below_min_notional and not full_close:
                 raise ValueError('reduction_below_min_notional')
             skew=book_skew_ms(pair['last_books'])
             pair['close_book_skew_ms']=float(skew) if skew is not None else None
             intent = self.new_intent(pair,leg,quantity,price,True,estimate)
             native_qty = dec(intent['quantity'])
-            if native_qty <= 0 or native_qty * native.multiplier > authorized or native_qty * native.multiplier > dec(pair['remote_remaining'][leg]):
+            if native_qty <= 0 or native_qty * native.multiplier > authorized or native_qty * native.multiplier > rem:
                 raise ValueError('reduction_exceeds_authorized')
+            if below_min_notional and native_qty * native.multiplier != rem:
+                raise ValueError('reduction_below_min_notional')
             return intent
 
     def reduce(self,pair,leg,quantity,bps,*,defer_confirm=False):
@@ -9844,20 +9970,78 @@ class Engine:
             quantities=self.quantities(pair)
             leg=0 if quantities[0]>quantities[1] else 1
             diff=abs(quantities[0]-quantities[1])
+            first_error = None
             try:
                 return [self.reduction_intent(pair,leg,diff,bps)]
-            except ValueError:
-                pass
+            except ValueError as error:
+                first_error = error
             # A coarse step may cross zero only if THIS SINGLE order reduces the
             # absolute exposure. Never rely on a future fill on the opposite venue.
-            step=dec(Instrument.load(pair['instruments'][leg]).common().spec.qty_step)
+            native = Instrument.load(pair['instruments'][leg])
+            common = native.common()
+            step=dec(common.spec.qty_step)
             cut=(diff/step).to_integral_value(rounding=ROUND_CEILING)*step
-            if cut<=diff or cut>quantities[leg] or abs(diff-cut)>=diff:
-                return []
-            try:
-                return [self.reduction_intent(pair,leg,cut,bps)]
-            except ValueError:
-                return []
+            if cut>diff and cut<=quantities[leg] and abs(diff-cut)<diff:
+                try:
+                    return [self.reduction_intent(pair,leg,cut,bps)]
+                except ValueError:
+                    pass
+            # 若差额仅因 min_qty / min_notional 被拒，逐档扫描盘口精确求解所有可交易且严格缩小净敞口
+            # （abs(diff-cand)<diff）的单腿候选，并按候选量升序尝试（最小 cand 对应最小剩余净敞口）；
+            # 若整腿清零本身满足严格缩小净敞口，也纳入排序候选。
+            if str(first_error) in ('reduction_below_min', 'reduction_below_min_notional'):
+                max_qty = dec(common.spec.max_qty) if common.spec.max_qty is not None else None
+                min_qty = dec(common.spec.min_qty)
+                min_notional = dec(common.spec.min_notional)
+                raw_book = pair['last_books'][leg]
+                book = Book(**raw_book) if raw_book else None
+                cand_set = set()
+                if min_qty > diff:
+                    cand_set.add((min_qty / step).to_integral_value(rounding=ROUND_CEILING) * step)
+                if book is not None and min_notional > 0:
+                    side = 'sell' if leg == 0 else 'buy'
+                    levels = book.bids if leg == 0 else book.asks
+                    if levels:
+                        grid = common.price_grid() if getattr(common, 'price_grid_kind', None) else None
+                        cum = dec(0)
+                        for lv_price, lv_qty in levels:
+                            prev_cum = cum
+                            cum += dec(lv_qty)
+                            if cum <= diff:
+                                continue
+                            try:
+                                est_price = dec(reduction_limit_price(lv_price, side, common.tick, bps, grid=grid))
+                            except ValueError:
+                                continue
+                            if est_price <= 0:
+                                continue
+                            min_req = max(diff, min_qty, min_notional / est_price)
+                            # 落入该档 (prev_cum, cum] 内的最小合法步长量
+                            floor_entry = ((prev_cum / step).to_integral_value(rounding=ROUND_FLOOR) + 1) * step if prev_cum > 0 else step
+                            q_lv = (min_req / step).to_integral_value(rounding=ROUND_CEILING) * step
+                            cand_lv = max(q_lv, floor_entry)
+                            if cand_lv <= cum:
+                                cand_set.add(cand_lv)
+                        # 深度不足全部档位时，使用最深一档限价兜底
+                        try:
+                            tail_price = dec(reduction_limit_price(levels[-1][0], side, common.tick, bps, grid=grid))
+                        except ValueError:
+                            tail_price = dec(0)
+                        if tail_price > 0:
+                            min_req = max(diff, min_qty, min_notional / tail_price)
+                            cand_set.add((min_req / step).to_integral_value(rounding=ROUND_CEILING) * step)
+                # 整腿清零（full_close）本身若严格缩小净敞口（如 [29,61] 全平 61 后 29<32），也纳入候选
+                full_leg = quantities[leg]
+                if full_leg > diff and abs(diff - full_leg) < diff:
+                    cand_set.add(full_leg)
+                for cand in sorted(cand_set):
+                    if (cand > diff and cand <= quantities[leg] and abs(diff - cand) < diff
+                            and (max_qty is None or cand <= max_qty)):
+                        try:
+                            return [self.reduction_intent(pair, leg, cand, bps, book)]
+                        except ValueError:
+                            continue
+            return []
 
     def balance(self,pair):
         self._repairing.add(pair['id'])
@@ -9931,7 +10115,8 @@ class Engine:
             return
         was_open = pair['state'] == 'OPEN' and not pair.get('exit_reason')
         prev_attempts = pair.get('close_attempts', 0)
-        voluntary = reason == 'converged' and was_open and not pair.get('close_repair')
+        voluntary = (reason == 'converged' and was_open
+                     and not pair.get('close_repair') and not pair.get('manual_close_requested'))
         if not voluntary:
             pair.update(exit_reason=pair.get('exit_reason',reason),close_attempts=prev_attempts+1)
             self.store.pair(pair)
@@ -10070,6 +10255,9 @@ class Engine:
         # The first two-leg close may create transient exposure. Subsequent
         # reductions repair that imbalance before another two-leg dispatch.
         for attempt in range(3):
+            if any(o.get('reduce_only') for o in self.executor.iter_orders(pair_id=pair['id'], states=NONTERMINAL)):
+                self.alert('unknown_close')
+                return
             quantities=self.quantities(pair)
             indices=[n for n in (0,1) if quantities[n]>0]
             if not indices:
@@ -10116,6 +10304,9 @@ class Engine:
                 return
             if len(intents)==1 and abs(remaining[0]-remaining[1])>=abs(quantities[0]-quantities[1]):
                 return
+            if (len(intents)==2 and remaining==quantities
+                    and all(o['state']=='REJECTED' or o.get('rejected') for o in result)):
+                break
         if any(self.quantities(pair)):
             self.alert('close_incomplete')
 
@@ -10294,12 +10485,16 @@ class Engine:
 
     def flatten_all(self,reason):
         halting=self.store.meta('state')=='HALTING'
+        if (halting and self.clock()<self.next_halt and reason!='shutdown' and
+                not any(p.get('maker_position_wait') and not p.get('next_close') for p in self.store.iter_pairs(active=True))):
+            existing = self.store.meta('flatten_status')
+            if isinstance(existing, dict):
+                return existing
+            return dict(attempt_id=uuid.uuid4().hex,verified=False,program_flat=False,account_flat=False,
+                        external_positions={},started_at=self.clock(),captured_at=None,reason=reason)
         status=dict(attempt_id=uuid.uuid4().hex,verified=False,program_flat=False,account_flat=False,
                     external_positions={},started_at=self.clock(),captured_at=None,reason=reason)
         self.store.set_meta('flatten_status',status)
-        if (halting and self.clock()<self.next_halt and reason!='shutdown' and
-                not any(p.get('maker_position_wait') and not p.get('next_close') for p in self.store.iter_pairs(active=True))):
-            return status
         if halting:
             self.halt_attempts+=1
         try:
@@ -10437,15 +10632,36 @@ class Engine:
         self.executor.recover(startup=False, managed_pair_id=managed['id'] if managed else None, retry_accounting=False)
         active=self.store.pairs(active=True)
         active_ids={p['id'] for p in active}
+        live_ids = active_ids | pending
+        for stale_pid in list(self._recovery_backoff_logged):
+            if stale_pid not in live_ids:
+                self._recovery_backoff_logged.pop(stale_pid, None)
         for p in chain(active,(self.store.get_pair(pid) for pid in pending-active_ids)):
             if p is None or p.get('maker_phase') not in (None,'DONE'):
                 continue
             self.refresh_pair(p)
             if p['id'] in pending or self.needs_recovery(p):
                 if self.store.meta('state')=='HALTING':
-                    self.store.event('RECOVERY_ATTEMPT',dict(pair_id=p['id']))
+                    now_h = self.clock()
+                    halting_idle = (
+                        now_h < self.next_halt
+                        and p['id'] not in pending
+                        and not self.executor.pending_writes
+                        and not p.get('maker_position_wait')
+                        and next(self.executor.iter_orders(pair_id=p['id'], states=(*NONTERMINAL, 'INTENT')), None) is None
+                    )
+                    if halting_idle:
+                        key_h = ('HALTING', self.next_halt)
+                        prev_h = self._recovery_backoff_logged.get(p['id'])
+                        if prev_h is not None and prev_h[0] == key_h and 0 <= now_h - prev_h[1] < 2.5:
+                            continue
+                        self.store.event('RECOVERY_ATTEMPT', dict(pair_id=p['id']))
+                        self._recovery_backoff_logged[p['id']] = (key_h, now_h)
+                    else:
+                        self._recovery_backoff_logged.pop(p['id'], None)
+                        self.store.event('RECOVERY_ATTEMPT', dict(pair_id=p['id']))
                 else:
-                    self.recover_pair(p)
+                    self.recover_pair(p, allow_backoff_throttle=True, pending_ids=pending)
         if detail is not None:
             detail[1] = (perf_counter() - started) * 1000
         if self.store.meta('state')=='HALTING':

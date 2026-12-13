@@ -1486,13 +1486,20 @@ class Phase3Coordinator:
     def _register_resting_maker(self, pair=None, *, fetched=False):
         """登记 resting maker 保护；若读取或落库失败则告警并标记下轮重试，绝不静默吞错。"""
         try:
-            if not fetched:
-                pair = self.engine.active_maker_pair()
-            if isinstance(pair, dict) and pair.get('maker_phase') == 'RESTING':
-                previous = pair.copy()
-                self.engine._register_resting(pair)
-                if previous != pair:
-                    self.store.pair(pair)
+            lock = getattr(self.engine, '_coordinator_lock', None)
+            with (lock if lock is not None else nullcontext()):
+                if not fetched:
+                    pair = self.engine.active_maker_pair()
+                elif isinstance(pair, dict) and pair.get('id') and hasattr(self.store, 'get_pair'):
+                    # 在协调器锁内重读最新快照，避免锁外缓存覆盖已受理的 manual_close_requested。
+                    latest = self.store.get_pair(pair['id'])
+                    if latest is not None:
+                        pair = latest
+                if isinstance(pair, dict) and pair.get('maker_phase') == 'RESTING':
+                    previous = pair.copy()
+                    self.engine._register_resting(pair)
+                    if previous != pair:
+                        self.store.pair(pair)
             self._resting_register_retry = False
         except Exception:
             self._resting_register_retry = True
@@ -1552,7 +1559,7 @@ class Phase3Coordinator:
                 return True
             if self.hub.wake_seq != seq:
                 _, kinds = self.hub.wait_next(seq, 0)
-                if kinds.intersection(('account_refresh', 'maker_step', 'phase3_runtime')):
+                if kinds.intersection(('account_refresh', 'maker_step', 'phase3_runtime', 'manual_close')):
                     return True
             return False
 
@@ -1693,7 +1700,11 @@ class Phase3Coordinator:
                 more = False
                 next_tick = mono() + .2
             if self.ws is None:
-                time.sleep(.1)
+                seq, wake_kinds = self.hub.wait_next(seq, max(0, next_tick - mono()) if next_tick > mono() else .1)
+                if 'manual_close' in wake_kinds:
+                    next_tick = 0
+                    maker_step_due = True
+                    more = False
             else:
                 wait_due = next_tick
                 if _p4b_enabled():
@@ -1701,6 +1712,10 @@ class Phase3Coordinator:
                     if floor_due < wait_due:
                         wait_due = floor_due
                 seq, wake_kinds = self.hub.wait_next(seq, 0 if (more or floor_refresh_due) else max(0, wait_due - mono()))
+                if 'manual_close' in wake_kinds:
+                    next_tick = 0
+                    maker_step_due = True
+                    more = False
                 if 'account_refresh' in wake_kinds:
                     account_refresh_due = True
                     if _p4b_enabled():
@@ -1884,7 +1899,7 @@ def main(argv=None):
             try:
                 engine.startup(tuple(filter(None,config.get('CROSSEX_BASES','').split(','))))
                 api_service=start_api(config,path,logger=emit,equity_admin=engine.rebaseline,external_admin=engine.external_admin,
-                                      wake_hub=coordinator.hub)
+                                      wake_hub=coordinator.hub,close_admin=engine.manual_close_admin)
                 poller.thread.start()
                 coordinator.run(poller, live, lambda: shutdown)
                 if shutdown:

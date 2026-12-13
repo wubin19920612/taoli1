@@ -899,7 +899,7 @@ class Store(PublicStore):
         try:
             yield
         finally:
-            self._drain_floor_changes()
+            self._drain_floor_changes(blocking=not isinstance(self.lock, _DeadlineLock))
 
     def __enter__(self):
         return self
@@ -1937,9 +1937,22 @@ class Store(PublicStore):
         return list(self.iter_orders(**filters))
 
     def pair(self, value):
+        encoded = encode(value)
+        cooldown = cooldown_for(value)
+        with self.lock:
+            if self._read_snapshot_depth > 0:
+                raise RuntimeError('write_inside_read_snapshot')
+            if not self.db.in_transaction:
+                row = self.db.execute('SELECT value FROM pairs WHERE id=?', (value['id'],)).fetchone()
+                if row is not None and row[0] == encoded:
+                    if not cooldown:
+                        return
+                    key, until = cooldown
+                    rows = self.meta('pair_cooldowns', {})
+                    if until <= rows.get(key, 0):
+                        return
         with self.transaction():
-            self.db.execute('INSERT INTO pairs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',(value['id'],encode(value)))
-            cooldown = cooldown_for(value)
+            self.db.execute('INSERT INTO pairs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',(value['id'],encoded))
             if cooldown:
                 key, until = cooldown
                 rows = self.meta('pair_cooldowns', {})

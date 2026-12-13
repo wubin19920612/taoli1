@@ -170,6 +170,11 @@ class _Handler(BaseHTTPRequestHandler):
                         value = service.management.write(route, body)
                     except WriteConflict as error:
                         return self.reply(409, service.clean(error.response))
+                    except KeyError as error:
+                        if (route[0] == 'positions' and len(route) == 3 and route[2] == 'close'
+                                and error.args == ('pair_not_found',)):
+                            return self.reply(404, {'error': 'pair_not_found'})
+                        raise
                     except ValueError as error:
                         if route[0]=='external-positions':
                             from .external import REFUSALS
@@ -178,6 +183,10 @@ class _Handler(BaseHTTPRequestHandler):
                         if route==('equity','rebaseline'):
                             from .equity import ADMIN_REFUSALS
                             if str(error) in ADMIN_REFUSALS:
+                                return self.reply(409,{'error':str(error)})
+                        if route[0]=='positions' and len(route)==3 and route[2]=='close':
+                            from .engine import MANUAL_CLOSE_REFUSALS
+                            if str(error) in MANUAL_CLOSE_REFUSALS:
                                 return self.reply(409,{'error':str(error)})
                         return self.reply(400, {'error': 'invalid_update'})
                 elif endpoint in READS:
@@ -191,13 +200,14 @@ class _Handler(BaseHTTPRequestHandler):
             except BaseException:
                 service.log('api_read_failed')
                 return self.reply(503, {'error': 'temporarily_unavailable'})
-            return self.reply(200, value)
+            status = 202 if (route is not None and route[0] == 'positions' and len(route) == 3 and route[2] == 'close') else 200
+            return self.reply(status, value)
         finally:
             service.read_slot.release()
 
 
 class APIService:
-    def __init__(self, config, path, logger, equity_admin=None, external_admin=None, wake_hub=None):
+    def __init__(self, config, path, logger, equity_admin=None, external_admin=None, wake_hub=None, close_admin=None):
         self.token = config['CROSSEX_EXEC_API_TOKEN'].encode('utf-8')
         self.admin_token = config.get('CROSSEX_EXEC_ADMIN_TOKEN', '').encode('utf-8')
         if self.admin_token and hmac.compare_digest(self.admin_token, self.token):
@@ -205,7 +215,8 @@ class APIService:
         self.bind = parse_bind(config.get('CROSSEX_EXEC_API_BIND'))
         self.view = JournalView(path, config)
         self.management = Management(path,equity_admin,external_admin,stop_file=self.view.stop_file,
-                                     env_mode=config.get('CROSSEX_PHASE3_MODE'), wake_hub=wake_hub, config=config)
+                                     env_mode=config.get('CROSSEX_PHASE3_MODE'), wake_hub=wake_hub, config=config,
+                                     close_admin=close_admin)
         self.logger = logger
         self.redactor = Redactor()
         self.redactor.register(*(v for k, v in config.items()
@@ -283,14 +294,14 @@ class APIService:
             self.log('api_close_failed')
 
 
-def start_api(config, path, *, logger=None, equity_admin=None, external_admin=None, wake_hub=None):
+def start_api(config, path, *, logger=None, equity_admin=None, external_admin=None, wake_hub=None, close_admin=None):
     token = config.get('CROSSEX_EXEC_API_TOKEN', '')
     if not token.strip():
         _log(logger, 'api_disabled_no_token')
         return None
     service = None
     try:
-        service = APIService(config, path, logger,equity_admin,external_admin, wake_hub)
+        service = APIService(config, path, logger,equity_admin,external_admin, wake_hub, close_admin=close_admin)
         service.start()
         return service
     except BaseException:

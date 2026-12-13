@@ -113,6 +113,9 @@ def write_route(method, path):
         match = re.fullmatch('/api/v1/mappings/([0-9a-f]{24})/(confirm|reject)', path)
         if match:
             return ('mappings', *match.groups())
+        match = re.fullmatch('/api/v1/positions/([0-9a-f]{32})/close', path)
+        if match:
+            return ('positions', match.group(1), 'close')
     return None
 
 
@@ -136,13 +139,14 @@ class ReadStore:
 
 class Management:
     def __init__(self, path, equity_admin=None, external_admin=None, *, stop_file=None, env_mode=None, wake_hub=None,
-                 config=None):
+                 config=None, close_admin=None):
         self.env_mode, self.wake_hub = env_mode, wake_hub
         self.config = dict(config) if config is not None else None
         self.path = Path(path)
         self.stop_file = Path(stop_file) if stop_file is not None else None
         self.equity_admin=equity_admin
         self.external_admin=external_admin
+        self.close_admin=close_admin
 
     def get(self, endpoint):
         budget = Budget()
@@ -196,6 +200,18 @@ class Management:
             if self.equity_admin is None:
                 raise OSError('running_executor_required')
             return equity_view(self.equity_admin(confirm=True,reason=reason,source='admin_api'))
+        if route[0]=='positions' and len(route)==3 and route[2]=='close':
+            reason=body.get('reason')
+            if (set(body)!={'confirm','reason'} or body['confirm'] is not True
+                    or not isinstance(reason,str) or not reason.strip() or len(reason)>200
+                    or not reason.isprintable() or any(ord(c)<32 for c in reason)):
+                raise ValueError('invalid_body')
+            if self.close_admin is None:
+                raise OSError('running_executor_required')
+            result = self.close_admin(route[1], confirm=True, reason=reason.strip(), source='admin_api')
+            if self.wake_hub is not None:
+                self.wake_hub.notify('manual_close')
+            return result
         # Keep in-process managers serialized through commit and the resume unlink.
         with Store(self.path) as store, store.lock:
             conflict = None
