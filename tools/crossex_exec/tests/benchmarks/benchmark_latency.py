@@ -175,10 +175,8 @@ def rss_mib(pid):
 
 def measure(mode, args, path):
     enabled = mode == 'optw'
-    subprocess = int(enabled and args.baseline_subprocess)
     switches = {'CROSSEX_OPTW_'+key: str(int(enabled)) for key in FLAGS}
-    switches.update(CROSSEX_OPTW_BASELINE_SUBPROCESS=str(subprocess),
-                    CROSSEX_OPTW_WS_BURST_MAX='4' if enabled else '1',
+    switches.update(CROSSEX_OPTW_WS_BURST_MAX='4' if enabled else '1',
                     CROSSEX_OPTW_WS_BURST_MS='4' if enabled else '0')
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, switches))
@@ -271,21 +269,14 @@ def measure(mode, args, path):
         lock_metrics = store.lock_metrics()
         check_hot_states()
         metrics = coord.metrics()
-        worker = metrics.get('baseline_worker', {})
-        if subprocess and (worker.get('rounds_ok') != rounds or worker.get('rounds_fallback')):
-            raise RuntimeError('incomplete subprocess writer workload')
-        child_cpu_seconds = worker['cpu_seconds'] if subprocess else 0.
-        total_cpu_seconds = parent_cpu_seconds + child_cpu_seconds
         diag = metrics['ws_diag']
         if not {'review_rejected', 'funding_diff'} <= diag['review_by_reason'].keys():
             raise RuntimeError(f"Incomplete review workload: {diag}, {dict(engine.ws_counts)}")
         return dict(mode=mode, slots=len(coord.markets), baseline_keys=args.keys, baseline_rounds=rounds,
-                    baseline_subprocess=subprocess, parent_rss_mib=rss_mib(os.getpid()),
-                    child_rss_mib=rss_mib(worker.get('pid')),
+                    parent_rss_mib=rss_mib(os.getpid()),
                     gil_switch_ms=sys.getswitchinterval() * 1000, writer_interval=args.writer_interval,
-                    elapsed_seconds=elapsed, cpu_seconds=total_cpu_seconds, rest_ms=args.rest_ms,
-                    parent_cpu_seconds=parent_cpu_seconds, child_cpu_seconds=child_cpu_seconds,
-                    total_cpu_seconds=total_cpu_seconds,
+                    elapsed_seconds=elapsed, cpu_seconds=parent_cpu_seconds, rest_ms=args.rest_ms,
+                    parent_cpu_seconds=parent_cpu_seconds, total_cpu_seconds=parent_cpu_seconds,
                     arrival_ms=args.arrival_ms, hot_states_verified=len(hot_keys),
                     cold_rest_calls=market.rest_calls, processed_candidates=engine.ws_counts['received'],
                     stale_dropped=diag['counts'].get('stale_dropped', 0), review_by_reason=diag['review_by_reason'],
@@ -296,8 +287,6 @@ def measure(mode, args, path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=('baseline', 'optw', 'compare'), default='compare')
-    parser.add_argument('--baseline-subprocess', choices=(0, 1), type=int, default=1,
-                        help='use the spawned baseline writer in the optw group')
     parser.add_argument('--duration', type=float, default=10)
     parser.add_argument('--keys', type=int, default=2048)
     parser.add_argument('--gil-switch-ms', type=float, default=0)

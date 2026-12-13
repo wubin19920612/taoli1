@@ -35,9 +35,6 @@ from test_phase3_direct_drive import feed as feed_ws
 @pytest.mark.parametrize('hook_before_init', [True, False])
 @pytest.mark.parametrize(('owner', 'name'), [(PublicStore, '_baseline_state_row'), (module.Baseline, '_round_row')])
 def test_state_encoder_hook_forces_parent_validation(tmp_path, monkeypatch, hook_before_init, owner, name):
-    monkeypatch.setenv('CROSSEX_OPTW_BASELINE_SUBPROCESS', '1')
-    monkeypatch.setattr(module.BaselineWorkerClient, '_start', lambda *_: pytest.fail('unexpected spawn'))
-
     def reject(*args):
         raise ValueError('rejected_state')
 
@@ -46,9 +43,7 @@ def test_state_encoder_hook_forces_parent_validation(tmp_path, monkeypatch, hook
             monkeypatch.setattr(owner, name, staticmethod(reject))
         eng = module.Engine(store, FakeMarket(), Mock())
         try:
-            if hook_before_init:
-                assert eng._baseline_worker is None
-            else:
+            if not hook_before_init:
                 assert eng._native_baseline_writer()
                 monkeypatch.setattr(owner, name, staticmethod(reject))
             assert not eng._native_baseline_writer()

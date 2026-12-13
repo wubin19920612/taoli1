@@ -216,8 +216,6 @@ def test_pipeline_publishes_baseline_quotes_before_prune_housekeeping_while_keep
         eng.store = store
         eng.clock = lambda: now[0]
         eng._closed = False
-        eng._baseline_worker = None
-        eng._baseline_drain = SimpleNamespace(deadline=0.0)
         eng.baseline = Baseline(store, clock=lambda: now[0])
         eng._sync_baseline_hot_keys = lambda started: set()
         eng._native_baseline_writer = lambda: True

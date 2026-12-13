@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import replace
 import sqlite3
+import time
 from unittest.mock import Mock
 from zlib import crc32
 
@@ -25,7 +26,7 @@ COLD = 'CROSSEX_OPTW_BASELINE_COLD_MIN_KEYS'
 
 @pytest.fixture(autouse=True)
 def default_switches(monkeypatch):
-    for flag in (FLAG, COLD, 'CROSSEX_OPTW_BASELINE_SUBPROCESS', 'CROSSEX_OPTW_BASELINE_VIEW'):
+    for flag in (FLAG, COLD, 'CROSSEX_OPTW_BASELINE_VIEW'):
         monkeypatch.delenv(flag, raising=False)
 
 
@@ -180,26 +181,72 @@ def engine(store):
         engine.close()
 
 
-@pytest.mark.parametrize('guard', ['off', 'record', 'record_v2', 'worker'])
+@pytest.mark.parametrize('guard', ['off', 'record', 'record_v2'])
 def test_engine_guard_keeps_sequential_writer(engine, monkeypatch, guard):
     monkeypatch.setattr(engine.baseline, 'record_pipeline', Mock(side_effect=AssertionError('pipeline')))
     if guard == 'off':
         monkeypatch.setenv(FLAG, '0')
-    elif guard == 'worker':
-        worker = Mock()
-        monkeypatch.setattr(engine, '_baseline_worker', worker)
     else:
         monkeypatch.setattr(engine.baseline, guard, Mock(wraps=getattr(engine.baseline, guard)))
     trim = Mock()
     monkeypatch.setattr(module, '_trim_heap', trim)
     engine.refresh_baselines()
     engine.baseline.record_pipeline.assert_not_called()
-    if guard == 'worker':
-        worker.record.assert_called_once()
-        worker.record_v2.assert_called_once()
-    else:
-        assert trim.call_count == 2
-        assert engine.store.baseline_state(V2)['count'] == 1
+    assert trim.call_count == 2
+    assert engine.store.baseline_state(V2)['count'] == 1
+
+
+def test_v1_wait_preserves_captured_v2_sample(tmp_path, monkeypatch):
+    """V1 阻塞超 20s 应清空过期报价，同时 V2 仍保留原始 sample_now 采样时间。"""
+    from test_crossex_phase2_e2e_runtime import _fx_rows
+
+    stamp = time.time()
+    wall = [stamp]
+    with Store(tmp_path / 'slow.db') as db:
+        market = Mock(spec=['sample_quotes', 'mapping', 'last_ticker_rows'])
+        market.sample_quotes.return_value = ({'binance': {'BTC': '100'}, 'bitget': {'BTC': '101'}}, ('BTC',))
+        eng = Engine(db, market, Mock(), clock=lambda: wall[0],
+                     config={'CROSSEX_RISK_SCOPE': 'dedicated_account'})
+        try:
+            bn = instrument()
+            hl = replace(bn, market=replace(bn.market, exchange='hyperliquid', raw_symbol='BTC'),
+                         spec=replace(bn.spec, quote='USDC'))
+            eng.snapshot = {'external_fx': {'USDC': _fx_rows(stamp)}}
+            eng.market.mapping = {i.market.key: i for i in (bn, hl)}
+            eng.market.last_ticker_rows = lambda: {
+                k: {'at': stamp, 'volume': '1000', 'mid': '100'} for k in eng.market.mapping}
+            monkeypatch.setattr(eng.settings, 'read', lambda: {
+                'values': {'hl_data_enabled': 1, 'sampling_min_quote_volume_usd': 100}})
+            record_v1 = eng._record_baseline
+            def slow_v1(*args):
+                wall[0] += 25
+                record_v1(*args)
+            monkeypatch.setattr(eng, '_record_baseline', slow_v1)
+            eng.refresh_baselines()
+            assert db.meta('baseline_quotes')['mids'] == {}
+            assert db.baseline_state(V2)['latest_at'] == stamp
+        finally:
+            eng.close()
+
+
+def test_baseline_reader_class_hook_disables_native_writer(tmp_path, monkeypatch):
+    """BaselineReader 类级 hook 必须使 _native_baseline_writer() 返回 False 且异常正常传播。"""
+    from tools.crossex_exec.storage import BaselineReader
+
+    with Store(tmp_path / 'reader_hook.db') as db:
+        market = Mock(spec=['sample_quotes'])
+        market.sample_quotes.return_value = ({'binance': {'BTC': '100'}, 'bitget': {'BTC': '101'}}, ('BTC',))
+        eng = Engine(db, market, Mock(), config={'CROSSEX_RISK_SCOPE': 'dedicated_account'})
+        try:
+            def broken_iter(*args, **kwargs):
+                raise ValueError('reader_hook_triggered')
+
+            monkeypatch.setattr(BaselineReader, 'iter_baseline_windows', broken_iter)
+            assert not eng._native_baseline_writer()
+            with pytest.raises(ValueError, match='reader_hook_triggered'):
+                eng.refresh_baselines()
+        finally:
+            eng.close()
 
 
 def test_engine_pins_ws_directions_and_expires_recent_reviews(engine):

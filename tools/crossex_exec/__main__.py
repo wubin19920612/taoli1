@@ -1734,11 +1734,6 @@ class Phase3Coordinator:
             prefetch = self._cold_prefetch.metrics()
             if prefetch is not None:
                 result['shadow_prefetch'] = prefetch
-        worker = getattr(self.engine, '_baseline_worker', None)
-        if worker is not None and callable(getattr(worker, 'stats', None)):
-            wstats = worker.stats()
-            if isinstance(wstats, dict):
-                result['baseline_worker'] = wstats
         if callable(getattr(self.engine, 'ws_diag_metrics', None)):
             wdiag = self.engine.ws_diag_metrics()
             if isinstance(wdiag, dict):

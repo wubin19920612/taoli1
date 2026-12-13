@@ -300,7 +300,6 @@ class TestWave5InflightLifecycleAndDiagnostics(unittest.TestCase):
                 eng.bases = ('BTC',)
                 eng.clock = lambda: NOW
                 eng._closed = False
-                eng._baseline_worker = None
                 eng._last_history_prune = NOW
                 eng.settings = MagicMock()
                 eng.settings.read.return_value = {'values': {'sampling_min_quote_volume_usd': 0}}

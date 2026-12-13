@@ -46,7 +46,6 @@ from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORI
                       _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
 from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
                            _ORIG_STORE_BASELINE_STATE, state_row)
-from .baseline_worker import BaselineWorkerClient
 from .baseline_cache import arithmetic_context
 from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
                        BASELINE_HINT_SQL, VerifiedBaselineHint, _ORIG_BASELINE_REQUIRE, _ORIG_BASELINE_REQUIRE_V2,
@@ -936,19 +935,7 @@ class Engine:
         self.workers=[]
         self._untimed_closes = {}
         self.bases=None
-        self._baseline_worker = None
-        self._baseline_drain = threading.local()
         self.baseline = Baseline(store, clock)
-        db_path = getattr(store, '_path', None)
-        if (os.environ.get('CROSSEX_OPTW_BASELINE_SUBPROCESS', '0') == '1'
-                and db_path and str(db_path) != ':memory:' and self._native_baseline_writer()):
-            self.baseline._cache.budget = int(os.environ.get('CROSSEX_BASELINE_PARENT_CACHE_MB', '24')) * 1024**2
-            with store.lock:
-                mode = store.db.execute('PRAGMA synchronous').fetchone()[0]
-            self._baseline_worker = BaselineWorkerClient(
-                Path(db_path).resolve(), ('OFF', 'NORMAL', 'FULL', 'EXTRA')[mode],
-                int(os.environ.get('CROSSEX_BASELINE_WORKER_CACHE_MB', '72')) * 1024**2,
-                on_fallback_event=self._baseline_fallback_event, store=store)
         self.opening_limits=OpeningLimits(config)
         self.settings=Settings(store,clock,config=config)
         self._last_deployment_alert = None
@@ -2307,7 +2294,7 @@ class Engine:
     def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True, baseline_hint=None):
         """纯 USDT 交易对走 V1 基线；含 USDC 或 DEX 腿严格走 V2 有向基线（绝不回退 V1）。"""
         v2 = self._uses_v2_baseline(instruments)
-        if (not persist_unchanged and self._baseline_worker is None
+        if (not persist_unchanged
                 and os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'):
             key = (self._v2_baseline_key(base, instruments) if v2 else
                    pair_key(base, *(i.market.exchange for i in instruments)))
@@ -4435,44 +4422,23 @@ class Engine:
         self.baseline._cache.pin_hot_keys(pinned)
         return pinned
 
-    def _baseline_fallback_event(self, event_id, reason):
-        with self.store.transaction():
-            if not self.store.db.execute('SELECT 1 FROM events WHERE kind=? AND cid=? LIMIT 1',
-                                         ('BASELINE_WORKER_FALLBACK', event_id)).fetchone():
-                self.store.event('BASELINE_WORKER_FALLBACK', {'reason': reason}, cid=event_id)
-
-    @property
-    def _baseline_drain_deadline(self):
-        # A short concurrent close must not cancel a longer drain on another thread.
-        return getattr(self._baseline_drain, 'deadline', 0.)
-
     def _baseline_write_active(self):
-        return (not self._closed or time.monotonic() < self._baseline_drain_deadline) and not self.store.closed
+        return not self._closed and not self.store.closed
 
     def _record_baseline(self, mids, bases, started, quotes_deadline):
         active = self._baseline_write_active
-
-        def fallback():
-            if quotes_deadline is None and not mids:
-                self.baseline.record(mids, bases, at=started, active=active)
-            else:
-                self.baseline.record(mids, bases, at=started, active=active, quotes_valid=lambda:
-                                     quotes_deadline is not None and started <= self.clock() <= quotes_deadline)
-
-        if self._baseline_worker is not None and self._native_baseline_writer():
-            self._baseline_worker.record(mids, bases, started=started, quotes_deadline=quotes_deadline,
-                                         active=active, fallback=fallback)
-        elif self._baseline_worker is not None:
-            self._baseline_worker.replay('record', active, fallback, bases=bases, started=started)
+        if quotes_deadline is None and not mids:
+            self.baseline.record(mids, bases, at=started, active=active)
         else:
-            fallback()
+            self.baseline.record(mids, bases, at=started, active=active, quotes_valid=lambda:
+                                 quotes_deadline is not None and started <= self.clock() <= quotes_deadline)
 
     def _baseline_v2_error(self, error):
         details = exception_details(error)
         self.background_error('exec-baseline-v2', details['error_type'], details['location'])
 
     def _persist_baseline_round(self, mids, bases, started, observations, sample_now, *, on_published=None):
-        if (self._baseline_worker is None and os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'
+        if (os.environ.get('CROSSEX_OPTW_BASELINE_PIPELINE') != '0'
                 and self._native_baseline_writer()):
             pinned = self._sync_baseline_hot_keys(started)
             kw = dict(active=self._baseline_write_active,
@@ -4746,18 +4712,7 @@ class Engine:
 
     def _persist_v2_observations(self, observations, sample_now):
         if observations and not self._closed:
-            active = self._baseline_write_active
-            def fallback():
-                self.baseline.record_v2(observations, now=sample_now, active=active)
-
-            if self._baseline_worker is not None and self._native_baseline_writer():
-                self._baseline_worker.record_v2(observations, sample_now=sample_now, active=active,
-                                                fallback=fallback)
-            elif self._baseline_worker is not None:
-                self._baseline_worker.replay('record_v2', active, fallback, observations=observations,
-                                             sample_now=sample_now)
-            else:
-                fallback()
+            self.baseline.record_v2(observations, now=sample_now, active=self._baseline_write_active)
 
     def start_background(self,bases):
         self.bases=tuple(bases)
@@ -4795,8 +4750,6 @@ class Engine:
             stopped_ev = getattr(worker, 'stopped', None)
             if stopped_ev is not None:
                 stopped_ev.set()
-        if self._baseline_worker is not None:
-            self._baseline_worker.request_stop()
         all_stopped = self.invalidate_cold_prefetch(deadline)
         mark_closing = getattr(self.accounts, 'mark_closing', None)
         if isinstance(self.accounts, Accounts):
@@ -4821,13 +4774,6 @@ class Engine:
                 stopped_ok = self._close_untimed(worker, worker.close, deadline)
             if stopped_ok is False:
                 all_stopped = False
-        if self._baseline_worker is not None:
-            self._baseline_drain.deadline = deadline
-            try:
-                remaining = max(0., deadline - time.monotonic())
-                all_stopped = self._baseline_worker.close(timeout=remaining) and all_stopped
-            finally:
-                self._baseline_drain.deadline = 0.
         ws_peer_lock = getattr(self, '_ws_peer_prefetch_lock', None)
         ws_peer_futures = ()
         if ws_peer_lock is not None:
