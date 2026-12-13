@@ -5226,6 +5226,11 @@ class Engine:
         manual_open_policy._funding(pair['funding'], now, self._funding_ttl)
         for order in orders:
             self.limits.recheck_open_ttl(order['cid'], now)
+        pause, stop = self._current_pause_epoch()
+        if (self._last_stop_mtime_ns is not None
+                or pause != pair['manual_guard']['pause_epoch']
+                or stop != pair['manual_guard']['stop_epoch']):
+            raise ValueError('opening_paused')
         return pricing
 
     def _manual_transition(self, row, state, error=None, result=None):
@@ -5472,6 +5477,8 @@ class Engine:
                 return 'VERIFYING', result
             observed = dec(snapshot['positions'].get(key, 0))*mult[n]
             if waiting and observed:
+                if now >= float(pair.get('maker_position_deadline') or 0):
+                    return 'ATTENTION', result
                 return 'VERIFYING', result
             if observed > net[n]:
                 return 'ATTENTION', result

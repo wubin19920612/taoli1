@@ -563,3 +563,52 @@ def test_dedicated_snapshot_pending_and_inactive_fast_path(env):
     x.e.run_manual_open()
     assert len(x.v.sent) == 2 and verify(x)['state'] == 'OPENED'
     assert not x.s.cached_meta('manual_open_active')
+
+
+def test_stop_created_after_guard_blocks_final_release(env):
+    x = env
+    accept(x)
+    release = x.e.executor.check_release
+    errors = []
+
+    def inject(orders):
+        guard = x.e._manual_guard
+        reviews = 0
+
+        def touch_stop_after_guard(pair, *args):
+            nonlocal reviews
+            result = guard(pair, *args)
+            reviews += 1
+            if reviews == 2:
+                x.e.stop_file.write_text('stop', encoding='utf-8')
+            return result
+
+        x.e._manual_guard = touch_stop_after_guard
+        try:
+            return release(orders)
+        except ValueError as exc:
+            errors.append(str(exc))
+            raise
+
+    x.e.executor.check_release = inject
+    x.e.run_manual_open()
+    assert errors == ['opening_paused']
+    assert not x.v.sent and not x.s.get_open_slot()
+
+
+def test_closed_wait_deadline_escalates_to_attention(env):
+    x = env
+    accept(x)
+    x.v.amounts = ['0.4', '0']
+    pair = x.e.run_manual_open()
+    assert pair['state'] == 'CLOSED'
+    key = x.e.position_key(pair, 0)
+    x.s.pair(dict(pair, maker_position_wait=True, maker_position_deadline=x.clock[0] + 3,
+                  maker_observed_remaining=['0.4', '0']))
+    x.v.positions[key] = '0.4'
+    assert verify(x)['state'] == 'VERIFYING'
+    x.clock[0] += 5
+    x.publish()
+    x.e.reconcile_manual_open_requests()
+    assert x.row()['state'] == 'ATTENTION'
+    assert x.e.project_manual_open_status(x.s, x.row(), x.clock[0])['requires_attention'] is True
