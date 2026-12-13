@@ -100,6 +100,7 @@ export function LiveTradingDesk({
   feedback,
   onDismissFeedback,
   onRequestClose,
+  onRequestManualOpen,
   onManualRefresh,
 }: {
   summary: LiveSummary | null;
@@ -111,6 +112,7 @@ export function LiveTradingDesk({
   feedback: DeskFeedback | null;
   onDismissFeedback: () => void;
   onRequestClose: (position: LivePosition, preferDustApi: boolean) => void;
+  onRequestManualOpen?: () => void;
   onManualRefresh: () => void;
 }) {
   const closeDisabled = writesBlocked || !hasAdminSession || summary?.halted === true || summary?.mode !== "live";
@@ -123,6 +125,27 @@ export function LiveTradingDesk({
         : writesBlocked
           ? "等待最新安全快照就绪"
           : "";
+
+  // 新开禁用条件严格独立于应急平仓，绝不因暂停新开导致应急平仓失效
+  const openDisabled = writesBlocked
+    || !hasAdminSession
+    || summary?.halted === true
+    || (summary?.mode !== "live" && summary?.mode !== "shadow")
+    || summary?.opening_paused === true
+    || summary?.manual_open_enabled === false;
+  const openDisabledTip = !hasAdminSession
+    ? "管理员会话未验证"
+    : summary?.halted === true
+      ? "引擎已熔断停机"
+      : summary?.opening_paused === true
+        ? "全局开仓已暂停（STOP 生效）"
+        : summary?.manual_open_enabled === false
+          ? "服务端手动开仓总闸未开启"
+          : summary?.mode !== "live" && summary?.mode !== "shadow"
+            ? "等待执行模式就绪"
+            : writesBlocked
+              ? "等待最新安全快照就绪"
+              : "打开手动双腿开仓抽屉（实时预检 + 二次确认）";
 
   const crossAcc = summary?.accounts?.crossex ?? null;
   const bitgetAcc = summary?.accounts?.bitget ?? null;
@@ -156,9 +179,15 @@ export function LiveTradingDesk({
           )}
         </div>
         <div className="live-desk-topbar-right">
-          <Tooltip title="二期上线：双腿手动开仓（经 L3 风控评审与资金硬顶校验后开放）">
-            <button type="button" className="desk-head-btn desk-head-btn-muted" disabled>
-              手动开仓 · 二期
+          <Tooltip title={openDisabledTip}>
+            <button
+              type="button"
+              className={`desk-head-btn ${openDisabled ? "desk-head-btn-muted" : "desk-head-btn-primary"}`}
+              aria-label="打开手动开仓抽屉"
+              disabled={openDisabled || !onRequestManualOpen}
+              onClick={() => onRequestManualOpen?.()}
+            >
+              手动开仓
             </button>
           </Tooltip>
           <button
@@ -222,6 +251,11 @@ export function LiveTradingDesk({
                   <Tooltip title={badge.tip}>
                     <span className={`desk-badge ${badge.cls}`}>{badge.char}</span>
                   </Tooltip>
+                  {pos.origin === "manual" && (
+                    <Tooltip title="手动双腿开仓（屏蔽收敛与2h上限，保留全部止损/强平保护）">
+                      <span className="desk-badge desk-badge-manual">手</span>
+                    </Tooltip>
+                  )}
                   <span className="desk-row-code" title={`${pos.symbol ?? ""} (${pos.id})`}>
                     {pairCode(pos)}
                   </span>

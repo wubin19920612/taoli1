@@ -2,12 +2,16 @@ import { Alert, Button, Modal, Space, Tag, Typography } from "antd";
 import { useRef, useState } from "react";
 import { LiveAdminConflictError, writeLiveExecAdmin, type LiveSummary } from "../../api/liveExec";
 
-type Pending = { paused: boolean; mode: LiveSummary["mode"] };
+type Pending = { scope: "global" | "auto"; paused: boolean; mode: LiveSummary["mode"] };
 type Notice = { type: "success" | "warning"; message: string };
 
 function openingPaused(data: LiveSummary | null): boolean | null {
   const value = data?.opening_paused === undefined ? data?.stop_file : data.opening_paused;
   return typeof value === "boolean" ? value : null;
+}
+
+function autoOpeningPaused(data: LiveSummary | null): boolean | null {
+  return typeof data?.auto_opening_paused === "boolean" ? data.auto_opening_paused : null;
 }
 
 export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writesBlocked = false }: {
@@ -16,6 +20,7 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
   refreshSummary: () => Promise<LiveSummary | null>;
 }) {
   const paused = openingPaused(data);
+  const autoPaused = autoOpeningPaused(data);
   const mode = data?.mode ?? null;
   const [pending, setPending] = useState<Pending | null>(null);
   const [busy, setBusy] = useState(false);
@@ -26,7 +31,10 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
   const actionLabel = paused ? "恢复开仓" : "暂停开仓";
-  const pendingLabel = pending?.paused ? "恢复开仓" : "暂停开仓";
+  const autoActionLabel = autoPaused ? "恢复自动开仓" : "仅暂停自动开仓";
+  const pendingLabel = pending?.scope === "auto"
+    ? (pending.paused ? "恢复自动开仓" : "仅暂停自动开仓")
+    : (pending?.paused ? "恢复开仓" : "暂停开仓");
 
   const conflict = async () => {
     setPending(null); setModalError(null);
@@ -41,7 +49,8 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
       // Compare the response itself instead of the render's cached summary.
       const latest = await refreshSummary();
       if (!latest) throw new Error("无法获取最新开仓状态，请刷新后重新确认");
-      if (pending.paused !== openingPaused(latest) || pending.mode !== (latest.mode ?? null)) {
+      const latestPaused = pending.scope === "auto" ? autoOpeningPaused(latest) : openingPaused(latest);
+      if (pending.paused !== latestPaused || pending.mode !== (latest.mode ?? null)) {
         setPending(null);
         setNotice({ type: "warning", message: "状态已变化，请重新确认" });
         return;
@@ -50,8 +59,10 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
         setModalError("数据或会话状态已变化，写操作已禁用，请刷新后重新确认");
         return;
       }
-      await writeLiveExecAdmin({ resource: "opening", action: pending.paused ? "resume" : "pause",
-        expected_paused: pending.paused });
+      const action = pending.scope === "auto"
+        ? (pending.paused ? "auto-resume" : "auto-pause")
+        : (pending.paused ? "resume" : "pause");
+      await writeLiveExecAdmin({ resource: "opening", action, expected_paused: pending.paused });
       setPending(null);
       const refreshed = await refreshSummary();
       setNotice({ type: refreshed ? "success" : "warning",
@@ -74,8 +85,19 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
       </Tag>
       <Button aria-label={actionLabel} disabled={disabled || busy} loading={busy} onClick={() => {
         if (disabled || writing.current || paused === null) return;
-        setModalError(null); setNotice(null); setPending({ paused, mode });
+        setModalError(null); setNotice(null); setPending({ scope: "global", paused, mode });
       }}>{actionLabel}</Button>
+      {autoPaused !== null && (
+        <>
+          <Tag color={autoPaused ? "gold" : "cyan"}>
+            {autoPaused ? "自动策略：已暂停（手动可开）" : "自动策略：运行中"}
+          </Tag>
+          <Button aria-label={autoActionLabel} disabled={disabled || busy} loading={busy} onClick={() => {
+            if (disabled || writing.current) return;
+            setModalError(null); setNotice(null); setPending({ scope: "auto", paused: autoPaused, mode });
+          }}>{autoActionLabel}</Button>
+        </>
+      )}
       {!hasAdminSession && <Typography.Text type="secondary">管理员会话未验证，开仓操作不可用</Typography.Text>}
       {paused && mode !== "live" && mode !== "shadow" && <Typography.Text type="secondary">执行模式未知，暂不可恢复开仓</Typography.Text>}
     </Space>
@@ -87,7 +109,11 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
       cancelButtonProps={{ disabled: busy }}
       closable={!busy} maskClosable={!busy} keyboard={!busy} onOk={() => void submit()}
       onCancel={() => { if (!writing.current) { setPending(null); setModalError(null); } }}>
-      <Typography.Paragraph>{pending?.paused ? "确认恢复新开仓？" : "确认暂停新开仓？"}已有持仓继续管理和平仓。</Typography.Paragraph>
+      <Typography.Paragraph>
+        {pending?.scope === "auto"
+          ? (pending.paused ? "确认恢复自动策略开仓？" : "确认仅暂停自动策略开仓？暂停期间手动开仓仍可使用，已有持仓继续管理和平仓。")
+          : `${pending?.paused ? "确认恢复新开仓？" : "确认全局暂停新开仓（自动与手动开仓均停止）？"}已有持仓继续管理和平仓。`}
+      </Typography.Paragraph>
       {pending?.paused && pending.mode === "live" && <Alert type="warning" showIcon message="恢复后程序会用真实资金自动开仓" />}
       {modalError && <Alert type="error" showIcon message={modalError} />}
     </Modal>

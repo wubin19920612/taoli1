@@ -1,7 +1,7 @@
 import { Alert, Button, Card, Col, Descriptions, Empty, Row, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LiveOpeningSkipReason, LivePeriod, LivePosition, LiveSummary, LiveTrade } from "../api/liveExec";
+import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LiveOpeningSkipReason, LivePeriod, LivePosition, LiveSummary, LiveTrade, ManualOpenStatusResponse } from "../api/liveExec";
 import { isPageHidden } from "../utils/pageVisibility";
 import { ProfitHistogram } from "./liveExec/ProfitHistogram";
 import { useLiveExec } from "./liveExec/useLiveExec";
@@ -13,6 +13,7 @@ import { LiveExternalLiabilities } from "./liveExec/LiveExternalLiabilities";
 import { LiveProgramRisk } from "./liveExec/LiveProgramRisk";
 import { LiveTradingDesk, type DeskFeedback } from "./liveExec/LiveTradingDesk";
 import { LiveManualCloseModal, type ManualCloseTarget } from "./liveExec/LiveManualCloseModal";
+import { LiveManualOpenDrawer } from "./liveExec/LiveManualOpenDrawer";
 import { PollingStatus, oldestHealth } from "./liveExec/PollingStatus";
 import type { PollingHealth } from "./liveExec/usePollingHealth";
 import "./liveExec/liveExec.css";
@@ -184,12 +185,30 @@ export function LiveExecPage() {
   const allWritesBlocked = writesBlocked || management.writesBlocked;
   const [now, setNow] = useState(Date.now);
   const [closeTarget, setCloseTarget] = useState<ManualCloseTarget | null>(null);
+  const [manualOpenVisible, setManualOpenVisible] = useState(false);
   const [deskFeedback, setDeskFeedback] = useState<DeskFeedback | null>(null);
   const followUpTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const remote = management.data["remote-positions"];
   const external = remotePositionView(remote, management.data["external-positions"], now);
   const closeDisabled = allWritesBlocked || !management.hasAdminSession || summary?.halted === true || summary?.mode !== "live";
+  const openDisabled = allWritesBlocked
+    || !management.hasAdminSession
+    || summary?.halted === true
+    || (summary?.mode !== "live" && summary?.mode !== "shadow")
+    || summary?.opening_paused === true
+    || summary?.manual_open_enabled === false;
+  const openDisabledReason = !management.hasAdminSession
+    ? "管理员会话未验证，无法发起手动开仓"
+    : summary?.halted === true
+      ? "实盘引擎已熔断停机"
+      : summary?.opening_paused === true
+        ? "全局开仓已暂停（STOP 生效），请先恢复或改用仅暂停自动策略"
+        : summary?.manual_open_enabled === false
+          ? "服务端手动开仓总闸未开启"
+          : allWritesBlocked
+            ? "等待最新安全快照就绪"
+            : "等待执行模式就绪";
   useEffect(() => {
     mountedRef.current = true;
     const timer = window.setInterval(() => { if (!isPageHidden()) setNow(Date.now()); }, 1000);
@@ -236,8 +255,42 @@ export function LiveExecPage() {
       }
     }, 2500);
   }, [refreshPositions, management.refresh]);
+  const handleManualOpenTerminal = useCallback((st: ManualOpenStatusResponse) => {
+    if (!mountedRef.current) return;
+    if (st.state === "OPENED") {
+      setDeskFeedback({
+        type: "success",
+        message: `手动双腿开仓已入账${st.pair_id ? `（${st.pair_id.slice(0, 8)}）` : ""}，正在刷新最新持仓`,
+      });
+    } else if (st.state === "RECOVERED_FLAT" || st.requires_attention) {
+      setDeskFeedback({
+        type: "warning",
+        message: st.requires_attention
+          ? `手动开仓进入人工关注状态（${st.client_request_id.slice(0, 8)}），请核对持仓与远端仓位`
+          : `手动开仓单腿已自动减仓归零（${st.client_request_id.slice(0, 8)}），已刷新持仓`,
+      });
+    }
+    void refreshPositions();
+    void management.refresh(true);
+    if (followUpTimerRef.current !== null) window.clearTimeout(followUpTimerRef.current);
+    followUpTimerRef.current = window.setTimeout(() => {
+      followUpTimerRef.current = null;
+      if (mountedRef.current && !isPageHidden()) {
+        void refreshPositions();
+        void management.refresh(false, ["external-positions", "remote-positions", "external-liabilities"]);
+      }
+    }, 2500);
+  }, [refreshPositions, management.refresh]);
   const positionColumns: ColumnsType<LivePosition> = [
-    { title: "币种", dataIndex: "symbol", render: (value: string | null) => value ?? "—" },
+    {
+      title: "币种", dataIndex: "symbol",
+      render: (value: string | null, row) => (
+        <Space size={4}>
+          <span>{value ?? "—"}</span>
+          {row.origin === "manual" && <Tag color="purple">手动</Tag>}
+        </Space>
+      ),
+    },
     { width: 440, title: "两腿（交易所 / 通道 / 方向 / 数量 / 开仓价 / 标记价）", key: "legs", render: (_, row) => row.legs?.map((leg, index) => <div key={index}>{leg.exchange ?? "—"} / {leg.route ?? "—"} / {side(leg.side)} / {price(leg.qty)} / {price(leg.entry_price)} / {price(leg.mark_price)}</div>) ?? "—" },
     { title: "开仓 / 当前价差（bp）", key: "spread", render: (_, row) => `${number(row.entry_spread_bps)} / ${number(row.current_spread_bps)}` },
     { title: "开仓基准（bp）", dataIndex: "baseline_bps", render: (v: number | null | undefined) => number(v) },
@@ -294,7 +347,17 @@ export function LiveExecPage() {
       feedback={deskFeedback}
       onDismissFeedback={() => setDeskFeedback(null)}
       onRequestClose={handleRequestClose}
+      onRequestManualOpen={() => { setDeskFeedback(null); setManualOpenVisible(true); }}
       onManualRefresh={handleManualRefresh}
+    />
+    <LiveManualOpenDrawer
+      open={manualOpenVisible}
+      disabled={openDisabled}
+      disabledReason={openDisabledReason}
+      summary={summary}
+      positions={positions}
+      onClose={() => setManualOpenVisible(false)}
+      onTerminalRefresh={handleManualOpenTerminal}
     />
     <LiveManualCloseModal
       target={closeTarget}
