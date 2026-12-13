@@ -7,9 +7,12 @@ import dayjs from "dayjs";
 import "dayjs/locale/zh-cn";
 
 import { AppShell } from "./components/AppShell";
+import { PageErrorBoundary } from "./components/PageErrorBoundary";
+import { installVitePreloadErrorRecovery } from "./utils/chunkRecovery";
 import "./styles.css";
 
 dayjs.locale("zh-cn");
+installVitePreloadErrorRecovery();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
@@ -25,7 +28,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         }
       }}
     >
-      <AuthGate><AppShell /></AuthGate>
+      <PageErrorBoundary scope="root">
+        <AuthGate><AppShell /></AuthGate>
+      </PageErrorBoundary>
     </ConfigProvider>
   </React.StrictMode>
 );

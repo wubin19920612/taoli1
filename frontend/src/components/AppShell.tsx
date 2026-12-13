@@ -34,6 +34,7 @@ import {
 } from "react";
 
 import { FloatingWatchPanel } from "./FloatingWatchPanel";
+import { PageErrorBoundary } from "./PageErrorBoundary";
 import { getFeatures, getFloatingWatchSettings } from "../api/client";
 import type { OptionalFeature } from "../api/types";
 import {
@@ -594,19 +595,21 @@ export function AppShell() {
             </Space>
           </Layout.Header>
           <Layout.Content className="app-content">
-            <Suspense
-              fallback={
-                <div className="page-loading">
-                  <Spin />
-                </div>
-              }
-            >
-              {pageFeature && !featuresLoaded ? (
-                <div className="page-loading"><Spin /></div>
-              ) : pageDisabled ? (
-                <Typography.Text>该功能已停用</Typography.Text>
-              ) : <CurrentPage />}
-            </Suspense>
+            <PageErrorBoundary scope="page" resetKey={page}>
+              <Suspense
+                fallback={
+                  <div className="page-loading">
+                    <Spin />
+                  </div>
+                }
+              >
+                {pageFeature && !featuresLoaded ? (
+                  <div className="page-loading"><Spin /></div>
+                ) : pageDisabled ? (
+                  <Typography.Text>该功能已停用</Typography.Text>
+                ) : <CurrentPage />}
+              </Suspense>
+            </PageErrorBoundary>
           </Layout.Content>
         </Layout>
         <Modal
