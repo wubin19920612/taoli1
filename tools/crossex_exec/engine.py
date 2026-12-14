@@ -1178,6 +1178,56 @@ class Engine:
     def _ws_legs(self, instruments):
         return [i for i in instruments if i.market.key in self.ws_markets]
 
+    def _hedge_key(self, pair):
+        reservation = pair.get('maker_reservation')
+        if not isinstance(reservation, dict):
+            return None
+        h_leg = reservation.get('hedge_leg')
+        insts_raw = pair.get('instruments') or ()
+        if type(h_leg) is int and 0 <= h_leg < len(insts_raw):
+            try:
+                return Instrument.load(insts_raw[h_leg]).market.key
+            except Exception:
+                return None
+        return None
+
+    def _leg_route(self, pair, inst) -> str:
+        """订单级逐腿数据源谓词（'ws' | 'rest'）。
+        - 已绑定 ws_epochs 或 hedge_ws_epoch 的腿始终为 'ws'；
+        - 携带 pair['leg_routes'] 的 Wave 7 订单严格按冻结路由判定，不随全局 ws_markets 翻转；
+        - 存量无 leg_routes 订单逐字节保持原全局语义（phase3_mode >= 2 and key in ws_markets）。
+        """
+        k = inst.market.key
+        if any(e[0] == k for e in pair.get('ws_epochs', ())):
+            return 'ws'
+        if 'hedge_ws_epoch' in pair and k == self._hedge_key(pair):
+            return 'ws'
+        routes = pair.get('leg_routes')
+        if isinstance(routes, dict):
+            return 'ws' if routes.get(k) == 'ws' else 'rest'
+        return 'ws' if (self.phase3_mode >= 2 and k in getattr(self, 'ws_markets', {})) else 'rest'
+
+    def _leg_ws_subscribed(self, pair, inst) -> bool:
+        """判断 WS 路由腿当前是否在 WsBooks 中处于有效订阅（含 Wave 7 隐藏租约）。"""
+        k = inst.market.key
+        if k in getattr(self, 'ws_markets', {}):
+            return True
+        routes = pair.get('leg_routes')
+        if isinstance(routes, dict) and routes.get(k) == 'ws' and self.ws_books is not None:
+            has_lease = getattr(self.ws_books, 'has_active_lease', None)
+            if has_lease is not None:
+                return bool(has_lease(k, generation=pair.get('lease_generation')))
+        return False
+
+    def _ws_legs_for(self, pair, instruments):
+        """返回该订单实际走 WS 且当前已订阅的腿列表（存量无 leg_routes 订单等价 _ws_legs）。"""
+        if not isinstance(pair.get('leg_routes'), dict):
+            return self._ws_legs(instruments)
+        return [
+            i for i in instruments
+            if self._leg_route(pair, i) == 'ws' and self._leg_ws_subscribed(pair, i)
+        ]
+
     def ws_covered(self, instruments):
         if (self.ws_books is None or len(instruments) != 2
                 or not all(self.ws_markets.get(i.market.key) == i for i in instruments)):
@@ -1209,13 +1259,19 @@ class Engine:
         if not self._runtime_current():
             raise AdmissionError('open_gate_changed')
         epochs = pair.get('ws_epochs')
-        legs = self._ws_legs(instruments)
+        legs = self._ws_legs_for(pair, instruments)
         if hedge_leg is not None:
             legs = [i for i in legs if i == instruments[hedge_leg]]
         hedge_epoch = pair.get('hedge_ws_epoch')
         if hedge_epoch is not None and pair.get('hedge_ws_session') != self.ws_session:
             raise AdmissionError('book_epoch')
-        if hedge_epoch is None and epochs is None and not (self.phase3_mode >= 2 and legs):
+        has_frozen = isinstance(pair.get('leg_routes'), dict)
+        ws_routed_here = (
+            self._leg_route(pair, instruments[hedge_leg]) == 'ws'
+            if hedge_leg is not None
+            else any(self._leg_route(pair, i) == 'ws' for i in instruments)
+        )
+        if hedge_epoch is None and epochs is None and not (self.phase3_mode >= 2 and (legs or (has_frozen and ws_routed_here))):
             if token_validator is not None:
                 raise AdmissionError('book_epoch')
             return None, None
@@ -1230,6 +1286,7 @@ class Engine:
                 has_bound_ws = (
                     hedge_epoch is not None
                     or (epochs is not None and any(e[0] == leg_key_chk for e in epochs))
+                    or (has_frozen and ws_routed_here)
                     or token_validator is not None
                 )
                 if has_bound_ws:
@@ -1242,6 +1299,8 @@ class Engine:
                                else ([tuple(hedge_epoch)] if hedge_epoch is not None else None))
             fresh, token = self._ws_snapshot(legs, limits, expected_epochs or None)
         else:
+            if has_frozen and ws_routed_here and not legs:
+                raise AdmissionError('book_epoch')
             fresh, token = self._ws_snapshot(legs, limits, epochs)
         if hedge_epoch is not None and tuple(hedge_epoch) not in token.epochs:
             raise AdmissionError('book_epoch')
@@ -1355,14 +1414,14 @@ class Engine:
             else:
                 self.check_volumes(instruments,config['values'])
         venues=tuple(i.market.exchange for i in instruments)
-        hot_pair = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs(instruments)))
+        hot_pair = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs_for(pair, instruments)))
         for attempt in range(BOOK_RETRIES+1):
             try:
                 check_open_excluded_exchanges(instruments)
                 state = self._require_pair_baseline(pair['base'], instruments,
                                                     persist_unchanged=not (hot_pair or pair.get('nonblocking_shadow')))
                 limits.flat(state)
-                if self.phase3_mode >= 2 and not self._ws_legs(instruments):
+                if self.phase3_mode >= 2 and not self._ws_legs_for(pair, instruments):
                     pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
                 self._ws_pair_books(pair, instruments, limits,
                                     allow_favorable=(pair.get('optw3_funding_grant') is not None))
@@ -1434,7 +1493,7 @@ class Engine:
                 return
             except AdmissionError as error:
                 if (not pair.get('nonblocking_shadow') and 'ws_epochs' not in pair
-                        and not (self.phase3_mode >= 2 and self._ws_legs(instruments))
+                        and not (self.phase3_mode >= 2 and self._ws_legs_for(pair, instruments))
                         and error.reason in ('book_skew','book_stale') and attempt<BOOK_RETRIES):
                     options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
                     pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
@@ -1460,7 +1519,7 @@ class Engine:
                 check_open_excluded_exchanges(instruments)
                 config = pair.get('config_at_open')
                 limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
-                hot = 'ws_epochs' in pair or self.phase3_mode >= 2 and self._ws_legs(instruments)
+                hot = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs_for(pair, instruments)))
                 available = None if hot else self.check_send_size(pair, ordered, instruments, stage='release')
                 if not self.can_open(ignore_cids={i['cid'] for i in intents}):
                     raise ValueError('open_gate_changed')
@@ -9662,12 +9721,7 @@ class Engine:
             if h_leg is not None and 0 <= h_leg < len(insts_raw):
                 h_inst = Instrument.load(insts_raw[h_leg])
                 h_key = h_inst.market.key
-                pair_epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
-                is_ws_bound = bool(
-                    h_key in pair_epochs
-                    or 'hedge_ws_epoch' in pair
-                    or (self.phase3_mode >= 2 and h_key in getattr(self, 'ws_markets', {}))
-                )
+                is_ws_bound = bool(self._leg_route(pair, h_inst) == 'ws')
                 if is_ws_bound and self.ws_books is not None:
                     expected = self._expected_hedge_epoch(pair, h_key)
                     snap_fn = getattr(self.ws_books, 'hedge_revision_snapshot', None)
@@ -9698,15 +9752,8 @@ class Engine:
             return False, None
         wm = pair.get('hedge_retry_watermark')
         wm_dict = wm if isinstance(wm, dict) else None
-        key = hedge_inst.market.key
-        epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
         has_wm_ws = bool(wm_dict and (wm_dict.get('ws_bound') is True or wm_dict.get('epoch') is not None))
-        is_ws_hedge = (
-            key in epochs
-            or 'hedge_ws_epoch' in pair
-            or (self.phase3_mode >= 2 and key in getattr(self, 'ws_markets', {}))
-            or has_wm_ws
-        )
+        is_ws_hedge = (self._leg_route(pair, hedge_inst) == 'ws') or has_wm_ws
         if not is_ws_hedge:
             return False, None
         return True, wm_dict
@@ -10135,7 +10182,9 @@ class Engine:
         if causal_retry:
             if pair.get('maker_phase') != 'HEDGE_PENDING' or int(pair.get('hedge_attempts') or 0) < 1:
                 return False, None, 'mode_off'
-            if self.phase3_mode < 2 or hedge_inst.market.key not in getattr(self, 'ws_markets', {}):
+            if (self.phase3_mode < 2
+                    or self._leg_route(pair, hedge_inst) != 'ws'
+                    or not self._leg_ws_subscribed(pair, hedge_inst)):
                 return False, None, 'book_epoch'
         elif _safe_stale_prefetch_mode() != 'live':
             return False, None, 'mode_off'
@@ -10184,7 +10233,9 @@ class Engine:
                 pair, hedge_inst, book, wm, req_start_mono=meta.get('req_start_mono'))
             if not ok_causal:
                 return False, None, 'book_stale'
-        if self.phase3_mode < 2 or hedge_inst.market.key not in getattr(self, 'ws_markets', {}):
+        if (self.phase3_mode < 2
+                or self._leg_route(pair, hedge_inst) != 'ws'
+                or not self._leg_ws_subscribed(pair, hedge_inst)):
             return False, None, 'provenance_mismatch'
         ok_ws, cur_epoch, ws_reason = self._check_live_hedge_ws_integrity(
             pair, hedge_inst, now, max_age, allow_ws_fresh=allow_ws_fresh, causal_retry=causal_retry)
@@ -10274,8 +10325,9 @@ class Engine:
     def _register_resting(self, pair, *, initial=True):
         if self.ws_books is not None and self.phase3_mode >= 2:
             leg = pair['maker_reservation']['hedge_leg']
-            key = Instrument.load(pair['instruments'][leg]).market.key
-            if key in self.ws_markets:
+            hedge_inst = Instrument.load(pair['instruments'][leg])
+            key = hedge_inst.market.key
+            if self._leg_route(pair, hedge_inst) == 'ws' and self._leg_ws_subscribed(pair, hedge_inst):
                 limits = self.opening_limits.restricted(pair['config_at_open']['values'])
                 if limits.book_age_seconds > 0:
                     reservation = pair['maker_reservation']
@@ -10852,8 +10904,7 @@ class Engine:
             fetch_bridge_tag = None
             key = instruments[hedge_leg].market.key
             epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
-            if (key in epochs or 'hedge_ws_epoch' in pair or
-                    self.phase3_mode >= 2 and key in self.ws_markets):
+            if self._leg_route(pair, instruments[hedge_leg]) == 'ws':
                 try:
                     if 'hedge_ws_epoch' in pair and self.ws_session != pair.get('hedge_ws_session'):
                         fetch_stale_hint = 'ws_session_or_phase3_mismatch'
@@ -11045,9 +11096,7 @@ class Engine:
                 mode = _safe_stale_prefetch_mode()
                 hedge_inst = instruments[hedge_leg]
                 hedge_key = hedge_inst.market.key
-                pair_epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
-                is_ws_hedge = (hedge_key in pair_epochs or 'hedge_ws_epoch' in pair
-                               or (self.phase3_mode >= 2 and hedge_key in self.ws_markets))
+                is_ws_hedge = self._leg_route(pair, hedge_inst) == 'ws'
                 eff_max_age = self._effective_book_age_seconds(pair)
                 check_now = self.clock()
                 live_ws_status = None
@@ -11196,13 +11245,18 @@ class Engine:
                 def _load_release_books():
                     live_rest_meta_box[0] = None
                     loaded = [None, None]
-                    ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 else []
+                    ws_legs = self._ws_legs_for(pair, instruments) if self.phase3_mode >= 2 else []
                     if self.phase3_mode >= 2:
                         # 已绑定 WS 因果水位的对冲腿退订 ws_markets 后绝不可降级走普通 other REST 绕过校验。
                         if causal_retry_active and instruments[hedge_leg] not in ws_legs:
                             self._inc_causal_retry_diag('causal_retry_ws_unsubscribed')
                             return loaded
-                        other = [n for n, i in enumerate(instruments) if i not in ws_legs]
+                        other = [
+                            n for n, i in enumerate(instruments)
+                            if i not in ws_legs and not (
+                                isinstance(pair.get('leg_routes'), dict) and self._leg_route(pair, i) == 'ws'
+                            )
+                        ]
                         if other:
                             if causal_retry_active:
                                 max_age_o = float(self._effective_book_age_seconds(pair))
@@ -12052,18 +12106,27 @@ class Engine:
             config = pair.get('config_at_open')
             limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
             now = self.clock()
-            if len(instruments) > 1:
-                fresh, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
-                                                    max_skew_ms=float(limits.book_skew_ms))
+            has_frozen = isinstance(pair.get('leg_routes'), dict)
+            ws_indices = [
+                n for n, inst in enumerate(instruments)
+                if (not has_frozen) or self._leg_route(pair, inst) == 'ws'
+            ]
+            if len(ws_indices) > 1:
+                fresh, _ = self.ws_books.read_books(
+                    [instruments[n] for n in ws_indices], now,
+                    max_age=float(limits.book_age_seconds),
+                    max_skew_ms=float(limits.book_skew_ms))
                 if fresh:
-                    books = list(fresh)
-            if any(b is None for b in books):
-                for n, inst in enumerate(instruments):
-                    if books[n] is None:
-                        fresh, _ = self.ws_books.read_books([inst], now, max_age=float(limits.book_age_seconds),
-                                                            max_skew_ms=float(limits.book_skew_ms))
-                        if fresh:
-                            books[n], = fresh
+                    for n, b in zip(ws_indices, fresh):
+                        books[n] = b
+            for n in ws_indices:
+                if books[n] is None:
+                    fresh, _ = self.ws_books.read_books(
+                        [instruments[n]], now,
+                        max_age=float(limits.book_age_seconds),
+                        max_skew_ms=float(limits.book_skew_ms))
+                    if fresh:
+                        books[n], = fresh
         missing = [n for n, book in enumerate(books) if book is None]
         if missing:
             native = self.market.books([instruments[n] for n in missing])
@@ -12699,24 +12762,45 @@ class Engine:
         instruments=[Instrument.load(i) for i in pair['instruments']]
         config = pair.get('config_at_open')
         limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
+        has_frozen = isinstance(pair.get('leg_routes'), dict)
+        ws_indices = [
+            n for n, inst in enumerate(instruments)
+            if (not has_frozen) or self._leg_route(pair, inst) == 'ws'
+        ]
         if cache_only:
-            books = None
-            if self.ws_books:
-                books, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
-                                                     max_skew_ms=float(limits.book_skew_ms))
+            books = [None] * len(instruments)
+            if self.ws_books and ws_indices:
+                fresh, _ = self.ws_books.read_books(
+                    [instruments[n] for n in ws_indices], now,
+                    max_age=float(limits.book_age_seconds),
+                    max_skew_ms=float(limits.book_skew_ms))
+                if fresh:
+                    for n, b in zip(ws_indices, fresh):
+                        books[n] = b
                 if self.ws_books.bus.maker_urgent:
                     return
-            books = books or [None] * len(instruments)
         else:
-            books = None
-            if self.ws_books:
-                books, _ = self.ws_books.read_books(instruments, now, max_age=float(limits.book_age_seconds),
-                                                     max_skew_ms=float(limits.book_skew_ms))
-            if not books or any(b is None for b in books):
+            books = [None] * len(instruments)
+            if self.ws_books and ws_indices:
+                fresh, _ = self.ws_books.read_books(
+                    [instruments[n] for n in ws_indices], now,
+                    max_age=float(limits.book_age_seconds),
+                    max_skew_ms=float(limits.book_skew_ms))
+                if fresh:
+                    for n, b in zip(ws_indices, fresh):
+                        books[n] = b
+            missing = [n for n, b in enumerate(books) if b is None]
+            if missing:
                 try:
-                    books=[i.common_book(b) if b else None for i,b in zip(instruments,self.market.books(instruments))]
+                    if not has_frozen:
+                        books = [i.common_book(b) if b else None for i, b in zip(instruments, self.market.books(instruments))]
+                    else:
+                        fetched = self.market.books([instruments[n] for n in missing])
+                        for n, b in zip(missing, fetched):
+                            books[n] = instruments[n].common_book(b) if b else None
                 except Exception:
-                    books=[None, None]
+                    if not has_frozen:
+                        books = [None, None]
         self.save_tracking_upnl(pair,books,now)
         for n,b in enumerate(books):
             if b:
