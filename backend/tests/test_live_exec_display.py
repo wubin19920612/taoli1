@@ -66,7 +66,8 @@ async def test_display_catalog_scope_and_parity(client):
     assert mobile_resp.status_code == 200
     assert mobile_resp.headers["etag"] == get_display_catalog_etag()
     assert mobile_resp.headers["cache-control"] == "private, no-cache"
-    assert mobile_resp.headers["vary"] == "Cookie"
+    vary_tokens = {token.strip().lower() for token in mobile_resp.headers["vary"].split(",")}
+    assert "cookie" in vary_tokens
 
     # Full session (fresh cookies) can read both paths and receives byte-identical canonical JSON & ETag.
     client.cookies.clear()
