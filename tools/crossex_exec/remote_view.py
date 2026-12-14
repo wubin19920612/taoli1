@@ -15,7 +15,22 @@ def decimal_field(value,*,positive=False):
         return None
 
 
-def remote_view(conn,budget,now):
+NON_EXCLUDED = "coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')"
+
+
+def _history(conn, budget):
+    from .api_data import check_excluded, indexed_source
+    check_excluded(conn, budget, 'orders', ('SHADOW', 'UNSENT'))
+    source = indexed_source(conn, 'orders', 'orders_non_excluded')
+    owned = set()
+    for raw, in conn.execute('SELECT value FROM '+source+' WHERE '+NON_EXCLUDED):
+        row = budget.decode(raw)
+        if row['state'] not in ('SHADOW','UNSENT'):
+            owned.add(route_symbol(row['instrument']))
+    return frozenset(owned)
+
+
+def remote_view(conn,budget,now, cache=None, history_version=None):
     from .api_data import utc, number, text_field
     meta={key:budget.decode(raw) for key,raw in conn.execute(
         "SELECT key,value FROM meta WHERE key IN ('account_snapshot','account_snapshot_error','external_contracts','program_crash_claims')")}
@@ -38,12 +53,8 @@ def remote_view(conn,budget,now):
                 for r in records.values() if r['registered']}
     # Match the registration prohibition: any exact program contract history is
     # still program-owned, including closed pairs, orphan orders and tombstones.
-    owned={tuple(k) for k in meta.get('program_crash_claims',[])}
-    for (raw,) in conn.execute('SELECT value FROM orders'):
-        budget.check()
-        row=budget.decode(raw)
-        if row['state'] not in ('SHADOW','UNSENT'):
-            owned.add(route_symbol(row['instrument']))
+    history = cache.resolve(history_version, lambda: _history(conn, budget)) if cache else _history(conn, budget)
+    owned = history.union(tuple(k) for k in meta.get('program_crash_claims', []))
     raw_positions=snapshot['raw_positions']
     normalized=remote_positions(raw_positions['crossex'],raw_positions['bitget'])
     if normalized!={k:dec(v) for k,v in snapshot['positions'].items()}:

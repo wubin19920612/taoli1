@@ -212,6 +212,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self.reply(400, {'error': 'invalid_query'})
         slot = (service.admin_write_slot if route
                 else service.manual_read_slot if manual
+                else service.history_read_slot if endpoint in ('trades', 'stats')
                 else service.catalog_read_slot if endpoint in SLOW_READS
                 else service.monitor_read_slot)
         if not slot.acquire(timeout=1.0 if manual or route else 1.8):
@@ -303,6 +304,7 @@ class APIService:
                                  if any(s in k for s in ('KEY', 'SECRET', 'PASSPHRASE', 'TOKEN'))))
         self.monitor_read_slot = threading.BoundedSemaphore(1)
         self.read_slot = self.monitor_read_slot
+        self.history_read_slot = threading.BoundedSemaphore(1)
         self.catalog_read_slot = threading.BoundedSemaphore(1)
         self.manual_read_slot = threading.BoundedSemaphore(1)
         self.admin_write_slot = threading.BoundedSemaphore(1)

@@ -1238,6 +1238,10 @@ class Store(PublicStore):
             CREATE INDEX IF NOT EXISTS orders_send_activity ON orders(coalesce(json_extract(value,'$.sent_ms'),json_extract(value,'$.sent_persisted_ms'),0));
             CREATE INDEX IF NOT EXISTS pairs_open ON pairs(id)
                 WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED');
+            CREATE INDEX IF NOT EXISTS pairs_closed_at ON pairs(json_extract(value,'$.closed_at') DESC, id DESC)
+                WHERE json_extract(value,'$.state')='CLOSED';
+            CREATE INDEX IF NOT EXISTS orders_non_excluded ON orders(cid)
+                WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT');
             CREATE INDEX IF NOT EXISTS pairs_state ON pairs(json_extract(value,'$.state'));
             CREATE INDEX IF NOT EXISTS orders_excluded_dup_state ON orders(cid)
                 WHERE json_extract(value,'$.state') IN ('SHADOW','UNSENT')
@@ -1276,6 +1280,8 @@ class Store(PublicStore):
             END;
             CREATE INDEX IF NOT EXISTS triggers_watching ON triggers(id) WHERE json_extract(value,'$.watching')=1;
             CREATE INDEX IF NOT EXISTS opening_transitions ON events(id) WHERE kind IN ('OPENING_PAUSED','OPENING_RESUMED');
+            CREATE INDEX IF NOT EXISTS events_alert_id ON events(id) WHERE kind='ALERT';
+            CREATE INDEX IF NOT EXISTS events_config_audit_id ON events(id) WHERE kind IN ('CONFIG_CHANGED','CONFIG_CONFLICT');
             CREATE INDEX IF NOT EXISTS events_reconcile_id ON events(id) WHERE kind='RECONCILE';
         ''')
         with self.lock:

@@ -7,12 +7,19 @@ import math
 from pathlib import Path
 import sqlite3
 import time
+import threading
 
 from tools.fill_sim.core import Market, dec, walk
 from ._parse import safe_json_float, strict_object
 from .limits import DEFAULT_VAR, MAX_LEG_USD, MAX_TOTAL_USD, MAX_EQUITY_DROP_USD
 from .admission import SKIP_REASONS
-from .public_store import public_read
+from .storage import (
+    _EXCLUDED_STATE_INDEXES,
+    _EXPECTED_AUX_SCHEMA_TRIGGERS,
+    _EXPECTED_ORDERS_TRIGGER_SQL,
+    _EXPECTED_PAIRS_TRIGGER_SQL,
+    _normalize_trigger_sql,
+)
 from .quote_pricing import native_cashflow_lower_usdt, require_trading_fx, trading_fx_band
 from . import settings
 from .settings import ENTRY_MODES, SCHEMA, RISK_NAMES
@@ -121,15 +128,17 @@ def readonly(path, budget=None):
     """mode=ro never creates a DB; authorizer prevents disabling query_only/ATTACH."""
     budget = budget or Budget()
     conn = sqlite3.connect(Path(path).resolve().as_uri()+'?mode=ro', uri=True,
-                           timeout=0.05, isolation_level=None)
+                           timeout=0.3, isolation_level=None)
     try:
         conn.execute('PRAGMA query_only=ON')
         conn.execute('PRAGMA trusted_schema=OFF')
-        conn.execute('PRAGMA cache_size=-512')
+        conn.execute('PRAGMA cache_size=-4096')
         conn.execute('PRAGMA temp_store=MEMORY')
         allowed = (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_TRANSACTION)
-        functions = {'json_extract', 'json_type', 'json_valid', 'coalesce', 'count', 'min', 'max', 'abs'}
+        functions = {'json_extract', 'json_type', 'json_valid', 'coalesce', 'count', 'min', 'max', 'abs', 'instr', 'substr'}
         def authorize(action, arg1, arg2, database, source):
+            if action == sqlite3.SQLITE_PRAGMA and arg2 is None and arg1 == 'schema_version':
+                return sqlite3.SQLITE_OK
             if action in allowed or (action == sqlite3.SQLITE_FUNCTION and arg2 in functions):
                 return sqlite3.SQLITE_OK
             return sqlite3.SQLITE_DENY
@@ -799,10 +808,184 @@ def statistics(rows, tiers, days):
                     one_leg_rate=sum(incidents)/len(incidents) if incidents and all(v is not None for v in incidents) else None))
 
 
+OPEN_PAIRS = "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED')"
+CLOSED_PAIRS = "json_extract(value,'$.state')='CLOSED'"
+
+
+_INDEX_EXPECTED_PREDICATES = {
+    ('pairs', 'pairs_open'): _normalize_trigger_sql("WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED')"),
+    ('pairs', 'pairs_closed_at'): _normalize_trigger_sql("WHERE json_extract(value,'$.state')='CLOSED'"),
+    ('pairs', 'pairs_state'): _normalize_trigger_sql("ON pairs(json_extract(value,'$.state'))"),
+    ('orders', 'orders_non_excluded'): _normalize_trigger_sql("WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')"),
+    ('pairs', 'pairs_excluded_dup_state'): _normalize_trigger_sql("WHERE json_extract(value,'$.state') IN ('CLOSED','SHADOW','SKIPPED')"),
+    ('orders', 'orders_excluded_dup_state'): _normalize_trigger_sql("WHERE json_extract(value,'$.state') IN ('SHADOW','UNSENT')"),
+}
+
+
+def indexed_source(conn, table, index):
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND name=?",
+                       (table, index)).fetchone()
+    if not row or not isinstance(row[0], str):
+        return table
+    expected = _INDEX_EXPECTED_PREDICATES.get((table, index))
+    if expected is not None and expected not in _normalize_trigger_sql(row[0]):
+        return table
+    return table + ' INDEXED BY ' + index
+
+
+def check_excluded(conn, budget, table, states, *, skip_closed=False):
+    # SQLite extracts the first key. Strictly decode candidates including escaped keys.
+    index, where = _EXCLUDED_STATE_INDEXES[table, states]
+    source = indexed_source(conn, table, index)
+    if skip_closed:
+        where = f"({where}) AND json_extract(value,'$.state') != 'CLOSED'"
+    for raw, in conn.execute('SELECT value FROM '+source+' WHERE '+where):
+        budget.decode_exact(raw)
+
+
+_EXPECTED_CACHE_TRIGGERS = {
+    'pairs': _EXPECTED_PAIRS_TRIGGER_SQL,
+    'orders': _EXPECTED_ORDERS_TRIGGER_SQL,
+    'meta': _EXPECTED_AUX_SCHEMA_TRIGGERS['meta'],
+}
+_ALLOWED_EXTRA_TRIGGERS = {
+    'pairs': _EXPECTED_AUX_SCHEMA_TRIGGERS.get('pairs', {}),
+    'orders': {},
+    'meta': {},
+}
+
+
+def _triggers_intact(conn, tables, *, meta=False):
+    """确认目标表对应的 revision 触发器完好，且无额外篡改触发器或版本表触发器。"""
+    rev_table = 'meta_revision' if meta else 'table_revision'
+    rows = conn.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='trigger'").fetchall()
+    watched = set(tables)
+    known_rev_tables = {'meta'} if meta else {'pairs', 'orders'}
+    found_by_table = {t: {} for t in watched}
+    for name, tbl_name, sql in rows:
+        if not isinstance(tbl_name, str) or not isinstance(sql, str):
+            return False
+        tbl_low = tbl_name.lower()
+        norm = _normalize_trigger_sql(sql)
+        if tbl_low == rev_table:
+            return False
+        if tbl_low in known_rev_tables:
+            expected = _EXPECTED_CACHE_TRIGGERS.get(tbl_low, {})
+            allowed_extra = _ALLOWED_EXTRA_TRIGGERS.get(tbl_low, {})
+            if name in expected:
+                if norm != expected[name]:
+                    return False
+                if tbl_low in found_by_table:
+                    if name in found_by_table[tbl_low]:
+                        return False
+                    found_by_table[tbl_low][name] = norm
+            elif name in allowed_extra:
+                if norm != allowed_extra[name]:
+                    return False
+            else:
+                return False
+        else:
+            # 无关表上的触发器严禁修改版本表
+            if rev_table in norm:
+                return False
+    return all(found_by_table[t] == _EXPECTED_CACHE_TRIGGERS[t] for t in watched)
+
+
+class ProjectionCache:
+    """基于打开前后双检 inode + schema_version + 目标表/键 revision 的只读缓存，不受无关高频写失效影响。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entry = None
+        self._verified_schema = None
+
+    @staticmethod
+    def stat_id(path):
+        try:
+            stat = path.stat()
+            return (stat.st_dev, stat.st_ino)
+        except OSError:
+            return None
+
+    def begin(self, conn, path, keys, *, meta=False, pre_id=None):
+        conn.execute('BEGIN')
+        post_id = self.stat_id(path)
+        if pre_id is None or post_id is None or pre_id != post_id:
+            return None
+        identity = post_id
+        schema = conn.execute('PRAGMA schema_version').fetchone()[0]
+        table, column = ('meta_revision', 'key') if meta else ('table_revision', 'name')
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            return None
+        watched_tables = ('meta',) if meta else tuple(keys)
+        schema_key = (identity, schema, watched_tables, meta)
+        with self.lock:
+            verified = self._verified_schema == schema_key
+        if not verified:
+            if not _triggers_intact(conn, watched_tables, meta=meta):
+                with self.lock:
+                    self.entry = None
+                    self._verified_schema = None
+                return None
+            with self.lock:
+                self._verified_schema = schema_key
+        revisions = []
+        for key in keys:
+            rows = conn.execute(f'SELECT rev FROM {table} WHERE {column}=? LIMIT 2', (key,)).fetchall()
+            if len(rows) > 1 or (rows and (type(rows[0][0]) is not int or rows[0][0] < 0)):
+                return None
+            revisions.append(rows[0][0] if rows else 0)
+        return (identity, schema, tuple(revisions))
+
+    def resolve(self, version, build):
+        if version is None:
+            return build()
+        with self.lock:
+            if self.entry is not None and self.entry[0] == version:
+                return self.entry[1]
+        result = build()
+        with self.lock:
+            self.entry = version, result
+        return result
+
+
+def _pair_rows(conn, budget, source, where, params=()):
+    for raw, in conn.execute('SELECT value FROM '+source+' WHERE '+where, params):
+        pair = budget.decode_exact(raw)
+        orders = [budget.decode_exact(value) for value, in conn.execute(
+            "SELECT value FROM orders WHERE json_extract(value,'$.pair_id')=? ORDER BY rowid", (pair['id'],))]
+        yield pair, orders
+
+
+def _closed_rows(conn, budget):
+    rows = []
+    for pair, orders in _pair_rows(conn, budget, indexed_source(conn, 'pairs', 'pairs_state'), CLOSED_PAIRS):
+        if not _is_unfilled_maker_cancel(pair, orders):
+            row = trade(pair, orders)
+            rows.append({k: row[k] for k in ('closed_at','net_usd','fees_usd','funding_usd')})
+    return rows
+
+
+def _baseline_counts(conn, budget, now):
+    ready = blocked = 0
+    for flag, block, latest, at in conn.execute('SELECT ready, blocked, latest_at, at FROM baseline_state'):
+        budget.check()
+        latest_num = number(latest)
+        at_num = number(at)
+        ready += (
+            bool(flag) and latest_num is not None and at_num is not None
+            and 0 <= now-latest_num <= 90 and 0 <= now-at_num <= 90
+        )
+        blocked += bool(block)
+    return ready, blocked
+
+
 class JournalView:
     def __init__(self, path, config, *, clock=time.time):
         self.path, self.clock = Path(path), clock
         self.config = config
+        self._closed = ProjectionCache()
+        self._owned = ProjectionCache()
         self.sim_path = config.get('FILL_SIM_DB')
         self.stop_file = Path(config.get('CROSSEX_STOP_FILE', DEFAULT_VAR+'/STOP'))
         self.mode = 'live' if config.get('CROSSEX_LIVE_ENABLED', '0') == '1' else 'shadow'
@@ -818,12 +1001,10 @@ class JournalView:
     def get(self, endpoint, query):
         options, now, budget = query_options(endpoint, query), self.clock(), Budget()
         where, params, suffix = '1', [], ''
-        if endpoint == 'summary':
-            where = "coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','SKIPPED')"
-        elif endpoint == 'positions':
-            where = "json_extract(value,'$.state') NOT IN ('CLOSED','SHADOW','SKIPPED')"
+        if endpoint in ('summary', 'positions'):
+            where = OPEN_PAIRS
         elif endpoint in ('trades', 'stats'):
-            where = "json_extract(value,'$.state')='CLOSED'"
+            where = CLOSED_PAIRS
             if endpoint == 'trades':
                 if 'before' in options:
                     where += " AND json_extract(value,'$.closed_at') < ?"
@@ -834,14 +1015,20 @@ class JournalView:
                 where += " AND json_extract(value,'$.closed_at') >= ? AND json_extract(value,'$.closed_at') <= ?"
                 params.extend([now-options['days']*86400, now])
         rows, active, closed, sim_pairs = [], [], [], []
+        pre_id = ProjectionCache.stat_id(self.path) if endpoint in ('summary', 'remote-positions') else None
         with readonly(self.path, budget) as conn:
-            conn.execute('BEGIN')
+            if endpoint == 'summary':
+                version = self._closed.begin(conn, self.path, ('pairs', 'orders'), pre_id=pre_id)
+            elif endpoint == 'remote-positions':
+                version = self._owned.begin(conn, self.path, ('orders',), pre_id=pre_id)
+            else:
+                conn.execute('BEGIN')
             # Keep the exact v1 schema for pre-manual installations.
             manual_fields = any(k.startswith('CROSSEX_MANUAL_') for k in self.config) or bool(
                 conn.execute("SELECT 1 FROM meta WHERE key IN ('manual_open_mode','auto_opening_paused')").fetchone())
             if endpoint=='remote-positions':
                 from .remote_view import remote_view
-                return remote_view(conn,budget,now)
+                return remote_view(conn,budget,now, self._owned, version)
             current_fx = None
             if endpoint in ('positions', 'summary'):
                 # 仅在 SQLite 内精准投影 $.external_fx.USDC，先检查 JSON 类型避免标量字符串触发 JSONDecodeError，
@@ -862,31 +1049,23 @@ class JournalView:
                             current_fx = _CORRUPT_FX
                 except sqlite3.OperationalError:
                     current_fx = _CORRUPT_FX
-            # Stream one selected pair and its orders at a time. Keep only the
-            # public projection, never a second full historical journal in RAM.
-            for (raw,) in conn.execute('SELECT value FROM pairs WHERE '+where+suffix, params):
-                pair = budget.decode_exact(raw)
-                orders = [budget.decode_exact(value) for (value,) in conn.execute(
-                    "SELECT value FROM orders WHERE json_extract(value,'$.pair_id')=? ORDER BY rowid", (pair['id'],))]
-                if endpoint == 'summary':
-                    if pair.get('state') == 'CLOSED':
-                        if _is_unfilled_maker_cancel(pair, orders):
-                            continue
-                        row = trade(pair, orders)
-                        closed.append({k: row[k] for k in ('closed_at','net_usd','fees_usd','funding_usd')})
-                    else:
-                        active.append(position(pair, orders, now, current_fx=current_fx))
-                elif endpoint == 'positions':
-                    rows.append(position(pair, orders, now, current_fx=current_fx))
-                elif endpoint == 'stats':
-                    if _is_unfilled_maker_cancel(pair, orders):
+            if endpoint in ('summary', 'positions'):
+                # summary 的 CLOSED 行由 _closed_rows 严格解码一次，避免含嵌套 state/\u 的平仓记录双倍占用 8 MiB 预算
+                check_excluded(conn, budget, 'pairs', ('CLOSED','SHADOW','SKIPPED'), skip_closed=(endpoint == 'summary'))
+                source = indexed_source(conn, 'pairs', 'pairs_open')
+                for pair, orders in _pair_rows(conn, budget, source, where+' ORDER BY rowid'):
+                    active.append(position(pair, orders, now, current_fx=current_fx))
+                if endpoint == 'positions':
+                    rows = active
+            else:
+                source = indexed_source(conn, 'pairs', 'pairs_closed_at')
+                for pair, orders in _pair_rows(conn, budget, source, where+suffix, params):
+                    if endpoint == 'stats' and _is_unfilled_maker_cancel(pair, orders):
                         continue
                     rows.append(trade(pair, orders))
                     sim_pairs.append({k: pair.get(k) for k in ('id','trigger_id','instruments')})
-                else:
-                    rows.append(trade(pair, orders))
-                    sim_pairs.append({k: pair.get(k) for k in ('id','trigger_id','instruments')})
             if endpoint == 'summary':
+                closed = self._closed.resolve(version, lambda: _closed_rows(conn, budget))
                 meta = {
                     key: (budget.decode_exact(raw) if key == 'actual_fees' else budget.decode(raw))
                     for key, raw in conn.execute(
@@ -899,7 +1078,7 @@ class JournalView:
                 from .management import ReadStore
                 meta['manual_open_mode'] = settings.manual_open_mode(self.config, ReadStore(conn, budget))
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline_state'").fetchone():
-                    meta['baseline_status']=public_read(conn,'baseline_status',budget=budget)
+                    meta['baseline_counts'] = _baseline_counts(conn, budget, now)
                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='triggers_watching'").fetchone():
                     meta['watch_active_count'] = conn.execute(
                         "SELECT count(*) FROM triggers WHERE json_extract(value,'$.watching')=1").fetchone()[0]
@@ -935,7 +1114,8 @@ class JournalView:
         raise ValueError('unknown_endpoint')
 
     def summary(self, active, closed, meta, events, now):
-        today = [r for r in closed if r['closed_at'] and r['closed_at'][:10] == utc(now)[:10]]
+        day = utc(now)[:10]
+        today = [r for r in closed if r['closed_at'] and r['closed_at'][:10] == day]
         at, reconcile = events['RECONCILE']
         fresh = at is not None and 0 <= now-at < 60
         stopped = reason(meta.get('stop_reason'))
@@ -966,10 +1146,13 @@ class JournalView:
         paused = halt_reason or ('STOP' if stop else stopped)
         if not paused and (not fresh or reconcile.get('risk') != 'RUN' or meta.get('flatten_requested')):
             paused = 'account_snapshot_stale' if not fresh else 'risk_stopped'
-        baselines = list((meta.get('baseline_status') or {}).values())
-        ready = sum(s.get('ready') is True and number(s.get('latest_at')) is not None
-                    and 0 <= now-number(s['latest_at']) <= 90 and 0 <= now-s['at'] <= 90 for s in baselines)
-        blacklisted = sum(s.get('blocked') is True for s in baselines)
+        if 'baseline_counts' in meta:
+            ready, blacklisted = meta['baseline_counts']
+        else:
+            baselines = list((meta.get('baseline_status') or {}).values())
+            ready = sum(s.get('ready') is True and number(s.get('latest_at')) is not None
+                        and 0 <= now-number(s['latest_at']) <= 90 and 0 <= now-s['at'] <= 90 for s in baselines)
+            blacklisted = sum(s.get('blocked') is True for s in baselines)
         cooling = sum(number(until) is not None and number(until) > now
                       for until in (meta.get('pair_cooldowns') or {}).values())
         current={k:r['default'] for k,r in SCHEMA.items()} | (meta.get('runtime_config') or {}).get('values',{})

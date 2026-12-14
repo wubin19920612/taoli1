@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from tools.fill_sim.core import dec
-from .api_data import readonly, Budget, number, utc
+from .api_data import readonly, ProjectionCache, Budget, number, utc
 from .settings import Settings, validate
 from .storage import Store
 from .universe import Universe
@@ -148,11 +148,16 @@ class Management:
         self.equity_admin=equity_admin
         self.external_admin=external_admin
         self.close_admin=close_admin
+        self._catalog = ProjectionCache()
 
     def get(self, endpoint):
         budget = Budget()
+        pre_id = ProjectionCache.stat_id(self.path) if endpoint == 'universe' else None
         with readonly(self.path, budget) as conn:
-            conn.execute('BEGIN')
+            if endpoint == 'universe':
+                version = self._catalog.begin(conn, self.path, ('mapping', 'universe_decisions'), meta=True, pre_id=pre_id)
+            else:
+                conn.execute('BEGIN')
             store = ReadStore(conn, budget)
             if endpoint == 'phase3-runtime':
                 return phase3_runtime(store, self.env_mode)
@@ -171,7 +176,9 @@ class Management:
             if endpoint == 'config/audit':
                 return [dict(row,at=utc(row['at'])) for row in Settings(store).audit()]
             if endpoint == 'universe':
-                rows=Universe(store).describe()
+                universe = Universe(store)
+                snapshot = self._catalog.resolve(version, universe.description_catalog)
+                rows = universe.describe(snapshot=snapshot)
                 for row in rows:
                     row['markets']=[dict(m,at=utc(m['at']),volume_usd=number(m['volume_usd'])) for m in row['markets']]
                 return rows

@@ -436,10 +436,17 @@ class Universe:
                 continue
         return result
 
-    def describe(self):
-        quotes, decisions = self.store.meta('market_tickers', {}), self._decisions_ro()
+    def description_catalog(self):
+        decisions = self._decisions_ro()
         catalog = self.catalog()
-        statuses = self.administrative_statuses(catalog, decisions)
+        by_base = {}
+        for instrument in catalog.values():
+            by_base.setdefault(instrument.spec.base, []).append(instrument)
+        return catalog, decisions, by_base, self.administrative_statuses(catalog, decisions)
+
+    def describe(self, *, snapshot=None):
+        quotes = self.store.meta('market_tickers', {})
+        catalog, decisions, by_base, statuses = snapshot or self.description_catalog()
         result = {}
         for i in catalog.values():
             if (i.category=='pre_ipo' or i.rule_type in ('pre_market','rebase_contract')
@@ -451,7 +458,7 @@ class Universe:
                 category=decision.get('category', i.category), underlying_market=decision.get('underlying_market'), markets=[]))
             quote = quotes.get(i.market.key, {})
             try:
-                details = self.eligibility_details(i, catalog=catalog, decisions=decisions)
+                details = self.eligibility_details(i, catalog=catalog, decisions=decisions, by_base=by_base)
                 effective,market = details['category'],details['underlying_market']
                 source = details['category_source']
                 eligible = True
