@@ -1,5 +1,6 @@
 """Versioned opening settings. Changes and their audit commit together."""
 import copy
+import hashlib
 import json
 import math
 import os
@@ -349,8 +350,55 @@ class Settings:
         return [json.loads(e['value']) for e in self.store.events() if e['kind'] in ('CONFIG_CHANGED', 'CONFIG_CONFLICT')]
 
 
-_W7_MODES = frozenset(('off', 'shadow', 'live'))
+_W7_KEYS = frozenset('CROSSEX_W7_' + key for key in (
+    'SENTINEL_MODE', 'ADOPT_MODE', 'EMERGENCY_SLOTS', 'CAPACITY_TOTAL',
+    'TRIGGER_RPM', 'MEM_SOFT_MB', 'MEM_HARD_MB', 'CONFIG_VERSION'))
 
+
+def read_w7_env_snapshot(env_file) -> tuple[dict[str, str], str]:
+    """Bind the allowlisted values to the exact file publication we read."""
+    def identity(st):
+        return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    try:
+        with open(env_file, 'rb') as stream:
+            stamp = identity(os.fstat(stream.fileno()))
+            path_stamp = identity(os.stat(env_file))
+            data = stream.read()
+            if (stamp != identity(os.fstat(stream.fileno())) or path_stamp != identity(os.stat(env_file))
+                    or stamp[:2] != path_stamp[:2]):
+                return {}, 'error'
+        overrides = _parse_w7_overrides(data)
+    except FileNotFoundError:
+        return {}, 'missing'
+    except (OSError, ValueError, TypeError):
+        return {}, 'error'
+    fingerprint = (hashlib.sha256(data).hexdigest(), stamp, path_stamp, overrides.get('CROSSEX_W7_CONFIG_VERSION'))
+    env_rev_token = hashlib.sha256(json.dumps(fingerprint).encode('ascii')).hexdigest()
+    return overrides, env_rev_token
+
+
+def read_w7_env_overrides(env_file) -> dict[str, str]:
+    with open(env_file, 'rb') as stream:
+        return _parse_w7_overrides(stream.read())
+
+
+def _parse_w7_overrides(data):
+    overrides = {}
+    for raw in data.splitlines():
+        line = raw.strip()
+        if not line.startswith(b'CROSSEX_W7_'):
+            continue
+        key, sep, value = line.partition(b'=')
+        key = key.strip().decode('ascii')
+        if key in _W7_KEYS:
+            if not sep or key in overrides:
+                raise ValueError('invalid_w7_settings')
+            overrides[key] = value.strip().decode('ascii')
+    return overrides
+
+
+_W7_MODES = frozenset(('off', 'shadow', 'live'))
 
 def _parse_w7_mode(env, key, errors):
     raw = env.get(key)

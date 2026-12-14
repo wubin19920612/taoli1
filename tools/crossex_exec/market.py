@@ -1466,7 +1466,7 @@ class ColdReads:
     _cached_binance_funding_info = MarketData._cached_binance_funding_info
     _cached_funding_info = MarketData._cached_funding_info
 
-    def __init__(self, market, key, fetch):
+    def __init__(self, market, key, fetch, *, force_refresh=False):
         self.market, self.key, self.fetch = market, key, fetch
         self.clock = market.clock
         self._funding_lock = threading.Lock()
@@ -1475,6 +1475,10 @@ class ColdReads:
             self.version = market._funding_versions.get(key, 0)
             self._funding_versions = {key: self.version}
             self._funding_info_cache = dict(market._funding_info_cache)
+            if force_refresh:
+                self._current_rates = {}
+                self._settlements = {}
+                return
             self._current_rates = {key: market._current_rates[key]} if key in market._current_rates else {}
             history = market._settlements.get(key)
             # The normal settlement cache may live longer than the W7 admission window.

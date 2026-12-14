@@ -67,6 +67,8 @@ class SentinelPlan:
     max_open_tick_bps: float | None
     # One-way estimates in bps. The coarse screen accounts for both sides of a round trip.
     fee_bps_by_exchange: Mapping[str, float] = field(default_factory=dict)
+    convergence_fraction: float = 0.5
+    fx_drift_buffer_bps: float = 2.5
 
     def __post_init__(self):
         for name in ('instruments_by_key', 'volumes_by_key', 'baseline_states', 'fee_bps_by_exchange'):
@@ -231,9 +233,12 @@ class _Candidate:
     side_mode: str
     buy: TickerQuote
     sell: TickerQuote
-    excess: float
     net: float
-    triggered: bool
+    target_net: float
+
+    def passes(self, plan, mult):
+        return (self.net >= plan.min_excess_bps * mult
+                and self.target_net >= plan.min_target_net_bps * mult)
 
 
 class Sentinel:
@@ -314,7 +319,7 @@ class Sentinel:
         return (not self._paused and not self._stop_event.is_set() and self._gate.allowed
                 and (self._plan is None or self._plan is plan))
 
-    def _candidates(self, plan, quotes_by_key, excess_floor, net_floor):
+    def _candidates(self, plan, quotes_by_key, factor):
         by_base = defaultdict(list)
         for key, quote in quotes_by_key.items():
             inst = plan.instruments_by_key.get(key)
@@ -334,8 +339,9 @@ class Sentinel:
                 ae, be = ai.market.exchange, bi.market.exchange
                 if ae == be or ae in excluded or be in excluded or ae not in _FIELDS or be not in _FIELDS:
                     continue
-                if a in plan.cooldown_keys or b in plan.cooldown_keys or ai.spec.quote != bi.spec.quote:
+                if a in plan.cooldown_keys or b in plan.cooldown_keys:
                     continue
+                fx_buf = 0.0 if ai.spec.quote == bi.spec.quote else plan.fx_drift_buffer_bps
                 skew_s = 0.30 if 'gate' in (ae, be) else 1.5
                 ta, tb = aq.exch_ts, bq.exch_ts
                 if not (math.isfinite(ta) and math.isfinite(tb) and min(ta, tb) > 0
@@ -357,9 +363,12 @@ class Sentinel:
                         continue
                     mode, gross = max(_gross_modes(common[buy_key], common[sell_key]), key=lambda item: item[1])
                     excess = gross - baseline_bps
-                    net = excess - round_trip_fee
-                    triggered = excess >= excess_floor and net >= net_floor
-                    if not math.isfinite(net) or (not triggered and net < net_floor * 0.50):
+                    net = excess - round_trip_fee - fx_buf
+                    target_net = excess * plan.convergence_fraction - round_trip_fee - fx_buf
+                    if not (math.isfinite(net) and math.isfinite(target_net)):
+                        continue
+                    candidate = _Candidate(buy_key, sell_key, base, mode, buy_quote, sell_quote, net, target_net)
+                    if not candidate.passes(plan, factor * 0.5):
                         continue
                     for key, inst, quote in (first, second):
                         if key not in tick_ok:
@@ -376,7 +385,7 @@ class Sentinel:
                             or abs(baseline_bps) > plan.max_baseline_bps
                             or mad is None or not 0 <= mad <= plan.max_baseline_mad_bps):
                         continue
-                    yield _Candidate(buy_key, sell_key, base, mode, buy_quote, sell_quote, excess, net, triggered)
+                    yield candidate
 
     def scan(self, plan, quotes_by_key, now_wall, now_mono) -> tuple[list[SentinelHint], list[str]]:
         """Screen and enqueue new hints. Prewarm keys are deduplicated per round."""
@@ -388,10 +397,8 @@ class Sentinel:
             if not self._can_scan(plan) or (poll_revision is not None and revision != poll_revision):
                 return [], []
             factor = _STORM_MULTIPLIER if now_mono < self._storm_until else 1.0
-        excess_floor = plan.min_excess_bps * factor
-        net_floor = plan.min_target_net_bps * factor
-        candidates = list(self._candidates(plan, quotes_by_key, excess_floor, net_floor))
-        hits = sum(c.triggered for c in candidates)
+        candidates = list(self._candidates(plan, quotes_by_key, factor))
+        hits = sum(c.passes(plan, factor) for c in candidates)
 
         with self._lock:
             if not self._can_scan(plan) or revision != self._control_revision:
@@ -402,16 +409,15 @@ class Sentinel:
                 self._storm_until = now_mono + _STORM_DURATION_S
                 self._metrics['storm_activations'] += 1
             if now_mono < self._storm_until:
-                excess_floor = plan.min_excess_bps * _STORM_MULTIPLIER
-                net_floor = plan.min_target_net_bps * _STORM_MULTIPLIER
+                factor = _STORM_MULTIPLIER
 
             best_by_base = {}
             prewarm = {}
             self._prune(now_mono)
             for c in candidates:
-                if self._prewarm_enabled and c.net >= net_floor * 0.50:
+                if self._prewarm_enabled and c.passes(plan, factor * 0.5):
                     prewarm[c.buy_key] = prewarm[c.sell_key] = None
-                if (c.excess < excess_floor or c.net < net_floor
+                if (not c.passes(plan, factor)
                         or self._cooldown_until.get((c.buy_key, c.sell_key), -math.inf) > now_mono
                         or now_mono - min(c.buy.recv_mono, c.sell.recv_mono) > _HINT_TTL_S):
                     continue

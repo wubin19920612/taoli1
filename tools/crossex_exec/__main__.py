@@ -3,8 +3,9 @@ import argparse
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from contextlib import contextmanager, nullcontext
+import hashlib
 import http.client
 import json
 import math
@@ -23,7 +24,10 @@ from .stops import StopLocks
 from .transport import Transport
 from .adapters import CrossEx, Bitget
 from .accounts import Accounts
-from .market import MarketData
+from .market import LIVE_FUNDING_TTL, MarketData
+from .emergency_lease import BOUND, PINNED, READY, WARMING, LeaseTable
+from .fast_io import FastIO
+from .sentinel import Sentinel, SentinelPlan
 from .baseline import (
     INSTRUMENT_COOLDOWN_MISSING,
     active_instrument_cooldown_keys,
@@ -45,15 +49,17 @@ from .management import phase3_runtime
 from .policy import Instrument
 from .prewarm import Prewarmer, PublicBudget
 from .quote_pricing import require_trading_fx, trading_fx_band
-from .settings import volume_floor
+from .settings import read_w7_env_snapshot, volume_floor, wave7_settings
 from .trigger_bus import CandidateBus, WakeHub
-from .ws_books import ALL_URLS, URLS, WsBooks
+from .ws_books import ALL_URLS, LEASE_EXCHANGES, URLS, WsBooks
 from . import maker
 from .admission import open_excluded_exchanges
 from .ws_residency import (
     MAX_SLOTS,
     ResidencyPlan,
     ResidencyPlanner,
+    _cooldown_active,
+    _quote_volume,
     _leg_exchange_excluded,
     _leg_passes_tick_cap,
     _leg_passes_volume,
@@ -627,8 +633,38 @@ def next_floor_refresh_delay(remaining_seconds, refresh_p99_ms=0.0, loop_p99_ms=
     return max(0.25, remaining_seconds + 0.05)
 
 
+def read_process_memory_mb():
+    used = 0
+    try:
+        used = int(Path('/sys/fs/cgroup/memory.current').read_text(encoding='ascii'))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open('/proc/self/status', encoding='ascii', errors='replace') as status:
+            for line in status:
+                if line.startswith('VmRSS:'):
+                    used = max(used, int(line.split()[1]) * 1024)
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    return max(0, used) / (1024 * 1024)
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryPlan(SentinelPlan):
+    mapping_at: float | None = None
+    mapping_rev: tuple | None = None
+
+
+def _w7_settings(config):
+    w7 = wave7_settings(config)
+    if w7['sentinel_mode'] == w7['adopt_mode'] == 'off' and not w7['emergency_slots']:
+        w7['capacity_total'] = MAX_SLOTS
+    return w7
+
+
 class Phase3Coordinator:
-    def __init__(self, engine, store, config, transports):
+    def __init__(self, engine, store, config, transports, *, mem_reader=read_process_memory_mb, env_file=None):
         self.engine, self.store, self.config = engine, store, config
         self.transports = transports
         self.hub = WakeHub()
@@ -649,7 +685,31 @@ class Phase3Coordinator:
         self.markets = {}
         self.eligible_count = 0
         self._select_cache = None
-        self.planner = ResidencyPlanner(capacity=MAX_SLOTS)
+        self._env_file = Path(env_file) if env_file is not None else None
+        self._w7, self._w7_config_sig = self._read_w7_settings()
+        self._w7_applied_sig = self._w7_config_sig
+        self._publish_w7_runtime(self._w7)
+        if hasattr(engine, 'set_w7_runtime_checker'):
+            engine.set_w7_runtime_checker(self._check_w7_runtime_live)
+        self._w7_plan_mapping_at = None
+        self._w7_maintenance_pool = None
+        self._w7_renewal = None
+        self._w7_next_renew = 0.
+        self.capacity_total = self._w7['capacity_total']
+        self.regular_cap = self.capacity_total - self._w7['emergency_slots']
+        self.planner = ResidencyPlanner(capacity=self.regular_cap)
+        self.mem_reader = mem_reader
+        self.mem_mb, self.mem_gate = 0., 'normal'
+        self.sentinel = self.fast_io = self.lease_table = None
+        self._w7_session = None
+        self._w7_pool = self._w7_plan = None
+        self._w7_plan_gen = 0
+        self._w7_pending = {}
+        self._w7_warm = deque(maxlen=1)
+        self._w7_warming = None
+        self._w7_next_warm = 0.
+        self._w7_polling = None
+        self._w7_capacity_changed = False
         self._last_plan = None
         self._pinned_overflow_alerted = False
         self._pinned_read_failed_alerted = False
@@ -694,6 +754,367 @@ class Phase3Coordinator:
                          ('pre_dispatch_ms', 'refresh_ms', 'tick_ms', 'shadow_ms', 'dispatch_burst')}
         self._slow_loops = deque(maxlen=16)
         self._last_refresh_detail = [0.0, 0.0]  # select_ms, reconcile_ms
+
+    def _w7_enabled(self):
+        return (self._w7['sentinel_mode'] != 'off' or self._w7['adopt_mode'] != 'off'
+                or self._w7['emergency_slots'] > 0)
+
+    def _release_w7_unbound(self, reason):
+        table = self.lease_table
+        if table is None:
+            return
+        table.release_unbound(reason)
+        # request(owner_pair_id=...) reserves an owner before bind(). Such
+        # reservations are excluded from Lease.unbound even while warming.
+        for lease in tuple(table._leases.values()):
+            if lease.state in (WARMING, READY):
+                table.release(lease.lease_id, reason)
+
+    def _invalidate_w7(self, *, bump=True):
+        if bump:
+            self.engine.bump_w7_generation()
+        for future in tuple(self._w7_pending):
+            if future.cancel() or future.done():
+                del self._w7_pending[future]
+        if self._w7_warming is not None:
+            self._w7_warming.cancel()
+        self._w7_warm.clear()
+        if self.fast_io is not None:
+            self.fast_io.prune_oi(valid_keys=set() if self._w7['sentinel_mode'] == 'off' else None)
+        if self.sentinel is not None:
+            self.sentinel.configure_polling(paused=True, prewarm_enabled=False)
+        self._w7_polling = None
+
+    def _read_w7_settings(self):
+        if self._env_file is None:
+            env = {k: v for k, v in self.config.items() if k.startswith('CROSSEX_W7_')}
+            digest = hashlib.sha256(json.dumps(env, sort_keys=True, default=str).encode()).hexdigest()
+        else:
+            env, digest = read_w7_env_snapshot(self._env_file)
+        read = getattr(self.store, 'meta_with_revision', None)
+        if callable(read):
+            rev, runtime = read('w7_runtime')
+            if rev is None and isinstance(self.store, Store):
+                # SQLite triggers increment even on identical writes. Transactions and hooks bypass the cache.
+                row = self.store.db.execute(
+                    "SELECT rev FROM meta_revision WHERE key='w7_runtime'").fetchone()
+                rev = (row[0] if row else 0, runtime is not None)
+        else:
+            rev = None
+            runtime = self.store.meta('w7_runtime') if hasattr(self.store, 'meta') else None
+        if rev is None:
+            rev = json.dumps(runtime, sort_keys=True, default=str)
+        if isinstance(runtime, dict):
+            for name, value in runtime.items():
+                key = name if name.startswith('CROSSEX_W7_') else 'CROSSEX_W7_' + name.upper()
+                env[key] = str(value) if type(value) is int else value
+        w7 = _w7_settings({} if digest in ('missing', 'error') else env)
+        return w7, (digest, rev, tuple(sorted(w7.items())))
+
+    def _publish_w7_runtime(self, w7):
+        if hasattr(self.engine, 'set_w7_runtime'):
+            self.engine.set_w7_runtime(sentinel_mode=w7['sentinel_mode'], adopt_mode=w7['adopt_mode'],
+                                       runtime_sig=self._w7_config_sig)
+
+    def _sample_w7_runtime(self):
+        # Called inside the store CAS too. Defer WS and queue operations to the coordinator.
+        with getattr(self.store, 'lock', nullcontext()):
+            w7, sig = self._read_w7_settings()
+            if sig != self._w7_config_sig:
+                self.engine.bump_w7_generation()
+                self._w7_config_sig = sig
+                self._publish_w7_runtime(w7)
+            return w7, sig, getattr(self.engine, '_w7_gate_gen', None)
+
+    def _check_w7_runtime_live(self):
+        w7, _, gen = self._sample_w7_runtime()
+        return w7['sentinel_mode'], w7['adopt_mode'], gen
+
+    def _sync_w7_settings(self):
+        w7, sig, _ = self._sample_w7_runtime()
+        old = self._w7
+        if sig == self._w7_applied_sig:
+            return
+        if self.lease_table is not None:
+            self.lease_table.release_unbound('w7_config_changed')
+        self._invalidate_w7(bump=False)
+        if self.sentinel is not None and old['trigger_rpm'] != w7['trigger_rpm']:
+            self.sentinel.stop(timeout=0)
+            self.sentinel = None
+        self._w7 = w7
+        self._w7_applied_sig = sig
+        self._w7_capacity_changed |= self.capacity_total != w7['capacity_total']
+        self.capacity_total = w7['capacity_total']
+        self.regular_cap = self.capacity_total - w7['emergency_slots']
+        self.planner.capacity = self.regular_cap
+        if self.lease_table is not None:
+            self.lease_table.capacity_total = self.capacity_total
+            self.lease_table.max_emergency_slots = w7['emergency_slots']
+        self._w7_plan = None
+        self.next_catalog = 0
+
+    def _apply_w7_mem_gate(self, w7):
+        self.mem_mb = self.mem_reader()
+        if self.mem_mb >= w7['mem_hard_mb']:
+            self.mem_gate = 'hard'
+        elif self.mem_mb >= w7['mem_soft_mb']:
+            self.mem_gate = 'soft'
+        elif self.mem_mb < w7['mem_soft_mb'] - 4:
+            self.mem_gate = 'normal'
+        if self.mem_gate == 'hard':
+            self._release_w7_unbound('mem_hard')
+        paused = (self.mem_gate == 'hard' or w7['sentinel_mode'] == 'off'
+                  or self.ws is None or self._last_freeze_evictions or self._inst_cooldown_degraded)
+        polling = (self.mem_gate, paused)
+        # configure_polling wakes the producer. Repeating it every beat would
+        # bypass the 1s/3s polling interval.
+        if self.sentinel is not None and polling != self._w7_polling:
+            self.sentinel.configure_polling(interval_s=3. if self.mem_gate == 'soft' else 1.,
+                                            paused=paused, prewarm_enabled=self.mem_gate == 'normal' and not paused)
+            self._w7_polling = polling
+        if self.mem_gate != 'normal':
+            self._w7_warm.clear()
+            if self._w7_warming is not None:
+                self._w7_warming.cancel()
+
+    def _ensure_w7_session(self):
+        if self.ws is None:
+            return
+        session = getattr(self.engine, 'ws_session', None)
+        if self.lease_table is None or self.lease_table.ws_books is not self.ws:
+            self.lease_table = LeaseTable(self.ws, capacity_total=self.capacity_total,
+                                          max_emergency_slots=self._w7['emergency_slots'],
+                                          clock=getattr(self.engine, 'clock', time.time))
+        if session != self._w7_session:
+            if self._w7_session is not None and self._w7_enabled():
+                self._invalidate_w7()
+            recover = getattr(self.engine, 'recover_wave7_routes_on_startup', None)
+            if callable(recover):
+                recover()
+            self._w7_session = session
+
+    def _publish_w7_plan(self):
+        if self._w7_plan is None or self._w7['sentinel_mode'] == 'off':
+            return
+        covered = frozenset(self.markets)
+        edges = frozenset((a, b) for a, b in self._last_allowed_edges if a in covered and b in covered)
+        self._w7_plan_gen += 1
+        self._w7_plan = replace(self._w7_plan, plan_gen=self._w7_plan_gen,
+                                ws_covered_keys=covered, ws_covered_edges=edges)
+        self._ensure_w7_io()
+        if self.sentinel is None:
+            self.sentinel = Sentinel(self.fast_io.tickers, trigger_rpm=self._w7['trigger_rpm'],
+                                     wall_clock=self.engine.clock, prewarm_fn=self._w7_warm.append)
+            self.sentinel.configure_polling(paused=True)
+            self._w7_polling = None
+            self.sentinel.start()
+        self.sentinel.publish_plan(self._w7_plan)
+
+    def _tick_w7_leases(self, w7):
+        table = self.lease_table
+        if table is None:
+            return
+        table.tick(self.engine.clock())
+        for lease in tuple(table._leases.values()):
+            pid = lease.owner_pair_id
+            if not pid:
+                continue
+            pair = self.store.get_pair(pid)
+            if not pair or pair.get('state') in ('CLOSED', 'SKIPPED', 'FAILED', 'SHADOW'):
+                table.release(lease.lease_id, 'pair_terminal')
+                continue
+            if (lease.state == READY and len(lease.ready_keys) == len(lease.keys)
+                    and w7['adopt_mode'] in ('shadow', 'live')):
+                res = self.engine.adopt_emergency_lease(pid, lease, mode=w7['adopt_mode'],
+                                                        w7_gen=lease.w7_gen)
+                if res['status'] == 'adopted':
+                    bound = table.bind(lease.lease_id, pid, now=self.engine.clock(), mono=time.monotonic())
+                    if not bound:
+                        self.engine.revert_emergency_lease(pid, lease, prev=res.get('prev'))
+                        table.release(lease.lease_id, 'lease_expired')
+                        continue
+                    self.engine.emergency_lease_bound(pid, lease, res['adopted'])
+                elif res.get('reason') == 'lease_expired':
+                    table.release(lease.lease_id, 'lease_expired')
+                    continue
+            if pair.get('state') == 'OPEN' and lease.state == BOUND:
+                table.pin(lease.lease_id, pid)
+
+    def _ensure_w7_io(self):
+        if self.fast_io is None:
+            self.fast_io = FastIO(self.engine.market)
+        if self._w7_pool is None:
+            # Keep waits separate from FastIO's workers.
+            self._w7_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='exec-prepare')
+
+    def _w7_needs_cold(self, inst, *, ttl=LIVE_FUNDING_TTL):
+        try:
+            now = self.engine.clock()
+            if self.fast_io.fee_missing(inst, self.engine.accounts, now) or self.fast_io.cached_oi(inst) is None:
+                return True
+            row, = self.engine._w7_funding([inst], now)
+            return not self.engine._w7_funding_fresh(row, now, ttl)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return True
+
+    def _prepare_w7(self, hint, gen, *, reprepare=None):
+        plan = self._w7_plan
+        if plan is None or hint.plan_gen != plan.plan_gen:
+            return
+        mapping = plan.instruments_by_key
+        legs = (mapping[hint.buy_key], mapping[hint.sell_key])
+        if reprepare is not None and legs != tuple(reprepare['instruments']):
+            return
+        venues = {i.market.exchange for i in legs}
+        peers, ws_books = [], {}
+        now = self.engine.clock()
+        for key, inst in mapping.items():
+            ex = inst.market.exchange
+            if (inst.base != hint.base or ex in venues or inst.spec.quote != legs[0].spec.quote
+                    or inst.mapping_id != legs[0].mapping_id):
+                continue
+            if self.engine.ws_markets.get(key) == inst:
+                books, token = self.ws.read_books(
+                    [inst], now, max_age=1., max_skew_ms=500.,
+                    **_supported_options(self.ws.read_books, require_mono=True))
+                if not books or not getattr(token, 'received_mono', None):
+                    continue
+                stamp = token.received_mono[0]
+                if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0:
+                    continue
+                ws_books[ex] = (books[0], stamp, dict(inst=inst, session=self.engine.ws_session,
+                                                     epoch=token.epochs[0], received_at=token.received_at[0],
+                                                     received_mono=stamp))
+            peers.append(inst)
+        cold = tuple(i for i in legs if self._w7_needs_cold(i))
+        future = self._w7_pool.submit(self.fast_io.prepare, legs, peers, ws_peer_books=ws_books,
+                                      need_cold_insts=cold, accounts=self.engine.accounts,
+                                      mapping_at=getattr(plan, 'mapping_at', self._w7_plan_mapping_at),
+                                      mapping_rev=getattr(plan, 'mapping_rev', None),
+                                      deadline_mono=time.monotonic() + .4)
+        options = (dict(post_leverage=True, expected_stop_epoch=reprepare['stop_epoch'])
+                   if reprepare is not None else {})
+        self._w7_pending[future] = (hint, gen, options)
+        future.add_done_callback(lambda _: self.hub.notify('sentinel'))
+
+    def _warm_w7(self, allow_candidates):
+        now = time.monotonic()
+        if (self.mem_gate != 'normal' or self._w7_pool is None or now < self._w7_next_warm
+                or self._w7_warming is not None and not self._w7_warming.done()):
+            return
+        warm = []
+        if allow_candidates and self._w7_warm and self._w7_plan is not None:
+            mapping = self._w7_plan.instruments_by_key
+            warm = [mapping[k] for k in self._w7_warm.pop()[:2] if k in mapping]
+        if warm:
+            self._w7_next_warm = now + 1.
+            self._w7_warming = self._w7_pool.submit(self.fast_io.refresh_cold, warm, accounts=self.engine.accounts)
+
+    def _renew_w7_funding(self):
+        now = time.monotonic()
+        if now < self._w7_next_renew or self._w7_renewal is not None and not self._w7_renewal.done():
+            return
+        self._w7_next_renew = now + 1.
+        active = {}
+        if self.lease_table is not None:
+            for lease in self.lease_table._leases.values():
+                if lease.state in (BOUND, PINNED):
+                    active.update((i.market.key, i) for i in lease.insts)
+        if hasattr(self.store, 'pairs'):
+            for pair in self.store.pairs(active=True):
+                if pair.get('w7_source') == 'sentinel' or 'lease_generation' in pair:
+                    for raw in pair['instruments']:
+                        inst = Instrument.load(raw)
+                        active[inst.market.key] = inst
+        due = []
+        for inst in active.values():
+            try:
+                row, = self.engine._w7_funding([inst])
+                if self.engine._w7_funding_fresh(row, self.engine.clock(), 45):
+                    continue
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
+            due.append(inst)
+        if due:
+            if self.fast_io is None:
+                self.fast_io = FastIO(self.engine.market)
+            if self._w7_maintenance_pool is None:
+                self._w7_maintenance_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='exec-renew')
+            self._w7_renewal = self._w7_maintenance_pool.submit(
+                self.fast_io.refresh_funding_only, due, force_refresh=True)
+
+    def _step_wave7(self, *, maker_busy=False):
+        self._sync_w7_settings()
+        self._renew_w7_funding()
+        w7 = self._w7
+        # Running futures cannot be cancelled. Count them against the limit
+        # until they finish, including across an off -> live transition.
+        if w7['sentinel_mode'] == 'off':
+            if self.fast_io is not None:
+                self.fast_io.prune_oi(valid_keys=set())
+            for future in tuple(self._w7_pending):
+                if future.done():
+                    del self._w7_pending[future]
+        if not self._w7_enabled() and not (self.lease_table and self.lease_table._leases):
+            return
+        self._ensure_w7_session()
+        if self.ws is None:
+            return
+        self._apply_w7_mem_gate(w7)
+        self._tick_w7_leases(w7)
+        if self.sentinel is None or w7['sentinel_mode'] == 'off':
+            return
+        gate = self.engine.publish_open_gate()
+        self.sentinel.publish_open_gate(gate)
+        if maker_busy or self._last_freeze_evictions or self._inst_cooldown_degraded:
+            return
+        for future, (hint, gen, *options) in tuple(self._w7_pending.items()):
+            if not future.done():
+                continue
+            del self._w7_pending[future]
+            if (future.cancelled() or gen != gate.gen or self.mem_gate == 'hard' or not gate.allowed
+                    or self._w7_plan is not None and hint.plan_gen != self._w7_plan.plan_gen):
+                continue
+            if future.exception() is not None:
+                self.sentinel.record_reject(hint.buy_key, hint.sell_key, time.monotonic())
+                continue
+            res = self.engine.ingest_sentinel(hint, future.result(), w7_mode=w7['sentinel_mode'],
+                                              w7_gen=gen, fast_io=self.fast_io, **(options[0] if options else {}))
+            if res['status'] == 'needs_reprepare':
+                self._prepare_w7(hint, gen, reprepare=res)
+                continue
+            if res['status'] == 'rejected':
+                self.sentinel.record_reject(hint.buy_key, hint.sell_key, time.monotonic())
+                continue
+            if (res['status'] == 'opened' and res.get('pair_id') and w7['emergency_slots'] > 0
+                    and self.mem_gate == 'normal' and self.lease_table is not None):
+                pair = self.store.get_pair(res['pair_id'])
+                if pair and pair.get('state') and pair['state'] not in ('CLOSED', 'SKIPPED', 'FAILED', 'SHADOW'):
+                    self.lease_table.request(res['instruments'], owner_pair_id=res['pair_id'], w7_gen=gen)
+        if self.mem_gate != 'hard' and gate.allowed and self._w7_plan is not None:
+            for _ in range(2 - len(self._w7_pending)):
+                hint = self.sentinel.pop_ready(time.monotonic(), current_inflight=len(self._w7_pending))
+                if hint is None:
+                    break
+                self._prepare_w7(hint, gate.gen)
+        self._warm_w7(gate.allowed)
+
+    def close(self, timeout=1.):
+        if self.sentinel is None and self.fast_io is None:
+            return True
+        deadline = _MONOTONIC() + max(0., timeout)
+        self._invalidate_w7()
+        stopped = self.sentinel is None or self.sentinel.stop(timeout=timeout)
+        if self._w7_pool is not None:
+            stopped = _shutdown_pool(self._w7_pool, deadline, cancel=True) and stopped
+        if self._w7_maintenance_pool is not None:
+            stopped = _shutdown_pool(self._w7_maintenance_pool, deadline, cancel=True) and stopped
+            self._w7_maintenance_pool = None
+        if self.fast_io is not None:
+            self.fast_io.close()
+        self.sentinel = self.fast_io = self._w7_pool = None
+        self._w7_pending.clear()
+        return stopped
 
     def _has_active_maker(self):
         active_maker_fn = getattr(self.engine, 'active_maker_pair', None)
@@ -972,7 +1393,14 @@ class Phase3Coordinator:
 
     def _select(self):
         engine = self.engine
-        catalog = engine.market.mapping
+        self._w7_plan = None
+        if getattr(self, '_w7', {}).get('sentinel_mode', 'off') != 'off':
+            with self.store.lock:
+                catalog = engine.market.mapping
+                self._w7_plan_mapping_at = self.store.meta_at('mapping')
+                mapping_rev = self.store.meta_with_revision('mapping')[0]
+        else:
+            catalog = engine.market.mapping
         fast = _p4b_enabled() and isinstance(self.store, Store)
         readonly = (fast and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
                     and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY))
@@ -1062,6 +1490,9 @@ class Phase3Coordinator:
         lookup = getattr(self.store, 'market_tickers', None)
         quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
         pinned, complete = self._pinned_instruments()
+        if getattr(self, 'lease_table', None) is not None:
+            for key in self.lease_table._active_keys():
+                pinned.pop(key, None)
         now = getattr(self.engine, 'clock', time.time)()
         cfg_err_code = None
         excluded_ex = frozenset()
@@ -1097,7 +1528,7 @@ class Phase3Coordinator:
                 classes=frozen_classes,
                 allowed_edges=frozenset(),
                 pinned_keys=all_pinned_keys,
-                pinned_overflow=len(all_pinned_keys) > MAX_SLOTS,
+                pinned_overflow=len(all_pinned_keys) > self.planner.capacity,
                 buckets={'pinned': len(all_pinned_keys), 'dex': 0, 'cex': 0, 'explore': 0},
             )
             return frozen_markets, frozen_classes
@@ -1275,6 +1706,29 @@ class Phase3Coordinator:
         self._last_instrument_cooldown_active = active_inst_cd
         self._known_pinned_keys = plan.pinned_keys
         self._last_plan = plan
+        if getattr(self, '_w7', {}).get('sentinel_mode', 'off') != 'off' and not self._inst_cooldown_degraded:
+            # Reuse the selector's resolved instruments and detached rows. Neither
+            # publishing a plan nor scanning it should perform another store read.
+            insts = {i.market.key: i for _, group in eligible_groups for i in group
+                     if i.market.exchange in LEASE_EXCHANGES}
+            # Keep the V2 key present when blocked, preventing a V1 fallback.
+            states = {k: None if _cooldown_active(cooldowns, k, now) else state
+                      for k, state in (baseline_states or {}).items()}
+            self._w7_plan = _DirectoryPlan(
+                mapping_at=self._w7_plan_mapping_at, mapping_rev=mapping_rev,
+                plan_gen=0, instruments_by_key=insts,
+                volumes_by_key={k: _quote_volume(quotes, k) for k in insts},
+                baseline_states=states, cooldown_keys=frozenset(active_inst_cd or ()),
+                ws_covered_keys=frozenset(), ws_covered_edges=frozenset(), excluded_exchanges=excluded_ex,
+                min_excess_bps=float((vals or {}).get('min_excess_bps', 15)),
+                min_target_net_bps=float((vals or {}).get('min_target_net_bps', 5)),
+                min_quote_volume_usd=(volume_floors or {}).get('default', 0.),
+                max_baseline_bps=baseline_limits[0], max_baseline_mad_bps=baseline_limits[1],
+                max_open_tick_bps=max_tick_bps,
+                convergence_fraction=float((vals or {}).get('convergence_fraction', .5)),
+                fx_drift_buffer_bps=float((vals or {}).get('fx_drift_buffer_bps', 2.5)))
+            if self.fast_io is not None:
+                self.fast_io.prune_oi(valid_keys=insts)
         return plan.markets, plan.classes
 
     def _refresh_projection(self, mode):
@@ -1330,6 +1784,9 @@ class Phase3Coordinator:
         return None
 
     def refresh(self):
+        self._sync_w7_settings()
+        if self.ws is not None and self._w7_session != getattr(self.engine, 'ws_session', None):
+            self._ensure_w7_session()
         diagnose = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
         if diagnose:
             self._last_refresh_detail[0] = self._last_refresh_detail[1] = 0.0
@@ -1407,7 +1864,7 @@ class Phase3Coordinator:
                 if has_pending and now >= self._next_pending_drain and hasattr(self.ws, 'reconcile'):
                     self.ws.reconcile(
                         self._last_target_markets,
-                        capacity=MAX_SLOTS,
+                        capacity=self.capacity_total,
                         allowed_edges=self._last_allowed_edges,
                         priority_keys=self._last_priority_keys,
                         freeze_evictions=self._last_freeze_evictions,
@@ -1424,6 +1881,7 @@ class Phase3Coordinator:
                     if self.warmer is not None and hasattr(self.warmer, 'reconcile'):
                         self.warmer.reconcile(active_markets.values())
                     self.engine.ws_markets = self.markets = active_markets
+                    self._publish_w7_plan()
                     self.classes = {k: v for k, v in self._last_target_classes.items() if k in active_markets}
                     self._synced_ws_topology_ver = synced_ver
                     self._refresh_floors(slide_budget_seconds=0.008)
@@ -1453,13 +1911,15 @@ class Phase3Coordinator:
         plan = self._last_plan
         pinned_overflow = bool(plan and plan.pinned_overflow)
         if pinned_overflow and not self._pinned_overflow_alerted:
-            if self._safe_alert('ws_pinned_overflow', pinned=len(plan.pinned_keys), capacity=MAX_SLOTS):
+            if self._safe_alert('ws_pinned_overflow', pinned=len(plan.pinned_keys), capacity=self.regular_cap):
                 self._pinned_overflow_alerted = True
         elif not pinned_overflow:
             self._pinned_overflow_alerted = False
         allowed_edges = (plan.allowed_edges if plan is not None
                          else self._edges_from_classes(markets, classes))
         priority_keys = frozenset(plan.pinned_keys if plan is not None else self._known_pinned_keys)
+        if self.lease_table is not None:
+            priority_keys = priority_keys.difference(self.lease_table._active_keys())
         freeze_evictions = self._last_freeze_evictions if mode else False
         changed = (markets != self.markets or classes != getattr(self, 'classes', {})
                    or priority_keys != self._last_priority_keys or allowed_edges != self._last_allowed_edges)
@@ -1498,7 +1958,7 @@ class Phase3Coordinator:
                 else:
                     self.engine.sync_bus_fx(bus)
             self._last_lighter_routing = dict(lighter_routing)
-            ws_kwargs = dict(bus=bus, capacity=MAX_SLOTS, priority_keys=priority_keys)
+            ws_kwargs = dict(bus=bus, capacity=self.capacity_total, priority_keys=priority_keys)
             if lighter_routing:
                 ws_kwargs['lighter_market_ids'] = lighter_routing
             self.ws = WsBooks(markets.values(), **ws_kwargs)
@@ -1510,12 +1970,12 @@ class Phase3Coordinator:
             self.ws.start()
             self.warmer.start()
             self.engine.ws_session = uuid.uuid4().hex
-        elif mode and hasattr(self.ws, 'reconcile') and (changed or has_pending or freeze_evictions or topo_changed):
-            # 普通新增始终严守 MAX_SLOTS；排空期 occupied >= MAX_SLOTS 时仅按优先级等空槽，
-            # 真实 Pinned 溢出（有效目标中的 Pinned > MAX_SLOTS）时允许安全腿超额接纳。
+        elif mode and hasattr(self.ws, 'reconcile') and (
+                changed or has_pending or freeze_evictions or topo_changed or self._w7_capacity_changed):
+            # 只有真实 pinned 安全腿可以超额接纳，租约由 WsBooks 自行并入目标。
             if diagnose:
                 reconcile_started = perf_counter()
-            self.ws.reconcile(markets, capacity=MAX_SLOTS, allowed_edges=allowed_edges,
+            self.ws.reconcile(markets, capacity=self.capacity_total, allowed_edges=allowed_edges,
                               priority_keys=priority_keys, freeze_evictions=freeze_evictions)
             if hasattr(self.ws, 'active_markets_with_version'):
                 active_markets, synced_ver = self.ws.active_markets_with_version()
@@ -1545,6 +2005,10 @@ class Phase3Coordinator:
             self._synced_ws_topology_ver = synced_ver
         self.engine.phase3_mode = mode
         self.engine.phase3_version = self.version = row['version']
+        self._w7_capacity_changed = False
+        if self.ws is not None:
+            self._ensure_w7_session()
+            self._publish_w7_plan()
         # 目录规划周期按规划目标是否为空决定，避免满槽等慢 ACK 时把同一份报价反复推入规划器。
         self.next_catalog = now + (1 if (mode and not markets) else 30)
         self._next_pending_drain = now + 1
@@ -1599,6 +2063,12 @@ class Phase3Coordinator:
         return False
 
     def run(self, poller, live, stopped):
+        try:
+            self._run(poller, live, stopped)
+        finally:
+            self.close()
+
+    def _run(self, poller, live, stopped):
         engine, store = self.engine, self.store
         meta = getattr(store, 'cached_meta', store.meta)
         last_status=0
@@ -1707,6 +2177,7 @@ class Phase3Coordinator:
                             or (_p4b_enabled() and mono() >= getattr(self, '_next_floor_refresh', 0.0))):
                         floor_refresh_due = bool(self._refresh_floors(
                             slide_budget_seconds=0.008, should_yield=safety_pending))
+                self._step_wave7(maker_busy=maker_busy)
                 serviced = False
                 if (shadow_before_burst and not maker_busy and not watched and not safety_pending()):
                     service_shadow()
@@ -1780,7 +2251,8 @@ class Phase3Coordinator:
             else:
                 wait_due = next_tick
                 if _p4b_enabled():
-                    floor_due = getattr(self, '_next_floor_refresh', 0.0)
+                    # A coordinator without a floor publisher has no earlier deadline.
+                    floor_due = getattr(self, '_next_floor_refresh', next_tick)
                     if floor_due < wait_due:
                         wait_due = floor_due
                 seq, wake_kinds = self.hub.wait_next(seq, 0 if (more or floor_refresh_due) else max(0, wait_due - mono()))
@@ -1812,6 +2284,13 @@ class Phase3Coordinator:
                                 p95=values[(95*len(values)-1)//100] if values else 0,
                                 max=values[-1] if values else 0)
         result = dict(loop_timing=timing)
+        if hasattr(self, '_w7') and (self._w7_enabled() or (self.lease_table and self.lease_table._leases)):
+            result['wave7'] = dict(
+                settings=dict(self._w7), mem_gate=self.mem_gate, mem_mb=self.mem_mb,
+                sentinel=self.sentinel.snapshot_metrics() if self.sentinel else {},
+                fast_io=self.fast_io.snapshot_metrics() if self.fast_io else {},
+                leases=self.lease_table.snapshot_metrics() if self.lease_table else {},
+                engine_diag=self.engine.w7_diag_snapshot())
         if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' and self._slow_loops:
             result['loop_slow_diag'] = list(self._slow_loops)
         if self._cold_prefetch is not None:
@@ -1834,7 +2313,8 @@ class Phase3Coordinator:
                       reconciles=self._reconcile_count, retires=self._retire_count)
         if hasattr(self.ws, 'occupancy'):
             result['occupancy'] = self.ws.occupancy()
-        if _p4b_enabled() and hasattr(getattr(self.ws, 'bus', None), 'floor_metrics'):
+        if (_p4b_enabled() and hasattr(self, '_next_floor_refresh')
+                and hasattr(getattr(self.ws, 'bus', None), 'floor_metrics')):
             result['bus_floors'] = self.ws.bus.floor_metrics(now)
         if self._last_plan is not None:
             res_info = dict(pinned=len(self._last_plan.pinned_keys),
@@ -1851,6 +2331,9 @@ class Phase3Coordinator:
         return result
 
     def _retire(self):
+        if self.sentinel is not None:
+            self._invalidate_w7()
+        self.lease_table = self._w7_session = self._w7_plan = None
         resources = [r for r in (self.ws, self.warmer) if r is not None]
         for resource in resources:
             resource.request_stop()
@@ -1871,6 +2354,7 @@ class Phase3Coordinator:
 
     def stop(self, *, worker_timeout=1.):
         deadline = _MONOTONIC() + max(0., float(worker_timeout))
+        w7_stopped = self.close(timeout=worker_timeout)
         cold_stopped = self._cold_prefetch is None or self._cold_prefetch.stop(deadline)
         if getattr(self.engine, 'on_account_publish', None) is self._on_account_publish:
             self.engine.on_account_publish = None
@@ -1878,7 +2362,7 @@ class Phase3Coordinator:
         for worker in self.retired:
             worker.join(max(0., deadline - _MONOTONIC()))
         self.retired = [worker for worker in self.retired if worker.is_alive()]
-        return cold_stopped and not self.retired
+        return w7_stopped and cold_stopped and not self.retired
 
 
 def main(argv=None):
@@ -1957,7 +2441,7 @@ def main(argv=None):
             engine=Engine(store,market,accounts,live=live,stop_file=config.get('CROSSEX_STOP_FILE',DEFAULT_VAR+'/STOP'),
                           alert_sink=lambda reason:emit_engine_alert(store,reason),config=config)
             shutdown=False
-            coordinator = Phase3Coordinator(engine, store, config, (cross.http, bitget.http))
+            coordinator = Phase3Coordinator(engine, store, config, (cross.http, bitget.http), env_file=args.env_file)
             def stop(signum,frame):
                 nonlocal shutdown
                 shutdown=True

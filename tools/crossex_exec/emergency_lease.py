@@ -30,10 +30,16 @@ class Lease:
     owner_pair_id: str | None = None
     state: str = REQUESTED
     ready_keys: set[str] = field(default_factory=set)
+    ttl_s: float = 60.0
+    w7_gen: int = 0
+    expires_mono: float = 0.0
+
+    def is_expired(self, now, mono) -> bool:
+        return now >= self.expires_at or (self.expires_mono > 0 and mono >= self.expires_mono)
 
     @property
     def unbound(self):
-        return self.state in (WARMING, READY) and self.owner_pair_id is None
+        return self.state in (WARMING, READY)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +68,7 @@ class LeaseTable:
     def _active_keys(self):
         return {key for lease in self._leases.values() for key in lease.keys}
 
-    def request(self, insts, *, owner_pair_id=None, ttl_s=None) -> Lease | None:
+    def request(self, insts, *, owner_pair_id=None, ttl_s=None, w7_gen=0) -> Lease | None:
         ttl = self.default_ttl_s if ttl_s is None else ttl_s
         try:
             insts = tuple(insts)
@@ -83,7 +89,7 @@ class LeaseTable:
         if grant is None:
             return None
         lease = Lease(grant.generation, grant.generation, grant.keys, insts, now, now + ttl,
-                      started, owner_pair_id)
+                      started, owner_pair_id, ttl_s=ttl, w7_gen=w7_gen, expires_mono=started + ttl)
         lease.state = WARMING
         self._leases[lease.lease_id] = lease
         return lease
@@ -99,6 +105,9 @@ class LeaseTable:
         # 同槽多代共享本拍读数，避免重复取 WS 锁或得到相互矛盾的就绪结果。
         ready = {}
         for lease in tuple(self._leases.values()):
+            if lease.unbound and lease.is_expired(now, mono):
+                events.append(self._drain(lease, "ttl_expired"))
+                continue
             for inst in lease.insts:
                 key = inst.market.key
                 if key not in ready:
@@ -110,16 +119,16 @@ class LeaseTable:
                 lease.state = FAILED
                 events.append(self._event(lease, "warming_timeout"))
                 events.append(self._drain(lease, "warming_timeout"))
-            elif lease.unbound and now >= lease.expires_at:
-                events.append(self._drain(lease, "ttl_expired"))
             elif lease.state == WARMING and len(lease.ready_keys) == len(lease.keys):
                 lease.state = READY
                 events.append(self._event(lease, "books_ready"))
         return events
 
-    def bind(self, lease_id, pair_id) -> bool:
+    def bind(self, lease_id, pair_id, *, now=None, mono=None) -> bool:
         lease = self._leases.get(lease_id)
         if lease is None or pair_id is None or lease.owner_pair_id not in (None, pair_id):
+            return False
+        if lease.is_expired(self._clock() if now is None else now, self._mono() if mono is None else mono):
             return False
         if lease.state in (BOUND, PINNED):
             return True

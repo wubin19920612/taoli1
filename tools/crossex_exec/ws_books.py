@@ -118,6 +118,7 @@ class BookView:
     shard_epoch: int
     slot_epoch: int
     exchange_ms: int = 0
+    received_mono: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +139,7 @@ class BookToken:
     epochs: tuple  # 按读入顺序的 (market_key, shard_epoch, slot_epoch)
     received_at: tuple
     revisions: tuple  # 同一 recv 中相邻的两次更新也能区分。
+    received_mono: tuple = ()
 
 
 @dataclass(slots=True)
@@ -197,6 +199,7 @@ class _State:
     factor: object = None
     px_cache: dict = None
     slot: _Slot | None = field(default=None, compare=False, repr=False)
+    last_received_mono: float = 0.0
 
     def __post_init__(self):
         if self.slot is None:
@@ -371,7 +374,28 @@ def _snapshot_items(rows, limit, ex, dict_keys):
     return tuple(items)
 
 
-def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
+def _accept_mono_for_state(feed, state, view) -> bool:
+    m = view.received_mono
+    floor = state.last_received_mono
+    if state.view is not None:
+        floor = max(floor, state.view.received_mono)
+    # Legacy unsequenced feeds have no receipt clock. Zero is never valid
+    # evidence for a dual-clock read, or after a stamped frame in this epoch.
+    if type(m) is float and m == 0 and floor == 0 and not hasattr(getattr(feed, 'wire', None), 'rx_seq'):
+        key = state.inst.market.key
+        return key not in feed.engine._lease_keys and key not in feed.engine._spec_refresh_hidden
+    if not (type(m) in (float, int) and math.isfinite(m) and m > 0 and m >= floor):
+        return False
+    state.last_received_mono = float(m)
+    return True
+
+
+def _fresh_receipt(view, max_age):
+    stamp = view.received_mono
+    return type(stamp) in (float, int) and stamp > 0 and 0 <= time.monotonic() - stamp <= max_age
+
+
+def _book(ex, state, row, envelope, received_at, shard_epoch, stamp, *, received_mono=0.0):
     """先校验序列并应用整个消息，确认双边完整后才发布不可变投影。"""
     is_depth = ex in ("gate", "bybit", "lighter")
     slot = state.slot
@@ -525,7 +549,8 @@ def _book(ex, state, row, envelope, received_at, shard_epoch, stamp):
         # A caller that cleared sticky Decimal flags must observe them being raised again.
         slot.snapshot = _Snapshot(key, getcontext().copy(), raw_bids, raw_asks, top_bids, top_asks)
     state.last_u, state.last_seq, state.stamp = u, seq, stamp
-    return BookView(top_bids, top_asks, received_at, stamp / 1000, shard_epoch, state.epoch, exchange_ms=stamp)
+    return BookView(top_bids, top_asks, received_at, stamp / 1000, shard_epoch, state.epoch,
+                    exchange_ms=stamp, received_mono=received_mono)
 
 
 class _Feed:
@@ -946,7 +971,8 @@ class _Feed:
                 # 先校验时间戳、序号、档位并构建候选盘口，全部通过后再一次性提交 ACK 与盘口！
                 try:
                     stamp = _exchange_stamp("lighter", row, msg)
-                    view = _book("lighter", state, row, msg, frame.received_at, self.epoch, stamp)
+                    view = _book("lighter", state, row, msg, frame.received_at, self.epoch, stamp,
+                                 received_mono=frame.mono_at)
                 except DATA_ERRORS:
                     # 该次 subscribe 响应已消费完毕（绝不置 ack=True），弹出已消费项后立即走 _gap 退订重订。
                     pending.popleft()
@@ -1000,7 +1026,8 @@ class _Feed:
             raise ws_wire.ProtocolError("topic_symbol_mismatch")
         try:
             stamp = _exchange_stamp(self.ex, row, msg)
-            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp)
+            view = _book(self.ex, state, row, msg, frame.received_at, self.epoch, stamp,
+                         received_mono=frame.mono_at)
         except DATA_ERRORS:
             if not state.ack:
                 state.discard_staged()
@@ -1010,6 +1037,11 @@ class _Feed:
             return
         if not state.ack:
             if view is not None:
+                if not _accept_mono_for_state(self, state, view):
+                    state.discard_staged()
+                    state.view = None
+                    self.engine._gap(self, raw, state, notify=False)
+                    return
                 state.staged = view
         elif view is not None:
             self.engine._publish(self, raw, state, view, batch_updates=batch_updates)
@@ -1130,6 +1162,7 @@ class WsBooks:
         self._lease_records = {}
         self._lease_keys = {}
         self._lease_hidden = set()
+        self._spec_refresh_hidden = set()
         self._regular_targets = {}
         self._deferred_edges = frozenset()
         self._priority_keys = frozenset()
@@ -1261,11 +1294,13 @@ class WsBooks:
                     return state.view
         return None
 
-    def read_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
-        return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=True)
+    def read_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500, require_mono: bool = False):
+        return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=True,
+                                require_mono=require_mono)
 
-    def check_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500):
-        return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=False)
+    def check_books(self, instruments, now, *, max_age=1.0, max_skew_ms=500, require_mono: bool = False):
+        return self._read_books(instruments, now, max_age, max_skew_ms, None, build_books=False,
+                                require_mono=require_mono)
 
     def read_quiet_peer_book(self, inst, now, *, max_book_age=5.0, max_feed_silence=1.0):
         """只读旁观静默盘口诊断辅助（仅限 shadow 评估，绝不用于 live 放行）：需分片连接在 max_feed_silence 内活跃。"""
@@ -1330,7 +1365,7 @@ class WsBooks:
                 return None
             return float(now - view.received_at), float(now - view.exchange_at)
 
-    def hedge_stale_status(self, inst, now, max_age=1.0, expected_epoch=None):
+    def hedge_stale_status(self, inst, now, max_age=1.0, expected_epoch=None, *, require_mono: bool = False):
         """单锁原子读取对冲腿 WS 状态，区分无害单合约陈旧与连接/代次/时间戳故障。"""
         try:
             now_f = float(now)
@@ -1371,6 +1406,10 @@ class WsBooks:
             if not (math.isfinite(local_age) and math.isfinite(exch_age)) or local_age < 0 or exch_age < 0:
                 return 'future_ts', local_age, exch_age, current_epoch
             if local_age <= max_age_f and exch_age <= max_age_f:
+                key = inst.market.key
+                mono_required = require_mono or key in self._lease_keys or key in self._spec_refresh_hidden
+                if mono_required and not _fresh_receipt(view, max_age_f):
+                    return 'feed_quiet_or_local_stall', local_age, exch_age, current_epoch
                 return 'fresh', local_age, exch_age, current_epoch
             mono_age = time.monotonic() - last_rx_f
             if not math.isfinite(mono_age) or mono_age < 0 or mono_age > max_age_f:
@@ -1427,7 +1466,8 @@ class WsBooks:
                         else 'feed_quiet_or_local_stall')
             return 'fresh'
 
-    def _read_books(self, instruments, now, max_age, max_skew_ms, top_cache, *, build_books=True):
+    def _read_books(self, instruments, now, max_age, max_skew_ms, top_cache, *, build_books=True,
+                    require_mono: bool = False):
         instruments = tuple(instruments)
         if not (math.isfinite(max_age) and max_age > 0 and math.isfinite(max_skew_ms) and max_skew_ms > 0):
             return None, "invalid_book_limits"
@@ -1447,7 +1487,8 @@ class WsBooks:
                 view = state.view if state and state.ack else None
                 if view is None or (view.shard_epoch, view.slot_epoch) != (shard.epoch, slot.epoch):
                     return None, "book_epoch"
-                if not fresh_book(view, now, max_age):
+                mono_required = require_mono or key in self._lease_keys or key in self._spec_refresh_hidden
+                if not fresh_book(view, now, max_age) or (mono_required and not _fresh_receipt(view, max_age)):
                     return None, "book_stale"
                 views.append(view)
                 epochs.append((key, shard.epoch, slot.epoch))
@@ -1458,7 +1499,8 @@ class WsBooks:
             stamps = [v.exchange_ms or round(v.exchange_at * 1000) for v in views]
             if max(stamps) - min(stamps) > max_skew_ms:
                 return None, "book_skew"
-        token = BookToken(tuple(epochs), tuple(v.received_at for v in views), tuple(revisions))
+        token = BookToken(tuple(epochs), tuple(v.received_at for v in views), tuple(revisions),
+                          tuple(v.received_mono for v in views))
         if not build_books:
             return True, token
         books = []
@@ -1531,7 +1573,7 @@ class WsBooks:
 
     def _active_markets_locked(self):
         return {key: slot.inst for key, (_, slot) in self._index.items()
-                if slot.enabled and key not in self._lease_hidden}
+                if slot.enabled and key not in self._lease_hidden and key not in self._spec_refresh_hidden}
 
     def active_markets_with_version(self):
         """单把锁下原子返回当前活跃市场与拓扑版本，避免同步窗口漏接 ACK 接纳结果。"""
@@ -1647,11 +1689,21 @@ class WsBooks:
                 if generations:
                     continue
                 del self._lease_keys[key]
-                self._lease_hidden.discard(key)
+                entry = self._index.get(key)
                 if key in self._regular_targets:
+                    target = self._regular_targets[key]
+                    if entry is not None and entry[1].inst != target:
+                        shard, slot = entry
+                        slot.inst = replace(target)
+                        slot.epoch = self._next_epoch_locked(key)
+                        self._dirty.add(shard)
+                        self._invalidate_eval(key)
+                        invalidated.append(key)
+                        self._spec_refresh_hidden.add(key)
+                    self._lease_hidden.discard(key)
                     self._topology_ver += 1
                     continue
-                entry = self._index.get(key)
+                self._lease_hidden.discard(key)
                 if entry is not None and entry[1].enabled:
                     shard, slot = entry
                     slot.enabled = False
@@ -1667,7 +1719,7 @@ class WsBooks:
         return True
 
     def lease_ready(self, inst, now, *, max_age=1.0, max_skew_ms=500.0) -> BookToken | None:
-        ok, token = self.check_books([inst], now, max_age=max_age, max_skew_ms=max_skew_ms)
+        ok, token = self.check_books([inst], now, max_age=max_age, max_skew_ms=max_skew_ms, require_mono=True)
         return token if ok else None
 
     def _reap_disabled_locked(self):
@@ -1811,6 +1863,7 @@ class WsBooks:
                         slot.enabled = False
                         self._dirty.add(shard)
                         invalidated.append(key)
+                        self._spec_refresh_hidden.discard(key)
                         removed.append(key)
                         changed_topology = True
             for key in ordered_targets:
@@ -1875,6 +1928,7 @@ class WsBooks:
             entry = self._index.get(key)
             if inst is None:
                 self._regular_targets.pop(key, None)
+                self._spec_refresh_hidden.discard(key)
                 self._pending_adds.pop(key, None)
                 if entry is None:
                     return
@@ -1968,41 +2022,64 @@ class WsBooks:
         return (abs(ex_ms - eval_ex_ms) < half_margin
                 and not self.bus.has_expired_floor(key, now))
 
+    def _reveal_spec_locked(self, key, shard, feed, view, now):
+        if (key in self._spec_refresh_hidden
+                and (view.shard_epoch, view.slot_epoch) == (shard.epoch, self._index[key][1].epoch)
+                and fresh_book(view, now, 1.0) and _fresh_receipt(view, 1.0)):
+            self._spec_refresh_hidden.remove(key)
+            self._topology_ver += 1
+
     def _publish(self, feed, raw, state, view, *, batch_updates=None):
         if self.bus.drain_floor_changes is not None:
             self.bus.drain_floor_changes(blocking=False)
         shard = feed.shard
         key = state.inst.market.key
         with self._lock:
-            if shard.slots[raw].epoch != state.epoch or not shard.slots[raw].enabled:
+            slot = shard.slots.get(raw)
+            if (slot is None or not slot.enabled or slot.epoch != state.epoch
+                    or (view.shard_epoch, view.slot_epoch) != (feed.epoch, state.epoch)):
                 return
-            if feed is shard.warming:
-                state.view = view
-                state.revision += 1
+            warming = feed is shard.warming
+            if not warming and (feed is not shard.active or shard.epoch != feed.epoch):
                 return
-            if feed is not shard.active or shard.epoch != feed.epoch:
-                return
-            now = time.time()
-            old, state.view = state.view, view
+            old = state.view
+            invalid = not _accept_mono_for_state(feed, state, view)
             state.revision += 1
-            if old is not None and old.bids is view.bids and old.asks is view.asks:
-                changed = depth_changed = top_px_changed = False
+            if invalid:
+                state.view = None
+                if not warming:
+                    self._invalidate_eval(key)
             else:
-                changed = old is None or old.bids != view.bids or old.asks != view.asks
-                top_px_changed = (changed and (old is None
-                                               or old.bids[0][0] != view.bids[0][0]
-                                               or old.asks[0][0] != view.asks[0][0]))
-                depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
-                                             or old.asks[1:] != view.asks[1:]
-                                             or old.bids[0][1] != view.bids[0][1]
-                                             or old.asks[0][1] != view.asks[0][1])
-            no_batch_pending = batch_updates is None or key not in batch_updates
-            skip_clean = (not changed and not depth_changed and no_batch_pending
-                          and self._can_skip_eval_locked(key, view, now, top_only=False))
-            skip_top = (changed and not top_px_changed and no_batch_pending
-                        and self._can_skip_eval_locked(key, view, now, top_only=True))
-            if not skip_clean and not skip_top:
-                self._invalidate_eval(key)
+                state.view = view
+            if warming:
+                return
+            if not invalid:
+                now = time.time()
+                if state.ack is True:
+                    self._reveal_spec_locked(key, shard, feed, view, now)
+                if old is not None and old.bids is view.bids and old.asks is view.asks:
+                    changed = depth_changed = top_px_changed = False
+                else:
+                    changed = old is None or old.bids != view.bids or old.asks != view.asks
+                    top_px_changed = (changed and (old is None
+                                                   or old.bids[0][0] != view.bids[0][0]
+                                                   or old.asks[0][0] != view.asks[0][0]))
+                    depth_changed = changed and (old is None or old.bids[1:] != view.bids[1:]
+                                                 or old.asks[1:] != view.asks[1:]
+                                                 or old.bids[0][1] != view.bids[0][1]
+                                                 or old.asks[0][1] != view.asks[0][1])
+                no_batch_pending = batch_updates is None or key not in batch_updates
+                skip_clean = (not changed and not depth_changed and no_batch_pending
+                              and self._can_skip_eval_locked(key, view, now, top_only=False))
+                skip_top = (changed and not top_px_changed and no_batch_pending
+                            and self._can_skip_eval_locked(key, view, now, top_only=True))
+                if not skip_clean and not skip_top:
+                    self._invalidate_eval(key)
+        if invalid:
+            if batch_updates is not None:
+                batch_updates.pop(key, None)
+            self.bus.invalidate((key,))
+            return
         shard.failures = 0
         self.bus.check_top(key, old, view, now)
         if skip_clean:
@@ -2125,7 +2202,9 @@ class WsBooks:
                         continue
                     return None
                 v = state.view
-                if not fresh_book(v, now, 1.0):
+                key = slot.inst.market.key
+                mono_required = key in self._lease_keys or key in self._spec_refresh_hidden
+                if not fresh_book(v, now, 1.0) or (mono_required and not _fresh_receipt(v, 1.0)):
                     if shard.active is None:
                         continue
                     return None
@@ -2135,6 +2214,8 @@ class WsBooks:
                 ready.append((slot.inst.market.key, prior.view if prior else None, v))
             old = shard.active
             shard.epoch, shard.active, shard.warming = feed.epoch, feed, None
+            for key, _, view in ready:
+                self._reveal_spec_locked(key, shard, feed, view, now)
             self._has_disabled = True
             for k in shard.keys:
                 self._invalidate_eval(k)

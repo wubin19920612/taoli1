@@ -83,6 +83,7 @@ from .sizing import size_plan
 from .market import REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
 from .prewarm import LIVE_FUNDING_TTL, Prewarmer
 from .sentinel import OpenGateSnapshot
+from .ws_books import BookToken
 from .open_interest import check_gate_send_oi, is_oi_routed, record_oi_failure
 from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
 
@@ -901,6 +902,8 @@ class Engine:
         self._ws_baseline_key_lock = threading.Lock()
         self.ws_counts = Counter()
         self._w7_gate_gen = 1
+        self._w7_live_mode = self._w7_adopt_mode = None
+        self._w7_runtime_checker = self._w7_runtime_sig = None
         self._w7_diag = Counter()
         self._w7_opening_bundles = {}
         self.ws_diag_counts = Counter(stale_dropped=0, dedup_skipped=0, refresh_certify_dropped=0)
@@ -1324,7 +1327,9 @@ class Engine:
 
     def _release_funding(self, pair, instruments, limits, *, expected=None, allow_grant=False, allow_favorable=True):
         try:
-            if self.phase3_mode >= 2:
+            if pair.get('w7_source') == 'sentinel':
+                rows = self._w7_funding(instruments)
+            elif self.phase3_mode >= 2:
                 rows = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
             elif isinstance(self.market, MarketData):
                 rows = self.market.phase3_funding(instruments, self.clock(), cache_only=True,
@@ -1429,10 +1434,12 @@ class Engine:
             try:
                 check_open_excluded_exchanges(instruments)
                 state = self._require_pair_baseline(pair['base'], instruments,
-                                                    persist_unchanged=not (sentinel or hot_pair or pair.get('nonblocking_shadow')))
+                                                    persist_unchanged=not (sentinel or hot_pair or pair.get('nonblocking_shadow')),
+                                                    **({'read_only': True} if sentinel else {}))
                 limits.flat(state)
                 if self.phase3_mode >= 2 and not self._ws_legs_for(pair, instruments):
-                    pair['funding'] = self._phase3_funding(instruments, cache_only=True, fallback=pair['funding'])
+                    pair['funding'] = (self._w7_funding(instruments) if sentinel else
+                                       self._phase3_funding(instruments, cache_only=True, fallback=pair['funding']))
                 self._ws_pair_books(pair, instruments, limits,
                                     allow_favorable=(pair.get('optw3_funding_grant') is not None))
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
@@ -1619,6 +1626,9 @@ class Engine:
                                           allow_favorable=has_rel_grant)
                     if getattr(getattr(self, 'settings', None), 'ceilings', None):
                         self._check_open_config(config)
+                    prepared = None
+                    if pair.get('w7_source') == 'sentinel':
+                        prepared = self._w7_final_gate_prepare(pair, pair['last_books'], config['values'])
                     final_now = self.clock()
                     if final_now >= pair.get('watch_expires_at', math.inf):
                         raise ValueError('open_gate_changed')
@@ -1643,6 +1653,8 @@ class Engine:
                     if hasattr(self.limits, 'recheck_open_ttl'):
                         for intent in intents:
                             self.limits.recheck_open_ttl(intent['cid'], final_now)
+                    if prepared is not None:
+                        self._w7_final_gate_memory(pair, pair['last_books'], config['values'], *prepared, final_now)
                     return
                 has_cold_grant = pair.get('optw3_funding_grant') is not None
                 if self.phase3_mode >= 1:
@@ -1674,6 +1686,9 @@ class Engine:
                                           allow_favorable=has_cold_grant)
                 if getattr(getattr(self, 'settings', None), 'ceilings', None):
                     self._check_open_config(config)
+                prepared = None
+                if pair.get('w7_source') == 'sentinel':
+                    prepared = self._w7_final_gate_prepare(pair, pair['last_books'], config['values'])
                 final_now = self.clock()
                 if 'watch_expires_at' in pair and final_now >= pair['watch_expires_at']:
                     raise ValueError('open_gate_changed')
@@ -1698,10 +1713,12 @@ class Engine:
                     if funding_bad:
                         raise ValueError('send_funding_stale')
                     cold_vals = (config or pair.get('config_at_open') or {}).get('values')
-                    f_cold_dec = self._check_funding(
-                        limits, funding_rows, values=cold_vals, now=final_now,
-                        instruments=instruments, allow_favorable=has_cold_grant, record_diag=False,
-                    )
+                    f_cold_dec = None
+                    if prepared is None:
+                        f_cold_dec = self._check_funding(
+                            limits, funding_rows, values=cold_vals, now=final_now,
+                            instruments=instruments, allow_favorable=has_cold_grant, record_diag=False,
+                        )
                     if has_cold_grant or (f_cold_dec is not None and f_cold_dec.used_favorable):
                         if evidence_uses_optw3_rescue(pair.get('outlier_at_open')):
                             raise AdmissionError('not_single_venue_outlier', subreason='optw3_stacking_forbidden')
@@ -1726,8 +1743,8 @@ class Engine:
                 if hasattr(self.limits, 'recheck_open_ttl'):
                     for intent in intents:
                         self.limits.recheck_open_ttl(intent['cid'], final_now)
-                if pair.get('w7_source') == 'sentinel':
-                    self._w7_final_gate(pair, pair['last_books'], config['values'])
+                if prepared is not None:
+                    self._w7_final_gate_memory(pair, pair['last_books'], config['values'], *prepared, final_now)
             except ValueError as error:
                 raw_reason=error.reason if isinstance(error,AdmissionError) else str(error)
                 reason=raw_reason
@@ -2547,10 +2564,11 @@ class Engine:
             instruments[1].spec.quote,
         )
 
-    def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True, baseline_hint=None):
+    def _require_pair_baseline(self, base, instruments, *, persist_unchanged=True, baseline_hint=None,
+                               read_only=False):
         """纯 USDT 交易对走 V1 基线；含 USDC 或 DEX 腿严格走 V2 有向基线（绝不回退 V1）。"""
         v2 = self._uses_v2_baseline(instruments)
-        if not persist_unchanged:
+        if not persist_unchanged and not read_only:
             key = (self._v2_baseline_key(base, instruments) if v2 else
                    pair_key(base, *(i.market.exchange for i in instruments)))
             with self._ws_baseline_key_lock:
@@ -2559,8 +2577,8 @@ class Engine:
                 recent.move_to_end(key)
                 if len(recent) > 1024:
                     recent.popitem(last=False)
-        hint_options = {}
-        if not persist_unchanged and baseline_hint is not None and _p4a_enabled():
+        hint_options = {'read_only': True} if read_only else {}
+        if not read_only and not persist_unchanged and baseline_hint is not None and _p4a_enabled():
             name, original = (('require_v2', _ORIG_BASELINE_REQUIRE_V2) if v2 else ('require', _ORIG_BASELINE_REQUIRE))
             if method_unhooked(self.baseline, name, original):
                 hint_options['_hint'] = baseline_hint
@@ -2575,7 +2593,7 @@ class Engine:
                 instruments[1].spec.quote,
                 persist_unchanged=persist_unchanged, **hint_options,
             )
-        if persist_unchanged:
+        if persist_unchanged and not read_only:
             return self.baseline.require(base, *(i.market.exchange for i in instruments))
         return self.baseline.require(
             base, *(i.market.exchange for i in instruments), persist_unchanged=persist_unchanged, **hint_options
@@ -3240,7 +3258,7 @@ class Engine:
             unique_inst, unique_k, unique_id = unique_by_ex[ex]
             ws_entry = ws_by_ex.get(ex)
             got_ws = False
-            if ws_entry is not None:
+            if ws_entry is not None and sentinel_bundle is None:
                 peer_inst, k_peer, ws_id = ws_entry
                 # 仅比较读盘前冻结的完整身份元组（key/raw_symbol/spec.base/spec.quote/multiplier/k_i），绝不在读盘后再直接访问易变属性。
                 ws_identity_ok = (ws_id == unique_id)
@@ -3280,11 +3298,18 @@ class Engine:
                     except Exception:
                         pass
             if sentinel_bundle is not None:
-                # A real WS read wins. Subscription alone never changes a frozen receipt's source.
+                frozen_peer = sentinel_bundle.peer_instruments.get(ex)
+                stamp = sentinel_bundle.peer_monos.get(ex)
+                if (frozen_peer is None or frozen_peer != unique_inst
+                        or type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp <= 0
+                        or not 0 <= time.monotonic() - stamp <= max_age):
+                    continue
                 peer = sentinel_bundle.peer_books.get(ex)
                 source = sentinel_bundle.peer_sources.get(ex)
                 if (got_ws or peer is None or unique_id[3] != 'USDT' or ex not in BATCH_URLS
                         or source not in ('ws', 'rest') or (ws_only and source != 'ws')):
+                    continue
+                if source == 'ws' and not self._w7_peer_current(sentinel_bundle, ex, now, max_age):
                     continue
                 p_ts = self._optw3_book_exch_ts(peer, now, max_age)
                 if p_ts is None:
@@ -3339,6 +3364,9 @@ class Engine:
                 ex_c = item[0]
                 after_entry = unique_after.get(ex_c)
                 if after_entry is None or after_entry[2] != cand_identities.get(ex_c):
+                    continue
+                if (sentinel_bundle is not None
+                        and sentinel_bundle.peer_instruments.get(ex_c) != after_entry[0]):
                     continue
                 verified_candidates.append(item)
             candidates = verified_candidates
@@ -4338,6 +4366,7 @@ class Engine:
             if not books or len(books) != 2 or any(b is None for b in books):
                 raise AdmissionError('book_stale')
             limits = self._w7_limits(limits)
+            self._w7_check_bundle(sentinel_bundle, instruments, limits)
             limits.books(books, self.clock())
             sides = validate_pair_books_sides(books)
             if any(side['bids'][0][0] >= side['asks'][0][0] for side in sides):
@@ -6454,8 +6483,12 @@ class Engine:
             retain_crash_claims(self.store)
         self.executor.recover()
         self.recover_manual_open_on_startup()
+        # RESTING must be checked before the existing crash path moves it to RECOVERY.
+        self.recover_wave7_routes_on_startup()
         for pair in self.store.pairs(active=True):
             if pair.get('maker_phase') not in (None,'DONE'):
+                if pair.get('maker_phase') == 'HEDGE_PENDING':
+                    self._clear_hedge_retry_state(pair)
                 pair['maker_phase']='RECOVERY'
                 self.store.pair(pair)
                 continue
@@ -8239,14 +8272,432 @@ class Engine:
     def w7_diag_snapshot(self) -> dict:
         return dict(self._w7_diag)
 
-    def _w7_live_allowed(self, w7_mode, w7_gen):
-        return (w7_mode == 'live' and self.phase3_mode == 3
-                and (w7_gen is None or w7_gen == self._w7_gate_gen) and self._runtime_current())
+    def _w7_adopt_eligible(self, pair):
+        if (not pair or not isinstance(pair.get('leg_routes'), dict)
+                or pair.get('state') in ('CLOSED', 'SKIPPED', 'FAILED', 'SHADOW')):
+            return False
+        if pair.get('state') == 'OPEN':
+            return not any(o.get('reduce_only') and o['state'] in NONTERMINAL
+                           for o in self.store.iter_orders(pair_id=pair['id']))
+        if pair.get('maker_phase') in ('RESTING', 'HEDGE_PENDING'):
+            try:
+                attempts = int(pair.get('hedge_attempts') or 0)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            return (attempts == 0
+                    and not pair.get('pending_hedge_cid') and not pair.get('hedge_track_frozen')
+                    and 'hedge_retry_watermark' not in pair and 'rest_hedge_retry_anchor' not in pair)
+        return False
 
-    def _w7_final_gate(self, context, books, values):
-        if context.get('w7_gen') is None or not self._w7_live_allowed('live', context['w7_gen']):
+    def recover_wave7_routes_on_startup(self) -> int:
+        repaired = 0
+        with getattr(self.store, 'lock', nullcontext()):
+            for pair in self.store.pairs(active=True):
+                if not self._w7_adopt_eligible(pair) or 'ws' not in pair['leg_routes'].values():
+                    continue
+                if (self.ws_session and pair.get('ws_session') == self.ws_session
+                        and ('hedge_ws_epoch' not in pair and 'hedge_ws_session' not in pair
+                             or pair.get('hedge_ws_session') == self.ws_session)):
+                    continue
+                for key, route in pair['leg_routes'].items():
+                    if route == 'ws':
+                        pair['leg_routes'][key] = 'rest'
+                # Bound epochs take precedence over leg_routes in _leg_route.
+                for name in ('ws_epochs', 'hedge_ws_epoch', 'hedge_ws_session', 'lease_generation'):
+                    pair.pop(name, None)
+                self.store.pair(pair)
+                repaired += 1
+        return repaired
+
+    def adopt_emergency_lease(self, pair_id, lease, *, mode='live', w7_gen=None) -> dict:
+        """Coordinator only. WS reads bracket the store CAS, never nest the two locks."""
+        if w7_gen is None:
+            w7_gen = self._w7_gate_gen
+        if not self._w7_adopt_allowed(mode, w7_gen):
+            return dict(status='mode_off', adopted=())
+        pair = self.store.get_pair(pair_id)
+        if not self._w7_adopt_eligible(pair):
+            return dict(status='noop', adopted=())
+        insts = [Instrument.load(raw) for raw in pair['instruments']]
+        adopt_insts = [i for i in insts if i.market.key in lease.ready_keys
+                       and pair['leg_routes'].get(i.market.key) == 'rest']
+        if not adopt_insts:
+            return dict(status='noop', adopted=())
+        keys = tuple(i.market.key for i in adopt_insts)
+        cid, seen = pair.get('maker_cid'), pair.get('M_seen')
+        qty = (pair.get('maker_reservation') or {}).get('quantity')
+        session, version = self.ws_session, self.phase3_version
+        ws = self.ws_books
+        if ws is None:
+            return dict(status='not_ready', adopted=())
+        values = (pair.get('config_at_open') or {}).get('values')
+        limits = self.opening_limits if values is None else self.opening_limits.restricted(values)
+        now = self.clock()
+        options = dict(max_age=float(limits.book_age_seconds), max_skew_ms=float(limits.book_skew_ms))
+        if len(keys) == 1:
+            token = ws.lease_ready(adopt_insts[0], now, **options)
+        else:
+            books, token = ws.read_books(adopt_insts, now, **options)
+            if books is None:
+                return dict(status='not_ready', adopted=())
+        if (not isinstance(token, BookToken) or any(len(ep) != 3 for ep in token.epochs)
+                or tuple(ep[0] for ep in token.epochs) != keys
+                or not all(ws.has_active_lease(k, generation=lease.generation) for k in keys)):
+            return dict(status='not_ready', adopted=())
+        if mode == 'shadow':
+            self._w7_diag['adopt_shadow_eligible'] += 1
+            return dict(status='shadow_eligible', adopted=keys)
+        if mode != 'live':
+            return dict(status='mode_off', adopted=())
+
+        epochs = {ep[0]: ep for ep in token.epochs}
+        with self.store.lock:
+            cur = self.store.get_pair(pair_id)
+            if (not self._w7_adopt_allowed(mode, w7_gen)
+                    or not self._w7_adopt_eligible(cur) or cur.get('maker_cid') != cid or cur.get('M_seen') != seen
+                    or (cur.get('maker_reservation') or {}).get('quantity') != qty
+                    or self.ws_session != session or self.phase3_version != version or self.ws_books is not ws
+                    or any(cur['leg_routes'].get(k) != 'rest' for k in keys)):
+                return dict(status='cas_conflict', adopted=())
+            hedge_key = self._hedge_key(cur)
+            updates = dict(leg_routes={**cur['leg_routes'], **dict.fromkeys(keys, 'ws')},
+                           lease_generation=lease.generation, ws_session=session, phase3_version=version)
+            if hedge_key in epochs:
+                updates.update(hedge_ws_epoch=list(epochs[hedge_key]), hedge_ws_session=session)
+            previous = {k: cur[k] for k in updates if k in cur}
+            if lease.is_expired(self.clock(), time.monotonic()):
+                return dict(status='skipped', reason='lease_expired')
+            prev = (previous, updates)
+            cur.update(updates)
+            self.store.pair(cur)
+
+        invalid = self.ws_books is not ws or self.ws_session != session
+        try:
+            self._ws_snapshot(adopt_insts, limits, [epochs[k] for k in keys])
+        except AdmissionError as error:
+            invalid |= error.reason in ('book_epoch', 'inactive_book', 'unknown_market')
+        now = self.clock()
+        for inst in adopt_insts:
+            key = inst.market.key
+            status = ws.hedge_stale_status(inst, now, options['max_age'], expected_epoch=epochs[key])[0]
+            invalid |= (status in ('book_epoch', 'inactive_book', 'unknown_market')
+                        or not ws.has_active_lease(key, generation=lease.generation))
+        if invalid or self.ws_books is not ws or self.ws_session != session:
+            if not self.revert_emergency_lease(pair_id, lease, prev=prev):
+                return dict(status='cas_conflict', adopted=())
+            self._w7_diag['adopt_rolled_back_epoch'] += 1
+            return dict(status='rolled_back_epoch', adopted=())
+        return dict(status='adopted', adopted=keys, prev=prev)
+
+    def emergency_lease_bound(self, pair_id, lease, adopted):
+        # Do not install a bus watch until the coordinator has committed the binding.
+        self._w7_diag['adopt_live_ok'] += 1
+        cur = self.store.get_pair(pair_id)
+        if (not cur or cur.get('lease_generation') != lease.generation
+                or cur.get('maker_phase') != 'RESTING' or cur.get('state') != 'OPENING'):
+            return
+        hedge_key = self._hedge_key(cur)
+        if hedge_key in adopted and self.ws_books is not None and self.ws_books.bus.has_market(hedge_key):
+            self._register_resting(cur, initial=False)
+
+    def revert_emergency_lease(self, pair_id, lease, *, prev=None) -> bool:
+        if prev is None:
+            return False
+        previous, updates = prev
+        with self.store.lock:
+            latest = self.store.get_pair(pair_id)
+            if (not latest or latest.get('state') in ('CLOSED', 'SKIPPED', 'FAILED', 'SHADOW')
+                    or latest.get('lease_generation') != lease.generation
+                    or any(latest.get(k) != v for k, v in updates.items())):
+                return False
+            for k in updates:
+                latest.pop(k, None)
+            latest.update(previous)
+            self.store.pair(latest)
+        return True
+
+    def set_w7_runtime(self, *, sentinel_mode, adopt_mode, runtime_sig=None):
+        self._w7_live_mode = sentinel_mode
+        self._w7_adopt_mode = adopt_mode
+        self._w7_runtime_sig = runtime_sig
+
+    def set_w7_runtime_checker(self, checker):
+        self._w7_runtime_checker = checker
+
+    def _w7_modes(self):
+        if self._w7_runtime_checker is not None:
+            try:
+                return self._w7_runtime_checker()
+            except Exception:
+                return 'off', 'off', None
+        return ('live' if self._w7_live_mode is None else self._w7_live_mode,
+                'live' if self._w7_adopt_mode is None else self._w7_adopt_mode, self._w7_gate_gen)
+
+    def _w7_live_allowed(self, w7_mode, w7_gen):
+        sentinel, _, gen = self._w7_modes()
+        return (w7_mode == sentinel == 'live' and self.phase3_mode == 3
+                and w7_gen == gen == self._w7_gate_gen and self._runtime_current())
+
+    def _w7_adopt_allowed(self, mode, w7_gen):
+        _, adopt, gen = self._w7_modes()
+        return ((mode == 'shadow' or mode == adopt == 'live') and self.phase3_mode >= 2
+                and w7_gen == gen == self._w7_gate_gen and self._runtime_current())
+
+    @staticmethod
+    def _w7_funding_fresh(row, now, ttl=60):
+        try:
+            return (isinstance(row, dict) and row.get('history_ok') is True and all(
+                not isinstance(row[k], bool) and 0 <= dec(now) - dec(row[k]) < ttl
+                for k in ('captured_at', 'history_captured_at')))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return False
+
+    def _w7_funding_cache_stamp(self, keys):
+        def _row_stamp(obj):
+            if isinstance(obj, dict):
+                return tuple(sorted((k, str(v)) for k, v in obj.items()))
+            if isinstance(obj, (tuple, list)):
+                return len(obj), tuple(_row_stamp(v) for v in obj)
+            return None if obj is None else str(obj)
+
+        def sample(owner, versions, names):
+            counters = getattr(owner, versions, None)
+            caches = [getattr(owner, name, None) for name in names]
+            return tuple((counters.get(key, 0) if counters is not None else None,
+                          *(_row_stamp(cache.get(key)) if isinstance(cache, dict) else None
+                            for cache in caches)) for key in keys)
+
+        warmer = self.prewarmer
+        lock = getattr(warmer, 'lock', None)
+        with lock if hasattr(lock, '__enter__') else nullcontext():
+            hot = (getattr(warmer, '_version_epoch', 0),
+                   sample(warmer, 'funding_versions', ('current', 'history', '_current', '_funding')))
+        lock = getattr(self.market, '_funding_lock', None)
+        with lock if hasattr(lock, '__enter__') else nullcontext():
+            cold = sample(self.market, '_funding_versions', ('_current_rates', '_settlements'))
+        return hot, cold
+
+    def _w7_funding(self, instruments, now=None):
+        now = self.clock() if now is None else now
+        instruments = tuple(instruments)
+        keys = tuple(i.market.key for i in instruments)
+        for _ in range(2):
+            before = self._w7_funding_cache_stamp(keys)
+            try:
+                rows = self._w7_funding_rows(instruments, now)
+            except AdmissionError:
+                if before == self._w7_funding_cache_stamp(keys):
+                    raise
+                continue
+            after = self._w7_funding_cache_stamp(keys)
+            if before == after:
+                return rows
+        raise AdmissionError('funding_unavailable')
+
+    def _w7_funding_rows(self, instruments, now):
+        rows = []
+        warmer = self.prewarmer
+        for inst in instruments:
+            try:
+                hot, = warmer.funding([inst], now)
+            except Exception:
+                hot = None
+            try:
+                cold, = self.market.phase3_funding([inst], now, cache_only=True)
+            except Exception:
+                cold = None
+            # A current publication can exist without a usable history window.
+            # Sample each cache under its own lock, never nest the two locks.
+            key = inst.market.key
+            snapshots = [hot, cold]
+            for owner, names, lock_name in (
+                    (warmer, ('current', '_current', '_funding'), 'lock'),
+                    (self.market, ('_current_rates',), '_funding_lock')):
+                for name in names:
+                    cache = getattr(owner, name, None)
+                    if isinstance(cache, dict):
+                        lock = getattr(owner, lock_name, None)
+                        with lock if hasattr(lock, '__enter__') else nullcontext():
+                            snapshots.append(cache.get(key))
+            try:
+                valid = [row for row in (hot, cold) if self._w7_funding_fresh(row, now)]
+                selected = max(valid, key=lambda row: dec(row['captured_at']), default=None)
+                if selected is None or any(dec(row['captured_at']) > dec(selected['captured_at'])
+                                           for row in snapshots if row is not None):
+                    raise AdmissionError('funding_unavailable')
+            except (TypeError, KeyError, ValueError, ArithmeticError):
+                raise AdmissionError('funding_unavailable') from None
+            rows.append(dict(selected))
+        return rows
+
+    @staticmethod
+    def _w7_funding_equivalent(fresh_rows, expected_rows):
+        fields = ('rate', 'interval', 'next', 'max_abs_24h', 'captured_at', 'history_captured_at')
+        try:
+            return (len(fresh_rows) == len(expected_rows) == 2
+                    and all(bool(fresh['history_ok']) == bool(expected['history_ok'])
+                            and all(dec(fresh[k]) == dec(expected[k]) for k in fields)
+                            for fresh, expected in zip(fresh_rows, expected_rows)))
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return False
+
+    def _require_w7_release_funding(self, rows, now):
+        if not rows or len(rows) != 2 or not all(self._w7_funding_fresh(row, now) for row in rows):
+            raise AdmissionError('funding_unavailable')
+        if any(dec(row['next']) - dec(now) < open_buffer_seconds(row) for row in rows):
+            raise AdmissionError('funding_unknown_or_near')
+
+    def _w7_peer_current(self, bundle, ex, now, max_age):
+        try:
+            meta = bundle.peer_tokens[ex]
+            inst = meta['inst']
+            stamp = meta['received_mono']
+            return (type(stamp) in (int, float) and stamp > 0 and 0 <= time.monotonic() - stamp <= max_age
+                    and self.ws_session is not None and meta['session'] == self.ws_session
+                    and inst == bundle.peer_instruments.get(ex)
+                    and meta['received_mono'] == bundle.peer_monos[ex]
+                    and inst.market.exchange == ex and self.ws_markets.get(inst.market.key) == inst
+                    and meta['received_at'] == bundle.peer_books[ex].received_at
+                    and meta['epoch'] is not None and self.ws_books.hedge_stale_status(
+                        inst, now, max_age, expected_epoch=meta['epoch'],
+                        **_supported_options(self.ws_books.hedge_stale_status, require_mono=True))[0] == 'fresh')
+        except (KeyError, IndexError, AttributeError, TypeError, ValueError):
+            return False
+
+    def _w7_check_bundle(self, bundle, instruments, limits):
+        if bundle is None:
+            raise AdmissionError('book_stale')
+        if (bundle.leg_instruments != tuple(instruments)
+                or bundle.mapping_at is not None and bundle.mapping_at != self.store.meta_at('mapping')):
+            raise AdmissionError('mapping_changed')
+        rev = getattr(bundle, 'mapping_rev', None)
+        if rev is not None:
+            with self.store.lock:
+                current_rev, _ = self.store.meta_with_revision('mapping')
+                if current_rev is None and isinstance(self.store, Store):
+                    # meta_with_revision bypasses the cache inside a claim transaction.
+                    row = self.store.db.execute(
+                        "SELECT rev, EXISTS(SELECT 1 FROM meta WHERE key='mapping') "
+                        "FROM meta_revision WHERE key='mapping'").fetchone()
+                    current_rev = (row[0], bool(row[1])) if row else (0, False)
+                if rev != current_rev:
+                    raise AdmissionError('mapping_changed')
+        now, mono = self.clock(), time.monotonic()
+        age = min(float(limits.book_age_seconds), 1.)
+        self._w7_check_book_times(bundle, age, now, mono)
+        if bundle.peer_books:
+            unique = self._optw3_unique_peers_for_base(
+                instruments[0].base, bundle.peer_books, self._optw3_confirmed_map(), self.market.mapping)
+            for ex in bundle.peer_books:
+                if not unique or ex not in unique or unique[ex][0] != bundle.peer_instruments.get(ex):
+                    raise AdmissionError('mapping_changed')
+                if bundle.peer_sources.get(ex) == 'ws' and not self._w7_peer_current(bundle, ex, now, age):
+                    raise AdmissionError('book_stale')
+
+    def _w7_check_book_times(self, bundle, age, now, mono):
+        def fresh(stamp):
+            return (type(stamp) in (float, int) and math.isfinite(stamp) and stamp > 0
+                    and 0 <= mono - stamp <= age)
+        if (len(bundle.books) != 2 or len(bundle.recv_mono or ()) != 2 or len(bundle.recv_wall or ()) != 2
+                or not all(fresh(t) for t in bundle.recv_mono)
+                or any(b is None or b.received_at != wall or self._optw3_book_exch_ts(b, now, age) is None
+                       for b, wall in zip(bundle.books, bundle.recv_wall))):
+            raise AdmissionError('book_stale')
+        for ex, book in bundle.peer_books.items():
+            if not fresh(bundle.peer_monos.get(ex)) or self._optw3_book_exch_ts(book, now, age) is None:
+                raise AdmissionError('book_stale')
+
+    def _w7_release_guard(self, pair, instruments, values, limits, final_now, *, posting=False, hedge=False):
+        fresh_funding = self._w7_funding(instruments, final_now)
+        grant = pair.get('optw3_funding_grant')
+        self._require_w7_release_funding(fresh_funding, final_now)
+        self._check_funding(limits, fresh_funding, values=values, now=final_now, instruments=instruments,
+                            grant=grant if hedge else None,
+                            allow_favorable=hedge or grant is not None)
+        for row in fresh_funding:
+            check_funding_blacklist_row(row)
+        final_now = self.clock()
+        self._w7_release_guard_memory(pair, fresh_funding, values, final_now, posting=posting)
+        return fresh_funding, final_now
+
+    def _w7_release_guard_memory(self, pair, fresh_funding, values, final_now, *, posting=False):
+        grant = pair.get('optw3_funding_grant')
+        self._require_w7_release_funding(fresh_funding, final_now)
+        if grant is not None and not favorable_settlement_horizon_ok(
+                fresh_funding, final_now, values.get('funding_stress_seconds')):
             raise AdmissionError('open_gate_changed')
-        self._w7_limits(self.opening_limits.restricted(values)).books(books, self.clock(), send=True)
+        if posting and (pair.get('expires_at') is None or not final_now < pair['expires_at']):
+            raise AdmissionError('open_gate_changed')
+
+    def _w7_final_gate(self, context, books, values, *, bundle=None, funding=None, posting=False):
+        prepared = self._w7_final_gate_prepare(context, books, values, bundle=bundle,
+                                               funding=funding, posting=posting)
+        self._w7_final_gate_memory(context, books, values, *prepared, self.clock(),
+                                   posting=posting, funding=funding)
+
+    def _w7_final_gate_prepare(self, context, books, values, *, bundle=None, funding=None, posting=False):
+        if not self._w7_live_allowed(context.get('w7_mode'), context.get('w7_gen')):
+            raise AdmissionError('open_gate_changed')
+        if bundle is None:
+            bundle = self._w7_peer_options(context)['sentinel_bundle']
+        if funding is None:
+            funding = context.get('funding')
+        limits = self._w7_limits(self.opening_limits.restricted(values))
+        raw = [self.market.mapping.get(i.market.key) for i in bundle.leg_instruments]
+        if len(raw) != 2 or None in raw:
+            raise AdmissionError('mapping_changed')
+        current = self.universe.resolve(raw)
+        if 'instruments' in context and [i.dump() for i in current] != context['instruments']:
+            raise AdmissionError('mapping_changed')
+        self._w7_check_bundle(bundle, current, limits)
+        # _w7_live_allowed calls _runtime_current, which reads SQLite. Capture
+        # the mode/version it validates before the final funding read.
+        limits._w7_runtime = (self.phase3_mode, self.phase3_version)
+        if not self._w7_live_allowed(context.get('w7_mode'), context.get('w7_gen')):
+            raise AdmissionError('open_gate_changed')
+        fresh, _ = self._w7_release_guard(context, current, values, limits, self.clock(), posting=posting)
+        if funding is not None and not self._w7_funding_equivalent(fresh, funding):
+            raise AdmissionError('funding_unavailable')
+        return bundle, limits, fresh
+
+    def _w7_final_gate_memory(self, context, books, values, bundle, limits, fresh_funding, final_now,
+                              *, posting=False, funding=None):
+        if (context.get('w7_gen') != self._w7_gate_gen or self.phase3_mode != 3
+                or limits._w7_runtime != (self.phase3_mode, self.phase3_version)):
+            raise AdmissionError('open_gate_changed')
+        self._w7_release_guard_memory(context, fresh_funding, values, final_now, posting=posting)
+        if funding is None:
+            funding = context.get('funding')
+        if funding is not None:
+            if not self._w7_funding_equivalent(fresh_funding, funding):
+                raise AdmissionError('funding_unavailable')
+            self._require_w7_release_funding(funding, final_now)
+        self._w7_check_book_times(bundle, min(float(limits.book_age_seconds), 1.), final_now, time.monotonic())
+        limits.books(books, final_now, send=True)
+
+    def _check_w7_shadow_risk_readonly(self, values):
+        with self.store.lock:
+            if (self.risk != 'RUN' or self.stops.reasons or self.store.meta('state') in ('HALTING', 'HALTED')
+                    or self.store.meta('account_snapshot_error')):
+                raise AdmissionError('open_gate_changed')
+            snapshot = self.account_cache.read()
+            now = self.clock()
+            if not 0 <= dec(now) - dec(snapshot['captured_at']) <= 10:
+                raise AdmissionError('account_snapshot_stale')
+            drop = min(self.limits.drop, dec(values['max_equity_drop_usd']))
+            if self.limits.program_scope:
+                loss = require_program_proof(self.store, snapshot, now, readonly=True)
+                daily, total = dec(loss['program_daily']), dec(loss['program_total'])
+                breached = total <= -drop
+            else:
+                loss = self.store.meta('account_loss_current', {})
+                daily, total = dec(loss.get('daily', 0)), dec(loss.get('total', 0))
+                baseline = self.store.meta('account_equity_baseline')
+                breached = any(dec(baseline[v]) - dec(q) >= drop
+                               for v, q in self.limits.equities(snapshot).items())
+            if breached or daily <= -dec(values['daily_loss_stop_usd']) or total <= -dec(values['total_loss_stop_usd']):
+                raise AdmissionError('runtime_loss_limit')
+            return snapshot
 
     def _w7_peer_options(self, pair):
         if pair.get('w7_source') != 'sentinel':
@@ -8272,20 +8723,17 @@ class Engine:
             raise AdmissionError('ws_covered')
         self._check_instrument_cooldowns(instruments)
         self._w7_check_capacity(base, values)
-        self._check_review_risk(values)
-        baseline = self._require_pair_baseline(base, instruments, persist_unchanged=False)
+        self._check_w7_shadow_risk_readonly(values)
+        baseline = self._require_pair_baseline(base, instruments, persist_unchanged=False,
+                                               read_only=True)
         limits.flat(baseline)
         fees = self.fees_for(instruments)
         turnovers = self.check_cached_volumes(instruments, values)
-        funding = self._phase3_funding(instruments, cache_only=True)
-        if (not isinstance(funding, (list, tuple)) or len(funding) != 2
-                or any(not isinstance(row, dict) or not row for row in funding)):
-            raise AdmissionError('funding_unavailable')
+        funding = self._w7_funding(instruments)
         now = self.clock()
         self._check_funding(limits, funding, values=values, now=now, instruments=instruments, record_diag=False)
         for row in funding:
-            if (row.get('history_ok') is not True
-                    or not 0 <= dec(now) - dec(row['captured_at']) < dec(LIVE_FUNDING_TTL)
+            if (not self._w7_funding_fresh(row, now)
                     or dec(row['next']) - dec(now) < open_buffer_seconds(row)):
                 raise AdmissionError('funding_unknown_or_near')
             check_funding_blacklist_row(row)
@@ -8293,13 +8741,20 @@ class Engine:
                                     sentinel_bundle=bundle, fast_io=fast_io)
         return (*review, funding, turnovers)
 
-    def ingest_sentinel(self, hint, bundle, *, w7_mode='shadow', w7_gen=None, fast_io=None) -> dict:
+    def ingest_sentinel(self, hint, bundle, *, w7_mode='shadow', w7_gen=None, fast_io=None,
+                        post_leverage=False, expected_stop_epoch=None) -> dict:
+        with self._coordinator_lock:
+            return self._review_sentinel_locked(hint, bundle, w7_mode, w7_gen, fast_io,
+                                                post_leverage, expected_stop_epoch)
+
+    def _review_sentinel_locked(self, hint, bundle, w7_mode, w7_gen, fast_io, post_leverage, expected_stop_epoch):
         try:
             if w7_mode not in ('shadow', 'live') or (w7_gen is not None and w7_gen != self._w7_gate_gen):
                 raise AdmissionError('w7_mode_or_gen_invalid')
             # Pin an omitted generation as well, so a mid-review switch invalidates this call.
             gen = self._w7_gate_gen if w7_gen is None else w7_gen
-            return self._ingest_sentinel(hint, bundle, w7_mode, gen, fast_io)
+            return self._ingest_sentinel(hint, bundle, w7_mode, gen, fast_io,
+                                         post_leverage, expected_stop_epoch)
         except AdmissionError as error:
             reason = error.reason
         except ValueError as error:
@@ -8309,7 +8764,13 @@ class Engine:
         _inc_bounded(self._w7_diag, f'reject:{reason}')
         return dict(status='rejected', reason=reason, pair_id=None)
 
-    def _ingest_sentinel(self, hint, bundle, mode, gen, fast_io):
+    def _ingest_sentinel(self, hint, bundle, mode, gen, fast_io, post_leverage, expected_stop_epoch):
+        initial_stop_epoch = self._stop_epoch
+        live_eligible = self._w7_live_allowed(mode, gen)
+        if gen != self._w7_gate_gen:
+            raise AdmissionError('w7_mode_or_gen_invalid')
+        if post_leverage and (not live_eligible or expected_stop_epoch != initial_stop_epoch):
+            raise AdmissionError('open_gate_changed')
         keys = (hint.buy_key, hint.sell_key)
         mapping = self.market.mapping
         if any(k not in mapping for k in keys):
@@ -8324,6 +8785,7 @@ class Engine:
             raise ValueError('config_unreadable')
         values = config['values']
         instruments = self.universe.resolve(raw)
+        self._w7_check_bundle(bundle, instruments, self.opening_limits.restricted(values))
         for key, original, inst in zip(keys, raw, instruments):
             if inst.market.key != key or inst.market.market_type != 'future':
                 raise AdmissionError('market_unmapped')
@@ -8337,35 +8799,41 @@ class Engine:
         if self.bases and base not in self.bases:
             raise ValueError('base_not_whitelisted')
         started = self.clock()
-        initial_stop_epoch = self._stop_epoch
         pending_leverage = None
         check = self.accounts.check_instruments
+        opts = _supported_options(check, use_cached_settings=True, cache_only=True)
+        if post_leverage:
+            opts['allow_snapshot_cache'] = False
         try:
-            check(instruments, **_supported_options(check, use_cached_settings=True, cache_only=True))
+            check(instruments, **opts)
         except LeverageMismatch as mismatch:
+            if post_leverage:
+                raise AdmissionError('open_gate_changed') from None
             pending_leverage = mismatch
 
         books, fill, evidence, maker_entry, funding, turnovers = self._w7_review(
             instruments, config, bundle, fast_io)
-        if not self._w7_live_allowed(mode, gen):
+        if not live_eligible or not self._w7_live_allowed(mode, gen):
             _inc_bounded(self._w7_diag, 'shadow_qualified_maker' if maker_entry else 'shadow_qualified_taker')
             return dict(status='shadow_qualified', reason=None, pair_id=None,
                         maker_entry=maker_entry, instruments=instruments)
 
-        context = dict(source='sentinel', w7_source='sentinel', w7_gen=gen,
+        context = dict(source='sentinel', w7_source='sentinel', w7_gen=gen, w7_mode=mode,
                        leg_routes={i.market.key: 'rest' for i in instruments})
+        if fill.get('optw3_funding_grant') is not None:
+            context['optw3_funding_grant'] = fill['optw3_funding_grant']
         if pending_leverage is not None and (self.live or self.executor.live):
             def leverage_can_open():
                 try:
                     if not self._w7_live_allowed(mode, gen):
                         return False
-                    snapshot = self._check_review_risk(values)
+                    snapshot = self._check_w7_shadow_risk_readonly(values)
                     with self.executor.lock, self.store.lock:
                         if (isinstance(snapshot, dict) and snapshot.get('snapshot_version') is not None
                                 and self.store.meta('account_snapshot_version') != snapshot['snapshot_version']):
                             return False
                         if self.limits.program_scope:
-                            require_program_proof(self.store, snapshot, self.clock())
+                            require_program_proof(self.store, snapshot, self.clock(), readonly=True)
                         self._check_open_config(config)
                         for inst in instruments:
                             self.external.check_order(dict(instrument=inst.dump()))
@@ -8374,7 +8842,18 @@ class Engine:
                             lambda: self._w7_live_allowed(mode, gen), started, initial_stop_epoch=initial_stop_epoch)
                         if block is not None:
                             return False
-                        self._w7_final_gate(context, books, values)
+                        prepared = self._w7_final_gate_prepare(context, books, values, bundle=bundle, funding=funding)
+                        final_now = self.clock()
+                        if (not isinstance(snapshot, dict) or 'captured_at' not in snapshot
+                                or not 0 <= dec(final_now) - dec(snapshot['captured_at']) <= 10):
+                            return False
+                        quotes = {inst.spec.quote for inst in instruments}
+                        if quotes - NATIVE_USD:
+                            self._trading_fx_band(instruments, final_now, snapshot=snapshot)
+                        fx = snapshot.get('external_fx', {})
+                        for coin in fx.keys() - quotes:
+                            usd_value(dec(1), coin, fx, final_now, upper=True)
+                        self._w7_final_gate_memory(context, books, values, *prepared, final_now, funding=funding)
                         return True
                 except Exception:
                     return False
@@ -8385,26 +8864,14 @@ class Engine:
                                                   instruments=instruments)
             if not self._w7_live_allowed(mode, gen) or not self.can_open():
                 raise AdmissionError('open_gate_changed')
-            check(instruments, allow_snapshot_cache=False,
-                  **_supported_options(check, use_cached_settings=True, cache_only=True))
-            if not callable(getattr(fast_io, 'prepare', None)):
-                raise AdmissionError('book_stale')
-            self._check_open_config(config)
-            if any(self.market.mapping.get(k) != i for k, i in zip(keys, raw)) or self.universe.resolve(raw) != instruments:
-                raise AdmissionError('market_unmapped')
-            peers = self._optw3_unique_peers_for_base(
-                base, set(BATCH_URLS) - venues - {'aster'}, self._optw3_confirmed_map(), self.market.mapping)
-            cold_peers = [i for i, _ in (peers or {}).values() if self.ws_markets.get(i.market.key) != i]
-            fresh = fast_io.prepare(instruments, cold_peers, deadline_mono=time.monotonic() + .4)
-            if fresh is None or fresh is bundle or fresh.books is bundle.books:
-                raise AdmissionError('book_stale')
-            bundle = fresh
-            books, fill, evidence, maker_entry, funding, turnovers = self._w7_review(
-                instruments, config, bundle, fast_io)
+            if self._stop_epoch != initial_stop_epoch:
+                raise AdmissionError('open_gate_changed')
+            return dict(status='needs_reprepare', reason='post_leverage_reprepare', pair_id=None,
+                        instruments=instruments, hint=hint, w7_gen=gen, stop_epoch=initial_stop_epoch)
 
         if not self.can_open() or self._stop_epoch != initial_stop_epoch or self.ws_covered(instruments):
             raise AdmissionError('open_gate_changed')
-        self._w7_final_gate(context, books, values)
+        self._w7_final_gate(context, books, values, bundle=bundle, funding=funding)
         identity = 'sentinel-' + uuid.uuid4().hex
         # The synchronous send/release gates revalidate peers without persisting their depth.
         self._w7_opening_bundles[identity] = bundle
@@ -8419,8 +8886,17 @@ class Engine:
                     pair = self._execute_taker_open(pair, context, stack, claim=True)
         finally:
             self._w7_opening_bundles.pop(identity, None)
-        if pair['state'] == 'SKIPPED':
-            raise AdmissionError(pair.get('release_rejection') or pair.get('send_rejection') or 'open_gate_changed')
+        if pair and pair.get('state') == 'SHADOW':
+            return dict(status='shadow_opened', reason=None, pair_id=pair['id'],
+                        maker_entry=maker_entry, instruments=instruments)
+        if (pair is None or pair.get('state') in ('CLOSED', 'SKIPPED', 'FAILED')
+                or pair.get('w7_double_rejected')):
+            rejected = pair or {}
+            reason = (rejected.get('release_rejection') or rejected.get('send_rejection')
+                      or rejected.get('cancel_reason') or rejected.get('exit_reason')
+                      or ('maker_rejected' if maker_entry else 'taker_rejected'))
+            _inc_bounded(self._w7_diag, f'reject:{reason}')
+            return dict(status='rejected', reason=reason, pair_id=rejected.get('id'))
         _inc_bounded(self._w7_diag, 'opened_maker' if maker_entry else 'opened_taker')
         return dict(status='opened', reason=None, pair_id=pair['id'], maker_entry=maker_entry, instruments=instruments)
 
@@ -9220,6 +9696,12 @@ class Engine:
             if (ws_legs or sentinel) and pair['state'] == 'OPENING':
                 pair['state'] = 'SKIPPED'
                 self.store.pair(pair)
+        double_rejected = (sentinel and len(results) == 2 and all(
+            o['state'] == 'REJECTED' and dec(o.get('filled', '0')) == 0 for o in results))
+        if double_rejected and not self.live and pair.get('remaining') == ['0', '0']:
+            pair.update(state='CLOSED', closed_at=self.clock())
+            self.store.pair(pair)
+            return pair
         if not self.live and pair['state'] != 'SKIPPED':
             pair['state']='SHADOW'
             self.store.pair(pair)
@@ -9238,6 +9720,8 @@ class Engine:
             self.alert('unknown_order')
         else:
             self.balance(pair)
+        if double_rejected and pair.get('remaining') == ['0', '0']:
+            return dict(pair, w7_double_rejected=True)
         return pair
 
     def _commit_watch_open(self, item, pair, instruments, fees):
@@ -9350,7 +9834,10 @@ class Engine:
                             fill['fx_band'] = deepcopy(require_trading_fx(fill['fx_band'], now, coin='USDC'))
                         else:
                             fill['fx_band'] = deepcopy(self._trading_fx_band(instruments, now))
-                    expires_at = now + float(values['maker_ttl_seconds'])
+                    ttl = float(values['maker_ttl_seconds'])
+                    if context and context.get('w7_source') == 'sentinel':
+                        ttl = min(ttl, 12)
+                    expires_at = now + ttl
                     if quote.get('optw3_funding_grant') is not None:
                         stress_raw = values.get('funding_stress_seconds')
                         stress_eff = max(600, stress_raw if type(stress_raw) is int else 0)
@@ -9359,7 +9846,7 @@ class Engine:
                         if expires_at <= now:
                             raise ValueError('open_gate_changed')
                     if context and context.get('w7_source') == 'sentinel':
-                        self._w7_final_gate(context, books, values)
+                        self._w7_final_gate(context, books, values, bundle=self._w7_opening_bundles.get(identity), funding=funding)
                     if claim_ws is not None:
                         self._claim_ws(*claim_ws)
                 except Exception as exc:
@@ -9442,11 +9929,17 @@ class Engine:
                             if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
                                 raise ValueError('open_gate_changed')
                             self.limits.check_order(order)
-                            if getattr(getattr(self, 'settings', None), 'ceilings', None):
+                            sentinel = pair.get('w7_source') == 'sentinel'
+                            if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
                                 self._check_open_config(config)
+                            prepared = None
+                            if sentinel:
+                                prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
                             final_now = self.clock()
                             if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
                                 raise ValueError('open_gate_changed')
+                            if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
+                                raise ValueError('account_snapshot_stale')
                             if isinstance(snap_post, dict) and 'captured_at' in snap_post:
                                 cap_at = snap_post.get('captured_at')
                                 if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
@@ -9464,8 +9957,8 @@ class Engine:
                             self.opening_limits.restricted(pair['config_at_open']['values']).books(
                                 used_books, final_now, send=True
                             )
-                            if pair.get('w7_source') == 'sentinel':
-                                self._w7_final_gate(pair, used_books, values)
+                            if prepared is not None:
+                                self._w7_final_gate_memory(pair, used_books, values, *prepared, final_now, posting=True)
                         except Exception as error:
                             maker_reject['stage'] = 'release'
                             maker_reject['reason'] = _reject_reason(error)
@@ -9514,7 +10007,13 @@ class Engine:
         else:
             pair['maker_phase'] = 'RECOVERY'
             self.alert('unknown_order')
-        self.store.pair(pair)
+        with self.store.lock:
+            current = self.store.get_pair(pair['id']) or {}
+            for name in ('manual_close_requested', 'manual_close_request_id', 'manual_close_requested_at',
+                         'manual_close_allow_close_position_api', 'exit_reason'):
+                if name in current:
+                    pair[name] = current[name]
+            self.store.pair(pair)
         if order['state'] == 'REJECTED':
             self._reconcile_maker_done(pair)
         return pair
@@ -9549,6 +10048,8 @@ class Engine:
             check_open_excluded_exchanges(instruments)
             self._check_instrument_cooldowns(instruments, allow_replay=False)
             req_opts = dict(persist_unchanged=False)
+            if pair.get('w7_source') == 'sentinel':
+                req_opts['read_only'] = True
             if (baseline_hint is not None
                     and method_unhooked(self, '_require_pair_baseline', _ORIG_ENGINE_REQUIRE_PAIR_BASELINE)):
                 req_opts['baseline_hint'] = baseline_hint
@@ -9780,6 +10281,13 @@ class Engine:
                     raise ValueError('review_rejected')
         if self.shutdown_requested or self.risk not in ('RUN', 'REFRESH_PENDING') or (posting and self.risk != 'RUN'):
             raise ValueError('open_gate_changed')
+        if posting and pair.get('w7_source') == 'sentinel':
+            self._w7_final_gate(pair, books, values, posting=True)
+        elif pair.get('w7_source') == 'sentinel':
+            fresh_funding, final_now = self._w7_release_guard(pair, instruments, values, limits, self.clock(), hedge=True)
+            if not self._w7_funding_equivalent(fresh_funding, pair['funding']):
+                raise AdmissionError('funding_unavailable')
+            self._require_w7_release_funding(pair['funding'], final_now)
         return books
 
     def _maker_stopped(self, pair):
@@ -10029,7 +10537,15 @@ class Engine:
             cur_ep = cur_rev = cur_ex = None
         if not is_ws_bound:
             pair.pop('hedge_retry_watermark', None)
+            if not isinstance(pair.get('leg_routes'), dict):
+                pair.pop('rest_hedge_retry_anchor', None)
+                return
+            pair['rest_hedge_retry_anchor'] = dict(
+                cid=str(cid), attempt=int(pair.get('hedge_attempts') or 0), confirm_clock=str(dec(confirm_clock)),
+                ioc_book_exchange_at=str(prev_book_exch) if prev_book_exch is not None else None)
+            self._set_hedge_retry_confirm_mono(pair['id'], cid, confirm_mono)
             return
+        pair.pop('rest_hedge_retry_anchor', None)
         pair['hedge_retry_watermark'] = dict(
             cid=str(cid),
             attempt=int(pair.get('hedge_attempts') or 0),
@@ -10104,7 +10620,9 @@ class Engine:
         if not isinstance(pair, dict):
             return
         pair.pop('hedge_retry_watermark', None)
+        pair.pop('rest_hedge_retry_anchor', None)
         pair.pop('pending_hedge_book_exch_at', None)
+        pair.pop('hedge_track_frozen', None)
         pid = pair.get('id')
         if pid is None:
             return
@@ -10129,19 +10647,27 @@ class Engine:
             return False, 'missing_watermark'
         if wm.get('attempt') != int(pair.get('hedge_attempts') or 0):
             return False, 'attempt_mismatch'
-        if wm.get('ws_session') != self.ws_session or wm.get('phase3_version') != self.phase3_version:
-            return False, 'session_or_version_mismatch'
+        pure_rest = (isinstance(pair.get('leg_routes'), dict) and wm == pair.get('rest_hedge_retry_anchor')
+                     and self._leg_route(pair, hedge_inst) == 'rest'
+                     and 'hedge_retry_watermark' not in pair)
+        if pure_rest:
+            if wm.get('ioc_book_exchange_at') is None:
+                return False, 'missing_exchange_anchor'
+        else:
+            if wm.get('ws_session') != self.ws_session or wm.get('phase3_version') != self.phase3_version:
+                return False, 'session_or_version_mismatch'
+            expected_ep = self._expected_hedge_epoch(pair, hedge_inst.market.key)
+            wm_ep = wm.get('epoch')
+            if expected_ep is None or wm_ep is None or tuple(wm_ep) != tuple(expected_ep):
+                return False, 'epoch_mismatch'
         wm_cid = wm.get('cid')
         if not isinstance(wm_cid, str) or not wm_cid:
             return False, 'missing_cid'
-        expected_ep = self._expected_hedge_epoch(pair, hedge_inst.market.key)
-        wm_ep = wm.get('epoch')
-        if expected_ep is None or wm_ep is None or tuple(wm_ep) != tuple(expected_ep):
-            return False, 'epoch_mismatch'
         if wm.get('confirm_clock') is None:
             return False, 'missing_confirm_clock'
         confirm_mono = self._get_hedge_retry_confirm_mono(pair['id'], wm_cid)
-        if confirm_mono is None or req_start_mono < confirm_mono:
+        if (confirm_mono is None or not math.isfinite(confirm_mono)
+                or not math.isfinite(req_start_mono) or req_start_mono < confirm_mono):
             return False, 'pre_confirm_rest'
         try:
             bdict = maker.book_dict(rest_book)
@@ -10559,18 +11085,22 @@ class Engine:
             return False, cur_epoch, 'book_stale'
         return True, cur_epoch, ws_reason
 
-    def _recheck_live_rest_meta_memory(self, pair, meta, max_age) -> bool:
-        """纯内存终检：不触 DB/WS，确保采时后 fetched_mono、gen 与 fault_ver 仍未漂移。"""
+    def _recheck_live_rest_meta_memory(self, pair, meta, max_age, *, blocking=True) -> bool:
+        """最终采时后仅允许尝试取锁，竞争时拒发，避免等待使 TTL 失准。"""
         if not isinstance(meta, dict) or meta.get('gen') is None or meta.get('fault_ver') is None:
             return False
         lock = getattr(self, '_stale_prefetch_lock', None)
         if lock is None:
             return False
         order_key = self._stale_order_key(pair)
-        with lock:
+        if not lock.acquire(blocking=blocking):
+            return False
+        try:
             active_gen = self._stale_prefetch_active_gen.get(order_key)
             cur_fault_ver = getattr(self, '_stale_fault_ver', 0)
             faults = self._stale_order_faults.get(active_gen) if active_gen is not None else None
+        finally:
+            lock.release()
         if active_gen != meta['gen'] or cur_fault_ver != meta['fault_ver'] or (faults is not None and faults[0]):
             return False
         fetched_mono = meta.get('fetched_mono')
@@ -11187,6 +11717,15 @@ class Engine:
         self._record_maker_transition(pair, phase)
         return result
 
+    def _w7_resting_funding_breach(self, pair, instruments, now):
+        try:
+            values = pair['config_at_open']['values']
+            rows, now = self._w7_release_guard(pair, instruments, values, self.opening_limits.restricted(values), now)
+            pair['funding'] = rows
+            return is_funding_near_open(rows, now)
+        except Exception:
+            return True
+
     def _advance_maker(self, pair, *, urgent=False, allow_live_sync=False):
         phase, now = pair['maker_phase'], self.clock()
         reservation = pair['maker_reservation']
@@ -11287,7 +11826,11 @@ class Engine:
         if phase in ('RESTING','CANCEL_PENDING'):
             row = self.executor.order(pair['maker_cid'])
             deferred_urgent_cache_miss = False
+            sentinel = pair.get('w7_source') == 'sentinel'
             if phase == 'RESTING':
+                if sentinel and self._w7_resting_funding_breach(pair, instruments, self.clock()):
+                    self._cancel_maker(pair, row, 'funding_near')
+                    return
                 fault = self.ws_books and self.ws_books.bus.hedge_fault(instruments[hedge_leg].market.key)
                 if fault:
                     self._snapshot_hedge_faults(pair)
@@ -11307,10 +11850,13 @@ class Engine:
                         if not ok:
                             self._cancel_maker(pair, row, reason)
                             return
-                funding_near = is_funding_near_open(pair['funding'], now)
                 has_f_grant = pair.get('optw3_funding_grant') is not None
-                if not funding_near and (has_f_grant or any(dec(s['next']) - dec(now) < 1800 for s in pair['funding'])):
-                    # 处于 600s..1800s 低费率 1h 宽限带内或持 F 级顺风授权时，读取最新缓存资费并复核安全窗口。
+                funding_near = (self._w7_resting_funding_breach(pair, instruments, self.clock()) if sentinel
+                                else is_funding_near_open(pair['funding'], now))
+                if sentinel:
+                    now = self.clock()
+                elif not funding_near and (
+                        has_f_grant or any(dec(s['next']) - dec(now) < 1800 for s in pair['funding'])):
                     try:
                         live_funding = self._phase3_funding(instruments, cache_only=True)
                     except Exception:
@@ -11388,6 +11934,8 @@ class Engine:
                 self._cancel_maker(pair,row,'fill_lock_cancel')
             elif seen and now-pair.setdefault('oldest_unhedged_at', now) >= 1:
                 self._cancel_maker(pair,row,'dust_timeout')
+            elif sentinel and self._w7_resting_funding_breach(pair, instruments, self.clock()):
+                self._cancel_maker(pair, row, 'funding_near')
             elif phase == 'RESTING' and now >= pair['expires_at']:
                 self._cancel_maker(pair,row,'maker_ttl')
             else:
@@ -11448,6 +11996,9 @@ class Engine:
                         self._snapshot_hedge_faults(pair)
                     fetched_book = fetch_book(allow_rest_bridge=(mode == 'live' and is_ws_hedge and not cur_fault),
                                               bridge_fault=cur_fault)
+                    if sentinel and self._w7_resting_funding_breach(pair, instruments, self.clock()):
+                        self._cancel_maker(pair, row, 'funding_near')
+                        return
                     if (not cur_fault and allow_live_sync and mode == 'live' and is_ws_hedge
                             and fetched_book is None and fetch_bridge_tag == 'cache_miss'):
                         grace_ok, need_sync_submit, sync_gen, sync_epoch, sync_tok, sync_fver = (
@@ -11534,16 +12085,61 @@ class Engine:
             elif self._maker_stopped(pair) or quantity < minimum or pair['hedge_attempts'] >= 2:
                 pair['maker_phase'] = 'REDUCING'
             else:
+                if (isinstance(pair.get('leg_routes'), dict) and not pair['hedge_attempts']
+                        and not pair.get('hedge_track_frozen')):
+                    pair['hedge_track_frozen'] = True
+                    self.store.pair(pair)
                 live_rest_meta_box = [None]
                 causal_retry_active, causal_wm = self._active_hedge_retry_watermark(pair, instruments[hedge_leg])
                 causal_sync_budget = dict(
                     fetches=0, other_fetches=0, deadline_mono=time.monotonic() + 0.6,
                     last_meta=None, other_books={},
                 )
+                rest_anchor = pair.get('rest_hedge_retry_anchor')
+                rest_retry = (pair['hedge_attempts'] >= 1 and not causal_retry_active
+                              and isinstance(pair.get('leg_routes'), dict))
+
+                def rest_retry_valid(book):
+                    return (book is causal_sync_budget.get('rest_book')
+                            and self._rest_book_satisfies_retry_watermark(
+                                pair, instruments[hedge_leg], book, rest_anchor,
+                                req_start_mono=causal_sync_budget.get('req_start_mono'))[0])
+
                 def _load_release_books():
                     live_rest_meta_box[0] = None
                     loaded = [None, None]
                     ws_legs = self._ws_legs_for(pair, instruments) if self.phase3_mode >= 2 else []
+                    if rest_retry:
+                        # One REST request budget across both legs and any UNSENT reprice.
+                        if 'rest_book' not in causal_sync_budget:
+                            indices = [hedge_leg]
+                            if self._leg_route(pair, instruments[maker_leg]) == 'rest':
+                                indices.append(maker_leg)
+                            targets = [instruments[n] for n in indices]
+                            req_start_mono = time.monotonic()
+                            remaining = causal_sync_budget['deadline_mono'] - req_start_mono
+                            if remaining < .05:
+                                return loaded
+                            fetched = self.fetch_opening_books(targets, timeout_seconds=min(.6, remaining))
+                            if time.monotonic() > causal_sync_budget['deadline_mono']:
+                                return loaded
+                            causal_sync_budget['other_books'].update(zip(indices, fetched))
+                            causal_sync_budget.update(req_start_mono=req_start_mono,
+                                rest_book=causal_sync_budget['other_books'].get(hedge_leg))
+                        if not rest_retry_valid(causal_sync_budget['rest_book']):
+                            return loaded
+                        for n, book in causal_sync_budget['other_books'].items():
+                            loaded[n] = book
+                            if book is not None:
+                                pair['last_books'][n] = book.to_dict()
+                        if instruments[maker_leg] in ws_legs:
+                            try:
+                                m_books, _ = self._ws_snapshot([instruments[maker_leg]],
+                                    self.opening_limits.restricted(pair['config_at_open']['values']))
+                                loaded[maker_leg] = m_books[0]
+                            except AdmissionError:
+                                pass
+                        return loaded
                     if self.phase3_mode >= 2:
                         # 已绑定 WS 因果水位的对冲腿退订 ws_markets 后绝不可降级走普通 other REST 绕过校验。
                         if causal_retry_active and instruments[hedge_leg] not in ws_legs:
@@ -11801,6 +12397,11 @@ class Engine:
                 cur_quantity = quantity
                 for attempt_idx in range(2):
                     release_books = _load_release_books()
+                    if rest_retry and release_books[hedge_leg] is None:
+                        pair['hedge_rejection'] = dict(stage='select', reason='maker_hedge_book_stale')
+                        self.store.event('HEDGE_REJECTED', dict(pair_id=pair['id'], **pair['hedge_rejection']))
+                        pair['maker_phase'] = 'REDUCING'
+                        return
                     hedge_price = reservation['hedge_limit_price']
                     select_note = None
                     if 'hedge_emergency_limit_price' in reservation:
@@ -11897,6 +12498,8 @@ class Engine:
                                     lim_rel = self.opening_limits.restricted(pair['config_at_open']['values'])
                                     h_res_rel = dict(reservation, hedge_limit_price=str(h_px_rel))
                                     final_hedge_book = used_books[hedge_leg]
+                                    if rest_retry and not rest_retry_valid(final_hedge_book):
+                                        raise AdmissionError('book_stale')
                                     used_rest_post_db = (
                                         live_rest_meta_box[0] is not None
                                         and final_hedge_book is live_rest_meta_box[0]['book']
@@ -11966,11 +12569,21 @@ class Engine:
                                             if sw_exec_px > hedge_exec_native_px:
                                                 self._inc_causal_retry_diag('causal_retry_post_db_sell_reject')
                                                 raise ValueError('maker_adverse_book')
+                                    check_rest = used_rest_post_db and not switched_to_ws_post_db
+                                    if check_rest and not self._recheck_live_rest_meta_memory(
+                                            pair, live_rest_meta_box[0], lim_rel.book_age_seconds):
+                                        raise ValueError('maker_adverse_book')
+                                    w7_fresh_funding = None
+                                    if pair.get('w7_source') == 'sentinel':
+                                        w7_values = pair['config_at_open']['values']
+                                        w7_fresh_funding, _ = self._w7_release_guard(
+                                            pair, instruments, w7_values, lim_rel, self.clock(), hedge=True)
+                                        if not self._w7_funding_equivalent(w7_fresh_funding, pair['funding']):
+                                            raise AdmissionError('funding_unavailable')
                                     final_now = self.clock()
-                                    if used_rest_post_db and not switched_to_ws_post_db:
-                                        if not self._recheck_live_rest_meta_memory(
-                                                pair, live_rest_meta_box[0], lim_rel.book_age_seconds):
-                                            raise ValueError('maker_adverse_book')
+                                    if check_rest and not self._recheck_live_rest_meta_memory(
+                                            pair, live_rest_meta_box[0], lim_rel.book_age_seconds, blocking=False):
+                                        raise ValueError('maker_adverse_book')
                                     nu_rel_kw = {}
                                     if (hedge_leg == 1 and instruments[hedge_leg].spec.quote != 'USDT'
                                             and 'hedge_exec_max_usd' in reservation):
@@ -12010,6 +12623,9 @@ class Engine:
                                              or dec(row['next']) - dec(final_now) < open_buffer_seconds(row)
                                              for row in pair['funding']):
                                         raise ValueError('open_gate_changed')
+                                    if w7_fresh_funding is not None:
+                                        self._w7_release_guard_memory(pair, w7_fresh_funding, w7_values, final_now)
+                                        self._require_w7_release_funding(pair['funding'], final_now)
                                 except Exception as error:
                                     hedge_reject['stage'] = 'release'
                                     hedge_reject['reason'] = self._sanitize_reject_reason(error)
@@ -12057,6 +12673,7 @@ class Engine:
                     else:
                         pair.pop('pending_hedge_book_exch_at', None)
                     pair.pop('hedge_retry_watermark', None)
+                    pair.pop('rest_hedge_retry_anchor', None)
                     return [row]
             return
         if phase in ('RESERVED','POST_SENT','RECOVERY'):
@@ -13227,6 +13844,8 @@ class Engine:
             for p in self.store.pairs(active=True):
                 try:
                     if p.get('maker_phase') not in (None,'DONE'):
+                        if p.get('maker_phase') == 'HEDGE_PENDING':
+                            self._clear_hedge_retry_state(p)
                         if next(self.executor.iter_orders(pair_id=p['id'], states=(*NONTERMINAL, 'INTENT')),None):
                             p['maker_phase']='RECOVERY'
                             self.store.pair(p)

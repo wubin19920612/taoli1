@@ -31,7 +31,7 @@ def make_plan(instruments, **overrides):
         plan_gen=7, instruments_by_key={i.market.key: i for i in instruments},
         volumes_by_key={i.market.key: 2_000_000 for i in instruments}, baseline_states={},
         cooldown_keys=frozenset(), ws_covered_edges=frozenset(), ws_covered_keys=frozenset(),
-        excluded_exchanges=frozenset(), min_excess_bps=10, min_target_net_bps=10,
+        excluded_exchanges=frozenset(), min_excess_bps=10, min_target_net_bps=5,
         min_quote_volume_usd=1_000_000, max_baseline_bps=50, max_baseline_mad_bps=10,
         max_open_tick_bps=15, fee_bps_by_exchange=dict.fromkeys(VENUES, 0.0),
     )
@@ -216,14 +216,32 @@ class SentinelScanTests(unittest.TestCase):
     def test_dual_thresholds_and_prewarm_band(self):
         plan, quotes = market_round({'BTC': 0.2})
         plan = replace(plan, fee_bps_by_exchange={'binance': 2, 'bybit': 2})
-        for excess, target, triggered, warmed in ((19, 11, 1, True), (21, 11, 0, True),
-                                                   (19, 13, 0, True), (19, 23, 0, True), (19, 25, 0, False)):
+        for excess, target, triggered, warmed in ((11, 1, 1, True), (13, 1, 0, True),
+                                                   (11, 3, 0, True), (11, 5, 0, False), (25, 1, 0, False)):
             with self.subTest(excess=excess, target=target):
                 hints, prewarm = self.scan(replace(plan, min_excess_bps=excess, min_target_net_bps=target), quotes)
                 self.assertEqual(len(hints), triggered)
                 self.assertCountEqual(prewarm, list(quotes) if warmed else [])
                 if hints:
                     self.assertAlmostEqual(hints[0].est_net_bps, 12)
+
+    def test_partial_convergence_does_not_cover_round_trip_fees(self):
+        plan, quotes = market_round({'BTC': .30})
+        plan = replace(plan, fee_bps_by_exchange={}, min_excess_bps=5, min_target_net_bps=5)
+        # 30 bp excess, 24 bp fees: full net +6 bp, half-convergence net -9 bp.
+        self.assertEqual(self.scan(plan, quotes), ([], []))
+        (hint,), _ = self.scan(replace(plan, convergence_fraction=1.0), quotes)
+        self.assertAlmostEqual(hint.est_net_bps, 6)
+
+    def test_cross_quote_buffer_applies_to_both_thresholds(self):
+        buy = contract('binance', 'BTC')
+        sell = contract('bybit', 'BTC', quote='USDC')
+        quotes = {buy.market.key: quote_for(100, 100.1), sell.market.key: quote_for(100.2, 100.25)}
+        plan = make_plan([buy, sell], baseline_states={v2(buy, sell): state()})
+        (hint,), _ = self.scan(plan, quotes)
+        self.assertAlmostEqual(hint.est_net_bps, 17.5)
+        self.assertFalse(self.scan(replace(plan, min_target_net_bps=8), quotes)[0])
+        self.assertFalse(self.scan(replace(plan, min_excess_bps=18), quotes)[0])
 
     def test_tick_cap_has_no_residency_hysteresis(self):
         buy = contract('binance', 'BTC', tick='0.16')  # ~16 bp, between 15 and 16.5
@@ -352,7 +370,7 @@ class SentinelLifecycleTests(unittest.TestCase):
             with self.subTest(elapsed=elapsed):
                 now[0] = MONO + elapsed
                 plan, quotes = market_round(spreads, now[0])
-                plan = replace(plan, min_excess_bps=15, min_target_net_bps=15)
+                plan = replace(plan, min_excess_bps=15, min_target_net_bps=7.5)
                 self.assertEqual(len(sentinel.scan(plan, quotes, WALL, now[0])[0]), expected)
                 self.assertEqual(sentinel.snapshot_metrics()['storm_active'], 1 <= elapsed < 61)
         self.assertEqual(sentinel.snapshot_metrics()['storm_activations'], 1)

@@ -151,6 +151,37 @@ class Wave7P0LegRouteTest(unittest.TestCase):
         self.assertFalse(ok_int)
         self.assertEqual(reason_int, 'book_epoch')
 
+    def test_legacy_rest_retry_never_installs_anchor_or_records_mono(self):
+        for mode in (0, 1, 3):
+            engine = self._bare_engine(phase3_mode=mode)
+            pair = self._base_pair(rest_hedge_retry_anchor={'cid': 'old'}, hedge_retry_watermark={})
+            engine._bind_hedge_retry_watermark(pair, 'ioc1', '999.9')
+            self.assertNotIn('hedge_retry_watermark', pair)
+            self.assertNotIn('rest_hedge_retry_anchor', pair)
+            self.assertIsNone(engine._get_hedge_retry_confirm_mono(pair['id'], 'ioc1'))
+            self.assertEqual(engine._active_hedge_retry_watermark(pair, self.sell), (False, None))
+
+    def test_rest_anchor_requires_confirmed_request_and_strict_exchange_advance(self):
+        for mode in (1, 3):
+            eng = self._bare_engine(phase3_mode=mode)
+            p = self._base_pair(leg_routes=dict.fromkeys((self.buy_key, self.sell_key), 'rest'))
+            eng._bind_hedge_retry_watermark(p, 'ioc1', '999.9')
+            anchor = p['rest_hedge_retry_anchor']
+            self.assertNotIn('hedge_retry_watermark', p)
+            mono = eng._get_hedge_retry_confirm_mono(p['id'], 'ioc1')
+            def valid(ts, start):
+                book = Book([['10','10']], [['11','10']], 1000., ts)
+                return eng._rest_book_satisfies_retry_watermark(
+                    p, self.sell, book, anchor, req_start_mono=start)[0]
+            for ts in (None, 999.89, 999.9):
+                self.assertFalse(valid(ts, mono))
+            self.assertFalse(valid(1000., mono - .01))
+            self.assertTrue(valid(1000., mono))
+            eng._hedge_retry_confirm_monos.clear()
+            self.assertFalse(valid(1000., mono))
+            eng._clear_hedge_retry_state(p)
+            self.assertNotIn('rest_hedge_retry_anchor', p)
+
     def test_mixed_leg_routes_isolates_ws_and_rest_in_reduction_and_ws_legs_for(self):
         """混合 leg_routes={buy:'ws', sell:'rest'}：WS 腿走隐藏租约，REST 腿直走 market.books 不碰 WS。"""
         b_ws = _mk_book('10.00')

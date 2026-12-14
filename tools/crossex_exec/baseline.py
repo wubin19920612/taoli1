@@ -1673,7 +1673,19 @@ class Baseline:
             raise ValueError('structural_spread')
         return dict(state, **hint.reversed_stats) if hint.reversed_stats else state
 
-    def require(self, base, buy, sell, *, persist_unchanged=True, _hint=None):
+    def _evaluate_read_only(self, key, now, *, reverse=False):
+        # Unlike persist_unchanged=False, never fall through to a writer on transitions.
+        for _ in range(3):
+            stats, revision, reversed_stats = self._calculate(key, now, reverse, evict=True)
+            with self.store.lock:
+                if revision is not None and self.store.baseline_revision(key) != revision:
+                    continue
+                state = self._state(key, stats, self.store.baseline_state(key), now,
+                                    truncated=self._is_window_truncated(now - WINDOW_SECONDS))
+            return dict(state, **reversed_stats) if reversed_stats else state
+        raise ValueError('baseline_changed')
+
+    def require(self, base, buy, sell, *, persist_unchanged=True, _hint=None, read_only=False):
         now = self.clock()
         key = pair_key(base, buy, sell)
         if (_hint is not None and not persist_unchanged
@@ -1684,7 +1696,10 @@ class Baseline:
         meta = getattr(self.store, 'cached_meta', self.store.meta)
         if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
-        state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged, _check_recovery=True)
+        if read_only:
+            state = self._evaluate_read_only(key, now, reverse=buy > sell)
+        else:
+            state = self.status(base, buy, sell, now, persist_unchanged=persist_unchanged, _check_recovery=True)
         if not state['ready']:
             raise ValueError('baseline_warming')
         if state['blocked']:
@@ -1954,7 +1969,7 @@ class Baseline:
         return self._calculate_and_save_v2(key, now, active=active, persist_unchanged=persist_unchanged)
 
     def require_v2(self, base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote, *, persist_unchanged=True,
-                   _hint=None):
+                   _hint=None, read_only=False):
         now = self.clock()
         key = pair_key_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote)
         if (_hint is not None and not persist_unchanged
@@ -1965,8 +1980,11 @@ class Baseline:
         meta = getattr(self.store, 'cached_meta', self.store.meta)
         if meta('pair_cooldowns', {}).get(key, 0) > now:
             raise ValueError('pair_cooldown')
-        state = self.status_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote,
-                               now, persist_unchanged=persist_unchanged)
+        if read_only:
+            state = self._evaluate_read_only(key, now)
+        else:
+            state = self.status_v2(base, buy, sell, buy_raw, sell_raw, buy_quote, sell_quote,
+                                   now, persist_unchanged=persist_unchanged)
         if not state['ready']:
             raise ValueError('baseline_warming')
         if state['blocked']:
