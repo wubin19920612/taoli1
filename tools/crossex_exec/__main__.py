@@ -64,7 +64,7 @@ def _apply_optw_env_overrides(config):
         (key, value)
         for key, value in config.items()
         if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
-        or key == 'CROSSEX_MAX_OPEN_TICK_BPS'
+        or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES')
     )
 
 

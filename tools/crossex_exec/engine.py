@@ -55,7 +55,8 @@ from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECOND
                        _ORIGINAL_WINDOW_TRUNCATED, _baseline_revision_clean, _round_ready, instrument_cooldown_active,
                        normalize_stored_instrument_cooldowns, pair_key, pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
-                        SKIP_REASONS, REVIEW_SKIP_REASONS, exec_trigger_reason)
+                        SKIP_REASONS, REVIEW_SKIP_REASONS, check_open_excluded_exchanges, exec_trigger_reason,
+                        open_excluded_exchanges)
 from .optw3_policy import (
     RATIO_GUARD_HIGH,
     RATIO_GUARD_LOW,
@@ -170,6 +171,41 @@ def _ws_sync_peer_prefetch_mode() -> str:
     raw = os.environ.get('CROSSEX_OPTW3_WS_SYNC_PEER_PREFETCH')
     mode = raw.strip().lower() if isinstance(raw, str) else 'off'
     return mode if mode in ('off', 'live') else 'off'
+
+
+def _ws_peer_prefetch_cooldown_seconds(environ=None) -> float:
+    """解析旁观 REST 预取同币同所冷却秒数（默认 2.5s，安全闭区间 [0.5, 30.0]）。"""
+    env = os.environ if environ is None else environ
+    raw = env.get('CROSSEX_OPTW3_PEER_PREFETCH_COOLDOWN_S', '')
+    if raw is None:
+        return _WS_PEER_PREFETCH_COOLDOWN_S
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError('invalid_peer_prefetch_cooldown')
+    text = raw.strip()
+    if not text:
+        return _WS_PEER_PREFETCH_COOLDOWN_S
+    if '_' in text:
+        raise ValueError('invalid_peer_prefetch_cooldown')
+    try:
+        val_d = dec(text)
+    except Exception:
+        raise ValueError('invalid_peer_prefetch_cooldown') from None
+    if not val_d.is_finite() or not (dec('0.5') <= val_d <= dec('30')):
+        raise ValueError('invalid_peer_prefetch_cooldown')
+    val_f = float(val_d)
+    if not math.isfinite(val_f) or not (0.5 <= val_f <= 30.0):
+        raise ValueError('invalid_peer_prefetch_cooldown')
+    return val_f
+
+
+def _ws_reject_limits_key(opening_limits, optw3_ff, excluded_ex):
+    """构造 WS 独立拒绝/post-gate 缓存的约束指纹（默认无排除时保持原 2/3 元组向后兼容）。"""
+    base = (opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h)
+    if excluded_ex:
+        return (*base, optw3_ff, ('open_excluded_exchanges', tuple(sorted(excluded_ex))))
+    if optw3_ff[1] != 'off':
+        return (*base, optw3_ff)
+    return base
 
 
 def _ws_sync_3v_mode() -> str:
@@ -1030,7 +1066,7 @@ class Engine:
     def alert(self,reason,*,details=None,event_kind=None):
         with self._alert_lock:
             values=details or {}
-            if reason == 'deployment_cap_exceeded':
+            if reason in ('deployment_cap_exceeded', 'wave68_config_invalid'):
                 # This incident blocks entries only. A StopLock would also
                 # prevent a filled maker from using its reserved hedge.
                 emit_event = getattr(self.store, 'defer_event', self.store.event)
@@ -1304,6 +1340,7 @@ class Engine:
         hot_pair = 'ws_epochs' in pair or (self.phase3_mode >= 2 and bool(self._ws_legs(instruments)))
         for attempt in range(BOOK_RETRIES+1):
             try:
+                check_open_excluded_exchanges(instruments)
                 state = self._require_pair_baseline(pair['base'], instruments,
                                                     persist_unchanged=not (hot_pair or pair.get('nonblocking_shadow')))
                 limits.flat(state)
@@ -1402,6 +1439,7 @@ class Engine:
                 ordered = sorted(intents, key=lambda o: o['leg'])
                 if pair.get('origin') == 'manual':
                     return self._manual_gate(pair, ordered, instruments)
+                check_open_excluded_exchanges(instruments)
                 config = pair.get('config_at_open')
                 limits = self.opening_limits.restricted(config['values']) if config else self.opening_limits
                 hot = 'ws_epochs' in pair or self.phase3_mode >= 2 and self._ws_legs(instruments)
@@ -1710,6 +1748,8 @@ class Engine:
             raise ValueError('open_gate_changed')
         for i in instruments:
             self.external.check_order(dict(instrument=i.dump()))
+        if pair.get('origin') != 'manual':
+            check_open_excluded_exchanges(instruments)
         config=pair.get('config_at_open')
         current = self._check_open_config(config)
         if any(i.market.key not in self.market.mapping for i in instruments):
@@ -2072,7 +2112,10 @@ class Engine:
         try:
             key = tuple(Market.from_payload(payload[k]).key for k in ('buy_market_key', 'sell_market_key'))
             raw = [self.market.mapping[k] for k in key]
+            check_open_excluded_exchanges(raw)
             instruments = self.universe.resolve(raw) if include_books else raw
+            if include_books:
+                check_open_excluded_exchanges(instruments)
             base = instruments[0].base
             if (self.bases and base not in self.bases) or self.ws_covered(instruments):
                 return None
@@ -2305,6 +2348,10 @@ class Engine:
             if any(self.market.mapping.get(i.market.key) != i for i in instruments):
                 return False
             target_legs = instruments
+        try:
+            check_open_excluded_exchanges(target_legs)
+        except (AdmissionError, ValueError):
+            return False
         submitted = []
         try:
             with self._cold_lock:
@@ -2645,9 +2692,12 @@ class Engine:
             return None
         try:
             raw_mult = getattr(inst, 'multiplier', None)
-            if raw_mult is None or isinstance(raw_mult, bool):
-                return None
-            mult_d = dec(raw_mult)
+            if type(raw_mult) is Decimal:
+                mult_d = raw_mult
+            else:
+                if raw_mult is None or isinstance(raw_mult, bool):
+                    return None
+                mult_d = dec(raw_mult)
             if not mult_d.is_finite() or mult_d <= 0:
                 return None
         except (TypeError, ValueError, ArithmeticError):
@@ -2658,10 +2708,13 @@ class Engine:
                     or not isinstance(conf[0], str) or not conf[0].strip()
                     or isinstance(conf[1], bool)):
                 return None
-            try:
-                k_i = dec(conf[1])
-            except (TypeError, ValueError, ArithmeticError):
-                return None
+            if type(conf[1]) is Decimal:
+                k_i = conf[1]
+            else:
+                try:
+                    k_i = dec(conf[1])
+                except (TypeError, ValueError, ArithmeticError):
+                    return None
             if not k_i.is_finite() or k_i <= 0:
                 return None
             ref_base = conf[0]
@@ -2910,6 +2963,10 @@ class Engine:
         """非阻塞后台补采未订阅旧异常旁观所或静默失鲜旁观所的实时 REST 盘口，主复核线程 0ms 阻塞。"""
         if _ws_sync_peer_prefetch_mode() != 'live':
             return 0
+        try:
+            cooldown_s = _ws_peer_prefetch_cooldown_seconds()
+        except ValueError:
+            return 0
         lock = getattr(self, '_ws_peer_prefetch_lock', None)
         pool = getattr(self, '_ws_peer_prefetch_pool', None)
         market = getattr(self, 'market', None)
@@ -2985,7 +3042,7 @@ class Engine:
                 mono_now = time.monotonic()
                 last_at = self._ws_peer_prefetch_last_at
                 if len(last_at) > _WS_PEER_PREFETCH_COOLDOWN_MAX:
-                    cutoff = mono_now - _WS_PEER_PREFETCH_COOLDOWN_S * 4.0
+                    cutoff = mono_now - cooldown_s * 4.0
                     for old_k in list(last_at):
                         if last_at[old_k] < cutoff or len(last_at) > _WS_PEER_PREFETCH_COOLDOWN_MAX:
                             last_at.pop(old_k, None)
@@ -2995,7 +3052,7 @@ class Engine:
                     _inc_bounded(self._ws_peer_prefetch_diag, 'skipped_inflight', limit=64)
                     continue
                 prev_key_at = last_at.get(key)
-                if prev_key_at is not None and 0.0 <= mono_now - prev_key_at < _WS_PEER_PREFETCH_COOLDOWN_S:
+                if prev_key_at is not None and 0.0 <= mono_now - prev_key_at < cooldown_s:
                     _inc_bounded(self._ws_peer_prefetch_diag, 'skipped_cooldown', limit=64)
                     continue
                 prev_ex_at = self._ws_peer_prefetch_ex_last_at.get(ex)
@@ -3498,6 +3555,9 @@ class Engine:
             try:
                 native_ev = limits.outlier(venues, books, references, excess_bps, now)
                 if isinstance(_sync_cache, dict):
+                    prior_path = _sync_cache.get('chosen_path')
+                    if prior_path is not None and prior_path != 'native':
+                        raise AdmissionError('not_single_venue_outlier')
                     prior_ex = _sync_cache.get('outlier_exchange')
                     if prior_ex is not None and native_ev.get('outlier_exchange') != prior_ex:
                         raise AdmissionError('not_single_venue_outlier')
@@ -3792,7 +3852,13 @@ class Engine:
 
                 # B 级：5 所旁观多数共识容错（与 F 级严格互斥；持放行锁时跳过纯 shadow SQLite 历史评估）。
                 if orig_err.reason == 'not_single_venue_outlier' and (
-                        mode_b == 'live' or (mode_b == 'shadow' and allow_shadow_diag)):
+                        (mode_b == 'live' and bound_path in (None, 'native', 'b_peer'))
+                        or (mode_b == 'shadow' and allow_shadow_diag and bound_path in (None, 'native', 'b_peer'))):
+                    if bound_path == 'b_peer':
+                        cached_b_mids = _sync_cache.get('b_mids') if isinstance(_sync_cache, dict) else None
+                        if not isinstance(cached_b_mids, dict):
+                            raise orig_err
+                        b_mids = cached_b_mids
                     f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
                     f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
                     if f0 is not None and f1 is not None:
@@ -3812,6 +3878,8 @@ class Engine:
                                 if record_diag:
                                     self._record_optw3_diag('shadow_rescued:peer_consensus_5v')
                             elif bound_path in (None, 'native', 'b_peer') and _accept_and_bind('b_peer', b_ev):
+                                if isinstance(_sync_cache, dict) and 'b_mids' not in _sync_cache:
+                                    _sync_cache['b_mids'] = dict(b_mids)
                                 if record_diag:
                                     self._record_optw3_diag('live_rescued:peer_consensus_5v')
                                 return b_ev
@@ -4134,6 +4202,7 @@ class Engine:
     def opening_review(self,instruments,fees,funding,turnovers,baseline,config=None,*,prefetched_book_attempt=None,
                        timeout_seconds=None, ws_epochs=None, nonblocking_shadow=False, prefetched_cold_books=None,
                        ws_fast_reject=False, allow_snapshot_retry=False):
+        check_open_excluded_exchanges(instruments)
         config=config or self.settings.read()
         values=config['values']
         limits=self.opening_limits.restricted(values)
@@ -6095,9 +6164,53 @@ class Engine:
         if slot and slot['owner_pair_id'] != pair_id:
             return 'opening_in_progress'
 
+    def _is_trusted_manual_open(self, pair_id=None, *, ignore_cids=()):
+        if pair_id is None and not ignore_cids:
+            return False
+        if getattr(self, 'store', None) is None or not self._has_manual_store():
+            return False
+        slot = self.store.get_open_slot()
+        if not slot or slot.get('origin') != 'manual':
+            return False
+        if pair_id is None and ignore_cids:
+            executor = getattr(self, 'executor', None)
+            if executor is None or not hasattr(executor, 'order'):
+                return False
+            ids = {(executor.order(cid) or {}).get('pair_id') for cid in ignore_cids}
+            if len(ids) == 1:
+                pair_id = ids.pop()
+        if not pair_id or slot.get('owner_pair_id') != pair_id:
+            return False
+        owner = self.store.get_pair(pair_id)
+        return owner is None or owner.get('origin') == 'manual'
+
+    def _alert_wave68_config_invalid(self, detail):
+        now = self.clock()
+        alert_lock = getattr(self, '_alert_lock', None)
+        should_emit = False
+        with (alert_lock if alert_lock is not None else nullcontext()):
+            last = getattr(self, '_last_wave68_cfg_alert', None)
+            if last is None or last[0] != detail or not 0 <= now - last[1] < 60:
+                self._last_wave68_cfg_alert = (detail, now)
+                should_emit = True
+        if should_emit:
+            try:
+                self.alert('wave68_config_invalid', details={'config_error': detail})
+            except Exception:
+                pass
+
     def _can_open(self, ignore_cids=(), *, reserved_pair=None, opening_pair=None):
         if self.shutdown_requested or not self._runtime_current():
             return False
+        if not self._is_trusted_manual_open(opening_pair or reserved_pair, ignore_cids=ignore_cids):
+            try:
+                open_excluded_exchanges()
+                _ws_peer_prefetch_cooldown_seconds()
+            except ValueError as cfg_err:
+                self._alert_wave68_config_invalid(str(cfg_err))
+                return False
+            else:
+                self._last_wave68_cfg_alert = None
         if getattr(getattr(self, 'settings', None), 'ceilings', None):
             alert_lock = getattr(self, '_alert_lock', None)
             with (alert_lock if alert_lock is not None else nullcontext()):
@@ -6205,6 +6318,12 @@ class Engine:
             self.refresh_pair(pair)
             if self.needs_recovery(pair):
                 self.recover_pair(pair)
+        # 存量订单与仓位恢复之后再做 Wave 6.8 环境配置告警，绝不阻断恢复、对冲与紧急平仓；非法时由 _can_open / ingest_ws 严禁新增自动开仓。
+        try:
+            open_excluded_exchanges()
+            _ws_peer_prefetch_cooldown_seconds()
+        except ValueError as cfg_err:
+            self._alert_wave68_config_invalid(str(cfg_err))
         # 合并订单与 pair 恢复后新确认的可信 OID 及恢复单，避免刚绑定的自有挂单被误判为外单。
         known |= {o['cid'] for o in self.executor.iter_orders(states=NONTERMINAL)
                   if o['instrument']['market']['exchange']=='bitget'}
@@ -7466,7 +7585,14 @@ class Engine:
             if ws_sync_3v != 'off':
                 optw3_out['ws_sync_3v'] = ws_sync_3v
             if peer_pf_diag or _ws_sync_peer_prefetch_mode() != 'off':
-                optw3_out['peer_prefetch'] = dict(mode=_ws_sync_peer_prefetch_mode(), counts=peer_pf_diag)
+                pf_block = dict(mode=_ws_sync_peer_prefetch_mode(), counts=peer_pf_diag)
+                try:
+                    pf_cd = _ws_peer_prefetch_cooldown_seconds()
+                    if pf_cd != _WS_PEER_PREFETCH_COOLDOWN_S:
+                        pf_block['cooldown_s'] = pf_cd
+                except ValueError:
+                    pf_block['cooldown_s'] = 'invalid'
+                optw3_out['peer_prefetch'] = pf_block
             stages['optw3'] = optw3_out
         return dict(**stages, counts=dict(self.ws_diag_counts), review_ms=summary(self._ws_review_ms),
                     first_enqueue_to_review_ms=summary(self.ws_latency['first_enqueue_to_review']),
@@ -7483,6 +7609,15 @@ class Engine:
             legs = [self.ws_markets.get(k) for k in (candidate.buy_key, candidate.sell_key)]
             if None in legs or not self.ws_covered(legs):
                 self.ws_diag_counts['coverage_dropped'] += 1
+                return
+            try:
+                excluded_ex = open_excluded_exchanges()
+                _ws_peer_prefetch_cooldown_seconds()
+            except ValueError:
+                self.ws_diag_counts['config_invalid_dropped'] += 1
+                return
+            if excluded_ex and any(leg.market.exchange.lower() in excluded_ex for leg in legs):
+                self.ws_diag_counts['exchange_open_excluded_dropped'] += 1
                 return
             self.prewarmer.prioritize(legs)
             try:
@@ -7567,18 +7702,23 @@ class Engine:
                 return
             if tick_cap > 0:
                 revision += (('max_open_tick_bps', str(tick_cap)),)
+            if excluded_ex:
+                revision += (('open_excluded_exchanges', tuple(sorted(excluded_ex))),)
             m3v = _ws_sync_3v_mode()
             if m3v != 'off':
                 revision += (('ws_sync_3v', m3v),)
             optw3_ff_now = optw3_funding_fingerprint()
+            excluded_fp_now = ('open_excluded_exchanges', tuple(sorted(excluded_ex)))
             with self._ws_retry_lock:
                 duplicate = self._ws_recent.get(key) == revision
                 rec = indep_reject.get(key) if probe_reject else None
                 rec_ff = (rec.limits[2] if (rec is not None and len(rec.limits) > 2)
                           else ('favorable_funding', 'off'))
+                rec_ex = (rec.limits[3] if (rec is not None and len(rec.limits) > 3)
+                          else ('open_excluded_exchanges', ()))
                 if rec is not None and not (
                         key in self._ws_preflight_retry and key not in self._ws_retry_ready
-                        and rec_ff == optw3_ff_now
+                        and rec_ff == optw3_ff_now and rec_ex == excluded_fp_now
                         and _reject_matches(rec, self.prewarmer, self.ws_books, candidate.token.epochs,
                                             pre_versions_now, cfg_ver, self._stop_epoch, cur_tok, cur_ctx, now)):
                     indep_reject.pop(key)
@@ -7650,6 +7790,20 @@ class Engine:
             item = min(self._watch.values(), key=lambda candidate: candidate.next_at, default=None)
             if item is None or item.next_at > now or not self.can_open():
                 return False
+            try:
+                excluded_ex = open_excluded_exchanges()
+            except ValueError:
+                return False
+            if excluded_ex:
+                mapping = getattr(getattr(self, 'market', None), 'mapping', None)
+                if isinstance(mapping, dict):
+                    raw_watch = [mapping.get(k) for k in item.key]
+                    if all(inst is not None for inst in raw_watch):
+                        try:
+                            check_open_excluded_exchanges(raw_watch, excluded=excluded_ex)
+                        except AdmissionError:
+                            self._finish_watch(item, 'exchange_open_excluded', 'review')
+                            return False
             nonblocking = self.phase3_mode == 3
             if nonblocking:
                 wp = self._watch_prefetch
@@ -7666,7 +7820,14 @@ class Engine:
                     try:
                         raw = [self.market.mapping[k] for k in item.key]
                         resolved = self.universe.resolve(raw)
+                        check_open_excluded_exchanges(resolved, excluded=excluded_ex)
                         cold_legs = [inst for inst in resolved if not self._ws_legs([inst])]
+                    except AdmissionError as err:
+                        if err.reason == 'exchange_open_excluded':
+                            self._finish_watch(item, 'exchange_open_excluded', 'review')
+                            return False
+                        cold_legs = []
+                        resolved = None
                     except Exception:
                         cold_legs = []
                         resolved = None
@@ -8049,6 +8210,8 @@ class Engine:
                 instruments=[mapping[m.key] for m in markets]
                 for i in instruments:
                     self.external.check_order(dict(instrument=i.dump()))
+                if not observed:
+                    check_open_excluded_exchanges(instruments)
             finally:
                 if screening is not None:
                     screening.close()
@@ -8070,6 +8233,7 @@ class Engine:
             review_reads = getattr(self.store, 'review_read_cache', nullcontext) if candidate is not None else nullcontext
             instruments=self.universe.resolve(instruments)
             if not observed:
+                check_open_excluded_exchanges(instruments)
                 check_dex_open_switches(instruments, values, maker_open=False)
                 self._check_instrument_cooldowns(instruments, now)
             covered = self.phase3_mode > 0 and self.ws_covered(instruments)
@@ -8121,9 +8285,7 @@ class Engine:
                     pre_tok = _mutation_sample(self.store)
                     pre_cfg_ver = config['version']
                     optw3_ff = optw3_funding_fingerprint()
-                    pre_limits = ((opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h)
-                                  if optw3_ff[1] == 'off'
-                                  else (opening_limits.funding_rate_8h, opening_limits.funding_diff_bps_h, optw3_ff))
+                    pre_limits = _ws_reject_limits_key(opening_limits, optw3_ff, open_excluded_exchanges())
                     if pre_tok is not None:
                         hit_now = self.clock()
                         pre_ctx = decimal_context_key()
@@ -9010,6 +9172,7 @@ class Engine:
         limits = self.opening_limits.restricted(values)
         baseline = dec(pair['baseline_at_open'])
         if posting:
+            check_open_excluded_exchanges(instruments)
             self._check_instrument_cooldowns(instruments, allow_replay=False)
             req_opts = dict(persist_unchanged=False)
             if (baseline_hint is not None

@@ -1,6 +1,7 @@
 """Additional opening-only ceilings. No orders, I/O, or relaxed fallbacks."""
-from statistics import median
 from copy import copy
+import os
+from statistics import median
 
 from tools.fill_sim.core import Book, Market, dec, timestamp
 from .baseline import BATCH_URLS, FRESH_SECONDS
@@ -21,13 +22,52 @@ BOOK_RETRIES = 1
 SKIP_REASONS = ('book_skew', 'book_stale', 'funding_diff', 'baseline_not_flat',
                 'not_single_venue_outlier', 'too_few_venues', 'size_too_small', 'oi_missing',
                 'mapping_ratio_mismatch', 'volume_too_low', 'volume_unknown', 'category_unconfirmed',
-                'identity_price_mismatch', 'tick_too_coarse')
+                'identity_price_mismatch', 'tick_too_coarse', 'exchange_open_excluded')
 REVIEW_SKIP_REASONS = SKIP_REASONS + (
     'baseline_warming', 'structural_spread', 'pair_cooldown', 'instrument_cooldown', 'mapping_unconfirmed',
     'excluded', 'external_contract_forbidden', 'leverage_set_failed', 'leverage_set_skipped',
     'funding_unavailable', 'usdc_live_disabled', 'lighter_live_disabled', 'usdc_maker_disabled',
     'fx_unavailable',
 )
+
+
+OPEN_EXCLUDED_EXCHANGE_ALLOWLIST = frozenset(BATCH_URLS) | frozenset(('hyperliquid', 'lighter'))
+
+
+def open_excluded_exchanges(environ=None) -> frozenset[str]:
+    """解析自动开仓排除交易所白名单（仅作用于自动开仓，绝不影响平仓、对冲、恢复、手动开仓或参考价采集）。"""
+    env = os.environ if environ is None else environ
+    raw = env.get('CROSSEX_OPEN_EXCLUDED_EXCHANGES', '')
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, str):
+        raise ValueError('invalid_open_excluded_exchanges')
+    text = raw.strip()
+    if not text:
+        return frozenset()
+    out = set()
+    for part in text.split(','):
+        tok = part.strip().lower()
+        if not tok or any(ch.isspace() for ch in tok) or tok not in OPEN_EXCLUDED_EXCHANGE_ALLOWLIST or tok in out:
+            raise ValueError('invalid_open_excluded_exchanges')
+        out.add(tok)
+    return frozenset(out)
+
+
+def check_open_excluded_exchanges(instruments, *, excluded=None) -> None:
+    """自动开仓交易所排除门禁：任一腿属于配置排除集合即抛 AdmissionError('exchange_open_excluded')。"""
+    ex_set = open_excluded_exchanges() if excluded is None else excluded
+    if not ex_set:
+        return
+    if not isinstance(ex_set, (set, frozenset)):
+        raise ValueError('invalid_open_excluded_exchanges')
+    for inst in instruments:
+        market = getattr(inst, 'market', None)
+        ex = getattr(market, 'exchange', None)
+        if not isinstance(ex, str) or not ex.strip():
+            raise AdmissionError('exchange_open_excluded')
+        if ex.lower() in ex_set:
+            raise AdmissionError('exchange_open_excluded')
 
 
 def exec_trigger_reason(payload, now):
