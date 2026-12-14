@@ -68,11 +68,11 @@ class RealShapeTests(unittest.TestCase):
             self.assertEqual(len(read_bitget(http, path, 2)), 2)
             self.assertEqual(len(http.calls), 2)
 
-    def test_null_list_exception_stays_financial_and_positions_only_and_requires_both_keys(self):
+    def test_null_list_exception_stays_observed_endpoints_only_and_requires_both_keys(self):
         for path in BITGET_PATHS:
             with self.subTest(path=path):
                 http = Pages([dict(list=None, cursor=None)])
-                if path in (FINANCIAL, POSITIONS):
+                if path in (FINANCIAL, POSITIONS, FILLS):
                     self.assertEqual(read_bitget(http, path), [])
                 else:
                     with self.assertRaises(APIError): read_bitget(http, path)
@@ -164,9 +164,6 @@ class CrossExShapeTests(unittest.TestCase):
                     self.assertTrue(all(q['limit']==1000 for _,q in http.calls))
 
 
-if __name__ == '__main__': unittest.main()
-
-
 class ObservedPositionHistoryNullTests(unittest.TestCase):
     def test_position_history_null_null_terminal_on_first_and_final_page(self):
         for prefix in ([], [dict(list=[row(POSITIONS, 1)], cursor='next')]):
@@ -179,3 +176,32 @@ class ObservedPositionHistoryNullTests(unittest.TestCase):
         for data in (dict(list=None, cursor=''), dict(list=None, cursor='more'), {'list':None}):
             with self.subTest(shape=str(data)):
                 with self.assertRaises(APIError): Bitget(Pages([data])).position_history(100, 200)
+
+
+class ObservedFillsNullTests(unittest.TestCase):
+    def test_fills_short_page_cursor_followed_by_null_null_terminal(self):
+        # 2026-12-14 东京现网 UTA 实证：短页返回非空 execId cursor，次页返回 list=null/cursor=null 终结。
+        http = Pages([
+            dict(list=[row(FILLS, 1)], cursor='1'),
+            dict(list=None, cursor=None),
+        ])
+        result = Bitget(http).fills(dict(intent(ex='bitget'), oid='offline-order', filled='1'))
+        self.assertEqual(result['trade_ids'], ['1'])
+        self.assertEqual(result['fee'], '0.02')
+        self.assertFalse(result['accounting_pending'])
+        self.assertEqual([q.get('cursor') for _, q in http.calls], [None, '1'])
+
+    def test_fills_null_null_first_page_still_fails_closed_for_positive_fill(self):
+        http = Pages([dict(list=None, cursor=None)])
+        with self.assertRaises(APIError):
+            Bitget(http).fills(dict(intent(ex='bitget'), oid='offline-order', filled='1'))
+
+    def test_fills_null_list_with_non_null_or_missing_cursor_still_rejected(self):
+        for data in (dict(list=None, cursor=''), dict(list=None, cursor='more'), {'list': None}):
+            with self.subTest(shape=str(data)):
+                http = Pages([dict(list=[row(FILLS, 1)], cursor='1'), data])
+                with self.assertRaises(APIError):
+                    Bitget(http).fills(dict(intent(ex='bitget'), oid='offline-order', filled='1'))
+
+
+if __name__ == '__main__': unittest.main()
