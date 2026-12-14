@@ -488,6 +488,10 @@ class CandidateBus:
         with self._lock:
             return bool(self._active_by_key.get(key))
 
+    def has_market(self, key) -> bool:
+        with self._lock:
+            return key in self._instruments
+
     def peer_keys(self, key):
         return self._peers.get(key, ())
 

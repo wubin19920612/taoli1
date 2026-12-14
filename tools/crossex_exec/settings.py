@@ -347,3 +347,84 @@ class Settings:
 
     def audit(self):
         return [json.loads(e['value']) for e in self.store.events() if e['kind'] in ('CONFIG_CHANGED', 'CONFIG_CONFLICT')]
+
+
+_W7_MODES = frozenset(('off', 'shadow', 'live'))
+
+
+def _parse_w7_mode(env, key, errors):
+    raw = env.get(key)
+    if raw is None:
+        return 'off'
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        errors.append(f'{key}:type')
+        return 'off'
+    tok = raw.strip().lower()
+    if not tok:
+        return 'off'
+    if tok not in _W7_MODES:
+        errors.append(f'{key}:invalid')
+        return 'off'
+    return tok
+
+
+def _parse_w7_int(env, key, default, lo, hi, errors):
+    raw = env.get(key)
+    if raw is None:
+        return default, False
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        errors.append(f'{key}:type')
+        return default, False
+    tok = raw.strip()
+    if not tok:
+        return default, False
+    if not tok.isascii() or not tok.isdecimal() or len(tok) > 10:
+        errors.append(f'{key}:invalid')
+        return default, False
+    val = int(tok)
+    if not (lo <= val <= hi):
+        errors.append(f'{key}:range')
+        return default, False
+    return val, True
+
+
+def wave7_settings(config=None) -> dict:
+    """解析 Wave 7 全部独立灰度与资源护栏开关；任意非法值 fail-closed 退回全 off。"""
+    env = os.environ if config is None else config
+    errors = []
+    sentinel_mode = _parse_w7_mode(env, 'CROSSEX_W7_SENTINEL_MODE', errors)
+    adopt_mode = _parse_w7_mode(env, 'CROSSEX_W7_ADOPT_MODE', errors)
+    emergency_slots, _ = _parse_w7_int(env, 'CROSSEX_W7_EMERGENCY_SLOTS', 0, 0, 24, errors)
+    w7_active = (sentinel_mode != 'off') or (adopt_mode != 'off') or (emergency_slots > 0)
+    default_cap = 184 if w7_active else 192
+    capacity_total, _ = _parse_w7_int(env, 'CROSSEX_W7_CAPACITY_TOTAL', default_cap, 64, 192, errors)
+    trigger_rpm, _ = _parse_w7_int(env, 'CROSSEX_W7_TRIGGER_RPM', 60, 1, 120, errors)
+    mem_soft_mb, _ = _parse_w7_int(env, 'CROSSEX_W7_MEM_SOFT_MB', 797, 128, 16384, errors)
+    mem_hard_mb, _ = _parse_w7_int(env, 'CROSSEX_W7_MEM_HARD_MB', 801, 128, 16384, errors)
+    if mem_soft_mb >= mem_hard_mb:
+        errors.append('CROSSEX_W7_MEM_MB:order')
+    if emergency_slots > capacity_total // 2:
+        errors.append('CROSSEX_W7_EMERGENCY_SLOTS:exceeds_half_capacity')
+    if errors:
+        return dict(
+            sentinel_mode='off',
+            adopt_mode='off',
+            emergency_slots=0,
+            capacity_total=192,
+            trigger_rpm=60,
+            mem_soft_mb=797,
+            mem_hard_mb=801,
+            valid=False,
+            errors=tuple(errors),
+        )
+    return dict(
+        sentinel_mode=sentinel_mode,
+        adopt_mode=adopt_mode,
+        emergency_slots=emergency_slots,
+        capacity_total=capacity_total,
+        trigger_rpm=trigger_rpm,
+        mem_soft_mb=mem_soft_mb,
+        mem_hard_mb=mem_hard_mb,
+        valid=True,
+        errors=(),
+    )

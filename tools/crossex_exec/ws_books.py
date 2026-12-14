@@ -36,6 +36,7 @@ DEX_WS_URLS = {
 }
 ALL_URLS = {**URLS, **DEX_WS_URLS}
 BINANCE_LIKE = ("binance", "aster")
+LEASE_EXCHANGES = frozenset(("binance", "okx", "bybit", "gate", "bitget"))
 PER_TOPIC_ACK_EXCHANGES = ("okx", "bitget", "hyperliquid", "lighter")
 READ, WRITE = selectors.EVENT_READ, selectors.EVENT_WRITE
 FRAME_BUDGET = 32
@@ -117,6 +118,19 @@ class BookView:
     shard_epoch: int
     slot_epoch: int
     exchange_ms: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LeaseGrant:
+    generation: int
+    keys: tuple[str, ...]
+    created_at: float
+    expires_at: float
+
+
+class _LeaseOnlyInstrument(Instrument):
+    # 只传给 bus.compile，保留警卫所需倍率。无显式白名单时也不能生成兼容边。
+    trading_blocked = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1112,6 +1126,12 @@ class WsBooks:
         self._index = {}
         self._dirty = set()
         self._pending_adds = {}
+        self._lease_gen = 0
+        self._lease_records = {}
+        self._lease_keys = {}
+        self._lease_hidden = set()
+        self._regular_targets = {}
+        self._deferred_edges = frozenset()
         self._priority_keys = frozenset()
         self._capacity = capacity
         self._key_epoch = {}
@@ -1133,6 +1153,7 @@ class WsBooks:
                 validated_init[key] = replace(inst)
             with self._lock:
                 self._priority_keys = frozenset(k for k in priority_keys if k in validated_init)
+                self._regular_targets = validated_init.copy()
                 self._pending_adds = validated_init
                 self._admit_pending_locked()
         else:
@@ -1156,6 +1177,7 @@ class WsBooks:
                         self._index[key] = (shard, slot)
                     self._shards.append(shard)
             self._priority_keys = frozenset(k for k in priority_keys if k in self._index)
+            self._regular_targets = {k: slot.inst for k, (_, slot) in self._index.items()}
         self._compile()
 
     @staticmethod
@@ -1221,7 +1243,8 @@ class WsBooks:
 
     def _compile(self):
         with self._lock:
-            enabled = [slot.inst for _, slot in self._index.values() if slot.enabled]
+            enabled = [(_LeaseOnlyInstrument(**vars(slot.inst)) if key in self._lease_hidden else slot.inst)
+                       for key, (_, slot) in self._index.items() if slot.enabled]
             self._topology_ver += 1
             topo_ver = self._topology_ver
             self._eval_gen += 1
@@ -1504,13 +1527,16 @@ class WsBooks:
 
     def active_markets(self):
         with self._lock:
-            return {key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled}
+            return self._active_markets_locked()
+
+    def _active_markets_locked(self):
+        return {key: slot.inst for key, (_, slot) in self._index.items()
+                if slot.enabled and key not in self._lease_hidden}
 
     def active_markets_with_version(self):
         """单把锁下原子返回当前活跃市场与拓扑版本，避免同步窗口漏接 ACK 接纳结果。"""
         with self._lock:
-            return ({key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled},
-                    self._topology_ver)
+            return self._active_markets_locked(), self._topology_ver
 
     def snapshot_markets(self):
         """返回当前 WS 锁内已启用及待接纳的全部市场，供读取异常冻结时保底不驱逐。"""
@@ -1518,6 +1544,131 @@ class WsBooks:
             out = {key: slot.inst for key, (_, slot) in self._index.items() if slot.enabled}
             out.update(self._pending_adds)
             return out
+
+    def has_active_lease(self, key, *, generation=None) -> bool:
+        with self._lock:
+            entry = self._index.get(key)
+            return (entry is not None and entry[1].enabled is True and key in self._lease_keys
+                    and (generation is None or generation in self._lease_keys[key]))
+
+    def _visible_edges(self, edges, *, restore_deferred=False):
+        # 协调线程保存规划意图，最后一代释放后才恢复被隐藏的白名单边。
+        with self._lock:
+            if restore_deferred:
+                edges = edges | self._deferred_edges
+            hidden = self._lease_hidden
+            self._deferred_edges = (frozenset(edge for edge in edges if not hidden.isdisjoint(edge))
+                                    if hidden else frozenset())
+            return edges - self._deferred_edges
+
+    def _sync_lease_edges(self):
+        edges, _ = self.bus.allowed_edges_snapshot()
+        if edges is not None:
+            visible = self._visible_edges(edges, restore_deferred=True)
+            if visible != edges:
+                self.bus.set_allowed_edges(visible)
+
+    def try_lease(self, insts, *, ttl_s=60.0, capacity_total=None) -> LeaseGrant | None:
+        """整组预检后一次性挂载。绝不为应急腿驱逐在位槽或绕过退订屏障。"""
+        requested = {}
+        try:
+            if not math.isfinite(ttl_s) or ttl_s <= 0:
+                return None
+            ttl_s = float(ttl_s)
+            for inst in insts:
+                if not isinstance(inst, Instrument) or inst.market.exchange not in LEASE_EXCHANGES:
+                    return None
+                self._validate(inst)
+                key = inst.market.key
+                if (key in requested or not isinstance(inst.market.raw_symbol, str)
+                        or not inst.market.raw_symbol or not isinstance(inst.base, str) or not inst.base):
+                    return None
+                requested[key] = replace(inst)
+        except DATA_ERRORS:
+            return None
+        if not requested:
+            return None
+        with self._lock:
+            self._reap_disabled_locked()
+            missing = set()
+            for key, inst in requested.items():
+                entry = self._index.get(key)
+                if entry is not None:
+                    shard, slot = entry
+                    if slot.enabled:
+                        if slot.inst != inst:
+                            return None
+                        continue
+                    if self._slot_occupied_locked(shard, slot.inst.market.raw_symbol, slot):
+                        return None
+                if key in self._pending_adds and self._pending_adds[key] != inst:
+                    return None
+                missing.add(key)
+            enabled, unsub_pending = self._occupied_counts_locked()
+            cap = self._capacity if capacity_total is None else capacity_total
+            pending_new = sum(k not in missing for k in self._pending_adds)
+            needed = enabled + unsub_pending + pending_new + len(missing)
+            if cap is not None and (type(cap) is not int or needed > cap):
+                return None
+            # 常规规划容量可能小于 capacity_total。安全腿已走超额通道时冻结新租约。
+            if self._capacity is not None and len(self._priority_keys) > self._capacity:
+                pinned = sum(k in self._pending_adds or (k in self._index and self._index[k][1].enabled)
+                             for k in self._priority_keys)
+                if pinned > self._capacity:
+                    return None
+
+            created_at = time.time()
+            self._lease_gen += 1
+            grant = LeaseGrant(self._lease_gen, tuple(requested), created_at, created_at + ttl_s)
+            for key, inst in requested.items():
+                if key in missing:
+                    self._pending_adds.pop(key, None)
+                    self._attach_slot_locked(inst)
+                if key in missing or key not in self._regular_targets:
+                    self._lease_hidden.add(key)
+                self._lease_keys.setdefault(key, set()).add(grant.generation)
+            self._priority_keys = self._priority_keys.difference(requested)
+            self._lease_records[grant.generation] = dict(
+                keys=grant.keys, insts=requested, expires_at=grant.expires_at)
+        self._sync_lease_edges()
+        self._compile()
+        self._wake()
+        return grant
+
+    def release_lease(self, generation) -> bool:
+        invalidated = []
+        with self._lock:
+            record = self._lease_records.pop(generation, None)
+            if record is None:
+                return False
+            for key in record["keys"]:
+                generations = self._lease_keys[key]
+                generations.remove(generation)
+                if generations:
+                    continue
+                del self._lease_keys[key]
+                self._lease_hidden.discard(key)
+                if key in self._regular_targets:
+                    self._topology_ver += 1
+                    continue
+                entry = self._index.get(key)
+                if entry is not None and entry[1].enabled:
+                    shard, slot = entry
+                    slot.enabled = False
+                    slot.epoch = self._next_epoch_locked(key)
+                    self._dirty.add(shard)
+                    self._invalidate_eval(key)
+                    invalidated.append(key)
+        if invalidated:
+            self.bus.invalidate(invalidated)
+        self._sync_lease_edges()
+        self._compile()
+        self._wake()
+        return True
+
+    def lease_ready(self, inst, now, *, max_age=1.0, max_skew_ms=500.0) -> BookToken | None:
+        ok, token = self.check_books([inst], now, max_age=max_age, max_skew_ms=max_skew_ms)
+        return token if ok else None
 
     def _reap_disabled_locked(self):
         if not self._has_disabled:
@@ -1623,13 +1774,13 @@ class WsBooks:
             validated[key] = replace(inst)
         if capacity is not None and (type(capacity) is not int or capacity < 0):
             raise ValueError("invalid_capacity")
-        raw_priority = frozenset(priority_keys)
+        requested_priority = frozenset(priority_keys)
 
         old_edges, _ = self.bus.allowed_edges_snapshot()
         edges_changed = False
         affected_edge_keys = set()
         if allowed_edges is not None:
-            new_edges = frozenset(allowed_edges)
+            new_edges = self._visible_edges(frozenset(allowed_edges))
             _, edges_changed = self.bus.set_allowed_edges(new_edges)
             if edges_changed:
                 diff_edges = new_edges if old_edges is None else (old_edges ^ new_edges)
@@ -1644,11 +1795,18 @@ class WsBooks:
         with self._lock:
             self._capacity = capacity
             self._reap_disabled_locked()
-            ordered_targets = sorted(validated, key=lambda k: (0 if k in raw_priority else 1))
+            if not freeze_evictions:
+                self._regular_targets = validated
+            # 租约只扩展物理目标，不能通过 pinned 超额通道。存续期间固定原规格。
+            effective_validated = validated.copy()
+            for record in self._lease_records.values():
+                effective_validated.update(record["insts"])
+            raw_priority = requested_priority.difference(self._lease_keys)
+            ordered_targets = sorted(effective_validated, key=lambda k: (0 if k in raw_priority else 1))
             new_pending = dict(self._pending_adds) if freeze_evictions else {}
             if not freeze_evictions:
                 for key, (shard, slot) in list(self._index.items()):
-                    if slot.enabled and key not in validated:
+                    if slot.enabled and key not in effective_validated:
                         slot.epoch = self._next_epoch_locked(key)
                         slot.enabled = False
                         self._dirty.add(shard)
@@ -1656,7 +1814,7 @@ class WsBooks:
                         removed.append(key)
                         changed_topology = True
             for key in ordered_targets:
-                inst = validated[key]
+                inst = effective_validated[key]
                 entry = self._index.get(key)
                 if entry is not None:
                     shard, slot = entry
@@ -1716,6 +1874,7 @@ class WsBooks:
             self._reap_disabled_locked()
             entry = self._index.get(key)
             if inst is None:
+                self._regular_targets.pop(key, None)
                 self._pending_adds.pop(key, None)
                 if entry is None:
                     return
@@ -1734,6 +1893,7 @@ class WsBooks:
                     for mk in admitted:
                         self._invalidate_eval(mk)
             else:
+                self._regular_targets[key] = inst
                 if entry is not None and entry[1].enabled:
                     shard, slot = entry
                     slot.epoch = self._next_epoch_locked(key)

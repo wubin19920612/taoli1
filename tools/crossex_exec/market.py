@@ -1454,6 +1454,63 @@ class MarketData:
         return value_open_interests(instruments,books,payloads,self.clock())
 
 
+class ColdReads:
+    """Single-leg CEX snapshot. Only the injected JSON reader can perform I/O."""
+    current_funding = MarketData.current_funding
+    _fetch_funding = MarketData._fetch_funding
+    phase3_funding = MarketData.phase3_funding
+    open_interest_payloads = MarketData.open_interest_payloads
+    _publish_settlements = MarketData._publish_settlements
+    _store_binance_funding_info = MarketData._store_binance_funding_info
+    _store_funding_info = MarketData._store_funding_info
+    _cached_binance_funding_info = MarketData._cached_binance_funding_info
+    _cached_funding_info = MarketData._cached_funding_info
+
+    def __init__(self, market, key, fetch):
+        self.market, self.key, self.fetch = market, key, fetch
+        self.clock = market.clock
+        self._funding_lock = threading.Lock()
+        now = self.clock()
+        with market._funding_lock:
+            self.version = market._funding_versions.get(key, 0)
+            self._funding_versions = {key: self.version}
+            self._funding_info_cache = dict(market._funding_info_cache)
+            self._current_rates = {key: market._current_rates[key]} if key in market._current_rates else {}
+            history = market._settlements.get(key)
+            # The normal settlement cache may live longer than the W7 admission window.
+            self._settlements = ({key: history} if history and 0 <= now - history[0] < LIVE_FUNDING_TTL
+                                 else {})
+
+    def batch(self, items, **options):
+        rows = []
+        for ex, url, convert in items:
+            data = self.fetch(ex, url)
+            rows.append(convert(data) if convert else data)
+        return rows
+
+    def publish(self, inst, deadline_mono):
+        market, key = self.market, self.key
+        if inst.market.key != key:
+            return False
+        row, = self.phase3_funding([inst], self.clock(), cache_only=True)
+        with market._funding_lock:
+            now = self.clock()
+            if (time.monotonic() >= deadline_mono or market._funding_versions.get(key, 0) != self.version
+                    or not row['history_ok'] or not 0 <= now - row['captured_at'] < LIVE_FUNDING_TTL
+                    or not 0 <= now - row['history_captured_at'] < LIVE_FUNDING_TTL
+                    or now >= min(self._settlements[key][1], row['next'] - 5)):
+                return False
+            if self._funding_versions[key] != self.version:
+                market._current_rates[key] = self._current_rates[key]
+                market._settlements[key] = self._settlements[key]
+                market._funding_versions[key] = self._funding_versions[key]
+            ex = inst.market.exchange
+            info = self._funding_info_cache.get(ex)
+            if info and info['at'] > market._funding_info_cache.get(ex, {}).get('at', -1):
+                market._funding_info_cache[ex] = info
+            return True
+
+
 def _validate_funding_info(ex, info):
     check_response(ex, info)
     if not isinstance(info, list) or any(not isinstance(row, dict) for row in info):
