@@ -3,6 +3,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -14,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from weakref import WeakSet, WeakValueDictionary
 from contextlib import contextmanager
+from tools.fill_sim.core import dec
 from .security import REDACTOR
 from ._parse import NONTERMINAL, freeze_json_strict, method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
 from .baseline import (
@@ -69,6 +71,145 @@ _EXCLUDED_STATE_INDEXES = {
         "json_extract(value,'$.state') IN ('CLOSED','SHADOW','SKIPPED') AND " + _SUSPECT_DUP_STATE_SQL,
     ),
 }
+_ORDER_FP_HARMLESS_STATES = frozenset(('INTENT', 'SENT', 'ACK', 'UNKNOWN', 'SHADOW', 'UNSENT'))
+_NON_EXCLUDED_ORDERS_EXCLUDED = frozenset(('SHADOW', 'UNSENT'))
+_NON_EXCLUDED_ORDERS_MAX_ROWS = 4096
+_NON_EXCLUDED_ORDERS_MAX_BYTES = 16 * 1024 * 1024
+_JSON_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
+def _normalize_trigger_sql(sql):
+    """规范化触发器 SQL：仅小写并折叠字符串字面量之外的空白，严格保留单引号字面量大小写。"""
+    parts = re.split(r"('(?:''|[^'])*')", sql)
+    out = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+        else:
+            out.append(re.sub(r'\s+', ' ', part).lower())
+    norm = ''.join(out).strip().rstrip(';')
+    if norm.startswith('create trigger if not exists '):
+        norm = 'create trigger ' + norm[len('create trigger if not exists '):]
+    return norm
+
+
+def _validate_and_clone_json(value, *, _depth=0):
+    """校验纯 JSON 树并返回独立副本，拒绝未知可变对象与超深递归，杜绝共享容器穿透修改。"""
+    if _depth > 64:
+        return None, False
+    kind = type(value)
+    if kind in _JSON_SCALAR_TYPES:
+        return value, True
+    if kind is dict:
+        out = {}
+        for k, v in value.items():
+            if type(k) is not str:
+                return None, False
+            cv, ok = _validate_and_clone_json(v, _depth=_depth + 1)
+            if not ok:
+                return None, False
+            out[k] = cv
+        return out, True
+    if kind is list:
+        out = []
+        for v in value:
+            cv, ok = _validate_and_clone_json(v, _depth=_depth + 1)
+            if not ok:
+                return None, False
+            out.append(cv)
+        return out, True
+    return None, False
+
+
+def _clone_json_tree(value):
+    """高速纯 JSON 树深拷贝（用于已校验的缓存条目，每次迭代返回完全独立的普通 dict/list）。"""
+    kind = type(value)
+    if kind is dict:
+        return {k: _clone_json_tree(v) for k, v in value.items()}
+    if kind is list:
+        return [_clone_json_tree(v) for v in value]
+    return value
+
+
+class _PoisonedDBProxy:
+    """回滚失败后替换 Store.db 的全入口隔离代理（正常路径零开销不启用；仅保留 close() 用于释放句柄）。"""
+    __slots__ = ('_raw',)
+
+    def __init__(self, raw):
+        object.__setattr__(self, '_raw', raw)
+
+    def close(self):
+        return object.__getattribute__(self, '_raw').close()
+
+    def __getattr__(self, name):
+        raise sqlite3.OperationalError('transaction_rollback_failed')
+
+    def __setattr__(self, name, value):
+        raise sqlite3.OperationalError('transaction_rollback_failed')
+
+
+class _NonExcludedOrdersCache:
+    """有界非排除订单（state NOT IN SHADOW/UNSENT）增量缓存，严格按 rowid > 0 升序维护。"""
+    __slots__ = (
+        'orders_rev', 'data_version', 'schema_version', 'temp_schema_version', 'rev_epoch',
+        'rows_by_cid', 'max_rowid', 'total_bytes', 'snapshot',
+    )
+
+    def __init__(self, orders_rev, data_version, schema_version, temp_schema_version, rev_epoch,
+                 rows_by_cid, max_rowid, total_bytes):
+        self.orders_rev = orders_rev
+        self.data_version = data_version
+        self.schema_version = schema_version
+        self.temp_schema_version = temp_schema_version
+        self.rev_epoch = rev_epoch
+        self.rows_by_cid = rows_by_cid
+        self.max_rowid = max_rowid
+        self.total_bytes = total_bytes
+        self.snapshot = None
+_EXPECTED_ORDERS_TRIGGER_SQL = {
+    'orders_insert': (
+        "create trigger orders_insert after insert on orders begin "
+        "insert into table_revision(name,rev) values ('orders',1) "
+        "on conflict(name) do update set rev=rev+1; end"
+    ),
+    'orders_update': (
+        "create trigger orders_update after update on orders begin "
+        "insert into table_revision(name,rev) values ('orders',1) "
+        "on conflict(name) do update set rev=rev+1; end"
+    ),
+    'orders_delete': (
+        "create trigger orders_delete after delete on orders begin "
+        "insert into table_revision(name,rev) values ('orders',1) "
+        "on conflict(name) do update set rev=rev+1; end"
+    ),
+}
+
+
+def _order_fp_excluded_raw(raw):
+    """基于实际落库 JSON 文本严格判定订单绝对不进入 journal_fingerprint（含 6 状态白名单与严格零成交校验）。"""
+    if not isinstance(raw, str):
+        return False
+    try:
+        obj = _strict_json_loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    state = obj.get('state')
+    if not isinstance(state, str) or state not in _ORDER_FP_HARMLESS_STATES:
+        return False
+    if 'filled' not in obj:
+        return False
+    raw_filled = obj['filled']
+    if raw_filled is None or isinstance(raw_filled, (bool, dict, list)):
+        return False
+    if isinstance(raw_filled, float) and not math.isfinite(raw_filled):
+        return False
+    try:
+        d = dec(raw_filled)
+    except (ValueError, TypeError, ArithmeticError):
+        return False
+    return d.is_finite() and d == 0
 
 
 def _is_prunable_trigger_obj(obj, cutoff):
@@ -481,9 +622,14 @@ class _ProofMap(OrderedDict):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._diag = {}
+        self._mutation_seq = 0
 
     def copy(self):
         return dict(self)
+
+    def mutation_seq(self):
+        with _WINDOW_PROOF_LOCK:
+            return self._mutation_seq
 
 
 def _touch_proof_key(proofs, key, recent):
@@ -508,14 +654,22 @@ def _touch_inner_proof(proofs, key, recent, proof):
         _touch_proof_key(proofs, key, recent)
 
 
+def _clear_window_proofs_locked(proofs, *, cause=None):
+    cleared_keys = len(proofs)
+    proofs.clear()
+    if cleared_keys and hasattr(proofs, '_mutation_seq'):
+        proofs._mutation_seq += 1
+    if cause is not None:
+        diag = getattr(proofs, '_diag', None)
+        if diag is not None and cleared_keys:
+            diag[cause] = diag.get(cause, 0) + 1
+            keys_cause = cause + '_keys'
+            diag[keys_cause] = diag.get(keys_cause, 0) + cleared_keys
+
+
 def _clear_window_proofs(proofs, *, cause=None):
     with _WINDOW_PROOF_LOCK:
-        had_items = bool(proofs)
-        proofs.clear()
-        if cause is not None:
-            diag = getattr(proofs, '_diag', None)
-            if diag is not None and had_items:
-                diag[cause] = diag.get(cause, 0) + 1
+        _clear_window_proofs_locked(proofs, cause=cause)
 
 
 def _proof_diag_snapshot(proofs):
@@ -573,6 +727,8 @@ def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_
             else:
                 proofs.pop(key, None)
                 proofs[key] = updated
+            if hasattr(proofs, '_mutation_seq'):
+                proofs._mutation_seq += 1
             return
         if recent is None:
             if max_keys_for_insert is not None and len(proofs) >= max_keys_for_insert:
@@ -587,6 +743,8 @@ def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_
                 if diag is not None:
                     diag['key_evict'] = diag.get('key_evict', 0) + 1
             proofs[key] = {proof: since}
+            if hasattr(proofs, '_mutation_seq'):
+                proofs._mutation_seq += 1
         else:
             keep = _WINDOW_PROOF_PER_KEY_LIMIT - 1
             items = list(recent.items())
@@ -600,6 +758,8 @@ def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_
             else:
                 proofs.pop(key, None)
                 proofs[key] = updated
+            if hasattr(proofs, '_mutation_seq'):
+                proofs._mutation_seq += 1
 
 
 def _keys_without_future(db, proofs, revisions, until):
@@ -743,6 +903,23 @@ class Store(PublicStore):
         self._local_write_seq = 0
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
+        self._non_excluded_orders_cache = None
+        self._orders_triggers_schema_ver = None
+        self._orders_triggers_main_intact = False
+        self._orders_triggers_temp_ver = None
+        self._orders_triggers_temp_intact = False
+        self._orders_rev_epoch = 0
+        self._orders_rev_hwm_ctx = None
+        self._orders_rev_hwm = 0
+        self._fp_harmless_hwm = 0
+        self._expected_fp_harmless_rev = None
+        self._txn_fp_harmless_inc = 0
+        self._accounted_total_changes = 0
+        self._txn_trusted_changes = 0
+        self._trusted_write_depth = 0
+        self._rollback_poisoned = False
+        self._poisoned_raw_db = None
+        self._data_version_auth_denied_until = 0.0
         self._path = str(path)
         self._read_snapshot_depth = 0
         self._read_snap_start_changes = 0
@@ -753,6 +930,11 @@ class Store(PublicStore):
         self._txn_baseline_dirty = False
         self._txn_meta_dirty = set()
         self._txn_start_changes = 0
+        self._txn_proof_obj = None
+        self._txn_proof_seq = None
+        self._txn_standalone_order_op = None
+        self._txn_orders_cache_tainted = False
+        self._empty_abort_predicates = threading.local()
         self._in_store_txn = False
         self._txn_rollback_hooks = []
         self._txn_commit_hooks = []
@@ -930,9 +1112,19 @@ class Store(PublicStore):
                     self.set_meta('manual_open_active', self._has_active_manual_request())
             self.initialize_public()
             self._last_data_version = self.db.execute("PRAGMA data_version").fetchone()[0]
+            self._accounted_total_changes = self.db.total_changes
+            init_meta = self._read_orders_meta_and_pragmas_locked()
+            if init_meta is not None:
+                i_ord, i_fp, i_dv, i_sv, i_tsv = init_meta
+                self._orders_triggers_intact_locked(i_sv, i_tsv)
+                self._orders_rev_hwm_ctx = (i_dv, i_sv, i_tsv)
+                self._orders_rev_hwm = i_ord
+                self._fp_harmless_hwm = i_fp
+                self._expected_fp_harmless_rev = i_fp
             self._floor_state.stores.add(self)
             if os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0':
                 self._ensure_state_revision()
+            self._accounted_total_changes = self.db.total_changes
 
     def _ensure_state_revision(self):
         if not self._state_revision_ready:
@@ -1001,10 +1193,15 @@ class Store(PublicStore):
 
     def close(self):
         with self.lock:
+            pending_unflushed = False
             if not self.closed:
-                self._drain_pending_audit_events()
-                if (self._pending_audit_events or self._txn_post_exit_events
-                        or self._deferred_snapshot_events):
+                if not self._rollback_poisoned:
+                    self._drain_pending_audit_events()
+                pending_unflushed = bool(
+                    self._pending_audit_events or self._txn_post_exit_events
+                    or self._deferred_snapshot_events
+                )
+                if pending_unflushed and not self._rollback_poisoned:
                     # 待落库审计告警（含尚未退出的外层事务或只读快照队列）未持久化时绝不静默关库丢弃。
                     raise sqlite3.OperationalError('pending_audit_events_unflushed')
             self._ro_cache.clear()
@@ -1013,23 +1210,104 @@ class Store(PublicStore):
             self._invalidate_review_on_write_locked()
             self._inst_cd_cache = None
             self._inst_cd_active_cache = None
+            self._non_excluded_orders_cache = None
             self._floor_state.stores.discard(self)
             self._floor_state.listeners -= len(self._floor_callbacks)
             self._floor_callbacks.clear()
             self.db.close()
             self.closed = True
+            if pending_unflushed:
+                raise sqlite3.OperationalError('pending_audit_events_unflushed')
+
+    @staticmethod
+    def _is_auth_denied_error(err):
+        return isinstance(err, sqlite3.DatabaseError) and 'not authorized' in str(err).lower()
+
+    def _ensure_not_poisoned(self):
+        if self._rollback_poisoned:
+            raise sqlite3.OperationalError('transaction_rollback_failed')
+
+    def _poison_connection_locked(self):
+        """回滚失败时永久隔离该连接：清全部缓存与证明，并用 _PoisonedDBProxy 拦截后续一切数据库入口。"""
+        self._rollback_poisoned = True
+        self._ro_cache.clear()
+        self._ro_frozen_cache.clear()
+        self._inst_cd_cache = None
+        self._inst_cd_active_cache = None
+        self._non_excluded_orders_cache = None
+        self._orders_triggers_schema_ver = None
+        self._orders_triggers_temp_ver = None
+        self._orders_rev_epoch += 1
+        _clear_window_proofs(self._no_future_after, cause='rollback_failed')
+        if not isinstance(self.db, _PoisonedDBProxy):
+            self._poisoned_raw_db = self.db
+            self.db = _PoisonedDBProxy(self._poisoned_raw_db)
+
+    def _safe_rollback_or_poison_locked(self):
+        """统一回滚封装：ROLLBACK 异常或结束后仍处于事务中，立即隔离连接并向上传播。"""
+        if not self.db.in_transaction:
+            return
+        try:
+            self.db.execute('ROLLBACK')
+        except BaseException:
+            self._poison_connection_locked()
+            raise
+        if self.db.in_transaction:
+            self._poison_connection_locked()
+            raise sqlite3.OperationalError('transaction_rollback_failed')
+
+    @contextmanager
+    def _trusted_write_locked(self):
+        """标记 Store 受控写语句产生的合法 total_changes 增量（仅最外层成功退出时归账，杜绝嵌套重复计数）。"""
+        is_outer = (self._trusted_write_depth == 0)
+        in_txn_at_entry = self._in_store_txn
+        before = self.db.total_changes if is_outer else 0
+        self._trusted_write_depth += 1
+        succeeded = False
+        try:
+            yield
+            succeeded = True
+        finally:
+            self._trusted_write_depth -= 1
+            if is_outer and succeeded and not self._rollback_poisoned:
+                delta = self.db.total_changes - before
+                if delta > 0:
+                    if in_txn_at_entry and self._in_store_txn:
+                        self._txn_trusted_changes += delta
+                    else:
+                        self._accounted_total_changes += delta
 
     def data_version(self):
         with self.lock:
+            self._ensure_not_poisoned()
             if self.closed:
                 return None
-            return self.db.execute('PRAGMA data_version').fetchone()[0]
+            try:
+                row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    self._data_version_auth_denied_until = time.monotonic() + 1.0
+                raise
+            if row is None or type(row[0]) is not int:
+                return None
+            self._data_version_auth_denied_until = 0.0
+            return row[0]
 
     def mutation_token(self):
         with self.lock:
+            self._ensure_not_poisoned()
             if self.closed or self.db.in_transaction:
                 return None
-            return self.db, self.db.execute('PRAGMA data_version').fetchone()[0], self.db.total_changes
+            try:
+                row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    self._data_version_auth_denied_until = time.monotonic() + 1.0
+                raise
+            if row is None or type(row[0]) is not int:
+                return None
+            self._data_version_auth_denied_until = 0.0
+            return self.db, row[0], self.db.total_changes
 
     def indep_reject_key_token(self, baseline_key):
         with self.lock:
@@ -1097,6 +1375,7 @@ class Store(PublicStore):
                 self._queue_floor_changes_locked({None})
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
+            self._non_excluded_orders_cache = None
             _clear_window_proofs(self._no_future_after, cause='dv_clear')
             self._review_reads.clear()
             self._last_data_version = dv
@@ -1184,43 +1463,39 @@ class Store(PublicStore):
             try:
                 self.db.execute('PRAGMA query_only=OFF')
                 self.db.execute('BEGIN IMMEDIATE')
-                for kind, value, cid in events:
-                    self.db.execute(
-                        'INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
-                        (time.time(), cid, kind, encode(value or {})),
-                    )
+                with self._trusted_write_locked():
+                    for kind, value, cid in events:
+                        self.db.execute(
+                            'INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
+                            (time.time(), cid, kind, encode(value or {})),
+                        )
                 self.db.execute('COMMIT')
                 return True
             except Exception:
-                if self.db.in_transaction:
-                    try:
-                        self.db.execute('ROLLBACK')
-                    except Exception:
-                        pass
+                self._safe_rollback_or_poison_locked()
                 return False
             finally:
-                try:
-                    self.db.execute('PRAGMA query_only=ON')
-                except Exception:
-                    pass
+                if not self._rollback_poisoned:
+                    try:
+                        self.db.execute('PRAGMA query_only=ON')
+                    except Exception:
+                        self._poison_connection_locked()
+                        raise
         if self.db.in_transaction:
             return False
         self._invalidate_review_on_write_locked()
         try:
             self.db.execute('BEGIN IMMEDIATE')
-            for kind, value, cid in events:
-                self.db.execute(
-                    'INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
-                    (time.time(), cid, kind, encode(value or {})),
-                )
+            with self._trusted_write_locked():
+                for kind, value, cid in events:
+                    self.db.execute(
+                        'INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
+                        (time.time(), cid, kind, encode(value or {})),
+                    )
             self.db.execute('COMMIT')
             return True
         except Exception:
-            if self.db.in_transaction:
-                try:
-                    self.db.execute('ROLLBACK')
-                except Exception:
-                    pass
+            self._safe_rollback_or_poison_locked()
             return False
 
     def _drain_pending_audit_events(self):
@@ -1247,6 +1522,7 @@ class Store(PublicStore):
     def read_snapshot(self):
         """开启单个 SQLite 只读 MVCC 快照（BEGIN 即登记事务归属、嵌套事务写保护、恢复 PRAGMA、按外层结束方式落库延后告警）。"""
         with self.lock:
+            self._ensure_not_poisoned()
             if self.closed:
                 yield False
                 return
@@ -1281,23 +1557,35 @@ class Store(PublicStore):
                 self._deferred_snapshot_events = None
                 owns_tx = self._read_snap_owns_tx
                 self._read_snap_owns_tx = False
+                deferred_queued = False
                 try:
-                    if owns_tx and self.db.in_transaction:
-                        self.db.execute('ROLLBACK')
+                    try:
+                        if owns_tx and self.db.in_transaction:
+                            self._safe_rollback_or_poison_locked()
+                    finally:
+                        if changed_qo and not self._rollback_poisoned:
+                            try:
+                                self.db.execute('PRAGMA query_only=OFF')
+                            except Exception:
+                                self._poison_connection_locked()
+                                raise
+                    if not self._rollback_poisoned:
+                        if deferred:
+                            if self._in_store_txn:
+                                # 处于 Store.transaction() 内时统一排队至最外层 COMMIT/ROLLBACK 完成后落库。
+                                self._txn_post_exit_events.append((list(deferred), prev_qo))
+                            elif self.db.in_transaction:
+                                # 处于外部原生 BEGIN IMMEDIATE 事务内时保留至原生事务结束后落库（绝不随原生回滚丢失）。
+                                self._pending_audit_events.append((list(deferred), prev_qo))
+                            elif not self._flush_deferred_events(deferred, preset_ro=prev_qo):
+                                self._pending_audit_events.append((list(deferred), prev_qo))
+                            deferred_queued = True
+                        if not self.db.in_transaction and not self._in_store_txn:
+                            self._drain_pending_audit_events()
                 finally:
-                    if changed_qo:
-                        self.db.execute('PRAGMA query_only=OFF')
-                if deferred:
-                    if self._in_store_txn:
-                        # 处于 Store.transaction() 内时统一排队至最外层 COMMIT/ROLLBACK 完成后落库。
-                        self._txn_post_exit_events.append((list(deferred), prev_qo))
-                    elif self.db.in_transaction:
-                        # 处于外部原生 BEGIN IMMEDIATE 事务内时保留至原生事务结束后落库（绝不随原生回滚丢失）。
+                    if deferred and not deferred_queued:
+                        # 回滚或恢复 PRAGMA 失败时绝不丢弃暂存告警，保留至队列供独立连接补写或 close() 告警。
                         self._pending_audit_events.append((list(deferred), prev_qo))
-                    elif not self._flush_deferred_events(deferred, preset_ro=prev_qo):
-                        self._pending_audit_events.append((list(deferred), prev_qo))
-                if not self.db.in_transaction and not self._in_store_txn:
-                    self._drain_pending_audit_events()
 
     def defer_event(self, kind, value=None, cid=None):
         """若当前处于只读快照内则暂存审计告警并在退出快照后立即落库，否则直接写入。"""
@@ -1308,20 +1596,45 @@ class Store(PublicStore):
         self.event(kind, value, cid)
 
     @contextmanager
+    def preserve_proofs_on_empty_abort(self, predicate):
+        """仅当空写事务回滚由显式白名单异常触发且未发生任何 SQL/证明变更时，保留 _no_future_after 证明缓存。"""
+        stack = getattr(self._empty_abort_predicates, 'stack', None)
+        if stack is None:
+            stack = []
+            self._empty_abort_predicates.stack = stack
+        stack.append(predicate)
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    @contextmanager
     def transaction(self):
         lock = self.lock
         with self._floor_delivery(), (self._nonblocking_transaction_lock() if isinstance(lock, _DeadlineLock) else lock):
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
+            if self._rollback_poisoned:
+                raise sqlite3.OperationalError('transaction_rollback_failed')
             # Nested journal writes participate in the outer atomic batch. The
             # RLock prevents another thread from borrowing this transaction.
             self._invalidate_review_on_write_locked()
             if self.db.in_transaction:
+                self._txn_orders_cache_tainted = True
+                self._txn_standalone_order_op = None
+                self._non_excluded_orders_cache = None
                 yield
                 return
             self._txn_baseline_dirty = False
             self._txn_meta_dirty = set()
             self._txn_start_changes = self.db.total_changes
+            proofs_obj = self._no_future_after
+            self._txn_proof_obj = proofs_obj
+            self._txn_proof_seq = proofs_obj.mutation_seq() if isinstance(proofs_obj, _ProofMap) else None
+            self._txn_standalone_order_op = None
+            self._txn_orders_cache_tainted = False
+            self._txn_fp_harmless_inc = 0
+            self._txn_trusted_changes = 0
             self._txn_rollback_hooks = []
             self._txn_commit_hooks = []
             self._txn_post_exit_events = []
@@ -1333,52 +1646,134 @@ class Store(PublicStore):
                 yield
                 self.db.execute('COMMIT')
                 committed = True
-            except BaseException:
+            except BaseException as exc:
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
-                rb_cause = (
-                    'rollback_baseline_dirty' if self._txn_baseline_dirty else
-                    'rollback_other_dirty' if self.db.total_changes != self._txn_start_changes else
-                    'rollback_empty'
-                )
-                _clear_window_proofs(self._no_future_after, cause=rb_cause)
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
-                if self.db.in_transaction:
-                    self.db.execute('ROLLBACK')
+                self._non_excluded_orders_cache = None
+                self._txn_standalone_order_op = None
+                self._txn_orders_cache_tainted = True
+                self._orders_triggers_schema_ver = None
+                self._orders_triggers_temp_ver = None
+                was_baseline_dirty = self._txn_baseline_dirty
+                had_sql_changes = (self.db.total_changes != self._txn_start_changes)
+                if had_sql_changes:
+                    self._orders_rev_epoch += 1
+                proof_handled = False
                 hooks = list(self._txn_rollback_hooks)
                 self._txn_rollback_hooks = []
-                for hook in reversed(hooks):
-                    try:
-                        hook()
-                    except Exception:
-                        pass
+                try:
+                    rollback_ok = True
+                    if self.db.in_transaction:
+                        try:
+                            self._safe_rollback_or_poison_locked()
+                        except BaseException:
+                            proof_handled = True
+                            raise
+                    if not self._rollback_poisoned and had_sql_changes:
+                        self._accounted_total_changes = self.db.total_changes
+                    pred_ok = False
+                    if rollback_ok and not was_baseline_dirty and not had_sql_changes:
+                        stack = getattr(self._empty_abort_predicates, 'stack', None)
+                        if stack:
+                            for pred in reversed(stack):
+                                try:
+                                    if pred(exc) is True:
+                                        pred_ok = True
+                                        break
+                                except Exception:
+                                    pred_ok = False
+                                    break
+                    with _WINDOW_PROOF_LOCK:
+                        proofs_now = self._no_future_after
+                        proofs_untouched = (
+                            proofs_now is self._txn_proof_obj
+                            and self._txn_proof_seq is not None
+                            and isinstance(proofs_now, _ProofMap)
+                            and proofs_now._mutation_seq == self._txn_proof_seq
+                        )
+                        if rollback_ok and not was_baseline_dirty and not had_sql_changes and proofs_untouched and pred_ok:
+                            diag = getattr(proofs_now, '_diag', None)
+                            if diag is not None and proofs_now:
+                                diag['rollback_empty_preserved'] = diag.get('rollback_empty_preserved', 0) + 1
+                        else:
+                            rb_cause = (
+                                'rollback_failed' if not rollback_ok else
+                                'rollback_baseline_dirty' if was_baseline_dirty else
+                                'rollback_other_dirty' if had_sql_changes else
+                                'rollback_proof_dirty' if not proofs_untouched else
+                                'rollback_empty'
+                            )
+                            _clear_window_proofs_locked(proofs_now, cause=rb_cause)
+                        proof_handled = True
+                finally:
+                    if not proof_handled:
+                        _clear_window_proofs(self._no_future_after, cause='rollback_abort')
+                    hook_base_exc = None
+                    for hook in reversed(hooks):
+                        try:
+                            hook()
+                        except Exception:
+                            pass
+                        except BaseException as herr:
+                            if hook_base_exc is None:
+                                hook_base_exc = herr
+                    if hook_base_exc is not None:
+                        raise hook_base_exc
                 raise
             finally:
                 self._in_store_txn = False
                 self._txn_baseline_dirty = False
                 self._txn_meta_dirty = set()
+                self._txn_proof_obj = None
+                self._txn_proof_seq = None
+                standalone_op = self._txn_standalone_order_op
+                orders_tainted = self._txn_orders_cache_tainted
+                fp_inc = self._txn_fp_harmless_inc
+                trusted_delta = self._txn_trusted_changes
+                txn_start_changes = self._txn_start_changes
+                self._txn_standalone_order_op = None
+                self._txn_orders_cache_tainted = False
+                self._txn_fp_harmless_inc = 0
+                self._txn_trusted_changes = 0
                 self._txn_rollback_hooks = []
                 commit_hooks = list(self._txn_commit_hooks)
                 self._txn_commit_hooks = []
                 post_events = list(self._txn_post_exit_events)
                 self._txn_post_exit_events = []
                 floor_keys, self._txn_floor_keys = self._txn_floor_keys, set()
-                if committed:
+                if committed and not self._rollback_poisoned:
+                    actual_delta = self.db.total_changes - txn_start_changes
+                    if self._trusted_write_depth == 0 and actual_delta == trusted_delta:
+                        self._accounted_total_changes += trusted_delta
+                    if orders_tainted:
+                        self._non_excluded_orders_cache = None
+                        if fp_inc:
+                            # 嵌套/复杂事务中可能含局部 SAVEPOINT 回滚，保守重置期望偏移并推进 epoch。
+                            self._expected_fp_harmless_rev = None
+                            self._orders_rev_epoch += 1
+                    else:
+                        if fp_inc and self._expected_fp_harmless_rev is not None:
+                            self._expected_fp_harmless_rev += fp_inc
+                        if standalone_op is not None:
+                            self._apply_standalone_order_cache_locked(standalone_op)
                     self._queue_floor_changes_locked(floor_keys)
                     for hook in commit_hooks:
                         try:
                             hook()
                         except Exception:
                             pass
-                for batch, batch_preset_ro in post_events:
-                    if not self._flush_deferred_events(batch, preset_ro=batch_preset_ro):
-                        self._pending_audit_events.append((batch, batch_preset_ro))
-                self._drain_pending_audit_events()
+                if post_events:
+                    # 先无损转入待落库队列，仅在 _drain_pending_audit_events 持久成功后移除，防止中途回滚异常丢告警。
+                    self._pending_audit_events.extend(post_events)
+                if not self._rollback_poisoned:
+                    self._drain_pending_audit_events()
 
     def _read_projection(self, key, project):
         with self.lock:
+            self._ensure_not_poisoned()
             in_txn = self.db.in_transaction
             cache_key = (key, project)
             review = self._review_cache_valid_locked()
@@ -1432,12 +1827,186 @@ class Store(PublicStore):
 
     def _orders_rev_locked(self):
         return self.db.execute(
-            "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0)"
+            "SELECT coalesce((SELECT rev FROM main.table_revision WHERE name='orders'), 0)"
         ).fetchone()[0]
+
+    def _read_orders_meta_and_pragmas_locked(self):
+        """单点显式从 main.table_revision 读取版本与双 schema_version；
+        严格区分缺行与 SQLITE_IGNORE NULL，仅对权限拒绝短窗退避并在期满或成功探测后自动恢复。"""
+        if self._data_version_auth_denied_until:
+            if time.monotonic() < self._data_version_auth_denied_until:
+                return None
+            self._data_version_auth_denied_until = 0.0
+        try:
+            row = self.db.execute(
+                "SELECT (SELECT count(*) FROM main.table_revision WHERE name='orders'),"
+                " (SELECT rev FROM main.table_revision WHERE name='orders'),"
+                " (SELECT count(*) FROM main.table_revision WHERE name='orders_fp_harmless'),"
+                " (SELECT rev FROM main.table_revision WHERE name='orders_fp_harmless'),"
+                " (SELECT count(*) FROM main.table_revision),"
+                " (SELECT count(name) FROM main.table_revision),"
+                " (SELECT data_version FROM pragma_data_version),"
+                " (SELECT schema_version FROM pragma_schema_version)"
+            ).fetchone()
+            temp_row = self.db.execute("PRAGMA temp.schema_version").fetchone()
+        except sqlite3.DatabaseError as err:
+            if self._is_auth_denied_error(err):
+                self._data_version_auth_denied_until = time.monotonic() + 1.0
+            return None
+        if row is None or len(row) != 8 or temp_row is None or len(temp_row) != 1:
+            return None
+        ord_cnt, ord_rev, fp_cnt, fp_rev, total_rev_cnt, named_rev_cnt, data_ver, schema_ver = row
+        temp_schema_ver = temp_row[0]
+        if (type(ord_cnt) is not int or type(fp_cnt) is not int
+                or type(total_rev_cnt) is not int or type(named_rev_cnt) is not int
+                or total_rev_cnt != named_rev_cnt
+                or type(data_ver) is not int or type(schema_ver) is not int
+                or type(temp_schema_ver) is not int):
+            return None
+        if ord_cnt == 0:
+            orders_rev = 0
+        elif ord_cnt == 1 and type(ord_rev) is int:
+            orders_rev = ord_rev
+        else:
+            return None
+        if fp_cnt == 0:
+            fp_harmless_rev = 0
+        elif fp_cnt == 1 and type(fp_rev) is int:
+            fp_harmless_rev = fp_rev
+        else:
+            return None
+        return (orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver)
+
+    def _orders_triggers_intact_locked(self, schema_ver, temp_schema_ver):
+        """完整校验 main 与 TEMP 触发器及同名表/视图遮蔽；事务内实时校验绝不发布缓存，异常立即推进 epoch。"""
+        if type(schema_ver) is not int or type(temp_schema_ver) is not int:
+            self._orders_rev_epoch += 1
+            self._non_excluded_orders_cache = None
+            return False
+        in_tx = self.db.in_transaction
+        if in_tx or schema_ver != self._orders_triggers_schema_ver:
+            rows = self.db.execute(
+                "SELECT name, tbl_name, sql FROM main.sqlite_master "
+                "WHERE type='trigger' AND tbl_name IN ('orders','table_revision')"
+            ).fetchall()
+            found = {}
+            main_intact = True
+            for name, tbl_name, sql in rows:
+                if (tbl_name != 'orders'
+                        or not isinstance(sql, str)
+                        or name not in _EXPECTED_ORDERS_TRIGGER_SQL
+                        or name in found):
+                    main_intact = False
+                    break
+                found[name] = _normalize_trigger_sql(sql)
+            if main_intact:
+                main_intact = (found == _EXPECTED_ORDERS_TRIGGER_SQL)
+            if not in_tx:
+                self._orders_triggers_schema_ver = schema_ver
+                self._orders_triggers_main_intact = main_intact
+        else:
+            main_intact = self._orders_triggers_main_intact
+        if in_tx or temp_schema_ver != self._orders_triggers_temp_ver:
+            has_temp = self.db.execute(
+                "SELECT 1 FROM sqlite_temp_master "
+                "WHERE (type='trigger' AND tbl_name COLLATE NOCASE IN ('orders','table_revision')) "
+                "OR (type IN ('table','view') AND name COLLATE NOCASE IN ('orders','table_revision')) "
+                "LIMIT 1"
+            ).fetchone() is not None
+            temp_intact = not has_temp
+            if not in_tx:
+                self._orders_triggers_temp_ver = temp_schema_ver
+                self._orders_triggers_temp_intact = temp_intact
+        else:
+            temp_intact = self._orders_triggers_temp_intact
+        if not (main_intact and temp_intact):
+            self._orders_rev_epoch += 1
+            self._non_excluded_orders_cache = None
+            return False
+        return True
+
+    def _observe_orders_revs_locked(self, orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver,
+                                    *, in_ro_snap=False):
+        """检测同连接异常 revision 重置、倒退、未解释 total_changes 增量或绕过 save_order 篡改 orders_fp_harmless；只读快照任何不确定态直接禁用缓存。"""
+        ctx = (data_ver, schema_ver, temp_schema_ver)
+        cur_total_changes = self.db.total_changes
+        unexplained_changes = (cur_total_changes != self._accounted_total_changes)
+        if in_ro_snap:
+            if (self._orders_rev_hwm_ctx != ctx
+                    or self._expected_fp_harmless_rev is None
+                    or unexplained_changes
+                    or orders_rev < self._orders_rev_hwm
+                    or fp_harmless_rev < self._fp_harmless_hwm
+                    or fp_harmless_rev > orders_rev
+                    or fp_harmless_rev != self._expected_fp_harmless_rev):
+                return None
+            return self._orders_rev_epoch
+        if self._orders_rev_hwm_ctx != ctx:
+            self._orders_rev_hwm_ctx = ctx
+            self._orders_rev_hwm = orders_rev
+            self._fp_harmless_hwm = fp_harmless_rev
+            self._expected_fp_harmless_rev = fp_harmless_rev
+            if unexplained_changes or fp_harmless_rev > orders_rev:
+                self._orders_rev_epoch += 1
+                self._non_excluded_orders_cache = None
+                self._accounted_total_changes = cur_total_changes
+            return self._orders_rev_epoch
+        unexpected_fp = (
+            self._expected_fp_harmless_rev is not None
+            and fp_harmless_rev != self._expected_fp_harmless_rev
+        )
+        if (unexplained_changes
+                or orders_rev < self._orders_rev_hwm
+                or fp_harmless_rev < self._fp_harmless_hwm
+                or fp_harmless_rev > orders_rev
+                or unexpected_fp):
+            self._orders_rev_epoch += 1
+            self._non_excluded_orders_cache = None
+            self._ro_cache.clear()
+            self._orders_rev_hwm = orders_rev
+            self._fp_harmless_hwm = fp_harmless_rev
+            self._expected_fp_harmless_rev = fp_harmless_rev
+            self._accounted_total_changes = cur_total_changes
+        else:
+            if orders_rev > self._orders_rev_hwm:
+                self._orders_rev_hwm = orders_rev
+            if fp_harmless_rev > self._fp_harmless_hwm:
+                self._fp_harmless_hwm = fp_harmless_rev
+            if self._expected_fp_harmless_rev is None:
+                self._expected_fp_harmless_rev = fp_harmless_rev
+        return self._orders_rev_epoch
+
+    def journal_fp_version(self):
+        """返回 (effective_rev, data_version, schema_version, temp_schema_version, rev_epoch)；异常/脏事务/隔离/只读快照倒退时返回 None。"""
+        with self.lock:
+            self._ensure_not_poisoned()
+            in_ro_snap = self._in_clean_read_snapshot()
+            if (self.closed
+                    or (self.db.in_transaction
+                        and not in_ro_snap
+                        and not self._in_clean_prewrite_txn())):
+                return None
+            meta = self._read_orders_meta_and_pragmas_locked()
+            if meta is None:
+                return None
+            orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver = meta
+            try:
+                if not self._orders_triggers_intact_locked(schema_ver, temp_schema_ver):
+                    return None
+            except sqlite3.DatabaseError:
+                return None
+            rev_epoch = self._observe_orders_revs_locked(
+                orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver,
+                in_ro_snap=in_ro_snap,
+            )
+            if rev_epoch is None:
+                return None
+            return (orders_rev - fp_harmless_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch)
 
     def orders_version(self):
         """返回基于 orders 表触发器的精确只读缓存版本；处于已写入未提交事务或已关闭时返回 None。"""
         with self.lock:
+            self._ensure_not_poisoned()
             if (self.closed or (self.db.in_transaction
                                 and not self._in_clean_read_snapshot()
                                 and not self._in_clean_prewrite_txn())):
@@ -1470,6 +2039,7 @@ class Store(PublicStore):
     def orders_pairs_version(self):
         """返回基于 orders+pairs 表触发器的联合精确只读缓存版本；处于已写入未提交事务或已关闭时返回 None。"""
         with self.lock:
+            self._ensure_not_poisoned()
             if (self.closed or (self.db.in_transaction
                                 and not self._in_clean_read_snapshot()
                                 and not self._in_clean_prewrite_txn())):
@@ -1493,6 +2063,7 @@ class Store(PublicStore):
 
     def _read_meta_revision(self, key, known_rev, default, *, copy_value=True):
         with self.lock:
+            self._ensure_not_poisoned()
             in_ro_snap = self._in_clean_read_snapshot()
             if self.db.in_transaction and not in_ro_snap:
                 row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
@@ -1661,6 +2232,7 @@ class Store(PublicStore):
         if key in PUBLIC_KEYS:
             return self.read_public(key,default)
         with self.lock:
+            self._ensure_not_poisoned()
             row = self.db.execute('SELECT value FROM meta WHERE key=?',(key,)).fetchone()
             return json.loads(row[0]) if row else default
 
@@ -1679,10 +2251,13 @@ class Store(PublicStore):
     def _set_meta_locked(self, key, value, *, outside_window=False):
         if self._read_snapshot_depth > 0:
             raise RuntimeError('write_inside_read_snapshot')
+        if self._rollback_poisoned:
+            raise sqlite3.OperationalError('transaction_rollback_failed')
         if self.db.in_transaction:
             self._txn_meta_dirty.add(key)
         self._invalidate_review_on_write_locked()
-        self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+        with self._trusted_write_locked():
+            self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
         if key == 'runtime_config' or (key == 'baseline_samples_pruned_before' and not outside_window):
             self._record_floor_changes_locked({None})
         for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
@@ -1690,34 +2265,43 @@ class Store(PublicStore):
 
     def write_public(self, key, value):
         with self._floor_delivery(), self.lock:
+            self._ensure_not_poisoned()
             self._invalidate_review_on_write_locked()
             if key == 'baseline_status':
                 with self.transaction():
-                    super().write_public(key, value)
+                    with self._trusted_write_locked():
+                        super().write_public(key, value)
                     self._record_floor_changes_locked({None})
             else:
-                super().write_public(key, value)
+                with self._trusted_write_locked():
+                    super().write_public(key, value)
 
     def replace_public_rows(self, table, columns, key_count, rows):
         with self._floor_delivery(), self.lock:
+            self._ensure_not_poisoned()
             self._invalidate_review_on_write_locked()
-            return super().replace_public_rows(table, columns, key_count, rows)
+            with self._trusted_write_locked():
+                return super().replace_public_rows(table, columns, key_count, rows)
 
     def save_baseline_state(self, state):
-        try:
-            super().save_baseline_state(state)
-        finally:
-            with self._floor_delivery(), self.lock:
+        with self._floor_delivery(), self.lock:
+            self._ensure_not_poisoned()
+            try:
+                with self._trusted_write_locked():
+                    super().save_baseline_state(state)
+            finally:
                 self._invalidate_review_on_write_locked()
 
     def save_baseline_states(self, states, *, _encoded=False):
-        try:
-            if _encoded:
-                super().save_baseline_states(states, _encoded=True)
-            else:
-                super().save_baseline_states(states)
-        finally:
-            with self._floor_delivery(), self.lock:
+        with self._floor_delivery(), self.lock:
+            self._ensure_not_poisoned()
+            try:
+                with self._trusted_write_locked():
+                    if _encoded:
+                        super().save_baseline_states(states, _encoded=True)
+                    else:
+                        super().save_baseline_states(states)
+            finally:
                 self._invalidate_review_on_write_locked()
 
     def assert_startable(self):
@@ -1728,28 +2312,35 @@ class Store(PublicStore):
         with self.lock:
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
+            if self._rollback_poisoned:
+                raise sqlite3.OperationalError('transaction_rollback_failed')
             self._drain_pending_audit_events()
             self._invalidate_review_on_write_locked()
-            self.db.execute('INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
-                            (time.time(), cid, kind, encode(value or {})))
+            with self._trusted_write_locked():
+                self.db.execute('INSERT INTO events(at,cid,kind,value) VALUES (?,?,?,?)',
+                                (time.time(), cid, kind, encode(value or {})))
 
     def events(self):
         with self.lock:
+            self._ensure_not_poisoned()
             self._drain_pending_audit_events()
             return [dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id')]
 
     def order_events(self, cid):
         with self.lock:
+            self._ensure_not_poisoned()
             self._drain_pending_audit_events()
             return [dict(r) for r in self.db.execute('SELECT * FROM events WHERE cid=? ORDER BY id',(cid,))]
 
     def order(self, cid):
         with self.lock:
+            self._ensure_not_poisoned()
             row = self.db.execute('SELECT value FROM orders WHERE cid=?',(cid,)).fetchone()
             return _safe_json_loads(row[0]) if row else None
 
     def raw_order(self, cid):
         with self.lock:
+            self._ensure_not_poisoned()
             row = self.db.execute('SELECT value FROM orders WHERE cid=?', (cid,)).fetchone()
             return row[0] if row else None
 
@@ -2018,21 +2609,347 @@ class Store(PublicStore):
             allow_replay=allow_replay, allow_in_txn_replay=allow_replay, max_attempts=max_attempts,
         ))
 
+    def _apply_standalone_order_cache_locked(self, op):
+        """仅在独立单笔 save_order 提交后执行 O(1) 增量更新；任何校验失配或异常立即全量失效。"""
+        try:
+            rev_before, rev_after, stored_cid, rowid, encoded, included, expected_changes = op
+            cache = self._non_excluded_orders_cache
+            if cache is None or self.closed or self._rollback_poisoned or self.db.in_transaction:
+                self._non_excluded_orders_cache = None
+                return
+            if not isinstance(stored_cid, str) or not stored_cid:
+                self._non_excluded_orders_cache = None
+                return
+            if self.db.total_changes != expected_changes:
+                self._non_excluded_orders_cache = None
+                return
+            meta = self._read_orders_meta_and_pragmas_locked()
+            if meta is None:
+                self._non_excluded_orders_cache = None
+                return
+            cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv = meta
+            if not self._orders_triggers_intact_locked(cur_sv, cur_tsv):
+                self._non_excluded_orders_cache = None
+                return
+            cur_epoch = self._observe_orders_revs_locked(cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv)
+            if (cur_epoch is None
+                    or self._non_excluded_orders_cache is not cache
+                    or cache.orders_rev != rev_before
+                    or cur_rev != rev_after
+                    or rev_after != rev_before + 1
+                    or cache.data_version != cur_dv
+                    or cache.schema_version != cur_sv
+                    or cache.temp_schema_version != cur_tsv
+                    or cache.rev_epoch != cur_epoch):
+                self._non_excluded_orders_cache = None
+                return
+            od = cache.rows_by_cid
+            if not included:
+                old = od.pop(stored_cid, None)
+                if old is not None:
+                    cache.total_bytes -= old[2]
+                    if old[0] == cache.max_rowid:
+                        cache.max_rowid = next(reversed(od.values()))[0] if od else 0
+                cache.orders_rev = cur_rev
+                cache.snapshot = None
+                return
+            decoded = _safe_json_loads(encoded)
+            if not isinstance(decoded, dict):
+                self._non_excluded_orders_cache = None
+                return
+            if type(decoded.get('cid')) is not str or decoded.get('cid') != stored_cid:
+                self._non_excluded_orders_cache = None
+                return
+            cloned, ok = _validate_and_clone_json(decoded)
+            if not ok or not isinstance(cloned, dict):
+                self._non_excluded_orders_cache = None
+                return
+            new_bytes = len(stored_cid.encode('utf-8')) + len(encoded.encode('utf-8'))
+            old = od.get(stored_cid)
+            if old is not None:
+                if old[0] != rowid:
+                    self._non_excluded_orders_cache = None
+                    return
+                new_total = cache.total_bytes - old[2] + new_bytes
+                if new_total > _NON_EXCLUDED_ORDERS_MAX_BYTES:
+                    self._non_excluded_orders_cache = None
+                    return
+                od[stored_cid] = (rowid, cloned, new_bytes)
+                cache.total_bytes = new_total
+                cache.orders_rev = cur_rev
+                cache.snapshot = None
+                return
+            if (not isinstance(rowid, int) or rowid <= cache.max_rowid
+                    or len(od) + 1 > _NON_EXCLUDED_ORDERS_MAX_ROWS
+                    or cache.total_bytes + new_bytes > _NON_EXCLUDED_ORDERS_MAX_BYTES):
+                self._non_excluded_orders_cache = None
+                return
+            od[stored_cid] = (rowid, cloned, new_bytes)
+            cache.max_rowid = rowid
+            cache.total_bytes += new_bytes
+            cache.orders_rev = cur_rev
+            cache.snapshot = None
+        except Exception:
+            self._non_excluded_orders_cache = None
+
+    def _cached_non_excluded_orders_snapshot(self):
+        with self.lock:
+            self._ensure_not_poisoned()
+            if self.closed:
+                return None
+            in_ro_snap = self._in_clean_read_snapshot()
+            in_clean_prewrite = self._in_clean_prewrite_txn()
+            if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+                return None
+            meta = self._read_orders_meta_and_pragmas_locked()
+            if meta is None:
+                self._non_excluded_orders_cache = None
+                return None
+            cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv = meta
+            try:
+                triggers_ok = self._orders_triggers_intact_locked(cur_sv, cur_tsv)
+            except sqlite3.DatabaseError:
+                self._non_excluded_orders_cache = None
+                return None
+            if not triggers_ok:
+                self._non_excluded_orders_cache = None
+                return None
+            cur_epoch = self._observe_orders_revs_locked(
+                cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv, in_ro_snap=in_ro_snap
+            )
+            if cur_epoch is None:
+                return None
+            cache = self._non_excluded_orders_cache
+            if (cache is not None
+                    and cache.orders_rev == cur_rev
+                    and cache.data_version == cur_dv
+                    and cache.schema_version == cur_sv
+                    and cache.temp_schema_version == cur_tsv
+                    and cache.rev_epoch == cur_epoch):
+                if cache.snapshot is None:
+                    cache.snapshot = tuple(entry[1] for entry in cache.rows_by_cid.values())
+                return cache.snapshot
+            if (in_ro_snap and cache is not None
+                    and cache.data_version == cur_dv
+                    and cache.schema_version == cur_sv
+                    and cache.temp_schema_version == cur_tsv
+                    and cache.rev_epoch == cur_epoch
+                    and cur_rev < cache.orders_rev):
+                return None
+            # P2-2：在同一 SQLite MVCC 读快照内完成显式 main.orders 预检（拒绝 NULL/非 text CID）与分批流式加载。
+            own_load_tx = not self.db.in_transaction
+            if own_load_tx:
+                self.db.execute('BEGIN')
+            try:
+                if own_load_tx:
+                    meta_snap = self._read_orders_meta_and_pragmas_locked()
+                    if meta_snap is None:
+                        return None
+                    cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv = meta_snap
+                    if not self._orders_triggers_intact_locked(cur_sv, cur_tsv):
+                        self._non_excluded_orders_cache = None
+                        return None
+                    cur_epoch = self._observe_orders_revs_locked(
+                        cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv, in_ro_snap=False
+                    )
+                    if cur_epoch is None:
+                        return None
+                pre = self.db.execute(
+                    "SELECT count(*),"
+                    " coalesce(sum(CASE WHEN cid IS NULL OR typeof(cid) != 'text' OR cid = '' OR typeof(value) != 'text'"
+                    " THEN 1 ELSE 0 END), 0),"
+                    " coalesce(sum(length(CAST(coalesce(cid, '') AS BLOB)) + length(CAST(coalesce(value, '') AS BLOB))), 0) "
+                    "FROM main.orders WHERE rowid > 0 AND coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')"
+                ).fetchone()
+                if (pre is None or type(pre[0]) is not int or type(pre[1]) is not int or type(pre[2]) is not int
+                        or pre[1] > 0
+                        or pre[0] > _NON_EXCLUDED_ORDERS_MAX_ROWS
+                        or pre[2] > _NON_EXCLUDED_ORDERS_MAX_BYTES):
+                    if (not in_ro_snap and self._non_excluded_orders_cache is not None
+                            and self._non_excluded_orders_cache.orders_rev <= cur_rev):
+                        self._non_excluded_orders_cache = None
+                    return None
+                raw_rows = []
+                raw_bytes_total = 0
+                over_limit = False
+                cur = self.db.execute(
+                    "SELECT rowid, cid, value FROM main.orders "
+                    "WHERE rowid > 0 AND coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') "
+                    "ORDER BY rowid ASC"
+                )
+                try:
+                    while True:
+                        batch = cur.fetchmany(64)
+                        if not batch:
+                            break
+                        for rowid, db_cid, raw in batch:
+                            if (len(raw_rows) >= _NON_EXCLUDED_ORDERS_MAX_ROWS
+                                    or not isinstance(rowid, int) or rowid <= 0
+                                    or not isinstance(db_cid, str) or not db_cid
+                                    or not isinstance(raw, str)):
+                                over_limit = True
+                                break
+                            rb = len(db_cid.encode('utf-8')) + len(raw.encode('utf-8'))
+                            raw_bytes_total += rb
+                            if raw_bytes_total > _NON_EXCLUDED_ORDERS_MAX_BYTES:
+                                over_limit = True
+                                break
+                            raw_rows.append((rowid, db_cid, raw, rb))
+                        if over_limit:
+                            break
+                finally:
+                    cur.close()
+                if over_limit:
+                    if (not in_ro_snap and self._non_excluded_orders_cache is not None
+                            and self._non_excluded_orders_cache.orders_rev <= cur_rev):
+                        self._non_excluded_orders_cache = None
+                    return None
+            finally:
+                if own_load_tx and self.db.in_transaction:
+                    self._safe_rollback_or_poison_locked()
+        od = OrderedDict()
+        max_rowid = 0
+        total_bytes = 0
+        for rowid, db_cid, raw, raw_bytes in raw_rows:
+            if rowid <= max_rowid or db_cid in od:
+                return None
+            try:
+                decoded = _safe_json_loads(raw)
+            except Exception:
+                return None
+            if not isinstance(decoded, dict):
+                return None
+            if type(decoded.get('cid')) is not str or decoded.get('cid') != db_cid:
+                return None
+            cloned, ok = _validate_and_clone_json(decoded)
+            if not ok or not isinstance(cloned, dict):
+                return None
+            od[db_cid] = (rowid, cloned, raw_bytes)
+            max_rowid = rowid
+            total_bytes += raw_bytes
+        new_cache = _NonExcludedOrdersCache(
+            cur_rev, cur_dv, cur_sv, cur_tsv, cur_epoch, od, max_rowid, total_bytes
+        )
+        new_cache.snapshot = tuple(entry[1] for entry in od.values())
+        with self.lock:
+            if not self.closed and not self._rollback_poisoned:
+                meta2 = self._read_orders_meta_and_pragmas_locked()
+                if meta2 is not None:
+                    now_rev, now_fp_rev, now_dv, now_sv, now_tsv = meta2
+                    try:
+                        triggers_ok = self._orders_triggers_intact_locked(now_sv, now_tsv)
+                    except sqlite3.DatabaseError:
+                        triggers_ok = False
+                    if triggers_ok:
+                        now_epoch = self._observe_orders_revs_locked(
+                            now_rev, now_fp_rev, now_dv, now_sv, now_tsv, in_ro_snap=in_ro_snap
+                        )
+                        if (now_epoch is not None and now_rev == cur_rev and now_dv == cur_dv
+                                and now_sv == cur_sv and now_tsv == cur_tsv and now_epoch == cur_epoch):
+                            prev = self._non_excluded_orders_cache
+                            if not (in_ro_snap and prev is not None
+                                    and prev.data_version == now_dv
+                                    and prev.schema_version == now_sv
+                                    and prev.temp_schema_version == now_tsv
+                                    and prev.rev_epoch == now_epoch
+                                    and now_rev < prev.orders_rev):
+                                self._non_excluded_orders_cache = new_cache
+        return new_cache.snapshot
+
     def save_order(self, order, kind=None):
         with self.transaction():
+            db_cid = order['cid']
             encoded = encode(order)
+            cid_is_valid_str = isinstance(db_cid, str) and bool(db_cid)
+            try:
+                sv_row = self.db.execute("PRAGMA main.schema_version").fetchone()
+                tsv_row = self.db.execute("PRAGMA temp.schema_version").fetchone()
+                if (sv_row is not None and len(sv_row) == 1 and type(sv_row[0]) is int
+                        and tsv_row is not None and len(tsv_row) == 1 and type(tsv_row[0]) is int):
+                    triggers_ok = self._orders_triggers_intact_locked(sv_row[0], tsv_row[0])
+                else:
+                    triggers_ok = False
+            except sqlite3.DatabaseError:
+                triggers_ok = False
+            standalone_eligible = (
+                cid_is_valid_str
+                and triggers_ok
+                and self._in_store_txn
+                and not self._txn_orders_cache_tainted
+                and self._txn_standalone_order_op is None
+                and self.db.total_changes == self._txn_start_changes
+                and self._non_excluded_orders_cache is not None
+                and (kind is None or method_unhooked(self, 'event', _ORIG_STORE_EVENT))
+            )
+            prev_row = self.db.execute('SELECT value FROM main.orders WHERE cid=?', (db_cid,)).fetchone()
+            prev_raw = prev_row[0] if prev_row is not None else None
+            fp_harmless_pre = (
+                cid_is_valid_str
+                and triggers_ok
+                and (prev_raw is None or _order_fp_excluded_raw(prev_raw))
+                and _order_fp_excluded_raw(encoded)
+            )
             harmless = self._inst_cd_order_harmless(order)
-            rev_before = self._orders_rev_locked() if harmless else None
-            self.db.execute('INSERT INTO orders VALUES (?,?) ON CONFLICT(cid) DO UPDATE SET value=excluded.value',
-                            (order['cid'], encoded))
-            if harmless and self._orders_rev_locked() == rev_before + 1:
-                # 抵扣量落库参与 SQLite 事务与 SAVEPOINT 回滚，绝不与 table_revision('orders') 脱节。
-                self.db.execute(
-                    "INSERT INTO table_revision(name,rev) VALUES ('orders_harmless',1) "
-                    "ON CONFLICT(name) DO UPDATE SET rev=rev+1"
+            need_rev = harmless or fp_harmless_pre or standalone_eligible
+            rev_before = self._orders_rev_locked() if need_rev else None
+            changes_before = self.db.total_changes
+            cur = self.db.execute(
+                'INSERT INTO main.orders VALUES (?,?) ON CONFLICT(cid) DO UPDATE SET value=excluded.value',
+                (db_cid, encoded),
+            )
+            changes_delta = self.db.total_changes - changes_before
+            if triggers_ok and cur.rowcount == 1 and changes_delta == 2:
+                self._txn_trusted_changes += changes_delta
+            rev_after = self._orders_rev_locked() if need_rev else None
+            single_rev_bump = (
+                need_rev
+                and triggers_ok
+                and cur.rowcount == 1
+                and changes_delta == 2
+                and rev_after == rev_before + 1
+            )
+            readback = None
+            verified_write = False
+            if single_rev_bump and (fp_harmless_pre or standalone_eligible):
+                readback = self.db.execute(
+                    "SELECT rowid, cid, value, coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') "
+                    "FROM main.orders WHERE cid=?",
+                    (db_cid,),
+                ).fetchone()
+                verified_write = (
+                    readback is not None
+                    and isinstance(readback[1], str)
+                    and readback[1] == db_cid
+                    and readback[2] == encoded
                 )
+            if harmless and single_rev_bump:
+                # 抵扣量落库参与 SQLite 事务与 SAVEPOINT 回滚，绝不与 table_revision('orders') 脱节。
+                with self._trusted_write_locked():
+                    self.db.execute(
+                        "INSERT INTO main.table_revision(name,rev) VALUES ('orders_harmless',1) "
+                        "ON CONFLICT(name) DO UPDATE SET rev=rev+1"
+                    )
+            if fp_harmless_pre and verified_write:
+                # 零成交非终态写前/写后均经主库/TEMP 触发器完整性、实际落库文本、rowcount、total_changes==2、orders_rev 与主键回读校验后才持久化抵扣。
+                with self._trusted_write_locked():
+                    self.db.execute(
+                        "INSERT INTO main.table_revision(name,rev) VALUES ('orders_fp_harmless',1) "
+                        "ON CONFLICT(name) DO UPDATE SET rev=rev+1"
+                    )
+                self._txn_fp_harmless_inc += 1
             if kind:
-                self.event(kind, order, order['cid'])
+                self.event(kind, order, db_cid)
+            if (standalone_eligible and verified_write
+                    and not self._txn_orders_cache_tainted
+                    and isinstance(readback[0], int) and readback[0] > 0):
+                self._txn_standalone_order_op = (
+                    rev_before, rev_after, readback[1], readback[0], encoded,
+                    bool(readback[3]), self.db.total_changes,
+                )
+            elif self._non_excluded_orders_cache is not None:
+                self._txn_orders_cache_tainted = True
+                self._txn_standalone_order_op = None
+                self._non_excluded_orders_cache = None
 
     def save_orders(self, orders, kind=None):
         """Both records and their audit events commit or roll back together."""
@@ -2051,10 +2968,12 @@ class Store(PublicStore):
             raise ValueError('invalid_journal_page')
         after = 0
         with self.lock:
-            ceiling = self.db.execute('SELECT coalesce(max(rowid),0) FROM '+table).fetchone()[0]
-        source = table + (' INDEXED BY pairs_open' if active_pairs else '')
+            self._ensure_not_poisoned()
+            ceiling = self.db.execute('SELECT coalesce(max(rowid),0) FROM main.'+table).fetchone()[0]
+        source = 'main.' + table + (' INDEXED BY pairs_open' if active_pairs else '')
         while after < ceiling:
             with self.lock:
+                self._ensure_not_poisoned()
                 rows = self.db.execute('SELECT rowid,value FROM '+source+
                     ' WHERE rowid > ? AND rowid <= ? AND '+where+' ORDER BY rowid LIMIT ?',
                     [after, ceiling, *params, page_size]).fetchall()
@@ -2066,8 +2985,25 @@ class Store(PublicStore):
             for row in rows:
                 yield decode(row[1])
 
-    def iter_orders(self, *, pair_id=None, states=None, exclude_states=(), sent_since=None,
-                    accounting_pending=None, reduce_only=None, page_size=128):
+    def _iter_orders_impl(self, *, pair_id=None, states=None, exclude_states=(), sent_since=None,
+                          accounting_pending=None, reduce_only=None, page_size=128, use_cache=True):
+        self._ensure_not_poisoned()
+        if (use_cache
+                and pair_id is None and states is None and sent_since is None
+                and accounting_pending is None and reduce_only is None
+                and isinstance(exclude_states, (tuple, list, set, frozenset))
+                and frozenset(exclude_states) == _NON_EXCLUDED_ORDERS_EXCLUDED
+                and 1 <= page_size <= 512
+                and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                and method_unhooked(self, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+                and method_unhooked(self, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+                and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)
+                and method_unhooked(self, 'save_order', _ORIG_STORE_SAVE_ORDER)):
+            snapshot = self._cached_non_excluded_orders_snapshot()
+            if snapshot is not None:
+                for item in snapshot:
+                    yield _clone_json_tree(item)
+                return
         terms, params = [], []
         if pair_id is not None:
             terms.append("json_extract(value,'$.pair_id')=?")
@@ -2099,20 +3035,29 @@ class Store(PublicStore):
                         cache_key = (_TABLE_CACHE, state_set)
                         cached = self._ro_cache.get(cache_key)
                         if cached is None or cached[0] != version:
-                            exists = self.db.execute('SELECT 1 FROM orders WHERE ' + where + ' LIMIT 1',
+                            exists = self.db.execute('SELECT 1 FROM main.orders WHERE ' + where + ' LIMIT 1',
                                                      params).fetchone() is not None
                             cached = self._ro_cache[cache_key] = (version, exists)
                         if not cached[1]:
                             return
         yield from self._pages('orders', where, params, page_size)
 
+    def iter_orders(self, *, pair_id=None, states=None, exclude_states=(), sent_since=None,
+                    accounting_pending=None, reduce_only=None, page_size=128):
+        yield from self._iter_orders_impl(
+            pair_id=pair_id, states=states, exclude_states=exclude_states,
+            sent_since=sent_since, accounting_pending=accounting_pending,
+            reduce_only=reduce_only, page_size=page_size, use_cache=True,
+        )
+
     def recent_rejections(self, since, ignore_cids):
-        sql = f"SELECT count(*), count({_REJECTION}) FROM orders WHERE {_SEND_ACTIVITY}>=? AND {_COUNTABLE_ORDER}"
+        sql = f"SELECT count(*), count({_REJECTION}) FROM main.orders WHERE {_SEND_ACTIVITY}>=? AND {_COUNTABLE_ORDER}"
         args = [since]
         if ignore_cids:
             sql += ' AND cid NOT IN (' + ','.join('?' for _ in ignore_cids) + ')'
             args.extend(ignore_cids)
         with self.lock:
+            self._ensure_not_poisoned()
             if (not ignore_cids and (not self.db.in_transaction or self._in_clean_prewrite_txn())
                     and method_unhooked(self, 'recent_rejections', _ORIG_STORE_RECENT_REJECTIONS)):
                 version = self._table_version_locked('orders')
@@ -2132,6 +3077,8 @@ class Store(PublicStore):
 
     def all_orders(self, **filters):
         """Explicit materialized export; runtime consumers use iter_orders."""
+        if method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS):
+            return list(self._iter_orders_impl(**filters, use_cache=False))
         return list(self.iter_orders(**filters))
 
     def pair(self, value):
@@ -2150,7 +3097,8 @@ class Store(PublicStore):
                     if until <= rows.get(key, 0):
                         return
         with self.transaction():
-            self.db.execute('INSERT INTO pairs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',(value['id'],encoded))
+            with self._trusted_write_locked():
+                self.db.execute('INSERT INTO pairs VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',(value['id'],encoded))
             if cooldown:
                 key, until = cooldown
                 rows = self.meta('pair_cooldowns', {})
@@ -2172,7 +3120,8 @@ class Store(PublicStore):
                 if not accepted:
                     return False
                 self._txn_baseline_dirty = True
-                changed = self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
+                with self._trusted_write_locked():
+                    changed = self.db.executemany('INSERT OR IGNORE INTO baseline_samples VALUES (?,?,?,?)', batch)
                 if changed.rowcount:
                     self._record_floor_changes_locked({row[0] for row in batch})
         if not prune:
@@ -2366,7 +3315,11 @@ class Store(PublicStore):
                 return {key: result.get(key, (0, 0, None)) for key in keys}
             finally:
                 if own_snapshot and self.db.in_transaction:
-                    self.db.execute('ROLLBACK')
+                    rb = getattr(self, '_safe_rollback_or_poison_locked', None)
+                    if rb is not None:
+                        rb()
+                    else:
+                        self.db.execute('ROLLBACK')
 
     def baseline_window(self, key, since, until, previous=None):
         """At most 721 rows copied while locked, usually just the new bucket.
@@ -2481,7 +3434,11 @@ class Store(PublicStore):
             return revision, False, rows
         finally:
             if own:
-                self.db.execute('ROLLBACK')
+                rb = getattr(self, '_safe_rollback_or_poison_locked', None)
+                if rb is not None:
+                    rb()
+                else:
+                    self.db.execute('ROLLBACK')
 
     def checkpoint_wal(self, active=lambda: True, *, truncate_min_bytes=0):
         """无阻塞排空并截断 WAL，避免超大 WAL 长期挤占 cgroup 文件页缓存。"""
@@ -2582,6 +3539,7 @@ class Store(PublicStore):
         yield from self._pages('pairs', where, excluded, page_size)
 
     def pairs(self, active=False):
+        self._ensure_not_poisoned()
         if (active
                 and method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
                 and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
@@ -2602,10 +3560,12 @@ class Store(PublicStore):
 
     def claim(self, identity, value):
         with self.lock:
+            self._ensure_not_poisoned()
             if self._read_snapshot_depth > 0:
                 raise RuntimeError('write_inside_read_snapshot')
             self._invalidate_review_on_write_locked()
-            cur = self.db.execute('INSERT OR IGNORE INTO triggers VALUES (?,?)',(identity,encode(value)))
+            with self._trusted_write_locked():
+                cur = self.db.execute('INSERT OR IGNORE INTO triggers VALUES (?,?)',(identity,encode(value)))
             return cur.rowcount == 1
 
     def skip(self, identity, reason, **details):
@@ -2901,6 +3861,8 @@ _ORIG_STORE_SAVE_BASELINE_STATES = Store.save_baseline_states
 _ORIG_STORE_META_WITH_REVISION = Store.meta_with_revision
 _ORIG_STORE_CACHED_META = Store.cached_meta
 _ORIG_STORE_ITER_ORDERS = Store.iter_orders
+_ORIG_STORE_ITER_ORDERS_IMPL = Store._iter_orders_impl
+_ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS = Store._cached_non_excluded_orders_snapshot
 _ORIG_STORE_ITER_PAIRS = Store.iter_pairs
 _ORIG_STORE_PAIRS = Store.pairs
 _ORIG_STORE_PAGES = Store._pages
@@ -2909,6 +3871,9 @@ _ORIG_STORE_EXPOSURE_ROWS = Store.exposure_rows
 _ORIG_STORE_BASELINE_SAMPLES = Store.baseline_samples
 _ORIG_STORE_ORDER = Store.order
 _ORIG_STORE_ORDERS_VERSION = Store.orders_version
+_ORIG_STORE_SAVE_ORDER = Store.save_order
+_ORIG_STORE_EVENT = Store.event
+_ORIG_STORE_JOURNAL_FP_VERSION = Store.journal_fp_version
 _ORIG_STORE_INST_COOLDOWNS = Store.instrument_cooldowns
 _ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
 _ORIG_STORE_READ_META_REVISION = getattr(Store, '_read_meta_revision', None)

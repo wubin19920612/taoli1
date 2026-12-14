@@ -41,7 +41,8 @@ from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          _ORIG_SNAPSHOT_CACHE_READ_READONLY, _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
 from .stops import StopLocks
 from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_CACHED_META,
-                      _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_PAIRS,
+                      _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS, _ORIG_STORE_INST_COOLDOWNS,
+                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_ORDERS_IMPL, _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_META, _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY,
                       _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
@@ -88,6 +89,21 @@ _ORIG_UNIVERSE_DECISIONS_RO = Universe._decisions_ro
 _ORIG_UNIVERSE_MAPPING_LEG_ALLOWED = Universe._mapping_leg_allowed
 _ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
 _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
+
+
+def _is_program_snapshot_superseded_value_error(exc):
+    return type(exc) is ValueError and exc.args == ('program_snapshot_superseded',)
+
+
+def _is_program_snapshot_superseded_unverifiable(exc):
+    return (
+        isinstance(exc, ExternalUnverifiable)
+        and exc.args == ('program_income_unverifiable',)
+        and getattr(exc, 'diagnostic', None) == {
+            'stage': 'program_income_verification',
+            'condition': 'program_snapshot_superseded',
+        }
+    )
 _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 _ORIG_ACCOUNTS_CHECK_INSTRUMENTS = Accounts.check_instruments
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
@@ -6121,7 +6137,11 @@ class Engine:
                     return False
                 # Publish the proof only together with a valid risk decision. A failed
                 # check leaves the pending snapshot for the regular reconciliation loop.
-                with self.store.transaction():
+                preserve_ctx = (
+                    self.store.preserve_proofs_on_empty_abort(_is_program_snapshot_superseded_unverifiable)
+                    if hasattr(self.store, 'preserve_proofs_on_empty_abort') else nullcontext()
+                )
+                with preserve_ctx, self.store.transaction():
                     proof = self._evaluate_program_snapshot(snapshot, projection)
                     daily, total = dec(proof['program_daily']), dec(proof['program_total'])
                     settings = self.risk_settings()
@@ -6368,7 +6388,12 @@ class Engine:
             daily_limit=settings['daily_loss_stop_usd'],total_limit=settings['total_loss_stop_usd'])
 
     def _evaluate_program_snapshot(self, snapshot, projection):
-        proof = self.external_accounting.evaluate(snapshot, projection)
+        preserve_ctx = (
+            self.store.preserve_proofs_on_empty_abort(_is_program_snapshot_superseded_value_error)
+            if hasattr(self.store, 'preserve_proofs_on_empty_abort') else nullcontext()
+        )
+        with preserve_ctx:
+            proof = self.external_accounting.evaluate(snapshot, projection)
         self.store.set_meta('program_projection', plain({k: projection[k] for k in
             ('positions', 'upnl', 'upnl_by_position', 'external_positions', 'captured_at')}))
         return proof
@@ -6433,6 +6458,8 @@ class Engine:
                            and self.limits.store is self.store
                            and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)
                            and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                           and method_unhooked(self.store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+                           and method_unhooked(self.store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
                            and method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
                            and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
                            and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)

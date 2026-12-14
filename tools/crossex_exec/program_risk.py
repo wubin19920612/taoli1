@@ -12,7 +12,16 @@ from .inventory import replay_pair_cashflows
 from . import external_fx as external_fx_module
 from .external_fx import require_fresh_fx
 from .position_values import key_currency, usd_value
-from .storage import _ORIG_STORE_ITER_ORDERS
+from .storage import (
+    Store,
+    _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
+    _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_ITER_ORDERS_IMPL,
+    _ORIG_STORE_JOURNAL_FP_VERSION,
+    _ORIG_STORE_ORDERS_VERSION,
+    _ORIG_STORE_PAGES,
+    _ORIG_STORE_SAVE_ORDER,
+)
 
 
 # Independent account/position reads may straddle a mark-price update. Use the
@@ -76,23 +85,61 @@ def valid_order_timestamp_ms(order):
 def journal_fingerprint(store):
     # New unfilled INTENT/SENT rows are admitted by the existing shared barrier.
     # Any subsequent fill/accounting change revokes the old income proof.
-    ver = (store.orders_version()
-           if hasattr(store, 'orders_version')
-           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-           else None)
-    if ver is not None:
+    iter_ok = (
+        method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+        and method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+    )
+    if isinstance(store, Store):
+        use_fp_ver = (
+            iter_ok
+            and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+            and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+            and method_unhooked(store, 'journal_fp_version', _ORIG_STORE_JOURNAL_FP_VERSION)
+            and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+            and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+        )
+        use_ord_ver = False
+    else:
+        use_fp_ver = False
+        use_ord_ver = iter_ok and hasattr(store, 'orders_version')
+    ver = (
+        store.journal_fp_version() if use_fp_ver else
+        store.orders_version() if use_ord_ver else
+        None
+    )
+    cache_key = (('fp', ver) if use_fp_ver else ('ord', ver)) if ver is not None else None
+    lock = getattr(store, 'lock', None)
+    if cache_key is not None:
         try:
-            cached = _JOURNAL_FP_CACHE.get(store)
+            with (lock if lock is not None else nullcontext()):
+                cached = _JOURNAL_FP_CACHE.get(store)
         except TypeError:
             cached = None
-        if cached is not None and cached[0] == ver:
+        if cached is not None and cached[0] == cache_key:
             return cached[1]
     fp = digest([r for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
                  if dec(r.get('filled',0)) or r['state'] in ('TERMINAL','REJECTED')])
-    if ver is not None:
+    if cache_key is not None:
         try:
-            if store.orders_version() == ver:
-                _JOURNAL_FP_CACHE[store] = (ver, fp)
+            with (lock if lock is not None else nullcontext()):
+                cur_ver = store.journal_fp_version() if use_fp_ver else store.orders_version()
+                if cur_ver is not None:
+                    cur_key = ('fp', cur_ver) if use_fp_ver else ('ord', cur_ver)
+                    if cur_key == cache_key:
+                        prev = _JOURNAL_FP_CACHE.get(store)
+                        should_store = True
+                        if prev is not None:
+                            prev_key = prev[0]
+                            if (use_fp_ver and prev_key[0] == 'fp'
+                                    and prev_key[1][1:] == cur_ver[1:]
+                                    and prev_key[1][0] > cur_ver[0]):
+                                should_store = False
+                            elif (not use_fp_ver and prev_key[0] == 'ord'
+                                  and type(prev_key[1]) is int and type(cur_ver) is int
+                                  and prev_key[1] > cur_ver):
+                                should_store = False
+                        if should_store:
+                            _JOURNAL_FP_CACHE[store] = (cache_key, fp)
         except TypeError:
             pass
     return fp

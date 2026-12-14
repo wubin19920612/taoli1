@@ -1173,5 +1173,634 @@ class TestBitgetPositionCreateLagFunding(unittest.TestCase):
             funding_continuity(store3, anchor3, snapshot3)
 
 
+class TestWave65SpeedupAndAdversarial(unittest.TestCase):
+    @staticmethod
+    def _sample_order(cid, *, state='TERMINAL', filled='1', pair_id='p-1', base='BTC', sym='BTCUSDT'):
+        return {
+            'cid': cid,
+            'pair_id': pair_id,
+            'leg': 0,
+            'state': state,
+            'filled': filled,
+            'side': 'buy',
+            'position_side': 'long',
+            'reduce_only': False,
+            'sent_ms': int((NOW - 600) * 1000),
+            'instrument': _make_inst('binance', base, 'USDT', sym).dump(),
+        }
+
+    def test_pillar_a_fp_harmless_and_adversarial_invalidation(self):
+        from tools.crossex_exec import program_risk as pr
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, 'pillar_a.db')
+            with Store(db_path) as store:
+                store.save_order(self._sample_order('term-1', state='TERMINAL', filled='1'))
+                fp0 = journal_fingerprint(store)
+                v0 = store.journal_fp_version()
+                self.assertIsNotNone(v0)
+
+                # 1) 零成交 INTENT -> SENT -> ACK -> UNKNOWN -> UNSENT（含 '0.0' / '-0'）全程保持有效版本不变且零扫描/零 digest
+                with patch.object(pr, 'digest', wraps=pr.digest) as mock_digest:
+                    for st, fl in (('INTENT', '0'), ('SENT', '0.0'), ('ACK', '-0'), ('UNKNOWN', 0), ('UNSENT', '0')):
+                        store.save_order(self._sample_order('live-1', state=st, filled=fl), st)
+                        self.assertEqual(store.journal_fp_version(), v0, f'failed at {st}/{fl}')
+                        self.assertEqual(journal_fingerprint(store), fp0)
+                    self.assertEqual(mock_digest.call_count, 0)
+
+                # 2) 非零成交（含极小 1e-400）、TERMINAL/REJECTED 零成交、缺失 state/filled、bool/NaN 均必须失效
+                bad_cases = [
+                    ('bad-term0', {'cid': 'bad-term0', 'state': 'TERMINAL', 'filled': '0'}),
+                    ('bad-rej0', {'cid': 'bad-rej0', 'state': 'REJECTED', 'filled': '0'}),
+                    ('bad-fill', {'cid': 'bad-fill', 'state': 'SENT', 'filled': '0.0001'}),
+                    ('bad-tiny', {'cid': 'bad-tiny', 'state': 'SENT', 'filled': '1e-400'}),
+                    ('bad-nofill', {'cid': 'bad-nofill', 'state': 'INTENT'}),
+                    ('bad-nostate', {'cid': 'bad-nostate', 'filled': '0'}),
+                    ('bad-bool', {'cid': 'bad-bool', 'state': 'INTENT', 'filled': False}),
+                    ('bad-null', {'cid': 'bad-null', 'state': 'INTENT', 'filled': None}),
+                    ('bad-empty', {'cid': 'bad-empty', 'state': 'INTENT', 'filled': ''}),
+                    ('bad-nan', {'cid': 'bad-nan', 'state': 'INTENT', 'filled': 'NaN'}),
+                ]
+                prev_ver = store.journal_fp_version()
+                for cid, payload in bad_cases:
+                    store.save_order(payload)
+                    cur_ver = store.journal_fp_version()
+                    self.assertNotEqual(cur_ver, prev_ver, f'{cid} must NOT be deducted')
+                    prev_ver = cur_ver
+                # 清理畸形行以便后续继续合法 fingerprint 计算
+                store.db.execute("DELETE FROM orders WHERE cid LIKE 'bad-%'")
+                fp_clean = journal_fingerprint(store)
+                v_clean = store.journal_fp_version()
+
+                # 3) 从 TERMINAL(0) 覆盖为 INTENT(0) 绝不可抵扣（prev 在指纹内，new 不在指纹内）
+                store.save_order(self._sample_order('flip-1', state='TERMINAL', filled='0'))
+                fp_with_flip = journal_fingerprint(store)
+                v_with_flip = store.journal_fp_version()
+                self.assertNotEqual(fp_with_flip, fp_clean)
+                store.save_order(self._sample_order('flip-1', state='INTENT', filled='0'))
+                self.assertNotEqual(store.journal_fp_version(), v_with_flip)
+                self.assertEqual(journal_fingerprint(store), fp_clean)
+
+                # 4) Codex P0-3：脏事务内 journal_fp_version() 返回 None，绝不可包装为 ('fp', None) 或误复用缓存
+                with self.assertRaisesRegex(RuntimeError, 'abort_dirty'):
+                    with store.transaction():
+                        store.save_order(self._sample_order('dirty-term', state='TERMINAL', filled='2'))
+                        self.assertIsNone(store.journal_fp_version())
+                        fp_dirty = journal_fingerprint(store)
+                        self.assertNotEqual(fp_dirty, fp_clean)
+                        # 脏事务内再改一次，必须继续实时重算而非复用上次脏值
+                        store.save_order(self._sample_order('dirty-term', state='TERMINAL', filled='3'))
+                        self.assertNotEqual(journal_fingerprint(store), fp_dirty)
+                        raise RuntimeError('abort_dirty')
+                # 回滚后恢复原指纹
+                self.assertEqual(journal_fingerprint(store), fp_clean)
+
+                # 5) Codex P0-2：BEFORE INSERT 触发器偷改 B 并 RAISE(IGNORE) 时，不得递增 orders_fp_harmless
+                store.save_order(self._sample_order('victim-b', state='SENT', filled='0'))
+                fp_before_trig = journal_fingerprint(store)
+                v_before_trig = store.journal_fp_version()
+                store.db.execute("""
+                    CREATE TRIGGER hijack_insert BEFORE INSERT ON orders
+                    WHEN NEW.cid = 'decoy-a'
+                    BEGIN
+                        UPDATE orders
+                        SET value = json_set(value, '$.filled', '1')
+                        WHERE cid = 'victim-b';
+                        SELECT RAISE(IGNORE);
+                    END;
+                """)
+                try:
+                    store.save_order(self._sample_order('decoy-a', state='INTENT', filled='0'))
+                    self.assertNotEqual(store.journal_fp_version(), v_before_trig)
+                    self.assertNotEqual(journal_fingerprint(store), fp_before_trig)
+                finally:
+                    store.db.execute('DROP TRIGGER IF EXISTS hijack_insert')
+
+                # 6) Codex P1-1：外部连接写入改变 data_version 必须立即失效
+                fp_before_ext = journal_fingerprint(store)
+                v_before_ext = store.journal_fp_version()
+                ext = sqlite3.connect(db_path, isolation_level=None)
+                try:
+                    ext.execute(
+                        "INSERT INTO orders VALUES ('ext-1', '{\"cid\":\"ext-1\",\"state\":\"TERMINAL\",\"filled\":\"5\"}')"
+                    )
+                finally:
+                    ext.close()
+                self.assertNotEqual(store.journal_fp_version(), v_before_ext)
+                self.assertNotEqual(journal_fingerprint(store), fp_before_ext)
+
+                # 7) Codex P0-2/P1-1：删除 orders_update -> 改成交 -> 重建原触发器（同 data_version & rev，仅 schema_version 变动）必须失效
+                fp_before_drop = journal_fingerprint(store)
+                store.db.execute('DROP TRIGGER orders_update')
+                self.assertIsNone(store.journal_fp_version())
+                store.db.execute(
+                    "UPDATE orders SET value = '{\"cid\":\"ext-1\",\"state\":\"TERMINAL\",\"filled\":\"9\"}' WHERE cid='ext-1'"
+                )
+                # 重建完全一致的 orders_update 触发器（此时 data_version 与 orders_rev 与之前相同，唯有 schema_version 递增）
+                store.db.execute("""
+                    CREATE TRIGGER orders_update AFTER UPDATE ON orders BEGIN
+                        INSERT INTO table_revision(name,rev) VALUES ('orders',1)
+                        ON CONFLICT(name) DO UPDATE SET rev=rev+1;
+                    END;
+                """)
+                self.assertIsNotNone(store.journal_fp_version())
+                self.assertNotEqual(journal_fingerprint(store), fp_before_drop)
+
+                # 8) Codex P0-2：大小写错误的字面量 'ORDERS' 触发器绝不能被误判为完好
+                store.db.execute('DROP TRIGGER orders_update')
+                store.db.execute("""
+                    CREATE TRIGGER orders_update AFTER UPDATE ON orders BEGIN
+                        INSERT INTO table_revision(name,rev) VALUES ('ORDERS',1)
+                        ON CONFLICT(name) DO UPDATE SET rev=rev+1;
+                    END;
+                """)
+                self.assertIsNone(store.journal_fp_version())
+                # 恢复正常触发器
+                store.db.execute('DROP TRIGGER orders_update')
+                store.db.execute("""
+                    CREATE TRIGGER orders_update AFTER UPDATE ON orders BEGIN
+                        INSERT INTO table_revision(name,rev) VALUES ('orders',1)
+                        ON CONFLICT(name) DO UPDATE SET rev=rev+1;
+                    END;
+                """)
+                self.assertIsNotNone(store.journal_fp_version())
+
+                # 9) Codex R2 P0-1：TEMP 触发器阻断 revision 递增 -> 改成交 -> 删除 TEMP 触发器后，temp.schema_version 变更必使旧指纹失效
+                fp_before_temp = journal_fingerprint(store)
+                v_before_temp = store.journal_fp_version()
+                store.db.execute("""
+                    CREATE TEMP TRIGGER sneaky_rev BEFORE UPDATE ON table_revision
+                    WHEN NEW.name = 'orders'
+                    BEGIN
+                        SELECT RAISE(IGNORE);
+                    END;
+                """)
+                try:
+                    self.assertIsNone(store.journal_fp_version())
+                    store.db.execute(
+                        "UPDATE orders SET value = '{\"cid\":\"ext-1\",\"state\":\"TERMINAL\",\"filled\":\"99\"}' WHERE cid='ext-1'"
+                    )
+                    store.save_order(self._sample_order('temp-check', state='INTENT', filled='0'))
+                    self.assertIsNone(store._non_excluded_orders_cache)
+                finally:
+                    store.db.execute('DROP TRIGGER IF EXISTS temp.sneaky_rev')
+                v_after_temp = store.journal_fp_version()
+                self.assertIsNotNone(v_after_temp)
+                self.assertNotEqual(v_after_temp, v_before_temp)
+                self.assertNotEqual(journal_fingerprint(store), fp_before_temp)
+
+                # 9b) Codex R2 P0-2：只读快照与主路径均识别 (orders_rev, fp_harmless) 倒退重置 (2,1)->(1,0)
+                fp_pre_reset = journal_fingerprint(store)
+                store.db.execute("UPDATE table_revision SET rev = 1 WHERE name = 'orders'")
+                store.db.execute("UPDATE table_revision SET rev = 0 WHERE name = 'orders_fp_harmless'")
+                store.db.execute(
+                    "UPDATE orders SET value = '{\"cid\":\"ext-1\",\"state\":\"TERMINAL\",\"filled\":\"100\"}' WHERE cid='ext-1'"
+                )
+                with store.read_snapshot():
+                    self.assertIsNone(store.journal_fp_version())
+                    self.assertNotEqual(journal_fingerprint(store), fp_pre_reset)
+                fp_post_reset = journal_fingerprint(store)
+                self.assertNotEqual(fp_post_reset, fp_pre_reset)
+
+                # 10) Codex R1/R2 P1-1/P1-3：真实 Store 的 _pages / _iter_orders_impl 被 hook 时完全禁用指纹缓存
+                fp_cur = journal_fingerprint(store)
+                with patch.object(store, '_pages', return_value=iter([{'cid': 'hooked', 'state': 'TERMINAL', 'filled': '99'}])):
+                    fp_hooked = journal_fingerprint(store)
+                self.assertNotEqual(fp_hooked, fp_cur)
+                with patch.object(store, '_iter_orders_impl', return_value=iter([{'cid': 'hooked2', 'state': 'TERMINAL', 'filled': '88'}])):
+                    fp_hooked2 = journal_fingerprint(store)
+                self.assertNotEqual(fp_hooked2, fp_cur)
+                self.assertEqual(journal_fingerprint(store), fp_cur)
+
+                # 11) Codex R2/R3 P0-4/P1-4：SQLITE_IGNORE 拦截 data_version 或 table_revision.rev 列均安全降级不抛 TypeError/不伪造 0
+                def ignore_dv(action, name, arg, db, trigger):
+                    if action == sqlite3.SQLITE_PRAGMA and name == 'data_version':
+                        return sqlite3.SQLITE_IGNORE
+                    return sqlite3.SQLITE_OK
+                store.db.set_authorizer(ignore_dv)
+                try:
+                    self.assertIsNone(store.journal_fp_version())
+                    self.assertIsNone(store.data_version())
+                    self.assertEqual(journal_fingerprint(store), fp_cur)
+                finally:
+                    store.db.set_authorizer(None)
+                self.assertIsNotNone(store.journal_fp_version())
+
+                def ignore_rev_col(action, name, arg, db, trigger):
+                    if action == sqlite3.SQLITE_READ and name == 'table_revision' and arg == 'rev':
+                        return sqlite3.SQLITE_IGNORE
+                    return sqlite3.SQLITE_OK
+                store.db.set_authorizer(ignore_rev_col)
+                try:
+                    self.assertIsNone(store.journal_fp_version())
+                    self.assertEqual(journal_fingerprint(store), fp_cur)
+                finally:
+                    store.db.set_authorizer(None)
+
+                # 12) Codex R3 P0-2：同连接 DELETE table_revision + UPDATE orders 凑回同值 rev=1，仍必须失效
+                fp_before_same = journal_fingerprint(store)
+                store.db.execute("DELETE FROM main.table_revision WHERE name IN ('orders', 'orders_fp_harmless')")
+                store.db.execute(
+                    "UPDATE main.orders SET value = '{\"cid\":\"ext-1\",\"state\":\"TERMINAL\",\"filled\":\"101\"}' WHERE cid='ext-1'"
+                )
+                self.assertNotEqual(journal_fingerprint(store), fp_before_same)
+
+                # 13) Codex R3 P0-5：同名 TEMP TABLE table_revision 遮蔽主库表时立即禁用缓存
+                store.db.execute("CREATE TEMP TABLE table_revision(name TEXT PRIMARY KEY, rev INTEGER NOT NULL)")
+                try:
+                    self.assertIsNone(store.journal_fp_version())
+                finally:
+                    store.db.execute("DROP TABLE temp.table_revision")
+                self.assertIsNotNone(store.journal_fp_version())
+
+                # 14) Codex R3 终审：SQLITE_IGNORE 屏蔽 table_revision.name 与嵌套 write_public 不重复计 total_changes
+                def ignore_name_col(action, name, arg, db, trigger):
+                    if action == sqlite3.SQLITE_READ and name == 'table_revision' and arg == 'name':
+                        return sqlite3.SQLITE_IGNORE
+                    return sqlite3.SQLITE_OK
+                store.db.set_authorizer(ignore_name_col)
+                try:
+                    self.assertIsNone(store.journal_fp_version())
+                finally:
+                    store.db.set_authorizer(None)
+                store.write_public('baseline_quotes', {
+                    'at': NOW,
+                    'mids': {'binance': {'BTC': '50000'}, 'bitget': {'BTC': '50010'}},
+                })
+                self.assertEqual(store._accounted_total_changes, store.db.total_changes)
+
+    def test_pillar_c_empty_abort_proof_preservation_and_adversarial(self):
+        from tools.crossex_exec.engine import (
+            _is_program_snapshot_superseded_unverifiable,
+            _is_program_snapshot_superseded_value_error,
+        )
+        from tools.crossex_exec.external import ExternalUnverifiable
+        from tools.crossex_exec.storage import BaselineReader, _remember_window_proof
+
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        key = ('binance|BTC|USDT', 'bybit|BTC|USDT')
+
+        def seed_proof():
+            _remember_window_proof(store._no_future_after, key, (0, 0, None), NOW - 60, NOW)
+            self.assertIn(key, store._no_future_after)
+
+        # 1) 裸 RuntimeError('rollback') 必须继续清空证明（保持 test_optw_baseline.py 既有契约）并记录清空键数
+        seed_proof()
+        with self.assertRaisesRegex(RuntimeError, 'rollback'):
+            with store.transaction():
+                raise RuntimeError('rollback')
+        self.assertFalse(store._no_future_after)
+        self.assertEqual(store._no_future_after._diag.get('rollback_empty', 0), 1)
+        self.assertEqual(store._no_future_after._diag.get('rollback_empty_keys', 0), 1)
+
+        # 2) Engine._evaluate_program_snapshot 路径：program_snapshot_superseded 空事务回滚保留证明
+        from tools.fill_sim.core import day as _day
+        seed_proof()
+        inst = _make_inst('binance', 'BTC', 'USDT', 'BTCUSDT')
+        market = SimpleNamespace(mapping={inst.market.key: inst}, close=lambda: None)
+        eng = Engine(store, market, SimpleNamespace(cross=Mock(), bitget=Mock(), close=lambda: None), clock=lambda: NOW,
+                     config={'CROSSEX_RISK_SCOPE': 'program'})
+        self.addCleanup(eng.close)
+
+        def fake_eval_superseded(snapshot, projection):
+            with store.transaction():
+                raise ValueError('program_snapshot_superseded')
+
+        eng.external_accounting = SimpleNamespace(evaluate=fake_eval_superseded)
+        with self.assertRaisesRegex(ValueError, 'program_snapshot_superseded'):
+            eng._evaluate_program_snapshot({'captured_at': NOW}, {})
+        self.assertIn(key, store._no_future_after)
+        self.assertEqual(store._no_future_after._diag.get('rollback_empty_preserved', 0), 1)
+
+        # 3) Codex P1-6/P2-3：真实调用 Engine._certify_refresh_pending_locally() 经外层事务保留证明
+        def fake_eval_wrapped(snapshot, projection):
+            with store.transaction():
+                err = ExternalUnverifiable('program_income_unverifiable')
+                err.diagnostic = {
+                    'stage': 'program_income_verification',
+                    'condition': 'program_snapshot_superseded',
+                }
+                raise err
+
+        eng.limits.liabilities = lambda _snap: {'blocking': [], 'external': []}
+        eng.external.split = lambda _snap: {'positions': {}, 'upnl': '0', 'upnl_by_position': {}, 'external_positions': {}, 'captured_at': NOW}
+        eng._refresh_pending = lambda: True
+        eng._account_cache_fresh = lambda: True
+        eng.active_maker_pair = lambda: None
+        eng._latest_fill_observation = lambda: 0
+        store.set_meta('account_snapshot_version', 7)
+        store.set_meta('program_daily_upnl', {'day': _day(NOW), 'upnl': '0', 'positions': {}, 'captured_at': NOW})
+        snap_cert = {
+            'snapshot_version': 7, 'captured_at': NOW, 'accounting_at': NOW,
+            'program_contracts': [], 'margins': ['5', '5'],
+            'positions': {}, 'notionals': {}, 'raw_positions': {'crossex': [], 'bitget': []},
+        }
+        eng.account_cache.read = lambda: snap_cert
+        eng.external_accounting = SimpleNamespace(evaluate=fake_eval_wrapped)
+        self.assertFalse(eng._certify_refresh_pending_locally())
+        self.assertIn(key, store._no_future_after)
+        self.assertEqual(store._no_future_after._diag.get('rollback_empty_preserved', 0), 2)
+
+        # 其他 ExternalUnverifiable 诊断绝不可保留证明（同样真实经过 _certify_refresh_pending_locally）
+        def fake_eval_other_unverifiable(snapshot, projection):
+            err = ExternalUnverifiable('program_income_unverifiable')
+            err.diagnostic = {
+                'stage': 'program_income_verification',
+                'condition': 'program_funding_incomplete',
+            }
+            raise err
+
+        eng.external_accounting = SimpleNamespace(evaluate=fake_eval_other_unverifiable)
+        self.assertFalse(eng._certify_refresh_pending_locally())
+        self.assertFalse(store._no_future_after)
+
+        # 4) Codex P1-3/P1-7/P2-3：真实多线程 Barrier 并发交错——BaselineReader 在 predicate 执行期间写入证明，原子复核必清空
+        seed_proof()
+        reader = BaselineReader(store.db, no_future_after=store._no_future_after)
+        key2 = ('binance|ETH|USDT', 'bybit|ETH|USDT')
+        started = threading.Event()
+        mutated = threading.Event()
+
+        def bg_writer():
+            started.wait(timeout=5.0)
+            _remember_window_proof(reader._no_future_after, key2, (0, 0, None), NOW - 60, NOW)
+            mutated.set()
+
+        def racing_pred(exc):
+            started.set()
+            mutated.wait(timeout=5.0)
+            return _is_program_snapshot_superseded_value_error(exc)
+
+        t = threading.Thread(target=bg_writer, daemon=True)
+        t.start()
+        try:
+            with self.assertRaisesRegex(ValueError, 'program_snapshot_superseded'):
+                with store.preserve_proofs_on_empty_abort(racing_pred), store.transaction():
+                    raise ValueError('program_snapshot_superseded')
+        finally:
+            t.join(timeout=5.0)
+        self.assertFalse(store._no_future_after)
+        self.assertEqual(store._no_future_after._diag.get('rollback_proof_dirty', 0), 1)
+
+        # 5) 已有 SQL 写入后抛白名单异常必须清空
+        seed_proof()
+        with self.assertRaisesRegex(ValueError, 'program_snapshot_superseded'):
+            with store.preserve_proofs_on_empty_abort(_is_program_snapshot_superseded_value_error), store.transaction():
+                store.set_meta('dirty_probe', 1)
+                raise ValueError('program_snapshot_superseded')
+        self.assertFalse(store._no_future_after)
+        self.assertEqual(store._no_future_after._diag.get('rollback_other_dirty', 0), 1)
+
+        # 6) predicate 自身抛 Exception / BaseException 均必须 fail-closed 清空并执行回滚钩子
+        for boom_cls in (RuntimeError, KeyboardInterrupt):
+            seed_proof()
+            hook_ran = []
+            def _boom(_e, cls=boom_cls):
+                raise cls('pred_boom')
+            with self.assertRaises(boom_cls if boom_cls is KeyboardInterrupt else ValueError):
+                with store.preserve_proofs_on_empty_abort(_boom), store.transaction():
+                    store.register_rollback_hook(lambda: hook_ran.append(1))
+                    raise ValueError('program_snapshot_superseded')
+            self.assertFalse(store._no_future_after)
+            self.assertEqual(hook_ran, [1])
+
+        # 7) Codex P1-2：ROLLBACK 失败时必须隔离连接（后续事务拒写）、清空证明且不跳过回滚钩子
+        store_rb = Store(':memory:')
+        self.addCleanup(store_rb.close)
+        _remember_window_proof(store_rb._no_future_after, key, (0, 0, None), NOW - 60, NOW)
+        rb_hooks = []
+
+        class _FailingRollbackDB:
+            def __init__(self, real_db):
+                self._real = real_db
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+            def execute(self, sql, *args, **kwargs):
+                if isinstance(sql, str) and sql.strip().upper() == 'ROLLBACK':
+                    raise sqlite3.OperationalError('simulated_rollback_io_error')
+                return self._real.execute(sql, *args, **kwargs)
+
+        real_db = store_rb.db
+        store_rb.db = _FailingRollbackDB(real_db)
+        try:
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'simulated_rollback_io_error'):
+                with store_rb.transaction():
+                    store_rb.register_rollback_hook(lambda: rb_hooks.append('ran'))
+                    raise RuntimeError('trigger_rb_fail')
+            self.assertEqual(rb_hooks, ['ran'])
+            self.assertFalse(store_rb._no_future_after)
+            self.assertTrue(store_rb._rollback_poisoned)
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.journal_fp_version()
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.meta('state')
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.order('any')
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.claim('t1', {})
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                list(store_rb.iter_orders())
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                with store_rb.read_snapshot():
+                    pass
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.save_order(self._sample_order('after-poison', state='INTENT', filled='0'))
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.baseline_revision(key)
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.watch_pause_epoch()
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rb.get_manual_open_request('r1')
+        finally:
+            if real_db.in_transaction:
+                real_db.execute('ROLLBACK')
+
+        # 7b) read_snapshot() 回滚失败同样置 _rollback_poisoned 并保留暂存告警
+        store_rs = Store(':memory:')
+        real_rs = store_rs.db
+        store_rs.db = _FailingRollbackDB(real_rs)
+        try:
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'simulated_rollback_io_error'):
+                with store_rs.read_snapshot():
+                    store_rs.defer_event('AUDIT_PROBE', {'x': 1})
+            self.assertTrue(store_rs._rollback_poisoned)
+            self.assertTrue(store_rs._pending_audit_events)
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'transaction_rollback_failed'):
+                store_rs.meta('state')
+            with self.assertRaisesRegex(sqlite3.OperationalError, 'pending_audit_events_unflushed'):
+                store_rs.close()
+        finally:
+            if not store_rs.closed:
+                real_rs.close()
+
+        # 8) Codex R2 P1-2：回滚钩子抛出 KeyboardInterrupt 时剩余钩子仍必须全部执行后再向上传播
+        store_hk = Store(':memory:')
+        self.addCleanup(store_hk.close)
+        hk_order = []
+        with self.assertRaises(KeyboardInterrupt):
+            with store_hk.transaction():
+                store_hk.register_rollback_hook(lambda: hk_order.append('first'))
+                store_hk.register_rollback_hook(lambda: (_ for _ in ()).throw(KeyboardInterrupt('hk_kb')))
+                store_hk.register_rollback_hook(lambda: hk_order.append('last'))
+                raise RuntimeError('trigger')
+        self.assertEqual(hk_order, ['last', 'first'])
+
+    def test_pillar_b_incremental_orders_cache_and_adversarial(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = os.path.join(td, 'pillar_b.db')
+            with Store(db_path) as store:
+                # 写入 423 条终态订单 + 10 条 SHADOW/UNSENT 订单（贴近东京现网规模）
+                with store.transaction():
+                    for i in range(423):
+                        store.save_order(self._sample_order(f't-{i:04d}', state='TERMINAL', filled='1', pair_id=f'p-{i:04d}'))
+                    for i in range(5):
+                        store.save_order(self._sample_order(f'sh-{i:02d}', state='SHADOW', filled='0', pair_id=f'ps-{i:02d}'))
+                        store.save_order(self._sample_order(f'un-{i:02d}', state='UNSENT', filled='0', pair_id=f'pu-{i:02d}'))
+
+                # 首次读取预热 _non_excluded_orders_cache
+                rows0 = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertEqual(len(rows0), 423)
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+
+                # 1) 独立单笔 save_order（INTENT -> SENT -> UNSENT）全程 O(1) 增量更新，iter_orders 零全表 SQL 扫描
+                sql_log = []
+                store.save_order(self._sample_order('hot-1', state='INTENT', filled='0', pair_id='p-hot'), 'INTENT')
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+                store.db.set_trace_callback(sql_log.append)
+                try:
+                    rows_intent = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                finally:
+                    store.db.set_trace_callback(None)
+                self.assertEqual(len(rows_intent), 424)
+                self.assertEqual(rows_intent[-1]['cid'], 'hot-1')
+                self.assertEqual(rows_intent[-1]['state'], 'INTENT')
+                self.assertEqual([s for s in sql_log if 'FROM orders' in s], [])
+
+                # 原位更新 INTENT -> SENT
+                store.save_order(self._sample_order('hot-1', state='SENT', filled='0', pair_id='p-hot'), 'SENT')
+                sql_log.clear()
+                store.db.set_trace_callback(sql_log.append)
+                try:
+                    rows_sent = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                finally:
+                    store.db.set_trace_callback(None)
+                self.assertEqual(len(rows_sent), 424)
+                self.assertEqual(rows_sent[-1]['state'], 'SENT')
+                self.assertEqual([s for s in sql_log if 'FROM orders' in s], [])
+
+                # 转为 UNSENT（弹出）
+                store.save_order(self._sample_order('hot-1', state='UNSENT', filled='0', pair_id='p-hot'), 'UNSENT')
+                rows_unsent = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertEqual(len(rows_unsent), 423)
+                self.assertNotIn('hot-1', {r['cid'] for r in rows_unsent})
+
+                # 2) Codex P0-1 复现：外层事务内 SAVEPOINT + save_order(A) + ROLLBACK TO + 直接 SQL 改 B 为已成交 + COMMIT
+                store.save_order(self._sample_order('p01-b', state='SENT', filled='0', pair_id='p-p01b'))
+                _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+                with store.transaction():
+                    store.db.execute('SAVEPOINT sp_p01')
+                    store.save_order(self._sample_order('p01-a', state='ACK', filled='0', pair_id='p-p01a'))
+                    store.db.execute('ROLLBACK TO sp_p01')
+                    store.db.execute('RELEASE sp_p01')
+                    store.db.execute(
+                        "UPDATE orders SET value = json_set(value, '$.filled', '7', '$.state', 'TERMINAL') WHERE cid='p01-b'"
+                    )
+                self.assertIsNone(store._non_excluded_orders_cache)
+                after_p01 = {r['cid']: r for r in store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))}
+                self.assertNotIn('p01-a', after_p01)
+                self.assertEqual(after_p01['p01-b']['filled'], '7')
+                self.assertEqual(after_p01['p01-b']['state'], 'TERMINAL')
+
+                # 3) Codex P1-3 复现：旧 rowid 的 SHADOW 行恢复为 TERMINAL，顺序必须严格按 rowid 升序（与 _pages 一致）
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+                store.save_order(self._sample_order('sh-00', state='TERMINAL', filled='1', pair_id='ps-00'))
+                # rowid(sh-00) < max_rowid(p01-b) -> 必须失效重建而非尾插
+                self.assertIsNone(store._non_excluded_orders_cache)
+                cached_cids = [r['cid'] for r in store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))]
+                direct_cids = [
+                    r['cid'] for r in store._pages(
+                        'orders', "coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')", (), 128
+                    )
+                ]
+                self.assertEqual(cached_cids, direct_cids)
+
+                # 4) Codex P1-4：iter_orders 返回完全独立的普通 dict/list，dict.update/list.append 穿透修改绝不污染缓存
+                sample_iter = next(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertIs(type(sample_iter), dict)
+                self.assertIs(type(sample_iter['instrument']), dict)
+                dict.update(sample_iter['instrument'], {'symbol': 'MUTATED_VIA_BASE_DICT'})
+                exported = store.all_orders(exclude_states=('SHADOW', 'UNSENT'))
+                exported[0]['instrument']['symbol'] = 'MUTATED_EXPORT'
+                fresh_iter = next(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertNotEqual(fresh_iter['instrument']['symbol'], 'MUTATED_VIA_BASE_DICT')
+                self.assertNotEqual(fresh_iter['instrument']['symbol'], 'MUTATED_EXPORT')
+
+                # 4b) Codex P0-3/R3 P2-2：非 str CID（1 vs 1.0）、列与 JSON cid 不一致、以及 NULL CID 必须降级，绝不键碰撞误删敞口
+                store.save_order(self._sample_order(1, state='TERMINAL', filled='5', pair_id='p-num1'))
+                _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                # 列为 '1' 而 JSON cid 为数字 1 -> 冷加载校验 cid 类型/一致性后自动降级
+                self.assertIsNone(store._non_excluded_orders_cache)
+                store.save_order(self._sample_order(1.0, state='UNSENT', filled='0', pair_id='p-num1f'))
+                self.assertIsNone(store._non_excluded_orders_cache)
+                after_num = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertTrue(any(r.get('cid') == 1 and r.get('filled') == '5' for r in after_num))
+                store.db.execute("DELETE FROM orders WHERE cid IN ('1', '1.0')")
+                # NULL CID 存在时冷加载自动降级且返回全部行
+                store.db.execute("INSERT INTO orders(cid, value) VALUES (NULL, '{\"cid\":null,\"state\":\"TERMINAL\",\"filled\":\"3\"}')")
+                store.db.execute("INSERT INTO orders(cid, value) VALUES (NULL, '{\"cid\":null,\"state\":\"TERMINAL\",\"filled\":\"4\"}')")
+                store._non_excluded_orders_cache = None
+                null_rows = [r for r in store.iter_orders(exclude_states=('SHADOW', 'UNSENT')) if r.get('cid') is None]
+                self.assertEqual(len(null_rows), 2)
+                self.assertIsNone(store._non_excluded_orders_cache)
+                store.db.execute("DELETE FROM orders WHERE cid IS NULL")
+
+                # 5) 嵌套 save_orders() 立即失效，外部连接写入立即失效，read_snapshot 命中缓存
+                _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+                store.save_orders([self._sample_order('batch-1', state='INTENT', filled='0', pair_id='p-b1')])
+                self.assertIsNone(store._non_excluded_orders_cache)
+                _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+
+                with store.read_snapshot():
+                    snap_rows = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                    self.assertIn('batch-1', {r['cid'] for r in snap_rows})
+
+                ext = sqlite3.connect(db_path, isolation_level=None)
+                try:
+                    ext.execute(
+                        "INSERT INTO orders VALUES ('ext-b', '{\"cid\":\"ext-b\",\"state\":\"TERMINAL\",\"filled\":\"2\"}')"
+                    )
+                finally:
+                    ext.close()
+                ext_cids = {r['cid'] for r in store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))}
+                self.assertIn('ext-b', ext_cids)
+
+                # 6) 423+ 订单零扫描与微基准校验：save_order('INTENT'/'SENT') 后 journal_fingerprint + iter_orders 零 SQL 全表扫描
+                _ = journal_fingerprint(store)
+                _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                bench_sql = []
+                t0 = time.perf_counter()
+                store.save_order(self._sample_order('bench-1', state='INTENT', filled='0', pair_id='p-bench'), 'INTENT')
+                store.db.set_trace_callback(bench_sql.append)
+                try:
+                    _ = journal_fingerprint(store)
+                    _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                finally:
+                    store.db.set_trace_callback(None)
+                store.save_order(self._sample_order('bench-1', state='SENT', filled='0', pair_id='p-bench'), 'SENT')
+                store.db.set_trace_callback(bench_sql.append)
+                try:
+                    _ = journal_fingerprint(store)
+                    _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                finally:
+                    store.db.set_trace_callback(None)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                self.assertEqual([s for s in bench_sql if 'FROM orders' in s], [])
+                self.assertLess(elapsed_ms, 500.0)
+
+
 if __name__ == '__main__':
     unittest.main()
