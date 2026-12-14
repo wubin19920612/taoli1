@@ -1356,6 +1356,29 @@ class WsBooks:
                 return 'exchange_ts_lag', local_age, exch_age, current_epoch
             return 'contract_quiet', local_age, exch_age, current_epoch
 
+    def hedge_revision_snapshot(self, inst, expected_epoch=None):
+        """单锁原子读取对冲腿当前 WS revision 与时间戳快照（不过滤陈旧），供 IOC 重试因果水位绑定。"""
+        exp = None
+        if expected_epoch is not None:
+            exp = (tuple(expected_epoch[0]) if isinstance(expected_epoch[0], list) else expected_epoch[0],
+                   expected_epoch[1], expected_epoch[2])
+        with self._lock:
+            entry = self._index.get(inst.market.key)
+            if entry is None:
+                return None, None, None, None
+            shard, slot = entry
+            feed = shard.active
+            if not slot.enabled or (slot.inst is not inst and slot.inst != inst) or feed is None:
+                return None, None, None, None
+            current_epoch = (inst.market.key, shard.epoch, slot.epoch)
+            if exp is not None and exp != current_epoch:
+                return None, None, None, None
+            state = feed.states.get(inst.market.raw_symbol)
+            view = state.view if state and state.ack else None
+            if view is None or (view.shard_epoch, view.slot_epoch) != (shard.epoch, slot.epoch):
+                return current_epoch, None, None, None
+            return current_epoch, state.revision, view.received_at, view.exchange_at
+
     def diagnose_book_stale(self, inst, now, max_age=1.0) -> str:
         """Classify the current view without building a book or changing feed state."""
         with self._lock:

@@ -926,6 +926,7 @@ class Engine:
         self._stale_prefetch_inflight = {}
         self._stale_prefetch_last_at = {}
         self._stale_prefetch_gen_seq = 0
+        self._hedge_retry_confirm_monos = {}
         self._stale_fault_ver = 0
         self._stale_prefetch_active_gen = {}
         self._stale_banned_orders = set()
@@ -1200,6 +1201,11 @@ class Engine:
         return books, token
 
     def _ws_pair_books(self, pair, instruments, limits, *, hedge_leg=None, allow_favorable=True):
+        books, _ = self._ws_pair_books_with_token(
+            pair, instruments, limits, hedge_leg=hedge_leg, allow_favorable=allow_favorable)
+        return books
+
+    def _ws_pair_books_with_token(self, pair, instruments, limits, *, hedge_leg=None, allow_favorable=True, token_validator=None):
         if not self._runtime_current():
             raise AdmissionError('open_gate_changed')
         epochs = pair.get('ws_epochs')
@@ -1210,7 +1216,9 @@ class Engine:
         if hedge_epoch is not None and pair.get('hedge_ws_session') != self.ws_session:
             raise AdmissionError('book_epoch')
         if hedge_epoch is None and epochs is None and not (self.phase3_mode >= 2 and legs):
-            return None
+            if token_validator is not None:
+                raise AdmissionError('book_epoch')
+            return None, None
         if epochs is not None and (pair.get('ws_session') != self.ws_session
                 or pair.get('phase3_version') != self.phase3_version):
             raise AdmissionError('book_epoch')
@@ -1218,19 +1226,29 @@ class Engine:
                                         allow_favorable=allow_favorable)
         if hedge_leg is not None:
             if not legs:
+                leg_key_chk = instruments[hedge_leg].market.key
+                has_bound_ws = (
+                    hedge_epoch is not None
+                    or (epochs is not None and any(e[0] == leg_key_chk for e in epochs))
+                    or token_validator is not None
+                )
+                if has_bound_ws:
+                    raise AdmissionError('book_epoch')
                 pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
                                                         allow_grant=True, allow_favorable=allow_favorable)
-                return None
+                return None, None
             leg_key = instruments[hedge_leg].market.key
             expected_epochs = ([tuple(e) for e in epochs if e[0] == leg_key] if epochs is not None
                                else ([tuple(hedge_epoch)] if hedge_epoch is not None else None))
             fresh, token = self._ws_snapshot(legs, limits, expected_epochs or None)
         else:
             fresh, token = self._ws_snapshot(legs, limits, epochs)
-        pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
-                                                allow_grant=(hedge_leg is not None), allow_favorable=allow_favorable)
         if hedge_epoch is not None and tuple(hedge_epoch) not in token.epochs:
             raise AdmissionError('book_epoch')
+        if token_validator is not None and not token_validator(fresh[0], token):
+            raise AdmissionError('book_stale')
+        pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
+                                                allow_grant=(hedge_leg is not None), allow_favorable=allow_favorable)
         by_key = {i.market.key: book for i, book in zip(legs, fresh)}
         books = [by_key[i.market.key] if i.market.key in by_key else Book(**old)
                  for i, old in zip(instruments, pair['last_books'])]
@@ -1239,7 +1257,7 @@ class Engine:
         if hedge_leg is None:
             update['ws_epochs'] = token.epochs
         pair.update(**update)
-        return books
+        return books, token
 
     def _release_funding(self, pair, instruments, limits, *, expected=None, allow_grant=False, allow_favorable=True):
         try:
@@ -9184,30 +9202,52 @@ class Engine:
         crypto_rel_ok = self._optw3_cex_crypto_eligible(instruments)
         allow_fav_release = (has_f_grant and crypto_rel_ok) if posting else True
         used_live_rest_hedge = False
+        causal_retry_active = False
+        causal_wm = None
+        if not posting:
+            causal_retry_active, causal_wm = self._active_hedge_retry_watermark(
+                pair, instruments[reservation['hedge_leg']])
         if posting:
             latest = self._ws_pair_books(pair, instruments, limits,
                                          hedge_leg=None, allow_favorable=allow_fav_release)
         else:
+            h_leg = reservation['hedge_leg']
+            ws_release_err = None
+            latest = None
             try:
-                latest = self._ws_pair_books(pair, instruments, limits,
-                                             hedge_leg=reservation['hedge_leg'],
-                                             allow_favorable=allow_fav_release)
+                if causal_retry_active:
+                    latest, _ = self._ws_pair_books_with_token(
+                        pair, instruments, limits,
+                        hedge_leg=h_leg, allow_favorable=allow_fav_release,
+                        token_validator=lambda bk, tok: self._ws_token_satisfies_retry_watermark(
+                            pair, instruments[h_leg], bk, tok, causal_wm))
+                else:
+                    latest = self._ws_pair_books(pair, instruments, limits,
+                                                 hedge_leg=h_leg,
+                                                 allow_favorable=allow_fav_release)
             except AdmissionError as ws_err:
-                h_leg = reservation['hedge_leg']
-                if (ws_err.reason != 'book_stale'
-                        or _safe_stale_prefetch_mode() != 'live'
+                ws_release_err = ws_err
+            if ws_release_err is not None:
+                is_causal_meta = (
+                    causal_retry_active
+                    and isinstance(live_rest_meta, dict)
+                    and live_rest_meta.get('causal_retry') is True
+                )
+                if (ws_release_err.reason != 'book_stale'
+                        or (not is_causal_meta and _safe_stale_prefetch_mode() != 'live')
                         or books[h_leg] is None
                         or live_rest_meta is None):
-                    raise
+                    raise ws_release_err
                 ok_ws, _, ws_r = self._validate_live_rest_meta(
                     pair, instruments[h_leg], books[h_leg], live_rest_meta,
-                    self.clock(), limits.book_age_seconds, allow_ws_fresh=False)
+                    self.clock(), limits.book_age_seconds,
+                    allow_ws_fresh=is_causal_meta, causal_retry=is_causal_meta)
                 if not ok_ws:
                     if ws_r == 'fault_ver_changed':
                         raise ValueError('maker_adverse_book') from None
                     if ws_r in ('book_epoch', 'ws_session_or_phase3_mismatch', 'integrity_fault', 'provenance_mismatch'):
                         raise AdmissionError('book_epoch') from None
-                    raise
+                    raise ws_release_err
                 funding = self._release_funding(pair, instruments, limits,
                                                 allow_grant=True, allow_favorable=allow_fav_release)
                 pair['funding'] = self._release_funding(pair, instruments, limits, expected=funding,
@@ -9331,9 +9371,15 @@ class Engine:
             h_res = dict(reservation, hedge_limit_price=str(dec(order['price']) / instruments[h_leg].multiplier))
             if used_live_rest_hedge:
                 # 先完成所有可能触及 DB/runtime 的完整性核验，再采样 final_book_now 做最终纯内存时间戳与版本复核。
+                is_causal_final = (
+                    causal_retry_active
+                    and isinstance(live_rest_meta, dict)
+                    and live_rest_meta.get('causal_retry') is True
+                )
                 ok_final_ws, final_epoch, final_ws_reason = self._validate_live_rest_meta(
                     pair, instruments[h_leg], books[h_leg], live_rest_meta,
-                    self.clock(), limits.book_age_seconds, allow_ws_fresh=True)
+                    self.clock(), limits.book_age_seconds,
+                    allow_ws_fresh=True, causal_retry=is_causal_final)
                 if not ok_final_ws:
                     if final_ws_reason == 'fault_ver_changed':
                         raise ValueError('maker_adverse_book')
@@ -9343,13 +9389,20 @@ class Engine:
                             'book_epoch', 'ws_session_or_phase3_mismatch', 'integrity_fault', 'provenance_mismatch')
                         else 'book_stale'
                     )
+                switched_to_ws_final = False
                 if final_ws_reason == 'fresh':
-                    exp_final = [final_epoch] if final_epoch is not None else None
-                    ws_final_books, _ = self._ws_snapshot([instruments[h_leg]], limits, exp_final)
-                    books = list(books)
-                    books[h_leg] = ws_final_books[0]
+                    ws_upgraded = self._try_causal_ws_upgrade(
+                        pair, instruments[h_leg], limits, final_epoch,
+                        causal_wm if is_causal_final else None,
+                        require_causal=is_causal_final)
+                    if ws_upgraded is not None:
+                        books = list(books)
+                        books[h_leg] = ws_upgraded
+                        switched_to_ws_final = True
+            else:
+                switched_to_ws_final = False
             final_book_now = self.clock()
-            if used_live_rest_hedge and final_ws_reason != 'fresh':
+            if used_live_rest_hedge and not switched_to_ws_final:
                 if not self._recheck_live_rest_meta_memory(pair, live_rest_meta, limits.book_age_seconds):
                     raise ValueError('maker_adverse_book')
             nu_final_kw = {}
@@ -9538,6 +9591,10 @@ class Engine:
             if banned:
                 for bk in [k for k in banned if k[0] == pair_id and (maker_cid is None or k[1] == str(maker_cid))]:
                     banned.discard(bk)
+            monos = getattr(self, '_hedge_retry_confirm_monos', None)
+            if monos:
+                for mk in [k for k in monos if k[0] == pair_id]:
+                    monos.pop(mk, None)
             active = getattr(self, '_stale_prefetch_active_gen', None)
             if not active:
                 return
@@ -9558,6 +9615,236 @@ class Engine:
                     sync_cnt = getattr(self, '_stale_sync_count', None)
                     if sync_cnt is not None:
                         sync_cnt.pop(gen, None)
+
+    def _inc_causal_retry_diag(self, key):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        counts = getattr(self, '_ws_stale_prefetch', None)
+        if lock is not None and counts is not None:
+            with lock:
+                counts[key] += 1
+
+    def _set_hedge_retry_confirm_mono(self, pair_id, cid, mono_val):
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        monos = getattr(self, '_hedge_retry_confirm_monos', None)
+        if monos is None:
+            monos = {}
+            self._hedge_retry_confirm_monos = monos
+        if lock is not None:
+            with lock:
+                monos[(pair_id, str(cid))] = float(mono_val)
+                while len(monos) > 128:
+                    monos.pop(next(iter(monos)))
+        else:
+            monos[(pair_id, str(cid))] = float(mono_val)
+
+    def _get_hedge_retry_confirm_mono(self, pair_id, cid):
+        if cid is None:
+            return None
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        monos = getattr(self, '_hedge_retry_confirm_monos', None)
+        if not monos:
+            return None
+        if lock is not None:
+            with lock:
+                return monos.get((pair_id, str(cid)))
+        return monos.get((pair_id, str(cid)))
+
+    def _bind_hedge_retry_watermark(self, pair, cid, prev_book_exch):
+        """IOC 终态仍有剩余缺口时，仅对实际绑定 WS 的对冲腿绑定当前 WS session/epoch/revision 因果水位。"""
+        confirm_clock = self.clock()
+        confirm_mono = time.monotonic()
+        cur_ep = cur_rev = cur_ex = None
+        is_ws_bound = False
+        try:
+            reservation = pair.get('maker_reservation') or {}
+            h_leg = reservation.get('hedge_leg')
+            insts_raw = pair.get('instruments') or ()
+            if h_leg is not None and 0 <= h_leg < len(insts_raw):
+                h_inst = Instrument.load(insts_raw[h_leg])
+                h_key = h_inst.market.key
+                pair_epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
+                is_ws_bound = bool(
+                    h_key in pair_epochs
+                    or 'hedge_ws_epoch' in pair
+                    or (self.phase3_mode >= 2 and h_key in getattr(self, 'ws_markets', {}))
+                )
+                if is_ws_bound and self.ws_books is not None:
+                    expected = self._expected_hedge_epoch(pair, h_key)
+                    snap_fn = getattr(self.ws_books, 'hedge_revision_snapshot', None)
+                    if snap_fn is not None:
+                        cur_ep, cur_rev, _, cur_ex = snap_fn(h_inst, expected_epoch=expected)
+        except Exception:
+            cur_ep = cur_rev = cur_ex = None
+        if not is_ws_bound:
+            pair.pop('hedge_retry_watermark', None)
+            return
+        pair['hedge_retry_watermark'] = dict(
+            cid=str(cid),
+            attempt=int(pair.get('hedge_attempts') or 0),
+            ws_bound=True,
+            ws_session=self.ws_session,
+            phase3_version=self.phase3_version,
+            epoch=list(cur_ep) if cur_ep is not None else None,
+            ws_revision=cur_rev if isinstance(cur_rev, int) else None,
+            confirm_clock=str(dec(confirm_clock)),
+            ioc_book_exchange_at=str(prev_book_exch) if prev_book_exch is not None else None,
+            confirm_ws_exchange_at=str(dec(cur_ex)) if cur_ex is not None else None,
+        )
+        self._set_hedge_retry_confirm_mono(pair['id'], cid, confirm_mono)
+
+    def _active_hedge_retry_watermark(self, pair, hedge_inst):
+        """判断是否处于 WS 对冲腿的 IOC 重试窗口（hedge_attempts >= 1）；若水位缺失则 fail-closed 要求刷新。"""
+        if pair.get('maker_phase') != 'HEDGE_PENDING' or int(pair.get('hedge_attempts') or 0) < 1:
+            return False, None
+        wm = pair.get('hedge_retry_watermark')
+        wm_dict = wm if isinstance(wm, dict) else None
+        key = hedge_inst.market.key
+        epochs = {e[0]: e for e in pair.get('ws_epochs', ())}
+        has_wm_ws = bool(wm_dict and (wm_dict.get('ws_bound') is True or wm_dict.get('epoch') is not None))
+        is_ws_hedge = (
+            key in epochs
+            or 'hedge_ws_epoch' in pair
+            or (self.phase3_mode >= 2 and key in getattr(self, 'ws_markets', {}))
+            or has_wm_ws
+        )
+        if not is_ws_hedge:
+            return False, None
+        return True, wm_dict
+
+    def _ws_token_satisfies_retry_watermark(self, pair, hedge_inst, ws_book, token, wm) -> bool:
+        """统一 WS 因果判定：同 session/phase3/epoch 下 BookToken.revisions 严格递增，且必具 confirm_clock 且时间不倒退。"""
+        if not isinstance(wm, dict) or ws_book is None or token is None:
+            return False
+        if wm.get('attempt') != int(pair.get('hedge_attempts') or 0):
+            return False
+        if wm.get('ws_session') != self.ws_session or wm.get('phase3_version') != self.phase3_version:
+            return False
+        wm_cid = wm.get('cid')
+        if not isinstance(wm_cid, str) or not wm_cid:
+            return False
+        if wm.get('confirm_clock') is None:
+            return False
+        if self._get_hedge_retry_confirm_mono(pair['id'], wm_cid) is None:
+            return False
+        wm_epoch = wm.get('epoch')
+        wm_rev = wm.get('ws_revision')
+        if wm_epoch is None or not isinstance(wm_rev, int):
+            return False
+        epochs = getattr(token, 'epochs', ())
+        revs = getattr(token, 'revisions', ())
+        if len(epochs) != 1 or len(revs) != 1:
+            return False
+        if tuple(epochs[0]) != tuple(wm_epoch):
+            return False
+        if int(revs[0]) <= wm_rev:
+            return False
+        try:
+            bdict = maker.book_dict(ws_book)
+            recv_t = dec(bdict['received_at'])
+            raw_ex = bdict.get('exchange_at')
+            if raw_ex is None or isinstance(raw_ex, bool):
+                return False
+            bt = dec(raw_ex)
+            if recv_t < dec(wm['confirm_clock']):
+                return False
+            for floor_key in ('ioc_book_exchange_at', 'confirm_ws_exchange_at'):
+                if wm.get(floor_key) is not None and bt < dec(wm[floor_key]):
+                    return False
+        except Exception:
+            return False
+        return True
+
+    def _clear_hedge_retry_state(self, pair):
+        """在所有离开 HEDGE_PENDING 的路径上统一清理持久化因果水位、盘口时间锚与进程内单调时钟锚。"""
+        if not isinstance(pair, dict):
+            return
+        pair.pop('hedge_retry_watermark', None)
+        pair.pop('pending_hedge_book_exch_at', None)
+        pid = pair.get('id')
+        if pid is None:
+            return
+        lock = getattr(self, '_stale_prefetch_lock', None)
+        monos = getattr(self, '_hedge_retry_confirm_monos', None)
+        if monos:
+            if lock is not None:
+                with lock:
+                    for mk in [k for k in monos if k[0] == pid]:
+                        monos.pop(mk, None)
+            else:
+                for mk in [k for k in monos if k[0] == pid]:
+                    monos.pop(mk, None)
+
+    def _rest_book_satisfies_retry_watermark(self, pair, hedge_inst, rest_book, wm, *, req_start_mono) -> tuple[bool, str]:
+        """统一 REST 因果判定：必须具备完整同会话/同代次水位与进程内确认锚，请求在确认后发起且 exchange_at 严格大于 IOC 与确认时 WS 的最大值。"""
+        if rest_book is None:
+            return False, 'missing_book'
+        if req_start_mono is None:
+            return False, 'missing_req_mono'
+        if not isinstance(wm, dict):
+            return False, 'missing_watermark'
+        if wm.get('attempt') != int(pair.get('hedge_attempts') or 0):
+            return False, 'attempt_mismatch'
+        if wm.get('ws_session') != self.ws_session or wm.get('phase3_version') != self.phase3_version:
+            return False, 'session_or_version_mismatch'
+        wm_cid = wm.get('cid')
+        if not isinstance(wm_cid, str) or not wm_cid:
+            return False, 'missing_cid'
+        expected_ep = self._expected_hedge_epoch(pair, hedge_inst.market.key)
+        wm_ep = wm.get('epoch')
+        if expected_ep is None or wm_ep is None or tuple(wm_ep) != tuple(expected_ep):
+            return False, 'epoch_mismatch'
+        if wm.get('confirm_clock') is None:
+            return False, 'missing_confirm_clock'
+        confirm_mono = self._get_hedge_retry_confirm_mono(pair['id'], wm_cid)
+        if confirm_mono is None or req_start_mono < confirm_mono:
+            return False, 'pre_confirm_rest'
+        try:
+            bdict = maker.book_dict(rest_book)
+            recv_t = dec(bdict['received_at'])
+            raw_ex = bdict.get('exchange_at')
+            if raw_ex is None or isinstance(raw_ex, bool):
+                return False, 'missing_exchange_at'
+            bt = dec(raw_ex)
+            if recv_t < dec(wm['confirm_clock']):
+                return False, 'pre_confirm_recv'
+            anchors = [
+                dec(wm[k]) for k in ('ioc_book_exchange_at', 'confirm_ws_exchange_at')
+                if wm.get(k) is not None
+            ]
+            if not anchors:
+                return False, 'missing_exchange_anchor'
+            if bt <= max(anchors):
+                return False, 'rest_exchange_ts_not_advanced'
+        except Exception:
+            return False, 'watermark_or_book_invalid'
+        return True, 'ok'
+
+    def _try_causal_ws_upgrade(self, pair, hedge_inst, limits, expected_epoch, wm, *, require_causal=False):
+        """三处统一 WS 升级/初读判定：仅忽略可桥接的 book_stale；若二次核验为 fresh 则立即重读并校验（失败抛 book_epoch），杜绝竞态回退旧 REST。"""
+        exp = [expected_epoch] if expected_epoch is not None else None
+        try:
+            ws_books, ws_tok = self._ws_snapshot([hedge_inst], limits, exp)
+        except AdmissionError as err:
+            if err.reason != 'book_stale':
+                raise
+            st_after, _, _, ep_after = self._live_hedge_ws_status(
+                pair, hedge_inst, self.clock(), limits.book_age_seconds)
+            if expected_epoch is not None and ep_after != tuple(expected_epoch):
+                raise AdmissionError('book_epoch') from None
+            if st_after == 'fresh':
+                try:
+                    ws_books, ws_tok = self._ws_snapshot([hedge_inst], limits, exp)
+                except AdmissionError:
+                    raise AdmissionError('book_epoch') from None
+            elif st_after not in _STALE_PREFETCH_BRIDGEABLE_STATUSES:
+                raise AdmissionError('book_epoch') from None
+            else:
+                return None
+        if not ws_books or ws_books[0] is None:
+            return None
+        if require_causal and not self._ws_token_satisfies_retry_watermark(pair, hedge_inst, ws_books[0], ws_tok, wm):
+            return None
+        return ws_books[0]
 
     def _bus_hedge_fault_flags(self, hedge_key):
         bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
@@ -9843,9 +10130,14 @@ class Engine:
             counts['live_sync_armed'] += 1
             return True, True, gen, current_epoch, sync_token, fault_ver
 
-    def _check_live_hedge_ws_integrity(self, pair, hedge_inst, now, max_age, *, allow_ws_fresh=False):
-        """HEDGE_PENDING 专用完整性门禁：拦截完整性故障/代次变更/连接静默；不因历史纯价格击穿否决已成交敞口用新 REST 对冲。"""
-        if _safe_stale_prefetch_mode() != 'live':
+    def _check_live_hedge_ws_integrity(self, pair, hedge_inst, now, max_age, *, allow_ws_fresh=False, causal_retry=False):
+        """HEDGE_PENDING 专用完整性门禁：拦截完整性故障/代次变更/连接静默；因果重试与普通预取模式解耦，但仅限已失败待重试且仍在 WS 订阅中的 HEDGE_PENDING。"""
+        if causal_retry:
+            if pair.get('maker_phase') != 'HEDGE_PENDING' or int(pair.get('hedge_attempts') or 0) < 1:
+                return False, None, 'mode_off'
+            if self.phase3_mode < 2 or hedge_inst.market.key not in getattr(self, 'ws_markets', {}):
+                return False, None, 'book_epoch'
+        elif _safe_stale_prefetch_mode() != 'live':
             return False, None, 'mode_off'
         if not self._runtime_current():
             return False, None, 'open_gate_changed'
@@ -9865,12 +10157,12 @@ class Engine:
                     if faults is not None and faults[0]:
                         return False, None, 'integrity_fault'
         reason, _, _, current_epoch = self._live_hedge_ws_status(pair, hedge_inst, now, max_age)
-        allowed = _STALE_PREFETCH_BRIDGEABLE_STATUSES | ({'fresh'} if allow_ws_fresh else set())
+        allowed = _STALE_PREFETCH_BRIDGEABLE_STATUSES | ({'fresh'} if (allow_ws_fresh or causal_retry) else set())
         if reason not in allowed:
             return False, current_epoch, reason
         return True, current_epoch, reason
 
-    def _validate_live_rest_meta(self, pair, hedge_inst, book, meta, now, max_age, *, allow_ws_fresh=False):
+    def _validate_live_rest_meta(self, pair, hedge_inst, book, meta, now, max_age, *, allow_ws_fresh=False, causal_retry=False):
         """核验 HEDGE_PENDING 放行盘口确系已验证的同代次 REST 桥接来源，且期间无 epoch/完整性/adverse/模式变化。"""
         if (not isinstance(meta, dict)
                 or book is None
@@ -9880,10 +10172,22 @@ class Engine:
                 or meta.get('fault_ver') is None
                 or meta.get('fetched_mono') is None):
             return False, None, 'provenance_mismatch'
+        if causal_retry:
+            if (meta.get('causal_retry') is not True
+                    or meta.get('retry_attempt') != int(pair.get('hedge_attempts') or 0)):
+                return False, None, 'provenance_mismatch'
+            wm = pair.get('hedge_retry_watermark')
+            exp_cid = wm.get('cid') if isinstance(wm, dict) else None
+            if meta.get('retry_cid') != exp_cid:
+                return False, None, 'provenance_mismatch'
+            ok_causal, _ = self._rest_book_satisfies_retry_watermark(
+                pair, hedge_inst, book, wm, req_start_mono=meta.get('req_start_mono'))
+            if not ok_causal:
+                return False, None, 'book_stale'
         if self.phase3_mode < 2 or hedge_inst.market.key not in getattr(self, 'ws_markets', {}):
             return False, None, 'provenance_mismatch'
         ok_ws, cur_epoch, ws_reason = self._check_live_hedge_ws_integrity(
-            pair, hedge_inst, now, max_age, allow_ws_fresh=allow_ws_fresh)
+            pair, hedge_inst, now, max_age, allow_ws_fresh=allow_ws_fresh, causal_retry=causal_retry)
         if not ok_ws:
             return False, cur_epoch, ws_reason
         if cur_epoch != meta['epoch']:
@@ -10153,15 +10457,22 @@ class Engine:
                     current.update(H_filled=str(dec(current['H_filled']) + filled),
                                    hedge_attempts=current['hedge_attempts'] + 1)
                     gap = dec(current['M_final']) - dec(current['H_filled'])
+                    prev_book_exch = current.pop('pending_hedge_book_exch_at', None)
                     if not gap:
                         current['maker_phase'] = 'SETTLING'
+                        self._clear_hedge_retry_state(current)
                     elif current.get('manual_close_requested') or gap < dec(current['fill']['min_hedgeable_qty']) or current['hedge_attempts'] >= 2:
                         current['maker_phase'] = 'REDUCING'
+                        self._clear_hedge_retry_state(current)
+                    else:
+                        # IOC 终态零成交或部分成交且仍需重试：绑定当前 WS session/epoch/revision 因果水位，防止重试复读发送前旧盘口。
+                        self._bind_hedge_retry_watermark(current, row['cid'], prev_book_exch)
                     current.pop('pending_hedge_cid')
                     current.pop('pending_hedge_deadline')
                     notify_next = current['maker_phase'] in ('HEDGE_PENDING', 'REDUCING')
                 elif self.clock() >= current['pending_hedge_deadline'] or row['state'] == 'UNKNOWN':
                     current['maker_phase'] = 'RECOVERY'
+                    self._clear_hedge_retry_state(current)
                     self.alert('unknown_order')
             self.store.pair(current)
             self._record_maker_transition(current, pair['maker_phase'])
@@ -10511,6 +10822,8 @@ class Engine:
     def _step_maker(self, pair, *, urgent=False, defer_shadow_prefetch=False, allow_live_sync=False):
         with risk_decimal_context(rounding=ROUND_FLOOR):
             result = self._step_maker_impl(pair, urgent=urgent, allow_live_sync=allow_live_sync)
+        if pair['maker_phase'] != 'HEDGE_PENDING':
+            self._clear_hedge_retry_state(pair)
         if pair['maker_phase'] not in ('RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'):
             self._clear_stale_order_state(pair['id'])
         if isinstance(result, _HedgeShadowPrefetch) and not defer_shadow_prefetch:
@@ -10875,71 +11188,198 @@ class Engine:
                 pair['maker_phase'] = 'REDUCING'
             else:
                 live_rest_meta_box = [None]
+                causal_retry_active, causal_wm = self._active_hedge_retry_watermark(pair, instruments[hedge_leg])
+                causal_sync_budget = dict(
+                    fetches=0, other_fetches=0, deadline_mono=time.monotonic() + 0.6,
+                    last_meta=None, other_books={},
+                )
                 def _load_release_books():
                     live_rest_meta_box[0] = None
                     loaded = [None, None]
                     ws_legs = self._ws_legs(instruments) if self.phase3_mode >= 2 else []
                     if self.phase3_mode >= 2:
+                        # 已绑定 WS 因果水位的对冲腿退订 ws_markets 后绝不可降级走普通 other REST 绕过校验。
+                        if causal_retry_active and instruments[hedge_leg] not in ws_legs:
+                            self._inc_causal_retry_diag('causal_retry_ws_unsubscribed')
+                            return loaded
                         other = [n for n, i in enumerate(instruments) if i not in ws_legs]
                         if other:
-                            fallback = self.fetch_opening_books([instruments[n] for n in other], timeout_seconds=.6)
-                            for n, book in zip(other, fallback):
-                                loaded[n] = book
-                                if book is not None:
-                                    pair['last_books'][n] = book.to_dict()
+                            if causal_retry_active:
+                                max_age_o = float(self._effective_book_age_seconds(pair))
+                                need_other = []
+                                now_o = self.clock()
+                                for n in other:
+                                    cached_o = causal_sync_budget['other_books'].get(n)
+                                    ok_o = False
+                                    if cached_o is not None:
+                                        try:
+                                            od = maker.book_dict(cached_o)
+                                            ok_o = (0 <= dec(now_o) - dec(od['received_at']) <= dec(str(max_age_o))
+                                                    and 0 <= dec(now_o) - maker.book_time(od) <= dec(str(max_age_o)))
+                                        except Exception:
+                                            ok_o = False
+                                    if ok_o:
+                                        loaded[n] = cached_o
+                                    else:
+                                        need_other.append(n)
+                                if need_other and causal_sync_budget['other_fetches'] < 1:
+                                    rem_o = causal_sync_budget['deadline_mono'] - time.monotonic()
+                                    if rem_o >= 0.05:
+                                        causal_sync_budget['other_fetches'] += 1
+                                        fallback = self.fetch_opening_books(
+                                            [instruments[n] for n in need_other], timeout_seconds=min(0.6, rem_o))
+                                        if time.monotonic() <= causal_sync_budget['deadline_mono']:
+                                            for n, book in zip(need_other, fallback):
+                                                loaded[n] = book
+                                                if book is not None:
+                                                    causal_sync_budget['other_books'][n] = book
+                                                    pair['last_books'][n] = book.to_dict()
+                            else:
+                                fallback = self.fetch_opening_books([instruments[n] for n in other], timeout_seconds=.6)
+                                for n, book in zip(other, fallback):
+                                    loaded[n] = book
+                                    if book is not None:
+                                        pair['last_books'][n] = book.to_dict()
                         if instruments[hedge_leg] in ws_legs:
                             loaded[hedge_leg] = None
-                            ws_hedge = fetch_book()
-                            if ws_hedge is not None:
-                                loaded[hedge_leg] = ws_hedge
-                                pair['last_books'][hedge_leg] = ws_hedge.to_dict()
-                            elif _safe_stale_prefetch_mode() == 'live':
-                                max_age_h = self._effective_book_age_seconds(pair)
-                                ok_h, ep_h, _ = self._check_live_hedge_ws_integrity(
-                                    pair, instruments[hedge_leg], self.clock(), max_age_h)
-                                if ok_h:
-                                    cached_meta = self._get_live_hedge_cached_book(
-                                        pair, instruments[hedge_leg], self.clock(), max_age_h, ep_h)
-                                    if cached_meta is not None:
-                                        lock = getattr(self, '_stale_prefetch_lock', None)
-                                        if lock is not None:
-                                            with lock:
-                                                self._ws_stale_prefetch['live_hedge_cache_rescued'] += 1
-                                        loaded[hedge_leg] = cached_meta['book']
-                                        live_rest_meta_box[0] = cached_meta
-                                        pair['last_books'][hedge_leg] = cached_meta['book'].to_dict()
-                                    else:
-                                        lock = getattr(self, '_stale_prefetch_lock', None)
-                                        pre_fault_ver = None
-                                        active_gen_h = self._ensure_stale_order_gen(pair, create=True)
-                                        if active_gen_h is not None and lock is not None:
-                                            with lock:
-                                                pre_fault_ver = getattr(self, '_stale_fault_ver', 0)
-                                            fallback_h = self.fetch_opening_books([instruments[hedge_leg]], timeout_seconds=.6)
-                                            sync_mono = time.monotonic()
-                                            rest_h = fallback_h[0] if fallback_h else None
-                                            # 同步补取返回后立即重验 WS：若 WS 已恢复新鲜优先取 WS，否则复核完整性与故障版本阻断 TOCTOU。
-                                            ws_after = fetch_book()
-                                            if ws_after is not None:
-                                                loaded[hedge_leg] = ws_after
-                                                pair['last_books'][hedge_leg] = ws_after.to_dict()
-                                            elif rest_h is not None:
-                                                ok_after, ep_after, _ = self._check_live_hedge_ws_integrity(
-                                                    pair, instruments[hedge_leg], self.clock(), max_age_h)
+                            if causal_retry_active:
+                                lim_c = self.opening_limits.restricted(pair['config_at_open']['values'])
+                                exp_c = self._expected_hedge_epoch(pair, instruments[hedge_leg].market.key)
+                                try:
+                                    ws_adv = self._try_causal_ws_upgrade(
+                                        pair, instruments[hedge_leg], lim_c, exp_c, causal_wm, require_causal=True)
+                                except AdmissionError:
+                                    # 代次/完整性故障直接 fail-closed，绝不降级走 REST。
+                                    self._inc_causal_retry_diag('causal_retry_ws_integrity_abort')
+                                    return loaded
+                                if ws_adv is not None:
+                                    self._inc_causal_retry_diag('causal_retry_ws_advanced')
+                                    loaded[hedge_leg] = ws_adv
+                                    pair['last_books'][hedge_leg] = ws_adv.to_dict()
+                                else:
+                                    self._inc_causal_retry_diag('causal_retry_ws_rejected')
+                                    max_age_h = self._effective_book_age_seconds(pair)
+                                    # IOC 重试严禁复用发送前旧预取缓存；若本轮 UNSENT 重定价前已拉取过因果合格的新 REST 则先复用防重复阻塞锁。
+                                    reused_meta = causal_sync_budget.get('last_meta')
+                                    if reused_meta is not None:
+                                        ok_re, _, _ = self._validate_live_rest_meta(
+                                            pair, instruments[hedge_leg], reused_meta['book'], reused_meta,
+                                            self.clock(), max_age_h, allow_ws_fresh=True, causal_retry=True)
+                                        if ok_re:
+                                            loaded[hedge_leg] = reused_meta['book']
+                                            live_rest_meta_box[0] = reused_meta
+                                            pair['last_books'][hedge_leg] = reused_meta['book'].to_dict()
+                                    if loaded[hedge_leg] is None and causal_sync_budget['fetches'] < 1:
+                                        ok_h, ep_h, _ = self._check_live_hedge_ws_integrity(
+                                            pair, instruments[hedge_leg], self.clock(), max_age_h,
+                                            allow_ws_fresh=True, causal_retry=True)
+                                        # 实际请求前重算剩余预算，并与对冲前其它 REST 共享同一绝对截止时间。
+                                        rem_budget = causal_sync_budget['deadline_mono'] - time.monotonic()
+                                        if rem_budget >= 0.05 and ok_h and ep_h is not None:
+                                            lock = getattr(self, '_stale_prefetch_lock', None)
+                                            active_gen_h = self._ensure_stale_order_gen(pair, create=True)
+                                            if active_gen_h is not None and lock is not None:
                                                 with lock:
-                                                    fault_ver_ok = (
-                                                        self._stale_prefetch_active_gen.get(self._stale_order_key(pair)) == active_gen_h
-                                                        and getattr(self, '_stale_fault_ver', 0) == pre_fault_ver
-                                                    )
-                                                if ok_after and ep_h is not None and ep_after == ep_h and fault_ver_ok:
+                                                    pre_fault_ver = getattr(self, '_stale_fault_ver', 0)
+                                                req_start_mono = time.monotonic()
+                                                rem_now = causal_sync_budget['deadline_mono'] - req_start_mono
+                                                if rem_now >= 0.05:
+                                                    causal_sync_budget['fetches'] += 1
+                                                    fallback_h = self.fetch_opening_books(
+                                                        [instruments[hedge_leg]], timeout_seconds=min(0.6, rem_now))
+                                                    sync_mono = time.monotonic()
+                                                    rest_h = fallback_h[0] if fallback_h else None
+                                                    try:
+                                                        ws_after_adv = self._try_causal_ws_upgrade(
+                                                            pair, instruments[hedge_leg], lim_c, exp_c, causal_wm, require_causal=True)
+                                                    except AdmissionError:
+                                                        self._inc_causal_retry_diag('causal_retry_ws_integrity_abort')
+                                                        return loaded
+                                                    if ws_after_adv is not None:
+                                                        self._inc_causal_retry_diag('causal_retry_ws_advanced')
+                                                        loaded[hedge_leg] = ws_after_adv
+                                                        pair['last_books'][hedge_leg] = ws_after_adv.to_dict()
+                                                    elif rest_h is not None and sync_mono <= causal_sync_budget['deadline_mono']:
+                                                        ok_causal_r, _ = self._rest_book_satisfies_retry_watermark(
+                                                            pair, instruments[hedge_leg], rest_h, causal_wm, req_start_mono=req_start_mono)
+                                                        ok_after, ep_after, _ = self._check_live_hedge_ws_integrity(
+                                                            pair, instruments[hedge_leg], self.clock(), max_age_h,
+                                                            allow_ws_fresh=True, causal_retry=True)
+                                                        with lock:
+                                                            fault_ver_ok = (
+                                                                self._stale_prefetch_active_gen.get(self._stale_order_key(pair)) == active_gen_h
+                                                                and getattr(self, '_stale_fault_ver', 0) == pre_fault_ver
+                                                            )
+                                                        if ok_causal_r and ok_after and ep_after == ep_h and fault_ver_ok:
+                                                            self._inc_causal_retry_diag('causal_retry_rest_ok')
+                                                            meta_r = dict(
+                                                                book=rest_h, gen=active_gen_h, epoch=ep_after,
+                                                                fetched_mono=sync_mono, fault_ver=pre_fault_ver,
+                                                                causal_retry=True,
+                                                                retry_attempt=int(pair.get('hedge_attempts') or 0),
+                                                                retry_cid=(causal_wm.get('cid') if isinstance(causal_wm, dict) else None),
+                                                                req_start_mono=req_start_mono,
+                                                            )
+                                                            loaded[hedge_leg] = rest_h
+                                                            live_rest_meta_box[0] = meta_r
+                                                            causal_sync_budget['last_meta'] = meta_r
+                                                            pair['last_books'][hedge_leg] = rest_h.to_dict()
+                                                        else:
+                                                            self._inc_causal_retry_diag('causal_retry_rest_rejected')
+                                                    elif rest_h is not None:
+                                                        self._inc_causal_retry_diag('causal_retry_rest_budget_exceeded')
+                            else:
+                                ws_hedge = fetch_book()
+                                if ws_hedge is not None:
+                                    loaded[hedge_leg] = ws_hedge
+                                    pair['last_books'][hedge_leg] = ws_hedge.to_dict()
+                                elif _safe_stale_prefetch_mode() == 'live':
+                                    max_age_h = self._effective_book_age_seconds(pair)
+                                    ok_h, ep_h, _ = self._check_live_hedge_ws_integrity(
+                                        pair, instruments[hedge_leg], self.clock(), max_age_h)
+                                    if ok_h:
+                                        cached_meta = self._get_live_hedge_cached_book(
+                                            pair, instruments[hedge_leg], self.clock(), max_age_h, ep_h)
+                                        if cached_meta is not None:
+                                            lock = getattr(self, '_stale_prefetch_lock', None)
+                                            if lock is not None:
+                                                with lock:
+                                                    self._ws_stale_prefetch['live_hedge_cache_rescued'] += 1
+                                            loaded[hedge_leg] = cached_meta['book']
+                                            live_rest_meta_box[0] = cached_meta
+                                            pair['last_books'][hedge_leg] = cached_meta['book'].to_dict()
+                                        else:
+                                            lock = getattr(self, '_stale_prefetch_lock', None)
+                                            pre_fault_ver = None
+                                            active_gen_h = self._ensure_stale_order_gen(pair, create=True)
+                                            if active_gen_h is not None and lock is not None:
+                                                with lock:
+                                                    pre_fault_ver = getattr(self, '_stale_fault_ver', 0)
+                                                fallback_h = self.fetch_opening_books([instruments[hedge_leg]], timeout_seconds=.6)
+                                                sync_mono = time.monotonic()
+                                                rest_h = fallback_h[0] if fallback_h else None
+                                                # 同步补取返回后立即重验 WS：若 WS 已恢复新鲜优先取 WS，否则复核完整性与故障版本阻断 TOCTOU。
+                                                ws_after = fetch_book()
+                                                if ws_after is not None:
+                                                    loaded[hedge_leg] = ws_after
+                                                    pair['last_books'][hedge_leg] = ws_after.to_dict()
+                                                elif rest_h is not None:
+                                                    ok_after, ep_after, _ = self._check_live_hedge_ws_integrity(
+                                                        pair, instruments[hedge_leg], self.clock(), max_age_h)
                                                     with lock:
-                                                        self._ws_stale_prefetch['live_hedge_sync_rescued'] += 1
-                                                    loaded[hedge_leg] = rest_h
-                                                    live_rest_meta_box[0] = dict(
-                                                        book=rest_h, gen=active_gen_h, epoch=ep_after,
-                                                        fetched_mono=sync_mono, fault_ver=pre_fault_ver,
-                                                    )
-                                                    pair['last_books'][hedge_leg] = rest_h.to_dict()
+                                                        fault_ver_ok = (
+                                                            self._stale_prefetch_active_gen.get(self._stale_order_key(pair)) == active_gen_h
+                                                            and getattr(self, '_stale_fault_ver', 0) == pre_fault_ver
+                                                        )
+                                                    if ok_after and ep_h is not None and ep_after == ep_h and fault_ver_ok:
+                                                        with lock:
+                                                            self._ws_stale_prefetch['live_hedge_sync_rescued'] += 1
+                                                        loaded[hedge_leg] = rest_h
+                                                        live_rest_meta_box[0] = dict(
+                                                            book=rest_h, gen=active_gen_h, epoch=ep_after,
+                                                            fetched_mono=sync_mono, fault_ver=pre_fault_ver,
+                                                        )
+                                                        pair['last_books'][hedge_leg] = rest_h.to_dict()
                         if instruments[maker_leg] in ws_legs and self.ws_books is not None:
                             try:
                                 lim_m = self.opening_limits.restricted(pair['config_at_open']['values'])
@@ -10952,6 +11392,10 @@ class Engine:
                             except Exception:
                                 loaded[maker_leg] = None
                     else:
+                        if causal_retry_active:
+                            # 已绑定 WS 因果水位的对冲腿在 phase3_mode 降级 <2 后绝不可降级走普通 REST 绕过校验。
+                            self._inc_causal_retry_diag('causal_retry_ws_unsubscribed')
+                            return loaded
                         loaded[hedge_leg] = fetch_book()
                         if loaded[hedge_leg] is not None:
                             pair['last_books'][hedge_leg] = loaded[hedge_leg].to_dict()
@@ -11053,6 +11497,7 @@ class Engine:
                     intent = dict(self.new_intent(pair, hedge_leg, cur_quantity, hedge_price, False),
                                   role='hedge_open', time_in_force='IOC', reserved_hedge_authorized=True)
                     hedge_reject = {}
+                    sent_hedge_book_exch_box = [None]
                     def authorize(order):
                         try:
                             if self._maker_stopped(pair):
@@ -11104,12 +11549,18 @@ class Engine:
                                         live_rest_meta_box[0] is not None
                                         and final_hedge_book is live_rest_meta_box[0]['book']
                                     )
+                                    is_causal_post_db = (
+                                        used_rest_post_db
+                                        and causal_retry_active
+                                        and live_rest_meta_box[0].get('causal_retry') is True
+                                    )
                                     r_post_db = None
+                                    switched_to_ws_post_db = False
                                     if used_rest_post_db:
                                         ok_post_db, ep_post_db, r_post_db = self._validate_live_rest_meta(
                                             pair, instruments[hedge_leg], final_hedge_book,
                                             live_rest_meta_box[0], self.clock(), lim_rel.book_age_seconds,
-                                            allow_ws_fresh=True)
+                                            allow_ws_fresh=True, causal_retry=is_causal_post_db)
                                         if not ok_post_db:
                                             if r_post_db == 'fault_ver_changed':
                                                 raise ValueError('maker_adverse_book')
@@ -11121,11 +11572,50 @@ class Engine:
                                                 else 'book_stale'
                                             )
                                         if r_post_db == 'fresh':
-                                            exp_post_db = [ep_post_db] if ep_post_db is not None else None
-                                            final_hedge_book = self._ws_snapshot(
-                                                [instruments[hedge_leg]], lim_rel, exp_post_db)[0][0]
+                                            ws_post_up = self._try_causal_ws_upgrade(
+                                                pair, instruments[hedge_leg], lim_rel, ep_post_db,
+                                                causal_wm if is_causal_post_db else None,
+                                                require_causal=is_causal_post_db)
+                                            if ws_post_up is not None:
+                                                final_hedge_book = ws_post_up
+                                                switched_to_ws_post_db = True
+                                    elif causal_retry_active:
+                                        # DB 复核前已采用 WS 来源：DB 复核后同样必须复核 WS session/epoch/因果水位，杜绝 DB 期间换代漏检。
+                                        ok_ws_db, ep_ws_db, r_ws_db = self._check_live_hedge_ws_integrity(
+                                            pair, instruments[hedge_leg], self.clock(), lim_rel.book_age_seconds,
+                                            allow_ws_fresh=True, causal_retry=True)
+                                        if not ok_ws_db or r_ws_db != 'fresh':
+                                            raise AdmissionError(
+                                                'book_epoch'
+                                                if r_ws_db in (
+                                                    'book_epoch', 'ws_session_or_phase3_mismatch',
+                                                    'integrity_fault', 'provenance_mismatch')
+                                                else 'book_stale'
+                                            )
+                                        ws_post_cur = self._try_causal_ws_upgrade(
+                                            pair, instruments[hedge_leg], lim_rel, ep_ws_db,
+                                            causal_wm, require_causal=True)
+                                        if ws_post_cur is None:
+                                            raise AdmissionError('book_stale')
+                                        if ws_post_cur is not final_hedge_book:
+                                            final_hedge_book = ws_post_cur
+                                            switched_to_ws_post_db = True
+                                    if switched_to_ws_post_db and hedge_leg == 1 and hedge_exec_native_px is not None:
+                                        # DB 敞口复核后切回 WS：若卖腿实际成交名义额高于已认证值或深度不足，fail-closed 拒发防敞口证明失配。
+                                        with risk_decimal_context(rounding=ROUND_CEILING):
+                                            sw_bk = final_hedge_book if isinstance(final_hedge_book, dict) else final_hedge_book.to_dict()
+                                            sw_lv = sorted(((dec(p), dec(q)) for p, q in sw_bk['bids'] if dec(p) > 0 and dec(q) > 0), reverse=True)
+                                            sw_fl = walk(sw_lv, quantity=h_qty_rel)
+                                            if dec(sw_fl['qty']) != h_qty_rel:
+                                                self._inc_causal_retry_diag('causal_retry_post_db_sell_reject')
+                                                raise ValueError('maker_adverse_book')
+                                            sw_notional = max(dec(sw_fl['notional']), h_qty_rel * h_px_rel)
+                                            sw_exec_px = max(dec(order['price']), sw_notional / dec(order['quantity']))
+                                            if sw_exec_px > hedge_exec_native_px:
+                                                self._inc_causal_retry_diag('causal_retry_post_db_sell_reject')
+                                                raise ValueError('maker_adverse_book')
                                     final_now = self.clock()
-                                    if used_rest_post_db and r_post_db != 'fresh':
+                                    if used_rest_post_db and not switched_to_ws_post_db:
                                         if not self._recheck_live_rest_meta_memory(
                                                 pair, live_rest_meta_box[0], lim_rel.book_age_seconds):
                                             raise ValueError('maker_adverse_book')
@@ -11141,6 +11631,10 @@ class Engine:
                                         h_res_rel, final_hedge_book, h_qty_rel, final_now, lim_rel.book_age_seconds,
                                         **nu_rel_kw,
                                     )
+                                    try:
+                                        sent_hedge_book_exch_box[0] = str(maker.book_time(maker.book_dict(final_hedge_book)))
+                                    except Exception:
+                                        sent_hedge_book_exch_box[0] = None
                                     if h_px_rel != dec(reservation['hedge_limit_price']):
                                         m_bk = used_books[maker_leg]
                                         if m_bk is None:
@@ -11206,6 +11700,11 @@ class Engine:
                         self.alert('unknown_order')
                         return
                     pair.update(pending_hedge_cid=row['cid'], pending_hedge_deadline=self.clock()+self.executor.confirm_timeout)
+                    if sent_hedge_book_exch_box[0] is not None:
+                        pair['pending_hedge_book_exch_at'] = sent_hedge_book_exch_box[0]
+                    else:
+                        pair.pop('pending_hedge_book_exch_at', None)
+                    pair.pop('hedge_retry_watermark', None)
                     return [row]
             return
         if phase in ('RESERVED','POST_SENT','RECOVERY'):
