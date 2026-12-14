@@ -15,6 +15,10 @@ from .cash_identity import cash_identity
 
 DAILY_PROOF_VERSION = 1
 DAILY_PROOF_SOURCES = frozenset(('initial_flat', 'audited_baseline', 'daily_continuity'))
+# 2026-12-14 东京现网 UTA 实证：Bitget 撮合与仓位账本异步落库，开仓成交 createdTime 可早于
+# position/history-position.createdTime（实测 MOVRUSDT 差 1ms）。仅放行 bitget 非减仓单
+# 在同一 UTC 小时内、且未跨越任何平仓/他单开仓/实际资金费结算的 <=50ms 因果建仓滞后。
+BITGET_POSITION_CREATE_LAG_MS = 50
 
 
 def certify_daily(value, source, equity_revision):
@@ -131,18 +135,59 @@ def funding_continuity(store,anchor,snapshot):
             raise ValueError('funding_lifetime_unanchored')
     # A position opened and closed between reads must still have a final
     # independent witness. An empty position response is not proof of zero fees.
+    # 仅保留 epoch 之后的轻量元组，避免将大量 epoch 前历史订单完整载入内存。
+    post_epoch_fills = []
+    bg_close_times = defaultdict(list)
+    bg_open_pairs = defaultdict(list)
+    bg_funding_times = defaultdict(list)
     for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
         if not dec(row.get('filled',0)):
             continue
         times = (d['ts_ms'] for d in row['fills_detail']) if row.get('fills_detail') else (row['fill_ms'],)
+        post_epoch = []
         for timestamp in times:
             at = milliseconds(timestamp)
-            if at < epoch:
-                continue
-            key = '|'.join((*route_symbol(row['instrument']), row['position_side']))
-            if not any(r['position_key'] == key and r['created_ms'] <= at
-                       and (r['closed_ms'] is None or at <= r['closed_ms']) for r in after.values()):
-                raise ValueError('program_funding_lifetime_missing')
+            if at >= epoch:
+                post_epoch.append(at)
+        if not post_epoch:
+            continue
+        route, sym = route_symbol(row['instrument'])
+        key = '|'.join((route, sym, row['position_side']))
+        reduce_only = row.get('reduce_only')
+        pair_id = row.get('pair_id')
+        if route == 'bitget':
+            if reduce_only is True:
+                bg_close_times[key].extend(post_epoch)
+            elif reduce_only is False:
+                for at in post_epoch:
+                    bg_open_pairs[key].append((at, pair_id))
+        allow_create_lag = route == 'bitget' and reduce_only is False
+        for at in post_epoch:
+            post_epoch_fills.append((at, sym, key, allow_create_lag, pair_id))
+    for brow in activity.get('bitget_book', ()):
+        if brow.get('type') in ('CONTRACT_MAIN_SETTLE_FEE_USER_IN', 'CONTRACT_MAIN_SETTLE_FEE_USER_OUT'):
+            if 'ts' in brow and brow.get('symbol'):
+                bg_funding_times[brow['symbol']].append(milliseconds(brow['ts']))
+    for at, sym, key, allow_create_lag, pair_id in post_epoch_fills:
+        def _lag_ok(created_ms):
+            if not (allow_create_lag and 0 < created_ms - at <= BITGET_POSITION_CREATE_LAG_MS
+                    and at // 3600000 == created_ms // 3600000):
+                return False
+            if any(at <= ct <= created_ms for ct in bg_close_times.get(key, ())):
+                return False
+            if any(at < ot <= created_ms and (op is None or pair_id is None or op != pair_id)
+                   for ot, op in bg_open_pairs.get(key, ())):
+                return False
+            if any(at <= ft <= created_ms for ft in bg_funding_times.get(sym, ())):
+                return False
+            return True
+        if not any(
+            r['position_key'] == key
+            and (r['closed_ms'] is None or at <= r['closed_ms'])
+            and (r['created_ms'] <= at or _lag_ok(r['created_ms']))
+            for r in after.values()
+        ):
+            raise ValueError('program_funding_lifetime_missing')
     expected,actual=defaultdict(lambda:dec(0)),defaultdict(lambda:dec(0))
     for rows,sign in ((after,1),(before,-1)):
         for row in rows.values():

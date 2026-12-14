@@ -953,5 +953,225 @@ class TestWave63LatencyAndTelemetry(unittest.TestCase):
                 eng._maker_release(pair, order, [inst_a, inst_b], [None, None], baseline_hint=hints[0])
 
 
+class TestBitgetPositionCreateLagFunding(unittest.TestCase):
+    def _make_store_and_snapshot(self, *, route='bitget', created_ms, closed_ms):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        store = Store(os.path.join(td.name, 'wave6_fund.db'))
+        self.addCleanup(store.close)
+        activity = dict(
+            from_ms=created_ms - 60000,
+            to_ms=closed_ms + 1000,
+            complete=True,
+            crossex_book=[],
+            bitget_book=[],
+            crossex_trades=[],
+            crossex_position_history=[],
+            bitget_position_history=[],
+        )
+        if route == 'bitget':
+            activity['bitget_position_history'] = [dict(
+                positionId='1516161238068064259',
+                symbol='MOVRUSDT',
+                posSide='short',
+                createdTime=str(created_ms),
+                updatedTime=str(closed_ms),
+                totalFunding='0',
+            )]
+        else:
+            activity['crossex_position_history'] = [dict(
+                position_id='p1',
+                symbol='GATE_FUTURE_MOVR_USDT',
+                position_side='SHORT',
+                closed_type='COMPLETE_CLOSED',
+                create_time=str(created_ms),
+                update_time=str(closed_ms),
+                funding_fee='0',
+            )]
+        snapshot = dict(raw_positions=dict(crossex=[], bitget=[]), activity=activity)
+        anchor = dict(captured_at=(created_ms - 60000) / 1000.0, funding_positions={}, history_index={})
+        return store, anchor, snapshot
+
+    def _order_row(self, *, cid, route='bitget', reduce_only=False, ts_ms, pair_id='p-movr'):
+        if route == 'bitget':
+            inst = {
+                'market': {'exchange': 'bitget', 'market_type': 'future', 'raw_symbol': 'MOVRUSDT'},
+                'spec': {'base': 'MOVR', 'quote': 'USDT', 'contract_size': '1'},
+                'symbol': 'MOVRUSDT',
+            }
+        else:
+            inst = {
+                'market': {'exchange': 'gate', 'market_type': 'future', 'raw_symbol': 'MOVR_USDT'},
+                'spec': {'base': 'MOVR', 'quote': 'USDT', 'contract_size': '0.01'},
+                'symbol': 'GATE_FUTURE_MOVR_USDT',
+            }
+        return {
+            'cid': cid,
+            'pair_id': pair_id,
+            'leg': 1,
+            'instrument': inst,
+            'side': 'buy' if reduce_only else 'sell',
+            'position_side': 'short',
+            'quantity': '54.63',
+            'price': '0.2744',
+            'reduce_only': reduce_only,
+            'state': 'TERMINAL',
+            'filled': '54.63',
+            'fill_ms': ts_ms,
+            'fills_detail': [{'tid': f't-{cid}', 'qty': '54.63', 'price': '0.2744', 'fee': '0.009', 'ts_ms': ts_ms}],
+        }
+
+    def test_bitget_observed_1ms_and_50ms_open_lag_passes_same_utc_hour(self):
+        from tools.crossex_exec.funding import funding_continuity
+        # 复现 2026-12-14 东京 MOVRUSDT 实盘：open fill=1797206928745，pos.createdTime=1797206928746 (+1ms)
+        created_ms = 1797206928746
+        closed_ms = 1797206937672
+        for lag in (1, 50):
+            with self.subTest(lag=lag):
+                store, anchor, snapshot = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+                store.save_order(self._order_row(cid='open-1', reduce_only=False, ts_ms=created_ms - lag))
+                store.save_order(self._order_row(cid='close-1', reduce_only=True, ts_ms=closed_ms))
+                after = funding_continuity(store, anchor, snapshot)
+                self.assertEqual(len(after), 1)
+
+    def test_bitget_open_lag_rejects_over_cap_and_utc_hour_or_day_boundary(self):
+        from tools.crossex_exec.funding import certify_daily, daily_continuity, funding_continuity
+        from tools.crossex_exec.external_accounting import history_index
+        # 1) 写死字面量上限：51ms 必拒绝（避免与实现常量耦合）
+        created_ms = 1797206928746
+        closed_ms = 1797206937672
+        store, anchor, snapshot = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        store.save_order(self._order_row(cid='open-over', reduce_only=False, ts_ms=created_ms - 51))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store, anchor, snapshot)
+
+        # 2) 仅差 1ms 但跨越 UTC 整点必拒绝
+        hour_boundary = (created_ms // 3600000 + 1) * 3600000
+        store2, anchor2, snapshot2 = self._make_store_and_snapshot(created_ms=hour_boundary, closed_ms=hour_boundary + 5000)
+        store2.save_order(self._order_row(cid='open-hour', reduce_only=False, ts_ms=hour_boundary - 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store2, anchor2, snapshot2)
+
+        # 3) 跨 UTC 午夜边界下 daily_continuity 必拒绝
+        day_boundary = (created_ms // 86400000 + 1) * 86400000
+        store3, anchor3, snapshot3 = self._make_store_and_snapshot(created_ms=day_boundary, closed_ms=day_boundary + 5000)
+        snapshot3['captured_at'] = snapshot3['activity']['to_ms'] / 1000.0
+        cert = certify_daily(dict(anchor3, revision=1, history_index=history_index(snapshot3['activity'])), 'initial_flat', 0)
+        store3.save_order(self._order_row(cid='open-day', reduce_only=False, ts_ms=day_boundary - 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            daily_continuity(store3, cert, snapshot3)
+
+    def test_bitget_p1_missing_old_position_cannot_borrow_new_position_or_cross_settlement(self):
+        from tools.crossex_exec.funding import funding_continuity
+        created_ms = 1797206928746
+        closed_ms = 1797206937672
+
+        # Codex P1 复现：旧仓 T-20 开、T 平且缺失，新仓 T 开且 createdTime=T，必须拒绝旧开仓借壳匹配新仓
+        store, anchor, snapshot = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        store.save_order(self._order_row(cid='old-open', pair_id='p-old', reduce_only=False, ts_ms=created_ms - 20))
+        store.save_order(self._order_row(cid='old-close', pair_id='p-old', reduce_only=True, ts_ms=created_ms))
+        store.save_order(self._order_row(cid='new-open', pair_id='p-new', reduce_only=False, ts_ms=created_ms))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store, anchor, snapshot)
+
+        # 独立覆盖 bg_open_pairs 拦截（无 old-close，仅靠异 pair_id 或缺失 pair_id 开仓阻断）
+        for other_pid in ('p-new', None):
+            with self.subTest(other_pid=other_pid):
+                st_op, anc_op, snap_op = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+                st_op.save_order(self._order_row(cid='op-old', pair_id='p-old', reduce_only=False, ts_ms=created_ms - 20))
+                st_op.save_order(self._order_row(cid='op-new', pair_id=other_pid, reduce_only=False, ts_ms=created_ms))
+                with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+                    funding_continuity(st_op, anc_op, snap_op)
+
+        # 即使无新仓订单（例如外部手工仓在 T 建立），旧仓在 T 的平仓单也阻断旧开仓借壳
+        store2, anchor2, snapshot2 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        store2.save_order(self._order_row(cid='old-open-2', pair_id='p-old', reduce_only=False, ts_ms=created_ms - 20))
+        store2.save_order(self._order_row(cid='old-close-2', pair_id='p-old', reduce_only=True, ts_ms=created_ms))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store2, anchor2, snapshot2)
+
+        # Codex P2 复现：同 UTC 小时内若 [at, created_ms] 间存在同标的资金费结算流水，拒绝滞后放行
+        store3, anchor3, snapshot3 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        snapshot3['activity']['bitget_book'] = [dict(
+            id='bf-1', symbol='MOVRUSDT', coin='USDT',
+            type='CONTRACT_MAIN_SETTLE_FEE_USER_OUT', amount='-0.01', fee='0', ts=str(created_ms - 10),
+        )]
+        store3.save_order(self._order_row(cid='open-fund', reduce_only=False, ts_ms=created_ms - 20))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store3, anchor3, snapshot3)
+
+    def test_bitget_current_position_multifill_preepoch_and_nonbool_reduce_only(self):
+        from tools.crossex_exec.funding import certify_daily, daily_continuity, funding_continuity
+        from tools.crossex_exec.external_accounting import history_index
+        created_ms = 1797206928746
+
+        # 1) 未平仓（raw_positions['bitget']）+ 多笔成交全部在 <=100ms 滞后内 -> daily_continuity 通过
+        store, anchor, snapshot = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=created_ms + 5000)
+        snapshot['activity']['bitget_position_history'] = []
+        snapshot['raw_positions']['bitget'] = [dict(
+            symbol='MOVRUSDT', total='54.63', posSide='short',
+            marginMode='crossed', createdTime=str(created_ms), totalFunding='0',
+        )]
+        snapshot['captured_at'] = snapshot['activity']['to_ms'] / 1000.0
+        cert = certify_daily(dict(anchor, revision=1, history_index=history_index(snapshot['activity'])), 'initial_flat', 0)
+        row = self._order_row(cid='open-live-mf', reduce_only=False, ts_ms=created_ms + 5)
+        row['fills_detail'] = [
+            {'tid': 't1', 'qty': '20', 'price': '0.2744', 'fee': '0.003', 'ts_ms': created_ms - 5},
+            {'tid': 't2', 'qty': '34.63', 'price': '0.2744', 'fee': '0.006', 'ts_ms': created_ms + 5},
+        ]
+        store.save_order(row)
+        self.assertTrue(daily_continuity(store, cert, snapshot))
+
+        # 2) 多笔成交中仅 1 笔越界（-51ms）必拒绝
+        row['fills_detail'][0]['ts_ms'] = created_ms - 51
+        store.save_order(row)
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            daily_continuity(store, cert, snapshot)
+
+        # 3) reduce_only 非 bool（0 / None / 'false' / 缺失）一律拒绝滞后容差
+        for bad_red in (0, None, 'false', 'MISSING'):
+            with self.subTest(bad_red=bad_red):
+                st, anc, snap = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=created_ms + 5000)
+                o = self._order_row(cid='open-bad-red', reduce_only=False, ts_ms=created_ms - 1)
+                if bad_red == 'MISSING':
+                    o.pop('reduce_only', None)
+                else:
+                    o['reduce_only'] = bad_red
+                st.save_order(o)
+                with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+                    funding_continuity(st, anc, snap)
+
+        # 4) Codex P2 复现：早于 epoch 且缺少 position_side 的历史订单必须跳过而不抛 KeyError
+        st4, anc4, snap4 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=created_ms + 5000)
+        legacy = self._order_row(cid='legacy-preepoch', reduce_only=False, ts_ms=int(anc4['captured_at'] * 1000) - 10)
+        legacy.pop('position_side', None)
+        st4.save_order(legacy)
+        self.assertEqual(len(funding_continuity(st4, anc4, snap4)), 1)
+
+    def test_bitget_close_and_crossex_open_remain_strict_zero_lag(self):
+        from tools.crossex_exec.funding import funding_continuity
+        created_ms = 1797206928746
+        closed_ms = 1797206937672
+
+        # Bitget 平仓单不允许早于 created_ms 哪怕 1ms
+        store, anchor, snapshot = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        store.save_order(self._order_row(cid='open-ghost', reduce_only=False, ts_ms=created_ms - 50))
+        store.save_order(self._order_row(cid='close-ghost', reduce_only=True, ts_ms=created_ms - 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store, anchor, snapshot)
+
+        # Bitget 平仓单晚于 closed_ms 哪怕 1ms 必拒绝
+        store2, anchor2, snapshot2 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        store2.save_order(self._order_row(cid='close-late', reduce_only=True, ts_ms=closed_ms + 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store2, anchor2, snapshot2)
+
+        # CrossEx 开仓单仍严格要求 0ms
+        store3, anchor3, snapshot3 = self._make_store_and_snapshot(route='crossex', created_ms=created_ms, closed_ms=closed_ms)
+        store3.save_order(self._order_row(cid='cx-open', route='crossex', reduce_only=False, ts_ms=created_ms - 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(store3, anchor3, snapshot3)
+
+
 if __name__ == '__main__':
     unittest.main()
