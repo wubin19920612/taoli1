@@ -1,7 +1,7 @@
 import { Alert, Button, Card, Col, Descriptions, Empty, Row, Segmented, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LiveOpeningSkipReason, LivePeriod, LivePosition, LiveSummary, LiveTrade, ManualOpenStatusResponse } from "../api/liveExec";
+import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LivePeriod, LivePosition, LiveSummary, LiveTrade, ManualOpenStatusResponse } from "../api/liveExec";
 import { isPageHidden } from "../utils/pageVisibility";
 import { ProfitHistogram } from "./liveExec/ProfitHistogram";
 import { useLiveExec } from "./liveExec/useLiveExec";
@@ -19,56 +19,31 @@ import type { PollingHealth } from "./liveExec/usePollingHealth";
 import "./liveExec/liveExec.css";
 import { remotePositionView } from "./liveExec/remotePositionView";
 import { programRiskView } from "./liveExec/programRiskView";
+import {
+  formatPairLabel,
+  isUnfilledCancelTrade,
+  liveExecToneTagColor,
+  resolveAlertReasonLabel,
+  resolveExchangeLabel,
+  resolveExitReasonLabel,
+  resolveExitReasonTone,
+  resolveFailureLabel,
+  resolveOpeningSkipItems,
+  resolvePositionStatusLabel,
+  resolveTradeReasonLabel,
+  resolveTradeReasonTone,
+  useLiveExecDisplayCatalog,
+  type LiveExecDisplayCatalog,
+} from "./liveExec/liveExecDisplay";
 
 type LiveTabKey = "monitor" | "stats" | "risk" | "admin";
 type TableDensity = "compact" | "wide";
 type TradeFilter = "filled" | "unfilled" | "all";
 
-const reasons: Record<string, string> = {
-  converged: "收敛止盈", stop_loss: "止损", max_hold: "超时", pre_funding: "结算前平仓",
-  stale: "行情中断", one_leg: "单腿处理", halt: "熔断", manual: "手动平仓", manual_close: "手动平仓",
-  repair_failed: "残仓处理",
-};
-const cancelReasons: Record<string, string> = {
-  maker_adverse_book: "盘口逆转撤单",
-  maker_ttl: "挂单超时撤单",
-  maker_hedge_book_stale: "对冲盘口陈旧",
-  post_only_rejected: "PostOnly 拒单",
-  maker_rejected: "挂单被拒",
-  maker_risk_gate: "风控门禁撤单",
-  maker_stopped: "停机撤单",
-  funding_near: "临近结算撤单",
-  maker_unfilled: "零成交撤单",
-  maker_status_unavailable: "状态不可核实",
-  manual_close: "手动撤销",
-};
 const partialResourceLabels: Record<"trades" | "stats", string> = {
   trades: "已平仓记录",
   stats: "统计分布",
 };
-const states = { opening: "开仓中", open: "持仓中", closing: "平仓中", one_leg: "单腿处理中" };
-const openingSkipReasons: { key: LiveOpeningSkipReason; label: string; explanation: string }[] = [
-  { key: "book_skew", label: "盘口不同步", explanation: "两腿盘口时间差超过开仓允许范围。" },
-  { key: "book_stale", label: "盘口陈旧", explanation: "盘口时间信息缺失、无效或已过期。" },
-  { key: "funding_diff", label: "资金费率检查未通过", explanation: "资金费率数据无效，或归一化后的费率、费率差超限。" },
-  { key: "baseline_not_flat", label: "基准不平坦", explanation: "历史基准偏移或波动过大，未通过平坦性检查。" },
-  { key: "not_single_venue_outlier", label: "非单一交易所异常", explanation: "价格偏离未能归因于单一交易所，未通过异常模式检查。" },
-  { key: "too_few_venues", label: "交易所数量不足", explanation: "有效且及时的参考交易所不足，无法判断单所异常。" },
-  { key: "size_too_small", label: "定量不足", explanation: "按深度、OI 和剩余额度计算并取整后，未达到最小下单量或名义额。" },
-  { key: "oi_missing", label: "缺少有效 OI", explanation: "两腿均缺少单位可核实且未过期的持仓量数据。" },
-  { key: "mapping_ratio_mismatch", label: "映射价格比不符", explanation: "新鲜盘口价格比与已确认的代码倍率不符。" },
-  { key: "volume_too_low", label: "成交额不足", explanation: "两腿成交额或满足门槛的有效交易所家数不足。" },
-  { key: "volume_unknown", label: "成交额未知", explanation: "精确合约成交额缺失或已超过五分钟。" },
-  { key: "category_unconfirmed", label: "类别未确认", explanation: "类别、股票标的市场或所选择尚未满足交易资格。" },
-];
-const failureLabels: Record<string, string> = {
-  not_configured: "未配置", timeout: "请求超时", unreachable: "上游不可达", invalid_json: "数据格式异常",
-  invalid_configuration: "配置无效", request_failed: "请求失败",
-};
-function failureLabel(reason: string): string {
-  const status = /^upstream_http_(\d{3})$/.exec(reason);
-  return failureLabels[reason] ?? (status ? `上游响应异常 ${status[1]}` : "上游服务异常");
-}
 const number = (value: number | null | undefined, digits = 2) =>
   value == null || !Number.isFinite(value) ? "—" : value.toFixed(digits);
 const percentage = (value: number | null | undefined) => value == null ? "—" : `${number(value * 100, 1)}%`;
@@ -97,15 +72,6 @@ function Profit({ usd, bps }: { usd: number | null; bps?: number | null }) {
     {number(usd)} USD{bps !== undefined && ` / ${number(bps)} bp`}
   </Typography.Text>;
 }
-function isUnfilledCancel(row: LiveTrade): boolean {
-  return row.filled === false;
-}
-function tradeReasonLabel(row: LiveTrade): string {
-  if (isUnfilledCancel(row)) {
-    return row.cancel_reason ? (cancelReasons[row.cancel_reason] ?? row.cancel_reason) : "未成交撤单";
-  }
-  return row.exit_reason ? (reasons[row.exit_reason] ?? "未知原因") : "—";
-}
 
 function Period({ title, data }: { title: string; data: LivePeriod | null }) {
   return <Card size="small" title={title}>
@@ -133,17 +99,18 @@ function Account({ name, data }: { name: string; data: LiveAccount | null }) {
     </>}
   </Card>;
 }
-function Summary({ data, flatten, hasAdminSession, refreshSummary, health, writesBlocked }: {
+function Summary({ data, flatten, hasAdminSession, refreshSummary, health, writesBlocked, catalog }: {
   health?: PollingHealth; writesBlocked: boolean; data: LiveSummary | null; flatten?: LiveFlattenStatus | null;
   hasAdminSession: boolean; refreshSummary: () => Promise<LiveSummary | null>;
+  catalog: LiveExecDisplayCatalog;
 }) {
   return <Card className="live-summary" size="small" title={<><span>执行汇总</span><PollingStatus health={health} /></>}>
-    <LiveOpeningControl writesBlocked={writesBlocked} data={data} hasAdminSession={hasAdminSession} refreshSummary={refreshSummary} />
+    <LiveOpeningControl writesBlocked={writesBlocked} data={data} hasAdminSession={hasAdminSession} refreshSummary={refreshSummary} catalog={catalog} />
     {!data ? <Empty description="暂无汇总数据" /> : <Space direction="vertical" size="small" style={{ width: "100%", marginTop: 8 }}>
       <Space wrap>
-        <Tag color={data.halted ? "red" : undefined}>{data.halted ? "熔断" : data.halted === false ? "未熔断" : "熔断状态未知"}{data.halt_reason ? `：${data.halt_reason}` : ""}</Tag>
+        <Tag color={data.halted ? "red" : undefined}>{data.halted ? "熔断" : data.halted === false ? "未熔断" : "熔断状态未知"}{data.halt_reason ? `：${resolveAlertReasonLabel(data.halt_reason, catalog)}` : ""}</Tag>
         <Typography.Text type="secondary">数据时间：{date(data.generated_at)}</Typography.Text>
-        <Typography.Text type={data.last_error ? "danger" : "secondary"}>最后一个错误：{data.last_error ?? "无"}</Typography.Text>
+        <Typography.Text type={data.last_error ? "danger" : "secondary"}>最后一个错误：{data.last_error ? resolveAlertReasonLabel(data.last_error, catalog) : "无"}</Typography.Text>
       </Space>
       <Row gutter={[12, 12]}>
         <Col xs={24} xl={12}><Period title="今日" data={data.today} /></Col>
@@ -175,14 +142,15 @@ function Summary({ data, flatten, hasAdminSession, refreshSummary, health, write
   </Card>;
 }
 
-function OpeningSkipCard({ data }: { data: LiveSummary | null }) {
+function OpeningSkipCard({ data, catalog }: { data: LiveSummary | null; catalog: LiveExecDisplayCatalog }) {
+  const items = resolveOpeningSkipItems(data?.opening_skip_counts, catalog);
   return <Card size="small" title="累计放弃开仓原因" style={{ width: "100%" }}>
     <Typography.Paragraph type="secondary" style={{ marginBottom: 10 }}>
       累计放弃机会数（含影子模式），跨日和重启保留；各原因自对应功能启用后开始计数，按机会去重，不回填升级前历史。多条件失败只计首先判定的原因。
     </Typography.Paragraph>
     {!data ? <Empty description="暂无放弃原因统计" /> : <Descriptions size="small" column={{ xs: 1, md: 2, xl: 3 }}>
-      {openingSkipReasons.map(({ key, label, explanation }) => <Descriptions.Item key={key} label={label}>
-        <span>{number(data.opening_skip_counts?.[key], 0)}</span><br />
+      {items.map(({ key, label, explanation, count }) => <Descriptions.Item key={key} label={label}>
+        <span>{number(count, 0)}</span><br />
         <Typography.Text type="secondary">{explanation}</Typography.Text>
       </Descriptions.Item>)}
     </Descriptions>}
@@ -221,90 +189,114 @@ function TradeDetailPanel({ row }: { row: LiveTrade }) {
   </div>;
 }
 
-const compactTradeColumns: ColumnsType<LiveTrade> = [
-  {
-    title: "币种 / 交易对", key: "symbol", width: "14%",
-    render: (_, row) => (
-      <div className="live-cell-stack">
-        <Space size={4} wrap>
-          <Typography.Text strong>{row.symbol ?? "—"}</Typography.Text>
-          {row.origin === "manual" && <Tag color="purple">手动</Tag>}
-          {isUnfilledCancel(row) && <Tag color="default">零成交</Tag>}
-        </Space>
-        <span className="live-cell-sub">{row.pair ?? "—"}</span>
-      </div>
-    ),
-  },
-  {
-    title: "时间 / 持有时长", key: "time", width: "16%",
-    render: (_, row) => (
-      <div className="live-cell-stack" title={`${date(row.opened_at)} → ${date(row.closed_at)}`}>
-        <span>{shortDate(row.opened_at)}</span>
-        <span className="live-cell-sub">平 {shortDate(row.closed_at)} · {duration(row.held_seconds)}</span>
-      </div>
-    ),
-  },
-  {
-    title: "两腿均价（开 → 平）", key: "legs", width: "29%",
-    render: (_, row) => row.legs?.map((leg, index) => (
-      <div key={index} className="live-leg-line">
-        {leg.exchange ?? "—"} · {side(leg.side)} · {price(leg.qty)}：{price(leg.entry_vwap)} → {price(leg.exit_vwap)}
-      </div>
-    )) ?? "—",
-  },
-  {
-    title: "价差 / 超额 (bp)", key: "spread", width: "13%",
-    render: (_, row) => (
-      <div className="live-cell-stack">
-        <span>开 {number(row.entry_spread_bps)}</span>
-        <span className="live-cell-sub">超 {number(row.excess_bps)} · 基 {number(row.baseline_bps)}</span>
-      </div>
-    ),
-  },
-  {
-    title: "净利润", key: "net", width: "15%",
-    render: (_, row) => (
-      <div className="live-cell-stack">
-        <Profit usd={row.net_usd} bps={row.net_bps} />
-        <span className="live-cell-sub">费 {number(row.fees_usd)} · 资 {number(row.funding_usd)}</span>
-      </div>
-    ),
-  },
-  {
-    title: "平仓原因", key: "reason", width: "13%",
-    render: (_, row) => (
-      <div className="live-cell-stack">
-        <span>{tradeReasonLabel(row)}</span>
-        {row.one_leg_incident === true && <Tag color="red" style={{ width: "fit-content" }}>单腿</Tag>}
-      </div>
-    ),
-  },
-];
+function buildCompactTradeColumns(catalog: LiveExecDisplayCatalog): ColumnsType<LiveTrade> {
+  return [
+    {
+      title: "币种 / 交易对", key: "symbol", width: "14%",
+      render: (_, row) => (
+        <div className="live-cell-stack">
+          <Space size={4} wrap>
+            <Typography.Text strong>{row.symbol ?? "—"}</Typography.Text>
+            {row.origin === "manual" && <Tag color="purple">手动</Tag>}
+            {isUnfilledCancelTrade(row, catalog) && <Tag color="default">零成交</Tag>}
+          </Space>
+          <span className="live-cell-sub">{formatPairLabel(row.pair, catalog)}</span>
+        </div>
+      ),
+    },
+    {
+      title: "时间 / 持有时长", key: "time", width: "16%",
+      render: (_, row) => (
+        <div className="live-cell-stack" title={`${date(row.opened_at)} → ${date(row.closed_at)}`}>
+          <span>{shortDate(row.opened_at)}</span>
+          <span className="live-cell-sub">平 {shortDate(row.closed_at)} · {duration(row.held_seconds)}</span>
+        </div>
+      ),
+    },
+    {
+      title: "两腿均价（开 → 平）", key: "legs", width: "29%",
+      render: (_, row) => row.legs?.map((leg, index) => (
+        <div key={index} className="live-leg-line">
+          {resolveExchangeLabel(leg.exchange, catalog)} · {side(leg.side)} · {price(leg.qty)}：{price(leg.entry_vwap)} → {price(leg.exit_vwap)}
+        </div>
+      )) ?? "—",
+    },
+    {
+      title: "价差 / 超额 (bp)", key: "spread", width: "13%",
+      render: (_, row) => (
+        <div className="live-cell-stack">
+          <span>开 {number(row.entry_spread_bps)}</span>
+          <span className="live-cell-sub">超 {number(row.excess_bps)} · 基 {number(row.baseline_bps)}</span>
+        </div>
+      ),
+    },
+    {
+      title: "净利润", key: "net", width: "15%",
+      render: (_, row) => (
+        <div className="live-cell-stack">
+          <Profit usd={row.net_usd} bps={row.net_bps} />
+          <span className="live-cell-sub">费 {number(row.fees_usd)} · 资 {number(row.funding_usd)}</span>
+        </div>
+      ),
+    },
+    {
+      title: "平仓原因", key: "reason", width: "13%",
+      render: (_, row) => {
+        const label = resolveTradeReasonLabel(row, catalog);
+        const toneColor = liveExecToneTagColor(resolveTradeReasonTone(row, catalog));
+        return (
+          <div className="live-cell-stack">
+            {label === "—" ? "—" : <Tag color={toneColor} style={{ width: "fit-content" }}>{label}</Tag>}
+            {row.one_leg_incident === true && <Tag color="red" style={{ width: "fit-content" }}>单腿</Tag>}
+          </div>
+        );
+      },
+    },
+  ];
+}
 
-const wideTradeColumns: ColumnsType<LiveTrade> = [
-  { width: 130, title: "币种 / 交易对", key: "symbol", render: (_, row) => <><div>{row.symbol ?? "—"}</div><small>{row.pair ?? "—"}</small></> },
-  { width: 165, title: "开仓 / 平仓时间", key: "time", render: (_, row) => <><div>{date(row.opened_at)}</div><div>{date(row.closed_at)}</div></> },
-  { width: 110, title: "持有时长", dataIndex: "held_seconds", render: duration },
-  { width: 320, title: "两腿均价（开 → 平）", key: "legs", render: (_, row) => row.legs?.map((leg, index) => <div key={index}>{leg.exchange ?? "—"} · {side(leg.side)} · {price(leg.qty)}：{price(leg.entry_vwap)} → {price(leg.exit_vwap)}</div>) ?? "—" },
-  { width: 100, title: "开仓价差（bp）", dataIndex: "entry_spread_bps", render: (v: number | null) => number(v) },
-  { width: 100, title: "开仓基准（bp）", dataIndex: "baseline_bps", render: (v: number | null | undefined) => number(v) },
-  { width: 110, title: "开仓超额价差（bp）", dataIndex: "excess_bps", render: (v: number | null | undefined) => number(v) },
-  { width: 120, title: "预估两小时资金费成本（bp）", dataIndex: "funding_cost_bps", render: (v: number | null | undefined) => number(v) },
-  { width: 110, title: "开仓盘口时间差（毫秒）", dataIndex: "open_book_skew_ms", render: (v: number | null | undefined) => number(v, 0) },
-  { width: 110, title: "平仓盘口时间差（毫秒）", dataIndex: "close_book_skew_ms", render: (v: number | null | undefined) => number(v, 0) },
-  { width: 95, title: "手续费（USD）", dataIndex: "fees_usd", render: (v: number | null) => number(v) },
-  { width: 95, title: "资金费（USD）", dataIndex: "funding_usd", render: (v: number | null) => number(v) },
-  { width: 145, title: "净利润", key: "net", render: (_, row) => <Profit usd={row.net_usd} bps={row.net_bps} /> },
-  { width: 105, title: "平仓原因", dataIndex: "exit_reason", render: (_: string | null, row) => tradeReasonLabel(row) },
-  { width: 105, title: "模拟净收益（bp）", key: "sim", render: (_, row) => number(row.sim?.net_bps) },
-  { width: 90, title: "滑点（bp）", dataIndex: "slippage_bps", render: (v: number | null) => number(v) },
-  { width: 130, title: "两腿发送 / 成交时间差（毫秒）", key: "gap", render: (_, row) => `${number(row.leg_send_gap_ms, 0)} / ${number(row.leg_fill_gap_ms, 0)}` },
-  { width: 85, title: "单腿事件", dataIndex: "one_leg_incident", render: (value: boolean | null) => value == null ? "—" : <Tag color={value ? "red" : undefined}>{value ? "有" : "无"}</Tag> },
-];
+function buildWideTradeColumns(catalog: LiveExecDisplayCatalog): ColumnsType<LiveTrade> {
+  return [
+    { width: 130, title: "币种 / 交易对", key: "symbol", render: (_, row) => <><div>{row.symbol ?? "—"}</div><small>{formatPairLabel(row.pair, catalog)}</small></> },
+    { width: 165, title: "开仓 / 平仓时间", key: "time", render: (_, row) => <><div>{date(row.opened_at)}</div><div>{date(row.closed_at)}</div></> },
+    { width: 110, title: "持有时长", dataIndex: "held_seconds", render: duration },
+    { width: 320, title: "两腿均价（开 → 平）", key: "legs", render: (_, row) => row.legs?.map((leg, index) => <div key={index}>{resolveExchangeLabel(leg.exchange, catalog)} · {side(leg.side)} · {price(leg.qty)}：{price(leg.entry_vwap)} → {price(leg.exit_vwap)}</div>) ?? "—" },
+    { width: 100, title: "开仓价差（bp）", dataIndex: "entry_spread_bps", render: (v: number | null) => number(v) },
+    { width: 100, title: "开仓基准（bp）", dataIndex: "baseline_bps", render: (v: number | null | undefined) => number(v) },
+    { width: 110, title: "开仓超额价差（bp）", dataIndex: "excess_bps", render: (v: number | null | undefined) => number(v) },
+    { width: 120, title: "预估两小时资金费成本（bp）", dataIndex: "funding_cost_bps", render: (v: number | null | undefined) => number(v) },
+    { width: 110, title: "开仓盘口时间差（毫秒）", dataIndex: "open_book_skew_ms", render: (v: number | null | undefined) => number(v, 0) },
+    { width: 110, title: "平仓盘口时间差（毫秒）", dataIndex: "close_book_skew_ms", render: (v: number | null | undefined) => number(v, 0) },
+    { width: 95, title: "手续费（USD）", dataIndex: "fees_usd", render: (v: number | null) => number(v) },
+    { width: 95, title: "资金费（USD）", dataIndex: "funding_usd", render: (v: number | null) => number(v) },
+    { width: 145, title: "净利润", key: "net", render: (_, row) => <Profit usd={row.net_usd} bps={row.net_bps} /> },
+    {
+      width: 105, title: "平仓原因", dataIndex: "exit_reason", render: (_: string | null, row) => {
+        const label = resolveTradeReasonLabel(row, catalog);
+        return label === "—" ? "—" : <Tag color={liveExecToneTagColor(resolveTradeReasonTone(row, catalog))}>{label}</Tag>;
+      },
+    },
+    { width: 105, title: "模拟净收益（bp）", key: "sim", render: (_, row) => number(row.sim?.net_bps) },
+    { width: 90, title: "滑点（bp）", dataIndex: "slippage_bps", render: (v: number | null) => number(v) },
+    { width: 130, title: "两腿发送 / 成交时间差（毫秒）", key: "gap", render: (_, row) => `${number(row.leg_send_gap_ms, 0)} / ${number(row.leg_fill_gap_ms, 0)}` },
+    { width: 85, title: "单腿事件", dataIndex: "one_leg_incident", render: (value: boolean | null) => value == null ? "—" : <Tag color={value ? "red" : undefined}>{value ? "有" : "无"}</Tag> },
+  ];
+}
 
-function GroupTable({ title, rows, exitReason = false }: { title: string; rows: LiveGroup[] | null | undefined; exitReason?: boolean }) {
+function GroupTable({ title, rows, exitReason = false, pair = false, catalog }: {
+  title: string; rows: LiveGroup[] | null | undefined; exitReason?: boolean; pair?: boolean; catalog?: LiveExecDisplayCatalog;
+}) {
   const columns: ColumnsType<LiveGroup> = [
-    { title: "分组", dataIndex: "key", width: "28%", render: (key: string | null) => key ? exitReason ? reasons[key] ?? "未知原因" : key : "—" },
+    {
+      title: "分组", dataIndex: "key", width: "28%",
+      render: (key: string | null) => {
+        if (!key) return "—";
+        if (exitReason) {
+          return <Tag color={liveExecToneTagColor(resolveExitReasonTone(key, catalog))}>{resolveExitReasonLabel(key, catalog)}</Tag>;
+        }
+        return pair ? formatPairLabel(key, catalog) : key;
+      },
+    },
     { title: "笔数", dataIndex: "n", width: "14%", render: (v: number | null) => number(v, 0) },
     { title: "净利润（USD）", dataIndex: "net_usd", width: "20%", render: (v: number | null) => number(v) },
     { title: "平均净收益（bp）", dataIndex: "mean_bps", width: "22%", render: (v: number | null) => number(v) },
@@ -317,6 +309,7 @@ function GroupTable({ title, rows, exitReason = false }: { title: string; rows: 
 export function LiveExecPage() {
   const { summary, positions, trades, stats, coreError, partialErrors, health, writesBlocked, loadingMore, canLoadMore, loadMore, refreshSummary, refreshPositions } = useLiveExec();
   const management = useLiveExecAdmin();
+  const displayCatalog = useLiveExecDisplayCatalog();
   const allWritesBlocked = writesBlocked || management.writesBlocked;
   // 操控台开/平仓严格绑定 6 项 5 秒实时安全源，避免被 30 秒慢历史/审计表（trades/stats/universe/mappings/audit）周期尾巴误锁
   const deskWritesBlocked = health.summary.unsafe
@@ -368,11 +361,11 @@ export function LiveExecPage() {
     const filled: LiveTrade[] = [];
     const unfilled: LiveTrade[] = [];
     for (const row of trades) {
-      if (isUnfilledCancel(row)) unfilled.push(row);
+      if (isUnfilledCancelTrade(row, displayCatalog)) unfilled.push(row);
       else filled.push(row);
     }
     return { filledTrades: filled, unfilledTrades: unfilled };
-  }, [trades]);
+  }, [trades, displayCatalog]);
 
   const visibleTrades = tradeFilter === "filled" ? filledTrades : tradeFilter === "unfilled" ? unfilledTrades : trades;
 
@@ -502,7 +495,7 @@ export function LiveExecPage() {
             <Typography.Text strong>{value ?? "—"}</Typography.Text>
             {row.origin === "manual" && <Tag color="purple">手动</Tag>}
           </Space>
-          {row.status ? <Tag color={row.status === "one_leg" ? "red" : "blue"} style={{ width: "fit-content" }}>{states[row.status] ?? "未知状态"}</Tag> : "—"}
+          {row.status ? <Tag color={row.status === "one_leg" ? "red" : "blue"} style={{ width: "fit-content" }}>{resolvePositionStatusLabel(row.status, displayCatalog)}</Tag> : "—"}
         </div>
       ),
     },
@@ -510,7 +503,7 @@ export function LiveExecPage() {
       title: "两腿（所 / 通道 / 向 / 量 / 开仓 → 标记）", key: "legs", width: "33%",
       render: (_, row) => row.legs?.map((leg, index) => (
         <div key={index} className="live-leg-line">
-          {leg.exchange ?? "—"} ({leg.route ?? "—"}) · {side(leg.side)} · {price(leg.qty)} @ {price(leg.entry_price)} → {price(leg.mark_price)}
+          {resolveExchangeLabel(leg.exchange, displayCatalog)} ({leg.route ?? "—"}) · {side(leg.side)} · {price(leg.qty)} @ {price(leg.entry_price)} → {price(leg.mark_price)}
         </div>
       )) ?? "—",
     },
@@ -552,7 +545,7 @@ export function LiveExecPage() {
         </Space>
       ),
     },
-    { width: 380, title: "两腿（交易所 / 通道 / 方向 / 数量 / 开仓价 / 标记价）", key: "legs", render: (_, row) => row.legs?.map((leg, index) => <div key={index}>{leg.exchange ?? "—"} / {leg.route ?? "—"} / {side(leg.side)} / {price(leg.qty)} / {price(leg.entry_price)} / {price(leg.mark_price)}</div>) ?? "—" },
+    { width: 380, title: "两腿（交易所 / 通道 / 方向 / 数量 / 开仓价 / 标记价）", key: "legs", render: (_, row) => row.legs?.map((leg, index) => <div key={index}>{resolveExchangeLabel(leg.exchange, displayCatalog)} / {leg.route ?? "—"} / {side(leg.side)} / {price(leg.qty)} / {price(leg.entry_price)} / {price(leg.mark_price)}</div>) ?? "—" },
     { width: 120, title: "开仓 / 当前价差（bp）", key: "spread", render: (_, row) => `${number(row.entry_spread_bps)} / ${number(row.current_spread_bps)}` },
     { width: 100, title: "开仓基准（bp）", dataIndex: "baseline_bps", render: (v: number | null | undefined) => number(v) },
     { width: 110, title: "开仓超额价差（bp）", dataIndex: "excess_bps", render: (v: number | null | undefined) => number(v) },
@@ -564,14 +557,16 @@ export function LiveExecPage() {
     { width: 150, title: "距资金费结算", key: "funding", render: (_, row) => countdown(row.next_funding_at, now) },
     { width: 100, title: "距止损（bp）", dataIndex: "stop_distance_bps", render: (v: number | null) => number(v) },
     { width: 150, title: "距最长持仓到期", key: "expiry", render: (_, row) => countdown(row.max_hold_at, now) },
-    { width: 96, title: "状态", dataIndex: "status", render: (value: LivePosition["status"]) => value ? <Tag color={value === "one_leg" ? "red" : "blue"}>{states[value] ?? "未知状态"}</Tag> : "—" },
+    { width: 96, title: "状态", dataIndex: "status", render: (value: LivePosition["status"]) => value ? <Tag color={value === "one_leg" ? "red" : "blue"}>{resolvePositionStatusLabel(value, displayCatalog)}</Tag> : "—" },
     { title: "操作", key: "actions", width: 136, fixed: "right", render: (_, row) => renderPositionActions(row) },
   ];
+  const compactTradeColumns = useMemo(() => buildCompactTradeColumns(displayCatalog), [displayCatalog]);
+  const wideTradeColumns = useMemo(() => buildWideTradeColumns(displayCatalog), [displayCatalog]);
 
   const noticeElement = coreError
-    ? <Alert type="warning" showIcon message={`实盘服务未连接（${failureLabel(coreError)}）`} />
+    ? <Alert type="warning" showIcon message={`实盘服务未连接（${resolveFailureLabel(coreError, displayCatalog)}）`} />
     : partialErrors.length > 0
-      ? <Alert type="warning" showIcon message={`部分历史数据刷新异常（${partialErrors.map(item => `${partialResourceLabels[item.key]}：${failureLabel(item.error)}`).join("；")}），核心实盘监控正常`} />
+      ? <Alert type="warning" showIcon message={`部分历史数据刷新异常（${partialErrors.map(item => `${partialResourceLabels[item.key]}：${resolveFailureLabel(item.error, displayCatalog)}`).join("；")}），核心实盘监控正常`} />
       : null;
 
   const vs = stats?.vs_sim;
@@ -600,6 +595,7 @@ export function LiveExecPage() {
       onRequestClose={handleRequestClose}
       onRequestManualOpen={() => { setDeskFeedback(null); setManualOpenVisible(true); }}
       onManualRefresh={handleManualRefresh}
+      catalog={displayCatalog}
     />
     <LiveManualOpenDrawer
       open={manualOpenVisible}
@@ -620,7 +616,7 @@ export function LiveExecPage() {
       onConflictRefresh={handleManualRefresh}
     />
     <Summary health={health.summary} writesBlocked={allWritesBlocked} data={summary} flatten={management.data["external-positions"]?.flatten_status}
-      hasAdminSession={management.hasAdminSession} refreshSummary={refreshSummary} />
+      hasAdminSession={management.hasAdminSession} refreshSummary={refreshSummary} catalog={displayCatalog} />
 
     <div className="live-tabs-bar" role="tablist" aria-label="实盘分区导航">
       <div className="live-tabs-list">
@@ -737,8 +733,8 @@ export function LiveExecPage() {
           <Col xs={24} xl={10}><Typography.Text>净收益（bp） / 笔数</Typography.Text><ProfitHistogram bins={stats?.histogram} /></Col>
           <Col xs={24} xl={14}><Row gutter={[12, 12]}>
             <Col xs={24} lg={12}><GroupTable title="按币种" rows={stats?.by_symbol} /></Col>
-            <Col xs={24} lg={12}><GroupTable title="按交易对" rows={stats?.by_pair} /></Col>
-            <Col xs={24} lg={12}><GroupTable title="按平仓原因" rows={stats?.by_exit_reason} exitReason /></Col>
+            <Col xs={24} lg={12}><GroupTable title="按交易对" rows={stats?.by_pair} pair catalog={displayCatalog} /></Col>
+            <Col xs={24} lg={12}><GroupTable title="按平仓原因" rows={stats?.by_exit_reason} exitReason catalog={displayCatalog} /></Col>
             <Col xs={24} lg={12}><GroupTable title="按开仓价差" rows={stats?.by_spread_tier} /></Col>
           </Row></Col>
         </Row>
@@ -751,7 +747,7 @@ export function LiveExecPage() {
         <Descriptions.Item label="两腿成交间隔第 90 百分位">{number(vs.leg_fill_gap_ms_p90, 0)} 毫秒</Descriptions.Item>
         <Descriptions.Item label="单腿事件率">{percentage(vs.one_leg_rate)}</Descriptions.Item>
       </Descriptions>}</Card>
-      <OpeningSkipCard data={summary} />
+      <OpeningSkipCard data={summary} catalog={displayCatalog} />
     </div>
 
     {/* Tab 3: 风控与外仓 */}

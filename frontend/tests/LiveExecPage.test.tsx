@@ -1,7 +1,15 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { createChart, HistogramSeries } from "lightweight-charts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AUTH_REQUIRED_EVENT } from "../src/api/auth";
 import { LiveExecPage } from "../src/pages/LiveExecPage";
+import {
+  isUnfilledCancelTrade,
+  mergeDisplayCatalog,
+  resetLiveExecDisplayCatalogCacheForTest,
+  resolveAlertReasonLabel,
+  resolveExitReasonLabel,
+} from "../src/pages/liveExec/liveExecDisplay";
 import { chartMocks } from "../src/components/pairChartV2/chartTestUtils";
 import { liveFixtures, trade } from "./liveExecFixtures";
 
@@ -21,7 +29,7 @@ const metricTitles = ["开仓基准（bp）", "开仓超额价差（bp）", "预
   "开仓盘口时间差（毫秒）", "平仓盘口时间差（毫秒）"];
 const snapshotFields = ["baseline_bps", "excess_bps", "funding_cost_bps", "open_book_skew_ms", "close_book_skew_ms"];
 const pairCountLabels = ["基准预热完成数", "结构性拉黑数", "冷却数"];
-const skipLabels = ["盘口不同步", "盘口陈旧", "资金费率检查未通过", "基准不平坦", "非单一交易所异常", "交易所数量不足"];
+const skipLabels = ["盘口不同步", "盘口陈旧", "资金费率未通过", "基准不平坦", "非单一所异常", "交易所不足"];
 
 function descriptionValue(label: string): string | null | undefined {
   return screen.getByText(label).closest(".ant-descriptions-item")?.querySelector(".ant-descriptions-item-content")?.firstChild?.textContent;
@@ -42,6 +50,7 @@ function metricValues(section: string, rowKey: string) {
 }
 
 beforeEach(() => {
+  resetLiveExecDisplayCatalogCacheForTest();
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-11-11T08:00:00Z"));
   visibility("visible");
@@ -59,7 +68,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); visibility("visible"); });
+afterEach(() => { cleanup(); resetLiveExecDisplayCatalogCacheForTest(); vi.useRealTimers(); vi.unstubAllGlobals(); visibility("visible"); });
 
 describe("实盘契约页面", () => {
   it("renders opening snapshots separately from actual PnL and order timing", async () => {
@@ -81,12 +90,12 @@ describe("实盘契约页面", () => {
       expect(descriptionValue(label)).toBe(String([2, 1, 3, 4, 5, 6][index]));
     });
     for (const explanation of [
-      "两腿盘口时间差超过开仓允许范围。",
-      "盘口时间信息缺失、无效或已过期。",
-      "资金费率数据无效，或归一化后的费率、费率差超限。",
-      "历史基准偏移或波动过大，未通过平坦性检查。",
-      "价格偏离未能归因于单一交易所，未通过异常模式检查。",
-      "有效且及时的参考交易所不足，无法判断单所异常。",
+      "两腿盘口的采样时间相差过大",
+      "最新盘口已超过有效时间",
+      "两腿资金费差或费率未通过开仓条件",
+      "历史基准偏移或波动过大",
+      "未发现仅一家交易所的价格偏离",
+      "可用于比价的有效参考交易所数量不足",
     ]) expect(screen.getByText(explanation)).toBeTruthy();
     expect(screen.getByText(/三项可能重叠，不表示可立即开仓/)).toBeTruthy();
     expect(screen.getByText(/累计放弃机会数（含影子模式），跨日和重启保留/)).toBeTruthy();
@@ -105,7 +114,7 @@ describe("实盘契约页面", () => {
     expect(screen.getByTestId("live-program-risk").textContent).toContain("50.00 USD");
     expect(screen.getByTestId("live-account-crossex").textContent).not.toContain("/ 50.00 USD");
     expect(descriptionValue("当前配置版本")).toBe("8");
-    ["定量不足", "缺少有效 OI", "映射价格比不符", "成交额不足", "成交额未知", "类别未确认"].forEach((label, i) => {
+    ["定量不足", "缺少有效OI", "映射价格比不符", "成交额不足", "成交额未知", "类别未确认"].forEach((label, i) => {
       expect(descriptionValue(label)).toBe(String(i + 1));
     });
   });
@@ -185,7 +194,8 @@ describe("实盘契约页面", () => {
 
   it("polls at 5/30 seconds, pauses when hidden and cleans up on unmount", async () => {
     const { unmount } = render(<LiveExecPage />); await flush();
-    expect(requests).toHaveLength(12);
+    expect(requests).toHaveLength(13);
+    expect(count("display-catalog")).toBe(1);
     expect(count("sessions")).toBe(1);
     expect(count("remote-positions")).toBe(1);
     expect(count("external-liabilities")).toBe(1);
@@ -193,14 +203,16 @@ describe("实盘契约页面", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect([count("summary"), count("positions"), count("trades"), count("stats")]).toEqual([2, 2, 1, 1]);
     expect(adminCounts()).toEqual([1, 1, 1, 1, 2]);
-    expect(requests).toHaveLength(18);
+    expect(requests).toHaveLength(19);
+    expect(count("display-catalog")).toBe(1);
     expect(count("sessions")).toBe(2);
     expect(count("remote-positions")).toBe(2);
     expect(count("external-liabilities")).toBe(2);
     await act(async () => { await vi.advanceTimersByTimeAsync(25000); });
     expect([count("summary"), count("positions"), count("trades"), count("stats")]).toEqual([7, 7, 2, 2]);
     expect(adminCounts()).toEqual([2, 2, 2, 2, 7]);
-    expect(requests).toHaveLength(54);
+    expect(requests).toHaveLength(55);
+    expect(count("display-catalog")).toBe(1);
     expect(count("sessions")).toBe(7);
     expect(count("remote-positions")).toBe(7);
     expect(count("external-liabilities")).toBe(7);
@@ -216,10 +228,11 @@ describe("实盘契约页面", () => {
     expect(requests).toHaveLength(endCount);
   });
 
-  it("does not fetch on a hidden initial mount", async () => {
+  it("does not fetch on a hidden initial mount and loads catalog on first visibility", async () => {
     visibility("hidden"); render(<LiveExecPage />); await flush();
     expect(requests).toHaveLength(0);
-    visibility("visible"); await flush(); expect(requests).toHaveLength(12);
+    visibility("visible"); await flush(); expect(requests).toHaveLength(13);
+    expect(count("display-catalog")).toBe(1);
     expect(adminCounts()).toEqual([1, 1, 1, 1, 1]);
   });
 
@@ -365,7 +378,7 @@ describe("实盘契约页面", () => {
     expect(within(tradesCard).queryByText("PREDICTUSDT")).toBeNull();
     fireEvent.click(within(tradesCard).getByText("未成交撤单 (1)"));
     expect(within(tradesCard).getByText("PREDICTUSDT")).toBeTruthy();
-    expect(within(tradesCard).getByText("盘口逆转撤单")).toBeTruthy();
+    expect(within(tradesCard).getByText("盘口不利撤单")).toBeTruthy();
     fireEvent.click(within(tradesCard).getByText("已成交 (1)"));
 
     // 3. 点击行首展开按钮显示完整开仓快照明细
@@ -379,5 +392,172 @@ describe("实盘契约页面", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
     expect(screen.queryByText(/实盘服务未连接/)).toBeNull();
     expect(screen.getByText(/部分历史数据刷新异常（已平仓记录：上游响应异常 503）/)).toBeTruthy();
+  });
+
+  it("applies server-driven display catalog labels, exchanges, tones and revalidates with ETag/session reset", async () => {
+    const serverCatalog = {
+      schema_version: 1,
+      catalog_version: "wave7demo001",
+      exit_reasons: {
+        wave7_exit: { label: "波次7止盈", tone: "positive" },
+        malformed_string: "应被忽略的旧字符串格式",
+      },
+      cancel_reasons: { wave7_cancel: "波次7哨兵撤单" },
+      alert_reasons: { wave7_alert: "波次7哨兵告警", wave7_pause: "波次7暂停原因" },
+      opening_skips: [{ key: "wave7_skip", label: "波次7新跳过", explanation: "全市场哨兵动态拦截" }],
+      position_statuses: { open: "持仓中" },
+      failure_labels: { timeout: "请求超时" },
+      exchanges: { binance: "Binance", newdex: "NewDEX" },
+    };
+    const seenIfNoneMatch: (string | null)[] = [];
+    let catalogMode: "v1" | "v2-no-etag" = "v1";
+    const original = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.pathname === "/api/live-exec/display-catalog") {
+        const inm = (init?.headers as Record<string, string> | undefined)?.["If-None-Match"] ?? null;
+        seenIfNoneMatch.push(inm);
+        if (catalogMode === "v2-no-etag") {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            json: async () => ({ schema_version: 1, catalog_version: "wave7demo002", alert_reasons: { wave7_alert: "波次7告警V2" } }),
+          };
+        }
+        if (inm === '"wave7demo001"') {
+          return { ok: false, status: 304, headers: { get: () => '"wave7demo001"' }, json: async () => ({}) };
+        }
+        return { ok: true, status: 200, headers: { get: (k: string) => (k.toLowerCase() === "etag" ? '"wave7demo001"' : null) }, json: async () => serverCatalog };
+      }
+      if (url.pathname.endsWith("/summary")) {
+        return {
+          ok: true, status: 200, json: async () => ({
+            available: true,
+            data: {
+              ...liveFixtures.summary,
+              halt_reason: "wave7_alert",
+              opening_paused_reason: "wave7_pause",
+              last_error: "wave7_alert",
+              opening_skip_counts: { ...liveFixtures.summary.opening_skip_counts, wave7_skip: 9 },
+            },
+          }),
+        };
+      }
+      if (url.pathname.endsWith("/trades")) {
+        return {
+          ok: true, status: 200, json: async () => ({
+            available: true,
+            data: [
+              {
+                ...trade("t-w7", "ETHUSDT", "2026-11-11T07:59:00Z"),
+                pair: "newdex|binance",
+                legs: [
+                  { exchange: "newdex", side: "long", entry_vwap: 1, exit_vwap: 1.01, qty: 10 },
+                  { exchange: "binance", side: "short", entry_vwap: 1.02, exit_vwap: 1.01, qty: 10 },
+                ],
+                exit_reason: "wave7_exit",
+              },
+              { ...trade("u-w7", "BTCUSDT", "2026-11-11T07:58:00Z"), filled: false, cancel_reason: "wave7_cancel", net_usd: 0, net_bps: 0 },
+              // 历史缺 filled 字段的零成交撤单（按统一判定逻辑归入未成交撤单）
+              {
+                ...trade("u-legacy", "SOLUSDT", "2026-11-11T07:57:00Z"),
+                filled: undefined,
+                one_leg_incident: false,
+                legs: [{ exchange: "binance", side: "long", entry_vwap: null, exit_vwap: null, qty: 0 }],
+                entry_spread_bps: null,
+                fees_usd: 0,
+                funding_usd: 0,
+                net_usd: 0,
+                net_bps: null,
+                exit_reason: "wave7_cancel",
+                cancel_reason: null,
+              },
+            ],
+          }),
+        };
+      }
+      return original(input);
+    });
+
+    const first = render(<LiveExecPage />); await flush();
+    expect(screen.getByText("熔断：波次7哨兵告警")).toBeTruthy();
+    expect(screen.getByText("开仓限制：波次7暂停原因")).toBeTruthy();
+    expect(screen.getByText("最后一个错误：波次7哨兵告警")).toBeTruthy();
+    const exitTag = screen.getByText("波次7止盈");
+    expect(exitTag.className).toContain("ant-tag-green");
+
+    const tradesCard = screen.getByText("已平仓记录").closest<HTMLElement>(".ant-card")!;
+    expect(within(tradesCard).getByText("NewDEX ⇄ Binance")).toBeTruthy();
+    expect(within(tradesCard).getByText(/NewDEX · 多/)).toBeTruthy();
+    fireEvent.click(within(tradesCard).getByText("未成交撤单 (2)"));
+    expect(within(tradesCard).getByText("BTCUSDT")).toBeTruthy();
+    expect(within(tradesCard).getByText("SOLUSDT")).toBeTruthy();
+    expect(within(tradesCard).getAllByText("波次7哨兵撤单")).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("tab", { name: /收益与统计/ }));
+    expect(screen.getByText("波次7新跳过")).toBeTruthy();
+    expect(screen.getByText("全市场哨兵动态拦截")).toBeTruthy();
+
+    // 重新挂载页面时携带 If-None-Match 并平滑接受 304 复用已加载字典
+    first.unmount();
+    const second = render(<LiveExecPage />); await flush();
+    expect(seenIfNoneMatch).toEqual([null, '"wave7demo001"']);
+    expect(screen.getByText("熔断：波次7哨兵告警")).toBeTruthy();
+
+    // 收到无 ETag 的有效 200 时原子清除旧 ETag；随后再挂载不携带过期 If-None-Match
+    second.unmount();
+    catalogMode = "v2-no-etag";
+    const third = render(<LiveExecPage />); await flush();
+    expect(screen.getByText("熔断：波次7告警V2")).toBeTruthy();
+    third.unmount();
+    const fourth = render(<LiveExecPage />); await flush();
+    expect(seenIfNoneMatch).toEqual([null, '"wave7demo001"', '"wave7demo001"', null]);
+
+    // 会话失效事件必须清空缓存并回退默认字典（不跨会话泄漏）
+    act(() => { window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT)); });
+    expect(screen.getByText("熔断：wave7_alert")).toBeTruthy();
+    fourth.unmount();
+  });
+
+  it("enforces schema_version, prototype safety and unified legacy unfilled classification", () => {
+    expect(mergeDisplayCatalog({ schema_version: 2, alert_reasons: { a: "新版本" } })).toBeNull();
+    expect(mergeDisplayCatalog({ schema_version: "1", alert_reasons: { a: "错误类型" } })).toBeNull();
+    expect(mergeDisplayCatalog({ schema_version: 1, exit_reasons: {} })).toBeNull();
+    expect(mergeDisplayCatalog({ schema_version: 1, exit_reasons: { bad: "非对象" } })).toBeNull();
+
+    const merged = mergeDisplayCatalog({
+      schema_version: 1,
+      exit_reasons: {
+        valid_exit: { label: "新平仓", tone: "warning" },
+        bad_string_exit: "非对象应跳过",
+      },
+      alert_reasons: { custom_alert: "自定义告警" },
+    });
+    expect(merged).not.toBeNull();
+    expect(resolveExitReasonLabel("valid_exit", merged!)).toBe("新平仓");
+    expect(resolveExitReasonLabel("bad_string_exit", merged!)).toBe("未知原因");
+    // 原型属性绝不可被误当成字典条目
+    expect(resolveExitReasonLabel("toString", merged!)).toBe("未知原因");
+    expect(resolveExitReasonLabel("constructor", merged!)).toBe("未知原因");
+    expect(resolveAlertReasonLabel("toString", merged!)).toBe("toString");
+    expect(resolveAlertReasonLabel("__proto__", merged!)).toBe("__proto__");
+
+    // 缺 filled 时：manual_close 作为 exit_reason 属于已平仓，作为 cancel_reason 属于未成交撤单
+    const baseZero = {
+      filled: undefined,
+      one_leg_incident: false,
+      legs: [{ exchange: "binance", side: "long" as const, entry_vwap: null, exit_vwap: null, qty: 0 }],
+      entry_spread_bps: null,
+      fees_usd: 0,
+      funding_usd: 0,
+      net_usd: 0,
+      net_bps: null,
+      cancel_reason: null,
+      exit_reason: null,
+    };
+    expect(isUnfilledCancelTrade({ ...baseZero, cancel_reason: "manual_close" }, merged!)).toBe(true);
+    expect(isUnfilledCancelTrade({ ...baseZero, exit_reason: "manual_close" }, merged!)).toBe(false);
+    expect(isUnfilledCancelTrade({ ...baseZero, legs: [], net_usd: null, fees_usd: null }, merged!)).toBe(false);
   });
 });

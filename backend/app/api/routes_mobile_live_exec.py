@@ -11,6 +11,7 @@ from app.api import routes_live_exec
 from app.api.mobile_query_utils import MobileQueryLimits, redact_upstream
 from app.core.security import require_session
 from app.exchanges.base import utc_now
+from app.services.live_exec_display import build_display_catalog_response
 
 router = APIRouter(prefix="/live-exec", dependencies=[Depends(require_session)])
 logger = logging.getLogger(__name__)
@@ -83,6 +84,12 @@ def _redact_summary(summary: dict) -> dict:
                 accounts[name] = {**account, "error": _redact_error_value(account["error"])}
         data["accounts"] = accounts
     return data
+
+
+@router.get("/display-catalog", response_model=None)
+async def get_display_catalog(request: Request) -> Response:
+    routes_live_exec.validate_query(request, set())
+    return build_display_catalog_response(request)
 
 
 @router.get("/overview", response_model=None)

@@ -12,7 +12,8 @@ export interface LiveAccount {
 }
 export type LiveOpeningSkipReason = "book_skew" | "book_stale" | "funding_diff" | "baseline_not_flat"
   | "not_single_venue_outlier" | "too_few_venues" | "size_too_small" | "oi_missing"
-  | "mapping_ratio_mismatch" | "volume_too_low" | "volume_unknown" | "category_unconfirmed";
+  | "mapping_ratio_mismatch" | "identity_price_mismatch" | "volume_too_low" | "volume_unknown"
+  | "category_unconfirmed" | "tick_too_coarse" | "exchange_open_excluded";
 export interface LiveSummary {
   generated_at: Text; mode: "shadow" | "live" | null; halted: boolean | null; halt_reason: Text;
   stop_file: boolean | null; opening_paused?: boolean | null; opening_paused_reason: Text;
@@ -26,7 +27,7 @@ export interface LiveSummary {
   fees: { crossex_taker: Num; bitget_taker: Num } | null; last_error: Text;
   stop_locks?: Record<string, string[]> | null;
   baseline_ready_pairs?: Num; structural_spread_pairs?: Num; cooldown_pairs?: Num;
-  opening_skip_counts?: Partial<Record<LiveOpeningSkipReason, Num>> | null;
+  opening_skip_counts?: Record<string, Num> | null;
   config_version?: Num;
   equity_baseline_revision?: Num;
   liabilities?: { exchange_type: string; coin: string; liability: string | number; route?: string; source_field?: string }[] | null;
@@ -56,7 +57,7 @@ export interface LiveTrade extends LiveOpeningSnapshot {
   origin?: "auto" | "manual" | null;
   exit_profile?: Text;
   legs: (Leg & { entry_vwap: Num; exit_vwap: Num })[] | null;
-  entry_spread_bps: Num; fees_usd: Num; funding_usd: Num; net_usd: Num; net_bps: Num; exit_reason: Text;
+  entry_spread_bps: Num; gross_usd?: Num; fees_usd: Num; funding_usd: Num; net_usd: Num; net_bps: Num; exit_reason: Text;
   sim: { net_bps: Num; gross_bps: Num } | null; slippage_bps: Num;
   leg_send_gap_ms: Num; leg_fill_gap_ms: Num; one_leg_incident: boolean | null;
   filled?: boolean | null;

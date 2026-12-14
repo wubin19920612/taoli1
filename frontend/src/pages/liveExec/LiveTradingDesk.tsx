@@ -1,6 +1,12 @@
 import { Alert, Tooltip } from "antd";
 import type { LivePosition, LiveSummary } from "../../api/liveExec";
 import type { ExternalPositionRow } from "./LiveExternalPositions";
+import {
+  resolveAlertReasonLabel,
+  resolveExchangeLabel,
+  resolvePositionStatusLabel,
+  type LiveExecDisplayCatalog,
+} from "./liveExecDisplay";
 
 function fmtUsd(value: number | null | undefined, digits = 2): string {
   if (value == null || !Number.isFinite(value)) return "—";
@@ -19,17 +25,19 @@ function fmtQty(value: number | string | null | undefined): string {
   return num.toLocaleString("en-US", { maximumFractionDigits: 6 });
 }
 
-function statusBadge(status: LivePosition["status"]): { char: string; cls: string; tip: string } {
-  if (status === "one_leg") return { char: "单", cls: "desk-badge-danger", tip: "单腿处理中" };
-  if (status === "closing") return { char: "平", cls: "desk-badge-warn", tip: "平仓中" };
-  if (status === "opening") return { char: "开", cls: "desk-badge-info", tip: "开仓中" };
-  return { char: "持", cls: "desk-badge-ok", tip: "持仓中" };
+function statusBadge(status: LivePosition["status"] | string, catalog?: LiveExecDisplayCatalog): { char: string; cls: string; tip: string } {
+  const tip = status ? resolvePositionStatusLabel(status, catalog) : "持仓中";
+  if (status === "one_leg") return { char: "单", cls: "desk-badge-danger", tip };
+  if (status === "closing") return { char: "平", cls: "desk-badge-warn", tip };
+  if (status === "opening") return { char: "开", cls: "desk-badge-info", tip };
+  if (!status || status === "open") return { char: "持", cls: "desk-badge-ok", tip };
+  return { char: "态", cls: "desk-badge-info", tip };
 }
 
-function pairCode(position: LivePosition): string {
+function pairCode(position: LivePosition, catalog?: LiveExecDisplayCatalog): string {
   const venues = (position.legs ?? [])
     .filter(leg => (leg.qty ?? 0) > 0 || (position.legs?.length ?? 0) <= 2)
-    .map(leg => (leg.exchange ?? "—").toUpperCase());
+    .map(leg => resolveExchangeLabel(leg.exchange, catalog).toUpperCase());
   const unique = [...new Set(venues.filter(v => v !== "—"))];
   const prefix = unique.length ? unique.join("·") : "CROSSEX";
   return `${prefix}:${position.symbol ?? position.id.slice(0, 8)}`;
@@ -61,11 +69,17 @@ function needsDustEmphasis(position: LivePosition): boolean {
   }));
 }
 
-function formatExternalLabel(exchangeType: string | null | undefined, route: string, symbol: string): string {
-  const venue = (exchangeType ?? route).toUpperCase();
-  const prefix = `${venue}_FUTURE_`;
+function formatExternalLabel(
+  exchangeType: string | null | undefined,
+  route: string,
+  symbol: string,
+  catalog?: LiveExecDisplayCatalog,
+): string {
+  const rawVenue = (exchangeType ?? route).toUpperCase();
+  const displayVenue = resolveExchangeLabel(exchangeType ?? route, catalog).toUpperCase();
+  const prefix = `${rawVenue}_FUTURE_`;
   const shortSym = symbol.startsWith(prefix) ? symbol.slice(prefix.length) : symbol;
-  return `${venue}:${shortSym}`;
+  return `${displayVenue}:${shortSym}`;
 }
 
 function externalOwnershipMeta(ownership: ExternalPositionRow["ownership"]): { badge: string; cls: string; tag: string; tip: string } {
@@ -103,6 +117,7 @@ export function LiveTradingDesk({
   onRequestClose,
   onRequestManualOpen,
   onManualRefresh,
+  catalog,
 }: {
   summary: LiveSummary | null;
   positions: LivePosition[];
@@ -116,6 +131,7 @@ export function LiveTradingDesk({
   onRequestClose: (position: LivePosition, preferDustApi: boolean) => void;
   onRequestManualOpen?: () => void;
   onManualRefresh: () => void;
+  catalog?: LiveExecDisplayCatalog;
 }) {
   const closeDisabled = writesBlocked || !hasAdminSession || summary?.halted === true || summary?.mode !== "live";
   const closeDisabledTip = !hasAdminSession
@@ -177,7 +193,7 @@ export function LiveTradingDesk({
             持仓 {positions.length} / {summary?.caps?.max_pairs ?? "—"}
           </span>
           {lockKeys.length > 0 && (
-            <Tooltip title={`当前停止锁：${lockKeys.join(", ")}`}>
+            <Tooltip title={`当前停止锁：${lockKeys.map(key => resolveAlertReasonLabel(key, catalog)).join("、")}`}>
               <span className="desk-lock-pill">锁 {lockKeys.length}</span>
             </Tooltip>
           )}
@@ -245,7 +261,7 @@ export function LiveTradingDesk({
         {/* 右栏：紧凑账本清单 + 行内操作胶囊 */}
         <div className="live-desk-ledger">
           {positions.map(pos => {
-            const badge = statusBadge(pos.status);
+            const badge = statusBadge(pos.status, catalog);
             const crossLeg = hasCrossExLeg(pos);
             const emphasizeDust = crossLeg && needsDustEmphasis(pos);
             const pnl = pos.unrealized_usd;
@@ -261,7 +277,7 @@ export function LiveTradingDesk({
                     </Tooltip>
                   )}
                   <span className="desk-row-code" title={`${pos.symbol ?? ""} (${pos.id})`}>
-                    {pairCode(pos)}
+                    {pairCode(pos, catalog)}
                   </span>
                 </div>
                 <div className="desk-row-mid">
@@ -309,7 +325,7 @@ export function LiveTradingDesk({
                     <span className={`desk-badge ${meta.cls}`}>{meta.badge}</span>
                   </Tooltip>
                   <span className="desk-row-code" title={ext.symbol ?? undefined}>
-                    {formatExternalLabel(ext.exchange, ext.route ?? "crossex", ext.symbol ?? "—")}
+                    {formatExternalLabel(ext.exchange, ext.route ?? "crossex", ext.symbol ?? "—", catalog)}
                   </span>
                 </div>
                 <div className="desk-row-mid">
@@ -334,7 +350,7 @@ export function LiveTradingDesk({
                   <span className="desk-badge desk-badge-warn">余</span>
                 </Tooltip>
                 <span className="desk-row-code">
-                  {item.exchange_type.toUpperCase()}:{item.coin}
+                  {resolveExchangeLabel(item.exchange_type, catalog).toUpperCase()}:{item.coin}
                 </span>
               </div>
               <div className="desk-row-mid">

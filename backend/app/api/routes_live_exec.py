@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, Response
 
 from app.api import live_exec_manual_open
 from app.core.security import require_session
+from app.services.live_exec_display import build_display_catalog_response
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 _HTTP_CLIENT_LIMITS = httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0)
@@ -250,6 +251,12 @@ async def proxy(request: Request, resource: str, params: dict | None = None) -> 
     if entry.peak_waiters > 1:
         return copy.deepcopy(result)
     return result
+
+
+@router.get("/display-catalog", response_model=None)
+async def get_display_catalog(request: Request) -> Response:
+    validate_query(request, set())
+    return build_display_catalog_response(request)
 
 
 @router.get("/summary")

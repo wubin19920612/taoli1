@@ -1,6 +1,7 @@
 import { Alert, Button, Modal, Space, Tag, Typography } from "antd";
 import { useRef, useState } from "react";
 import { LiveAdminConflictError, writeLiveExecAdmin, type LiveSummary } from "../../api/liveExec";
+import { resolveAlertReasonLabel, type LiveExecDisplayCatalog } from "./liveExecDisplay";
 
 type Pending = { scope: "global" | "auto"; paused: boolean; mode: LiveSummary["mode"] };
 type Notice = { type: "success" | "warning"; message: string };
@@ -14,10 +15,11 @@ function autoOpeningPaused(data: LiveSummary | null): boolean | null {
   return typeof data?.auto_opening_paused === "boolean" ? data.auto_opening_paused : null;
 }
 
-export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writesBlocked = false }: {
+export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writesBlocked = false, catalog }: {
   writesBlocked?: boolean; data: LiveSummary | null;
   hasAdminSession: boolean;
   refreshSummary: () => Promise<LiveSummary | null>;
+  catalog?: LiveExecDisplayCatalog;
 }) {
   const paused = openingPaused(data);
   const autoPaused = autoOpeningPaused(data);
@@ -103,7 +105,7 @@ export function LiveOpeningControl({ data, hasAdminSession, refreshSummary, writ
       {!hasAdminSession && <Typography.Text type="secondary">管理员会话未验证，开仓操作不可用</Typography.Text>}
       {paused && mode !== "live" && mode !== "shadow" && <Typography.Text type="secondary">执行模式未知，暂不可恢复开仓</Typography.Text>}
     </Space>
-    {data?.opening_paused_reason && <Typography.Text type="secondary">开仓限制：{data.opening_paused_reason}</Typography.Text>}
+    {data?.opening_paused_reason && <Typography.Text type="secondary">开仓限制：{resolveAlertReasonLabel(data.opening_paused_reason, catalog)}</Typography.Text>}
     <Typography.Text type="secondary">仅控制新开仓，已有持仓继续管理和平仓。</Typography.Text>
     {notice && <Alert type={notice.type} showIcon message={notice.message} />}
     <Modal open={pending !== null} title={`确认${pendingLabel}`} okText={`确认${pendingLabel}`} cancelText="取消"
