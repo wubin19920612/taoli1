@@ -154,6 +154,7 @@ class APIError(Exception):
         self.http_status=http_status if type(http_status) is int and 100<=http_status<=599 else None
         # Only published status codes, never arbitrary exchange messages.
         self.api_code=api_code if isinstance(api_code,str) and api_code in {
+            '25004','25104','40309',
             '40009','40012','40014','40018','40036','40037','40040','40041','40042','40043',
             '40017','40762','40757','429','429000','TOO_MANY_REQUESTS',
             'INVALID_KEY','INVALID_SIGNATURE','IP_FORBIDDEN','FORBIDDEN','READ_ONLY',
@@ -671,7 +672,7 @@ class Transport:
             raise APIError('invalid_response', http_status=status)
         data = json.loads(raw)
         code = str(data.get('label' if self.venue=='gate' else 'code','')) if isinstance(data,dict) else ''
-        rate_codes = ('429','429000','TOO_MANY_REQUESTS')
+        rate_codes = ('429','429000','25004','TOO_MANY_REQUESTS')
         gateway_code = str(data.get('code', '')) if isinstance(data, dict) else ''
         if code in rate_codes or gateway_code in rate_codes:
             self._pause(group)
@@ -685,7 +686,7 @@ class Transport:
             elif code in ('TRADE_ORDER_DUPLICATE_ERROR','45034'):
                 kind = 'duplicate'
             elif code in ('TRADE_INVALID_ORDER_QTY','TRADE_INVALID_LIMIT_PRICE','TRADE_INSUFFICIENT_AVAILABLE_ERROR',
-                          '40017','40762','40757'):
+                          '40017','40762','40757','25104','40309'):
                 kind = 'rejected'
             elif (self.venue == 'gate' and 400 <= status < 500 and method == 'POST'
                   and ((path == '/api/v4/crossex/position'

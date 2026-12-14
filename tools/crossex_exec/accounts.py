@@ -1,4 +1,5 @@
 """Account validation, risk measures and opening-only contract leverage checks."""
+import json
 import re
 import threading
 import time
@@ -18,6 +19,10 @@ from .transport import get_admit_wait_collector, set_admit_wait_collector
 
 # Keep the real adapter method identifiable even when Bitget.settings itself is replaced.
 _BITGET_SETTINGS = Bitget.settings
+# Bitget UTA 明确表示合约已下架/移除的官方业务码：
+# - 40309: "The contract has been removed"（东京实盘 MOVRUSDT HTTP 400 实测）
+# - 25104: "Contract delisted"（Bitget UTA REST 错误码表）
+_BITGET_DELISTED_API_CODES = frozenset(('40309', '25104'))
 
 
 def gate_margin(data,mode):
@@ -469,6 +474,7 @@ class Accounts:
             cache_miss_owner=0, stale_response_rejected=0,
         )
         self.last_ensure_wrote = False
+        self._bitget_delisted_pos_symbols = set()
         self._dual_lock = threading.Lock()
         self._dual_pool = None
         self._closing_dual_pool = None
@@ -1266,7 +1272,7 @@ class Accounts:
                                     to_ms=end_ms, condition='response_list_invalid'))
         for row in rows:
             sym = row.get('symbol') if isinstance(row, dict) else None
-            if not isinstance(sym, str) or not sym or sym != sym.strip():
+            if not isinstance(sym, str) or not sym or any(ch.isspace() for ch in sym):
                 raise HistoryError(dict(route=route, endpoint=endpoint, from_ms=start_ms,
                                         to_ms=end_ms, condition='row_symbol_missing'))
 
@@ -1301,15 +1307,53 @@ class Accounts:
                 rows = [r for r in raw_rows if r['symbol'] in cross_symbols]
             return book, rows
 
+        def _read_bitget_bulk_pos():
+            self._check_open()
+            raw_rows = self.bitget.position_history(start_ms, end_ms)
+            self._validate_position_history_symbols(
+                raw_rows, 'bitget', '/api/v3/position/history-position', start_ms, end_ms)
+            return [r for r in raw_rows if r['symbol'] in bg_symbols]
+
         def read_bitget():
             if not bg_symbols:
                 return [], []
             self._check_open()
             book = [r for r in self.bitget.funding_records(start_ms, end_ms) if r.get('symbol') in bg_symbols]
+            with self._bitget_settings_lock:
+                use_bulk = bool(bg_symbols & self._bitget_delisted_pos_symbols)
+            if use_bulk:
+                return book, _read_bitget_bulk_pos()
             rows = []
             for symbol in sorted(bg_symbols):
                 self._check_open()
-                raw_rows = self.bitget.position_history(start_ms, end_ms, symbol=symbol)
+                try:
+                    raw_rows = self.bitget.position_history(start_ms, end_ms, symbol=symbol)
+                except HistoryError as err:
+                    diag = getattr(err, 'diagnostic', None) or {}
+                    if (diag.get('condition') == 'request_failed'
+                            and diag.get('error_kind') == 'rejected'
+                            and diag.get('api_code') in _BITGET_DELISTED_API_CODES
+                            and diag.get('page') == 1
+                            and diag.get('from_ms') == start_ms
+                            and diag.get('rows_read', 0) == 0):
+                        # 已下架历史合约按 symbol 过滤查询必在首窗首页零读取时返回官方下架码（40309/25104）；
+                        # 回退无 symbol 全量完整分页 + 严格字段校验 + 本地精确过滤，并对此前已成功拉取的逐币记录做类型严格逐条核对。
+                        bulk_rows = _read_bitget_bulk_pos()
+                        if rows:
+                            bulk_by_id = {r['positionId']: json.dumps(r, sort_keys=True) for r in bulk_rows}
+                            if any(bulk_by_id.get(r['positionId']) != json.dumps(r, sort_keys=True) for r in rows):
+                                raise HistoryError(dict(
+                                    route='bitget',
+                                    endpoint='/api/v3/position/history-position',
+                                    from_ms=start_ms,
+                                    to_ms=end_ms,
+                                    condition='bulk_per_symbol_mismatch',
+                                )) from None
+                        with self._bitget_settings_lock:
+                            if len(self._bitget_delisted_pos_symbols) < 256:
+                                self._bitget_delisted_pos_symbols.add(symbol)
+                        return book, bulk_rows
+                    raise
                 self._validate_position_history_symbols(
                     raw_rows, 'bitget', '/api/v3/position/history-position', start_ms, end_ms)
                 rows.extend(r for r in raw_rows if r['symbol'] == symbol)

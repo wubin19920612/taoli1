@@ -78,19 +78,84 @@ _NON_EXCLUDED_ORDERS_MAX_BYTES = 16 * 1024 * 1024
 _JSON_SCALAR_TYPES = (str, int, float, bool, type(None))
 
 
+_ORDERS_OR_REV_TOKEN_RE = re.compile(r'\b(?:orders|table_revision)\b', re.IGNORECASE)
+_ORDERS_OR_REV_QUOTED_DML_RE = re.compile(
+    r"(?:into|update|from)\s+(?:main\s*\.\s*)?'(?:orders|table_revision)'",
+    re.IGNORECASE,
+)
+_TRUSTED_ZERO_TRIGGER_TABLES = frozenset((
+    'table_revision', 'meta_revision', 'baseline_revision', 'baseline_state_revision',
+    'events', 'triggers', 'manual_open_requests',
+    'pair_extra_trigger_refs', 'pair_trigger_audit_dirty',
+    'public_round', 'baseline_quotes', 'market_tickers', 'schema_migrations',
+))
+_TRUSTED_TEMP_GUARDED_TABLES = (
+    'orders', 'pairs', 'meta', 'baseline_samples', 'baseline_state',
+    'table_revision', 'meta_revision', 'baseline_revision', 'baseline_state_revision',
+    'events', 'triggers', 'manual_open_requests',
+    'pair_extra_trigger_refs', 'pair_trigger_audit_dirty',
+    'public_round', 'baseline_quotes', 'market_tickers', 'schema_migrations',
+)
+
+
+def _strip_sql_comments(sql):
+    """按词法顺序剥离单引号字面量之外的行注释（--）与块注释（/*...*/），防止注释内含单引号破坏引号配对。"""
+    out = []
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(sql[i:j])
+            i = j
+        elif ch == '-' and i + 1 < n and sql[i + 1] == '-':
+            j = sql.find('\n', i + 2)
+            i = n if j < 0 else j + 1
+            out.append(' ')
+        elif ch == '/' and i + 1 < n and sql[i + 1] == '*':
+            j = sql.find('*/', i + 2)
+            i = n if j < 0 else j + 2
+            out.append(' ')
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
 def _normalize_trigger_sql(sql):
-    """规范化触发器 SQL：仅小写并折叠字符串字面量之外的空白，严格保留单引号字面量大小写。"""
-    parts = re.split(r"('(?:''|[^'])*')", sql)
+    """规范化触发器 SQL：先剥离非字面量注释，仅在单引号字面量外折叠空白与常见标点间距并转小写，严格保留字面量大小写。"""
+    cleaned = _strip_sql_comments(sql)
+    parts = re.split(r"('(?:''|[^'])*')", cleaned)
     out = []
     for idx, part in enumerate(parts):
         if idx % 2 == 1:
             out.append(part)
         else:
-            out.append(re.sub(r'\s+', ' ', part).lower())
+            chunk = re.sub(r'\s+', ' ', part).lower()
+            chunk = re.sub(r'\s*([(),=+\-;!<>])\s*', r'\1', chunk)
+            out.append(chunk)
     norm = ''.join(out).strip().rstrip(';')
     if norm.startswith('create trigger if not exists '):
         norm = 'create trigger ' + norm[len('create trigger if not exists '):]
     return norm
+
+
+def _trigger_sql_mentions_orders_or_rev(sql):
+    """先按词法剥离注释，再检测非字面量 orders/table_revision 词边界以及单引号 DML 表名（如 INSERT INTO 'orders'）。"""
+    cleaned = _strip_sql_comments(sql)
+    if _ORDERS_OR_REV_QUOTED_DML_RE.search(cleaned):
+        return True
+    parts = re.split(r"('(?:''|[^'])*')", cleaned)
+    non_literal = ' '.join(part for idx, part in enumerate(parts) if idx % 2 == 0)
+    return bool(_ORDERS_OR_REV_TOKEN_RE.search(non_literal))
 
 
 def _validate_and_clone_json(value, *, _depth=0):
@@ -167,21 +232,149 @@ class _NonExcludedOrdersCache:
         self.total_bytes = total_bytes
         self.snapshot = None
 _EXPECTED_ORDERS_TRIGGER_SQL = {
-    'orders_insert': (
-        "create trigger orders_insert after insert on orders begin "
-        "insert into table_revision(name,rev) values ('orders',1) "
-        "on conflict(name) do update set rev=rev+1; end"
-    ),
-    'orders_update': (
-        "create trigger orders_update after update on orders begin "
-        "insert into table_revision(name,rev) values ('orders',1) "
-        "on conflict(name) do update set rev=rev+1; end"
-    ),
-    'orders_delete': (
-        "create trigger orders_delete after delete on orders begin "
-        "insert into table_revision(name,rev) values ('orders',1) "
-        "on conflict(name) do update set rev=rev+1; end"
-    ),
+    name: _normalize_trigger_sql(sql)
+    for name, sql in {
+        'orders_insert': (
+            "create trigger orders_insert after insert on orders begin "
+            "insert into table_revision(name,rev) values ('orders',1) "
+            "on conflict(name) do update set rev=rev+1; end"
+        ),
+        'orders_update': (
+            "create trigger orders_update after update on orders begin "
+            "insert into table_revision(name,rev) values ('orders',1) "
+            "on conflict(name) do update set rev=rev+1; end"
+        ),
+        'orders_delete': (
+            "create trigger orders_delete after delete on orders begin "
+            "insert into table_revision(name,rev) values ('orders',1) "
+            "on conflict(name) do update set rev=rev+1; end"
+        ),
+    }.items()
+}
+_EXPECTED_PAIRS_TRIGGER_SQL = {
+    name: _normalize_trigger_sql(sql)
+    for name, sql in {
+        'pairs_insert': (
+            "create trigger pairs_insert after insert on pairs begin "
+            "insert into table_revision(name,rev) values ('pairs',1) "
+            "on conflict(name) do update set rev=rev+1; end"
+        ),
+        'pairs_update': (
+            "create trigger pairs_update after update on pairs begin "
+            "insert into table_revision(name,rev) values ('pairs',1) "
+            "on conflict(name) do update set rev=rev+1; end"
+        ),
+        'pairs_delete': (
+            "create trigger pairs_delete after delete on pairs begin "
+            "insert into table_revision(name,rev) values ('pairs',1) "
+            "on conflict(name) do update set rev=rev+1; end"
+        ),
+    }.items()
+}
+_EXPECTED_AUX_SCHEMA_TRIGGERS = {
+    'pairs': {
+        name: _normalize_trigger_sql(sql)
+        for name, sql in {
+            'pairs_extra_ref_ins': (
+                "CREATE TRIGGER pairs_extra_ref_ins AFTER INSERT ON pairs BEGIN "
+                "DELETE FROM pair_extra_trigger_refs WHERE pair_id = NEW.id; "
+                "DELETE FROM pair_trigger_audit_dirty WHERE pair_id = NEW.id; "
+                "INSERT OR IGNORE INTO pair_trigger_audit_dirty(pair_id) "
+                "SELECT NEW.id "
+                "WHERE instr(NEW.value, '\\u00') > 0 "
+                "OR (instr(NEW.value, 'trigger_id') > 0 "
+                "AND instr(substr(NEW.value, instr(NEW.value, 'trigger_id') + 10), 'trigger_id') > 0); "
+                "END"
+            ),
+            'pairs_extra_ref_upd': (
+                "CREATE TRIGGER pairs_extra_ref_upd AFTER UPDATE OF id, value ON pairs BEGIN "
+                "DELETE FROM pair_extra_trigger_refs WHERE pair_id = OLD.id OR pair_id = NEW.id; "
+                "DELETE FROM pair_trigger_audit_dirty WHERE pair_id = OLD.id OR pair_id = NEW.id; "
+                "INSERT OR IGNORE INTO pair_trigger_audit_dirty(pair_id) "
+                "SELECT NEW.id "
+                "WHERE instr(NEW.value, '\\u00') > 0 "
+                "OR (instr(NEW.value, 'trigger_id') > 0 "
+                "AND instr(substr(NEW.value, instr(NEW.value, 'trigger_id') + 10), 'trigger_id') > 0); "
+                "END"
+            ),
+            'pairs_extra_ref_del': (
+                "CREATE TRIGGER pairs_extra_ref_del AFTER DELETE ON pairs BEGIN "
+                "DELETE FROM pair_extra_trigger_refs WHERE pair_id = OLD.id; "
+                "DELETE FROM pair_trigger_audit_dirty WHERE pair_id = OLD.id; "
+                "END"
+            ),
+        }.items()
+    },
+    'meta': {
+        name: _normalize_trigger_sql(sql)
+        for name, sql in {
+            'meta_insert': (
+                "CREATE TRIGGER meta_insert AFTER INSERT ON meta BEGIN "
+                "INSERT INTO meta_revision(key,rev) VALUES (NEW.key,1) "
+                "ON CONFLICT(key) DO UPDATE SET rev=rev+1; END"
+            ),
+            'meta_delete': (
+                "CREATE TRIGGER meta_delete AFTER DELETE ON meta BEGIN "
+                "INSERT INTO meta_revision(key,rev) VALUES (OLD.key,1) "
+                "ON CONFLICT(key) DO UPDATE SET rev=rev+1; END"
+            ),
+            'meta_update': (
+                "CREATE TRIGGER meta_update AFTER UPDATE ON meta BEGIN "
+                "INSERT INTO meta_revision(key,rev) VALUES (OLD.key,1) "
+                "ON CONFLICT(key) DO UPDATE SET rev=rev+1; "
+                "INSERT INTO meta_revision(key,rev) VALUES (NEW.key,1) "
+                "ON CONFLICT(key) DO UPDATE SET rev=rev+1; END"
+            ),
+        }.items()
+    },
+    'baseline_samples': {
+        name: _normalize_trigger_sql(sql)
+        for name, sql in {
+            'baseline_insert': (
+                "CREATE TRIGGER baseline_insert AFTER INSERT ON baseline_samples BEGIN "
+                "INSERT INTO baseline_revision(pair_key,inserted) VALUES (NEW.pair_key,1) "
+                "ON CONFLICT(pair_key) DO UPDATE SET inserted=inserted+1; END"
+            ),
+            'baseline_delete': (
+                "CREATE TRIGGER baseline_delete AFTER DELETE ON baseline_samples BEGIN "
+                "INSERT INTO baseline_revision(pair_key,edited,edited_at) VALUES (OLD.pair_key,1,OLD.at) "
+                "ON CONFLICT(pair_key) DO UPDATE SET edited=edited+1,"
+                "edited_at=max(coalesce(edited_at,excluded.edited_at),excluded.edited_at); END"
+            ),
+            'baseline_update': (
+                "CREATE TRIGGER baseline_update AFTER UPDATE ON baseline_samples BEGIN "
+                "INSERT INTO baseline_revision(pair_key,edited,edited_at) VALUES (OLD.pair_key,1,OLD.at) "
+                "ON CONFLICT(pair_key) DO UPDATE SET edited=edited+1,"
+                "edited_at=max(coalesce(edited_at,excluded.edited_at),excluded.edited_at);"
+                "INSERT INTO baseline_revision(pair_key,edited,edited_at) VALUES (NEW.pair_key,1,NEW.at) "
+                "ON CONFLICT(pair_key) DO UPDATE SET edited=edited+1,"
+                "edited_at=max(coalesce(edited_at,excluded.edited_at),excluded.edited_at); END"
+            ),
+        }.items()
+    },
+    'baseline_state': {
+        name: _normalize_trigger_sql(sql)
+        for name, sql in {
+            'baseline_state_rev_ins': (
+                "CREATE TRIGGER baseline_state_rev_ins AFTER INSERT ON baseline_state BEGIN "
+                "INSERT INTO baseline_state_revision(key, rev) VALUES (NEW.key, 1) "
+                "ON CONFLICT(key) DO UPDATE SET rev = rev + 1; END"
+            ),
+            'baseline_state_rev_upd': (
+                "CREATE TRIGGER baseline_state_rev_upd AFTER UPDATE ON baseline_state BEGIN "
+                "INSERT INTO baseline_state_revision(key, rev) VALUES (NEW.key, 1) "
+                "ON CONFLICT(key) DO UPDATE SET rev = rev + 1; "
+                "INSERT INTO baseline_state_revision(key, rev) "
+                "SELECT OLD.key, 1 WHERE OLD.key != NEW.key "
+                "ON CONFLICT(key) DO UPDATE SET rev = rev + 1; END"
+            ),
+            'baseline_state_rev_del': (
+                "CREATE TRIGGER baseline_state_rev_del AFTER DELETE ON baseline_state BEGIN "
+                "INSERT INTO baseline_state_revision(key, rev) VALUES (OLD.key, 1) "
+                "ON CONFLICT(key) DO UPDATE SET rev = rev + 1; END"
+            ),
+        }.items()
+    },
 }
 
 
@@ -1277,6 +1470,19 @@ class Store(PublicStore):
                     else:
                         self._accounted_total_changes += delta
 
+    def _trusted_exec_exact_locked(self, sql, params=()):
+        """执行无触发器目标表的受控写语句：仅当 total_changes 增量精确等于 rowcount 时才归账，防止外键级联/未知触发器/UDF 副作用混入可信增量。"""
+        in_txn = self._in_store_txn
+        before = self.db.total_changes
+        cur = self.db.execute(sql, params)
+        delta = self.db.total_changes - before
+        if cur.rowcount >= 0 and delta == cur.rowcount and delta > 0:
+            if in_txn:
+                self._txn_trusted_changes += delta
+            else:
+                self._accounted_total_changes += delta
+        return cur
+
     def data_version(self):
         with self.lock:
             self._ensure_not_poisoned()
@@ -1620,10 +1826,17 @@ class Store(PublicStore):
             # RLock prevents another thread from borrowing this transaction.
             self._invalidate_review_on_write_locked()
             if self.db.in_transaction:
-                self._txn_orders_cache_tainted = True
-                self._txn_standalone_order_op = None
-                self._non_excluded_orders_cache = None
-                yield
+                if not self._in_store_txn:
+                    self._txn_orders_cache_tainted = True
+                    self._txn_standalone_order_op = None
+                    self._non_excluded_orders_cache = None
+                try:
+                    yield
+                except BaseException:
+                    self._txn_orders_cache_tainted = True
+                    self._txn_standalone_order_op = None
+                    self._non_excluded_orders_cache = None
+                    raise
                 return
             self._txn_baseline_dirty = False
             self._txn_meta_dirty = set()
@@ -1746,19 +1959,20 @@ class Store(PublicStore):
                 floor_keys, self._txn_floor_keys = self._txn_floor_keys, set()
                 if committed and not self._rollback_poisoned:
                     actual_delta = self.db.total_changes - txn_start_changes
-                    if self._trusted_write_depth == 0 and actual_delta == trusted_delta:
+                    delta_ok = (self._trusted_write_depth == 0 and actual_delta == trusted_delta)
+                    if delta_ok:
                         self._accounted_total_changes += trusted_delta
-                    if orders_tainted:
-                        self._non_excluded_orders_cache = None
+                    if standalone_op is not None and not orders_tainted and delta_ok:
+                        self._apply_standalone_order_cache_locked(standalone_op, fp_inc)
+                    else:
+                        if orders_tainted or standalone_op is not None:
+                            self._non_excluded_orders_cache = None
                         if fp_inc:
-                            # 嵌套/复杂事务中可能含局部 SAVEPOINT 回滚，保守重置期望偏移并推进 epoch。
+                            # 嵌套多单/异常/幂等重放事务先推进 epoch 令旧指纹彻底失效；若总增量完全归账且触发器完整，再安全重基线 HWM 避免后续只读快照持续失缓。
                             self._expected_fp_harmless_rev = None
                             self._orders_rev_epoch += 1
-                    else:
-                        if fp_inc and self._expected_fp_harmless_rev is not None:
-                            self._expected_fp_harmless_rev += fp_inc
-                        if standalone_op is not None:
-                            self._apply_standalone_order_cache_locked(standalone_op)
+                            if delta_ok:
+                                self._rebaseline_fp_hwm_after_epoch_bump_locked()
                     self._queue_floor_changes_locked(floor_keys)
                     for hook in commit_hooks:
                         try:
@@ -1771,36 +1985,55 @@ class Store(PublicStore):
                 if not self._rollback_poisoned:
                     self._drain_pending_audit_events()
 
+    def _meta_cache_schema_locked(self):
+        """校验 main/TEMP 触发器及同名遮蔽完整性并返回 (schema_ver, temp_schema_ver)；任一异常立即失效 _ro_cache 返回 None。"""
+        try:
+            sv_row = self.db.execute("PRAGMA main.schema_version").fetchone()
+            tsv_row = self.db.execute("PRAGMA temp.schema_version").fetchone()
+        except sqlite3.DatabaseError:
+            self._ro_cache.clear()
+            return None
+        if (sv_row is None or len(sv_row) != 1 or type(sv_row[0]) is not int
+                or tsv_row is None or len(tsv_row) != 1 or type(tsv_row[0]) is not int):
+            self._ro_cache.clear()
+            return None
+        sv, tsv = sv_row[0], tsv_row[0]
+        if not self._orders_triggers_intact_locked(sv, tsv):
+            return None
+        return (sv, tsv)
+
     def _read_projection(self, key, project):
         with self.lock:
             self._ensure_not_poisoned()
             in_txn = self.db.in_transaction
             cache_key = (key, project)
-            review = self._review_cache_valid_locked()
+            schema_key = self._meta_cache_schema_locked()
+            review = schema_key is not None and self._review_cache_valid_locked()
             if review and cache_key in self._review_reads:
                 return self._review_reads[cache_key]
-            if not in_txn or key not in self._txn_meta_dirty:
-                rev_row = self.db.execute('SELECT rev FROM meta_revision WHERE key=?', (key,)).fetchone()
+            if schema_key is not None and (not in_txn or key not in self._txn_meta_dirty):
+                rev_row = self.db.execute('SELECT rev FROM main.meta_revision WHERE key=?', (key,)).fetchone()
                 version = rev_row[0] if rev_row else 0
+                version_key = (version, schema_key[0], schema_key[1])
                 cached = self._ro_cache.get((key, project))
-                if cached is not None and cached[0] == version:
+                if cached is not None and cached[0] == version_key:
                     if review:
                         self._review_reads[cache_key] = cached[1]
                     return cached[1]
-            if not in_txn:
+            if not in_txn and schema_key is not None:
                 row = self.db.execute(
-                    'SELECT (SELECT value FROM meta WHERE key=?),'
-                    ' coalesce((SELECT rev FROM meta_revision WHERE key=?), 0)',
+                    'SELECT (SELECT value FROM main.meta WHERE key=?),'
+                    ' coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0)',
                     (key, key),
                 ).fetchone()
                 raw, version = row[0], row[1]
                 obj = json.loads(raw) if raw is not None else None
                 result = project(obj if isinstance(obj, dict) else {})
-                self._ro_cache[key, project] = (version, result)
+                self._ro_cache[key, project] = ((version, schema_key[0], schema_key[1]), result)
                 if review:
                     self._review_reads[cache_key] = result
                 return result
-            row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+            row = self.db.execute('SELECT value FROM main.meta WHERE key=?', (key,)).fetchone()
             obj = json.loads(row[0]) if row else None
             return project(obj if isinstance(obj, dict) else {})
 
@@ -1885,35 +2118,92 @@ class Store(PublicStore):
             return False
         in_tx = self.db.in_transaction
         if in_tx or schema_ver != self._orders_triggers_schema_ver:
-            rows = self.db.execute(
-                "SELECT name, tbl_name, sql FROM main.sqlite_master "
-                "WHERE type='trigger' AND tbl_name IN ('orders','table_revision')"
-            ).fetchall()
-            found = {}
-            main_intact = True
-            for name, tbl_name, sql in rows:
-                if (tbl_name != 'orders'
-                        or not isinstance(sql, str)
-                        or name not in _EXPECTED_ORDERS_TRIGGER_SQL
-                        or name in found):
-                    main_intact = False
-                    break
-                found[name] = _normalize_trigger_sql(sql)
+            # 审计全库 main 触发器及关键表外键：
+            # 1) orders/table_revision/pairs 严禁定义外键（阻断 ON DELETE CASCADE / SET DEFAULT 跨表隐式写）；
+            # 2) orders 与 pairs 三大版本触发器必须完整且精确匹配规范化 SQL；
+            # 3) 所有 Store 受控写入表的全部合法触发器（meta/pairs_extra_ref/baseline_samples/baseline_state）必须精确匹配规范化 SQL，
+            #    其余受控写入表严禁任何触发器（彻底阻断同名替换触发器调用自定义 UDF 或单引号表名修改 orders）；
+            # 4) 仅无关外部表允许自定义触发器，且其剥离注释后的 SQL 严禁引用 orders 或 table_revision。
+            fk_orders = self.db.execute("PRAGMA main.foreign_key_list(orders)").fetchall()
+            fk_rev = self.db.execute("PRAGMA main.foreign_key_list(table_revision)").fetchall()
+            fk_pairs = self.db.execute("PRAGMA main.foreign_key_list(pairs)").fetchall()
+            main_intact = (not fk_orders and not fk_rev and not fk_pairs)
+            found_orders = {}
+            found_pairs = {}
+            found_meta = {}
             if main_intact:
-                main_intact = (found == _EXPECTED_ORDERS_TRIGGER_SQL)
+                rows = self.db.execute(
+                    "SELECT name, tbl_name, sql FROM main.sqlite_master WHERE type='trigger'"
+                ).fetchall()
+                for name, tbl_name, sql in rows:
+                    if not isinstance(sql, str):
+                        main_intact = False
+                        break
+                    tbl_low = tbl_name.lower() if isinstance(tbl_name, str) else ''
+                    if tbl_low == 'orders':
+                        if name not in _EXPECTED_ORDERS_TRIGGER_SQL or name in found_orders:
+                            main_intact = False
+                            break
+                        found_orders[name] = _normalize_trigger_sql(sql)
+                    elif tbl_low in _TRUSTED_ZERO_TRIGGER_TABLES:
+                        main_intact = False
+                        break
+                    elif tbl_low == 'pairs':
+                        if name in _EXPECTED_PAIRS_TRIGGER_SQL:
+                            if name in found_pairs:
+                                main_intact = False
+                                break
+                            found_pairs[name] = _normalize_trigger_sql(sql)
+                        else:
+                            expected_sql = _EXPECTED_AUX_SCHEMA_TRIGGERS['pairs'].get(name)
+                            if expected_sql is None or _normalize_trigger_sql(sql) != expected_sql:
+                                main_intact = False
+                                break
+                    elif tbl_low == 'meta':
+                        expected_sql = _EXPECTED_AUX_SCHEMA_TRIGGERS['meta'].get(name)
+                        if expected_sql is None or name in found_meta or _normalize_trigger_sql(sql) != expected_sql:
+                            main_intact = False
+                            break
+                        found_meta[name] = expected_sql
+                    elif tbl_low in _EXPECTED_AUX_SCHEMA_TRIGGERS:
+                        expected_sql = _EXPECTED_AUX_SCHEMA_TRIGGERS[tbl_low].get(name)
+                        if expected_sql is None or _normalize_trigger_sql(sql) != expected_sql:
+                            main_intact = False
+                            break
+                    else:
+                        if _trigger_sql_mentions_orders_or_rev(sql):
+                            main_intact = False
+                            break
+            if main_intact:
+                main_intact = (
+                    found_orders == _EXPECTED_ORDERS_TRIGGER_SQL
+                    and found_pairs == _EXPECTED_PAIRS_TRIGGER_SQL
+                    and found_meta == _EXPECTED_AUX_SCHEMA_TRIGGERS['meta']
+                )
             if not in_tx:
                 self._orders_triggers_schema_ver = schema_ver
                 self._orders_triggers_main_intact = main_intact
         else:
             main_intact = self._orders_triggers_main_intact
         if in_tx or temp_schema_ver != self._orders_triggers_temp_ver:
-            has_temp = self.db.execute(
-                "SELECT 1 FROM sqlite_temp_master "
-                "WHERE (type='trigger' AND tbl_name COLLATE NOCASE IN ('orders','table_revision')) "
-                "OR (type IN ('table','view') AND name COLLATE NOCASE IN ('orders','table_revision')) "
-                "LIMIT 1"
-            ).fetchone() is not None
-            temp_intact = not has_temp
+            temp_rows = self.db.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_temp_master "
+                "WHERE type IN ('trigger','table','view')"
+            ).fetchall()
+            temp_intact = True
+            for t_type, t_name, t_tbl, t_sql in temp_rows:
+                t_name_low = t_name.lower() if isinstance(t_name, str) else ''
+                t_tbl_low = t_tbl.lower() if isinstance(t_tbl, str) else ''
+                if t_type in ('table', 'view'):
+                    if t_name_low in ('orders', 'table_revision', 'pairs', 'meta', 'meta_revision'):
+                        temp_intact = False
+                        break
+                elif t_type == 'trigger':
+                    if (t_tbl_low in _TRUSTED_TEMP_GUARDED_TABLES
+                            or not isinstance(t_sql, str)
+                            or _trigger_sql_mentions_orders_or_rev(t_sql)):
+                        temp_intact = False
+                        break
             if not in_tx:
                 self._orders_triggers_temp_ver = temp_schema_ver
                 self._orders_triggers_temp_intact = temp_intact
@@ -1922,8 +2212,25 @@ class Store(PublicStore):
         if not (main_intact and temp_intact):
             self._orders_rev_epoch += 1
             self._non_excluded_orders_cache = None
+            self._ro_cache.clear()
+            self._review_reads.clear()
             return False
         return True
+
+    def _rebaseline_fp_hwm_after_epoch_bump_locked(self):
+        """在已推进 _orders_rev_epoch 令旧缓存彻底失效后，若处于安全事务外且 total_changes 完全归账、触发器完整，重新建立 HWM 以恢复后续只读快照热缓存。"""
+        if (self.closed or self._rollback_poisoned or self.db.in_transaction
+                or self.db.total_changes != self._accounted_total_changes):
+            return
+        meta_rb = self._read_orders_meta_and_pragmas_locked()
+        if meta_rb is None:
+            return
+        rb_rev, rb_fp, rb_dv, rb_sv, rb_tsv = meta_rb
+        try:
+            if self._orders_triggers_intact_locked(rb_sv, rb_tsv):
+                self._observe_orders_revs_locked(rb_rev, rb_fp, rb_dv, rb_sv, rb_tsv)
+        except sqlite3.DatabaseError:
+            pass
 
     def _observe_orders_revs_locked(self, orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver,
                                     *, in_ro_snap=False):
@@ -2154,7 +2461,7 @@ class Store(PublicStore):
             if key in record and record[key] is not None:
                 data[key + '_json'] = json.dumps(record[key], allow_nan=False, separators=(',', ':'))
         with self.transaction():
-            self.db.execute("""
+            self._trusted_exec_exact_locked("""
                 INSERT INTO manual_open_requests (
                     request_id, body_sha256, preflight_id, quote_hash, pair_id, actor_scope_hash,
                     session_binding_hash, boot_id, state, revision, plan_json, result_json, error_code,
@@ -2177,7 +2484,7 @@ class Store(PublicStore):
         fields = dict(state=state, updated_ms=updated_ms, error_code=error_code, **extra)
         assignments = ', '.join(f'{key}=?' for key in fields)
         with self.transaction():
-            changed = self.db.execute(
+            changed = self._trusted_exec_exact_locked(
                 f'UPDATE manual_open_requests SET {assignments}, revision=revision+1 '
                 'WHERE request_id=? AND revision=?',
                 (*fields.values(), request_id, expected_revision)).rowcount == 1
@@ -2233,7 +2540,7 @@ class Store(PublicStore):
             return self.read_public(key,default)
         with self.lock:
             self._ensure_not_poisoned()
-            row = self.db.execute('SELECT value FROM meta WHERE key=?',(key,)).fetchone()
+            row = self.db.execute('SELECT value FROM main.meta WHERE key=?',(key,)).fetchone()
             return json.loads(row[0]) if row else default
 
     def set_meta(self, key, value):
@@ -2257,7 +2564,7 @@ class Store(PublicStore):
             self._txn_meta_dirty.add(key)
         self._invalidate_review_on_write_locked()
         with self._trusted_write_locked():
-            self.db.execute('INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+            self.db.execute('INSERT INTO main.meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
         if key == 'runtime_config' or (key == 'baseline_samples_pruned_before' and not outside_window):
             self._record_floor_changes_locked({None})
         for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
@@ -2303,6 +2610,34 @@ class Store(PublicStore):
                         super().save_baseline_states(states)
             finally:
                 self._invalidate_review_on_write_locked()
+
+    def prune_baseline_states(self, bases, active=lambda: True, *, include_v2=True):
+        from .baseline import baseline_key_base
+        bases = set(bases)
+        after = ''
+        while True:
+            with self.lock:
+                self._ensure_not_poisoned()
+                if not active():
+                    return
+                keys = [r[0] for r in self.db.execute(
+                    'SELECT key FROM baseline_state WHERE key>? ORDER BY key LIMIT 512', (after,))]
+            if not keys:
+                return
+            stale = [
+                (key,) for key in keys
+                if (include_v2 or not key.startswith('v2|')) and baseline_key_base(key) not in bases
+            ]
+            if stale:
+                with self._floor_delivery(), active_transaction(self, active) as accepted:
+                    if not accepted:
+                        return
+                    with self._trusted_write_locked():
+                        self.db.executemany('DELETE FROM baseline_state WHERE key=?', stale)
+                    self._record_floor_changes_locked({row[0] for row in stale})
+            if len(keys) < 512:
+                return
+            after = keys[-1]
 
     def assert_startable(self):
         if self.meta('state') == 'HALTED':
@@ -2609,34 +2944,59 @@ class Store(PublicStore):
             allow_replay=allow_replay, allow_in_txn_replay=allow_replay, max_attempts=max_attempts,
         ))
 
-    def _apply_standalone_order_cache_locked(self, op):
-        """仅在独立单笔 save_order 提交后执行 O(1) 增量更新；任何校验失配或异常立即全量失效。"""
+    def _apply_standalone_order_cache_locked(self, op, fp_inc=0):
+        """在单笔 save_order（含嵌套 intent_commit）提交后复核主键回读与版本链，安全推进 fp_harmless 并 O(1) 增量更新订单缓存；任何失配立即保守失效。"""
+        def _fail_closed():
+            self._non_excluded_orders_cache = None
+            if fp_inc:
+                self._expected_fp_harmless_rev = None
+                self._orders_rev_epoch += 1
+                self._rebaseline_fp_hwm_after_epoch_bump_locked()
         try:
-            rev_before, rev_after, stored_cid, rowid, encoded, included, expected_changes = op
-            cache = self._non_excluded_orders_cache
-            if cache is None or self.closed or self._rollback_poisoned or self.db.in_transaction:
-                self._non_excluded_orders_cache = None
+            rev_before, rev_after, stored_cid, rowid, encoded, included, is_fp_harmless = op
+            if self.closed or self._rollback_poisoned or self.db.in_transaction:
+                _fail_closed()
                 return
             if not isinstance(stored_cid, str) or not stored_cid:
-                self._non_excluded_orders_cache = None
+                _fail_closed()
                 return
-            if self.db.total_changes != expected_changes:
-                self._non_excluded_orders_cache = None
+            if fp_inc != (1 if is_fp_harmless else 0):
+                _fail_closed()
                 return
             meta = self._read_orders_meta_and_pragmas_locked()
             if meta is None:
-                self._non_excluded_orders_cache = None
+                _fail_closed()
                 return
             cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv = meta
             if not self._orders_triggers_intact_locked(cur_sv, cur_tsv):
-                self._non_excluded_orders_cache = None
+                _fail_closed()
                 return
+            if cur_rev != rev_after or rev_after != rev_before + 1:
+                _fail_closed()
+                return
+            # 提交后按主键直读复核最终落库值，彻底封堵外层事务 SAVEPOINT 局部回滚伪造增量。
+            rb = self.db.execute(
+                "SELECT rowid, cid, value FROM main.orders WHERE cid=?", (stored_cid,)
+            ).fetchone()
+            if rb is None or rb[0] != rowid or rb[1] != stored_cid or rb[2] != encoded:
+                _fail_closed()
+                return
+            if fp_inc:
+                if (self._expected_fp_harmless_rev is not None
+                        and self._orders_rev_hwm_ctx == (cur_dv, cur_sv, cur_tsv)
+                        and cur_fp_rev == self._expected_fp_harmless_rev + fp_inc
+                        and cur_fp_rev <= cur_rev):
+                    self._expected_fp_harmless_rev = cur_fp_rev
+                else:
+                    _fail_closed()
+                    return
+            cache = self._non_excluded_orders_cache
             cur_epoch = self._observe_orders_revs_locked(cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv)
+            if cache is None:
+                return
             if (cur_epoch is None
                     or self._non_excluded_orders_cache is not cache
                     or cache.orders_rev != rev_before
-                    or cur_rev != rev_after
-                    or rev_after != rev_before + 1
                     or cache.data_version != cur_dv
                     or cache.schema_version != cur_sv
                     or cache.temp_schema_version != cur_tsv
@@ -2690,7 +3050,7 @@ class Store(PublicStore):
             cache.orders_rev = cur_rev
             cache.snapshot = None
         except Exception:
-            self._non_excluded_orders_cache = None
+            _fail_closed()
 
     def _cached_non_excluded_orders_snapshot(self):
         with self.lock:
@@ -2871,18 +3231,17 @@ class Store(PublicStore):
                     triggers_ok = False
             except sqlite3.DatabaseError:
                 triggers_ok = False
+            prev_row = self.db.execute('SELECT value FROM main.orders WHERE cid=?', (db_cid,)).fetchone()
+            prev_raw = prev_row[0] if prev_row is not None else None
             standalone_eligible = (
                 cid_is_valid_str
                 and triggers_ok
                 and self._in_store_txn
                 and not self._txn_orders_cache_tainted
                 and self._txn_standalone_order_op is None
-                and self.db.total_changes == self._txn_start_changes
-                and self._non_excluded_orders_cache is not None
+                and prev_raw != encoded
                 and (kind is None or method_unhooked(self, 'event', _ORIG_STORE_EVENT))
             )
-            prev_row = self.db.execute('SELECT value FROM main.orders WHERE cid=?', (db_cid,)).fetchone()
-            prev_raw = prev_row[0] if prev_row is not None else None
             fp_harmless_pre = (
                 cid_is_valid_str
                 and triggers_ok
@@ -2929,6 +3288,7 @@ class Store(PublicStore):
                         "INSERT INTO main.table_revision(name,rev) VALUES ('orders_harmless',1) "
                         "ON CONFLICT(name) DO UPDATE SET rev=rev+1"
                     )
+            fp_bumped = False
             if fp_harmless_pre and verified_write:
                 # 零成交非终态写前/写后均经主库/TEMP 触发器完整性、实际落库文本、rowcount、total_changes==2、orders_rev 与主键回读校验后才持久化抵扣。
                 with self._trusted_write_locked():
@@ -2937,6 +3297,7 @@ class Store(PublicStore):
                         "ON CONFLICT(name) DO UPDATE SET rev=rev+1"
                     )
                 self._txn_fp_harmless_inc += 1
+                fp_bumped = True
             if kind:
                 self.event(kind, order, db_cid)
             if (standalone_eligible and verified_write
@@ -2944,9 +3305,9 @@ class Store(PublicStore):
                     and isinstance(readback[0], int) and readback[0] > 0):
                 self._txn_standalone_order_op = (
                     rev_before, rev_after, readback[1], readback[0], encoded,
-                    bool(readback[3]), self.db.total_changes,
+                    bool(readback[3]), fp_bumped,
                 )
-            elif self._non_excluded_orders_cache is not None:
+            else:
                 self._txn_orders_cache_tainted = True
                 self._txn_standalone_order_op = None
                 self._non_excluded_orders_cache = None
@@ -2954,6 +3315,9 @@ class Store(PublicStore):
     def save_orders(self, orders, kind=None):
         """Both records and their audit events commit or roll back together."""
         with self.transaction():
+            self._txn_orders_cache_tainted = True
+            self._txn_standalone_order_op = None
+            self._non_excluded_orders_cache = None
             for order in orders:
                 self.save_order(order, kind)
 
@@ -3198,14 +3562,16 @@ class Store(PublicStore):
                         # 兜底：若存在 bucket 错位（bucket > cutoff_bucket 但 at < cutoff）的历史行，直接按种子 rowid 删除防空转。
                         target_rowids = [r[0] for r in seeds[:cluster_limit]]
                     placeholders = ','.join('?' for _ in target_rowids)
-                    removed = self.db.execute(
-                        f'DELETE FROM baseline_samples WHERE rowid IN ({placeholders})',
-                        target_rowids,
-                    ).rowcount
+                    with self._trusted_write_locked():
+                        removed = self.db.execute(
+                            f'DELETE FROM baseline_samples WHERE rowid IN ({placeholders})',
+                            target_rowids,
+                        ).rowcount
                 else:
-                    removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
-                        '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
-                        (cutoff, limit)).rowcount
+                    with self._trusted_write_locked():
+                        removed = self.db.execute('DELETE FROM baseline_samples WHERE rowid IN '
+                            '(SELECT rowid FROM baseline_samples WHERE at < ? LIMIT ?)',
+                            (cutoff, limit)).rowcount
                 if removed and not outside:
                     self._record_floor_changes_locked({None})
                 if removed and not total:
@@ -3546,16 +3912,19 @@ class Store(PublicStore):
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
             with self.lock:
                 if not self.db.in_transaction or self._in_clean_prewrite_txn():
-                    version = self._table_version_locked('pairs')
-                    key = (_TABLE_CACHE, 'active_pairs')
-                    cached = self._ro_cache.get(key)
-                    if cached is None or cached[0] != version:
-                        rows = self.db.execute(
-                            "SELECT value FROM pairs INDEXED BY pairs_open WHERE "
-                            "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
-                            "ORDER BY rowid")
-                        cached = self._ro_cache[key] = (version, tuple(_safe_json_loads(r[0]) for r in rows))
-                    return deepcopy(list(cached[1])) if cached[1] else []
+                    schema_key = self._meta_cache_schema_locked()
+                    if schema_key is not None:
+                        version = self._table_version_locked('pairs')
+                        version_key = (version, schema_key[0], schema_key[1])
+                        key = (_TABLE_CACHE, 'active_pairs')
+                        cached = self._ro_cache.get(key)
+                        if cached is None or cached[0] != version_key:
+                            rows = self.db.execute(
+                                "SELECT value FROM main.pairs INDEXED BY pairs_open WHERE "
+                                "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
+                                "ORDER BY rowid")
+                            cached = self._ro_cache[key] = (version_key, tuple(_safe_json_loads(r[0]) for r in rows))
+                        return deepcopy(list(cached[1])) if cached[1] else []
         return list(self.iter_pairs(active))
 
     def claim(self, identity, value):
@@ -3580,14 +3949,18 @@ class Store(PublicStore):
             if pair_id:
                 if next(self.iter_orders(pair_id=pair_id, exclude_states=('INTENT', 'UNSENT', 'SHADOW')), None):
                     return
-                self.db.execute("""UPDATE pairs SET value=json_set(value,'$.state','SKIPPED')
-                                   WHERE id=? AND json_extract(value,'$.state')='OPENING'""", (pair_id,))
+                with self._trusted_write_locked():
+                    self.db.execute("""UPDATE pairs SET value=json_set(value,'$.state','SKIPPED')
+                                       WHERE id=? AND json_extract(value,'$.state')='OPENING'""", (pair_id,))
+                self._ro_cache.pop((_TABLE_CACHE, 'active_pairs'), None)
                 trigger['abandoned_pair_id'] = trigger.pop('pair_id')
             if trigger.get('watching'):
                 trigger['watching'] = False
             trigger['skip_reason'] = reason
-            self.db.execute('INSERT INTO triggers VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
-                            (identity, encode(trigger)))
+            self._trusted_exec_exact_locked(
+                'INSERT INTO triggers VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value',
+                (identity, encode(trigger)),
+            )
             if reason in SKIP_REASONS:
                 counts = self.meta('opening_skip_counts', {})
                 counts[reason] = counts.get(reason, 0)+1
@@ -3596,7 +3969,7 @@ class Store(PublicStore):
 
     def mark_watching(self, identity):
         with self.transaction():
-            updated = self.db.execute("""UPDATE triggers SET value=json_set(value,'$.watching',json('true'))
+            updated = self._trusted_exec_exact_locked("""UPDATE triggers SET value=json_set(value,'$.watching',json('true'))
                 WHERE id=? AND json_extract(value,'$.skip_reason') IS NULL
                 AND json_extract(value,'$.pair_id') IS NULL""", (identity,))
             if updated.rowcount != 1:
@@ -3610,7 +3983,7 @@ class Store(PublicStore):
 
     def complete_watch_open(self, identity, pair_id):
         with self.transaction():
-            updated = self.db.execute("""UPDATE triggers SET value=json_set(value,'$.watching',json('false'),'$.pair_id',?)
+            updated = self._trusted_exec_exact_locked("""UPDATE triggers SET value=json_set(value,'$.watching',json('false'),'$.pair_id',?)
                 WHERE id=? AND json_extract(value,'$.watching')=1 AND json_extract(value,'$.skip_reason') IS NULL""",
                 (pair_id, identity))
             if updated.rowcount != 1:
@@ -3672,7 +4045,9 @@ class Store(PublicStore):
                     ).fetchone()[0]
                     deleted = 0
                     for (eid,) in to_delete:
-                        deleted += self.db.execute(event_delete_sql, (eid, cutoff, cur_latest_rec)).rowcount
+                        deleted += self._trusted_exec_exact_locked(
+                            event_delete_sql, (eid, cutoff, cur_latest_rec)
+                        ).rowcount
                 pruned_events += deleted
                 latest_rec = cur_latest_rec
                 if deleted == len(to_delete):
@@ -3717,9 +4092,10 @@ class Store(PublicStore):
             with active_transaction(self, active) as accepted:
                 if not accepted:
                     return pruned_events, pruned_triggers
-                _, batch_unparseable, dirty_has_more, after_dirty_id = _sync_pair_extra_trigger_refs(
-                    self.db, limit=256, after_pair_id=after_dirty_id
-                )
+                with self._trusted_write_locked():
+                    _, batch_unparseable, dirty_has_more, after_dirty_id = _sync_pair_extra_trigger_refs(
+                        self.db, limit=256, after_pair_id=after_dirty_id
+                    )
             if batch_unparseable:
                 dirty_unparseable = True
             if not dirty_has_more:
@@ -3797,7 +4173,8 @@ class Store(PublicStore):
                 with active_transaction(self, active) as accepted:
                     if not accepted:
                         return pruned_events, pruned_triggers
-                    _, sync_unparseable, sync_has_more, _ = _sync_pair_extra_trigger_refs(self.db, limit=256)
+                    with self._trusted_write_locked():
+                        _, sync_unparseable, sync_has_more, _ = _sync_pair_extra_trigger_refs(self.db, limit=256)
                     if sync_unparseable or sync_has_more:
                         abort_dirty = True
                         deleted = 0
@@ -3818,7 +4195,7 @@ class Store(PublicStore):
                             if (self.db.execute(trig_link_sql, (tid,)).fetchone() is not None
                                     or self.db.execute(trig_extra_sql, (tid,)).fetchone() is not None):
                                 continue
-                            deleted += self.db.execute(
+                            deleted += self._trusted_exec_exact_locked(
                                 'DELETE FROM triggers WHERE id=? AND value=?', (tid, raw_val)
                             ).rowcount
                 if abort_dirty:

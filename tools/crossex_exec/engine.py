@@ -162,6 +162,8 @@ _WS_PEER_PREFETCH_CACHE_MAX = 256
 _WS_PEER_PREFETCH_COOLDOWN_MAX = 512
 _WS_PEER_PREFETCH_CLOCK_DRIFT_S = 0.5
 _WS_PEER_SHADOW_QUIET_MAX_AGE_S = 5.0
+_OPTW3_BLOCKED_BASES = PRE_IPO_BASES | COMMODITY_BASES
+_DEC_ONE = dec(1)
 
 
 def _ws_sync_peer_prefetch_mode() -> str:
@@ -1467,7 +1469,8 @@ class Engine:
                             raise ValueError('open_gate_changed')
                     rel_ev = self._check_outlier(limits, instruments, pair['last_books'],
                                                  references, pricing['excess_bps'], self.clock(), fx_band=fx_band,
-                                                 allow_optw3_rescue=not (has_rel_grant or (f_rel_dec and f_rel_dec.used_favorable)))
+                                                 allow_optw3_rescue=not (has_rel_grant or (f_rel_dec and f_rel_dec.used_favorable)),
+                                                 allow_shadow_diag=False)
                     if isinstance(rel_ev, dict):
                         open_ev = pair.get('outlier_at_open')
                         open_rule = open_ev.get('optw3_rule') if isinstance(open_ev, dict) else None
@@ -2530,34 +2533,60 @@ class Engine:
             try:
                 with store.lock:
                     if not store.db.in_transaction or store._in_clean_read_snapshot() or store._in_clean_prewrite_txn():
-                        rows = store.db.execute(
-                            "SELECT key, rev FROM meta_revision "
-                            "WHERE key IN ('mapping', 'universe_decisions', 'symbol_mappings')"
-                        ).fetchall()
-                        rev_map = {r[0]: r[1] for r in rows}
-                        cache_key = (
-                            id(universe), id(store), id(store.db),
-                            rev_map.get('mapping', 0),
-                            rev_map.get('universe_decisions', 0),
-                            rev_map.get('symbol_mappings', 0),
-                        )
-                        cached = getattr(self, '_optw3_confirmed_cache', None)
-                        if cached is not None and cached[0] == cache_key:
-                            return cached[1]
+                        sv_row = store.db.execute("PRAGMA main.schema_version").fetchone()
+                        tsv_row = store.db.execute("PRAGMA temp.schema_version").fetchone()
+                        if (sv_row is not None and len(sv_row) == 1 and type(sv_row[0]) is int
+                                and tsv_row is not None and len(tsv_row) == 1 and type(tsv_row[0]) is int
+                                and store._orders_triggers_intact_locked(sv_row[0], tsv_row[0])):
+                            rows = store.db.execute(
+                                "SELECT key, rev FROM main.meta_revision "
+                                "WHERE key IN ('mapping', 'universe_decisions', 'symbol_mappings')"
+                            ).fetchall()
+                            rev_map = {r[0]: r[1] for r in rows}
+                            cache_key = (
+                                id(universe), id(store), id(store.db),
+                                sv_row[0], tsv_row[0],
+                                rev_map.get('mapping', 0),
+                                rev_map.get('universe_decisions', 0),
+                                rev_map.get('symbol_mappings', 0),
+                            )
+                            cached = getattr(self, '_optw3_confirmed_cache', None)
+                            if cached is not None and cached[0] == cache_key:
+                                return cached[1]
+                        else:
+                            self._optw3_confirmed_cache = None
             except Exception:
                 cache_key = None
+                self._optw3_confirmed_cache = None
+        if cache_key is None:
+            self._optw3_confirmed_cache = None
         confirmed = {}
         try:
             for mapping in mappings_fn():
-                if isinstance(mapping, dict) and mapping.get('status') == 'confirmed':
+                if not isinstance(mapping, dict):
+                    return None
+                if mapping.get('status') == 'confirmed':
                     base = mapping.get('base')
-                    for leg in mapping.get('legs') or ():
+                    if not isinstance(base, str) or not base.strip():
+                        return None
+                    legs = mapping.get('legs')
+                    if legs is None:
+                        continue
+                    if not isinstance(legs, (list, tuple)):
+                        return None
+                    for leg in legs:
+                        if not isinstance(leg, dict):
+                            return None
                         mk = leg.get('market_key')
                         qm = leg.get('quantity_multiplier')
-                        if mk and base and qm is not None:
-                            confirmed[mk] = (base, dec(qm))
+                        if not isinstance(mk, str) or not mk.strip() or qm is None or isinstance(qm, bool):
+                            return None
+                        qm_d = dec(qm)
+                        if not qm_d.is_finite() or qm_d <= 0:
+                            return None
+                        confirmed[mk] = (base, qm_d)
         except Exception:
-            return {}
+            return None
         if cache_key is not None:
             frozen = MappingProxyType(confirmed)
             self._optw3_confirmed_cache = (cache_key, frozen)
@@ -2592,29 +2621,118 @@ class Engine:
         except Exception:
             return None
 
+    @staticmethod
+    def _optw3_valid_mapping_entry(mk, inst, confirmed, *, require_mk_match=True):
+        """严格校验单条目录/WS 合约条目与 confirmed 映射项；任何字段缺失、空白、键失配或非有限/非正倍率均 fail-closed 返回 None。"""
+        if inst is None or not isinstance(confirmed, (dict, MappingProxyType)):
+            return None
+        market = getattr(inst, 'market', None)
+        spec = getattr(inst, 'spec', None)
+        if market is None or spec is None:
+            return None
+        ex = getattr(market, 'exchange', None)
+        mkey = getattr(market, 'key', None)
+        raw_sym = getattr(market, 'raw_symbol', None)
+        spec_base = getattr(spec, 'base', None)
+        spec_quote = getattr(spec, 'quote', None)
+        if (not isinstance(ex, str) or not ex.strip()
+                or not isinstance(mkey, str) or not mkey.strip()
+                or not isinstance(raw_sym, str) or not raw_sym.strip()
+                or not isinstance(spec_base, str) or not spec_base.strip()
+                or not isinstance(spec_quote, str) or not spec_quote.strip()):
+            return None
+        if require_mk_match and mk != mkey:
+            return None
+        try:
+            raw_mult = getattr(inst, 'multiplier', None)
+            if raw_mult is None or isinstance(raw_mult, bool):
+                return None
+            mult_d = dec(raw_mult)
+            if not mult_d.is_finite() or mult_d <= 0:
+                return None
+        except (TypeError, ValueError, ArithmeticError):
+            return None
+        conf = confirmed.get(mkey)
+        if conf is not None:
+            if (not isinstance(conf, (tuple, list)) or len(conf) != 2
+                    or not isinstance(conf[0], str) or not conf[0].strip()
+                    or isinstance(conf[1], bool)):
+                return None
+            try:
+                k_i = dec(conf[1])
+            except (TypeError, ValueError, ArithmeticError):
+                return None
+            if not k_i.is_finite() or k_i <= 0:
+                return None
+            ref_base = conf[0]
+        else:
+            ref_base, k_i = spec_base, _DEC_ONE
+        return ex, mkey, raw_sym, spec_base, spec_quote, ref_base, k_i, mult_d
+
+    def _optw3_unique_peers_for_base(self, base, target_exchanges, confirmed, market_mapping, *,
+                                     require_usdt=True, include_identity=False):
+        """单遍扫描 market_mapping 收集目标交易所集合的唯一活跃非黑名单合约；
+        在按 base 提前跳过 alias 之前严格校验每条记录及 confirmed 映射合法性，任何损坏条目一律 fail-closed 返回 None。"""
+        if not isinstance(market_mapping, (dict, MappingProxyType)) or not isinstance(confirmed, (dict, MappingProxyType)):
+            return None
+        target_set = set(target_exchanges)
+        if not target_set:
+            return {}
+        matched_by_ex = {}
+        for mk, inst in market_mapping.items():
+            parsed = self._optw3_valid_mapping_entry(mk, inst, confirmed, require_mk_match=True)
+            if parsed is None:
+                return None
+            ex, mkey, raw_sym, spec_base, spec_quote, ref_base, k_i, mult_d = parsed
+            if ex not in target_set or inst.trading_blocked or inst.category in ('pre_ipo', 'commodity'):
+                continue
+            if ref_base != base:
+                continue
+            if alias(spec_base)[0] in _OPTW3_BLOCKED_BASES:
+                continue
+            matched_by_ex.setdefault(ex, []).append((inst, k_i, (mkey, raw_sym, spec_base, spec_quote, mult_d, k_i)))
+        result = {}
+        for ex, matched in matched_by_ex.items():
+            if len(matched) != 1:
+                continue
+            inst, k_i, ident = matched[0]
+            if k_i <= 0:
+                continue
+            if require_usdt and (ex not in BATCH_URLS or ident[3] != 'USDT'):
+                continue
+            result[ex] = (inst, k_i, ident) if include_identity else (inst, k_i)
+        return result
+
+    def _optw3_ws_peer_identities(self, base, target_set, confirmed, ws_markets):
+        """单遍扫描 ws_markets 并冻结每所唯一活跃 USDT 旁观合约的完整身份快照（含键匹配与原始 base）；任何损坏条目均 fail-closed 返回 None。"""
+        if not isinstance(ws_markets, (dict, MappingProxyType)) or not ws_markets:
+            return None
+        ws_by_ex = {}
+        for mk_w, inst in ws_markets.items():
+            parsed_w = self._optw3_valid_mapping_entry(mk_w, inst, confirmed, require_mk_match=True)
+            if parsed_w is None:
+                return None
+            ex_w, mkey_w, raw_sym_w, spec_base_w, spec_quote_w, ref_base, k_i, mult_w = parsed_w
+            if (ex_w not in target_set or spec_quote_w != 'USDT'
+                    or inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')):
+                continue
+            if ref_base != base or k_i <= 0:
+                continue
+            if alias(spec_base_w)[0] in _OPTW3_BLOCKED_BASES:
+                continue
+            ws_by_ex.setdefault(ex_w, []).append((inst, k_i, (mkey_w, raw_sym_w, spec_base_w, spec_quote_w, mult_w, k_i)))
+        return {
+            ex: matched[0] for ex, matched in ws_by_ex.items() if len(matched) == 1
+        }
+
     def _optw3_unique_peer_inst(self, base, ex, confirmed, market_mapping, *, require_usdt=True):
         """校验目标交易所在 base 下存在唯一活跃、非黑名单合约（跨报价全集防歧义），可选要求 USDT 与 BATCH_URLS。"""
-        if not isinstance(market_mapping, dict):
+        found = self._optw3_unique_peers_for_base(
+            base, (ex,), confirmed, market_mapping, require_usdt=require_usdt,
+        )
+        if not found:
             return None, None
-        matched = []
-        for mk, inst in market_mapping.items():
-            if inst is None or getattr(inst, 'market', None) is None or getattr(inst, 'spec', None) is None:
-                return None, None
-            if (inst.market.exchange != ex or inst.trading_blocked
-                    or inst.category in ('pre_ipo', 'commodity')
-                    or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
-                continue
-            ref_base, k_i = confirmed.get(mk, (inst.spec.base, dec(1)))
-            if ref_base == base:
-                matched.append((inst, k_i))
-        if len(matched) != 1:
-            return None, None
-        inst, k_i = matched[0]
-        if k_i <= 0:
-            return None, None
-        if require_usdt and (ex not in BATCH_URLS or inst.spec.quote != 'USDT'):
-            return None, None
-        return inst, k_i
+        return found.get(ex, (None, None))
 
     def _count_ws_peer_prefetch_diag(self, key):
         lock = getattr(self, '_ws_peer_prefetch_lock', None)
@@ -2640,6 +2758,13 @@ class Engine:
         cache = getattr(self, '_ws_peer_rest_cache', None)
         if lock is None or cache is None:
             return None
+        try:
+            exp_mk = peer_inst.market.key
+            exp_raw_sym = peer_inst.market.raw_symbol
+            exp_mult = peer_inst.multiplier
+            exp_k = k_peer
+        except Exception:
+            return None
         key = (base, ex)
         with lock:
             if getattr(self, '_ws_peer_prefetch_closed', False):
@@ -2649,10 +2774,10 @@ class Engine:
             if rec is None:
                 return None
             if (rec['gen'] != cur_gen
-                    or rec['market_key'] != peer_inst.market.key
-                    or rec['raw_symbol'] != peer_inst.market.raw_symbol
-                    or rec['multiplier'] != peer_inst.multiplier
-                    or rec['k_peer'] != k_peer):
+                    or rec['market_key'] != exp_mk
+                    or rec['raw_symbol'] != exp_raw_sym
+                    or rec['multiplier'] != exp_mult
+                    or rec['k_peer'] != exp_k):
                 if cache.get(key) is rec:
                     cache.pop(key, None)
                 return None
@@ -2823,20 +2948,24 @@ class Engine:
         missing_old = [ex for ex in old_outliers if ex not in covered]
         if len(missing_old) > 2:
             return 0
-        # 先筛选合格可请求合约，再按旧异常所优先、实际提交限额补位，避免前排歧义合约挡住合格所。
-        eligible_required = []
-        for ex in missing_old:
-            peer_inst, k_peer = self._optw3_unique_peer_inst(base, ex, confirmed, market_mapping, require_usdt=True)
-            if peer_inst is not None:
-                eligible_required.append((ex, peer_inst, k_peer))
-        eligible_optional = []
-        if len(covered) + len(missing_old) < 2:
-            for ex in sorted(cex_mids):
-                if ex in venues or ex in covered or ex in missing_old:
-                    continue
-                peer_inst, k_peer = self._optw3_unique_peer_inst(base, ex, confirmed, market_mapping, require_usdt=True)
-                if peer_inst is not None:
-                    eligible_optional.append((ex, peer_inst, k_peer))
+        # 先单遍筛选合格可请求合约，再按旧异常所优先、实际提交限额补位，避免前排歧义合约挡住合格所。
+        optional_ex = (
+            [ex for ex in sorted(cex_mids) if ex not in venues and ex not in covered and ex not in missing_old]
+            if len(covered) + len(missing_old) < 2 else []
+        )
+        probe_ex = tuple(missing_old) + tuple(optional_ex)
+        found_peers = (
+            self._optw3_unique_peers_for_base(base, probe_ex, confirmed, market_mapping, require_usdt=True)
+            if probe_ex else {}
+        )
+        if not found_peers:
+            return 0
+        eligible_required = [
+            (ex, found_peers[ex][0], found_peers[ex][1]) for ex in missing_old if ex in found_peers
+        ]
+        eligible_optional = [
+            (ex, found_peers[ex][0], found_peers[ex][1]) for ex in optional_ex if ex in found_peers
+        ]
         ordered_candidates = eligible_required + eligible_optional
         if not ordered_candidates:
             return 0
@@ -2904,11 +3033,14 @@ class Engine:
 
     def _optw3_collect_ws_peers(self, base, venues, target_exchanges, limits, now, confirmed, *,
                                 books=None, required_exchanges=frozenset(), ref_mids=None,
-                                allow_rest_cache=False, quiet_ws_max_age=None):
+                                allow_rest_cache=False, quiet_ws_max_age=None, recheck_confirmed=False):
         ws_books = getattr(self, 'ws_books', None)
         ws_markets = getattr(self, 'ws_markets', None)
         market_mapping = getattr(getattr(self, 'market', None), 'mapping', None)
-        if ws_books is None or not ws_markets or not hasattr(ws_books, 'read_books'):
+        if (ws_books is None or not isinstance(ws_markets, (dict, MappingProxyType))
+                or not ws_markets or not hasattr(ws_books, 'read_books')):
+            return {}, None, None, None, {}, {}
+        if not isinstance(market_mapping, (dict, MappingProxyType)) or not market_mapping:
             return {}, None, None, None, {}, {}
         try:
             max_age = float(limits.book_age_seconds)
@@ -2934,41 +3066,35 @@ class Engine:
             if t0 is None or t1 is None or abs(t0 - t1) * 1000.0 > max_skew:
                 return {}, None, None, None, {}, {}
             leg_ts = (t0, t1)
+        non_venue_targets = [ex for ex in target_exchanges if ex not in venues]
+        if not non_venue_targets:
+            return {}, None, None, leg_ts, {}, {}
+        # 每次基于实时目录做单遍无状态扫描（避免跨阶段复用缓存被原地修改绕过），读盘前即冻结目录与 WS 双方完整身份与倍率快照。
+        unique_by_ex = self._optw3_unique_peers_for_base(
+            base, non_venue_targets, confirmed, market_mapping, require_usdt=False, include_identity=True,
+        )
+        if not unique_by_ex:
+            return {}, None, None, leg_ts, {}, {}
+        eligible_targets = [ex for ex in non_venue_targets if ex in unique_by_ex]
+        if not eligible_targets:
+            return {}, None, None, leg_ts, {}, {}
+        eligible_set = set(eligible_targets)
+        ws_by_ex = self._optw3_ws_peer_identities(base, eligible_set, confirmed, ws_markets)
+        if ws_by_ex is None:
+            return {}, None, None, leg_ts, {}, {}
         candidates = []
+        cand_identities = {}
+        ws_cand_identities = {}
         ws_covered = set()
         read_quiet = getattr(ws_books, 'read_quiet_peer_book', None) if quiet_ws_max_age is not None else None
-        for ex in target_exchanges:
-            if ex in venues:
-                continue
-            # 确认该交易所在 base 下跨全部报价无双原生合约歧义（严格保留 A1 原歧义语义）。
-            unique_inst = None
-            unique_k = None
-            if isinstance(market_mapping, dict):
-                unique_inst, unique_k = self._optw3_unique_peer_inst(
-                    base, ex, confirmed, market_mapping, require_usdt=False,
-                )
-                if unique_inst is None:
-                    continue
-            matched = []
-            for inst in ws_markets.values():
-                if (inst.market.exchange != ex or inst.spec.quote != 'USDT'
-                        or inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
-                        or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
-                    continue
-                ref_base, k_i = confirmed.get(inst.market.key, (inst.spec.base, dec(1)))
-                if ref_base == base and k_i > 0:
-                    matched.append((inst, k_i))
+        for ex in eligible_targets:
+            unique_inst, unique_k, unique_id = unique_by_ex[ex]
+            ws_entry = ws_by_ex.get(ex)
             got_ws = False
-            if len(matched) == 1:
-                peer_inst, k_peer = matched[0]
-                # 目录存在时核对 WS 订阅合约与当前目录唯一合约完全同身份，防止目录换约后旧 WS 订阅串味。
-                ws_identity_ok = (
-                    unique_inst is None
-                    or (peer_inst.market.key == unique_inst.market.key
-                        and peer_inst.market.raw_symbol == unique_inst.market.raw_symbol
-                        and peer_inst.multiplier == unique_inst.multiplier
-                        and k_peer == unique_k)
-                )
+            if ws_entry is not None:
+                peer_inst, k_peer, ws_id = ws_entry
+                # 仅比较读盘前冻结的完整身份元组（key/raw_symbol/spec.base/spec.quote/multiplier/k_i），绝不在读盘后再直接访问易变属性。
+                ws_identity_ok = (ws_id == unique_id)
                 if ws_identity_ok:
                     try:
                         p_book = None
@@ -2989,8 +3115,8 @@ class Engine:
                                     elif (max(leg_ts[0], leg_ts[1], p_ts) - min(leg_ts[0], leg_ts[1], p_ts)) * 1000.0 > eff_peer_skew:
                                         ts_ok = False
                                 if ts_ok:
-                                    # ws_books.read_books 已按 peer_inst.multiplier 转为 common_book，再乘 m/k 归算至 baseline_quotes 单位。
-                                    mid_val = ((bid + ask) / 2) * peer_inst.multiplier / k_peer
+                                    # ws_books.read_books 已按 peer_inst.multiplier 转为 common_book，再乘冻结倍率 mult/k 归算至 baseline_quotes 单位。
+                                    mid_val = ((bid + ask) / 2) * ws_id[4] / k_peer
                                     ratio_ok = True
                                     if isinstance(ref_mids, dict) and ex in ref_mids:
                                         orig_mid = ref_mids[ex]
@@ -2998,20 +3124,75 @@ class Engine:
                                             ratio_ok = False
                                     if ratio_ok:
                                         candidates.append((ex, mid_val, p_ts, 'ws'))
+                                        cand_identities[ex] = unique_id
+                                        ws_cand_identities[ex] = ws_id
                                         ws_covered.add(ex)
                                         got_ws = True
                     except Exception:
                         pass
-            # WS 始终优先；仅当 WS 未覆盖该所且启用非阻塞 REST 旁观预取时，读取严格校验的 USDT/CEX REST 实时缓存。
-            if (not got_ws and allow_rest_cache and unique_inst is not None and unique_k is not None
-                    and ex in BATCH_URLS and unique_inst.spec.quote == 'USDT'):
-                cached = self._read_ws_peer_rest_cache(base, ex, unique_inst, unique_k, ref_mids, now, max_age)
+            # WS 始终优先；仅当 WS 未覆盖该所且启用非阻塞 REST 旁观预取时，读取严格校验的 USDT/CEX REST 实时缓存（使用冻结身份避免读盘后二次访问实时属性）。
+            if (not got_ws and allow_rest_cache and ex in BATCH_URLS and unique_id[3] == 'USDT'):
+                frozen_peer = SimpleNamespace(
+                    market=SimpleNamespace(exchange=ex, key=unique_id[0], raw_symbol=unique_id[1]),
+                    spec=SimpleNamespace(base=unique_id[2], quote=unique_id[3]),
+                    multiplier=unique_id[4],
+                )
+                try:
+                    cached = self._read_ws_peer_rest_cache(
+                        base, ex, frozen_peer, unique_k, ref_mids, now, max_age,
+                    )
+                except Exception:
+                    cached = None
                 if cached is not None:
                     mid_val, p_ts = cached
                     if (leg_ts is None
                             or (max(leg_ts[0], leg_ts[1], p_ts) - min(leg_ts[0], leg_ts[1], p_ts)) * 1000.0 <= eff_peer_skew):
                         candidates.append((ex, mid_val, p_ts, 'rest'))
+                        cand_identities[ex] = unique_id
         if not candidates:
+            return {}, None, None, leg_ts, {}, {}
+        # 采集后同时复核最新 confirmed 映射、实时目录与实时 WS 订阅的唯一性与完整身份（含 spec.base/spec.quote/multiplier）。
+        try:
+            live_confirmed = confirmed
+            if recheck_confirmed and getattr(self, 'universe', None) is not None:
+                live_confirmed = self._optw3_confirmed_map()
+                if live_confirmed is None or live_confirmed != confirmed:
+                    return {}, None, None, leg_ts, {}, {}
+            live_mapping = getattr(getattr(self, 'market', None), 'mapping', None)
+            unique_after = self._optw3_unique_peers_for_base(
+                base, [item[0] for item in candidates], live_confirmed, live_mapping,
+                require_usdt=False, include_identity=True,
+            )
+            if not unique_after:
+                return {}, None, None, leg_ts, {}, {}
+            verified_candidates = []
+            for item in candidates:
+                ex_c = item[0]
+                after_entry = unique_after.get(ex_c)
+                if after_entry is None or after_entry[2] != cand_identities.get(ex_c):
+                    continue
+                verified_candidates.append(item)
+            candidates = verified_candidates
+            if not candidates:
+                return {}, None, None, leg_ts, {}, {}
+            ws_sources = {item[0] for item in candidates if item[3] == 'ws'}
+            if ws_sources:
+                live_ws = getattr(self, 'ws_markets', None)
+                ws_after = self._optw3_ws_peer_identities(base, ws_sources, live_confirmed, live_ws)
+                if not ws_after:
+                    return {}, None, None, leg_ts, {}, {}
+                verified_ws = []
+                for item in candidates:
+                    if item[3] == 'ws':
+                        ex_c = item[0]
+                        after_ws = ws_after.get(ex_c)
+                        if after_ws is None or after_ws[2] != ws_cand_identities.get(ex_c):
+                            continue
+                    verified_ws.append(item)
+                candidates = verified_ws
+                if not candidates:
+                    return {}, None, None, leg_ts, {}, {}
+        except Exception:
             return {}, None, None, leg_ts, {}, {}
         # 整组最优时间窗枚举（CEX 旁观所 <=4）：优先完整覆盖旧异常旁观所，再最大化合格旁观数并最小化跨度。
         if leg_ts is not None:
@@ -3076,7 +3257,7 @@ class Engine:
         # A1 严格保持原 WS 窗口语义，绝不混入 REST 缓存或静默窗口。
         peers, _, _, _, _, _ = self._optw3_collect_ws_peers(
             base, venues, outlier_peers, limits, now, confirmed, books=books,
-            required_exchanges=outlier_peers, allow_rest_cache=False,
+            required_exchanges=outlier_peers, allow_rest_cache=False, recheck_confirmed=True,
         )
         return peers
 
@@ -3084,7 +3265,7 @@ class Engine:
                                      quiet_ws_max_age=None):
         f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
         f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
-        if f0 != dec(1) or f1 != dec(1):
+        if f0 != _DEC_ONE or f1 != _DEC_ONE:
             return None
         venues = tuple(i.market.exchange for i in instruments)
         target_peers = [ex for ex in mids if ex not in venues]
@@ -3104,7 +3285,7 @@ class Engine:
         peer_mids, ref_at, skew_ms, leg_ts, peer_ts, peer_sources = self._optw3_collect_ws_peers(
             base, venues, target_peers, limits, now, confirmed, books=books,
             required_exchanges=old_outliers, ref_mids=mids,
-            allow_rest_cache=allow_rest, quiet_ws_max_age=quiet_ws_max_age,
+            allow_rest_cache=allow_rest, quiet_ws_max_age=quiet_ws_max_age, recheck_confirmed=True,
         )
         if not peer_mids or ref_at is None or leg_ts is None:
             return None
@@ -3145,7 +3326,7 @@ class Engine:
                 dec_fn = getattr(universe, '_decisions_ro', None) or getattr(universe, '_decisions', None)
                 if callable(dec_fn):
                     raw_dec = dec_fn()
-                    if raw_dec is not None and not isinstance(raw_dec, dict):
+                    if raw_dec is not None and not isinstance(raw_dec, (dict, MappingProxyType)):
                         return None
                     decisions = raw_dec or {}
             target_alias = alias(base)[0]
@@ -3162,15 +3343,15 @@ class Engine:
                 if ex not in BATCH_URLS or getattr(mkt, 'market_type', None) != 'future' or getattr(spec, 'quote', None) != 'USDT':
                     continue
                 dec_row = decisions.get(spec.base)
-                if dec_row is not None and not isinstance(dec_row, dict):
+                if dec_row is not None and not isinstance(dec_row, (dict, MappingProxyType)):
                     return None
                 if (inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
-                        or alias(spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES
+                        or alias(spec.base)[0] in _OPTW3_BLOCKED_BASES
                         or (dec_row and dec_row.get('category') in ('pre_ipo', 'commodity'))):
                     continue
                 # 仅在通过活跃与黑名单过滤后才计入该所活跃目录证明，防止仅剩禁交易合约的所误算为目录健康。
                 all_mapping_cex.add(ex)
-                conf_entry = confirmed.get(mk, (spec.base, dec(1))) if isinstance(confirmed, dict) else (spec.base, dec(1))
+                conf_entry = confirmed.get(mk, (spec.base, _DEC_ONE)) if isinstance(confirmed, (dict, MappingProxyType)) else (spec.base, _DEC_ONE)
                 if not isinstance(conf_entry, (tuple, list)) or len(conf_entry) != 2:
                     return None
                 ref_base, k_raw = conf_entry
@@ -3222,16 +3403,23 @@ class Engine:
         last_tickers = getattr(market, '_last_ticker_rows', None)
         if not isinstance(market_mapping, dict) or not isinstance(last_tickers, dict):
             return None
-        # 校验该交易所在本 base 下仅此唯一活跃合约，杜绝因双合约歧义被 sample_quotes 主动剔除却误判为静默。
+        # 校验该交易所在本 base 下仅此唯一活跃合约，先校验条目身份/quote/base/confirmed 合法性，杜绝损坏条目被跳过。
+        if not isinstance(confirmed, (dict, MappingProxyType)):
+            return None
         same_ex_keys = []
         for mk, inst in market_mapping.items():
-            if (inst.market.exchange != m_inst.market.exchange or inst.trading_blocked
-                    or inst.category in ('pre_ipo', 'commodity')
-                    or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
+            parsed_m = self._optw3_valid_mapping_entry(mk, inst, confirmed, require_mk_match=True)
+            if parsed_m is None:
+                return None
+            ex_m, _, _, spec_base_m, _, ref_base, _, _ = parsed_m
+            if (ex_m != m_inst.market.exchange or inst.trading_blocked
+                    or inst.category in ('pre_ipo', 'commodity')):
                 continue
-            ref_base, _ = confirmed.get(mk, (inst.spec.base, dec(1)))
-            if ref_base == base:
-                same_ex_keys.append(mk)
+            if ref_base != base:
+                continue
+            if alias(spec_base_m)[0] in _OPTW3_BLOCKED_BASES:
+                continue
+            same_ex_keys.append(mk)
         if same_ex_keys != [m_inst.market.key]:
             return None
         quote_obs = getattr(market, '_last_quote_observations', None)
@@ -3303,7 +3491,7 @@ class Engine:
         return lookup
 
     def _check_outlier(self, limits, instruments, books, references, excess_bps, now, *, fx_band=None,
-                       allow_optw3_rescue=True, record_diag=True, _sync_cache=None):
+                       allow_optw3_rescue=True, record_diag=True, _sync_cache=None, allow_shadow_diag=True):
         venues = tuple(i.market.exchange for i in instruments)
         needs_dex_fx = any(i.spec.quote != 'USDT' or i.market.exchange not in BATCH_URLS for i in instruments)
         if not needs_dex_fx:
@@ -3355,6 +3543,8 @@ class Engine:
 
                 base = instruments[0].base
                 confirmed = self._optw3_confirmed_map()
+                if confirmed is None:
+                    raise orig_err
                 b_mids = mids
 
                 # A 级（Wave 3B + 原单旁观纠偏）：当存在 >=2 个实时旁观所时以全同步快照 A2 为准，严防旧单旁观路径绕过 A2 拒绝。
@@ -3463,7 +3653,7 @@ class Engine:
                                         raise orig_err
                                     if record_diag:
                                         self._record_optw3_diag(f'ws_sync:{sub3}')
-                                        if sub3 == 'ws_sync_3v_rest_only':
+                                        if allow_shadow_diag and sub3 == 'ws_sync_3v_rest_only':
                                             # 严格全覆盖 REST-only 独立只读影子统计，绝不放行。
                                             ev3_rest, _, _ = evaluate_ws_synchronized_outlier(
                                                 venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
@@ -3480,7 +3670,7 @@ class Engine:
                                             )
                                             if ev3_rest is not None:
                                                 self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v_rest')
-                                elif record_diag and bound_path != 'a2_sync_3v':
+                                elif record_diag and allow_shadow_diag and bound_path != 'a2_sync_3v':
                                     if mode_3v == 'shadow':
                                         # 显式 shadow 模式严格执行与 live 一致的目录全覆盖证明，消除假阳性。
                                         exp_s = self._optw3_expected_cex_venues(base, instruments, confirmed)
@@ -3546,8 +3736,8 @@ class Engine:
                                                 )
                                     except (TypeError, ValueError, ArithmeticError):
                                         pass
-                        # 只读 shadow 5s 静默旁观诊断（仅观测，绝不参与 live 放行）。
-                        if (record_diag and not a2_authoritative_reject and bound_path != 'a2_sync_3v'
+                        # 只读 shadow 5s 静默旁观诊断（仅观测，绝不参与 live 放行；持放行锁时跳过）。
+                        if (record_diag and allow_shadow_diag and not a2_authoritative_reject and bound_path != 'a2_sync_3v'
                                 and hasattr(getattr(self, 'ws_books', None), 'read_quiet_peer_book')):
                             q_ctx = self._optw3_ws_sync_peer_snapshot(
                                 base, instruments, books, mids, limits, now, confirmed,
@@ -3600,8 +3790,9 @@ class Engine:
                                     # A 级 live 已拿到更鲜的实时旁观价却被严格门禁拒绝，后续 B 级绝不可退回已被否定的旧快照。
                                     b_mids = updated_mids
 
-                # B 级：5 所旁观多数共识容错（与 F 级严格互斥）。
-                if orig_err.reason == 'not_single_venue_outlier' and mode_b in ('shadow', 'live'):
+                # B 级：5 所旁观多数共识容错（与 F 级严格互斥；持放行锁时跳过纯 shadow SQLite 历史评估）。
+                if orig_err.reason == 'not_single_venue_outlier' and (
+                        mode_b == 'live' or (mode_b == 'shadow' and allow_shadow_diag)):
                     f0 = self._optw3_leg_ref_factor(instruments[0], base, confirmed)
                     f1 = self._optw3_leg_ref_factor(instruments[1], base, confirmed)
                     if f0 is not None and f1 is not None:
@@ -3625,8 +3816,9 @@ class Engine:
                                     self._record_optw3_diag('live_rescued:peer_consensus_5v')
                                 return b_ev
 
-                # C 级：3 所主所共识下的单缺失交易腿恢复（与 F 级严格互斥）。
-                if orig_err.reason == 'too_few_venues' and mode_c in ('shadow', 'live'):
+                # C 级：3 所主所共识下的单缺失交易腿恢复（与 F 级严格互斥；持放行锁时跳过纯 shadow 诊断）。
+                if orig_err.reason == 'too_few_venues' and (
+                        mode_c == 'live' or (mode_c == 'shadow' and allow_shadow_diag)):
                     proof = self._optw3_missing_leg_proof(base, instruments, mids, now, confirmed)
                     if record_diag:
                         if proof is None:
@@ -8926,7 +9118,8 @@ class Engine:
             allow_rescue = not has_f_grant
             release_sync_cache = {}
             release_ev = self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band,
-                                             allow_optw3_rescue=allow_rescue, _sync_cache=release_sync_cache)
+                                             allow_optw3_rescue=allow_rescue, _sync_cache=release_sync_cache,
+                                             allow_shadow_diag=False)
             # 放行时刻按最新盘口重算未扣缓冲的原始价差超额，同步双检单所异常贡献，绑定同一份实时参考快照。
             h_leg = reservation['hedge_leg']
             h_qty = dec(order['quantity']) * instruments[m].multiplier
@@ -8941,7 +9134,7 @@ class Engine:
             if raw_excess > excess:
                 raw_rel_ev = self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band,
                                                  allow_optw3_rescue=allow_rescue, record_diag=False,
-                                                 _sync_cache=release_sync_cache)
+                                                 _sync_cache=release_sync_cache, allow_shadow_diag=False)
                 if evidence_uses_optw3_rescue(raw_rel_ev) and not evidence_uses_optw3_rescue(release_ev):
                     release_ev = dict(release_ev, optw3_rule=raw_rel_ev['optw3_rule'],
                                       optw3_subreason=raw_rel_ev.get('optw3_subreason'))
