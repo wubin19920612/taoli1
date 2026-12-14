@@ -18,7 +18,7 @@ OPTW3_ENV_KEYS = {
     'favorable_funding': 'CROSSEX_OPTW3_FAVORABLE_FUNDING',
 }
 VALID_MODES = frozenset(('off', 'shadow', 'live'))
-RESCUE_RULES = frozenset(('peer_consensus_5v', 'missing_leg_3v', 'favorable_funding'))
+RESCUE_RULES = frozenset(('peer_consensus_5v', 'missing_leg_3v', 'favorable_funding', 'ws_sync_3v'))
 FAVORABLE_MIN_DIFF_BPS_H = dec('6')
 FAVORABLE_MAX_DIFF_BPS_H = dec('8')
 FAVORABLE_MAX_LEG_BPS_H = dec('5')
@@ -275,18 +275,29 @@ def evaluate_ws_synchronized_outlier(
     venues, books, mids, live_peer_mids, excess_bps, limits, *, now, ref_at,
     assembled_at=None, sync_skew_ms=None, min_live_peers=2,
     leg_ts=None, peer_ts=None, max_peer_skew_ms=None, peer_sources=None,
+    require_full_coverage=False, expected_venues=None, require_ws_only=False,
 ) -> tuple[dict | None, str, dict[str, Decimal] | None]:
     """用全同步实时 WS 盘口重建参考快照，消除 15-45s 静态 baseline_quotes 时钟错配。
 
     返回 (evidence_or_None, subreason, valid_sync_mids_or_None)：
     - 仅当同步快照本身通过法定实时所数、旧异常旁观全覆盖、组内偏斜与比例守卫时才返回 valid_sync_mids；
-      若该有效同步快照仍被严格单所异常门禁拒绝，调用方可据此锁定 B 级不再回退旧混拼快照。
+      若该有效同步快照仍被严格单所异常门禁拒绝，调用方可据此锁定不再回退旧混拼快照。
+    - 当 require_full_coverage=True（严格 3 所全覆盖模式）：
+      1) 必须提供由同轮完整目录与采集覆盖证明的 expected_venues（长度==3、全属 BATCH_URLS 且包含双腿），
+         且 set(orig_mids) == expected_venues 与 set(sync_mids) == expected_venues（零缺失旁观所）；
+      2) 强制禁止静默窗口扩展（max_peer_skew_ms is None）；
+      3) 强制提供完整 peer_sources、leg_ts 与 peer_ts，且逐个校验每个旁观所年龄 0 <= now - ts <= book_age_seconds；
+      4) 若 require_ws_only=True，唯一旁观所来源必须为 'ws'（否则返回 'ws_sync_3v_rest_only'）。
     """
     try:
         with risk_decimal_context():
             if not _cex_pair(venues) or not isinstance(live_peer_mids, dict):
                 return None, 'ws_sync_invalid', None
             if type(min_live_peers) is not int or min_live_peers < 1:
+                return None, 'ws_sync_invalid', None
+            if type(require_full_coverage) is not bool or type(require_ws_only) is not bool:
+                return None, 'ws_sync_invalid', None
+            if require_full_coverage and max_peer_skew_ms is not None:
                 return None, 'ws_sync_invalid', None
             max_skew_f = float(limits.book_skew_ms)
             if not (max_skew_f == max_skew_f and max_skew_f >= 0.0 and max_skew_f != float('inf')):
@@ -305,6 +316,15 @@ def evaluate_ws_synchronized_outlier(
             orig_mids = _snapshot(mids, cex_only=True)
             if not all(v in orig_mids for v in venues):
                 return None, 'ws_sync_missing_leg', None
+            exp_set = None
+            if require_full_coverage:
+                if not isinstance(expected_venues, (set, frozenset, list, tuple)):
+                    return None, 'ws_sync_3v_unproven_coverage', None
+                exp_set = frozenset(expected_venues)
+                if (len(exp_set) != 3 or not all(isinstance(ex, str) and ex in BATCH_URLS for ex in exp_set)
+                        or not all(v in exp_set for v in venues)
+                        or set(orig_mids) != exp_set):
+                    return None, 'ws_sync_3v_unproven_coverage', None
             threshold, required = _thresholds(limits, excess_bps)
             old_anchor = median(orig_mids.values())
             old_outlier_peers = {
@@ -329,10 +349,15 @@ def evaluate_ws_synchronized_outlier(
                 if not (RATIO_GUARD_LOW <= px / orig_mids[ex] <= RATIO_GUARD_HIGH):
                     return None, 'ws_sync_leg_ratio_guard', None
             sync_mids = {venues[0]: prices[0], venues[1]: prices[1], **valid_peers}
+            if require_full_coverage:
+                if len(valid_peers) != 1 or set(sync_mids) != exp_set:
+                    return None, 'ws_sync_3v_partial_coverage', None
             min_total = max(min_live_peers + 2, int(dec(limits.min_venues)))
             if len(valid_peers) < min_live_peers or len(sync_mids) < min_total:
                 return None, 'ws_sync_too_few_live_peers', None
             checked_sources = None
+            if require_full_coverage and peer_sources is None:
+                return None, 'ws_sync_invalid', None
             if peer_sources is not None:
                 if not isinstance(peer_sources, dict):
                     return None, 'ws_sync_invalid', None
@@ -342,18 +367,25 @@ def evaluate_ws_synchronized_outlier(
                     if src not in ('ws', 'rest'):
                         return None, 'ws_sync_invalid', None
                     checked_sources[ex] = src
-                if not any(src == 'ws' for src in checked_sources.values()):
-                    return None, 'ws_sync_no_ws_peer', None
+                if require_full_coverage and require_ws_only:
+                    if not all(src == 'ws' for src in checked_sources.values()):
+                        return None, 'ws_sync_3v_rest_only', None
+                elif not require_full_coverage:
+                    if not any(src == 'ws' for src in checked_sources.values()):
+                        return None, 'ws_sync_no_ws_peer', None
             # 基于实际进入 sync_mids 的交易所精确重算整组时间范围与偏斜门禁，避免被比例守卫剔除的所污染 ref_at/skew。
             eff_ref_at = ref_at
             eff_skew_ms = sync_skew_ms
+            if require_full_coverage and (leg_ts is None or peer_ts is None):
+                return None, 'ws_sync_invalid_ts', None
             if leg_ts is not None or peer_ts is not None:
                 if (not isinstance(leg_ts, (list, tuple)) or len(leg_ts) != 2
                         or not isinstance(peer_ts, dict)
                         or not all(ex in peer_ts for ex in valid_peers)):
                     return None, 'ws_sync_invalid_ts', None
                 l0, l1 = float(leg_ts[0]), float(leg_ts[1])
-                all_ts = [l0, l1] + [float(peer_ts[ex]) for ex in valid_peers]
+                peer_ts_vals = [float(peer_ts[ex]) for ex in valid_peers]
+                all_ts = [l0, l1] + peer_ts_vals
                 if not all(t == t and t != float('inf') and t != float('-inf') for t in all_ts):
                     return None, 'ws_sync_invalid_ts', None
                 # 交易双腿偏斜与鲜度永远严格受 limits.book_skew_ms / book_age_seconds 约束，绝不被旁观参数放宽。
@@ -364,6 +396,8 @@ def evaluate_ws_synchronized_outlier(
                         and max_leg_age_f != float('inf')):
                     return None, 'ws_sync_invalid_ts', None
                 if not (0.0 <= now_f - l0 <= max_leg_age_f and 0.0 <= now_f - l1 <= max_leg_age_f):
+                    return None, 'ws_sync_invalid_ts', None
+                if require_full_coverage and not all(0.0 <= now_f - pt <= max_leg_age_f for pt in peer_ts_vals):
                     return None, 'ws_sync_invalid_ts', None
                 if abs(l0 - l1) * 1000.0 > max_skew_f + 1e-9:
                     return None, 'ws_sync_skew_exceeded', None
@@ -410,12 +444,14 @@ def evaluate_ws_synchronized_outlier(
                     return None, 'ws_sync_tri_anchor_mismatch', sync_mids
             result = dict(
                 ev,
-                optw3_rule='ws_peer_refresh',
-                optw3_subreason='ws_sync_snapshot',
+                optw3_rule='ws_sync_3v' if require_full_coverage else 'ws_peer_refresh',
+                optw3_subreason='ws_sync_snapshot_3v' if require_full_coverage else 'ws_sync_snapshot',
                 optw3_refreshed_peers=sorted(valid_peers),
                 optw3_sync_venues=sorted(sync_mids),
                 optw3_missing_venues=sorted(set(orig_mids) - set(sync_mids)),
             )
+            if exp_set is not None:
+                result['optw3_expected_venues'] = sorted(exp_set)
             if assembled_at is not None:
                 result['optw3_sync_assembled_at'] = assembled_at
             if eff_skew_ms is not None:

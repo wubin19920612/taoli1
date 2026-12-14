@@ -60,8 +60,12 @@ _MONOTONIC = time.monotonic
 
 
 def _apply_optw_env_overrides(config):
-    os.environ.update((key, value) for key, value in config.items()
-                      if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_')))
+    os.environ.update(
+        (key, value)
+        for key, value in config.items()
+        if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
+        or key == 'CROSSEX_MAX_OPEN_TICK_BPS'
+    )
 
 
 def _apply_gil_switch_interval(raw):

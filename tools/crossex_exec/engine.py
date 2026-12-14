@@ -170,6 +170,12 @@ def _ws_sync_peer_prefetch_mode() -> str:
     return mode if mode in ('off', 'live') else 'off'
 
 
+def _ws_sync_3v_mode() -> str:
+    raw = os.environ.get('CROSSEX_OPTW3_WS_SYNC_3V')
+    mode = raw.strip().lower() if isinstance(raw, str) else 'off'
+    return mode if mode in ('off', 'shadow', 'live') else 'off'
+
+
 def stale_prefetch_mode() -> str:
     mode = os.environ.get('CROSSEX_OPTW2_STALE_PREFETCH_MODE', 'off')
     if mode not in ('off', 'shadow', 'live'):
@@ -1304,6 +1310,7 @@ class Engine:
                 self._ws_pair_books(pair, instruments, limits,
                                     allow_favorable=(pair.get('optw3_funding_grant') is not None))
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
+                maker.check_open_tick_bps(instruments, pair['last_books'])
                 if config:
                     books = [Book(**book) for book in pair['last_books']]
                     now_top = self.clock()
@@ -1339,6 +1346,22 @@ class Engine:
                                                self.reference_snapshot(instruments),
                                                pricing['excess_bps'], self.clock(), fx_band=fx_band,
                                                allow_optw3_rescue=not (has_t_grant or (f_send_dec and f_send_dec.used_favorable)))
+                if isinstance(evidence, dict):
+                    prior_ev = pair.get('outlier_at_open')
+                    prior_rule = prior_ev.get('optw3_rule') if isinstance(prior_ev, dict) else None
+                    prior_outlier = pair.get('ws_sync_3v_bound_outlier') or (
+                        prior_ev.get('outlier_exchange') if isinstance(prior_ev, dict) else None
+                    )
+                    uses_3v = (
+                        bool(pair.get('ws_sync_3v_bound_outlier'))
+                        or prior_rule == 'ws_sync_3v'
+                        or evidence.get('optw3_rule') == 'ws_sync_3v'
+                    )
+                    if uses_3v:
+                        if (not isinstance(prior_outlier, str) or not prior_outlier
+                                or evidence.get('outlier_exchange') != prior_outlier):
+                            raise AdmissionError('not_single_venue_outlier')
+                        pair['ws_sync_3v_bound_outlier'] = prior_outlier
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
                             excess_at_open=pricing['excess_bps'])
                 pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
@@ -1397,6 +1420,7 @@ class Engine:
                     prev_sell_raw = json.dumps(prev_books[1], sort_keys=True) if isinstance(prev_books, list) and len(prev_books) == 2 else None
                     self._ws_pair_books(pair, instruments, limits)
                     cur_books = pair.get('last_books')
+                    maker.check_open_tick_bps(instruments, cur_books)
                     cur_sell_raw = json.dumps(cur_books[1], sort_keys=True) if isinstance(cur_books, list) and len(cur_books) == 2 else None
                     if (cur_sell_raw is None or cur_sell_raw != prev_sell_raw) and hasattr(self.limits, 'check_order'):
                         # WS 盘口更新后卖腿可成交价抬升可能同步拉高已有同向持仓估值，须由 HardLimits 重算总敞口；
@@ -1441,9 +1465,27 @@ class Engine:
                                 pair['funding'], now,
                                 t_rel_vals.get('funding_stress_seconds') if isinstance(t_rel_vals, dict) else None):
                             raise ValueError('open_gate_changed')
-                    self._check_outlier(limits, instruments, pair['last_books'],
-                                        references, pricing['excess_bps'], self.clock(), fx_band=fx_band,
-                                        allow_optw3_rescue=not (has_rel_grant or (f_rel_dec and f_rel_dec.used_favorable)))
+                    rel_ev = self._check_outlier(limits, instruments, pair['last_books'],
+                                                 references, pricing['excess_bps'], self.clock(), fx_band=fx_band,
+                                                 allow_optw3_rescue=not (has_rel_grant or (f_rel_dec and f_rel_dec.used_favorable)))
+                    if isinstance(rel_ev, dict):
+                        open_ev = pair.get('outlier_at_open')
+                        open_rule = open_ev.get('optw3_rule') if isinstance(open_ev, dict) else None
+                        bound_outlier = pair.get('ws_sync_3v_bound_outlier') or (
+                            open_ev.get('outlier_exchange') if isinstance(open_ev, dict) else None
+                        )
+                        if (bool(pair.get('ws_sync_3v_bound_outlier'))
+                                or open_rule == 'ws_sync_3v'
+                                or rel_ev.get('optw3_rule') == 'ws_sync_3v'):
+                            if (not isinstance(bound_outlier, str) or not bound_outlier
+                                    or rel_ev.get('outlier_exchange') != bound_outlier):
+                                raise AdmissionError('not_single_venue_outlier')
+                        pair['outlier_at_release'] = rel_ev
+                        if ((bool(pair.get('ws_sync_3v_bound_outlier'))
+                                or rel_ev.get('optw3_rule') is not None
+                                or rel_ev.get('optw3_rule') != open_rule)
+                                and hasattr(self.store, 'pair')):
+                            self.store.pair(pair)
                     self._release_funding(pair, instruments, limits, expected=pair['funding'],
                                           allow_favorable=has_rel_grant)
                     if getattr(getattr(self, 'settings', None), 'ceilings', None):
@@ -1481,6 +1523,7 @@ class Engine:
                     if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
                         raise ValueError('open_gate_changed')
                     limits.books(pair['last_books'], now, send=True)
+                    maker.check_open_tick_bps(instruments, pair['last_books'])
                     if config:
                         fees = self.fees_for(instruments, now)
                         self.check_send_size(pair, ordered, instruments, stage='release', fees=fees, now=now,
@@ -2555,6 +2598,8 @@ class Engine:
             return None, None
         matched = []
         for mk, inst in market_mapping.items():
+            if inst is None or getattr(inst, 'market', None) is None or getattr(inst, 'spec', None) is None:
+                return None, None
             if (inst.market.exchange != ex or inst.trading_blocked
                     or inst.category in ('pre_ipo', 'commodity')
                     or alias(inst.spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES):
@@ -3069,6 +3114,94 @@ class Engine:
             peer_sources=peer_sources,
         )
 
+    def _optw3_expected_cex_venues(self, base, instruments, confirmed):
+        """基于同轮完整合约目录、零目录错误、确认映射与全量 6 所批量采集覆盖构造权威 CEX 交易所集合。
+        任一所目录失败/缺失、批量采集不完整、存在同所多合约歧义、异常对象、或近期基线快照出现目录外第 4 所，均 fail-closed 返回 None。
+        """
+        try:
+            market = getattr(self, 'market', None)
+            if market is None:
+                return None
+            mapping_lock = getattr(market, '_mapping_lock', None)
+            with (mapping_lock if mapping_lock is not None else nullcontext()):
+                raw_mapping = getattr(market, 'mapping', None)
+                market_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) else None
+                raw_cat_errs = getattr(market, 'catalog_errors', None)
+                catalog_errors = dict(raw_cat_errs) if isinstance(raw_cat_errs, dict) else None
+                quote_exchanges = getattr(market, '_last_quote_exchanges', None)
+                raw_obs = getattr(market, '_last_quote_observations', None)
+                quote_obs = dict(raw_obs) if isinstance(raw_obs, dict) else {}
+            if not market_mapping or catalog_errors is None or not isinstance(quote_exchanges, (set, frozenset)):
+                return None
+            if any(ex in catalog_errors for ex in BATCH_URLS):
+                return None
+            if not set(BATCH_URLS).issubset(quote_exchanges):
+                return None
+            if any(f'__batch_invalid__:{ex}' in quote_obs for ex in BATCH_URLS):
+                return None
+            decisions = {}
+            universe = getattr(self, 'universe', None)
+            if universe is not None:
+                dec_fn = getattr(universe, '_decisions_ro', None) or getattr(universe, '_decisions', None)
+                if callable(dec_fn):
+                    raw_dec = dec_fn()
+                    if raw_dec is not None and not isinstance(raw_dec, dict):
+                        return None
+                    decisions = raw_dec or {}
+            target_alias = alias(base)[0]
+            all_mapping_cex = set()
+            seen_ex = set()
+            for mk, inst in market_mapping.items():
+                if inst is None:
+                    return None
+                mkt = getattr(inst, 'market', None)
+                spec = getattr(inst, 'spec', None)
+                if mkt is None or spec is None:
+                    return None
+                ex = getattr(mkt, 'exchange', None)
+                if ex not in BATCH_URLS or getattr(mkt, 'market_type', None) != 'future' or getattr(spec, 'quote', None) != 'USDT':
+                    continue
+                dec_row = decisions.get(spec.base)
+                if dec_row is not None and not isinstance(dec_row, dict):
+                    return None
+                if (inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
+                        or alias(spec.base)[0] in PRE_IPO_BASES | COMMODITY_BASES
+                        or (dec_row and dec_row.get('category') in ('pre_ipo', 'commodity'))):
+                    continue
+                # 仅在通过活跃与黑名单过滤后才计入该所活跃目录证明，防止仅剩禁交易合约的所误算为目录健康。
+                all_mapping_cex.add(ex)
+                conf_entry = confirmed.get(mk, (spec.base, dec(1))) if isinstance(confirmed, dict) else (spec.base, dec(1))
+                if not isinstance(conf_entry, (tuple, list)) or len(conf_entry) != 2:
+                    return None
+                ref_base, k_raw = conf_entry
+                if not isinstance(ref_base, str) or not ref_base:
+                    return None
+                k_i = dec(k_raw)
+                if not k_i.is_finite():
+                    return None
+                if ref_base != base and alias(ref_base)[0] != target_alias:
+                    continue
+                if k_i <= 0 or ex in seen_ex:
+                    return None
+                seen_ex.add(ex)
+            # 全部 6 个 CEX 交易所必须在有效目录中均有活跃 USDT 合约，彻底杜绝单所目录失败被清空致第 4 所消失。
+            if not set(BATCH_URLS).issubset(all_mapping_cex):
+                return None
+            baseline = getattr(self, 'baseline', None)
+            latest_fn = getattr(baseline, 'latest', None)
+            if callable(latest_fn):
+                snap = latest_fn(base)
+                if isinstance(snap, dict) and isinstance(snap.get('mids'), dict):
+                    snap_cex = {ex for ex in snap['mids'] if ex in BATCH_URLS}
+                    if not snap_cex.issubset(seen_ex):
+                        return None
+            venues = tuple(i.market.exchange for i in instruments)
+            if len(seen_ex) != 3 or not all(v in seen_ex for v in venues):
+                return None
+            return frozenset(seen_ex)
+        except Exception:
+            return None
+
     def _optw3_missing_leg_proof(self, base, instruments, mids, now, confirmed):
         missing = [i for i, inst in enumerate(instruments) if inst.market.exchange not in mids]
         if len(missing) != 1:
@@ -3238,7 +3371,8 @@ class Engine:
 
                 if orig_err.reason == 'not_single_venue_outlier' and mode_a in ('shadow', 'live'):
                     a2_authoritative_reject = False
-                    if bound_path in (None, 'a2_sync'):
+                    mode_3v = _ws_sync_3v_mode()
+                    if bound_path in (None, 'a2_sync', 'a2_sync_3v'):
                         if isinstance(_sync_cache, dict) and 'sync_ctx' in _sync_cache:
                             sync_ctx = _sync_cache['sync_ctx']
                         else:
@@ -3249,41 +3383,53 @@ class Engine:
                                 _sync_cache['sync_ctx'] = sync_ctx
                         if sync_ctx is not None:
                             peer_sources = sync_ctx.get('peer_sources') or None
-                            sync_ev, sync_sub, valid_sync_mids = evaluate_ws_synchronized_outlier(
-                                venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
-                                now=now, ref_at=sync_ctx['ref_at'],
-                                assembled_at=sync_ctx['assembled_at'],
-                                sync_skew_ms=sync_ctx['skew_ms'],
-                                min_live_peers=2,
-                                leg_ts=sync_ctx.get('leg_ts'),
-                                peer_ts=sync_ctx.get('peer_ts'),
-                                peer_sources=peer_sources,
-                            )
-                            if sync_ev is not None:
-                                used_rest_peer = any(
-                                    src == 'rest'
-                                    for src in (sync_ev.get('optw3_sync_peer_sources') or {}).values()
+                            sync_ev = None
+                            sync_sub = 'ws_sync_too_few_live_peers'
+                            valid_sync_mids = None
+                            if bound_path != 'a2_sync_3v':
+                                sync_ev, sync_sub, valid_sync_mids = evaluate_ws_synchronized_outlier(
+                                    venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
+                                    now=now, ref_at=sync_ctx['ref_at'],
+                                    assembled_at=sync_ctx['assembled_at'],
+                                    sync_skew_ms=sync_ctx['skew_ms'],
+                                    min_live_peers=2,
+                                    leg_ts=sync_ctx.get('leg_ts'),
+                                    peer_ts=sync_ctx.get('peer_ts'),
+                                    peer_sources=peer_sources,
                                 )
-                                if record_diag:
-                                    self._record_optw3_diag('outlier:ws_sync_clock_skew_only')
-                                    self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot')
-                                    if used_rest_peer:
-                                        self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot_with_rest')
-                                if mode_a == 'live':
-                                    if not _accept_and_bind('a2_sync', sync_ev):
-                                        raise orig_err
-                                    return sync_ev
-                            else:
-                                if record_diag:
-                                    self._record_optw3_diag(f'ws_sync:{sync_sub}')
-                                if valid_sync_mids is not None and mode_a == 'live':
-                                    # 有效 4+ 所实时同步快照被严格门禁拒绝后，禁止旧 A1 或 B 级回退旧混拼快照绕过。
-                                    a2_authoritative_reject = True
-                                    b_mids = valid_sync_mids
-                                if (record_diag and sync_sub == 'ws_sync_too_few_live_peers'
-                                        and len(sync_ctx['peer_mids']) == 1):
-                                    # 3 所实时同步快照（1 旁观所）本轮仅作 shadow 诊断，不走 live 放行。
-                                    ev3, _, _ = evaluate_ws_synchronized_outlier(
+                                if sync_ev is not None:
+                                    used_rest_peer = any(
+                                        src == 'rest'
+                                        for src in (sync_ev.get('optw3_sync_peer_sources') or {}).values()
+                                    )
+                                    if record_diag:
+                                        self._record_optw3_diag('outlier:ws_sync_clock_skew_only')
+                                        self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot')
+                                        if used_rest_peer:
+                                            self._record_optw3_diag(f'{mode_a}_rescued:ws_sync_snapshot_with_rest')
+                                    if mode_a == 'live':
+                                        if not _accept_and_bind('a2_sync', sync_ev):
+                                            raise orig_err
+                                        return sync_ev
+                                else:
+                                    if record_diag:
+                                        self._record_optw3_diag(f'ws_sync:{sync_sub}')
+                                    if valid_sync_mids is not None and mode_a == 'live':
+                                        # 有效 4+ 所实时同步快照被严格门禁拒绝后，禁止旧 A1 或 B 级回退旧混拼快照绕过。
+                                        a2_authoritative_reject = True
+                                        b_mids = valid_sync_mids
+                            # 严格全覆盖 3 所实时同步（WS-only，脱离 record_diag 控制以支持 raw_excess_bps 二次复核）。
+                            if (sync_sub == 'ws_sync_too_few_live_peers'
+                                    and len(sync_ctx['peer_mids']) == 1
+                                    and not a2_authoritative_reject):
+                                if mode_a == 'live' and mode_3v == 'live' and bound_path in (None, 'a2_sync_3v'):
+                                    if isinstance(_sync_cache, dict) and 'expected_cex_venues' in _sync_cache:
+                                        exp_venues = _sync_cache['expected_cex_venues']
+                                    else:
+                                        exp_venues = self._optw3_expected_cex_venues(base, instruments, confirmed)
+                                        if isinstance(_sync_cache, dict):
+                                            _sync_cache['expected_cex_venues'] = exp_venues
+                                    ev3, sub3, valid_3v_mids = evaluate_ws_synchronized_outlier(
                                         venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
                                         now=now, ref_at=sync_ctx['ref_at'],
                                         assembled_at=sync_ctx['assembled_at'],
@@ -3292,15 +3438,94 @@ class Engine:
                                         leg_ts=sync_ctx.get('leg_ts'),
                                         peer_ts=sync_ctx.get('peer_ts'),
                                         peer_sources=peer_sources,
+                                        require_full_coverage=True,
+                                        expected_venues=exp_venues,
+                                        require_ws_only=True,
                                     )
                                     if ev3 is not None:
-                                        self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v')
-                                if (record_diag and mode_a == 'live' and not a2_authoritative_reject
-                                        and sync_sub in ('ws_sync_unrefreshed_outlier_peer', 'ws_sync_too_few_live_peers')):
-                                    self._maybe_prefetch_ws_sync_peers(
-                                        base, venues, mids, sync_ctx['peer_mids'], limits, confirmed,
-                                    )
+                                        if not allow_optw3_rescue:
+                                            # 顺向资金费互斥阻断堆叠，并直接拒绝禁止 A1/B 回退抢跑。
+                                            if record_diag:
+                                                self._record_optw3_diag('optw3_stacking_blocked:ws_sync_3v')
+                                            raise orig_err
+                                        if record_diag:
+                                            self._record_optw3_diag('outlier:ws_sync_clock_skew_only')
+                                            self._record_optw3_diag('live_rescued:ws_sync_snapshot_3v')
+                                        if not _accept_and_bind('a2_sync_3v', ev3):
+                                            raise orig_err
+                                        return ev3
+                                    if valid_3v_mids is not None:
+                                        # 无论 allow_optw3_rescue 为何，全覆盖 3 所权威同步快照被严格门禁拒绝后一律直接拒绝，封堵 A1/B 绕过。
+                                        if record_diag:
+                                            self._record_optw3_diag(f'ws_sync:{sub3}')
+                                        raise orig_err
+                                    if bound_path == 'a2_sync_3v':
+                                        raise orig_err
+                                    if record_diag:
+                                        self._record_optw3_diag(f'ws_sync:{sub3}')
+                                        if sub3 == 'ws_sync_3v_rest_only':
+                                            # 严格全覆盖 REST-only 独立只读影子统计，绝不放行。
+                                            ev3_rest, _, _ = evaluate_ws_synchronized_outlier(
+                                                venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
+                                                now=now, ref_at=sync_ctx['ref_at'],
+                                                assembled_at=sync_ctx['assembled_at'],
+                                                sync_skew_ms=sync_ctx['skew_ms'],
+                                                min_live_peers=1,
+                                                leg_ts=sync_ctx.get('leg_ts'),
+                                                peer_ts=sync_ctx.get('peer_ts'),
+                                                peer_sources=peer_sources,
+                                                require_full_coverage=True,
+                                                expected_venues=exp_venues,
+                                                require_ws_only=False,
+                                            )
+                                            if ev3_rest is not None:
+                                                self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v_rest')
+                                elif record_diag and bound_path != 'a2_sync_3v':
+                                    if mode_3v == 'shadow':
+                                        # 显式 shadow 模式严格执行与 live 一致的目录全覆盖证明，消除假阳性。
+                                        exp_s = self._optw3_expected_cex_venues(base, instruments, confirmed)
+                                        ev3, sub3, _ = evaluate_ws_synchronized_outlier(
+                                            venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
+                                            now=now, ref_at=sync_ctx['ref_at'],
+                                            assembled_at=sync_ctx['assembled_at'],
+                                            sync_skew_ms=sync_ctx['skew_ms'],
+                                            min_live_peers=1,
+                                            leg_ts=sync_ctx.get('leg_ts'),
+                                            peer_ts=sync_ctx.get('peer_ts'),
+                                            peer_sources=peer_sources,
+                                            require_full_coverage=True,
+                                            expected_venues=exp_s,
+                                            require_ws_only=True,
+                                        )
+                                        if ev3 is not None:
+                                            self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v')
+                                        else:
+                                            self._record_optw3_diag(f'ws_sync:{sub3}')
+                                    else:
+                                        # 未启用 3V（默认 off）时保持既有 shadow 诊断语义向后兼容。
+                                        ev3, _, _ = evaluate_ws_synchronized_outlier(
+                                            venues, books, mids, sync_ctx['peer_mids'], excess_bps, limits,
+                                            now=now, ref_at=sync_ctx['ref_at'],
+                                            assembled_at=sync_ctx['assembled_at'],
+                                            sync_skew_ms=sync_ctx['skew_ms'],
+                                            min_live_peers=1,
+                                            leg_ts=sync_ctx.get('leg_ts'),
+                                            peer_ts=sync_ctx.get('peer_ts'),
+                                            peer_sources=peer_sources,
+                                        )
+                                        if ev3 is not None:
+                                            self._record_optw3_diag('shadow_rescued:ws_sync_snapshot_3v')
+                            elif bound_path == 'a2_sync_3v':
+                                raise orig_err
+                            if (record_diag and mode_a == 'live' and not a2_authoritative_reject
+                                    and bound_path != 'a2_sync_3v'
+                                    and sync_sub in ('ws_sync_unrefreshed_outlier_peer', 'ws_sync_too_few_live_peers')):
+                                self._maybe_prefetch_ws_sync_peers(
+                                    base, venues, mids, sync_ctx['peer_mids'], limits, confirmed,
+                                )
                         else:
+                            if bound_path == 'a2_sync_3v':
+                                raise orig_err
                             if record_diag:
                                 self._record_optw3_diag('ws_sync:sync_ctx_none')
                                 if mode_a == 'live' and _ws_sync_peer_prefetch_mode() == 'live':
@@ -3322,7 +3547,7 @@ class Engine:
                                     except (TypeError, ValueError, ArithmeticError):
                                         pass
                         # 只读 shadow 5s 静默旁观诊断（仅观测，绝不参与 live 放行）。
-                        if (record_diag and not a2_authoritative_reject
+                        if (record_diag and not a2_authoritative_reject and bound_path != 'a2_sync_3v'
                                 and hasattr(getattr(self, 'ws_books', None), 'read_quiet_peer_book')):
                             q_ctx = self._optw3_ws_sync_peer_snapshot(
                                 base, instruments, books, mids, limits, now, confirmed,
@@ -3793,6 +4018,7 @@ class Engine:
                 limits.books(books,self.clock())
                 check_mapping_ratio(common,books)
                 self.universe.check_identity_prices(instruments,books)
+                maker.check_open_tick_bps(instruments, books)
                 interests=value_open_interests(instruments,books,payloads,self.clock(),
                                                failures=failures,routed_legs=routed_legs)
                 if any(interests[n] is None for n in routed_legs):
@@ -5757,6 +5983,7 @@ class Engine:
                 and meta('state') not in ('HALTED', 'HALTING') and 0 <= self.clock()-self.last_reconcile < 60)
 
     def startup(self,bases=()):
+        maker.max_open_tick_bps()
         recover_watches = getattr(self.store, 'recover_watches', None)
         if recover_watches is not None:
             recover_watches()
@@ -7041,8 +7268,11 @@ class Engine:
         if peer_pf_lock is not None:
             with peer_pf_lock:
                 peer_pf_diag = dict(getattr(self, '_ws_peer_prefetch_diag', None) or {})
-        if optw3_diag or peer_pf_diag or any(m != 'off' for m in optw3_cfg.values()):
+        ws_sync_3v = _ws_sync_3v_mode()
+        if optw3_diag or peer_pf_diag or ws_sync_3v != 'off' or any(m != 'off' for m in optw3_cfg.values()):
             optw3_out = dict(modes=optw3_cfg, diag=dict(optw3_diag or {}))
+            if ws_sync_3v != 'off':
+                optw3_out['ws_sync_3v'] = ws_sync_3v
             if peer_pf_diag or _ws_sync_peer_prefetch_mode() != 'off':
                 optw3_out['peer_prefetch'] = dict(mode=_ws_sync_peer_prefetch_mode(), counts=peer_pf_diag)
             stages['optw3'] = optw3_out
@@ -7138,6 +7368,16 @@ class Engine:
                 bg_ver = getattr(self.accounts, '_bitget_settings_version', 0)
                 if type(bg_ver) is int and bg_ver > 0:
                     revision += (('bitget_settings', bg_ver),)
+            try:
+                tick_cap = maker.max_open_tick_bps()
+            except ValueError:
+                self.ws_diag_counts['config_invalid_dropped'] += 1
+                return
+            if tick_cap > 0:
+                revision += (('max_open_tick_bps', str(tick_cap)),)
+            m3v = _ws_sync_3v_mode()
+            if m3v != 'off':
+                revision += (('ws_sync_3v', m3v),)
             optw3_ff_now = optw3_funding_fingerprint()
             with self._ws_retry_lock:
                 duplicate = self._ws_recent.get(key) == revision
@@ -7437,16 +7677,24 @@ class Engine:
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
                     raise
                 qualified.append((cand, evidence))
-                if pref_mode == 'off' and not evidence_uses_optw3_rescue(evidence):
+                if pref_mode == 'off' and not (isinstance(evidence, dict) and evidence.get('optw3_rule')):
                     break
             if not qualified:
                 if last_outlier_error is not None:
                     _inc_bounded(funnel, 'maker_outlier_rejected')
                     raise last_outlier_error
                 raise last_depth_error
-            # 原策略原生通过的候选腿永远优先于经 OptW.3 恢复的候选腿。
-            native_qualified = [pair for pair in qualified if not evidence_uses_optw3_rescue(pair[1])]
-            active_pool = native_qualified if native_qualified else qualified
+            # 显式三档排序：原策略原生 > A1/A2 4+所同步 > 3V 及其他 OptW.3 恢复规则。
+            def _outlier_tier(ev):
+                rule = ev.get('optw3_rule') if isinstance(ev, dict) else None
+                if not rule:
+                    return 0
+                if rule == 'ws_peer_refresh':
+                    return 1
+                return 2
+
+            best_tier = min(_outlier_tier(ev) for _, ev in qualified)
+            active_pool = [pair for pair in qualified if _outlier_tier(pair[1]) == best_tier]
             quote, evidence = active_pool[0]
             if quote is not candidates[0]:
                 _inc_bounded(funnel, 'maker_outlier_alt_leg_rescued')
@@ -8629,6 +8877,7 @@ class Engine:
             expiry_tightened = self._clamp_favorable_maker_expiry(pair, values, now)
         fx_band = self._trading_fx_band(instruments, now)
         if posting:
+            maker.check_open_tick_bps(instruments, books)
             effective, _, _ = self._top_pricing(instruments, books, state, values, limits, now, fx_band=fx_band)
             if effective > baseline:
                 raise ValueError('baseline_changed')
@@ -8676,8 +8925,8 @@ class Engine:
             out_now = self.clock()
             allow_rescue = not has_f_grant
             release_sync_cache = {}
-            self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band,
-                                allow_optw3_rescue=allow_rescue, _sync_cache=release_sync_cache)
+            release_ev = self._check_outlier(limits, instruments, books, ref_snap, excess, out_now, fx_band=fx_band,
+                                             allow_optw3_rescue=allow_rescue, _sync_cache=release_sync_cache)
             # 放行时刻按最新盘口重算未扣缓冲的原始价差超额，同步双检单所异常贡献，绑定同一份实时参考快照。
             h_leg = reservation['hedge_leg']
             h_qty = dec(order['quantity']) * instruments[m].multiplier
@@ -8690,9 +8939,25 @@ class Engine:
             buy_raw, sell_raw = (deepest_raw, maker_px) if m else (maker_px, deepest_raw)
             raw_excess = (sell_raw * l_1 / (buy_raw * h_0) - 1) * 10000 - baseline
             if raw_excess > excess:
-                self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band,
-                                    allow_optw3_rescue=allow_rescue, record_diag=False,
-                                    _sync_cache=release_sync_cache)
+                raw_rel_ev = self._check_outlier(limits, instruments, books, ref_snap, raw_excess, out_now, fx_band=fx_band,
+                                                 allow_optw3_rescue=allow_rescue, record_diag=False,
+                                                 _sync_cache=release_sync_cache)
+                if evidence_uses_optw3_rescue(raw_rel_ev) and not evidence_uses_optw3_rescue(release_ev):
+                    release_ev = dict(release_ev, optw3_rule=raw_rel_ev['optw3_rule'],
+                                      optw3_subreason=raw_rel_ev.get('optw3_subreason'))
+            if isinstance(release_ev, dict):
+                open_ev = pair.get('outlier_at_open')
+                open_rule = open_ev.get('optw3_rule') if isinstance(open_ev, dict) else None
+                bound_outlier = pair.get('ws_sync_3v_bound_outlier') or (
+                    open_ev.get('outlier_exchange') if isinstance(open_ev, dict) else None
+                )
+                if (bool(pair.get('ws_sync_3v_bound_outlier'))
+                        or open_rule == 'ws_sync_3v'
+                        or release_ev.get('optw3_rule') == 'ws_sync_3v'):
+                    if (not isinstance(bound_outlier, str) or not bound_outlier
+                            or release_ev.get('outlier_exchange') != bound_outlier):
+                        raise AdmissionError('not_single_venue_outlier')
+                pair['outlier_at_release'] = release_ev
             limits.books(books, self.clock(), send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')

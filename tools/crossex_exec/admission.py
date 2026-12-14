@@ -21,7 +21,7 @@ BOOK_RETRIES = 1
 SKIP_REASONS = ('book_skew', 'book_stale', 'funding_diff', 'baseline_not_flat',
                 'not_single_venue_outlier', 'too_few_venues', 'size_too_small', 'oi_missing',
                 'mapping_ratio_mismatch', 'volume_too_low', 'volume_unknown', 'category_unconfirmed',
-                'identity_price_mismatch')
+                'identity_price_mismatch', 'tick_too_coarse')
 REVIEW_SKIP_REASONS = SKIP_REASONS + (
     'baseline_warming', 'structural_spread', 'pair_cooldown', 'instrument_cooldown', 'mapping_unconfirmed',
     'excluded', 'external_contract_forbidden', 'leverage_set_failed', 'leverage_set_skipped',

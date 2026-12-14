@@ -666,6 +666,135 @@ def leg_pref_config() -> tuple[str, Decimal]:
     return _strategy_config('LEG_PREF', 'TOLERANCE_BPS', '2', 4)
 
 
+def max_open_tick_bps(environ=None) -> Decimal:
+    """读取自动开仓单跳粗细上限（bps）。未设置或空字符串为 0（关闭），非法值一律 fail-closed。"""
+    raw = (os.environ if environ is None else environ).get('CROSSEX_MAX_OPEN_TICK_BPS', '')
+    if raw is None or (isinstance(raw, str) and raw.strip() == ''):
+        return dec(0)
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        raise ValueError('invalid_max_open_tick_bps')
+    text = raw.strip()
+    if '_' in text:
+        raise ValueError('invalid_max_open_tick_bps')
+    try:
+        bps = dec(text)
+    except (ValueError, TypeError, ArithmeticError):
+        raise ValueError('invalid_max_open_tick_bps') from None
+    if not bps.is_finite() or not 0 <= bps <= 500:
+        raise ValueError('invalid_max_open_tick_bps')
+    return bps
+
+
+def _leg_tick_step_common(inst, ref_px: Decimal) -> Decimal:
+    """计算合约在 common 价格 ref_px 处的保守单跳步长（覆盖固定 tick 与 HL 联合格点）。"""
+    m = dec(inst.multiplier)
+    if not m.is_finite() or m <= 0:
+        raise ValueError('invalid_tick_spec')
+    if getattr(inst, 'price_grid_kind', None):
+        # 动态联合格点（如 Hyperliquid）：先投影到相邻合法联合格点，再取相邻合法格点最大步长，避免未对齐盘口低估单跳。
+        lo = _project_common_price(inst, ref_px, 'down')
+        hi = _project_common_price(inst, ref_px, 'up')
+        if not (lo.is_finite() and hi.is_finite() and lo > 0 and hi >= lo):
+            raise ValueError('invalid_tick_spec')
+        steps = []
+        lo_up = _step_common_price(inst, lo, 'up')
+        if lo_up <= lo:
+            raise ValueError('invalid_tick_spec')
+        steps.append(lo_up - lo)
+        if hi != lo:
+            hi_up = _step_common_price(inst, hi, 'up')
+            if hi_up <= hi:
+                raise ValueError('invalid_tick_spec')
+            steps.append(hi_up - hi)
+        try:
+            lo_down = _step_common_price(inst, lo, 'down')
+            if 0 < lo_down < lo:
+                steps.append(lo - lo_down)
+        except ValueError:
+            pass
+        step_common = max(steps)
+    else:
+        raw_tick = dec(inst.tick)
+        if not raw_tick.is_finite() or raw_tick <= 0:
+            raise ValueError('invalid_tick_spec')
+        step_common = raw_tick / m
+    if not step_common.is_finite() or step_common <= 0:
+        raise ValueError('invalid_tick_spec')
+    return step_common
+
+
+def check_open_tick_bps(instruments, books, *, max_bps=None) -> None:
+    """自动开仓粗 Tick 毒币门禁：任一腿保守单跳（相对 bid）严格大于上限时抛 AdmissionError('tick_too_coarse')。"""
+    if max_bps is None:
+        cap = max_open_tick_bps()
+    else:
+        if isinstance(max_bps, bool):
+            raise ValueError('invalid_max_open_tick_bps')
+        try:
+            cap = dec(max_bps)
+        except (ValueError, TypeError, ArithmeticError):
+            raise ValueError('invalid_max_open_tick_bps') from None
+        if not cap.is_finite() or not 0 <= cap <= 500:
+            raise ValueError('invalid_max_open_tick_bps')
+    if cap <= 0:
+        return
+    if not isinstance(instruments, (list, tuple)) or not isinstance(books, (list, tuple)) or len(instruments) != len(books) or not instruments:
+        raise AdmissionError('tick_too_coarse')
+    with localcontext() as ctx:
+        ctx.Emax = MAX_EMAX
+        ctx.Emin = MIN_EMIN
+        for inst, book in zip(instruments, books):
+            try:
+                row = book_dict(book)
+                bids = row.get('bids') or ()
+                asks = row.get('asks') or ()
+                if not bids or not asks:
+                    raise ValueError('empty_book')
+                bid = dec(bids[0][0])
+                ask = dec(asks[0][0])
+                if not (bid.is_finite() and ask.is_finite() and 0 < bid <= ask):
+                    raise ValueError('invalid_book')
+                if getattr(inst, 'price_grid_kind', None):
+                    m = dec(inst.multiplier)
+                    raw_tick = dec(inst.tick)
+                    if not (m.is_finite() and m > 0 and raw_tick.is_finite() and raw_tick > 0):
+                        raise ValueError('invalid_tick_spec')
+                    ctx.prec = max(
+                        34,
+                        len(raw_tick.as_tuple().digits)
+                        + len(m.as_tuple().digits)
+                        + len(cap.as_tuple().digits)
+                        + len(bid.as_tuple().digits)
+                        + 24,
+                    )
+                    step_common = _leg_tick_step_common(inst, bid)
+                    lhs = step_common * 10000
+                    rhs = cap * bid
+                else:
+                    # 固定 tick 完全零除法比较：raw_tick * 10000 > cap * bid * multiplier，消除任意位数小数舍入误差。
+                    m = dec(inst.multiplier)
+                    raw_tick = dec(inst.tick)
+                    if not (m.is_finite() and m > 0 and raw_tick.is_finite() and raw_tick > 0):
+                        raise ValueError('invalid_tick_spec')
+                    ctx.prec = max(
+                        34,
+                        len(raw_tick.as_tuple().digits)
+                        + len(m.as_tuple().digits)
+                        + len(cap.as_tuple().digits)
+                        + len(bid.as_tuple().digits)
+                        + 16,
+                    )
+                    lhs = raw_tick * 10000
+                    rhs = cap * bid * m
+                if not (lhs.is_finite() and rhs.is_finite()):
+                    raise ValueError('nonfinite_tick_compare')
+                too_coarse = lhs > rhs
+            except Exception:
+                raise AdmissionError('tick_too_coarse') from None
+            if too_coarse:
+                raise AdmissionError('tick_too_coarse')
+
+
 def _inside_tick_price(inst, m, bid, ask, base_price, max_cost_bps) -> Decimal | None:
     if base_price <= 0:
         return None
@@ -1160,6 +1289,7 @@ def _quote_maker_candidates_impl(instruments, books, taker_fees, maker_fees, fun
         if bids[0][0] > asks[0][0]:
             raise ValueError('invalid_depth')
         parsed_books.append((bids, asks))
+    check_open_tick_bps(instruments, books)
     quotes, gaps = [], []
     diag_kw = ({'_diag': _diag} if _diag is not None and _candidate is _ORIG_CANDIDATE
                and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else {})
