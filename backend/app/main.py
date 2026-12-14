@@ -1851,6 +1851,7 @@ def create_app(
                 app.state.pair_spread_shared_cache = None
                 if not query_http_client.is_closed:
                     await query_http_client.aclose()
+                await routes_live_exec.close_http_client(app)
                 try:
                     if identity_db is not db:
                         await identity_db.close()

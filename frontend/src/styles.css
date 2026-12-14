@@ -3135,7 +3135,21 @@ body {
 }
 
 .opportunity-table .ant-table-thead > tr > th {
-  white-space: nowrap;
+  white-space: normal;
+  word-break: keep-all;
+}
+
+.opp-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 24px);
+  gap: 2px;
+  justify-content: center;
+}
+
+.opp-actions-grid .ant-btn-sm {
+  width: 24px;
+  height: 24px;
+  padding: 0;
 }
 
 .symbol-cell,

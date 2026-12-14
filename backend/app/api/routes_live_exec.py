@@ -1,5 +1,7 @@
 """Fixed-path reader and session-only administration for crossex-exec."""
 import asyncio
+import copy
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -16,6 +18,67 @@ from fastapi.responses import JSONResponse, Response
 
 from app.api import live_exec_manual_open
 from app.core.security import require_session
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_HTTP_CLIENT_LIMITS = httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0)
+
+
+@dataclass
+class _InflightRead:
+    task: asyncio.Task[dict]
+    waiters: int = 0
+    peak_waiters: int = 0
+
+
+def bump_read_epoch(app) -> int:
+    """管理写入或手动开仓写操作后递增读取代数，阻止后续刷新并入写前未完成的旧单飞 GET。"""
+    epoch = int(getattr(app.state, "_live_exec_read_epoch", 0)) + 1
+    app.state._live_exec_read_epoch = epoch
+    return epoch
+
+
+def _shared_http_client(app) -> httpx.AsyncClient | None:
+    """生产环境按当前事件循环复用持久连接池；测试 monkeypatch httpx.AsyncClient 时自动让路。"""
+    if httpx.AsyncClient is not _REAL_ASYNC_CLIENT:
+        return None
+    loop = asyncio.get_running_loop()
+    pools = getattr(app.state, "_live_exec_http_clients", None)
+    if not isinstance(pools, dict):
+        pools = {}
+        app.state._live_exec_http_clients = pools
+    client = pools.get(loop)
+    if client is None or client.is_closed:
+        client = _REAL_ASYNC_CLIENT(
+            timeout=3.0,
+            trust_env=False,
+            follow_redirects=False,
+            limits=_HTTP_CLIENT_LIMITS,
+        )
+        pools[loop] = client
+    return client
+
+
+async def close_http_client(app) -> None:
+    """应用关闭时先等待取消中的单飞任务完成清理，再释放共享连接池。"""
+    loop = asyncio.get_running_loop()
+    inflight_by_loop = getattr(app.state, "_live_exec_inflight_by_loop", None)
+    pending_tasks: list[asyncio.Task[dict]] = []
+    if isinstance(inflight_by_loop, dict):
+        inflight = inflight_by_loop.pop(loop, None)
+        if isinstance(inflight, dict):
+            entries = list(inflight.values())
+            inflight.clear()
+            for entry in entries:
+                if not entry.task.done():
+                    entry.task.cancel()
+                    pending_tasks.append(entry.task)
+    if pending_tasks:
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+    pools = getattr(app.state, "_live_exec_http_clients", None)
+    if isinstance(pools, dict):
+        client = pools.pop(loop, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
 router = APIRouter(prefix="/live-exec")
 UPSTREAM_PATHS = {
@@ -98,6 +161,29 @@ def reject_json_constant(value: str) -> None:
     raise ValueError("Non-finite JSON number")
 
 
+async def _proxy_once(app, url: str, token: str, params: dict | None) -> dict:
+    try:
+        async with asyncio.timeout(3.0):
+            shared_client = _shared_http_client(app)
+            if shared_client is not None:
+                response = await shared_client.get(url, headers={"X-Api-Token": token}, params=params)
+            else:
+                async with httpx.AsyncClient(timeout=3.0, trust_env=False, follow_redirects=False) as client:
+                    response = await client.get(url, headers={"X-Api-Token": token}, params=params)
+        if response.status_code != 200:
+            return {"available": False, "error": f"upstream_http_{response.status_code}"}
+        data = json.loads(response.content, parse_constant=reject_json_constant)
+        return {"available": True, "data": data}
+    except (httpx.TimeoutException, TimeoutError):
+        reason = "timeout"
+    except (httpx.RequestError, httpx.InvalidURL):
+        reason = "unreachable"
+    except (ValueError, UnicodeError):
+        reason = "invalid_json"
+    # Never log exception text, headers, or an upstream error body: they can contain the token.
+    return {"available": False, "error": reason}
+
+
 async def proxy(request: Request, resource: str, params: dict | None = None) -> dict:
     settings = request.app.state.settings
     base_url = settings.crossex_exec_url
@@ -112,24 +198,58 @@ async def proxy(request: Request, resource: str, params: dict | None = None) -> 
                 or parsed.username is not None or parsed.password is not None
                 or parsed.query or parsed.fragment):
             return {"available": False, "error": "invalid_configuration"}
-        async with asyncio.timeout(3.0):
-            async with httpx.AsyncClient(timeout=3.0, trust_env=False, follow_redirects=False) as client:
-                response = await client.get(
-                    base_url.rstrip("/") + UPSTREAM_PATHS[resource],
-                    headers={"X-Api-Token": token}, params=params,
-                )
-        if response.status_code != 200:
-            return {"available": False, "error": f"upstream_http_{response.status_code}"}
-        data = json.loads(response.content, parse_constant=reject_json_constant)
-        return {"available": True, "data": data}
-    except (httpx.TimeoutException, TimeoutError):
-        reason = "timeout"
-    except (httpx.RequestError, httpx.InvalidURL):
-        reason = "unreachable"
     except (ValueError, UnicodeError):
-        reason = "invalid_json"
-    # Never log exception text, headers, or an upstream error body: they can contain the token.
-    return {"available": False, "error": reason}
+        return {"available": False, "error": "invalid_configuration"}
+
+    normalized_base = base_url.rstrip("/")
+    url = normalized_base + UPSTREAM_PATHS[resource]
+    loop = asyncio.get_running_loop()
+    inflight_by_loop = getattr(request.app.state, "_live_exec_inflight_by_loop", None)
+    if not isinstance(inflight_by_loop, dict):
+        inflight_by_loop = {}
+        request.app.state._live_exec_inflight_by_loop = inflight_by_loop
+    inflight = inflight_by_loop.get(loop)
+    if not isinstance(inflight, dict):
+        inflight = {}
+        inflight_by_loop[loop] = inflight
+
+    read_epoch = int(getattr(request.app.state, "_live_exec_read_epoch", 0))
+    token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    param_key = tuple(sorted((str(k), str(v)) for k, v in (params or {}).items()))
+    key = (read_epoch, normalized_base, token_digest, resource, param_key)
+
+    entry = inflight.get(key)
+    if entry is None or entry.task.done():
+        async def _run() -> dict:
+            try:
+                return await _proxy_once(request.app, url, token, params)
+            finally:
+                if inflight.get(key) is current_entry:
+                    inflight.pop(key, None)
+
+        current_entry = _InflightRead(task=asyncio.create_task(_run()))
+        inflight[key] = current_entry
+        entry = current_entry
+
+    entry.waiters += 1
+    entry.peak_waiters = max(entry.peak_waiters, entry.waiters)
+    try:
+        result = await asyncio.shield(entry.task)
+    finally:
+        entry.waiters -= 1
+        if entry.waiters <= 0 and not entry.task.done():
+            if inflight.get(key) is entry:
+                inflight.pop(key, None)
+            entry.task.cancel()
+            while not entry.task.done():
+                try:
+                    await asyncio.shield(entry.task)
+                except BaseException:
+                    if entry.task.done():
+                        break
+    if entry.peak_waiters > 1:
+        return copy.deepcopy(result)
+    return result
 
 
 @router.get("/summary")
@@ -442,10 +562,13 @@ async def admin_proxy(request: Request, resource: str, identity: str = "", actio
                 raise ValueError("invalid_configuration")
         except ValueError:
             raise HTTPException(503, "实盘管理服务地址配置无效") from None
-        async with asyncio.timeout(3.0):
-            async with httpx.AsyncClient(timeout=3.0, trust_env=False, follow_redirects=False) as client:
-                response = await client.request(request.method, settings.crossex_exec_url.rstrip("/") + path,
-                                                headers={"X-Api-Token": token}, json=body)
+        try:
+            async with asyncio.timeout(3.0):
+                async with httpx.AsyncClient(timeout=3.0, trust_env=False, follow_redirects=False) as client:
+                    response = await client.request(request.method, settings.crossex_exec_url.rstrip("/") + path,
+                                                    headers={"X-Api-Token": token}, json=body)
+        finally:
+            bump_read_epoch(request.app)
         if response.status_code == 409:
             status = 409
             if resource == "positions" and action == "close":

@@ -50,24 +50,83 @@ export function ShadowLedgerPage() {
   }, [dims, includeFake, range, tradeStatus, refresh]);
 
   const columns: ColumnsType<ShadowBucket> = [
-    { title: "分桶", key: "dimensions", render: (_, row) => Object.entries(row.dimensions).map(([key, value]) => `${labels[key as ShadowDimension]}：${typeof value === "boolean" ? value ? "是" : "否" : value}`).join("；") || "全部" },
-    { title: "状态", dataIndex: "status", render: (value: ShadowBucket["status"]) => <Tag color={value === "POSITIVE" ? "green" : "default"}>{states[value]}</Tag> },
-    { title: "事件 / 天 / 币", key: "counts", render: (_, row) => `${row.n_evt} / ${row.days} / ${row.coins}` },
-    { title: "胜率（95% 区间）", key: "win", render: (_, row) => `${percent(row.win_rate)}（${percent(row.wilson_low)}～${percent(row.wilson_high)}）` },
-    ...([ ["E", "期望 E"], ["lcb", "保守下界 lcb"], ["sigma", "标准差 σ"], ["spread_bps", "价差收益"],
-      ["slippage_bps", "滑点成本"], ["fees_bps", "手续费成本"], ["funding_bps", "资金费"], ["cvar5", "最差 5% 均值"] ] as const)
-      .map(([key, title]) => ({ title: `${title} (bp)`, dataIndex: key, render: number })),
-    { title: "最小事件数", dataIndex: "n_min", render: (value: number | null) => value ?? "—" }
+    {
+      title: "分桶 / 状态", key: "dimensions", width: "24%",
+      render: (_, row) => (
+        <Space direction="vertical" size={2}>
+          <span>{Object.entries(row.dimensions).map(([key, value]) => `${labels[key as ShadowDimension]}：${typeof value === "boolean" ? value ? "是" : "否" : value}`).join("；") || "全部"}</span>
+          <Tag color={row.status === "POSITIVE" ? "green" : "default"} style={{ width: "fit-content" }}>{states[row.status]}</Tag>
+        </Space>
+      )
+    },
+    {
+      title: "事件 / 天 / 币", key: "counts", width: "13%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <span>{`${row.n_evt} / ${row.days} / ${row.coins}`}</span>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>最小 {row.n_min ?? "—"}</Typography.Text>
+        </Space>
+      )
+    },
+    {
+      title: "胜率（95% 区间）", key: "win", width: "16%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text strong>{percent(row.win_rate)}</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{`${percent(row.wilson_low)}～${percent(row.wilson_high)}`}</Typography.Text>
+        </Space>
+      )
+    },
+    {
+      title: "期望 E / lcb / σ (bp)", key: "expectation", width: "17%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text strong type={row.E == null ? undefined : row.E >= 0 ? "success" : "danger"}>E {number(row.E)}</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{`lcb ${number(row.lcb)} · σ ${number(row.sigma)}`}</Typography.Text>
+        </Space>
+      )
+    },
+    {
+      title: "价差 / 滑点 / 费 / 资 (bp)", key: "breakdown", width: "20%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <span>{`价差 ${number(row.spread_bps)} · 滑点 ${number(row.slippage_bps)}`}</span>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{`费 ${number(row.fees_bps)} · 资 ${number(row.funding_bps)}`}</Typography.Text>
+        </Space>
+      )
+    },
+    { title: "最差 5% (bp)", dataIndex: "cvar5", width: "10%", render: number }
   ];
   const tradeColumns: ColumnsType<ShadowTrade> = [
-    { title: "币 / 变体", key: "symbol", render: (_, row) => `${row.symbol} / ${row.variant}` },
-    { title: "原始市场（买 → 卖）", key: "markets", render: (_, row) => `${row.buy_market_key.exchange}:${row.buy_market_key.raw_symbol} → ${row.sell_market_key.exchange}:${row.sell_market_key.raw_symbol}` },
-    { title: "开仓时间", dataIndex: "opened_at", render: (v: string) => new Date(v).toLocaleString("zh-CN") },
-    { title: "平仓 / 状态", key: "exit", render: (_, row) => row.closed_at ? `${new Date(row.closed_at).toLocaleString("zh-CN")} / ${reasons[row.exit_reason ?? ""] ?? row.exit_reason}` : "未平仓" },
-    { title: "开仓 / 平仓 (%)", key: "spread", render: (_, row) => `${number(row.open_spread_pct)} / ${number(row.close_spread_pct)}` },
-    { title: "净收益 (bp)", dataIndex: "net_bps", render: number },
-    { title: "通道 / 可执行", key: "routes", render: (_, row) => `${row.routes} / ${row.executable ? "是" : "否"}` },
-    { title: "假机会评分", key: "fake", render: (_, row) => `${row.fake_flag ? "假机会" : "未判假"} (${row.fake_score ?? 0}) ${row.fake_reasons.map(r => fakeReasons[r] ?? r).join("、")}` }
+    {
+      title: "币 / 变体 / 通道", key: "symbol", width: "16%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text strong>{`${row.symbol} / ${row.variant}`}</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{`${row.routes} / ${row.executable ? "是" : "否"}`}</Typography.Text>
+        </Space>
+      )
+    },
+    { title: "原始市场（买 → 卖）", key: "markets", width: "24%", render: (_, row) => `${row.buy_market_key.exchange}:${row.buy_market_key.raw_symbol} → ${row.sell_market_key.exchange}:${row.sell_market_key.raw_symbol}` },
+    {
+      title: "开仓 / 平仓状态", key: "exit", width: "21%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <span>{new Date(row.opened_at).toLocaleString("zh-CN")}</span>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>{row.closed_at ? `${new Date(row.closed_at).toLocaleString("zh-CN")} / ${reasons[row.exit_reason ?? ""] ?? row.exit_reason}` : "未平仓"}</Typography.Text>
+        </Space>
+      )
+    },
+    {
+      title: "价差 (%) / 净收益 (bp)", key: "spread", width: "15%",
+      render: (_, row) => (
+        <Space direction="vertical" size={0}>
+          <span>{`${number(row.open_spread_pct)} / ${number(row.close_spread_pct)}`}</span>
+          <Typography.Text strong type={row.net_bps == null ? undefined : row.net_bps >= 0 ? "success" : "danger"}>{`${number(row.net_bps)} bp`}</Typography.Text>
+        </Space>
+      )
+    },
+    { title: "假机会评分", key: "fake", width: "24%", render: (_, row) => `${row.fake_flag ? "假机会" : "未判假"} (${row.fake_score ?? 0}) ${row.fake_reasons.map(r => fakeReasons[r] ?? r).join("、")}` }
   ];
   return <Space direction="vertical" size="middle" style={{ width: "100%", padding: 16 }}>
     <Typography.Title level={3}>影子账本</Typography.Title>
@@ -86,12 +145,12 @@ export function ShadowLedgerPage() {
         <DatePicker.RangePicker showTime value={range} onChange={setRange} />
         <Checkbox checked={includeFake} onChange={event => setIncludeFake(event.target.checked)}>包含假机会</Checkbox>
       </Space>
-      <Table rowKey={row => JSON.stringify(row.dimensions)} columns={columns} dataSource={buckets} loading={loading}
-        scroll={{ x: 2100 }} size="small" locale={{ emptyText: "暂无已平仓统计" }} />
+      <Table tableLayout="fixed" rowKey={row => JSON.stringify(row.dimensions)} columns={columns} dataSource={buckets} loading={loading}
+        size="small" locale={{ emptyText: "暂无已平仓统计" }} />
     </Card>
     <Card title="最近影子单" extra={<Select aria-label="影子单状态" allowClear placeholder="全部状态" style={{ width: 130 }}
       value={tradeStatus} onChange={setTradeStatus} options={[{ value: "open", label: "未平仓" }, { value: "closed", label: "已平仓" }]} />}>
-      <Table rowKey="id" columns={tradeColumns} dataSource={trades} loading={loading} scroll={{ x: 1800 }} size="small" locale={{ emptyText: "暂无影子单" }} />
+      <Table tableLayout="fixed" rowKey="id" columns={tradeColumns} dataSource={trades} loading={loading} size="small" locale={{ emptyText: "暂无影子单" }} />
     </Card>
   </Space>;
 }

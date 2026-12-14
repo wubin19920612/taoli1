@@ -1,33 +1,183 @@
 .live-exec-page {
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 .live-exec-page .ant-card-body {
-  min-height: 180px;
-}
-
-.live-exec-page .live-summary > .ant-card-body {
-  min-height: 850px;
+  padding: 14px 16px;
 }
 
 .live-exec-page .ant-table-cell {
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .live-exec-page .live-notice-slot {
   position: relative;
-  height: 40px;
 }
 
-.live-exec-page .live-notice-slot > .ant-alert {
-  position: absolute;
-  inset: 0;
-  padding: 6px 12px;
-  overflow: auto;
+.live-exec-page .live-notice-slot:empty {
+  display: none;
 }
 
 .live-exec-page .ant-card-head-title {
   white-space: nowrap;
+}
+
+.live-exec-page .ant-card-head-wrapper {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.live-exec-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* ============================================================
+   4 分段 Tab 导航条与面板（零横向滑动、紧凑层次）
+   ============================================================ */
+.live-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.035);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+}
+
+.live-tabs-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.live-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.live-tab-btn:hover {
+  color: #0f172a;
+  background: rgba(255, 255, 255, 0.65);
+}
+
+.live-tab-btn.is-active {
+  color: #0f172a;
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+.live-tab-count {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+  color: #475569;
+  font-weight: 600;
+}
+
+.live-tab-badge-warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #b45309;
+}
+
+.live-tab-badge-danger {
+  background: rgba(244, 63, 94, 0.16);
+  color: #e11d48;
+}
+
+.live-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+}
+
+.live-tab-pane-hidden {
+  display: none;
+}
+
+.live-card-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.live-cell-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.35;
+}
+
+.live-cell-sub {
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.live-leg-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.live-expand-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px 14px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.025);
+  font-size: 12px;
+}
+
+.live-expand-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.live-expand-label {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.live-expand-value {
+  font-weight: 500;
+  color: #0f172a;
+}
+
+.live-summary-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
 }
 
 /* ============================================================
@@ -1100,3 +1250,52 @@
 
 .taoli-theme-dark .mo-ttl-pill { background: rgba(16, 185, 129, 0.22); color: #34d399; }
 .taoli-theme-dark .mo-ttl-pill.is-hot { background: rgba(244, 63, 94, 0.22); color: #fb7185; }
+
+.taoli-theme-dark .live-tabs-bar {
+  background: rgba(15, 23, 42, 0.62);
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+.taoli-theme-dark .live-tab-btn {
+  color: #94a3b8;
+}
+
+.taoli-theme-dark .live-tab-btn:hover {
+  color: #f1f5f9;
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.taoli-theme-dark .live-tab-btn.is-active {
+  color: #f8fafc;
+  background: rgba(30, 41, 59, 0.96);
+  border-color: rgba(56, 189, 248, 0.35);
+  box-shadow: 0 2px 8px rgba(2, 6, 23, 0.35);
+}
+
+.taoli-theme-dark .live-tab-count {
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+
+.taoli-theme-dark .live-tab-badge-warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+}
+
+.taoli-theme-dark .live-tab-badge-danger {
+  background: rgba(244, 63, 94, 0.22);
+  color: #fb7185;
+}
+
+.taoli-theme-dark .live-cell-sub,
+.taoli-theme-dark .live-expand-label {
+  color: #94a3b8;
+}
+
+.taoli-theme-dark .live-expand-grid {
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.taoli-theme-dark .live-expand-value {
+  color: #e2e8f0;
+}

@@ -370,7 +370,11 @@ def create_router(
 
     @router.post("/requests")
     async def submit(request: Request) -> JSONResponse:
-        return await handle(request, "requests")
+        from app.api import routes_live_exec
+        try:
+            return await handle(request, "requests")
+        finally:
+            routes_live_exec.bump_read_epoch(request.app)
 
     @router.get("/requests/{request_id}", dependencies=[Depends(require_session)])
     async def status(request: Request, request_id: str) -> JSONResponse:

@@ -475,17 +475,35 @@ function announcementUrl(row: ExchangeAnnouncement): string {
 }
 
 const columns: ColumnsType<ExchangeAnnouncement> = [
-  { title: "公告时间(UTC+8)", dataIndex: "published_at", width: 142, render: formatUtcPlus8 },
-  { title: "交易所", dataIndex: "exchange", width: 96, render: (value: string) => value.toUpperCase() },
-  { title: "类型", dataIndex: "kind", width: 86, render: kindTag },
-  { title: "标的/币种", dataIndex: "symbols", width: 180, render: symbolTags },
-  { title: "市场", dataIndex: "market_type", width: 132, render: (_value, row) => marketTypeTag(row) },
-  { title: "公开资料", dataIndex: "asset_research", width: 142, render: (_value, row) => researchSummary(row) },
-  { title: "事件时间(UTC+8)", dataIndex: "event_time", width: 168, render: (_value, row) => eventTimeText(row) },
+  {
+    title: "时间 / 来源",
+    dataIndex: "published_at",
+    width: "14%",
+    render: (_value, row) => (
+      <Space direction="vertical" size={2}>
+        <span>{formatUtcPlus8(row.published_at)}</span>
+        <Space size={4} wrap>
+          <Typography.Text strong style={{ fontSize: 12 }}>{row.exchange.toUpperCase()}</Typography.Text>
+          {kindTag(row.kind)}
+        </Space>
+      </Space>
+    )
+  },
+  {
+    title: "标的 / 市场",
+    dataIndex: "symbols",
+    width: "15%",
+    render: (_value, row) => (
+      <Space direction="vertical" size={4}>
+        {symbolTags(row.symbols)}
+        {marketTypeTag(row)}
+      </Space>
+    )
+  },
   {
     title: "公告摘要",
     dataIndex: "title",
-    ellipsis: true,
+    width: "34%",
     render: (_value: string, row) => {
       const display = rowSummary(row);
       const title = announcementTitle(row);
@@ -495,14 +513,34 @@ const columns: ColumnsType<ExchangeAnnouncement> = [
             {display}
           </a>
           {display !== title ? <Typography.Text type="secondary">{title}</Typography.Text> : null}
-          {row.title_zh && row.url_zh ? <Tag color="blue">官方中文</Tag> : null}
+          {row.title_zh && row.url_zh ? <Tag color="blue" style={{ width: "fit-content" }}>官方中文</Tag> : null}
         </Space>
       );
     }
   },
-  { title: "分类", dataIndex: "category", width: 128, ellipsis: true, render: (_value, row) => categoryLabel(row) },
-  { title: "新公告告警", dataIndex: "alert_status", width: 106, render: alertStatusTag },
-  { title: "到点提醒", dataIndex: "event_reminder_status", width: 112, render: reminderStatusTag }
+  { title: "事件时间(UTC+8)", dataIndex: "event_time", width: "13%", render: (_value, row) => eventTimeText(row) },
+  {
+    title: "公开资料 / 分类",
+    dataIndex: "asset_research",
+    width: "13%",
+    render: (_value, row) => (
+      <Space direction="vertical" size={2}>
+        {researchSummary(row)}
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>{categoryLabel(row)}</Typography.Text>
+      </Space>
+    )
+  },
+  {
+    title: "告警 / 提醒",
+    dataIndex: "alert_status",
+    width: "11%",
+    render: (_value, row) => (
+      <Space direction="vertical" size={4}>
+        {alertStatusTag(row.alert_status)}
+        {reminderStatusTag(row.event_reminder_status)}
+      </Space>
+    )
+  }
 ];
 
 function announcementDetails(row: ExchangeAnnouncement) {
@@ -743,9 +781,8 @@ export function AnnouncementsPage() {
         dataSource={rows}
         rowKey="id"
         loading={loading}
-        size="middle"
+        size="small"
         tableLayout="fixed"
-        scroll={{ x: 1280 }}
         expandable={{
           expandedRowRender: announcementDetails,
           rowExpandable: () => true

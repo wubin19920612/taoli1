@@ -59,6 +59,9 @@ export interface LiveTrade extends LiveOpeningSnapshot {
   entry_spread_bps: Num; fees_usd: Num; funding_usd: Num; net_usd: Num; net_bps: Num; exit_reason: Text;
   sim: { net_bps: Num; gross_bps: Num } | null; slippage_bps: Num;
   leg_send_gap_ms: Num; leg_fill_gap_ms: Num; one_leg_incident: boolean | null;
+  filled?: boolean | null;
+  cancel_reason?: Text;
+  entry_mode?: Text;
 }
 export interface LiveGroup { key: Text; n: Num; net_usd: Num; mean_bps: Num; win_rate: Num }
 export interface LiveStats {
@@ -444,7 +447,7 @@ export async function getLiveExec<K extends LiveResource>(
   resource: K, signal: AbortSignal, before?: string
 ): Promise<LiveExecResult<LiveResources[K]>> {
   const params = new URLSearchParams();
-  if (resource === "trades") { params.set("limit", "200"); if (before) params.set("before", before); }
+  if (resource === "trades") { params.set("limit", "50"); if (before) params.set("before", before); }
   if (resource === "stats") params.set("days", "7");
   try {
     const response = await sessionFetch(`/api/live-exec/${resource}${params.size ? `?${params}` : ""}`, { signal });

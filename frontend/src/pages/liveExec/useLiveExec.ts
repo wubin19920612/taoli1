@@ -101,6 +101,12 @@ export function useLiveExec() {
   }, [record, invalidate]);
 
   const error = resources.map(key => health[key]).find(state => state.failures >= 2)?.error ?? null;
+  const coreError = (["summary", "positions"] as const)
+    .map(key => health[key])
+    .find(state => state.failures >= 2)?.error ?? null;
+  const partialErrors = (["trades", "stats"] as const)
+    .filter(key => health[key].failures >= 2 && Boolean(health[key].error))
+    .map(key => ({ key, error: health[key].error! }));
   const data = <K extends LiveResource>(key: K): LiveResources[K] | null => {
     const result = results[key];
     return result?.available ? result.data : null;
@@ -108,6 +114,6 @@ export function useLiveExec() {
   const trades = data("trades") ?? [];
   const cursor = trades[trades.length - 1]?.closed_at;
   return { summary: data("summary"), positions: data("positions") ?? [], trades, stats: data("stats"),
-    error, health, writesBlocked, loadingMore, refreshSummary, refreshPositions, canLoadMore: hasMore && Boolean(cursor) && !health.trades.unsafe,
+    error, coreError, partialErrors, health, writesBlocked, loadingMore, refreshSummary, refreshPositions, canLoadMore: hasMore && Boolean(cursor) && !health.trades.unsafe,
     loadMore: () => { if (cursor) loadMoreRef.current(cursor); } };
 }

@@ -121,14 +121,14 @@ export function LiveExecAdmin({ management, writesBlocked = management.writesBlo
       {readFailure("config", "参数")}
       {config?.fallback && <Alert type="warning" message="参数存储不可读，当前使用默认值；请先检查实盘服务" />}
       <Typography.Paragraph>配置版本：{config?.version ?? "—"}。比例参数按小数填写；上下限由服务端约束，修改只在确认后提交。</Typography.Paragraph>
-      <Table tableLayout="fixed" size="small" rowKey="key" pagination={false} scroll={{ x: 900 }} locale={{ emptyText: "暂无参数" }}
+      <Table tableLayout="fixed" size="small" rowKey="key" pagination={false} locale={{ emptyText: "暂无参数" }}
         dataSource={config ? Object.entries(config.schema).map(([key, rule]) => ({ key, ...rule })) : []}
         columns={[
-          { title: "参数", dataIndex: "key", render: (key: string) => <><div>{labels[key] ?? key}</div><small>{key}</small></> },
-          { title: "当前值", render: (_, row) => num(config?.values[row.key]) },
-          { title: "默认值", dataIndex: "default", render: num }, { title: "下限", dataIndex: "min", render: num },
-          { title: "上限", dataIndex: "max", render: value => value === null ? "无代码上限" : num(value) },
-          { title: "修改值", render: (_, row) => <Input aria-label={`修改 ${row.key}`} inputMode="decimal" style={{ minWidth: 130 }}
+          { title: "参数", dataIndex: "key", width: "32%", render: (key: string) => <><div>{labels[key] ?? key}</div><small>{key}</small></> },
+          { title: "当前值", width: "12%", render: (_, row) => num(config?.values[row.key]) },
+          { title: "默认值", dataIndex: "default", width: "12%", render: num }, { title: "下限", dataIndex: "min", width: "11%", render: num },
+          { title: "上限", dataIndex: "max", width: "13%", render: value => value === null ? "无代码上限" : num(value) },
+          { title: "修改值", width: "20%", render: (_, row) => <Input aria-label={`修改 ${row.key}`} inputMode="decimal"
             disabled={writesBlocked || busy} value={draft[row.key] ?? String(config?.values[row.key] ?? "")}
             onChange={event => setDraft(old => ({ ...old, [row.key]: event.target.value }))} /> },
         ]} />
@@ -138,22 +138,22 @@ export function LiveExecAdmin({ management, writesBlocked = management.writesBlo
       {readFailure("universe", "交易范围")}
       {data.universe?.some(row => !hasUniversePrecondition(row)) && <Alert type="warning" message="交易范围缺少并发校验状态，请更新实盘服务后刷新" />}
       <Typography.Paragraph type="secondary">资格通过仅代表类别与所选择允许参与，仍需满足全部开仓风控。股票须确认同一标的市场及精确合约；取消排除不会自动确认类别或映射。</Typography.Paragraph>
-      <Table tableLayout="fixed" size="small" rowKey="base" pagination={{ pageSize: 20, showSizeChanger: false }} scroll={{ x: 1100 }}
+      <Table tableLayout="fixed" size="small" rowKey="base" pagination={{ pageSize: 20, showSizeChanger: false }}
         dataSource={data.universe ?? []} locale={{ emptyText: "暂无交易范围" }} columns={[
-          { title: "基础币 / 类别", render: (_, row) => <><div>{row.base}</div><div>{categoryLabel(row.category)}</div>
+          { title: "基础币 / 类别", width: "18%", render: (_, row) => <><div>{row.base}</div><div>{categoryLabel(row.category)}</div>
             <div>{row.underlying_market ?? "—"}</div><Tag color={row.excluded ? "red" : undefined}>{row.excluded ? "已排除" : "未排除"}</Tag></> },
-          { title: "各所精确合约 / 类别 / 实时成交额", render: (_, row) => <Space direction="vertical">{row.markets.map(item => <div key={item.market_key}>
+          { title: "各所精确合约 / 类别 / 实时成交额", width: "66%", render: (_, row) => <Space direction="vertical">{row.markets.map(item => <div key={item.market_key}>
             <div>{item.market_key}</div><div>{item.exchange} · {item.raw_symbol} · {categoryLabel(item.category)} → {categoryLabel(item.effective_category)} · {item.underlying_market ?? "—"}</div>
             <div>24 小时成交额：{num(item.volume_usd)} USD（{item.volume_basis === "base_times_low24h_lower_bound" ? "基础币成交量 × 24 小时最低价，保守下界" : item.volume_basis === "quote_volume" ? "报价成交额" : "口径未知"}）</div>
             <small>采集时间：{date(item.at)}；{item.selected ? "已人工选择" : "未人工选择"}；{item.eligible ? "类别资格通过" : "类别资格未通过"}{item.needs_classification ? "；待人工判断" : ""}</small>
           </div>)}</Space> },
-          { title: "操作", render: (_, row) => <Space direction="vertical">
-            <Button disabled={writesBlocked || busy || !hasUniversePrecondition(row)} aria-label={`${row.excluded ? "取消排除" : "排除"} ${row.base}`} onClick={() => prepare({
+          { title: "操作", width: "16%", render: (_, row) => <Space direction="vertical">
+            <Button size="small" disabled={writesBlocked || busy || !hasUniversePrecondition(row)} aria-label={`${row.excluded ? "取消排除" : "排除"} ${row.base}`} onClick={() => prepare({
               title: `确认${row.excluded ? "取消排除" : "排除"} ${row.base}`,
               update: { resource: "universe", base: row.base, action: row.excluded ? "unexclude" : "exclude", expected_status: row.status },
               details: <p>{row.excluded ? "取消排除不会自动确认类别或映射。" : "排除后禁止该币新开仓，已有持仓保留减仓能力。"}</p>,
             })}>{row.excluded ? "取消排除" : "排除"}</Button>
-            <Button disabled={writesBlocked || busy || !hasUniversePrecondition(row)} aria-label={`判断类别 ${row.base}`} onClick={() => openClassification(row)}>判断类别</Button>
+            <Button size="small" disabled={writesBlocked || busy || !hasUniversePrecondition(row)} aria-label={`判断类别 ${row.base}`} onClick={() => openClassification(row)}>判断类别</Button>
           </Space> },
         ]} />
     </Card>
@@ -161,11 +161,11 @@ export function LiveExecAdmin({ management, writesBlocked = management.writesBlo
       {readFailure("mappings", "映射")}
       {data.mappings?.some(row => !hasMappingPrecondition(row)) && <Alert type="warning" message="映射缺少并发校验状态或倍率，请更新实盘服务后刷新" />}
       <Typography.Paragraph type="secondary">公共数量 = 原生数量 × 倍率，公共价格 = 原生价格 ÷ 倍率。价格比是发现时快照，采集超过 5 分钟不可确认；服务端开仓前会用新鲜盘口再次复核。</Typography.Paragraph>
-      <Table tableLayout="fixed" size="small" rowKey="id" pagination={{ pageSize: 20, showSizeChanger: false }} scroll={{ x: 950 }}
+      <Table tableLayout="fixed" size="small" rowKey="id" pagination={{ pageSize: 20, showSizeChanger: false }}
         dataSource={data.mappings ?? []} locale={{ emptyText: "暂无映射候选" }} columns={[
-          { title: "公共基础币 / 状态", render: (_, row) => <>{row.base}<br /><Tag>{statuses[row.status] ?? "未知状态"}</Tag></> },
-          { title: "各所写法 / 数量倍率 / 价格比", render: (_, row) => <MappingDetails mapping={row} /> },
-          { title: "操作", render: (_, row) => <Space>{(["confirm", "reject"] as const).map(action => <Button key={action}
+          { title: "公共基础币 / 状态", width: "18%", render: (_, row) => <>{row.base}<br /><Tag>{statuses[row.status] ?? "未知状态"}</Tag></> },
+          { title: "各所写法 / 数量倍率 / 价格比", width: "62%", render: (_, row) => <MappingDetails mapping={row} /> },
+          { title: "操作", width: "20%", render: (_, row) => <Space wrap>{(["confirm", "reject"] as const).map(action => <Button key={action} size="small"
             disabled={writesBlocked || busy || !hasMappingPrecondition(row)} danger={action === "reject"} aria-label={`${action === "confirm" ? "确认" : "拒绝"}映射 ${row.base}`}
             onClick={() => prepare({ title: `${action === "confirm" ? "确认" : "拒绝"}映射 ${row.base}`,
               update: { resource: "mappings", id: row.id, action, expected_status: row.status, expected_multiplier: row.multiplier }, details: <><MappingDetails mapping={row} />
@@ -178,11 +178,11 @@ export function LiveExecAdmin({ management, writesBlocked = management.writesBlo
       <Typography.Paragraph type="secondary">最近最多 500 条记录，按时间从旧到新排列。</Typography.Paragraph>
       <Table tableLayout="fixed" size="small" rowKey="key" dataSource={(data["config/audit"] ?? []).map((row, index) => ({
         ...row, key: `${row.version}:${row.at}:${index}`,
-      }))} pagination={{ pageSize: 10, showSizeChanger: false }} scroll={{ x: 650 }}
+      }))} pagination={{ pageSize: 10, showSizeChanger: false }}
         locale={{ emptyText: "暂无参数审计记录" }} columns={[
-          { title: "版本", dataIndex: "version" }, { title: "时间", dataIndex: "at", render: date },
-          { title: "来源", dataIndex: "source", render: value => value === "admin_api" ? "管理接口" : value },
-          { title: "旧值 → 新值", render: (_, row) => row.error === "version_conflict"
+          { title: "版本", dataIndex: "version", width: "10%" }, { title: "时间", dataIndex: "at", width: "22%", render: date },
+          { title: "来源", dataIndex: "source", width: "14%", render: value => value === "admin_api" ? "管理接口" : value },
+          { title: "旧值 → 新值", width: "54%", render: (_, row) => row.error === "version_conflict"
             ? `版本冲突，未更新（预期 ${num(row.expected_version)} / 当前 ${num(row.current_version)}）`
             : Object.entries(row.new).map(([key, value]) => <div key={key}>{labels[key] ?? key}：{num(row.old[key])} → {num(value)}</div>) },
         ]} />

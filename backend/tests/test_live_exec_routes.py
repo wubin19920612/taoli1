@@ -234,3 +234,87 @@ def test_environment_configuration(monkeypatch):
         assert settings.crossex_exec_api_key == TOKEN
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_proxy_coalesces_concurrent_reads_without_caching_sequential(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            settings=Settings(
+                environment="test",
+                database_url="sqlite:///:memory:",
+                crossex_exec_url="http://exec.test:8795/",
+                crossex_exec_api_key=TOKEN,
+            )
+        )
+    )
+    request = SimpleNamespace(app=app)
+    upstream_calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_handler(req):
+        nonlocal upstream_calls
+        upstream_calls += 1
+        call_id = upstream_calls
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"seq": call_id, "items": [1]})
+
+    def factory(**kwargs):
+        return REAL_ASYNC_CLIENT(**kwargs, transport=httpx.MockTransport(slow_handler))
+
+    monkeypatch.setattr(routes_live_exec.httpx, "AsyncClient", factory)
+
+    tasks = [asyncio.create_task(routes_live_exec.proxy(request, "summary")) for _ in range(4)]
+    await started.wait()
+    # 取消其中一个等待者不应中断其他并发等待者
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+    release.set()
+    results = await asyncio.gather(*tasks[1:])
+
+    assert upstream_calls == 1
+    assert all(r == {"available": True, "data": {"seq": 1, "items": [1]}} for r in results)
+    # 返回结果互相独立，防止跨请求共享可变对象
+    results[0]["data"]["items"].append(2)
+    assert results[1]["data"]["items"] == [1]
+
+    # 顺序下一次请求必须直达上游，绝不返回陈旧缓存
+    fresh = await routes_live_exec.proxy(request, "summary")
+    assert upstream_calls == 2
+    assert fresh == {"available": True, "data": {"seq": 2, "items": [1]}}
+
+    # 管理写入推进 read_epoch 后，新刷新绝不并入写前未完成的旧单飞 GET
+    started.clear()
+    release.clear()
+    old_read = asyncio.create_task(routes_live_exec.proxy(request, "summary"))
+    await started.wait()
+    routes_live_exec.bump_read_epoch(app)
+    post_write_read = asyncio.create_task(routes_live_exec.proxy(request, "summary"))
+    await asyncio.sleep(0)
+    release.set()
+    r_old, r_new = await asyncio.gather(old_read, post_write_read)
+    assert upstream_calls == 4
+    assert r_old["data"]["seq"] == 3
+    assert r_new["data"]["seq"] == 4
+    await routes_live_exec.close_http_client(app)
+
+
+@pytest.mark.asyncio
+async def test_shared_http_client_reused_and_closed_cleanly():
+    from types import SimpleNamespace
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    client1 = routes_live_exec._shared_http_client(app)
+    client2 = routes_live_exec._shared_http_client(app)
+    assert client1 is not None
+    assert client1 is client2
+    assert not client1.is_closed
+    await routes_live_exec.close_http_client(app)
+    assert client1.is_closed
+    assert not getattr(app.state, "_live_exec_http_clients", None)

@@ -89,20 +89,20 @@ export function LiveExternalLiabilities({ health, writesBlocked = false, registr
       {failure && <Alert type="error" showIcon message={failure} />}
       {notice && <Alert type={notice === "conflict" || !refreshed ? "warning" : "success"} showIcon message={noticeText} />}
       <Table<LiveExternalLiability> tableLayout="fixed" size="small" rowKey={row => JSON.stringify([row.exchange_type, row.coin])}
-        pagination={false} dataSource={registry?.items ?? []} scroll={{ x: 1050 }}
+        pagination={false} dataSource={registry?.items ?? []}
         locale={{ emptyText: registry ? "暂无负债额度登记" : "负债额度数据不可用" }} columns={[
-          { title: "交易所", dataIndex: "exchange_type" },
-          { title: "币种", dataIndex: "coin" },
-          { title: "当前负债", dataIndex: "liability", render: value => value ?? "—" },
-          { title: "登记额度", dataIndex: "cap", render: value => value ?? "—" },
-          { title: "状态", render: (_, row) => <Tag color={row.within_cap === true ? "green" : row.within_cap === false ? "red" : undefined}>
+          { title: "交易所", dataIndex: "exchange_type", width: "13%" },
+          { title: "币种", dataIndex: "coin", width: "8%" },
+          { title: "当前负债", dataIndex: "liability", width: "14%", render: value => value ?? "—" },
+          { title: "登记额度", dataIndex: "cap", width: "14%", render: value => value ?? "—" },
+          { title: "状态", width: "10%", render: (_, row) => <Tag color={row.within_cap === true ? "green" : row.within_cap === false ? "red" : undefined}>
             {row.within_cap === true ? "额度内" : row.within_cap === false ? "超额度" : "未知"}</Tag> },
-          { title: "备注", dataIndex: "reason" },
-          { title: "登记时间", dataIndex: "registered_at", render: (value: number | string) => {
+          { title: "备注", dataIndex: "reason", width: "17%" },
+          { title: "登记时间", dataIndex: "registered_at", width: "15%", render: (value: number | string) => {
             const at = new Date(typeof value === "number" ? value * 1000 : value);
             return Number.isFinite(at.getTime()) ? at.toLocaleString("zh-CN", { hour12: false }) : "—";
           } },
-          { title: "操作", render: (_, row) => <Button disabled={disabled} aria-label={`注销额度 ${row.exchange_type} ${row.coin}`}
+          { title: "操作", width: "9%", render: (_, row) => <Button size="small" disabled={disabled} aria-label={`注销额度 ${row.exchange_type} ${row.coin}`}
             onClick={() => unregister(row)}>注销</Button> },
         ]} />
       <Typography.Text strong>登记额度</Typography.Text>

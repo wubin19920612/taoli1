@@ -271,15 +271,13 @@ function buildColumns(
     {
       title: "决策",
       dataIndex: "decision",
-      fixed: "left",
-      width: 76,
+      width: "7%",
       render: (value: FundingArbitrageDecision) => <Tag color={decisionColor[value]}>{decisionText[value]}</Tag>
     },
     {
       title: "标的",
       dataIndex: "symbol",
-      fixed: "left",
-      width: 136,
+      width: "14%",
       render: (value: string, row) => (
         <Space size={4} wrap className="funding-symbol-cell">
           <Typography.Text strong>{value}</Typography.Text>
@@ -293,7 +291,7 @@ function buildColumns(
     },
     {
       title: "方向",
-      width: 210,
+      width: "17%",
       render: (_, row) => (
         <div className="funding-route-cell">
           <span>
@@ -309,7 +307,7 @@ function buildColumns(
     },
     {
       title: "价差",
-      width: 150,
+      width: "12%",
       align: "right",
       render: (_, row) => (
         <div className="funding-stack-cell">
@@ -320,7 +318,7 @@ function buildColumns(
     },
     {
       title: "资金费率/周期",
-      width: 232,
+      width: "21%",
       align: "right",
       render: (_, row) => (
         <div className="funding-stack-cell">
@@ -336,7 +334,7 @@ function buildColumns(
     {
       title: "综合预期",
       dataIndex: "expected_cycle_pnl_pct",
-      width: 112,
+      width: "9%",
       align: "right",
       defaultSortOrder: "descend",
       sorter: (a, b) => a.expected_cycle_pnl_pct - b.expected_cycle_pnl_pct,
@@ -348,7 +346,7 @@ function buildColumns(
     },
     {
       title: "结算",
-      width: 150,
+      width: "10%",
       align: "right",
       render: (_, row) => (
         <div className="funding-stack-cell">
@@ -361,7 +359,7 @@ function buildColumns(
     },
     {
       title: "ADL",
-      width: 104,
+      width: "6%",
       render: (_, row) => (
         <div className="funding-stack-cell">
           <Tag color={adlColor[row.adl_risk_level]}>{row.adl_risk_level}</Tag>
@@ -371,7 +369,7 @@ function buildColumns(
     },
     {
       title: "历史",
-      width: 64,
+      width: "4%",
       render: (_, row) => (
         <Button
           type="text"
@@ -865,17 +863,17 @@ export function FundingArbitragePage() {
             <Table<AstroPreaddCandidate>
               className="opportunity-table funding-table"
               size="small"
+              tableLayout="fixed"
               rowKey="id"
               dataSource={preaddPreview?.items ?? []}
               loading={preaddLoading}
               pagination={{ pageSize: 10 }}
-              scroll={{ x: 1240 }}
               columns={[
-                { title: "标的", dataIndex: "symbol", width: 140 },
-                { title: "信号", width: 220, render: (_, row) => row.signal_type === "funding"
+                { title: "标的", dataIndex: "symbol", width: "11%" },
+                { title: "信号", width: "16%", render: (_, row) => row.signal_type === "funding"
                   ? `${row.signal_exchange} ${row.funding_source === "predicted" ? "下期" : "当前"} ${signedPct(row.signal_value_pct)} / ${row.funding_interval_hours ?? "?"}h`
                   : `${row.signal_exchange} 溢价近似 ${signedPct(row.signal_value_pct)}` },
-                { title: "开仓方式", width: 170, render: (_, row) => (
+                { title: "开仓方式", width: "14%", render: (_, row) => (
                   <Space direction="vertical" size={0}>
                     <Tag color={row.entry_mode === "bybit_funding_reverse" ? "gold" : "blue"}>
                       {row.entry_mode === "bybit_funding_reverse" ? "反向开仓" : "价差收敛"}
@@ -886,11 +884,11 @@ export function FundingArbitragePage() {
                     <Typography.Text>{`卡片 ${signedPct(row.card_open_spread_pct)}`}</Typography.Text>
                   </Space>
                 ) },
-                { title: "做多侧行情", width: 220, render: (_, row) => preaddLegCell(row.buy_leg, "buy") },
-                { title: "做空侧行情", width: 220, render: (_, row) => preaddLegCell(row.sell_leg, "sell") },
-                { title: "当前可成交价差", width: 150, render: (_, row) => signedPct(row.live_spread_pct) },
-                { title: "行情时间", width: 150, render: (_, row) => settlementTime(row.observed_at) },
-                { title: "操作", width: 80, render: (_, row) => (
+                { title: "做多侧行情", width: "19%", render: (_, row) => preaddLegCell(row.buy_leg, "buy") },
+                { title: "做空侧行情", width: "19%", render: (_, row) => preaddLegCell(row.sell_leg, "sell") },
+                { title: "当前可成交价差", width: "9%", render: (_, row) => signedPct(row.live_spread_pct) },
+                { title: "行情时间", width: "8%", render: (_, row) => settlementTime(row.observed_at) },
+                { title: "操作", width: "4%", render: (_, row) => (
                   <Button
                     type="link"
                     icon={<PlusOutlined />}
@@ -926,7 +924,6 @@ export function FundingArbitragePage() {
         loading={loading}
         rowKey="id"
         pagination={{ pageSize: 50, showSizeChanger: true }}
-        scroll={{ x: 1410 }}
         size="small"
         tableLayout="fixed"
         expandable={{

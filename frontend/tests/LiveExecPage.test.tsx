@@ -27,6 +27,11 @@ function descriptionValue(label: string): string | null | undefined {
   return screen.getByText(label).closest(".ant-descriptions-item")?.querySelector(".ant-descriptions-item-content")?.firstChild?.textContent;
 }
 
+function switchToWide(section: string) {
+  const card = screen.getByText(section).closest<HTMLElement>(".ant-card")!;
+  fireEvent.click(within(card).getByText("完整宽表"));
+}
+
 function metricValues(section: string, rowKey: string) {
   const card = screen.getByText(section).closest<HTMLElement>(".ant-card")!;
   const row = card.querySelector<HTMLTableRowElement>(`tr[data-row-key="${rowKey}"]`)!;
@@ -59,6 +64,8 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); visibili
 describe("实盘契约页面", () => {
   it("renders opening snapshots separately from actual PnL and order timing", async () => {
     render(<LiveExecPage />); await flush();
+    switchToWide("当前持仓");
+    switchToWide("已平仓记录");
     expect(metricValues("当前持仓", "p1")).toEqual(["20.00", "20.10", "1.00", "250", "—"]);
     expect(metricValues("已平仓记录", "t1")).toEqual(["-7.25", "28.35", "0.00", "0", "2300"]);
     expect(screen.getByText("0.15 USD / 15.00 bp")).toBeTruthy();
@@ -125,6 +132,8 @@ describe("实盘契约页面", () => {
       return { ok: true, status: 200, json: async () => ({ available: true, data }) };
     });
     render(<LiveExecPage />); await flush();
+    switchToWide("当前持仓");
+    switchToWide("已平仓记录");
     expect(pairCountLabels.map(descriptionValue)).toEqual(["—", "—", "—"]);
     expect(skipLabels.map(descriptionValue)).toEqual(Array(6).fill("—"));
     expect(metricValues("当前持仓", "p1")).toEqual(Array(5).fill("—"));
@@ -149,6 +158,7 @@ describe("实盘契约页面", () => {
   it("renders risk state, both legs, all statistics and histogram bins from contract data", async () => {
     const { unmount } = render(<LiveExecPage />);
     await flush();
+    switchToWide("已平仓记录");
     expect(screen.getByRole("heading", { name: "实盘" })).toBeTruthy();
     for (const text of ["实盘模式", "熔断：权益保护", "开仓：已暂停", "开仓限制：人工暂停", "最后一个错误：最近错误示例",
       "今日净利润", "累计净利润", "已开名义额", "持仓对数", "保证金倍数", "单腿处理中",
@@ -319,5 +329,55 @@ describe("实盘契约页面", () => {
     });
     render(<LiveExecPage />); await flush();
     expect(screen.getByText("未熔断：权益保护")).toBeTruthy();
+  });
+
+  it("defaults to compact zero-scroll tables with expandable details, 4 tabs, cancel isolation and accurate partial alert", async () => {
+    const unfilledRow = {
+      ...trade("u1", "PREDICTUSDT", "2026-11-11T07:58:00Z"),
+      filled: false,
+      cancel_reason: "maker_adverse_book",
+      net_usd: 0,
+      net_bps: 0,
+    };
+    const original = fetchMock.getMockImplementation()!;
+    let failTrades = false;
+    fetchMock.mockImplementation(async (input: string) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/trades")) {
+        if (failTrades) return { ok: true, status: 200, json: async () => ({ available: false, error: "upstream_http_503" }) };
+        return { ok: true, status: 200, json: async () => ({ available: true, data: [trade(), unfilledRow] }) };
+      }
+      return original(input);
+    });
+    render(<LiveExecPage />); await flush();
+
+    // 1. 默认 4 分段 Tab 导航：仅交易监控可见，切换 Tab 精准切换显示类
+    expect(screen.getByTestId("live-tab-monitor").className).not.toContain("live-tab-pane-hidden");
+    expect(screen.getByTestId("live-tab-stats").className).toContain("live-tab-pane-hidden");
+    fireEvent.click(screen.getByRole("tab", { name: /收益与统计/ }));
+    expect(screen.getByTestId("live-tab-stats").className).not.toContain("live-tab-pane-hidden");
+    expect(screen.getByTestId("live-tab-monitor").className).toContain("live-tab-pane-hidden");
+    fireEvent.click(screen.getByRole("tab", { name: /交易监控/ }));
+
+    // 2. 默认紧凑视图无 2800/3400px 宽表，且已成交默认隔离零成交 Maker 撤单
+    const tradesCard = screen.getByText("已平仓记录").closest<HTMLElement>(".ant-card")!;
+    expect(within(tradesCard).getByText("JCTUSDT")).toBeTruthy();
+    expect(within(tradesCard).queryByText("PREDICTUSDT")).toBeNull();
+    fireEvent.click(within(tradesCard).getByText("未成交撤单 (1)"));
+    expect(within(tradesCard).getByText("PREDICTUSDT")).toBeTruthy();
+    expect(within(tradesCard).getByText("盘口逆转撤单")).toBeTruthy();
+    fireEvent.click(within(tradesCard).getByText("已成交 (1)"));
+
+    // 3. 点击行首展开按钮显示完整开仓快照明细
+    const expandBtn = tradesCard.querySelector<HTMLButtonElement>("button.ant-table-row-expand-icon");
+    expect(expandBtn).toBeTruthy();
+    fireEvent.click(expandBtn!);
+    expect(within(tradesCard).getByTestId("trade-detail-t1").textContent).toContain("2300");
+
+    // 4. 仅 trades 连续 503 时不再误报「实盘服务未连接」，而是精准提示部分历史数据刷新异常
+    failTrades = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+    expect(screen.queryByText(/实盘服务未连接/)).toBeNull();
+    expect(screen.getByText(/部分历史数据刷新异常（已平仓记录：上游响应异常 503）/)).toBeTruthy();
   });
 });

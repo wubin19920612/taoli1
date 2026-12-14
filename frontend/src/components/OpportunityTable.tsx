@@ -298,83 +298,65 @@ function buildColumns(
 ): ColumnsType<Opportunity> {
   return [
     {
-      title: "",
-      fixed: "left",
-      width: 44,
+      title: "操作",
+      key: "actions",
+      width: "6%",
       render: (_, row) => {
         const blocked = isBlocked(row.symbol, blockedSymbols);
         const normalized = normalizeSymbol(row.symbol);
-        return onToggleSymbol ? (
-          <Button
-            type="text"
-            size="small"
-            icon={blocked ? <EyeOutlined /> : <EyeInvisibleOutlined />}
-            aria-label={`${blocked ? "\u53d6\u6d88\u5c4f\u853d" : "\u5c4f\u853d"} ${row.symbol}`}
-            loading={actionLoadingSymbol === normalized}
-            onClick={() => onToggleSymbol(row.symbol, !blocked)}
-          />
-        ) : null;
+        return (
+          <div className="opp-actions-grid">
+            {onToggleSymbol ? (
+              <Button
+                type="text"
+                size="small"
+                icon={blocked ? <EyeOutlined /> : <EyeInvisibleOutlined />}
+                aria-label={`${blocked ? "\u53d6\u6d88\u5c4f\u853d" : "\u5c4f\u853d"} ${row.symbol}`}
+                loading={actionLoadingSymbol === normalized}
+                onClick={() => onToggleSymbol(row.symbol, !blocked)}
+              />
+            ) : null}
+            {onPreviewAstro ? (
+              <Tooltip title="Astro dry-run">
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<ExperimentOutlined />}
+                  aria-label={`Astro ${row.symbol}`}
+                  loading={previewLoadingSymbol === normalized}
+                  disabled={row.identity_enforced && !row.validation?.capabilities.manual_card}
+                  onClick={() => onPreviewAstro(row)}
+                />
+              </Tooltip>
+            ) : null}
+            {onOpenHistory ? (
+              <Tooltip title="价差历史统计">
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<AreaChartOutlined />}
+                  aria-label={`价差历史 ${row.symbol}`}
+                  onClick={() => onOpenHistory(row)}
+                />
+              </Tooltip>
+            ) : null}
+            <Tooltip title="跳到价差查询，按买入腿/卖出腿查看价差曲线">
+              <Button
+                type="text"
+                size="small"
+                icon={<LineChartOutlined />}
+                aria-label={`价差查询 ${row.symbol}`}
+                onClick={() => openPairSpread(row)}
+              />
+            </Tooltip>
+          </div>
+        );
       }
-    },
-    {
-      title: "",
-      fixed: "left",
-      width: 44,
-      render: (_, row) => {
-        const normalized = normalizeSymbol(row.symbol);
-        return onPreviewAstro ? (
-          <Tooltip title="Astro dry-run">
-            <Button
-              type="text"
-              size="small"
-              icon={<ExperimentOutlined />}
-              aria-label={`Astro ${row.symbol}`}
-              loading={previewLoadingSymbol === normalized}
-              disabled={row.identity_enforced && !row.validation?.capabilities.manual_card}
-              onClick={() => onPreviewAstro(row)}
-            />
-          </Tooltip>
-        ) : null;
-      }
-    },
-    {
-      title: "",
-      fixed: "left",
-      width: 44,
-      render: (_, row) =>
-        onOpenHistory ? (
-          <Tooltip title="价差历史统计">
-            <Button
-              type="text"
-              size="small"
-              icon={<AreaChartOutlined />}
-              aria-label={`价差历史 ${row.symbol}`}
-              onClick={() => onOpenHistory(row)}
-            />
-          </Tooltip>
-        ) : null
-    },
-    {
-      title: "",
-      fixed: "left",
-      width: 44,
-      render: (_, row) => (
-        <Tooltip title="跳到价差查询，按买入腿/卖出腿查看价差曲线">
-          <Button
-            type="text"
-            size="small"
-            icon={<LineChartOutlined />}
-            aria-label={`价差查询 ${row.symbol}`}
-            onClick={() => openPairSpread(row)}
-          />
-        </Tooltip>
-      )
     },
     {
       title: "Symbol",
       dataIndex: "symbol",
-      fixed: "left",
-      width: 118,
+      width: "10%",
       render: (_, row) => (
         <Space direction="vertical" size={2} className="symbol-cell">
           <Typography.Text strong>{row.symbol}</Typography.Text>
@@ -384,7 +366,7 @@ function buildColumns(
     },
     {
       title: "买入交易所",
-      width: 104,
+      width: "9%",
       render: (_, row) => leg(
         row.buy_exchange,
         row.buy_market_type,
@@ -400,7 +382,7 @@ function buildColumns(
     },
     {
       title: "卖出交易所",
-      width: 104,
+      width: "9%",
       render: (_, row) => leg(
         row.sell_exchange,
         row.sell_market_type,
@@ -417,7 +399,7 @@ function buildColumns(
     {
       title: "Open spread",
       dataIndex: "open_spread_pct",
-      width: 108,
+      width: "8%",
       align: "right",
       sorter: (a, b) => a.open_spread_pct - b.open_spread_pct,
       defaultSortOrder: "descend",
@@ -426,7 +408,7 @@ function buildColumns(
     {
       title: "Net fee adj.",
       dataIndex: "fee_adjusted_open_pct",
-      width: 104,
+      width: "8%",
       align: "right",
       sorter: (a, b) => a.fee_adjusted_open_pct - b.fee_adjusted_open_pct,
       render: (value: number) => (
@@ -436,31 +418,31 @@ function buildColumns(
     {
       title: "Close spread",
       dataIndex: "close_spread_pct",
-      width: 104,
+      width: "7%",
       align: "right",
       render: (value: number) => pct(value)
     },
     {
       title: "Funding",
-      width: 276,
+      width: "19%",
       render: (_, row) => <FundingCell row={row} />
     },
     {
       title: "24h volume",
-      width: 134,
+      width: "9%",
       align: "right",
       render: (_, row) => `${money(row.buy_volume_24h_usdt)} / ${money(row.sell_volume_24h_usdt)}`
     },
     {
       title: "Risk",
       dataIndex: "risk_labels",
-      width: 224,
+      width: "9%",
       render: (labels: string[]) => <RiskTags labels={labels} />
     },
     {
       title: "Updated",
       dataIndex: "last_seen_at",
-      width: 104,
+      width: "6%",
       render: (value: string) => dayjs(value).format("HH:mm:ss")
     }
   ];
@@ -526,7 +508,6 @@ export function OpportunityTable({
       loading={loading}
       rowKey="id"
       pagination={{ pageSize: 50, showSizeChanger: true }}
-      scroll={{ x: 1556 }}
       size="small"
       tableLayout="fixed"
     />
