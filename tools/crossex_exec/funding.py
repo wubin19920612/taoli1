@@ -19,6 +19,10 @@ DAILY_PROOF_SOURCES = frozenset(('initial_flat', 'audited_baseline', 'daily_cont
 # position/history-position.createdTime（实测 MOVRUSDT 差 1ms）。仅放行 bitget 非减仓单
 # 在同一 UTC 小时内、且未跨越任何平仓/他单开仓/实际资金费结算的 <=50ms 因果建仓滞后。
 BITGET_POSITION_CREATE_LAG_MS = 50
+# 2026-12-14 东京现网 CrossEx 实证：平仓结算先写 position_history.update_time、1ms 后写成交
+# fill_ms（实测 BINANCE_FUTURE_JOE_USDT 差 1ms）。仅放行 crossex 减仓单在同 UTC 小时内、
+# 本 pair_id 开仓明确归属目标历史仓位且 [closed_ms, at] 区间无新开仓/他单平仓/新仓位/资金费结算的 <=50ms 因果平仓滞后。
+CROSSEX_POSITION_CLOSE_LAG_MS = 50
 
 
 def certify_daily(value, source, equity_revision):
@@ -135,21 +139,62 @@ def funding_continuity(store,anchor,snapshot):
             raise ValueError('funding_lifetime_unanchored')
     # A position opened and closed between reads must still have a final
     # independent witness. An empty position response is not proof of zero fees.
-    # 仅保留 epoch 之后的轻量元组，避免将大量 epoch 前历史订单完整载入内存。
-    post_epoch_fills = []
+    # 仅保留 epoch 之后的轻量元组，避免将大量 epoch 前历史订单完整载入内存；
+    # 对 CrossEx 已平仓滞后校验，额外仅记录目标 (key, pair_id) 开仓 (min_at, max_at) 及闭区间冲突时间。
+    cx_closed_rows = [
+        r for r in after.values()
+        if r['closed_ms'] is not None and r['position_key'].startswith('crossex|')
+    ]
+    cx_closed_min_closed = min((r['closed_ms'] for r in cx_closed_rows), default=None)
+    cx_closed_max_end = (
+        max(r['closed_ms'] for r in cx_closed_rows) + CROSSEX_POSITION_CLOSE_LAG_MS
+        if cx_closed_rows else None
+    )
+    post_epoch_orders = []
     bg_close_times = defaultdict(list)
     bg_open_pairs = defaultdict(list)
     bg_funding_times = defaultdict(list)
+    cx_open_times = defaultdict(list)
+    cx_open_bounds_by_pair = {}
+    cx_close_pairs = defaultdict(list)
+    cx_funding_times = defaultdict(list)
     for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
         if not dec(row.get('filled',0)):
             continue
         times = (d['ts_ms'] for d in row['fills_detail']) if row.get('fills_detail') else (row['fill_ms'],)
-        post_epoch = []
-        for timestamp in times:
-            at = milliseconds(timestamp)
-            if at >= epoch:
-                post_epoch.append(at)
+        all_times = [milliseconds(timestamp) for timestamp in times]
+        post_epoch = [at for at in all_times if at >= epoch]
         if not post_epoch:
+            # 仅在存在 CrossEx 已平仓候选时安全提取 epoch 前开/平仓锚点，绝不因遗留坏订单缺字段引发回归崩溃。
+            if cx_closed_min_closed is None:
+                continue
+            inst = row.get('instrument')
+            side = row.get('position_side')
+            if not isinstance(inst, dict) or side not in ('long', 'short'):
+                continue
+            try:
+                route, sym = route_symbol(inst)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if route != 'crossex':
+                continue
+            cx_key = '|'.join((route, sym, side))
+            reduce_only = row.get('reduce_only')
+            pair_id = row.get('pair_id')
+            if reduce_only is False:
+                win_opens = [at for at in all_times if cx_closed_min_closed <= at <= cx_closed_max_end]
+                if win_opens:
+                    cx_open_times[cx_key].extend(win_opens)
+                if isinstance(pair_id, str) and pair_id:
+                    lo, hi = min(all_times), max(all_times)
+                    prev = cx_open_bounds_by_pair.get((cx_key, pair_id))
+                    cx_open_bounds_by_pair[(cx_key, pair_id)] = (
+                        (min(prev[0], lo), max(prev[1], hi)) if prev else (lo, hi)
+                    )
+            elif reduce_only is True:
+                for at in all_times:
+                    if cx_closed_min_closed <= at <= cx_closed_max_end:
+                        cx_close_pairs[cx_key].append((at, pair_id))
             continue
         route, sym = route_symbol(row['instrument'])
         key = '|'.join((route, sym, row['position_side']))
@@ -161,15 +206,36 @@ def funding_continuity(store,anchor,snapshot):
             elif reduce_only is False:
                 for at in post_epoch:
                     bg_open_pairs[key].append((at, pair_id))
+        elif route == 'crossex':
+            if reduce_only is False and cx_closed_min_closed is not None:
+                win_opens = [at for at in all_times if cx_closed_min_closed <= at <= cx_closed_max_end]
+                if win_opens:
+                    cx_open_times[key].extend(win_opens)
+                if isinstance(pair_id, str) and pair_id:
+                    lo, hi = min(all_times), max(all_times)
+                    prev = cx_open_bounds_by_pair.get((key, pair_id))
+                    cx_open_bounds_by_pair[(key, pair_id)] = (
+                        (min(prev[0], lo), max(prev[1], hi)) if prev else (lo, hi)
+                    )
+            elif reduce_only is True and cx_closed_min_closed is not None:
+                for at in all_times:
+                    if cx_closed_min_closed <= at <= cx_closed_max_end:
+                        cx_close_pairs[key].append((at, pair_id))
         allow_create_lag = route == 'bitget' and reduce_only is False
-        for at in post_epoch:
-            post_epoch_fills.append((at, sym, key, allow_create_lag, pair_id))
+        allow_close_lag = route == 'crossex' and reduce_only is True
+        post_epoch_orders.append((post_epoch, sym, key, allow_create_lag, allow_close_lag, pair_id))
     for brow in activity.get('bitget_book', ()):
         if brow.get('type') in ('CONTRACT_MAIN_SETTLE_FEE_USER_IN', 'CONTRACT_MAIN_SETTLE_FEE_USER_OUT'):
             if 'ts' in brow and brow.get('symbol'):
                 bg_funding_times[brow['symbol']].append(milliseconds(brow['ts']))
-    for at, sym, key, allow_create_lag, pair_id in post_epoch_fills:
-        def _lag_ok(created_ms):
+    for crow in activity.get('crossex_book', ()):
+        if crow.get('statement_type') == 'FUNDING_FEE':
+            if 'create_time' in crow and crow.get('symbol'):
+                cx_funding_times[crow['symbol']].append(milliseconds(crow['create_time']))
+    act_from_ms = activity['from_ms']
+    act_to_ms = activity['to_ms']
+    for order_times, sym, key, allow_create_lag, allow_close_lag, pair_id in post_epoch_orders:
+        def _lag_ok(at, created_ms):
             if not (allow_create_lag and 0 < created_ms - at <= BITGET_POSITION_CREATE_LAG_MS
                     and at // 3600000 == created_ms // 3600000):
                 return False
@@ -181,13 +247,53 @@ def funding_continuity(store,anchor,snapshot):
             if any(at <= ft <= created_ms for ft in bg_funding_times.get(sym, ())):
                 return False
             return True
-        if not any(
-            r['position_key'] == key
-            and (r['closed_ms'] is None or at <= r['closed_ms'])
-            and (r['created_ms'] <= at or _lag_ok(r['created_ms']))
-            for r in after.values()
-        ):
-            raise ValueError('program_funding_lifetime_missing')
+
+        def _close_lag_ok(at, candidate):
+            closed_ms = candidate['closed_ms']
+            if (not allow_close_lag or closed_ms is None
+                    or not isinstance(pair_id, str) or not pair_id
+                    or not (act_from_ms <= closed_ms < at <= act_to_ms)
+                    or not (0 < at - closed_ms <= CROSSEX_POSITION_CLOSE_LAG_MS)
+                    or closed_ms // 3600000 != at // 3600000):
+                return False
+            # 强锚定：本 pair_id 全部历史开仓成交均须落入目标历史仓位区间内，杜绝借壳旧仓。
+            bounds = cx_open_bounds_by_pair.get((key, pair_id))
+            if bounds is None or not (candidate['created_ms'] <= bounds[0] and bounds[1] <= closed_ms):
+                return False
+            if any(closed_ms <= ot <= at for ot in cx_open_times.get(key, ())):
+                return False
+            if any(closed_ms <= ct <= at and (not isinstance(cp, str) or cp != pair_id)
+                   for ct, cp in cx_close_pairs.get(key, ())):
+                return False
+            if any(other is not candidate and other['position_key'] == key
+                   and closed_ms <= other['created_ms'] <= at
+                   for other in after.values()):
+                return False
+            if any(closed_ms <= ft <= at for ft in cx_funding_times.get(sym, ())):
+                return False
+            return True
+
+        if allow_close_lag:
+            # CrossEx 减仓单的所有分笔成交必须匹配到同一条仓位生命周期，防止拆单中部分超限借新仓通过。
+            if not any(
+                r['position_key'] == key
+                and all(
+                    r['created_ms'] <= at
+                    and (r['closed_ms'] is None or at <= r['closed_ms'] or _close_lag_ok(at, r))
+                    for at in order_times
+                )
+                for r in after.values()
+            ):
+                raise ValueError('program_funding_lifetime_missing')
+        else:
+            for at in order_times:
+                if not any(
+                    r['position_key'] == key
+                    and (r['created_ms'] <= at or _lag_ok(at, r['created_ms']))
+                    and (r['closed_ms'] is None or at <= r['closed_ms'])
+                    for r in after.values()
+                ):
+                    raise ValueError('program_funding_lifetime_missing')
     expected,actual=defaultdict(lambda:dec(0)),defaultdict(lambda:dec(0))
     for rows,sign in ((after,1),(before,-1)):
         for row in rows.values():

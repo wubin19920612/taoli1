@@ -1173,6 +1173,208 @@ class TestBitgetPositionCreateLagFunding(unittest.TestCase):
             funding_continuity(store3, anchor3, snapshot3)
 
 
+class TestCrossExPositionCloseLagFunding(unittest.TestCase):
+    @staticmethod
+    def _make_store_and_snapshot(*, created_ms, closed_ms, epoch_ms=None, symbol='BINANCE_FUTURE_JOE_USDT'):
+        store = Store(':memory:')
+        if epoch_ms is None:
+            epoch_ms = created_ms - 10_000
+        anchor = dict(
+            captured_at=epoch_ms / 1000.0,
+            revision=0,
+            equity_revision=0,
+            funding_positions={},
+            history_index=dict(crossex_book=[], bitget_book=[]),
+        )
+        snapshot = dict(
+            raw_positions=dict(crossex=[], bitget=[]),
+            activity=dict(
+                complete=True,
+                from_ms=epoch_ms,
+                to_ms=closed_ms + 5000,
+                crossex_book=[],
+                bitget_book=[],
+                crossex_position_history=[dict(
+                    position_id='20257784406784512',
+                    symbol=symbol,
+                    closed_type='COMPLETE_CLOSED',
+                    position_side='SHORT',
+                    create_time=str(created_ms),
+                    update_time=str(closed_ms),
+                    funding_fee='0',
+                )],
+                bitget_position_history=[],
+            ),
+        )
+        return store, anchor, snapshot
+
+    @staticmethod
+    def _cx_order(cid, *, pair_id='p-joe', reduce_only, ts_ms, side='short'):
+        inst = _make_inst('binance', 'JOE', 'USDT', 'BINANCE_FUTURE_JOE_USDT')
+        return {
+            'cid': cid,
+            'pair_id': pair_id,
+            'leg': 1,
+            'state': 'TERMINAL',
+            'filled': '647',
+            'side': 'buy' if reduce_only else 'sell',
+            'position_side': side,
+            'reduce_only': reduce_only,
+            'fill_ms': ts_ms,
+            'fills_detail': [{'tid': f't-{cid}', 'qty': '647', 'price': '0.02444', 'fee': '0.0055', 'ts_ms': ts_ms}],
+            'instrument': inst.dump(),
+        }
+
+    def test_crossex_observed_1ms_and_50ms_close_lag_passes_even_when_open_pre_epoch(self):
+        from tools.crossex_exec.funding import funding_continuity
+        created_ms = 1797214880845
+        closed_ms = 1797220587249
+        # 复现东京现网 JOE 场景：开仓在 epoch 之前（已锚定历史仓位），平仓 fill_ms = update_time + 1ms（及边界 +50ms）
+        for lag_ms in (1, 50):
+            with self.subTest(lag_ms=lag_ms):
+                store, anchor, snapshot = self._make_store_and_snapshot(
+                    created_ms=created_ms, closed_ms=closed_ms, epoch_ms=created_ms + 1000,
+                )
+                self.addCleanup(store.close)
+                anchor['funding_positions'] = {
+                    'crossex|BINANCE_FUTURE_JOE_USDT|short|20257784406784512': dict(
+                        position_key='crossex|BINANCE_FUTURE_JOE_USDT|short',
+                        contract='crossex|BINANCE_FUTURE_JOE_USDT|USDT',
+                        created_ms=created_ms, closed_ms=None, value='0', settled_ms=None,
+                    )
+                }
+                store.save_order(self._cx_order('open-1', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+                store.save_order(self._cx_order('close-1', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + lag_ms))
+                after = funding_continuity(store, anchor, snapshot)
+                self.assertEqual(len(after), 1)
+
+    def test_crossex_close_lag_rejects_over_cap_hour_boundary_hijack_and_funding_crossing(self):
+        from tools.crossex_exec.funding import funding_continuity
+        created_ms = 1797214880845
+        closed_ms = 1797220587249
+
+        # 1) 超过 50ms（+51ms）必拒绝
+        st1, anc1, snap1 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st1.close)
+        st1.save_order(self._cx_order('o1', reduce_only=False, ts_ms=created_ms))
+        st1.save_order(self._cx_order('c1', reduce_only=True, ts_ms=closed_ms + 51))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st1, anc1, snap1)
+
+        # 2) 跨 UTC 整点（3599999 -> 3600000）哪怕仅 1ms 必拒绝
+        hour_closed = (closed_ms // 3600000 + 1) * 3600000 - 1
+        st2, anc2, snap2 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=hour_closed)
+        self.addCleanup(st2.close)
+        st2.save_order(self._cx_order('o2', reduce_only=False, ts_ms=created_ms))
+        st2.save_order(self._cx_order('c2', reduce_only=True, ts_ms=hour_closed + 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st2, anc2, snap2)
+
+        # 3) 无本 pair_id 开仓归属目标历史仓位（或 pair_id 为 None）必拒绝借壳
+        for missing_mode in ('no_open', 'none_pid'):
+            with self.subTest(missing_mode=missing_mode):
+                st3, anc3, snap3 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+                self.addCleanup(st3.close)
+                if missing_mode == 'no_open':
+                    st3.save_order(self._cx_order('o3-other', pair_id='other-pair', reduce_only=False, ts_ms=created_ms))
+                    st3.save_order(self._cx_order('c3', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 1))
+                else:
+                    st3.save_order(self._cx_order('o3', pair_id=None, reduce_only=False, ts_ms=created_ms))
+                    st3.save_order(self._cx_order('c3', pair_id=None, reduce_only=True, ts_ms=closed_ms + 1))
+                with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+                    funding_continuity(st3, anc3, snap3)
+
+        # 4) [closed_ms, at] 内存在新开仓 / 他单平仓 / 新仓位 / 资金费结算，均必拒绝
+        # 4a) 区间内新开仓
+        st4, anc4, snap4 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st4.close)
+        st4.save_order(self._cx_order('o4', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+        st4.save_order(self._cx_order('o4-new', pair_id='p-new', reduce_only=False, ts_ms=closed_ms + 10))
+        st4.save_order(self._cx_order('c4', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 20))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st4, anc4, snap4)
+
+        # 4b) 区间内实际 CrossEx 资金费结算流水
+        st5, anc5, snap5 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st5.close)
+        snap5['activity']['crossex_book'] = [dict(
+            id='cf-1', symbol='BINANCE_FUTURE_JOE_USDT', coin='USDT',
+            statement_type='FUNDING_FEE', change='-0.01', create_time=str(closed_ms + 5),
+        )]
+        st5.save_order(self._cx_order('o5', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+        st5.save_order(self._cx_order('c5', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 10))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st5, anc5, snap5)
+
+        # 4c) 区间内出现同 key 新历史仓位
+        st6, anc6, snap6 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st6.close)
+        snap6['activity']['crossex_position_history'].append(dict(
+            position_id='20257784406799999',
+            symbol='BINANCE_FUTURE_JOE_USDT',
+            closed_type='COMPLETE_CLOSED',
+            position_side='SHORT',
+            create_time=str(closed_ms + 5),
+            update_time=str(closed_ms + 40),
+            funding_fee='0',
+        ))
+        st6.save_order(self._cx_order('o6', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+        st6.save_order(self._cx_order('c6', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 20))
+        # 注意这里 c6 落在第二个新仓位区间内，测试把新仓位放到 (closed_ms, closed_ms+15) 使 c6=+20 不在新仓位内但跨越了新仓位创建
+        snap6['activity']['crossex_position_history'][-1]['update_time'] = str(closed_ms + 15)
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st6, anc6, snap6)
+
+        # 4d) reduce_only 非严格 bool True (如 1 / 'true' / False) 必拒绝
+        for bad_ro in (1, 'true', False, None):
+            with self.subTest(bad_ro=bad_ro):
+                st7, anc7, snap7 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+                self.addCleanup(st7.close)
+                st7.save_order(self._cx_order('o7', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+                st7.save_order(self._cx_order('c7', pair_id='p-joe', reduce_only=bad_ro, ts_ms=closed_ms + 1))
+                with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+                    funding_continuity(st7, anc7, snap7)
+
+        # 5) Codex P1 补强：同毫秒他单平仓 (ct == at)、空字符串 pair_id、多笔拆单跨新仓(+51ms)、以及 epoch 前缺 instrument 坏单
+        st8, anc8, snap8 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st8.close)
+        st8.save_order(self._cx_order('o8', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+        st8.save_order(self._cx_order('c8-other', pair_id='p-other', reduce_only=True, ts_ms=closed_ms + 1))
+        st8.save_order(self._cx_order('c8', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 1))
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st8, anc8, snap8)
+
+        # 多笔拆单：第 1 笔在旧仓 +1ms，第 2 笔 +60ms 落入后续新仓 -> 整单必须绑定同一生命周期故拒绝
+        st9, anc9, snap9 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st9.close)
+        snap9['activity']['crossex_position_history'].append(dict(
+            position_id='20257784406888888',
+            symbol='BINANCE_FUTURE_JOE_USDT',
+            closed_type='COMPLETE_CLOSED',
+            position_side='SHORT',
+            create_time=str(closed_ms + 55),
+            update_time=str(closed_ms + 200),
+            funding_fee='0',
+        ))
+        st9.save_order(self._cx_order('o9', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+        split_close = self._cx_order('c9-split', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 60)
+        split_close['fills_detail'] = [
+            {'tid': 't1', 'qty': '300', 'price': '0.02444', 'fee': '0.002', 'ts_ms': closed_ms + 1},
+            {'tid': 't2', 'qty': '347', 'price': '0.02444', 'fee': '0.003', 'ts_ms': closed_ms + 60},
+        ]
+        st9.save_order(split_close)
+        with self.assertRaisesRegex(ValueError, 'program_funding_lifetime_missing'):
+            funding_continuity(st9, anc9, snap9)
+
+        # epoch 前缺失 instrument 的历史坏单必须安全跳过不抛 KeyError，且正常 1ms 滞后通过
+        st10, anc10, snap10 = self._make_store_and_snapshot(created_ms=created_ms, closed_ms=closed_ms)
+        self.addCleanup(st10.close)
+        st10.save_order({'cid': 'legacy-no-inst', 'state': 'TERMINAL', 'filled': '1', 'fill_ms': created_ms - 50_000})
+        st10.save_order(self._cx_order('o10', pair_id='p-joe', reduce_only=False, ts_ms=created_ms))
+        st10.save_order(self._cx_order('c10', pair_id='p-joe', reduce_only=True, ts_ms=closed_ms + 1))
+        self.assertEqual(len(funding_continuity(st10, anc10, snap10)), 1)
+
+
 class TestWave65SpeedupAndAdversarial(unittest.TestCase):
     @staticmethod
     def _sample_order(cid, *, state='TERMINAL', filled='1', pair_id='p-1', base='BTC', sym='BTCUSDT'):
