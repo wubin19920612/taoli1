@@ -48,7 +48,18 @@ from .quote_pricing import require_trading_fx, trading_fx_band
 from .settings import volume_floor
 from .trigger_bus import CandidateBus, WakeHub
 from .ws_books import ALL_URLS, URLS, WsBooks
-from .ws_residency import MAX_SLOTS, ResidencyPlanner, _leg_passes_volume, collect_baseline_keys
+from . import maker
+from .admission import open_excluded_exchanges
+from .ws_residency import (
+    MAX_SLOTS,
+    ResidencyPlan,
+    ResidencyPlanner,
+    _leg_exchange_excluded,
+    _leg_passes_tick_cap,
+    _leg_passes_volume,
+    _ws_dex_quota_pct,
+    collect_baseline_keys,
+)
 
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
@@ -64,7 +75,7 @@ def _apply_optw_env_overrides(config):
         (key, value)
         for key, value in config.items()
         if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
-        or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES')
+        or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES', 'CROSSEX_WS_DEX_QUOTA_PCT')
     )
 
 
@@ -1051,23 +1062,56 @@ class Phase3Coordinator:
         lookup = getattr(self.store, 'market_tickers', None)
         quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
         pinned, complete = self._pinned_instruments()
-        if not complete:
-            if not self._pinned_read_failed_alerted and self._safe_alert('ws_pinned_read_failed'):
+        now = getattr(self.engine, 'clock', time.time)()
+        cfg_err_code = None
+        excluded_ex = frozenset()
+        max_tick_bps = None
+        try:
+            excluded_ex = open_excluded_exchanges()
+            raw_tick_cap = maker.max_open_tick_bps()
+            max_tick_bps = raw_tick_cap if raw_tick_cap > 0 else None
+        except ValueError as cfg_err:
+            cfg_err_code = str(cfg_err)
+
+        if not complete or cfg_err_code is not None:
+            if not complete and not self._pinned_read_failed_alerted and self._safe_alert('ws_pinned_read_failed'):
                 self._pinned_read_failed_alerted = True
-            # 安全腿采集不完整时，按 WS 实际槽位冻结驱逐、严禁误删在途订阅，并保留已知及新确认的 Pinned 优先级。
+            if cfg_err_code is not None:
+                last_cfg = getattr(self, '_last_ws_cfg_alert', None)
+                if last_cfg is None or last_cfg[0] != cfg_err_code or not 0 <= now - last_cfg[1] < 60:
+                    self._last_ws_cfg_alert = (cfg_err_code, now)
+                    self._safe_alert('wave68_config_invalid', config_error=cfg_err_code)
+            # 安全腿采集不完整或配置非法时统一冻结驱逐，保留既有订阅与全部已知/新确认 pinned；
+            # 显式下发 allowed_edges=frozenset()（绝不设 _last_plan=None），防止 refresh() 经 _edges_from_classes() 放出开仓边！
             frozen_markets = dict(self.markets)
             if self.ws is not None and hasattr(self.ws, 'snapshot_markets'):
                 frozen_markets.update(self.ws.snapshot_markets())
             frozen_classes = dict(getattr(self, 'classes', {}))
             for k, inst in pinned.items():
                 frozen_markets[k] = inst
-            self._known_pinned_keys = self._known_pinned_keys | frozenset(pinned)
+            all_pinned_keys = self._known_pinned_keys | frozenset(pinned)
+            self._known_pinned_keys = all_pinned_keys
             self._last_freeze_evictions = True
-            self._last_plan = None
+            self._last_plan = ResidencyPlan(
+                markets=frozen_markets,
+                classes=frozen_classes,
+                allowed_edges=frozenset(),
+                pinned_keys=all_pinned_keys,
+                pinned_overflow=len(all_pinned_keys) > MAX_SLOTS,
+                buckets={'pinned': len(all_pinned_keys), 'dex': 0, 'cex': 0, 'explore': 0},
+            )
             return frozen_markets, frozen_classes
         self._pinned_read_failed_alerted = False
         self._last_freeze_evictions = False
-        now = getattr(self.engine, 'clock', time.time)()
+        dex_quota_pct, dex_quota_ok = _ws_dex_quota_pct()
+        if not dex_quota_ok:
+            last_q = getattr(self, '_last_ws_quota_alert', None)
+            if last_q is None or not 0 <= now - last_q < 60:
+                self._last_ws_quota_alert = now
+                self._safe_alert('wave68_config_invalid', config_error='invalid_ws_dex_quota_pct')
+        else:
+            self._last_ws_quota_alert = None
+        self._last_ws_cfg_alert = None
         volume_floors = None
         baseline_limits = (50.0, 50.0)
         dex_live_exchanges = None
@@ -1099,6 +1143,8 @@ class Phase3Coordinator:
                 live_dex.add('hyperliquid')
                 if vals.get('lighter_live_enabled', 0) == 1:
                     live_dex.add('lighter')
+            if excluded_ex:
+                live_dex -= excluded_ex
             dex_live_exchanges = frozenset(live_dex)
         elif self._settings_read_failed:
             # 配置存在但读取持续失败且无历史快照时，成交额与基线上限一律 fail-closed 拦截开仓候选边。
@@ -1125,7 +1171,9 @@ class Phase3Coordinator:
                 kept = tuple(
                     inst for inst in group
                     if (inst.market.key in pinned_set
-                        or _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys)))
+                        or (not _leg_exchange_excluded(inst, excluded_ex)
+                            and _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys))
+                            and _leg_passes_tick_cap(inst, quotes, max_tick_bps, is_resident=(inst.market.key in prev_keys))))
                 )
                 if len(kept) < 2:
                     continue
@@ -1202,6 +1250,12 @@ class Phase3Coordinator:
             now, allow_replay=allow_cd_replay, max_attempts=1,
         )
         fx_rates = self._current_fx_rates(now) if (hl_data or lighter_data) else {}
+        plan_extra = _supported_options(
+            self.planner.plan,
+            excluded_exchanges=excluded_ex,
+            max_open_tick_bps=max_tick_bps,
+            dex_quota_pct=dex_quota_pct,
+        )
         plan = self.planner.plan(
             eligible_groups,
             quotes,
@@ -1216,6 +1270,7 @@ class Phase3Coordinator:
             instrument_cooldowns=inst_cooldowns,
             dex_live_exchanges=dex_live_exchanges,
             unknown_baseline_ineligible=unknown_baseline_ineligible,
+            **plan_extra,
         )
         self._last_instrument_cooldown_active = active_inst_cd
         self._known_pinned_keys = plan.pinned_keys
@@ -1782,9 +1837,12 @@ class Phase3Coordinator:
         if _p4b_enabled() and hasattr(getattr(self.ws, 'bus', None), 'floor_metrics'):
             result['bus_floors'] = self.ws.bus.floor_metrics(now)
         if self._last_plan is not None:
-            result['residency'] = dict(pinned=len(self._last_plan.pinned_keys),
-                                       pinned_overflow=self._last_plan.pinned_overflow,
-                                       buckets=dict(self._last_plan.buckets))
+            res_info = dict(pinned=len(self._last_plan.pinned_keys),
+                            pinned_overflow=self._last_plan.pinned_overflow,
+                            buckets=dict(self._last_plan.buckets))
+            if self.markets:
+                res_info['active_exchanges'] = dict(sorted(Counter(i.market.exchange for i in self.markets.values()).items()))
+            result['residency'] = res_info
         for name, samples in self.engine.ws_latency.items():
             values = sorted(samples)
             if values:
