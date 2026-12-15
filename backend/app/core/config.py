@@ -121,6 +121,8 @@ class Settings:
     astro_default_open_enabled: bool = False
     astro_default_close_position_buffer_pct: float = 0.1
     astro_request_timeout_seconds: float = 10.0
+    astro_draft_ingest_token: str = ""
+    astro_draft_hmac_secret: str = ""
     shadow_enabled: bool = False
     shadow_min_open_pct: float = 0.2
     shadow_child_max_rss_mb: float = 250
@@ -502,6 +504,8 @@ def get_settings() -> Settings:
             os.getenv("ASTRO_DEFAULT_CLOSE_POSITION_BUFFER_PCT", "0.1")
         ),
         astro_request_timeout_seconds=float(os.getenv("ASTRO_REQUEST_TIMEOUT_SECONDS", "10")),
+        astro_draft_ingest_token=os.getenv("ASTRO_DRAFT_INGEST_TOKEN", "").strip(),
+        astro_draft_hmac_secret=os.getenv("ASTRO_DRAFT_HMAC_SECRET", "").strip(),
         shadow_enabled=bool_env("SHADOW_ENABLED", False),
         shadow_min_open_pct=float(os.getenv("SHADOW_MIN_OPEN_PCT", "0.2")),
         shadow_max_open=int(os.getenv("SHADOW_MAX_OPEN", "1500")),

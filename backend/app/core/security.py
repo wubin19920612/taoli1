@@ -133,8 +133,22 @@ class SessionScopeMiddleware:
 
 async def require_dashboard_password(request: Request) -> None:
     """Retained import name for the central route matrix; no password headers."""
-    if (request.method, request.url.path) not in PUBLIC_API_ROUTES:
-        await require_authentication(request, use_initial_session=True)
+    if (request.method, request.url.path) in PUBLIC_API_ROUTES:
+        return
+    # Astro 草案路由族严格双层鉴权：
+    # - POST /api/astro/drafts 仅放行受限 X-Draft-Token（零执行权）或完整认证；
+    # - GET /api/astro/drafts* 与 POST /api/astro/drafts/*/confirm 严禁开发免登与 X-Draft-Token。
+    if request.url.path == "/api/astro/drafts" or request.url.path.startswith("/api/astro/drafts/"):
+        if request.method == "POST" and request.url.path == "/api/astro/drafts":
+            provided_draft = request.headers.get("x-draft-token")
+            if provided_draft is not None:
+                expected_draft = getattr(request.app.state.settings, "astro_draft_ingest_token", "")
+                if expected_draft and constant_time_equal(expected_draft, provided_draft):
+                    return
+                raise HTTPException(401, "Invalid draft ingest token")
+        await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
+        return
+    await require_authentication(request, use_initial_session=True)
 
 
 async def require_authentication(request: Request, *, session_only=False, allow_development_bypass=True,

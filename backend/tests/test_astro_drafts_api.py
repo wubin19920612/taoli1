@@ -1,0 +1,273 @@
+"""M2-WP4 taoli1 Web Draft 端点与双层认证（X-Draft-Token / TOTP-Session-ApiToken）测试。"""
+from __future__ import annotations
+
+import base64
+import json
+import time
+from typing import Any
+
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from app.api import routes_astro
+from app.core.config import Settings
+from app.core.security import require_dashboard_password
+from app.services.astro_fr import FORMULA_VERSION, compute_fr_positions
+from app.tools.astro_pause_card import compute_draft_hash, compute_draft_signature
+
+_VALID_TOTP = base64.b32encode(b"12345678901234567890").decode()
+_VALID_API_TOKEN = "a" * 64
+
+
+class _FakeAstroClient:
+    def __init__(self) -> None:
+        self.cards: list[dict[str, Any]] = [
+            {
+                "name": "EWY-EWY",
+                "type": "FR",
+                "regressionValue": "1",
+                "rateMultiply": "1",
+                "openPosition": "0.990050",
+                "closePosition": "1.000000",
+                "status": False,
+                "disableOpen": True,
+                "disableClose": False,
+                "buyEx": "okx",
+                "sellEx": "bybit",
+            },
+            {
+                "name": "EDEN-EDEN",
+                "type": "FR",
+                "regressionValue": "1",
+                "rateMultiply": "1",
+                "openPosition": "0.970443",
+                "closePosition": "1.000000",
+                "status": False,
+                "disableOpen": True,
+                "disableClose": False,
+                "buyEx": "okx",
+                "sellEx": "bybit",
+            },
+            {
+                "name": "ARTY-ARTYSTOCK",
+                "type": "FR",
+                "regressionValue": "1",
+                "rateMultiply": "1",
+                "openPosition": "1.059732",
+                "closePosition": "1.162162",
+                "status": False,
+                "disableOpen": True,
+                "disableClose": True,
+                "buyEx": "binance",
+                "sellEx": "bybit",
+            },
+        ]
+        self.added: list[dict[str, Any]] = []
+
+    async def list_pairs(self) -> list[dict[str, Any]]:
+        return list(self.cards)
+
+    async def add_pair(self, pair: dict[str, Any]) -> None:
+        self.added.append(dict(pair))
+        self.cards.append(dict(pair))
+
+
+def _make_plan(*, ttl_ms: int = 300_000, tamper: bool = False) -> dict[str, Any]:
+    op, cp, dc = compute_fr_positions("-5.8", "-15.0", "REVERSE_FUNDING_CAPTURE")
+    now_ms = int(time.time() * 1000)
+    plan: dict[str, Any] = {
+        "event_id": "corp:OKX:URNM:2026-12-17",
+        "revision": 1,
+        "pair_type": "FR",
+        "pair_name": "URNM-URNMSTOCK",
+        "strategy_intent": "REVERSE_FUNDING_CAPTURE",
+        "buy_exchange": "binance",
+        "buy_raw_symbol": "URNMUSDT",
+        "sell_exchange": "bybit",
+        "sell_raw_symbol": "URNMSTOCKUSDT",
+        "open_spread_pct": "-5.8",
+        "close_spread_pct": "-15.0",
+        "open_position": op,
+        "close_position": cp,
+        "status": False,
+        "disable_open": True,
+        "disable_close": dc,
+        "formula_version": FORMULA_VERSION,
+        "max_trade_usdt": "10",
+        "leverage": "1",
+        "min_notional": "10",
+        "max_notional": "10",
+        "buy_hl_dex": None,
+        "sell_hl_dex": None,
+        "expires_at_ms": now_ms + ttl_ms,
+    }
+    plan["draft_hash"] = compute_draft_hash(plan)
+    if tamper:
+        plan["open_position"] = "0.999999"
+    return plan
+
+
+def _build_client(
+    *,
+    dry_run_only: bool = False,
+    manual_card_create: bool = True,
+    auth_enabled: bool = True,
+    dashboard_auth_disabled: bool = False,
+    hmac_secret: str = "",
+) -> tuple[TestClient, _FakeAstroClient]:
+    app = FastAPI()
+    app.state.settings = Settings(
+        environment="test",
+        dashboard_password="admin-secret-pw" if auth_enabled else "",
+        dashboard_totp_secret=_VALID_TOTP if auth_enabled else "",
+        dashboard_api_token=_VALID_API_TOKEN if auth_enabled else "",
+        dashboard_auth_disabled=dashboard_auth_disabled,
+        astro_draft_ingest_token="draft-only-token",
+        astro_draft_hmac_secret=hmac_secret,
+        astro_dry_run_only=dry_run_only,
+        astro_manual_card_create=manual_card_create,
+    )
+    fake = _FakeAstroClient()
+    app.state.astro_client = fake
+    app.include_router(routes_astro.router, prefix="/api", dependencies=[Depends(require_dashboard_password)])
+    return TestClient(app), fake
+
+
+def test_draft_ingest_token_isolation_and_confirm_flow() -> None:
+    client, fake = _build_client(dry_run_only=False)
+    plan = _make_plan()
+    b64 = base64.urlsafe_b64encode(json.dumps(plan).encode("utf-8")).decode("ascii")
+
+    # 1) 无任何凭据或错误 draft token 拒收
+    assert client.post("/api/astro/drafts", json={"plan_b64": b64}).status_code == 401
+    assert client.post("/api/astro/drafts", headers={"X-Draft-Token": "wrong"}, json={"plan_b64": b64}).status_code == 401
+
+    # 2) 合法受限 X-Draft-Token 可提交草案（零 Astro 写入）
+    r_create = client.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan_b64": b64})
+    assert r_create.status_code == 200, r_create.text
+    draft = r_create.json()
+    draft_id = draft["draft_id"]
+    assert draft["authoritative_pair"]["status"] is False
+    assert draft["authoritative_pair"]["disableOpen"] is True
+    assert draft["authoritative_pair"]["disableClose"] is True
+    assert fake.added == []
+
+    # 3) 受限 X-Draft-Token 严禁读取或确认提交（必须 401）
+    assert client.get(f"/api/astro/drafts/{draft_id}", headers={"X-Draft-Token": "draft-only-token"}).status_code == 401
+    assert (
+        client.post(
+            f"/api/astro/drafts/{draft_id}/confirm",
+            headers={"X-Draft-Token": "draft-only-token"},
+            json={"confirm_pair_name": "URNM-URNMSTOCK", "no_deadline_confirmed": True},
+        ).status_code
+        == 401
+    )
+    assert fake.added == []
+
+    # 4) 管理员认证（64 字符 API Token）读取 + 错名二次确认被拒
+    admin_hdr = {"x-api-token": _VALID_API_TOKEN}
+    r_get = client.get(f"/api/astro/drafts/{draft_id}", headers=admin_hdr)
+    assert r_get.status_code == 200 and r_get.json()["status"] == "pending"
+
+    r_bad_name = client.post(
+        f"/api/astro/drafts/{draft_id}/confirm",
+        headers=admin_hdr,
+        json={"confirm_pair_name": "WRONG-NAME", "no_deadline_confirmed": True},
+    )
+    assert r_bad_name.status_code == 400
+    assert fake.added == []
+
+    # 5) 死线 T-5m~T+2m 重载禁窗默认阻断
+    now_ms = int(time.time() * 1000)
+    r_blackout = client.post(
+        f"/api/astro/drafts/{draft_id}/confirm",
+        headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "deadline_ms": now_ms + 60_000},
+    )
+    assert r_blackout.status_code == 409
+    assert "禁窗" in r_blackout.json()["detail"]
+    assert fake.added == []
+
+    # 6) 合法确认落盘暂停卡 + 重复确认幂等
+    r_ok = client.post(
+        f"/api/astro/drafts/{draft_id}/confirm",
+        headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "deadline_ms": now_ms + 3_600_000},
+    )
+    assert r_ok.status_code == 200 and r_ok.json()["ok"] is True
+    assert len(fake.added) == 1
+    assert fake.added[0]["status"] is False
+    assert fake.added[0]["disableOpen"] is True
+
+    r_dup = client.post(
+        f"/api/astro/drafts/{draft_id}/confirm",
+        headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "deadline_ms": now_ms + 3_600_000},
+    )
+    assert r_dup.status_code == 200 and r_dup.json()["already_confirmed"] is True
+    assert len(fake.added) == 1
+
+
+def test_security_and_audit_guards_on_origin_main_auth() -> None:
+    # 1) 即使 dashboard_auth_disabled=True 或未配认证，草案路由绝不免登放行（必须 401）
+    c_bypass, _ = _build_client(auth_enabled=False, dashboard_auth_disabled=True)
+    assert c_bypass.get("/api/astro/drafts").status_code == 401
+
+    # 2) ASTRO_DRY_RUN_ONLY=true / ASTRO_MANUAL_CARD_CREATE=false 双闸门拦截真实提交
+    c_dry, fake_dry = _build_client(dry_run_only=True, manual_card_create=True)
+    r1 = c_dry.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": _make_plan()})
+    assert r1.status_code == 200
+    did1 = r1.json()["draft_id"]
+    admin_hdr = {"x-api-token": _VALID_API_TOKEN}
+    assert c_dry.post(
+        f"/api/astro/drafts/{did1}/confirm", headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "dry_run": True},
+    ).status_code == 200
+    assert c_dry.post(
+        f"/api/astro/drafts/{did1}/confirm", headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "no_deadline_confirmed": True},
+    ).status_code == 403
+    assert fake_dry.added == []
+
+    # 3) HL DEX 绑定、HMAC 签名、deadline_ms=0 及 add 超时落 unknown 防盲重
+    c_hmac, fake_h = _build_client(dry_run_only=False, manual_card_create=True, hmac_secret="top-hmac-key")
+    hl_bad = _make_plan()
+    hl_bad["buy_exchange"] = "hyperliquid"
+    hl_bad["buy_raw_symbol"] = "xyz:URNM"
+    hl_bad["buy_hl_dex"] = None
+    hl_bad["draft_hash"] = compute_draft_hash(hl_bad)
+    hl_bad["draft_sig"] = compute_draft_signature(hl_bad["draft_hash"], "top-hmac-key")
+    assert c_hmac.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": hl_bad}).status_code == 422
+
+    p_unsigned = _make_plan()
+    assert c_hmac.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": p_unsigned}).status_code == 422
+    p_signed = dict(p_unsigned, draft_sig=compute_draft_signature(p_unsigned["draft_hash"], "top-hmac-key"))
+    r_s = c_hmac.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": p_signed})
+    assert r_s.status_code == 200
+    did_s = r_s.json()["draft_id"]
+
+    r_dl0 = c_hmac.post(
+        f"/api/astro/drafts/{did_s}/confirm", headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "deadline_ms": 0},
+    )
+    assert r_dl0.status_code == 409 and "正整数" in r_dl0.json()["detail"]
+
+    add_calls = 0
+
+    async def _timeout_add(pair):
+        nonlocal add_calls
+        add_calls += 1
+        raise TimeoutError("upstream timeout")
+
+    fake_h.add_pair = _timeout_add  # type: ignore[method-assign]
+    r_t1 = c_hmac.post(
+        f"/api/astro/drafts/{did_s}/confirm", headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "no_deadline_confirmed": True},
+    )
+    assert r_t1.status_code == 409 and add_calls == 1
+    assert c_hmac.get(f"/api/astro/drafts/{did_s}", headers=admin_hdr).json()["status"] == "unknown"
+    r_t2 = c_hmac.post(
+        f"/api/astro/drafts/{did_s}/confirm", headers=admin_hdr,
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "no_deadline_confirmed": True},
+    )
+    assert r_t2.status_code == 409 and "unknown" in r_t2.json()["detail"] and add_calls == 1

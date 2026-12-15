@@ -5,8 +5,10 @@ from decimal import Decimal, InvalidOperation
 from math import isfinite
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel
 
 from app.api.routes_arb_mvp import default_max_position, target_credentials
+from app.core.security import require_authentication
 from app.db.repositories import SettingsRepository
 from app.models.astro import (
     AstroAlertActionResult,
@@ -36,7 +38,14 @@ from app.models.orderbook import DepthValidationResult
 from app.models.pair_spread import normalize_pair_spread_symbol
 from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
 from app.services.astro_client import AstroClientError, AstroSdkClient
+from app.services.astro_drafts import AstroDraftStore, MAX_DRAFT_PAYLOAD_BYTES
 from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _future_pair_bases
+from app.tools.astro_pause_card import (
+    decode_plan_b64,
+    is_in_reload_blackout,
+    submit_with_timeout_recheck,
+    validate_and_recompute_plan,
+)
 from app.services.astro_thresholds import is_ratio_pair_type, parse_positive_decimal, parse_rate_multiply, position_to_pct
 from app.services.astro_alerts import _same_logical_exchange_route, _same_logical_route, settings_with_create_overrides
 from app.services.arb_mvp_client import ArbMvpClient
@@ -879,3 +888,169 @@ async def update_astro_instrument_card(payload: AstroInstrumentCardUpdateRequest
         return AstroAlertActionResult(enabled=True, status="updated", action="update",
                                       pair_name=pair["name"], pair_type=pair["type"],
                                       message=f"开仓/平仓阈值 {before} → {after}", warnings=warnings)
+
+
+class AstroDraftCreateRequest(BaseModel):
+    plan: dict | None = None
+    plan_b64: str | None = None
+
+
+class AstroDraftConfirmRequest(BaseModel):
+    confirm_pair_name: str
+    deadline_ms: int | None = None
+    no_deadline_confirmed: bool = False
+    force_reload_ack: bool = False
+    dry_run: bool = False
+
+
+def _draft_store(request: Request) -> AstroDraftStore:
+    store = getattr(request.app.state, "astro_draft_store", None)
+    if store is None:
+        store = AstroDraftStore()
+        request.app.state.astro_draft_store = store
+    return store
+
+
+@router.post("/drafts")
+async def create_astro_draft(payload: AstroDraftCreateRequest, request: Request) -> dict:
+    """接收情报端短 TTL 零凭据草案，按权威 FR 公式独立重算校验并暂存（零 Astro 写入权限）。"""
+    if payload.plan is not None:
+        plan_obj = payload.plan
+    elif payload.plan_b64:
+        if len(payload.plan_b64.encode("utf-8")) > MAX_DRAFT_PAYLOAD_BYTES * 2:
+            raise HTTPException(status_code=413, detail="草案 Base64 载荷过大")
+        try:
+            plan_obj = decode_plan_b64(payload.plan_b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"草案 Base64 解析失败: {exc}") from exc
+    else:
+        raise HTTPException(status_code=400, detail="必须提供 plan 或 plan_b64")
+
+    hmac_secret = getattr(request.app.state.settings, "astro_draft_hmac_secret", "")
+    rec, errors = _draft_store(request).create(plan_obj, hmac_secret=hmac_secret)
+    if rec is None:
+        raise HTTPException(status_code=422, detail={"errors": list(errors)})
+    out = rec.to_public_dict()
+    out["review_path"] = f"/api/astro/drafts/{rec.draft_id}"
+    return out
+
+
+@router.get("/drafts")
+async def list_astro_drafts(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> list[dict]:
+    await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
+    return _draft_store(request).list_recent(limit=limit)
+
+
+@router.get("/drafts/{draft_id}")
+async def get_astro_draft(
+    draft_id: str,
+    request: Request,
+    deadline_ms: int | None = Query(default=None),
+) -> dict:
+    await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
+    rec = _draft_store(request).get(draft_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    now_ms = int(time.time() * 1000)
+    data = rec.to_public_dict(now_ms=now_ms)
+    data["in_reload_blackout"] = is_in_reload_blackout(now_ms, deadline_ms) if (deadline_ms and deadline_ms > 0) else False
+    return data
+
+
+@router.post("/drafts/{draft_id}/confirm")
+async def confirm_astro_draft(
+    draft_id: str,
+    body: AstroDraftConfirmRequest,
+    request: Request,
+) -> dict:
+    """人工核对二次确认后提交 Astro 安全暂停卡（严格认证 + 按路线共享锁 + unknown 防盲重试）。"""
+    await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
+    store = _draft_store(request)
+    rec = store.get(draft_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Draft not found")
+
+    rec.in_flight_refs += 1
+    try:
+        route_lock = store.route_lock(rec.authoritative_pair)
+        async with rec.lock, route_lock:
+            now_ms = int(time.time() * 1000)
+            if rec.status == "confirmed":
+                return {"ok": True, "already_confirmed": True, "message": rec.result_message, "draft": rec.to_public_dict(now_ms=now_ms)}
+            if rec.status in ("submitting", "unknown"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"草案当前处于 {rec.status} 状态（{rec.result_message or '上笔提交结果未明'}），严禁盲重试，请先只读核查 Astro 卡片列表",
+                )
+            if rec.is_expired(now_ms):
+                rec.status = "expired"
+                raise HTTPException(status_code=410, detail="草案已过期，禁止提交")
+
+            expected_name = str(rec.authoritative_pair.get("name", ""))
+            if body.confirm_pair_name.strip() != expected_name:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"二次确认卡片名不匹配：期望 {expected_name}",
+                )
+
+            hmac_secret = getattr(request.app.state.settings, "astro_draft_hmac_secret", "")
+            recheck = validate_and_recompute_plan(rec.plan, now_ms=now_ms, hmac_secret=hmac_secret)
+            if not recheck.ok or recheck.authoritative_pair is None:
+                raise HTTPException(status_code=422, detail={"errors": list(recheck.errors)})
+
+            if body.dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "message": "dry-run 权威重算通过，未写入 Astro",
+                    "authoritative_pair": recheck.authoritative_pair,
+                    "draft": rec.to_public_dict(now_ms=now_ms),
+                }
+
+            settings = request.app.state.settings
+            if getattr(settings, "astro_dry_run_only", True):
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前 taoli1 处于 ASTRO_DRY_RUN_ONLY=true 模式，已拒绝真实写入 Astro（可用 dry_run=true 预览）",
+                )
+            if not getattr(settings, "astro_manual_card_create", False):
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前 taoli1 未开启 ASTRO_MANUAL_CARD_CREATE=true，已拒绝人工建卡写入 Astro（可用 dry_run=true 预览）",
+                )
+
+            client = _astro_client(request)
+            rec.status = "submitting"
+            try:
+                ok, msg, uncertain = await submit_with_timeout_recheck(
+                    client,
+                    recheck.authoritative_pair,
+                    plan=rec.plan,
+                    deadline_ms=body.deadline_ms,
+                    no_deadline_confirmed=body.no_deadline_confirmed,
+                    force_reload_ack=body.force_reload_ack,
+                    hmac_secret=hmac_secret,
+                )
+            except BaseException as exc:
+                rec.status = "unknown"
+                rec.result_message = f"提交阶段中断或异常（{type(exc).__name__}: {exc}），状态未明禁止盲重试"
+                if isinstance(exc, Exception):
+                    raise HTTPException(status_code=502, detail=rec.result_message) from exc
+                raise
+
+            rec.result_message = msg
+            if ok:
+                rec.status = "confirmed"
+                rec.confirmed_at_ms = int(time.time() * 1000)
+            elif uncertain:
+                rec.status = "unknown"
+                raise HTTPException(status_code=409, detail=msg)
+            else:
+                rec.status = "failed"
+                raise HTTPException(status_code=409, detail=msg)
+            return {"ok": True, "already_confirmed": False, "message": msg, "draft": rec.to_public_dict()}
+    finally:
+        rec.in_flight_refs = max(0, rec.in_flight_refs - 1)
