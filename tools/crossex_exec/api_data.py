@@ -10,7 +10,7 @@ import time
 import threading
 
 from tools.fill_sim.core import Market, dec, walk
-from ._parse import safe_json_float, strict_object
+from ._parse import decimal_context_key, safe_json_float, strict_object
 from .limits import DEFAULT_VAR, MAX_LEG_USD, MAX_TOTAL_USD, MAX_EQUITY_DROP_USD
 from .admission import SKIP_REASONS
 from .storage import (
@@ -135,7 +135,7 @@ def readonly(path, budget=None):
         conn.execute('PRAGMA cache_size=-4096')
         conn.execute('PRAGMA temp_store=MEMORY')
         allowed = (sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_TRANSACTION)
-        functions = {'json_extract', 'json_type', 'json_valid', 'coalesce', 'count', 'min', 'max', 'abs', 'instr', 'substr'}
+        functions = {'json_extract', 'json_type', 'json_valid', 'coalesce', 'count', 'min', 'max', 'abs', 'instr', 'substr', 'typeof'}
         def authorize(action, arg1, arg2, database, source):
             if action == sqlite3.SQLITE_PRAGMA and arg2 is None and arg1 == 'schema_version':
                 return sqlite3.SQLITE_OK
@@ -948,6 +948,32 @@ class ProjectionCache:
             self.entry = version, result
         return result
 
+    def get_keyed(self, version, subkey):
+        if version is None:
+            return None
+        with self.lock:
+            if self.entry is None or self.entry[0] != version:
+                return None
+            bucket = self.entry[1]
+            if subkey not in bucket:
+                return None
+            value = bucket.pop(subkey)
+            bucket[subkey] = value
+            return value
+
+    def put_keyed(self, version, subkey, value, *, max_entries=8):
+        if version is None:
+            return
+        with self.lock:
+            if self.entry is None or self.entry[0] != version:
+                self.entry = version, {subkey: value}
+                return
+            bucket = self.entry[1]
+            bucket.pop(subkey, None)
+            bucket[subkey] = value
+            while len(bucket) > max_entries:
+                bucket.pop(next(iter(bucket)))
+
 
 def _pair_rows(conn, budget, source, where, params=()):
     for raw, in conn.execute('SELECT value FROM '+source+' WHERE '+where, params):
@@ -966,7 +992,16 @@ def _closed_rows(conn, budget):
     return rows
 
 
-def _baseline_counts(conn, budget, now):
+def _pair_rows_with_closed_at(conn, budget, source, where, params=()):
+    for raw, closed_sql in conn.execute(
+            "SELECT value, json_extract(value,'$.closed_at') FROM "+source+' WHERE '+where, params):
+        pair = budget.decode_exact(raw)
+        orders = [budget.decode_exact(value) for value, in conn.execute(
+            "SELECT value FROM orders WHERE json_extract(value,'$.pair_id')=? ORDER BY rowid", (pair['id'],))]
+        yield pair, orders, closed_sql
+
+
+def _baseline_counts_python(conn, budget, now):
     ready = blocked = 0
     for flag, block, latest, at in conn.execute('SELECT ready, blocked, latest_at, at FROM baseline_state'):
         budget.check()
@@ -980,12 +1015,42 @@ def _baseline_counts(conn, budget, now):
     return ready, blocked
 
 
+def _baseline_counts(conn, budget, now):
+    budget.check()
+    # 单遍 SQLite C 层聚合替代 13,000+ 行 Python 循环；聚合期间调高 progress_handler 步长避免数百次重抢 GIL。
+    check_deadline = lambda: int(time.monotonic() > budget.deadline)
+    conn.set_progress_handler(check_deadline, 100000)
+    try:
+        row = conn.execute(
+            "SELECT "
+            "count(CASE WHEN ready != 0 AND ready != '' AND ready != X'' "
+            "AND typeof(latest_at) IN ('integer','real') AND typeof(at) IN ('integer','real') "
+            "AND latest_at BETWEEN ? AND ? AND at BETWEEN ? AND ? THEN 1 END), "
+            "count(CASE WHEN blocked != 0 AND blocked != '' AND blocked != X'' THEN 1 END), "
+            "count(CASE WHEN (ready != 0 AND ready != '' AND ready != X'' "
+            "AND (typeof(latest_at) IN ('text','blob') OR typeof(at) IN ('text','blob'))) "
+            "OR typeof(ready) IN ('text','blob') OR typeof(blocked) IN ('text','blob') THEN 1 END) "
+            "FROM baseline_state",
+            (now - 90, now, now - 90, now),
+        ).fetchone()
+    finally:
+        conn.set_progress_handler(check_deadline, 1000)
+    budget.check()
+    if not row:
+        return 0, 0
+    if row[2]:
+        return _baseline_counts_python(conn, budget, now)
+    return int(row[0] or 0), int(row[1] or 0)
+
+
 class JournalView:
     def __init__(self, path, config, *, clock=time.time):
         self.path, self.clock = Path(path), clock
         self.config = config
         self._closed = ProjectionCache()
         self._owned = ProjectionCache()
+        self._trades = ProjectionCache()
+        self._stats = ProjectionCache()
         self.sim_path = config.get('FILL_SIM_DB')
         self.stop_file = Path(config.get('CROSSEX_STOP_FILE', DEFAULT_VAR+'/STOP'))
         self.mode = 'live' if config.get('CROSSEX_LIVE_ENABLED', '0') == '1' else 'shadow'
@@ -1015,12 +1080,21 @@ class JournalView:
                 where += " AND json_extract(value,'$.closed_at') >= ? AND json_extract(value,'$.closed_at') <= ?"
                 params.extend([now-options['days']*86400, now])
         rows, active, closed, sim_pairs = [], [], [], []
-        pre_id = ProjectionCache.stat_id(self.path) if endpoint in ('summary', 'remote-positions') else None
+        use_history_cache = endpoint in ('trades', 'stats') and not self.sim_path
+        pre_id = (ProjectionCache.stat_id(self.path)
+                  if endpoint in ('summary', 'remote-positions') or use_history_cache else None)
+        version = None
+        earliest_included = math.inf
+        next_future = math.inf
         with readonly(self.path, budget) as conn:
             if endpoint == 'summary':
                 version = self._closed.begin(conn, self.path, ('pairs', 'orders'), pre_id=pre_id)
             elif endpoint == 'remote-positions':
                 version = self._owned.begin(conn, self.path, ('orders',), pre_id=pre_id)
+            elif endpoint == 'trades' and use_history_cache:
+                version = self._trades.begin(conn, self.path, ('pairs', 'orders'), pre_id=pre_id)
+            elif endpoint == 'stats' and use_history_cache:
+                version = self._stats.begin(conn, self.path, ('pairs', 'orders'), pre_id=pre_id)
             else:
                 conn.execute('BEGIN')
             # Keep the exact v1 schema for pre-manual installations.
@@ -1029,6 +1103,26 @@ class JournalView:
             if endpoint=='remote-positions':
                 from .remote_view import remote_view
                 return remote_view(conn,budget,now, self._owned, version)
+            dec_ctx = decimal_context_key() if endpoint in ('trades', 'stats') and version is not None else None
+            if endpoint == 'trades' and version is not None:
+                trades_key = (options['limit'], options.get('before'), manual_fields, dec_ctx)
+                cached_trades = self._trades.get_keyed(version, trades_key)
+                if cached_trades is not None:
+                    budget.check()
+                    decoded = json.loads(cached_trades)
+                    budget.check()
+                    return decoded
+            if endpoint == 'stats' and version is not None:
+                stats_key = (options['days'], dec_ctx)
+                cached_stats = self._stats.get_keyed(version, stats_key)
+                if (cached_stats is not None
+                        and cached_stats['t0'] <= now
+                        and now - options['days'] * 86400 <= cached_stats['earliest_included']
+                        and now < cached_stats['next_future']):
+                    budget.check()
+                    decoded = json.loads(cached_stats['payload'])
+                    budget.check()
+                    return decoded
             current_fx = None
             if endpoint in ('positions', 'summary'):
                 # 仅在 SQLite 内精准投影 $.external_fx.USDC，先检查 JSON 类型避免标量字符串触发 JSONDecodeError，
@@ -1059,11 +1153,34 @@ class JournalView:
                     rows = active
             else:
                 source = indexed_source(conn, 'pairs', 'pairs_closed_at')
-                for pair, orders in _pair_rows(conn, budget, source, where+suffix, params):
-                    if endpoint == 'stats' and _is_unfilled_maker_cancel(pair, orders):
-                        continue
-                    rows.append(trade(pair, orders))
-                    sim_pairs.append({k: pair.get(k) for k in ('id','trigger_id','instruments')})
+                if endpoint == 'stats' and version is not None:
+                    for pair, orders, closed_sql in _pair_rows_with_closed_at(conn, budget, source, where+suffix, params):
+                        if _is_unfilled_maker_cancel(pair, orders):
+                            continue
+                        if isinstance(closed_sql, (int, float)) and not isinstance(closed_sql, bool) and math.isfinite(closed_sql):
+                            earliest_included = min(earliest_included, float(closed_sql))
+                        else:
+                            earliest_included = -math.inf
+                        rows.append(trade(pair, orders))
+                        sim_pairs.append({k: pair.get(k) for k in ('id','trigger_id','instruments')})
+                    fut_row = conn.execute(
+                        "SELECT min(json_extract(value,'$.closed_at')) FROM " + source
+                        + " WHERE " + CLOSED_PAIRS
+                        + " AND json_extract(value,'$.closed_at') > ?"
+                        + " AND json_type(value,'$.closed_at') IN ('integer','real','true','false')",
+                        (now,),
+                    ).fetchone()
+                    if fut_row and fut_row[0] is not None:
+                        fut_val = fut_row[0]
+                        next_future = (float(fut_val)
+                                       if isinstance(fut_val, (int, float)) and not isinstance(fut_val, bool) and math.isfinite(fut_val)
+                                       else now)
+                else:
+                    for pair, orders in _pair_rows(conn, budget, source, where+suffix, params):
+                        if endpoint == 'stats' and _is_unfilled_maker_cancel(pair, orders):
+                            continue
+                        rows.append(trade(pair, orders))
+                        sim_pairs.append({k: pair.get(k) for k in ('id','trigger_id','instruments')})
             if endpoint == 'summary':
                 closed = self._closed.resolve(version, lambda: _closed_rows(conn, budget))
                 meta = {
@@ -1108,9 +1225,25 @@ class JournalView:
             if row['net_bps'] is not None and row['sim'] and row['sim']['net_bps'] is not None:
                 row['slippage_bps'] = row['net_bps']-row['sim']['net_bps']
         if endpoint == 'trades':
+            if version is not None:
+                budget.check()
+                encoded_trades = json.dumps(rows, allow_nan=False)
+                budget.check()
+                self._trades.put_keyed(version, trades_key, encoded_trades)
             return rows
         if endpoint == 'stats':
-            return statistics(rows, {key: value['tier'] for key, value in sim.items() if value}, options['days'])
+            result = statistics(rows, {key: value['tier'] for key, value in sim.items() if value}, options['days'])
+            if version is not None:
+                budget.check()
+                encoded_stats = json.dumps(result, allow_nan=False)
+                budget.check()
+                self._stats.put_keyed(version, stats_key, dict(
+                    t0=now,
+                    earliest_included=earliest_included,
+                    next_future=next_future,
+                    payload=encoded_stats,
+                ))
+            return result
         raise ValueError('unknown_endpoint')
 
     def summary(self, active, closed, meta, events, now):

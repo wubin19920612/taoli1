@@ -204,3 +204,111 @@ class ReadPerformance(test_api.APIFixture, unittest.TestCase):
                 finally:
                     release.set()
                 self.assertEqual(history.result()[0], 200)
+
+    def test_trades_and_stats_cache_revision_time_window_and_isolation(self):
+        self.view.sim_path = None
+        pair = self.pair(identity='p1', closed=test_api.NOW - 100, net='2.5')
+        with patch.object(api_data, 'trade', wraps=api_data.trade) as trade_spy:
+            t1 = self.get('trades', limit='50')
+            s1 = self.get('stats', days='7')
+            self.assertEqual(len(t1), 1)
+            self.assertEqual(s1['n'], 1)
+            self.assertEqual(trade_spy.call_count, 2)
+            # 外部修改返回值不得污染缓存。
+            t1[0]['symbol'] = 'MUTATED'
+            s1['n'] = 999
+            # 高频无关写入不得击穿 trades / stats 缓存。
+            self.store.event('RECONCILE', dict(at=test_api.NOW + 1, risk='RUN'))
+            self.store.set_meta('account_refresh', dict(captured_at=test_api.NOW + 1, completed_at=test_api.NOW + 1))
+            t2 = self.get('trades', limit='50')
+            s2 = self.get('stats', days='7')
+            self.assertEqual(t2[0]['symbol'], 'BTCUSDT')
+            self.assertEqual(s2['n'], 1)
+            self.assertEqual(trade_spy.call_count, 2)
+            # 时间前推但未滑出 7 天窗口：stats 保持命中。
+            self.view.clock = lambda: test_api.NOW + 3600
+            self.assertEqual(self.get('stats', days='7')['n'], 1)
+            self.assertEqual(trade_spy.call_count, 2)
+            # 时间前推导致最早成交滑出 7 天窗口：stats 自动失效重算为 0。
+            self.view.clock = lambda: test_api.NOW + 7 * 86400
+            self.assertEqual(self.get('stats', days='7')['n'], 0)
+            self.assertEqual(trade_spy.call_count, 2)
+            # 时钟回拨（< t0）也必须失效重算，恢复 n=1。
+            self.view.clock = lambda: test_api.NOW
+            self.assertEqual(self.get('stats', days='7')['n'], 1)
+            self.assertEqual(trade_spy.call_count, 3)
+            # 新增一条未来时间戳平仓记录：当前不计入，但推进时钟越过 next_future 时自动失效纳入。
+            self.pair(identity='p_future', closed=test_api.NOW + 50, net='1.5')
+            self.assertEqual(self.get('stats', days='7')['n'], 1)
+            self.view.clock = lambda: test_api.NOW + 50
+            self.assertEqual(self.get('stats', days='7')['n'], 2)
+            # 修改 pairs 表内容后 trades 立刻失效。
+            self.store.pair(dict(pair, net_usd='9.5'))
+            t3 = self.get('trades', limit='50')
+            self.assertEqual(next(r for r in t3 if r['id'] == 'p1')['net_usd'], 9.5)
+
+    def test_baseline_counts_sql_matches_python_semantics(self):
+        now = test_api.NOW
+        rows = [
+            ('fresh_ready', None, None, 10, now - 10, now - 5, 1, 0, now - 5, now - 5),
+            ('stale_latest', None, None, 10, now - 100, now - 91, 1, 0, now - 5, now - 5),
+            ('stale_at', None, None, 10, now - 10, now - 5, 1, 0, now - 95, now - 95),
+            ('future_at', None, None, 10, now - 5, now + 1, 1, 0, now - 5, now - 5),
+            ('blocked_only', None, None, 10, now - 10, now - 5, 0, 1, now - 5, now - 5),
+            ('ready_and_blocked', None, None, 10, now - 10, now - 5, 1, 1, now - 5, now - 5),
+            ('null_latest', None, None, 10, None, None, 1, 0, now - 5, now - 5),
+            ('inf_latest', None, None, 10, now - 10, float('inf'), 1, 0, now - 5, now - 5),
+        ]
+        with self.store.db:
+            self.store.db.executemany('INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?)', rows)
+        summary = self.get('summary')
+        self.assertEqual(summary['baseline_ready_pairs'], 2)
+        self.assertEqual(summary['structural_spread_pairs'], 2)
+        # 异常存储类型（下划线数值文本 / 空 BLOB）自动回退 Python 精确判定。
+        with self.store.db:
+            self.store.db.execute(
+                'INSERT INTO baseline_state VALUES (?,?,?,?,?,?,?,?,?,?)',
+                ('underscore_str', None, None, 10, now - 10, f'{int(now - 5):_}', 1, b'', now - 5, now - 5),
+            )
+        summary2 = self.get('summary')
+        self.assertEqual(summary2['baseline_ready_pairs'], 3)
+        self.assertEqual(summary2['structural_spread_pairs'], 2)
+
+    def test_history_cache_edge_cases_decimal_ctx_budget_and_bool_closed_at(self):
+        import decimal
+        self.view.sim_path = None
+        self.pair(identity='p1', closed=test_api.NOW - 100, net='2.5')
+        # 1) Decimal 上下文变化必须隔离缓存键。
+        with decimal.localcontext() as ctx:
+            ctx.prec = 4
+            t_low = self.get('trades', limit='50')
+        with decimal.localcontext() as ctx:
+            ctx.prec = 28
+            t_hi = self.get('trades', limit='50')
+        self.assertEqual(len(t_low), 1)
+        self.assertEqual(len(t_hi), 1)
+        self.assertEqual(len(self.view._trades.entry[1]), 2)
+        # 2) 先预热 trades/stats 双缓存，确认缓存命中路径仍严格遵守预算截止时间。
+        self.assertEqual(self.get('stats', days='7')['n'], 1)
+        self.assertIsNotNone(self.view._trades.entry)
+        self.assertIsNotNone(self.view._stats.entry)
+        orig_budget = api_data.Budget
+
+        class ExpiredBudget(orig_budget):
+            def __init__(self):
+                super().__init__()
+                self.deadline = 0.0
+
+        with patch.object(api_data, 'Budget', ExpiredBudget):
+            for ep, kw in (('trades', {'limit': '50'}), ('stats', {'days': '7'})):
+                with self.assertRaisesRegex(TimeoutError, 'api_read_budget'):
+                    self.get(ep, **kw)
+        # 3) JSON boolean closed_at=true 在时钟推进过 1 时必须被 stats 未来边界捕获并重算。
+        self.view.clock = lambda: 0.0
+        self.store.db.execute(
+            "INSERT INTO pairs(id, value) VALUES ('bool_pair', ?)",
+            ('{"id":"bool_pair","state":"CLOSED","closed_at":true,"opened_at":0,"funding_known":true,"accounting_pending":false,"net_usd":"1","instruments":[{"market":{"exchange":"gate","market_type":"future","raw_symbol":"BTC_USDT"},"spec":{"base":"BTC","quote":"USDT","contract_size":"1"}},{"market":{"exchange":"bitget","market_type":"future","raw_symbol":"BTCUSDT"},"spec":{"base":"BTC","quote":"USDT","contract_size":"1"}}]}',),
+        )
+        self.assertEqual(self.get('stats', days='7')['n'], 0)
+        self.view.clock = lambda: 1.0
+        self.assertEqual(self.get('stats', days='7')['n'], 1)

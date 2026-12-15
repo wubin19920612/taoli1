@@ -114,7 +114,7 @@ class _Handler(BaseHTTPRequestHandler):
         # The stdlib HTML error page reflects untrusted paths and request lines.
         self.reply(code, {'error': 'invalid_request'})
 
-    def reply(self, status, value):
+    def reply(self, status, value, *, preencoded=False):
         self.close_connection = True
         # Closing with an unread small body can reset the connection on Windows,
         # losing a 401/403 response. Drain only a bounded, explicitly framed body;
@@ -129,8 +129,9 @@ class _Handler(BaseHTTPRequestHandler):
                     self.rfile.read(int(lengths[0]))
                 except OSError:
                     pass
-        body = json.dumps(self.server.service.clean(value), ensure_ascii=True,
-                          separators=(',', ':'), allow_nan=False).encode('utf-8')
+        body = value if preencoded else json.dumps(
+            self.server.service.clean(value), ensure_ascii=True,
+            separators=(',', ':'), allow_nan=False).encode('utf-8')
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -269,10 +270,10 @@ class _Handler(BaseHTTPRequestHandler):
                     value = service.management.get(endpoint)
                 else:
                     value = service.view.get(endpoint, query)
-                # Serialize inside the exception boundary: nonfinite/corrupt DB rows
+                # Serialize once inside the exception boundary: nonfinite/corrupt DB rows
                 # and redaction failures must never leak a traceback or a partial body.
-                value = service.clean(value)
-                json.dumps(value, allow_nan=False)
+                encoded = json.dumps(service.clean(value), ensure_ascii=True,
+                                     separators=(',', ':'), allow_nan=False).encode('utf-8')
             except ManualOpenError as error:
                 result = dict(error=error.code)
                 if error.blocking_codes is not None:
@@ -281,7 +282,7 @@ class _Handler(BaseHTTPRequestHandler):
             except BaseException:
                 service.log('api_read_failed')
                 return self.reply(503, {'error': 'temporarily_unavailable'})
-            return self.reply(status, value)
+            return self.reply(status, encoded, preencoded=True)
         finally:
             slot.release()
 
