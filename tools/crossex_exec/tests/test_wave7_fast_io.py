@@ -824,30 +824,188 @@ class FastIOTests(unittest.TestCase):
         self.assertEqual(metrics['queue_full'], 0)
         self.assertEqual(metrics['prepare_expired'], 0)
 
-    def test_hot_depth_and_hot_cold_run_in_parallel_on_same_exchange(self):
+    def test_prepare_cold_runs_before_fresh_depth20_and_cross_prepare_slots_parallel(self):
+        # 1. 单次冷拉 prepare 严格两段式：Stage 1 冷拉完成后才发 Stage 2 新鲜 depth20。
+        events = []
+        clock_now = [NOW]
+        self.market.clock = lambda: clock_now[0]
+
+        def ordered_fetch(url, timeout):
+            if url in (URLS['binance'], URLS['gate']):
+                events.append(('depth', url))
+                return encode(DEPTH['binance' if url == URLS['binance'] else 'gate'])
+            events.append(('cold', url))
+            return cold_response(url, timeout)
+
+        io_seq = FastIO(self.market, opener=ordered_fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io_seq.close)
+        inst = leg('binance')
+        res = io_seq.prepare([inst, leg('gate')], [], need_cold_insts=[inst],
+                             deadline_mono=time.monotonic() + 1.2)
+        self.assertFalse(res.errors)
+        self.assertTrue(all(res.books))
+        self.assertTrue(res.cold_ok)
+        cold_indices = [idx for idx, (kind, _) in enumerate(events) if kind == 'cold']
+        depth_indices = [idx for idx, (kind, _) in enumerate(events) if kind == 'depth']
+        self.assertTrue(cold_indices and depth_indices)
+        self.assertLess(max(cold_indices), min(depth_indices))
+
+        # 2. 冷拉失败时直接短路，不发多余 depth20。
+        depth_called = []
+
+        def cold_fail_fetch(url, timeout):
+            if url in URLS.values():
+                depth_called.append(url)
+                return encode(DEPTH['binance'])
+            return None
+
+        io_skip = self.make_io(cold_fail_fetch)
+        res_skip = io_skip.prepare([leg('binance'), leg('gate')], [leg('okx')],
+                                   need_cold_insts=[leg('binance')],
+                                   deadline_mono=time.monotonic() + 1.0)
+        self.assertFalse(res_skip.cold_ok)
+        self.assertEqual(res_skip.books, (None, None))
+        self.assertEqual(depth_called, [])
+        self.assertEqual(io_skip.snapshot_metrics()['prepare_cold_incomplete'], 1)
+        self.assertEqual(io_skip.snapshot_metrics()['prepare_book_failed'], 0)
+
+        # 3. 并发两路 prepare（一路冷拉 binance、一路热盘口 binance）仍通过 _cold_slots 与 _slots 真并发。
         same_ex_barrier = threading.Barrier(2, timeout=1)
         premium_waited = threading.Event()
+        depth_waited = threading.Event()
 
-        def fetch(url, timeout):
-            if url == URLS['binance']:
+        def parallel_fetch(url, timeout):
+            if url == URLS['binance'] and not depth_waited.is_set():
+                depth_waited.set()
                 same_ex_barrier.wait()
                 return encode(DEPTH['binance'])
             if 'premiumIndex' in url and not premium_waited.is_set():
                 premium_waited.set()
                 same_ex_barrier.wait()
                 return cold_response(url, timeout)
+            if url == URLS['binance']:
+                return encode(DEPTH['binance'])
             if url == URLS['gate']:
                 return encode(DEPTH['gate'])
             return cold_response(url, timeout)
 
-        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
-        self.addCleanup(io.close)
-        inst = leg('binance')
-        result = io.prepare([inst, leg('gate')], [], need_cold_insts=[inst],
-                            deadline_mono=time.monotonic() + .85)
-        self.assertFalse(result.errors)
-        self.assertTrue(all(result.books))
-        self.assertTrue(result.cold_ok)
+        self.market._current_rates.clear()
+        self.market._settlements.clear()
+        self.market._funding_versions.clear()
+        io_par = FastIO(self.market, opener=parallel_fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io_par.close)
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            f_cold = callers.submit(io_par.prepare, [inst, leg('gate')], [],
+                                    need_cold_insts=[inst], deadline_mono=time.monotonic() + 1.2)
+            f_hot = callers.submit(io_par.prepare, [inst, leg('gate')], [],
+                                   deadline_mono=time.monotonic() + 1.2)
+            r_cold = f_cold.result(2)
+            r_hot = f_hot.result(2)
+        self.assertFalse(r_cold.errors)
+        self.assertFalse(r_hot.errors)
+        self.assertTrue(r_cold.cold_ok and r_hot.cold_ok)
+
+    def test_stale_rest_peer_pruned_aged_ws_peer_upgraded_and_stale_leg_counted(self):
+        # 1. 静默旁观所（gate update 落后 12.3s）被剔除而不毒化新鲜开仓腿与其他旁观所；
+        #    已老化 WS 旁观所（bybit 0.60s 旧）在 Stage 2 自动升级为新鲜 REST 旁观所。
+        stale_gate = dict(update=NOW - 12.3, bids=[dict(p='100', s=2)], asks=[dict(p='101', s=3)])
+
+        def fetch(url, timeout):
+            if url == URLS['gate']:
+                return encode(stale_gate)
+            for ex, u in URLS.items():
+                if url == u:
+                    return encode(DEPTH[ex])
+            return cold_response(url, timeout)
+
+        io = self.make_io(fetch)
+        aged_ws = Book([['100', '2']], [['101', '3']], NOW - .60, NOW - .60)
+        res = io.prepare(
+            [leg('binance'), leg('okx')],
+            [leg('bitget'), leg('gate'), leg('bybit')],
+            ws_peer_books={'bybit': (aged_ws, 9.5)},
+            deadline_mono=time.monotonic() + 1.0,
+        )
+        self.assertTrue(all(res.books))
+        self.assertTrue(res.cold_ok)
+        self.assertNotIn('gate', res.peer_books)
+        self.assertNotIn('gate', res.peer_instruments)
+        self.assertEqual(res.errors[leg('gate').market.key], 'peer_book_stale')
+        self.assertIn('bitget', res.peer_books)
+        self.assertEqual(res.peer_sources['bybit'], 'rest')
+        self.assertEqual(io.snapshot_metrics()['prepare_peer_pruned'], 1)
+        self.assertEqual(io.snapshot_metrics()['prepare_leg_exch_stale'], 0)
+
+        # 2. 开仓腿本身交易所戳超过 1.0s 时，绝不放宽准入，仅记 prepare_leg_exch_stale 便于区分。
+        stale_leg_binance = dict(LEVELS, T=MS - 1500)
+
+        def stale_leg_fetch(url, timeout):
+            if url == URLS['binance']:
+                return encode(stale_leg_binance)
+            return encode(DEPTH['okx'])
+
+        io_leg = self.make_io(stale_leg_fetch)
+        res_leg = io_leg.prepare([leg('binance'), leg('okx')], [], deadline_mono=time.monotonic() + 1.0)
+        self.assertTrue(all(res_leg.books))
+        self.assertEqual(io_leg.snapshot_metrics()['prepare_leg_exch_stale'], 1)
+
+        # 3. 墙钟回拨后 WS 旁观盘口的单调钟已超 0.45s（带真实 received_mono）时，Stage 2 仍升级为新鲜 REST；
+        #    且 Stage 1 手续费缺失失败直接短路不发 depth20；Stage 2 超时不把已成功 Stage 1 标为 timeout。
+        mono_now = [100.0]
+        io_mono = FastIO(self.market, opener=fetch, mono=lambda: mono_now[0])
+        self.addCleanup(io_mono.close)
+        bybit_peer = leg('bybit')
+        rolled_ws = Book([['100', '2']], [['101', '3']], NOW, NOW)
+        rolled_meta = dict(inst=bybit_peer, session='s1', epoch=(bybit_peer.market.key, 1, 1),
+                           received_at=NOW, received_mono=99.3)  # 单调钟已过 0.7s > 0.45s，墙钟看似 0s
+        res_roll = io_mono.prepare([leg('binance'), leg('okx')], [bybit_peer],
+                                   ws_peer_books={'bybit': (rolled_ws, 99.3, rolled_meta)},
+                                   deadline_mono=101.0)
+        self.assertEqual(res_roll.peer_sources['bybit'], 'rest')
+
+        # Stage 1 必需手续费刷新失败时短路且不发 depth20
+        depth_sent = []
+
+        def cold_only_ok(url, timeout):
+            if url in URLS.values():
+                depth_sent.append(url)
+                return encode(DEPTH['binance'])
+            return cold_response(url, timeout)
+
+        bad_acc = Mock(fee_snapshots={}, maker_fee_snapshots={})
+        bad_acc.fees.return_value = {}
+        self.market._current_rates.clear()
+        self.market._settlements.clear()
+        self.market._funding_versions.clear()
+        io_fee = self.make_io(cold_only_ok)
+        res_fee = io_fee.prepare([leg('binance'), leg('okx')], [], need_cold_insts=[leg('binance')],
+                                 accounts=bad_acc, deadline_mono=time.monotonic() + 1.0)
+        self.assertFalse(res_fee.cold_ok)
+        self.assertEqual(res_fee.errors['cold:' + leg('binance').market.key], 'fee_unavailable')
+        self.assertEqual(depth_sent, [])
+        self.assertEqual(io_fee.snapshot_metrics()['prepare_cold_incomplete'], 1)
+
+        # Stage 1 成功后仅 Stage 2 depth20 超时：已成功的 cold:<key> 不被误标为 timeout
+        block_depth = threading.Event()
+        self.addCleanup(block_depth.set)
+
+        def stage2_timeout_fetch(url, timeout):
+            if url in URLS.values():
+                block_depth.wait(2)
+                return None
+            return cold_response(url, timeout)
+
+        self.market._current_rates.clear()
+        self.market._settlements.clear()
+        self.market._funding_versions.clear()
+        io_s2 = self.make_io(stage2_timeout_fetch)
+        res_s2 = io_s2.prepare([leg('binance'), leg('okx')], [], need_cold_insts=[leg('binance')],
+                               deadline_mono=time.monotonic() + .15)
+        self.assertFalse(res_s2.cold_ok)
+        self.assertEqual(res_s2.errors[leg('binance').market.key], 'timeout')
+        self.assertNotIn('cold:' + leg('binance').market.key, res_s2.errors)
+        self.assertEqual(io_s2.snapshot_metrics()['prepare_expired'], 1)
+        block_depth.set()
 
     def test_lanes_share_429_backoff_and_isolate_transient_errors(self):
         now = 10.
@@ -891,19 +1049,24 @@ class FastIOTests(unittest.TestCase):
         self.assertEqual(io_timeout.snapshot_metrics()['prepare_cold_incomplete'], 0)
         self.assertEqual(io_timeout.snapshot_metrics()['prepare_book_failed'], 0)
 
-        # 2. 未超时但冷数据与腿盘口失败时分别计数
+        # 2. 未超时但冷数据失败与热腿盘口失败时分别计数
         def fail_some(url, timeout):
             if url == URLS['binance']:
                 return encode(DEPTH['binance'])
             return None
 
         io_fail = self.make_io(fail_some)
-        res_fail = io_fail.prepare([leg('binance'), leg('gate')], [],
-                                   need_cold_insts=[leg('binance')],
-                                   deadline_mono=time.monotonic() + 1)
-        self.assertFalse(res_fail.cold_ok)
+        res_cold_fail = io_fail.prepare([leg('binance'), leg('gate')], [],
+                                        need_cold_insts=[leg('binance')],
+                                        deadline_mono=time.monotonic() + 1)
+        self.assertFalse(res_cold_fail.cold_ok)
         self.assertEqual(io_fail.snapshot_metrics()['prepare_expired'], 0)
         self.assertEqual(io_fail.snapshot_metrics()['prepare_cold_incomplete'], 1)
+        self.assertEqual(io_fail.snapshot_metrics()['prepare_book_failed'], 0)
+        res_book_fail = io_fail.prepare([leg('binance'), leg('gate')], [],
+                                        deadline_mono=time.monotonic() + 1)
+        self.assertTrue(res_book_fail.cold_ok)
+        self.assertIsNone(res_book_fail.books[1])
         self.assertEqual(io_fail.snapshot_metrics()['prepare_book_failed'], 1)
 
         # 3. 后台预热队列满计数；线程池关闭拒绝不误计 warm_queue_full；排队 background flight 取消并回收 permit
@@ -947,8 +1110,13 @@ class FastIOTests(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         inst = leg('binance')
-        accounts = Mock(fee_snapshots={inst.market.key: FeeSnapshot('0.0004', NOW)},
-                        maker_fee_snapshots={inst.market.key: FeeSnapshot('0.0002', NOW)})
+        gate_inst = leg('gate')
+        accounts = Mock(
+            fee_snapshots={inst.market.key: FeeSnapshot('0.0004', NOW),
+                           gate_inst.market.key: FeeSnapshot('0.0004', NOW)},
+            maker_fee_snapshots={inst.market.key: FeeSnapshot('0.0002', NOW),
+                                 gate_inst.market.key: FeeSnapshot('0.0002', NOW)},
+        )
 
         def fetch(url, timeout):
             if url == URLS['binance']:
@@ -1119,8 +1287,12 @@ class FastIOTests(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         inst = leg('binance')
+        gate_inst = leg('gate')
         key = inst.market.key
-        accounts = Mock(fee_snapshots={}, maker_fee_snapshots={})
+        accounts = Mock(
+            fee_snapshots={gate_inst.market.key: FeeSnapshot('0.0004', NOW)},
+            maker_fee_snapshots={gate_inst.market.key: FeeSnapshot('0.0002', NOW)},
+        )
 
         def fees(insts, *, refresh_leverage=True):
             if threading.current_thread().name.startswith('exec-w7-warm'):

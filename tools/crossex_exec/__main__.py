@@ -705,6 +705,8 @@ class Phase3Coordinator:
         self._w7_pool = self._w7_plan = None
         self._w7_plan_gen = 0
         self._w7_pending = {}
+        self._w7_done_stamps = {}
+        self._w7_handoff_ms = deque(maxlen=64)
         self._w7_warm = deque(maxlen=1)
         self._w7_warming = None
         self._w7_next_warm = 0.
@@ -776,6 +778,7 @@ class Phase3Coordinator:
         for future in tuple(self._w7_pending):
             if future.cancel() or future.done():
                 del self._w7_pending[future]
+                self._w7_done_stamps.pop(future, None)
         if self._w7_warming is not None:
             self._w7_warming.cancel()
         self._w7_warm.clear()
@@ -950,7 +953,7 @@ class Phase3Coordinator:
     _W7_FAST_IO_WORKERS = 6
     _W7_FAST_IO_PENDING = 24
     _W7_PREPARE_HOT_BUDGET_S = .50
-    _W7_PREPARE_COLD_BUDGET_S = .85
+    _W7_PREPARE_COLD_BUDGET_S = 1.20
 
     def _new_w7_fast_io(self):
         return FastIO(self.engine.market,
@@ -1005,14 +1008,27 @@ class Phase3Coordinator:
             peers.append(inst)
         cold = tuple(i for i in legs if self._w7_needs_cold(i))
         budget_s = self._W7_PREPARE_COLD_BUDGET_S if cold else self._W7_PREPARE_HOT_BUDGET_S
-        future = self._w7_pool.submit(self.fast_io.prepare, legs, peers, ws_peer_books=ws_books,
-                                      need_cold_insts=cold, accounts=self.engine.accounts,
-                                      mapping_at=getattr(plan, 'mapping_at', self._w7_plan_mapping_at),
-                                      mapping_rev=getattr(plan, 'mapping_rev', None),
-                                      deadline_mono=time.monotonic() + budget_s)
+        done_stamp = [None]
+        prepare_kwargs = dict(
+            ws_peer_books=ws_books,
+            need_cold_insts=cold,
+            accounts=self.engine.accounts,
+            mapping_at=getattr(plan, 'mapping_at', self._w7_plan_mapping_at),
+            mapping_rev=getattr(plan, 'mapping_rev', None),
+            deadline_mono=time.monotonic() + budget_s,
+        )
+
+        def _run_prepare():
+            # 在 Future 变为 done 前先写入完成时间戳，彻底消除主线程读 done_stamp 与回调竞态。
+            bundle = self.fast_io.prepare(legs, peers, **prepare_kwargs)
+            done_stamp[0] = time.monotonic()
+            return bundle
+
+        future = self._w7_pool.submit(_run_prepare)
         options = (dict(post_leverage=True, expected_stop_epoch=reprepare['stop_epoch'])
                    if reprepare is not None else {})
         self._w7_pending[future] = (hint, gen, options)
+        self._w7_done_stamps[future] = done_stamp
         future.add_done_callback(lambda _: self.hub.notify('sentinel'))
 
     def _warm_w7(self, allow_candidates):
@@ -1069,9 +1085,33 @@ class Phase3Coordinator:
             self._w7_renewal = self._w7_maintenance_pool.submit(
                 self.fast_io.refresh_funding_only, due, force_refresh=True)
 
-    def _step_wave7(self, *, maker_busy=False):
+    def _w7_ws_topology_synced(self):
+        if self.ws is None:
+            return False
+        topo_fn = getattr(self.ws, 'topology_version', None)
+        if not callable(topo_fn):
+            return False
+        try:
+            return topo_fn() == self._synced_ws_topology_ver
+        except Exception:
+            return False
+
+    def _drain_ready_w7_pending(self, *, should_yield=None):
+        """在重型 refresh/tick 之前优先消费已完成的 FastBundle，降低盘口交接老化。"""
+        if not self._w7_pending or not any(f.done() for f in self._w7_pending):
+            return False
+        if (self._last_freeze_evictions or self._inst_cooldown_degraded
+                or self._has_active_maker() or not self._w7_ws_topology_synced()):
+            return False
+        if should_yield is not None and should_yield():
+            return False
+        self._step_wave7(maker_busy=False, drain_only=True, should_yield=should_yield)
+        return True
+
+    def _step_wave7(self, *, maker_busy=False, drain_only=False, should_yield=None):
         self._sync_w7_settings()
-        self._renew_w7_funding()
+        if not drain_only:
+            self._renew_w7_funding()
         w7 = self._w7
         # Running futures cannot be cancelled. Count them against the limit
         # until they finish, including across an off -> live transition.
@@ -1081,13 +1121,15 @@ class Phase3Coordinator:
             for future in tuple(self._w7_pending):
                 if future.done():
                     del self._w7_pending[future]
+                    self._w7_done_stamps.pop(future, None)
         if not self._w7_enabled() and not (self.lease_table and self.lease_table._leases):
             return
         self._ensure_w7_session()
         if self.ws is None:
             return
         self._apply_w7_mem_gate(w7)
-        self._tick_w7_leases(w7)
+        if not drain_only:
+            self._tick_w7_leases(w7)
         if self.sentinel is None or w7['sentinel_mode'] == 'off':
             return
         gate = self.engine.publish_open_gate()
@@ -1097,13 +1139,30 @@ class Phase3Coordinator:
         for future, (hint, gen, *options) in tuple(self._w7_pending.items()):
             if not future.done():
                 continue
-            del self._w7_pending[future]
-            if (future.cancelled() or gen != gate.gen or self.mem_gate == 'hard' or not gate.allowed
+            if should_yield is not None and should_yield():
+                break
+            if (future.cancelled() or gen != gate.gen or self.mem_gate == 'hard'
                     or self._w7_plan is not None and hint.plan_gen != self._w7_plan.plan_gen):
+                del self._w7_pending[future]
+                self._w7_done_stamps.pop(future, None)
                 continue
+            if drain_only and (self._w7_plan is None or not self._w7_ws_topology_synced()):
+                # 目录计划尚未刷新或 WS 拓扑已变化时，保留 pending 待本轮 refresh() 同步后再核验。
+                break
+            if not gate.allowed:
+                if drain_only:
+                    # 临时门禁关闭（如账户刷新/对账在途）时保留已完成包，交由本轮常规 _step_wave7 复核。
+                    continue
+                del self._w7_pending[future]
+                self._w7_done_stamps.pop(future, None)
+                continue
+            del self._w7_pending[future]
+            done_stamp = self._w7_done_stamps.pop(future, None)
             if future.exception() is not None:
                 self.sentinel.record_reject(hint.buy_key, hint.sell_key, time.monotonic())
                 continue
+            if done_stamp is not None and done_stamp[0] is not None:
+                self._w7_handoff_ms.append(max(0.0, (time.monotonic() - done_stamp[0]) * 1000.0))
             res = self.engine.ingest_sentinel(hint, future.result(), w7_mode=w7['sentinel_mode'],
                                               w7_gen=gen, fast_io=self.fast_io, **(options[0] if options else {}))
             if res['status'] == 'needs_reprepare':
@@ -1117,6 +1176,8 @@ class Phase3Coordinator:
                 pair = self.store.get_pair(res['pair_id'])
                 if pair and pair.get('state') and pair['state'] not in ('CLOSED', 'SKIPPED', 'FAILED', 'SHADOW'):
                     self.lease_table.request(res['instruments'], owner_pair_id=res['pair_id'], w7_gen=gen)
+        if drain_only:
+            return
         if self.mem_gate != 'hard' and gate.allowed and self._w7_plan is not None:
             for _ in range(2 - len(self._w7_pending)):
                 hint = self.sentinel.pop_ready(time.monotonic(), current_inflight=len(self._w7_pending))
@@ -1163,6 +1224,7 @@ class Phase3Coordinator:
             if maint_pool_stopped:
                 self._w7_maintenance_pool = None
         self._w7_pending.clear()
+        self._w7_done_stamps.clear()
         return sentinel_stopped and fast_stopped and w7_pool_stopped and maint_pool_stopped
 
     def _has_active_maker(self):
@@ -2125,7 +2187,7 @@ class Phase3Coordinator:
         mono = getattr(time, 'monotonic', time.time)
         burst_clock = getattr(time, 'perf_counter', mono)
         seq = next_tick = 0
-        more = shadow_due = account_refresh_due = maker_step_due = floor_refresh_due = False
+        more = shadow_due = account_refresh_due = maker_step_due = floor_refresh_due = manual_close_due = False
         shadow_before_burst = False
         last_pending_reconcile_ver = None
 
@@ -2174,8 +2236,12 @@ class Phase3Coordinator:
                 break
             try:
                 self.urgent()
+                if (not manual_close_due and not account_refresh_due and not maker_step_due
+                        and not safety_pending() and meta('state') not in ('HALTING', 'HALTED')):
+                    self._drain_ready_w7_pending(should_yield=safety_pending)
                 tick_due = mono() >= next_tick
-                if tick_due or not more or self.ws is None:
+                w7_topo_stale = bool(self._w7_pending and not self._w7_ws_topology_synced())
+                if tick_due or not more or self.ws is None or w7_topo_stale:
                     started = mono()
                     self.refresh()
                     ms = (mono() - started) * 1000
@@ -2186,8 +2252,12 @@ class Phase3Coordinator:
                                                      select_ms=round(select_ms, 2), reconcile_ms=round(reconcile_ms, 2)))
                 shadow_due |= tick_due
                 if tick_due:
+                    if (not manual_close_due and not account_refresh_due and not maker_step_due
+                            and not safety_pending() and meta('state') not in ('HALTING', 'HALTED')):
+                        self._drain_ready_w7_pending(should_yield=safety_pending)
                     started = mono()
                     engine.tick()
+                    manual_close_due = False
                     ms = (mono() - started) * 1000
                     self._timings['tick_ms'].append(ms)
                     if diagnose and ms > 50.0:
@@ -2297,6 +2367,8 @@ class Phase3Coordinator:
                     next_tick = 0
                     maker_step_due = True
                     more = False
+                if 'manual_close' in wake_kinds:
+                    manual_close_due = True
             else:
                 wait_due = next_tick
                 if _p4b_enabled():
@@ -2309,6 +2381,8 @@ class Phase3Coordinator:
                     next_tick = 0
                     maker_step_due = True
                     more = False
+                if 'manual_close' in wake_kinds:
+                    manual_close_due = True
                 if 'account_refresh' in wake_kinds:
                     account_refresh_due = True
                     if _p4b_enabled():
@@ -2334,11 +2408,19 @@ class Phase3Coordinator:
                                 max=values[-1] if values else 0)
         result = dict(loop_timing=timing)
         if hasattr(self, '_w7') and (self._w7_enabled() or (self.lease_table and self.lease_table._leases)):
+            handoffs = sorted(self._w7_handoff_ms)
+            handoff_stat = dict(
+                count=len(handoffs),
+                p50=round(handoffs[(len(handoffs) - 1) // 2], 2) if handoffs else 0,
+                p95=round(handoffs[(95 * len(handoffs) - 1) // 100], 2) if handoffs else 0,
+                max=round(handoffs[-1], 2) if handoffs else 0,
+            )
             result['wave7'] = dict(
                 settings=dict(self._w7), mem_gate=self.mem_gate, mem_mb=self.mem_mb,
                 sentinel=self.sentinel.snapshot_metrics() if self.sentinel else {},
                 fast_io=self.fast_io.snapshot_metrics() if self.fast_io else {},
                 leases=self.lease_table.snapshot_metrics() if self.lease_table else {},
+                handoff_ms=handoff_stat,
                 engine_diag=self.engine.w7_diag_snapshot())
         if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' and self._slow_loops:
             result['loop_slow_diag'] = list(self._slow_loops)

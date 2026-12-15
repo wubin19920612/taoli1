@@ -104,6 +104,8 @@ def _shutdown_pool(pool, deadline):
 
 _MAX_RAW_BYTES = 1_500_000
 _MAX_DECOMPRESSED_BYTES = 4_000_000
+_PEER_FRESH_MAX_AGE_S = .85
+_WS_PEER_REUSE_MAX_AGE_S = .45
 
 
 def _valid_stamp(value):
@@ -566,7 +568,8 @@ class FastIO:
         self._fee_flights = {}
         self._fee_metrics = dict(fee_refresh_ok=0, fee_refresh_failed=0)
         self._io_metrics = dict(prepare_expired=0, prepare_cold_incomplete=0,
-                                prepare_book_failed=0, warm_queue_full=0)
+                                prepare_book_failed=0, warm_queue_full=0,
+                                prepare_peer_pruned=0, prepare_leg_exch_stale=0)
 
     def _now_mono(self):
         return time.monotonic() if self._mono is None else self._mono()
@@ -1121,6 +1124,43 @@ class FastIO:
         peers, sources, stamps, errors = {}, {}, {}, {}
         jobs, tokens, peer_instruments = {}, {}, {}
 
+        # Stage 1：若存在冷拉合约，先完成资费/OI/费率预热，成功后再拉取全新 depth20 盘口，
+        # 避免盘口在等待 300–800ms 冷拉期间提前老化触发 book_stale，同时冷拉失败时省去无效盘口请求。
+        unique = {i.market.key: i for i in need_cold_insts}
+        cold = {}
+        cold_done = set()
+        status = {}
+        closed_abort = self._closed
+        stage1_expired = False
+        fee_short_circuit = False
+        if unique:
+            cold = {key: self._flight(i, deadline, accounts) for key, i in unique.items()
+                    if not self._closed and self._now_mono() < deadline}
+            cold_done, cold_not_done, cold_closed = self._wait_futures(cold.values(), deadline)
+            status = self._cold_results(cold, cold_done)
+            for key, ok in status.items():
+                if not ok:
+                    errors['cold:' + key] = (
+                        ('closed' if cold_closed else 'timeout')
+                        if cold[key] not in cold_done else 'cold_unavailable'
+                    )
+            closed_abort = cold_closed or self._closed
+            stage1_expired = (not closed_abort) and (self._now_mono() >= deadline or bool(cold_not_done))
+            if accounts is not None and not closed_abort and not stage1_expired:
+                # 前台冷拉完成后复核全部开仓腿必需手续费，任一缺失/失效直接短路省去无效 depth20。
+                for inst in legs:
+                    key = inst.market.key
+                    if self.fee_missing(inst, accounts):
+                        if key in status:
+                            status[key] = False
+                        errors['cold:' + key] = 'fee_unavailable'
+                        fee_short_circuit = True
+            stage1_ok = (not closed_abort and not stage1_expired and not fee_short_circuit
+                         and len(status) == len(unique) and all(status.values()))
+        else:
+            stage1_ok = not closed_abort and self._now_mono() < deadline
+            stage1_expired = (not closed_abort) and not stage1_ok
+
         def submit_depth(pos, inst):
             if self._closed:
                 errors[inst.market.key] = 'closed'
@@ -1134,93 +1174,153 @@ class FastIO:
             else:
                 jobs[future] = pos, inst
 
-        for pos, inst in enumerate(legs):
-            submit_depth(pos, inst)
-        for inst in peer_insts:
-            if self._closed or self._now_mono() >= deadline:
-                break
-            inst = replace(inst)
-            ex = inst.market.exchange
-            if not depth20_url(inst.market):
-                errors[inst.market.key] = 'unsupported_exchange'
-                continue
-            ws = (ws_peer_books or {}).get(ex)
-            if ws is not None:
-                # Preserve the actual WS receipt, never synthesize a fresh monotonic stamp.
-                meta = None
-                if isinstance(ws, tuple) and len(ws) == 3:
-                    book, stamp, meta = ws
-                else:
-                    book, stamp = ws if isinstance(ws, tuple) else (ws, getattr(ws, 'recv_mono', None))
-                if book is not None:
-                    if isinstance(meta, Mapping) and 'inst' in meta and meta['inst'] != inst:
-                        errors[inst.market.key] = 'peer_identity_mismatch'
-                        continue
-                    if not _valid_stamp(book.received_at):
-                        errors[inst.market.key] = 'invalid_timestamp'
-                        continue
+        depth_not_done = set()
+        depth_closed = closed_abort
+        if stage1_ok:
+            for pos, inst in enumerate(legs):
+                submit_depth(pos, inst)
+            wall_stage2, mono_stage2 = self.market.clock(), self._now_mono()
+            for inst in peer_insts:
+                if self._closed or self._now_mono() >= deadline:
+                    break
+                inst = replace(inst)
+                ex = inst.market.exchange
+                if not depth20_url(inst.market):
+                    errors[inst.market.key] = 'unsupported_exchange'
+                    continue
+                ws = (ws_peer_books or {}).get(ex)
+                if ws is not None:
+                    # Preserve the actual WS receipt, never synthesize a fresh monotonic stamp.
+                    meta = None
+                    if isinstance(ws, tuple) and len(ws) == 3:
+                        book, stamp, meta = ws
+                    else:
+                        book, stamp = ws if isinstance(ws, tuple) else (ws, getattr(ws, 'recv_mono', None))
+                    if book is not None:
+                        if isinstance(meta, Mapping) and 'inst' in meta and meta['inst'] != inst:
+                            errors[inst.market.key] = 'peer_identity_mismatch'
+                            continue
+                        if not _valid_stamp(book.received_at):
+                            errors[inst.market.key] = 'invalid_timestamp'
+                            continue
+                        exch_ws = book.received_at if book.exchange_at is None else book.exchange_at
+                        # 同步校验墙钟与（存在真实 received_mono 时的）单调钟，防止系统墙钟回拨掩盖老化 WS 旁观。
+                        has_real_mono = isinstance(meta, Mapping) and _valid_stamp(meta.get('received_mono'))
+                        ws_mono_fresh = (
+                            not has_real_mono
+                            or (_valid_stamp(stamp) and 0.0 <= mono_stage2 - stamp <= _WS_PEER_REUSE_MAX_AGE_S)
+                        )
+                        ws_still_fresh = (
+                            _valid_stamp(exch_ws)
+                            and 0.0 <= wall_stage2 - book.received_at <= _WS_PEER_REUSE_MAX_AGE_S
+                            and 0.0 <= wall_stage2 - exch_ws <= _WS_PEER_REUSE_MAX_AGE_S
+                            and ws_mono_fresh
+                        )
+                        if ws_still_fresh:
+                            peers[ex] = _BookSnapshot.freeze(book)
+                            peer_instruments[ex] = inst
+                            tokens.pop(ex, None)
+                            sources[ex], stamps[ex] = 'ws', stamp if _valid_stamp(stamp) else None
+                            if (isinstance(meta, Mapping) and meta.get('inst') == inst
+                                    and meta.get('session') is not None and meta.get('epoch') is not None
+                                    and meta.get('received_at') == book.received_at):
+                                tokens[ex] = MappingProxyType(dict(meta, inst=replace(meta['inst'])))
+                            continue
+                submit_depth(None, inst)
+            done, depth_not_done, depth_closed = self._wait_futures(jobs, deadline)
+            for future, (pos, inst) in jobs.items():
+                if future not in done:
+                    errors[inst.market.key] = 'closed' if depth_closed else 'timeout'
+                    continue
+                if future.cancelled() or future.exception():
+                    errors[inst.market.key] = 'closed' if depth_closed and future.cancelled() else 'request_failed'
+                    continue
+                book, stamp, error = future.result()
+                if book is None:
+                    errors[inst.market.key] = error
+                elif not _valid_stamp(stamp) or not _valid_stamp(book.received_at):
+                    errors[inst.market.key] = 'invalid_timestamp'
+                elif pos is None:
+                    ex = inst.market.exchange
                     peers[ex] = _BookSnapshot.freeze(book)
                     peer_instruments[ex] = inst
                     tokens.pop(ex, None)
-                    sources[ex], stamps[ex] = 'ws', stamp if _valid_stamp(stamp) else None
-                    if (isinstance(meta, Mapping) and meta.get('inst') == inst
-                            and meta.get('session') is not None and meta.get('epoch') is not None
-                            and meta.get('received_at') == book.received_at):
-                        tokens[ex] = MappingProxyType(dict(meta, inst=replace(meta['inst'])))
-                    continue
-            submit_depth(None, inst)
-        unique = {i.market.key: i for i in need_cold_insts}
-        cold = {key: self._flight(i, deadline, accounts) for key, i in unique.items()
-                if not self._closed and self._now_mono() < deadline}
-        done, not_done, closed = self._wait_futures([*jobs, *cold.values()], deadline)
-        for future, (pos, inst) in jobs.items():
-            if future not in done:
-                errors[inst.market.key] = 'closed' if closed else 'timeout'
-                continue
-            if future.cancelled() or future.exception():
-                errors[inst.market.key] = 'closed' if closed and future.cancelled() else 'request_failed'
-                continue
-            book, stamp, error = future.result()
-            if book is None:
-                errors[inst.market.key] = error
-            elif not _valid_stamp(stamp) or not _valid_stamp(book.received_at):
-                errors[inst.market.key] = 'invalid_timestamp'
-            elif pos is None:
-                ex = inst.market.exchange
-                peers[ex] = _BookSnapshot.freeze(book)
-                peer_instruments[ex] = inst
-                tokens.pop(ex, None)
-                sources[ex], stamps[ex] = 'rest', stamp
-            else:
-                books[pos], monos[pos] = _BookSnapshot.freeze(book), stamp
-        status = self._cold_results(cold, done)
-        for key, ok in status.items():
-            if not ok:
-                errors['cold:' + key] = ('closed' if closed else 'timeout') if cold[key] not in done else 'cold_unavailable'
-        finished = self._now_mono()
-        closed_abort = closed or self._closed
-        expired = (not closed_abort) and (finished >= deadline or bool(not_done))
-        if expired or closed_abort:
-            if expired:
-                errors.update({i.market.key: 'timeout' for i in legs})
-                errors.update({'cold:' + key: 'timeout' for key in unique})
-            else:
-                errors.update({i.market.key: 'closed' for i in legs if i.market.key not in errors})
-                errors.update({'cold:' + key: 'closed' for key in unique if ('cold:' + key) not in errors})
-            books, monos = [None, None], [None, None]
-            peers, sources, stamps, tokens = {}, {}, {}, {}
-            peer_instruments.clear()
-        cold_ok = (not expired and not closed_abort
-                   and len(status) == len(unique) and all(status.values()))
-        if not closed_abort and (expired or not cold_ok or any(b is None for b in books)):
-            with self._lock:
+                    sources[ex], stamps[ex] = 'rest', stamp
+                else:
+                    books[pos], monos[pos] = _BookSnapshot.freeze(book), stamp
+
+        # 先做旁观盘口剔除与开仓腿诊断，最后统一采时并在锁内判定最终超时/关闭状态，消除构包窗口漂移。
+        pruned_peers = 0
+        leg_exch_stale = 0
+        if not stage1_expired and not depth_not_done and not closed_abort and not depth_closed and not self._closed:
+            wall_now, mono_now = self.market.clock(), self._now_mono()
+            for ex in tuple(peers):
+                b = peers[ex]
+                exch = b.received_at if b.exchange_at is None else b.exchange_at
+                wall_ok = (
+                    _valid_stamp(b.received_at) and _valid_stamp(exch)
+                    and 0.0 <= wall_now - b.received_at <= _PEER_FRESH_MAX_AGE_S
+                    and 0.0 <= wall_now - exch <= _PEER_FRESH_MAX_AGE_S
+                )
+                mono_ok = True
+                if sources.get(ex) == 'rest':
+                    s = stamps.get(ex)
+                    mono_ok = _valid_stamp(s) and 0.0 <= mono_now - s <= _PEER_FRESH_MAX_AGE_S
+                elif sources.get(ex) == 'ws':
+                    tok = tokens.get(ex)
+                    if isinstance(tok, Mapping) and _valid_stamp(tok.get('received_mono')):
+                        s = stamps.get(ex)
+                        mono_ok = _valid_stamp(s) and 0.0 <= mono_now - s <= _PEER_FRESH_MAX_AGE_S
+                if not (wall_ok and mono_ok):
+                    inst_p = peer_instruments.pop(ex, None)
+                    peers.pop(ex, None)
+                    sources.pop(ex, None)
+                    stamps.pop(ex, None)
+                    tokens.pop(ex, None)
+                    if inst_p is not None:
+                        errors[inst_p.market.key] = 'peer_book_stale'
+                    pruned_peers += 1
+            if all(b is not None for b in books):
+                for b in books:
+                    exch = b.received_at if b.exchange_at is None else b.exchange_at
+                    if not (_valid_stamp(exch) and 0.0 <= wall_now - exch <= 1.0):
+                        leg_exch_stale = 1
+                        break
+
+        with self._lock:
+            finished = self._now_mono()
+            closed_abort = closed_abort or depth_closed or self._closed
+            expired = (not closed_abort) and (stage1_expired or finished >= deadline or bool(depth_not_done))
+            cold_ok = (not expired and not closed_abort and not fee_short_circuit
+                       and len(status) == len(unique) and all(status.values()))
+            if not closed_abort:
                 if expired:
                     self._io_metrics['prepare_expired'] += 1
                 else:
+                    if pruned_peers:
+                        self._io_metrics['prepare_peer_pruned'] += pruned_peers
+                    if leg_exch_stale:
+                        self._io_metrics['prepare_leg_exch_stale'] += leg_exch_stale
                     if not cold_ok:
                         self._io_metrics['prepare_cold_incomplete'] += 1
-                    if any(b is None for b in books):
+                    if stage1_ok and any(b is None for b in books):
                         self._io_metrics['prepare_book_failed'] += 1
+
+        if expired or closed_abort:
+            if expired:
+                errors.update({i.market.key: 'timeout' for i in legs})
+                # 仅对未提交或未完成的冷拉补标 timeout，保留已完成冷拉的成功或明确失败归因。
+                for key in unique:
+                    if key not in cold or cold[key] not in cold_done:
+                        errors.setdefault('cold:' + key, 'timeout')
+            else:
+                errors.update({i.market.key: 'closed' for i in legs if i.market.key not in errors})
+                for key in unique:
+                    if key not in cold or cold[key] not in cold_done:
+                        errors.setdefault('cold:' + key, 'closed')
+            books, monos = [None, None], [None, None]
+            peers, sources, stamps, tokens = {}, {}, {}, {}
+            peer_instruments.clear()
         return FastBundle(tuple(books), tuple(b.received_at if b else None for b in books), tuple(monos),
                           MappingProxyType(peers), MappingProxyType(sources), MappingProxyType(stamps),
                           cold_ok, (finished - start) * 1000, MappingProxyType(errors),

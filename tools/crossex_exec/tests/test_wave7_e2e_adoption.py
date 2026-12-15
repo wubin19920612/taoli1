@@ -795,7 +795,7 @@ class Wave7AdoptionTests(unittest.TestCase):
         f_cold, = self.c._w7_pending
         f_cold.result(timeout=2)
         self.c._w7_pending.clear()
-        self.assertAlmostEqual(self.c.fast_io.prepare.call_args.kwargs['deadline_mono'], 100.85, places=6)
+        self.assertAlmostEqual(self.c.fast_io.prepare.call_args.kwargs['deadline_mono'], 101.20, places=6)
 
         with patch.object(self.c, '_w7_needs_cold', return_value=False), \
                 patch.object(main.time, 'monotonic', return_value=200.0):
@@ -804,6 +804,35 @@ class Wave7AdoptionTests(unittest.TestCase):
         f_hot.result(timeout=2)
         self.c._w7_pending.clear()
         self.assertAlmostEqual(self.c.fast_io.prepare.call_args.kwargs['deadline_mono'], 200.50, places=6)
+
+        # 验证 _drain_ready_w7_pending 校验 WS 拓扑同步、Maker 占用、临时门禁保留与精确 handoff_ms
+        self.c.sentinel = Sentinel()
+        self.e.ingest_sentinel = Mock(return_value=dict(status='rejected', reason='review_rejected', pair_id=None))
+        with patch.object(self.c, '_w7_needs_cold', return_value=False):
+            self.c._prepare_w7(self.hint, self.e._w7_gate_gen)
+        done_f, = self.c._w7_pending
+        done_f.result(timeout=2)
+        # WS 拓扑版本未同步时必须等待 refresh()，不提前排空
+        self.c._synced_ws_topology_ver = self.ws.topology_version() - 1
+        self.assertFalse(self.c._drain_ready_w7_pending())
+        self.e.ingest_sentinel.assert_not_called()
+        self.c._synced_ws_topology_ver = self.ws.topology_version()
+        # Maker 占用时不抢跑
+        self.e.active_maker_pair = lambda: {'id': 'm1'}
+        self.assertFalse(self.c._drain_ready_w7_pending())
+        self.e.ingest_sentinel.assert_not_called()
+        self.e.active_maker_pair = lambda: None
+        # 临时门禁关闭（gate.allowed=False）在 drain_only=True 下保留 pending 供常规 _step_wave7 复核
+        self.e.can_open = lambda: False
+        self.assertTrue(self.c._drain_ready_w7_pending())
+        self.e.ingest_sentinel.assert_not_called()
+        self.assertIn(done_f, self.c._w7_pending)
+        self.assertEqual(self.c.metrics()['wave7']['handoff_ms']['count'], 0)
+        # 门禁恢复后立刻消费，且 done_stamp 在 Future 完成前已写入（无回调竞态）
+        self.e.can_open = lambda: True
+        self.assertTrue(self.c._drain_ready_w7_pending())
+        self.e.ingest_sentinel.assert_called_once()
+        self.assertEqual(self.c.metrics()['wave7']['handoff_ms']['count'], 1)
 
         # 验证后台预热走 background=True 独立通道
         self.c.mem_gate = 'normal'
