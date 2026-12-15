@@ -205,10 +205,25 @@ def record_funding_ownership(store, snapshot, at, orders, pending=None):
             pending.clear()
 
 
-def allocate_funding(ownership,route,row,at,value):
+def allocate_funding(ownership,route,row,at,value,*,position_window=None):
     """Attribute each bill adversely wherever sample ordering is uncertain."""
     record=ownership.get('contracts',{}).get(route+'|'+row['symbol'],{})
     intervals=record.get('intervals',[])
+    if position_window is not None:
+        # CrossEx 平仓后延迟补记资费：按绑定的原仓位生命周期 [created_ms, closed_ms] 归属。
+        # 仅当原仓位严格位于已证空仓内部且与混仓区间零重叠时归零（绝不启用无界旧版空仓豁免）；
+        # 其余一律按不利原则核算：全额计入负支出、永不计入未经逐单归属证明的正收益。
+        created_ms, closed_ms = position_window
+        mixed_overlap = any(
+            v['from_ms'] <= closed_ms and (v['to_ms'] is None or created_ms <= v['to_ms'])
+            for v in intervals
+        )
+        flat_periods = record.get('flat_periods', [])
+        if not mixed_overlap and any(
+                v['first_flat_ms'] < created_ms and closed_ms < v['last_flat_ms']
+                for v in flat_periods):
+            return dec(0), True
+        return min(value, dec(0)), True
     matches=[v for v in intervals if v['from_ms']<=at and (v['to_ms'] is None or at<=v['to_ms'])]
     if matches:
         # An ongoing mix limits this contract, not the whole account. Complete

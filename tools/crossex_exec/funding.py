@@ -23,6 +23,347 @@ BITGET_POSITION_CREATE_LAG_MS = 50
 # fill_ms（实测 BINANCE_FUTURE_JOE_USDT 差 1ms）。仅放行 crossex 减仓单在同 UTC 小时内、
 # 本 pair_id 开仓明确归属目标历史仓位且 [closed_ms, at] 区间无新开仓/他单平仓/新仓位/资金费结算的 <=50ms 因果平仓滞后。
 CROSSEX_POSITION_CLOSE_LAG_MS = 50
+# 2026-12-15 东京现网 CrossEx 实证：平仓（COMPLETE_CLOSED）后若命中同一整点延迟资费批次，
+# CrossEx 会在 account_book 异步补记 FUNDING_FEE（business_id=<position_id>_<settle_sec>，
+# 实测 BINANCE/GATE_FUTURE_AIA_USDT 平仓后 254s/269s 入账），但永久不回写 history_positions.funding_fee。
+# 严格限定为 CEX 非 DEX USDT 合约、单 UTC 小时内建仓并平仓、history_positions.funding_fee=='0'、
+# 零持仓期流水、单仓单笔延迟补记，且触及补偿的合约须通过逐仓完整性校验。
+CROSSEX_POST_CLOSE_FUNDING_LAG_MS = 3600_000
+_CROSSEX_POST_CLOSE_EXCHANGES = frozenset(('BINANCE', 'GATE', 'BYBIT', 'OKX', 'BITGET'))
+
+
+def _parse_crossex_funding_business_id(business_id):
+    """严格解析 CrossEx FUNDING_FEE 的 business_id='<position_id>_<settle_sec>'。"""
+    if not isinstance(business_id, str) or '_' not in business_id:
+        return None
+    pos_id, sec_raw = business_id.rsplit('_', 1)
+    if not pos_id or '|' in pos_id or not (sec_raw.isascii() and sec_raw.isdecimal()):
+        return None
+    settle_sec = int(sec_raw)
+    if settle_sec <= 0 or settle_sec % 3600 != 0:
+        return None
+    return pos_id, settle_sec
+
+
+def _is_standard_crossex_usdt_future(identity, raw_row):
+    """仅允许已实证的主流 CEX 非 DEX USDT 永续合约，杜绝 Hyperliquid 等 DEX tag 身份混淆。"""
+    if raw_row is not None and (raw_row.get('tag') or raw_row.get('dex')):
+        return False
+    return (identity.get('route') == 'crossex'
+            and identity.get('dex') == ''
+            and identity.get('exchange_type') in _CROSSEX_POST_CLOSE_EXCHANGES
+            and identity.get('quote') == 'USDT'
+            and identity.get('business') == 'FUTURE')
+
+
+def _crossex_post_close_funding(
+    after, before, activity, seen_ids, epoch, *, prior_reconciled=None, strict_raise=True, mismatch_error='funding_counter_ledger_mismatch'
+):
+    """校验并返回 CrossEx 已平仓位后异步补记于 account_book 的单笔延迟 FUNDING_FEE。
+
+    返回 (reconciled, all_reconciled_keys)：
+    - reconciled: list[(row_id, contract, at_ms, value, created_ms, closed_ms)]（仅新增行），不修改 after[key]['value']；
+    - all_reconciled_keys: dict[f"{pos_id}_{settle_sec}", row_id]（含历史已证与本轮新证），供 checkpoint/anchor 跨午夜防重。
+
+    只要某合约存在任何平仓后延迟候选（at > closed_ms），该合约即进入严格逐仓完整性校验，
+    任一冲突或校验失败立即显式抛出 mismatch_error，绝不静默回退到合约净额认证！
+    """
+    from_ms = activity.get('from_ms')
+    to_ms = activity.get('to_ms')
+    if type(from_ms) is not int or type(to_ms) is not int:
+        return [], {}
+    prior_map = dict(prior_reconciled or {})
+
+    raw_hist_by_pos_id = {}
+    ambiguous_raw = set()
+    for raw_pos in activity.get('crossex_position_history', ()):
+        if raw_pos.get('closed_type') != 'COMPLETE_CLOSED':
+            continue
+        pid = raw_pos.get('position_id')
+        if not isinstance(pid, str) or not pid:
+            continue
+        if pid in raw_hist_by_pos_id:
+            ambiguous_raw.add(pid)
+        else:
+            raw_hist_by_pos_id[pid] = raw_pos
+    for pid in ambiguous_raw:
+        raw_hist_by_pos_id.pop(pid, None)
+
+    by_pos_id = {}
+    all_pos_by_id = defaultdict(list)
+    positions_by_contract = defaultdict(list)
+    ambiguous_pos_ids = set()
+    conflicted_contracts = set()
+
+    for key, pos in after.items():
+        if not key.startswith('crossex|'):
+            continue
+        pos_id = key.rsplit('|', 1)[1]
+        all_pos_by_id[pos_id].append(pos)
+        if pos_id in by_pos_id:
+            ambiguous_pos_ids.add(pos_id)
+            conflicted_contracts.add(pos['contract'])
+            conflicted_contracts.add(by_pos_id[pos_id]['contract'])
+        else:
+            by_pos_id[pos_id] = pos
+            positions_by_contract[pos['contract']].append((key, pos_id, pos))
+    for pos_id in ambiguous_pos_ids:
+        by_pos_id.pop(pos_id, None)
+
+    in_life_rows = defaultdict(list)
+    post_close_candidates = defaultdict(list)
+    all_rows_by_pos_id = defaultdict(list)
+    seen_row_ids = {}
+    seen_pos_settle = {}
+    post_close_touched_contracts = set()
+
+    for row in activity.get('crossex_book', ()):
+        if row.get('statement_type') != 'FUNDING_FEE':
+            continue
+        row_contract = None
+        try:
+            book_ident = cash_identity(row)
+            if row.get('coin') != book_ident['quote']:
+                raise ValueError('funding_currency_mismatch')
+            row_contract = '|'.join(('crossex', row['symbol'], row['coin']))
+            at = milliseconds(row['create_time'])
+            value = dec(row['change'])
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            if isinstance(row.get('symbol'), str) and isinstance(row.get('coin'), str):
+                conflicted_contracts.add('|'.join(('crossex', row['symbol'], row['coin'])))
+            continue
+
+        row_id = row.get('id')
+        bid_raw = row.get('business_id')
+
+        # P1-01 前置跨滚窗防重：即便原仓位已滚出窗口，历史已证 business_id 换 row_id 立即抛错
+        if isinstance(bid_raw, str):
+            prior_rid = prior_map.get(bid_raw)
+            if prior_rid is not None and prior_rid != row_id:
+                if strict_raise:
+                    raise ValueError(mismatch_error)
+                conflicted_contracts.add(row_contract)
+            if '_' in bid_raw:
+                raw_pid, raw_sec = bid_raw.rsplit('_', 1)
+                if raw_pid and raw_sec.isascii() and raw_sec.isdecimal():
+                    norm_bid = f'{raw_pid}_{int(raw_sec)}'
+                    prior_norm = prior_map.get(norm_bid)
+                    if prior_norm is not None and prior_norm != row_id:
+                        if strict_raise:
+                            raise ValueError(mismatch_error)
+                        conflicted_contracts.add(row_contract)
+            else:
+                raw_pid = bid_raw
+            # P0-01 + P1-02 前置候选触及登记（先于 row_id 去重、非整点与歧义 ID 过滤，杜绝回退净额认证）
+            for touched_pos in all_pos_by_id.get(raw_pid, ()):
+                if touched_pos['closed_ms'] is not None and at > touched_pos['closed_ms']:
+                    post_close_touched_contracts.add(touched_pos['contract'])
+                    post_close_touched_contracts.add(row_contract)
+
+        # P1-02：重复 row_id 双向标冲突（候选触及已登记，彻底消除顺序依赖）
+        if row_id in seen_row_ids:
+            conflicted_contracts.add(row_contract)
+            conflicted_contracts.add(seen_row_ids[row_id])
+            continue
+        seen_row_ids[row_id] = row_contract
+
+        parsed = _parse_crossex_funding_business_id(bid_raw)
+        if parsed is None:
+            conflicted_contracts.add(row_contract)
+            continue
+        pos_id, settle_sec = parsed
+
+        # P1-02：跨合约/同合约重复 (pos_id, settle_sec) 双向标记首次与后续合约冲突
+        if (pos_id, settle_sec) in seen_pos_settle:
+            conflicted_contracts.add(row_contract)
+            conflicted_contracts.add(seen_pos_settle[(pos_id, settle_sec)])
+            continue
+        seen_pos_settle[(pos_id, settle_sec)] = row_contract
+
+        pos = by_pos_id.get(pos_id)
+        if pos is None or pos['contract'] != row_contract or at < pos['created_ms']:
+            conflicted_contracts.add(row_contract)
+            if pos is not None:
+                conflicted_contracts.add(pos['contract'])
+            continue
+        all_rows_by_pos_id[pos_id].append((row_id, settle_sec, at, value, row_contract, book_ident, row))
+        if pos['closed_ms'] is not None and at > pos['closed_ms']:
+            post_close_candidates[pos_id].append((row_id, settle_sec, at, value, row_contract, book_ident, row))
+            post_close_touched_contracts.add(pos['contract'])
+        else:
+            in_life_rows[pos_id].append((row_id, settle_sec, at, value, row_contract, book_ident, row))
+
+    if not post_close_touched_contracts:
+        return [], prior_map
+
+    reconciled = []
+    merged_keys = dict(prior_map)
+
+    for contract in post_close_touched_contracts:
+        if contract in conflicted_contracts:
+            if strict_raise:
+                raise ValueError(mismatch_error)
+            continue
+        contract_reconciled = []
+        contract_new_keys = {}
+        for key, pos_id, pos in positions_by_contract[contract]:
+            created_ms = pos['created_ms']
+            closed_ms = pos['closed_ms']
+            pos_val = dec(pos['value'])
+            cands = post_close_candidates.get(pos_id, ())
+            if cands:
+                if len(cands) != 1 or in_life_rows.get(pos_id) or pos_val != 0 or closed_ms is None:
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                row_id, settle_sec, at, value, row_contract, book_ident, raw_book = cands[0]
+                if not _is_standard_crossex_usdt_future(book_ident, raw_book):
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                if pos_id in ambiguous_raw:
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                raw_pos = raw_hist_by_pos_id.get(pos_id)
+                if raw_pos is not None:
+                    try:
+                        pos_ident = position_identity('crossex', raw_pos['symbol'], raw_pos)
+                    except (KeyError, TypeError, ValueError):
+                        if strict_raise:
+                            raise ValueError(mismatch_error)
+                        contract_reconciled = None
+                        break
+                    if not _is_standard_crossex_usdt_future(pos_ident, raw_pos) or pos_ident != book_ident:
+                        if strict_raise:
+                            raise ValueError(mismatch_error)
+                        contract_reconciled = None
+                        break
+                # 完整窗口覆盖，或 External 午夜滚窗前已认证封存于 before（含持仓中建锚或平仓后建锚）的零资费单小时仓位
+                in_window = from_ms <= created_ms <= closed_ms <= to_ms
+                before_row = before.get(key)
+                archived_before = (
+                    before_row is not None
+                    and before_row.get('contract') == row_contract
+                    and before_row.get('created_ms') == created_ms
+                    and dec(before_row['value']) == 0
+                    and (
+                        (before_row.get('closed_ms') == closed_ms and closed_ms < from_ms)
+                        or (before_row.get('closed_ms') in (None, closed_ms)
+                            and created_ms < from_ms <= closed_ms <= to_ms)
+                    )
+                )
+                if not (in_window or archived_before):
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                settle_hour = settle_sec // 3600
+                if not (created_ms // 3600000 == settle_hour
+                        and closed_ms // 3600000 == settle_hour
+                        and at // 3600000 == settle_hour
+                        and closed_ms < at <= to_ms
+                        and 0 < at - closed_ms < CROSSEX_POST_CLOSE_FUNDING_LAG_MS):
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                # P1-01：跨窗口防重——同一 (pos_id, settle_sec) 绝不允许以不同 row_id 二次补偿
+                bid_key = f'{pos_id}_{settle_sec}'
+                prior_rid = prior_map.get(bid_key)
+                if prior_rid is not None and prior_rid != row_id:
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                contract_new_keys[bid_key] = row_id
+                if value and row_id not in seen_ids:
+                    if at < epoch:
+                        if strict_raise:
+                            raise ValueError(mismatch_error)
+                        contract_reconciled = None
+                        break
+                    contract_reconciled.append((row_id, row_contract, at, value, created_ms, closed_ms))
+            else:
+                # 逐仓核验同合约所有其他仓位（P1-03：结算整点必须落于仓位生命周期小时区间内）
+                pos_rows = all_rows_by_pos_id.get(pos_id, ())
+                upper_ms = closed_ms if closed_ms is not None else to_ms
+                start_hour = created_ms // 3600000
+                end_hour = upper_ms // 3600000
+                if any(not (start_hour <= r[1] // 3600 <= end_hour
+                            and created_ms <= r[2] <= upper_ms
+                            and r[2] // 3600000 == r[1] // 3600)
+                       for r in pos_rows):
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+                if from_ms <= created_ms:
+                    if sum((r[3] for r in pos_rows), dec(0)) != pos_val:
+                        if strict_raise:
+                            raise ValueError(mismatch_error)
+                        contract_reconciled = None
+                        break
+                    if key in before:
+                        expected_delta = pos_val - dec(before[key]['value'])
+                        actual_delta = sum((r[3] for r in pos_rows if r[0] not in seen_ids), dec(0))
+                        if actual_delta != expected_delta:
+                            if strict_raise:
+                                raise ValueError(mismatch_error)
+                            contract_reconciled = None
+                            break
+                elif key in before:
+                    expected_delta = pos_val - dec(before[key]['value'])
+                    actual_delta = sum((r[3] for r in pos_rows if r[0] not in seen_ids), dec(0))
+                    if actual_delta != expected_delta:
+                        if strict_raise:
+                            raise ValueError(mismatch_error)
+                        contract_reconciled = None
+                        break
+                else:
+                    if strict_raise:
+                        raise ValueError(mismatch_error)
+                    contract_reconciled = None
+                    break
+        if contract_reconciled is not None:
+            reconciled.extend(contract_reconciled)
+            merged_keys.update(contract_new_keys)
+    return reconciled, merged_keys
+
+
+def crossex_post_close_funding_bindings(anchor, snapshot):
+    """返回已通过 CrossEx 平仓后延迟资费校验的流水归属映射 {row_id: (created_ms, closed_ms)}。"""
+    before = {k: dict(row, settled_ms=row.get('settled_ms'))
+              for k, row in anchor['funding_positions'].items()}
+    after = funding_positions(snapshot)
+    activity = snapshot['activity']
+    for key, row in before.items():
+        if key not in after and row['closed_ms'] is not None and row['closed_ms'] < activity['from_ms']:
+            after[key] = row
+    reconciled, _ = _crossex_post_close_funding(
+        after, before, activity, frozenset(), 0,
+        prior_reconciled=anchor.get('post_close_funding_keys'),
+        strict_raise=True,
+    )
+    return {
+        row_id: (created_ms, closed_ms)
+        for row_id, _, _, _, created_ms, closed_ms in reconciled
+    }
+
+
+def crossex_post_close_funding_keys(snapshot, *, prior_reconciled=None):
+    """为新建立或滚动的 anchor 采集已认证平仓后延迟资费的 {pos_id_settle_sec: row_id} 防重指纹。"""
+    after = funding_positions(snapshot)
+    activity = snapshot['activity']
+    _, merged = _crossex_post_close_funding(
+        after, {}, activity, frozenset(), 0,
+        prior_reconciled=prior_reconciled,
+        strict_raise=False,
+    )
+    return merged
 
 
 def certify_daily(value, source, equity_revision):
@@ -311,6 +652,14 @@ def funding_continuity(store,anchor,snapshot):
             key='|'.join((route,row['symbol'],row['coin']))
             value=dec(row['change']) if route=='crossex' else dec(row['amount'])+dec(row['fee'])
             actual[key]+=value
+    reconciled_post_close, _ = _crossex_post_close_funding(
+        after, before, activity, anchor['history_index']['crossex_book'], epoch,
+        prior_reconciled=anchor.get('post_close_funding_keys'),
+        strict_raise=True,
+        mismatch_error='funding_counter_ledger_mismatch',
+    )
+    for _, contract, _, value, _, _ in reconciled_post_close:
+        expected[contract] += value
     if {k:v for k,v in expected.items() if v}!={k:v for k,v in actual.items() if v}:
         raise ValueError('funding_counter_ledger_mismatch')
     return after
@@ -372,7 +721,20 @@ def daily_continuity(store,anchor,snapshot):
             contract='|'.join((route,row['symbol'],row['coin']))
             value=dec(row['change']) if route=='crossex' else dec(row['amount'])+dec(row['fee'])
             actual[(contract,at//86400000)]+=value
+    prior_keys = dict(anchor.get('post_close_funding_keys') or {})
+    prior_keys.update(previous.get('post_close_funding_keys') or {})
+    reconciled_daily, merged_keys = _crossex_post_close_funding(
+        after, before, activity, previous['history_index']['crossex_book'], epoch,
+        prior_reconciled=prior_keys,
+        strict_raise=True,
+        mismatch_error='funding_daily_ledger_mismatch',
+    )
+    for _, contract, at, value, _, _ in reconciled_daily:
+        expected[(contract, at // 86400000)] += value
     if {k:v for k,v in expected.items() if v}!={k:v for k,v in actual.items() if v}:
         raise ValueError('funding_daily_ledger_mismatch')
-    return dict(captured_at=snapshot.get('accounting_at',snapshot['captured_at']),
+    result = dict(captured_at=snapshot.get('accounting_at',snapshot['captured_at']),
         revision=anchor['revision'],equity_revision=revision,funding_positions=after)
+    if merged_keys:
+        result['post_close_funding_keys'] = merged_keys
+    return result

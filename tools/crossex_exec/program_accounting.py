@@ -7,7 +7,8 @@ from .external import ExternalUnverifiable, plain, route_symbol
 from .external_accounting import midnight, history_index, settlement_state, BITGET_FUNDING
 from .ownership import program_contracts, journal_positions, require_program_observation
 from .program_risk import journal_pnl, journal_fingerprint
-from .funding import funding_continuity, daily_continuity, certify_daily
+from .funding import (funding_continuity, daily_continuity, certify_daily,
+                      crossex_post_close_funding_bindings)
 from .cash_identity import cash_identity, program_contract_identity
 from .position_values import key_currency, usd_value, position_identity
 from .external_fx import NATIVE_USD, quote_band
@@ -230,6 +231,7 @@ class ProgramAccounting:
         checkpoint=daily_continuity(_FundingStore(store),anchor,view)
         checkpoint['history_index']=index
         checkpoint=certify_daily(checkpoint,'daily_continuity',revision)
+        post_close_bindings=crossex_post_close_funding_bindings(anchor,view)
         identities={route_symbol(r['instrument']):program_contract_identity(r['instrument'])
             for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
             if route_symbol(r['instrument'])[0]=='crossex'}
@@ -252,7 +254,8 @@ class ProgramAccounting:
                         raise ValueError('program_funding_identity')
                 coin=row['coin']
                 required.add(coin)
-                value,allocated=allocate_funding(ownership,route,row,at,value)
+                pos_win=post_close_bindings.get(row['id']) if route=='crossex' else None
+                value,allocated=allocate_funding(ownership,route,row,at,value,position_window=pos_win)
                 estimated=estimated or allocated
                 value=usd_value(value,coin,snapshot.get('external_fx',{}),now,upper=False)
                 funding+=value

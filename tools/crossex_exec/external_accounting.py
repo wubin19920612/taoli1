@@ -12,7 +12,8 @@ from .external_fx import NATIVE_USD, quote_band, upper_contribution
 from .program_risk import journal_pnl, journal_fingerprint
 from .inventory import replay_pair_cashflows
 from .position_values import key_currency, usd_value
-from .funding import funding_positions, funding_continuity, daily_continuity, certify_daily
+from .funding import (funding_positions, funding_continuity, daily_continuity,
+                      certify_daily, crossex_post_close_funding_keys)
 from .cash_identity import cash_identity, program_contract_identity
 
 BITGET_FUNDING = frozenset(('CONTRACT_MAIN_SETTLE_FEE_USER_IN','CONTRACT_MAIN_SETTLE_FEE_USER_OUT'))
@@ -158,13 +159,17 @@ def program_activity(store,activity,captured,anchor=None):
     return funding if anchor is None else (funding,dec(anchor['program_funding_carry'])+new_funding)
 
 
-def anchor_value(store,snapshot,projection,captured):
-    return dict(day=day(captured),captured_at=snapshot.get('accounting_at',captured),equity=str(snapshot['equity']),
+def anchor_value(store,snapshot,projection,captured,*,prior_post_close_keys=None):
+    val=dict(day=day(captured),captured_at=snapshot.get('accounting_at',captured),equity=str(snapshot['equity']),
         external_upnl=projection['external_upnl'],positions=plain(projection['external_positions']),
         external_upnl_by_position=plain(projection['external_upnl_by_position']),
         cash_balances=cash_balances(snapshot),history_index=history_index(snapshot['activity']),
         funding_positions=funding_positions(snapshot),
         revision=store.meta('external_attribution_revision',0),program_funding_offset='0',program_funding_carry='0')
+    keys=crossex_post_close_funding_keys(snapshot,prior_reconciled=prior_post_close_keys)
+    if keys:
+        val['post_close_funding_keys']=keys
+    return val
 
 
 def cash_balances(snapshot):
@@ -534,7 +539,8 @@ class ExternalAccounting:
             result['carried_interval']=dict(from_ms=epoch,external_contribution=str(contribution),
                 external_cash_by_currency=result['external_cash_by_currency'],
                 external_contribution_by_currency=result['external_contribution_by_currency'],external_fx=fx)
-            anchor=anchor_value(self.store,snapshot,projection,captured)
+            anchor=anchor_value(self.store,snapshot,projection,captured,
+                prior_post_close_keys=checkpoint.get('post_close_funding_keys'))
             anchor['program_funding_carry']=str(total_funding)
             anchor=certify_daily(anchor,'daily_continuity',equity_revision)
             result.update(from_ms=int(anchor['captured_at']*1000),external_cash='0',
