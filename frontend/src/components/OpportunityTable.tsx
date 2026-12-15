@@ -3,12 +3,14 @@ import {
   EyeInvisibleOutlined,
   EyeOutlined,
   ExperimentOutlined,
-  LineChartOutlined
+  LineChartOutlined,
+  RadarChartOutlined
 } from "@ant-design/icons";
 import { Button, Space, Table, Tag, Tooltip, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import dayjs from "dayjs";
 
+import { navigateToTriage } from "../api/triage";
 import type { MarketType, Opportunity, OpportunitySort } from "../api/types";
 import { marketTypeText } from "../constants/marketLabels";
 import { RiskTags } from "./RiskTags";
@@ -340,6 +342,29 @@ function buildColumns(
                 />
               </Tooltip>
             ) : null}
+            <Tooltip title="跳到半自动一屏研判台评估盘口、防雷并生成暂停态 Astro 草案">
+              <Button
+                type="text"
+                size="small"
+                icon={<RadarChartOutlined />}
+                aria-label={`一屏研判 ${row.symbol}`}
+                onClick={() =>
+                  navigateToTriage({
+                    symbol: row.symbol,
+                    pair_type: row.type,
+                    buy_exchange: row.buy_exchange,
+                    buy_market_type: row.buy_market_type,
+                    sell_exchange: row.sell_exchange,
+                    sell_market_type: row.sell_market_type,
+                    buy_raw_symbol: row.buy_raw_symbol,
+                    sell_raw_symbol: row.sell_raw_symbol,
+                    buy_hl_dex: row.buy_dex,
+                    sell_hl_dex: row.sell_dex,
+                    strategy_type: "SPREAD_REVERSION"
+                  })
+                }
+              />
+            </Tooltip>
             <Tooltip title="跳到价差查询，按买入腿/卖出腿查看价差曲线">
               <Button
                 type="text"

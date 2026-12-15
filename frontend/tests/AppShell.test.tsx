@@ -8,12 +8,14 @@ vi.mock("../src/pages/DashboardPage", () => ({
 vi.mock("../src/pages/GateTwapPage", () => ({ GateTwapPage: () => <div>Gate TWAP</div> }));
 vi.mock("../src/pages/LiveExecPage", () => ({ LiveExecPage: () => <div>实盘页面测试</div> }));
 vi.mock("../src/pages/OptionsPutPage", () => ({ OptionsPutPage: () => <div>期权雷达测试</div> }));
+vi.mock("../src/pages/TriagePage", () => ({ TriagePage: () => <div>半自动研判测试</div> }));
 
 import { AppShell } from "../src/components/AppShell";
 
 const navigationOrderStorageKey = "taoli1:navigation-order.v1";
 const defaultNavigationOrder = [
   "dashboard",
+  "triage",
   "funding",
   "options-put",
   "instrument",
@@ -93,6 +95,21 @@ describe("AppShell", () => {
   afterEach(() => {
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("places triage after dashboard for saved menus, lazy-loads it, and supports /triage deep link", async () => {
+    localStorage.setItem(navigationOrderStorageKey, JSON.stringify(defaultNavigationOrder.filter(key => key !== "triage")));
+    window.history.replaceState({}, "", "/triage?signal_id=sig-001");
+    render(<AppShell />);
+    const labels = visibleMenuLabels();
+    expect(labels[labels.indexOf("实时机会") + 1]).toBe("半自动研判");
+    expect(await screen.findByText("半自动研判测试")).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("menuitem", { name: /实时机会/ }));
+    expect(await screen.findByText("Dashboard")).toBeTruthy();
+    expect(window.location.pathname).toBe("/");
+    expect(new URLSearchParams(window.location.search).get("signal_id")).toBeNull();
+    expect(new URLSearchParams(window.location.search).get("page")).toBe("dashboard");
   });
 
   it("places live execution after the shadow ledger for saved menus and lazy-loads it", async () => {
@@ -178,39 +195,39 @@ describe("AppShell", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "下移 实时机会" }));
     await userEvent.click(screen.getByRole("button", { name: "保存菜单顺序" }));
 
-    expect(visibleMenuLabels().slice(0, 2)).toEqual(["资金费率套利", "实时机会"]);
+    expect(visibleMenuLabels().slice(0, 2)).toEqual(["半自动研判", "实时机会"]);
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]").slice(0, 2)).toEqual([
-      "funding",
+      "triage",
       "dashboard"
     ]);
 
     firstRender.unmount();
     render(<AppShell />);
-    expect(visibleMenuLabels().slice(0, 2)).toEqual(["资金费率套利", "实时机会"]);
+    expect(visibleMenuLabels().slice(0, 2)).toEqual(["半自动研判", "实时机会"]);
   });
 
   it("reorders navigation by dropping before or after a target row", async () => {
     render(<AppShell />);
     const dialog = await openNavigationDialog();
 
-    dragNavigationItem(dialog, "实时机会", "dashboard", "资金费率套利", 130);
+    dragNavigationItem(dialog, "实时机会", "dashboard", "半自动研判", 130);
     expect(within(dialog).getAllByRole("listitem").slice(0, 2).map((item) => item.textContent)).toEqual([
-      expect.stringContaining("资金费率套利"),
+      expect.stringContaining("半自动研判"),
       expect.stringContaining("实时机会")
     ]);
 
-    dragNavigationItem(dialog, "标的查询", "instrument", "资金费率套利", 110);
+    dragNavigationItem(dialog, "标的查询", "instrument", "半自动研判", 110);
     expect(within(dialog).getAllByRole("listitem").slice(0, 3).map((item) => item.textContent)).toEqual([
       expect.stringContaining("标的查询"),
-      expect.stringContaining("资金费率套利"),
+      expect.stringContaining("半自动研判"),
       expect.stringContaining("实时机会")
     ]);
 
     await userEvent.click(screen.getByRole("button", { name: "保存菜单顺序" }));
-    expect(visibleMenuLabels().slice(0, 3)).toEqual(["标的查询", "资金费率套利", "实时机会"]);
+    expect(visibleMenuLabels().slice(0, 3)).toEqual(["标的查询", "半自动研判", "实时机会"]);
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]").slice(0, 3)).toEqual([
       "instrument",
-      "funding",
+      "triage",
       "dashboard"
     ]);
   });
@@ -224,7 +241,7 @@ describe("AppShell", () => {
     await userEvent.click(screen.getByRole("button", { name: "保存菜单顺序" }));
 
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
-    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "资金费率套利", "期权雷达", "标的查询"]);
+    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "半自动研判", "资金费率套利", "期权雷达"]);
     expect(visibleMenuLabels().slice(-2)).toEqual(["账户连接", "参数与告警"]);
     expect(visibleMenuLabels()).not.toContain("告警历史");
   });
@@ -235,7 +252,7 @@ describe("AppShell", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "下移 实时机会" }));
     await userEvent.click(screen.getByRole("button", { name: "取消调整菜单顺序" }));
 
-    expect(visibleMenuLabels().slice(0, 2)).toEqual(["实时机会", "资金费率套利"]);
+    expect(visibleMenuLabels().slice(0, 2)).toEqual(["实时机会", "半自动研判"]);
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
 
     dialog = await openNavigationDialog();
@@ -243,7 +260,7 @@ describe("AppShell", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "下移 实时机会" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Close" }));
 
-    expect(visibleMenuLabels().slice(0, 2)).toEqual(["实时机会", "资金费率套利"]);
+    expect(visibleMenuLabels().slice(0, 2)).toEqual(["实时机会", "半自动研判"]);
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
   });
 
@@ -254,7 +271,7 @@ describe("AppShell", () => {
     render(<AppShell />);
 
     const labels = visibleMenuLabels();
-    expect(labels.slice(0, 2)).toEqual(["实时机会", "资金费率套利"]);
+    expect(labels.slice(0, 2)).toEqual(["实时机会", "半自动研判"]);
     expect(labels).not.toContain("告警历史");
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
     expect(labels).toHaveLength(defaultNavigationOrder.length);

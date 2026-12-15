@@ -86,6 +86,7 @@ _WHITELIST_PLAN_KEYS = frozenset({
     "regression_value",
     "rate_multiply",
     "signal_id",
+    "deadline_ms",
 })
 
 

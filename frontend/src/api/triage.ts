@@ -1,0 +1,650 @@
+import { sessionFetch } from "./auth";
+import { ApiError } from "./client";
+import type { MarketType } from "./types";
+
+const API_BASE = "/api";
+
+export type TriageStrategyType = "SPREAD_REVERSION" | "FUNDING_CARRY" | "EVENT_DRIVEN";
+export type TriageStrategyIntent = "SPREAD_REVERSION" | "REVERSE_FUNDING_CAPTURE";
+export type TriagePairType = "FF" | "SF" | "FR";
+export type TriageCardVariant = "non_gc" | "gc";
+export type TriageSectionStatus = "ok" | "degraded" | "unavailable";
+export type TriageVerdictLevel = "GREEN_FOCUS" | "AMBER_CAUTION" | "RED_BLOCKED";
+export type TriageDraftAction = "CREATE_PAUSED" | "UPDATE_PAUSED_EMPTY" | "BLOCKED_ACTIVE_OR_HOLDING";
+
+export interface TriageRedFlag {
+  code: string;
+  severity: "hard" | "warning" | string;
+  title: string;
+  detail: string;
+  venue?: string;
+}
+
+export interface EventIntelHealth {
+  configured: boolean;
+  available?: boolean;
+  stale: boolean;
+  age_seconds?: number | null;
+  writer_healthy?: boolean;
+  error?: string;
+}
+
+export interface TriageSignalRoute {
+  symbol: string;
+  pair_type: string;
+  buy_exchange: string;
+  buy_market_type: MarketType | string;
+  buy_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_exchange: string;
+  sell_market_type: MarketType | string;
+  sell_raw_symbol?: string | null;
+  sell_hl_dex?: string | null;
+}
+
+export interface TriageSignalItem {
+  signal_id: string;
+  signal_key: string;
+  strategy_type: TriageStrategyType | string;
+  tier?: "ACTIONABLE" | "WATCH" | string;
+  symbol: string;
+  pair_type: string;
+  route: TriageSignalRoute;
+  metrics: Record<string, number | string | boolean | null | undefined>;
+  red_flags: TriageRedFlag[];
+  score: number;
+  status?: string;
+  delivery_state?: string;
+  source_version?: number;
+  expires_at_ms: number;
+  dismiss_reason?: string;
+  created_at_ms: number;
+  updated_at_ms?: number;
+}
+
+export interface TriageSignalsResponse {
+  generated_at_ms: number;
+  event_intel_health: EventIntelHealth;
+  actionable: TriageSignalItem[];
+  watch: TriageSignalItem[];
+}
+
+export interface TriageDepthTier {
+  notional_usdt: number;
+  buy_filled_usdt: number;
+  sell_filled_usdt: number;
+  fully_filled: boolean;
+  buy_vwap: number | null;
+  sell_vwap: number | null;
+  executable_open_pct: number | null;
+  slippage_loss_pct: number | null;
+  cost_pct: number;
+  funding_edge_pct: number;
+  net_edge_pct: number | null;
+}
+
+export interface TriageDepthBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  error: string;
+  buy_depth_usdt: number | null;
+  sell_depth_usdt: number | null;
+  min_depth_usdt: number | null;
+  buy_book_age_ms: number | null;
+  sell_book_age_ms: number | null;
+  max_positive_edge_usdt: number;
+  tiers: TriageDepthTier[];
+}
+
+export interface VenueAnchorEntry {
+  exchange: string;
+  market_type: string;
+  raw_symbol?: string | null;
+  dex?: string | null;
+  bid: number;
+  ask: number;
+  mid: number;
+  age_ms: number;
+  is_buy_leg: boolean;
+  is_sell_leg: boolean;
+  excluded_from_anchor: boolean;
+  dev_from_median_bps?: number;
+}
+
+export interface TriageVenueAnchorBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  healthy_venue_count: number;
+  reference_median_price: number | null;
+  outlier_leg: "buy" | "sell" | "both" | "none" | "unknown" | string;
+  buy_dev_bps: number | null;
+  sell_dev_bps: number | null;
+  ladder: VenueAnchorEntry[];
+}
+
+export interface TriageBaselineStats {
+  sample_count: number;
+  span_minutes: number;
+  p10: number | null;
+  p50: number | null;
+  p90: number | null;
+  min: number | null;
+  max: number | null;
+  current_percentile: number | null;
+  delta_from_p50_pct: number | null;
+  new_listing_no_baseline: boolean;
+}
+
+export interface TriageSpreadHistoryBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  source: string;
+  hours: number;
+  points: Array<[number, number]>;
+  stats?: {
+    sample_count?: number;
+    p10?: number | null;
+    p50?: number | null;
+    p90?: number | null;
+    min?: number | null;
+    max?: number | null;
+    current_percentile?: number | null;
+  };
+  baseline?: TriageBaselineStats;
+  error?: string;
+}
+
+export interface TriageImmediateSettlement {
+  ok: boolean;
+  next_settlement_time: string | null;
+  minutes_to_settlement: number | null;
+  immediate_net_cashflow_pct: number | null;
+  long_settles_next: boolean;
+  short_settles_next: boolean;
+  conservative_expected_pnl_pct: number | null;
+  reason: string;
+}
+
+export interface TriageAnnouncementItem {
+  source: string;
+  exchange: string;
+  title: string;
+  published_at: string | null;
+}
+
+export interface TriageEventIntelContext {
+  symbol: string;
+  available: boolean;
+  stale: boolean;
+  age_seconds: number | null;
+  writer_healthy: boolean;
+  downgrade_to_watch: boolean;
+  red_flags: TriageRedFlag[];
+  active_events: Array<Record<string, unknown>>;
+}
+
+export interface TriageFundingAndEventsBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  buy_funding_rate_pct: number | null;
+  sell_funding_rate_pct: number | null;
+  buy_next_funding_pct: number | null;
+  sell_next_funding_pct: number | null;
+  buy_interval_hours: number | null;
+  sell_interval_hours: number | null;
+  current_cycle_edge_pct: number | null;
+  next_cycle_edge_pct: number | null;
+  immediate_settlement: TriageImmediateSettlement | null;
+  event_intel: TriageEventIntelContext;
+  recent_announcements: TriageAnnouncementItem[];
+  news_status: TriageSectionStatus;
+  news_error: string;
+}
+
+export interface RecommendedAstroParams {
+  strategy_type: string;
+  strategy_intent: TriageStrategyIntent;
+  pair_type: TriagePairType;
+  pair_name: string;
+  card_variant: TriageCardVariant;
+  available_variants: TriageCardVariant[];
+  open_spread_pct: number;
+  close_spread_pct: number;
+  disable_close: boolean;
+  max_trade_usdt: number;
+  min_notional: number;
+  max_notional: number;
+  leverage: number;
+  regression_value: string;
+  can_create_paused: boolean;
+  rationale: string[];
+  warnings: string[];
+}
+
+export interface AstroExistingCardBrief {
+  id?: string | null;
+  name?: string | null;
+  type?: string | null;
+  buyEx?: string | null;
+  sellEx?: string | null;
+  status?: boolean;
+  disableOpen?: boolean;
+  disableClose?: boolean;
+  openPosition?: string | number | null;
+  closePosition?: string | number | null;
+  aExPosition?: string | number | null;
+  bExPosition?: string | number | null;
+}
+
+export interface AstroConflictPreview {
+  action: TriageDraftAction;
+  existing_card_id: string | null;
+  existing_card_name: string | null;
+  reason: string;
+}
+
+export interface TriageAstroContextBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  error: string;
+  same_symbol_cards: AstroExistingCardBrief[];
+  conflict_preview: AstroConflictPreview | null;
+  recommended_params: RecommendedAstroParams | null;
+}
+
+export interface TriageDossierResponse {
+  generated_at_ms: number;
+  quote_age_ms: number | null;
+  signal_id: string | null;
+  draft_id: string | null;
+  route: {
+    symbol: string;
+    pair_type: string;
+    buy_exchange: string;
+    buy_market_type: string;
+    buy_raw_symbol: string | null;
+    buy_hl_dex: string | null;
+    sell_exchange: string;
+    sell_market_type: string;
+    sell_raw_symbol: string | null;
+    sell_hl_dex: string | null;
+    open_spread_pct: number | null;
+    close_spread_pct: number | null;
+    fee_adjusted_open_pct: number | null;
+    buy_ask: number | null;
+    sell_bid: number | null;
+  };
+  verdict: {
+    status: TriageSectionStatus;
+    fetched_at_ms: number;
+    strategy_type: string;
+    level: TriageVerdictLevel;
+    label: string;
+    muted: boolean;
+    hard_flags: TriageRedFlag[];
+    soft_warnings: TriageRedFlag[];
+  };
+  depth_ladder: TriageDepthBlock;
+  venue_anchor: TriageVenueAnchorBlock;
+  spread_history: TriageSpreadHistoryBlock;
+  funding_and_events: TriageFundingAndEventsBlock;
+  astro_context: TriageAstroContextBlock;
+}
+
+export interface TriageDossierQuery {
+  signal_id?: string | null;
+  draft_id?: string | null;
+  symbol?: string | null;
+  pair_type?: string | null;
+  buy_exchange?: string | null;
+  buy_market_type?: string | null;
+  sell_exchange?: string | null;
+  sell_market_type?: string | null;
+  buy_raw_symbol?: string | null;
+  sell_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_hl_dex?: string | null;
+  strategy_type?: string | null;
+  deadline_ms?: number | null;
+  hours?: number;
+  force_refresh?: boolean;
+}
+
+export interface TriageMuteRequest {
+  symbol: string;
+  buy_exchange?: string;
+  sell_exchange?: string;
+  duration_hours: 2 | 24;
+  both_directions?: boolean;
+  reason?: string;
+}
+
+export interface TriageMuteResponse {
+  ok: boolean;
+  symbol: string;
+  buy_exchange: string;
+  sell_exchange: string;
+  expires_at: string;
+  dismissed_signals: number;
+}
+
+export interface AstroDraftDiffItem {
+  field: string;
+  label: string;
+  old: string | boolean;
+  new: string | boolean;
+}
+
+export interface AstroDraftPreviewRequest {
+  symbol: string;
+  pair_type: TriagePairType;
+  pair_name: string;
+  buy_exchange: string;
+  sell_exchange: string;
+  card_variant: TriageCardVariant;
+  open_spread_pct: number;
+  close_spread_pct: number;
+  max_trade_usdt: number;
+  min_notional: number;
+  max_notional: number;
+  leverage: number;
+  disable_close?: boolean;
+  strategy_intent?: TriageStrategyIntent;
+  buy_raw_symbol?: string | null;
+  sell_raw_symbol?: string | null;
+  buy_market_type?: "spot" | "future" | null;
+  sell_market_type?: "spot" | "future" | null;
+  buy_hl_dex?: string | null;
+  sell_hl_dex?: string | null;
+  regression_value?: string | null;
+  rate_multiply?: string | null;
+  signal_id?: string | null;
+  deadline_ms?: number | null;
+}
+
+export interface AstroDraftRecord {
+  draft_id: string;
+  source: "event_intel_hmac" | "web_session" | "mobile_p256" | string;
+  event_id?: string | null;
+  signal_id?: string | null;
+  revision?: number | null;
+  pair_name: string;
+  pair_type: string;
+  expected_action: "CREATE_PAUSED" | "UPDATE_PAUSED_EMPTY";
+  expected_card_id?: string | null;
+  buy_raw_symbol?: string | null;
+  sell_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_hl_dex?: string | null;
+  strategy_intent?: string | null;
+  open_spread_pct: string;
+  close_spread_pct: string;
+  authoritative_pair: Record<string, unknown>;
+  diff: AstroDraftDiffItem[];
+  warnings: string[];
+  created_at_ms: number;
+  expires_at_ms: number;
+  remaining_sec: number;
+  expired: boolean;
+  status: "pending" | "submitting" | "confirmed" | "failed" | "unknown" | "expired" | string;
+  result_message: string;
+  confirmed_at_ms: number | null;
+  in_reload_blackout?: boolean;
+  conflict_reason?: string;
+}
+
+export interface AstroDraftConfirmRequest {
+  confirm_pair_name: string;
+  expected_action?: "CREATE_PAUSED" | "UPDATE_PAUSED_EMPTY";
+  deadline_ms?: number | null;
+  no_deadline_confirmed?: boolean;
+  force_reload_ack?: boolean;
+  dry_run?: boolean;
+}
+
+export interface AstroDraftConfirmResponse {
+  ok: boolean;
+  already_confirmed?: boolean;
+  dry_run?: boolean;
+  action?: "CREATE_PAUSED" | "UPDATE_PAUSED_EMPTY" | string;
+  card_id?: string | null;
+  message: string;
+  authoritative_pair?: Record<string, unknown>;
+  draft: AstroDraftRecord;
+}
+
+export interface StructuredApiErrorDetail {
+  action?: string;
+  message?: string;
+  existing_card_id?: string | null;
+  existing_card_name?: string | null;
+  errors?: string[];
+}
+
+export class TriageApiError extends ApiError {
+  constructor(
+    message: string,
+    status: number,
+    public readonly detail?: StructuredApiErrorDetail | null
+  ) {
+    super(message, status);
+    this.name = "TriageApiError";
+  }
+}
+
+function buildApiUrl(path: string, params?: Record<string, string | number | boolean | null | undefined>): string {
+  const url = new URL(`${API_BASE}${path}`, window.location.origin);
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+  return url.toString();
+}
+
+function parseStructuredError(text: string, status: number): TriageApiError {
+  if (status === 401) {
+    return new TriageApiError("登录已失效，请重新登录。", 401);
+  }
+  const raw = text.trim();
+  if (!raw) {
+    return new TriageApiError(`请求失败（HTTP ${status}）`, status);
+  }
+  try {
+    const parsed = JSON.parse(raw) as { detail?: unknown };
+    if (parsed && typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return new TriageApiError(parsed.detail.trim(), status);
+    }
+    if (parsed && Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+      const msgs = parsed.detail
+        .map((item) => {
+          if (item && typeof item === "object" && "msg" in item) {
+            const loc = Array.isArray((item as { loc?: unknown }).loc)
+              ? (item as { loc: unknown[] }).loc.slice(1).join(".")
+              : "";
+            const msg = String((item as { msg: unknown }).msg);
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return typeof item === "string" ? item : JSON.stringify(item);
+        })
+        .filter(Boolean);
+      if (msgs.length > 0) {
+        return new TriageApiError(msgs.join("；"), status, { errors: msgs });
+      }
+    }
+    if (parsed && parsed.detail && typeof parsed.detail === "object") {
+      const d = parsed.detail as StructuredApiErrorDetail;
+      if (Array.isArray(d.errors) && d.errors.length > 0) {
+        return new TriageApiError(d.errors.join("；"), status, d);
+      }
+      if (typeof d.message === "string" && d.message.trim()) {
+        return new TriageApiError(d.message.trim(), status, d);
+      }
+      return new TriageApiError(JSON.stringify(d), status, d);
+    }
+  } catch {
+    // 非 JSON 错误文本原样展示
+  }
+  return new TriageApiError(raw, status);
+}
+
+async function requestJson<T>(
+  path: string,
+  options: {
+    method?: string;
+    params?: Record<string, string | number | boolean | null | undefined>;
+    body?: unknown;
+    signal?: AbortSignal;
+  } = {}
+): Promise<T> {
+  const url = buildApiUrl(path, options.params);
+  const init: RequestInit = {
+    method: options.method ?? "GET",
+    signal: options.signal,
+    headers: options.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+  };
+  const response = await sessionFetch(url, init);
+  if (!response.ok) {
+    const text = await response.text();
+    throw parseStructuredError(text, response.status);
+  }
+  return (await response.json()) as T;
+}
+
+export function listTriageSignals(
+  params: { active_only?: boolean; include_watch?: boolean; limit?: number } = {},
+  signal?: AbortSignal
+): Promise<TriageSignalsResponse> {
+  return requestJson<TriageSignalsResponse>("/triage/signals", {
+    params: {
+      active_only: params.active_only ?? true,
+      include_watch: params.include_watch ?? true,
+      limit: params.limit ?? 50
+    },
+    signal
+  });
+}
+
+export function getTriageDossier(
+  query: TriageDossierQuery,
+  signal?: AbortSignal
+): Promise<TriageDossierResponse> {
+  return requestJson<TriageDossierResponse>("/triage/dossier", {
+    params: {
+      signal_id: query.signal_id,
+      draft_id: query.draft_id,
+      symbol: query.symbol,
+      pair_type: query.pair_type,
+      buy_exchange: query.buy_exchange,
+      buy_market_type: query.buy_market_type,
+      sell_exchange: query.sell_exchange,
+      sell_market_type: query.sell_market_type,
+      buy_raw_symbol: query.buy_raw_symbol,
+      sell_raw_symbol: query.sell_raw_symbol,
+      buy_hl_dex: query.buy_hl_dex,
+      sell_hl_dex: query.sell_hl_dex,
+      strategy_type: query.strategy_type,
+      hours: query.hours,
+      force_refresh: query.force_refresh ? true : undefined
+    },
+    signal
+  });
+}
+
+export function muteTriageRoute(payload: TriageMuteRequest): Promise<TriageMuteResponse> {
+  return requestJson<TriageMuteResponse>("/triage/mute", {
+    method: "POST",
+    body: payload
+  });
+}
+
+export function listAstroDrafts(limit = 30, signal?: AbortSignal): Promise<AstroDraftRecord[]> {
+  return requestJson<AstroDraftRecord[]>("/astro/drafts", {
+    params: { limit },
+    signal
+  });
+}
+
+export function getAstroDraft(
+  draftId: string,
+  deadlineMs?: number | null,
+  signal?: AbortSignal
+): Promise<AstroDraftRecord> {
+  return requestJson<AstroDraftRecord>(`/astro/drafts/${encodeURIComponent(draftId)}`, {
+    params: { deadline_ms: deadlineMs ?? undefined },
+    signal
+  });
+}
+
+export function previewWebAstroDraft(
+  payload: AstroDraftPreviewRequest,
+  signal?: AbortSignal
+): Promise<AstroDraftRecord> {
+  return requestJson<AstroDraftRecord>("/astro/drafts/preview", {
+    method: "POST",
+    body: payload,
+    signal
+  });
+}
+
+export function confirmWebAstroDraft(
+  draftId: string,
+  payload: AstroDraftConfirmRequest
+): Promise<AstroDraftConfirmResponse> {
+  return requestJson<AstroDraftConfirmResponse>(`/astro/drafts/${encodeURIComponent(draftId)}/confirm`, {
+    method: "POST",
+    body: payload
+  });
+}
+
+export const TRIAGE_QUERY_KEYS = [
+  "signal_id",
+  "draft_id",
+  "symbol",
+  "pair_type",
+  "buy_exchange",
+  "buy_market_type",
+  "sell_exchange",
+  "sell_market_type",
+  "buy_raw_symbol",
+  "sell_raw_symbol",
+  "buy_hl_dex",
+  "sell_hl_dex",
+  "strategy_type",
+  "deadline_ms"
+] as const;
+
+export function buildTriageDestination(query: TriageDossierQuery): string {
+  const url = new URL("/", window.location.origin);
+  url.searchParams.set("page", "triage");
+  const entries: Array<[string, string | null | undefined]> = [
+    ["signal_id", query.signal_id],
+    ["draft_id", query.draft_id],
+    ["symbol", query.symbol],
+    ["pair_type", query.pair_type],
+    ["buy_exchange", query.buy_exchange],
+    ["buy_market_type", query.buy_market_type],
+    ["sell_exchange", query.sell_exchange],
+    ["sell_market_type", query.sell_market_type],
+    ["buy_raw_symbol", query.buy_raw_symbol],
+    ["sell_raw_symbol", query.sell_raw_symbol],
+    ["buy_hl_dex", query.buy_hl_dex],
+    ["sell_hl_dex", query.sell_hl_dex],
+    ["strategy_type", query.strategy_type]
+  ];
+  for (const [k, v] of entries) {
+    if (v !== undefined && v !== null && v !== "") {
+      url.searchParams.set(k, v);
+    }
+  }
+  return `${url.pathname}${url.search}`;
+}
+
+export function navigateToTriage(query: TriageDossierQuery): void {
+  const dest = buildTriageDestination(query);
+  window.history.pushState({}, "", dest);
+  window.dispatchEvent(new Event("taoli1:navigate"));
+}

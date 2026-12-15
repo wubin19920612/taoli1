@@ -15,6 +15,7 @@ import {
   NodeIndexOutlined,
   OrderedListOutlined,
   PushpinOutlined,
+  RadarChartOutlined,
   SearchOutlined,
   StockOutlined,
   SettingOutlined,
@@ -36,6 +37,7 @@ import {
 import { FloatingWatchPanel } from "./FloatingWatchPanel";
 import { PageErrorBoundary } from "./PageErrorBoundary";
 import { getFeatures, getFloatingWatchSettings } from "../api/client";
+import { TRIAGE_QUERY_KEYS } from "../api/triage";
 import type { OptionalFeature } from "../api/types";
 import {
   FLOATING_WATCH_NAVIGATE_MESSAGE,
@@ -48,6 +50,7 @@ type PageKey =
   | "shadow-ledger"
   | "live-exec"
   | "dashboard"
+  | "triage"
   | "funding"
   | "options-put"
   | "instrument"
@@ -71,6 +74,9 @@ const lazyPages: Record<PageKey, LazyPage> = {
   "live-exec": lazy(() => import("../pages/LiveExecPage").then((module) => ({ default: module.LiveExecPage }))),
   dashboard: lazy(() =>
     import("../pages/DashboardPage").then((module) => ({ default: module.DashboardPage }))
+  ),
+  triage: lazy(() =>
+    import("../pages/TriagePage").then((module) => ({ default: module.TriagePage }))
   ),
   funding: lazy(() =>
     import("../pages/FundingArbitragePage").then((module) => ({
@@ -130,6 +136,7 @@ const standaloneFloatingWatchParam = "floating_watch";
 
 const defaultNavigationItems: NavigationItem[] = [
   { key: "dashboard", icon: <DashboardOutlined />, label: "实时机会" },
+  { key: "triage", icon: <RadarChartOutlined />, label: "半自动研判" },
   { key: "funding", icon: <FundProjectionScreenOutlined />, label: "资金费率套利" },
   { key: "options-put", icon: <LineChartOutlined />, label: "期权雷达" },
   { key: "instrument", icon: <SearchOutlined />, label: "标的查询" },
@@ -269,6 +276,9 @@ function normalizeNavigationOrder(value: unknown): PageKey[] {
   if (known.includes("funding") && !known.includes("options-put")) {
     known.splice(known.indexOf("funding") + 1, 0, "options-put");
   }
+  if (known.includes("dashboard") && !known.includes("triage")) {
+    known.splice(known.indexOf("dashboard") + 1, 0, "triage");
+  }
   return [...known, ...defaultNavigationOrder.filter((key) => !known.includes(key))];
 }
 
@@ -311,6 +321,8 @@ function pageFromUrl(): PageKey | null {
   if (typeof window === "undefined") {
     return null;
   }
+  const normalizedPath = window.location.pathname.replace(/\/+$/, "");
+  if (normalizedPath === "/triage") return "triage";
   const requested = new URLSearchParams(window.location.search).get("page");
   // Retain old bookmarks and navigation events as an alias for the settings history tab.
   if (requested === "history") return "settings";
@@ -329,6 +341,14 @@ function pushPageToUrl(page: PageKey): void {
     return;
   }
   const url = new URL(window.location.href);
+  if (page !== "triage") {
+    if (url.pathname.replace(/\/+$/, "") === "/triage") {
+      url.pathname = "/";
+    }
+    for (const key of TRIAGE_QUERY_KEYS) {
+      url.searchParams.delete(key);
+    }
+  }
   url.searchParams.set("page", page);
   window.history.pushState({}, "", `${url.pathname}${url.search}${url.hash}`);
 }

@@ -1,0 +1,760 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  TriageApiError,
+  confirmWebAstroDraft,
+  getAstroDraft,
+  getTriageDossier,
+  listAstroDrafts,
+  listTriageSignals,
+  muteTriageRoute,
+  previewWebAstroDraft,
+  type AstroDraftRecord,
+  type TriageDossierResponse,
+  type TriageSignalsResponse
+} from "../api/triage";
+import { getAstroStatus, getFeatures, getFloatingWatchSettings } from "../api/client";
+import { AppShell } from "../components/AppShell";
+import { TriagePage } from "./TriagePage";
+
+vi.mock("../api/triage", async () => {
+  const actual = await vi.importActual<typeof import("../api/triage")>("../api/triage");
+  return {
+    ...actual,
+    listTriageSignals: vi.fn(),
+    getTriageDossier: vi.fn(),
+    muteTriageRoute: vi.fn(),
+    listAstroDrafts: vi.fn(),
+    getAstroDraft: vi.fn(),
+    previewWebAstroDraft: vi.fn(),
+    confirmWebAstroDraft: vi.fn()
+  };
+});
+
+vi.mock("../api/client", async () => {
+  const actual = await vi.importActual<typeof import("../api/client")>("../api/client");
+  return {
+    ...actual,
+    getAstroStatus: vi.fn(),
+    getFeatures: vi.fn(),
+    getFloatingWatchSettings: vi.fn()
+  };
+});
+
+const NOW_MS = Date.UTC(2026, 11, 15, 12, 0, 0);
+
+function makeSignalsResp(): TriageSignalsResponse {
+  return {
+    generated_at_ms: NOW_MS,
+    event_intel_health: {
+      configured: true,
+      available: true,
+      stale: false,
+      age_seconds: 6.2,
+      writer_healthy: true
+    },
+    actionable: [
+      {
+        signal_id: "sig-sol-1",
+        signal_key: "semi:spread_reversion:SOLUSDT:FF:binance:future:main:bybit:future:main",
+        strategy_type: "SPREAD_REVERSION",
+        tier: "ACTIONABLE",
+        symbol: "SOLUSDT",
+        pair_type: "FF",
+        route: {
+          symbol: "SOLUSDT",
+          pair_type: "FF",
+          buy_exchange: "binance",
+          buy_market_type: "future",
+          sell_exchange: "bybit",
+          sell_market_type: "future"
+        },
+        metrics: { executable_open_pct: 1.24, net_edge_pct: 0.88, max_positive_edge_usdt: 1500 },
+        red_flags: [],
+        score: 86,
+        expires_at_ms: NOW_MS + 120_000,
+        created_at_ms: NOW_MS - 5_000
+      },
+      {
+        signal_id: "sig-eth-2",
+        signal_key: "semi:funding_carry:ETHUSDT:FF:okx:future:main:bybit:future:main:1",
+        strategy_type: "FUNDING_CARRY",
+        tier: "ACTIONABLE",
+        symbol: "ETHUSDT",
+        pair_type: "FF",
+        route: {
+          symbol: "ETHUSDT",
+          pair_type: "FF",
+          buy_exchange: "okx",
+          buy_market_type: "future",
+          sell_exchange: "bybit",
+          sell_market_type: "future"
+        },
+        metrics: { open_spread_pct: -0.18, net_edge_pct: 0.42 },
+        red_flags: [],
+        score: 79,
+        expires_at_ms: NOW_MS + 600_000,
+        created_at_ms: NOW_MS - 10_000
+      }
+    ],
+    watch: []
+  };
+}
+
+function makeDossier(overrides: Partial<TriageDossierResponse> = {}): TriageDossierResponse {
+  return {
+    generated_at_ms: NOW_MS,
+    quote_age_ms: 820,
+    signal_id: "sig-sol-1",
+    draft_id: null,
+    route: {
+      symbol: "SOLUSDT",
+      pair_type: "FR",
+      buy_exchange: "binance",
+      buy_market_type: "future",
+      buy_raw_symbol: "SOLUSDT",
+      buy_hl_dex: null,
+      sell_exchange: "bybit",
+      sell_market_type: "future",
+      sell_raw_symbol: "SOLUSDT",
+      sell_hl_dex: null,
+      open_spread_pct: 1.28,
+      close_spread_pct: 0.12,
+      fee_adjusted_open_pct: 1.12,
+      buy_ask: 180.0,
+      sell_bid: 182.3
+    },
+    verdict: {
+      status: "ok",
+      fetched_at_ms: NOW_MS,
+      strategy_type: "SPREAD_REVERSION",
+      level: "GREEN_FOCUS",
+      label: "核心门禁通过，可重点评估",
+      muted: false,
+      hard_flags: [],
+      soft_warnings: []
+    },
+    depth_ladder: {
+      status: "ok",
+      fetched_at_ms: NOW_MS,
+      error: "",
+      buy_depth_usdt: 8200,
+      sell_depth_usdt: 6400,
+      min_depth_usdt: 6400,
+      buy_book_age_ms: 210,
+      sell_book_age_ms: 280,
+      max_positive_edge_usdt: 2000,
+      tiers: [
+        {
+          notional_usdt: 200,
+          buy_filled_usdt: 200,
+          sell_filled_usdt: 200,
+          fully_filled: true,
+          buy_vwap: 180.01,
+          sell_vwap: 182.29,
+          executable_open_pct: 1.26,
+          slippage_loss_pct: 0.02,
+          cost_pct: 0.16,
+          funding_edge_pct: 0.01,
+          net_edge_pct: 1.11
+        },
+        {
+          notional_usdt: 500,
+          buy_filled_usdt: 500,
+          sell_filled_usdt: 500,
+          fully_filled: true,
+          buy_vwap: 180.03,
+          sell_vwap: 182.25,
+          executable_open_pct: 1.23,
+          slippage_loss_pct: 0.05,
+          cost_pct: 0.16,
+          funding_edge_pct: 0.01,
+          net_edge_pct: 1.08
+        }
+      ]
+    },
+    venue_anchor: {
+      status: "ok",
+      fetched_at_ms: NOW_MS,
+      healthy_venue_count: 4,
+      reference_median_price: 180.05,
+      outlier_leg: "sell",
+      buy_dev_bps: -2.5,
+      sell_dev_bps: 124.9,
+      ladder: [
+        {
+          exchange: "binance",
+          market_type: "future",
+          raw_symbol: "SOLUSDT",
+          dex: null,
+          bid: 179.98,
+          ask: 180.02,
+          mid: 180.0,
+          age_ms: 400,
+          is_buy_leg: true,
+          is_sell_leg: false,
+          excluded_from_anchor: false,
+          dev_from_median_bps: -2.8
+        },
+        {
+          exchange: "bybit",
+          market_type: "future",
+          raw_symbol: "SOLUSDT",
+          dex: null,
+          bid: 182.28,
+          ask: 182.32,
+          mid: 182.3,
+          age_ms: 420,
+          is_buy_leg: false,
+          is_sell_leg: true,
+          excluded_from_anchor: false,
+          dev_from_median_bps: 124.9
+        }
+      ]
+    },
+    spread_history: {
+      status: "ok",
+      fetched_at_ms: NOW_MS,
+      source: "opportunity_history",
+      hours: 24,
+      points: [
+        [NOW_MS - 3_600_000, 0.15],
+        [NOW_MS - 1_800_000, 0.22],
+        [NOW_MS - 60_000, 1.25]
+      ],
+      stats: { sample_count: 48, p10: 0.05, p50: 0.18, p90: 0.45, current_percentile: 99.0 },
+      baseline: {
+        sample_count: 48,
+        span_minutes: 720,
+        p10: 0.05,
+        p50: 0.18,
+        p90: 0.45,
+        min: -0.02,
+        max: 1.25,
+        current_percentile: 99.0,
+        delta_from_p50_pct: 1.1,
+        new_listing_no_baseline: false
+      }
+    },
+    funding_and_events: {
+      status: "ok",
+      fetched_at_ms: NOW_MS,
+      buy_funding_rate_pct: 0.01,
+      sell_funding_rate_pct: 0.02,
+      buy_next_funding_pct: 0.01,
+      sell_next_funding_pct: 0.02,
+      buy_interval_hours: 8,
+      sell_interval_hours: 8,
+      current_cycle_edge_pct: 0.01,
+      next_cycle_edge_pct: 0.01,
+      immediate_settlement: {
+        ok: true,
+        next_settlement_time: "2026-12-15T16:00:00Z",
+        minutes_to_settlement: 45,
+        immediate_net_cashflow_pct: 0.01,
+        long_settles_next: true,
+        short_settles_next: true,
+        conservative_expected_pnl_pct: 0.85,
+        reason: ""
+      },
+      event_intel: {
+        symbol: "SOL",
+        available: true,
+        stale: false,
+        age_seconds: 5,
+        writer_healthy: true,
+        downgrade_to_watch: false,
+        red_flags: [],
+        active_events: []
+      },
+      recent_announcements: [],
+      news_status: "ok",
+      news_error: ""
+    },
+    astro_context: {
+      status: "ok",
+      fetched_at_ms: NOW_MS,
+      error: "",
+      same_symbol_cards: [
+        {
+          id: "card-paused-1",
+          name: "SOL-SOL",
+          type: "FR",
+          buyEx: "binance",
+          sellEx: "bybit",
+          status: false,
+          disableOpen: true,
+          disableClose: false,
+          openPosition: "0.992032",
+          closePosition: "0.999000",
+          aExPosition: "0",
+          bExPosition: "0"
+        }
+      ],
+      conflict_preview: {
+        action: "UPDATE_PAUSED_EMPTY",
+        existing_card_id: "card-paused-1",
+        existing_card_name: "SOL-SOL",
+        reason: "命中同路线空仓暂停卡（SOL-SOL），将走原地更新（免触发 Astro 重载）"
+      },
+      recommended_params: {
+        strategy_type: "SPREAD_REVERSION",
+        strategy_intent: "SPREAD_REVERSION",
+        pair_type: "FR",
+        pair_name: "SOL-SOL",
+        card_variant: "non_gc",
+        available_variants: ["non_gc", "gc"],
+        open_spread_pct: 1.18,
+        close_spread_pct: 0.23,
+        disable_close: false,
+        max_trade_usdt: 20,
+        min_notional: 10,
+        max_notional: 100,
+        leverage: 2,
+        regression_value: "1",
+        can_create_paused: true,
+        rationale: ["开仓线按 500U 实时 VWAP(+1.23%) 留 0.05% 吃单余量设为 +1.18%"],
+        warnings: []
+      }
+    },
+    ...overrides
+  };
+}
+
+function makePreviewDraft(overrides: Partial<AstroDraftRecord> = {}): AstroDraftRecord {
+  const now = Date.now();
+  return {
+    draft_id: "draft-1234567890ab",
+    source: "web_session",
+    signal_id: "sig-sol-1",
+    pair_name: "SOL-SOL",
+    pair_type: "FR",
+    expected_action: "UPDATE_PAUSED_EMPTY",
+    expected_card_id: "card-paused-1",
+    strategy_intent: "SPREAD_REVERSION",
+    open_spread_pct: "1.18",
+    close_spread_pct: "0.23",
+    authoritative_pair: {
+      name: "SOL-SOL",
+      type: "FR",
+      buyEx: "binance",
+      sellEx: "bybit",
+      status: false,
+      disableOpen: true,
+      disableClose: false,
+      openPosition: "0.988269",
+      closePosition: "0.997703",
+      maxTradeUSDT: "20",
+      minNotional: "10",
+      maxNotional: "100",
+      leverage: "2",
+      regressionValue: "1",
+      rateMultiply: "1"
+    },
+    diff: [
+      { field: "openPosition", label: "开仓阈值", old: "0.992032", new: "0.988269" },
+      { field: "closePosition", label: "清仓阈值", old: "0.999000", new: "0.997703" }
+    ],
+    warnings: [],
+    created_at_ms: now,
+    expires_at_ms: now + 120_000,
+    remaining_sec: 120,
+    expired: false,
+    status: "pending",
+    result_message: "",
+    confirmed_at_ms: null,
+    in_reload_blackout: false,
+    ...overrides
+  };
+}
+
+describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
+  beforeEach(() => {
+    vi.mocked(listTriageSignals).mockReset().mockResolvedValue(makeSignalsResp());
+    vi.mocked(listAstroDrafts).mockReset().mockResolvedValue([]);
+    vi.mocked(getTriageDossier).mockReset().mockResolvedValue(makeDossier());
+    vi.mocked(muteTriageRoute).mockReset();
+    vi.mocked(getAstroDraft).mockReset();
+    vi.mocked(previewWebAstroDraft).mockReset();
+    vi.mocked(confirmWebAstroDraft).mockReset();
+    vi.mocked(getAstroStatus).mockReset().mockResolvedValue({
+      enabled: true,
+      dry_run_only: false,
+      base_url: "http://astro.local",
+      connected: true
+    } as never);
+    vi.mocked(getFeatures).mockReset().mockResolvedValue({ disabled: [] } as never);
+    vi.mocked(getFloatingWatchSettings).mockReset().mockResolvedValue({ symbols: [], pair_ids: [] } as never);
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("renders 6-block dossier, handles partial degradation cleanly, and supports 2h mute", async () => {
+    const degradedDossier = makeDossier({
+      depth_ladder: {
+        status: "degraded",
+        fetched_at_ms: NOW_MS,
+        error: "bybit 盘口超时(2s)",
+        buy_depth_usdt: null,
+        sell_depth_usdt: null,
+        min_depth_usdt: null,
+        buy_book_age_ms: null,
+        sell_book_age_ms: null,
+        max_positive_edge_usdt: 0,
+        tiers: []
+      },
+      astro_context: {
+        ...makeDossier().astro_context,
+        status: "degraded",
+        error: "Astro 卡片列表超时(1.5s)"
+      },
+      funding_and_events: {
+        ...makeDossier().funding_and_events,
+        event_intel: {
+          ...makeDossier().funding_and_events.event_intel,
+          stale: true,
+          age_seconds: 48
+        }
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(degradedDossier);
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "SOLUSDT",
+      buy_exchange: "binance",
+      sell_exchange: "bybit",
+      expires_at: "2026-12-15T14:00:00Z",
+      dismissed_signals: 1
+    });
+
+    render(<TriagePage />);
+
+    // 1) 自动选中首条信号并渲染 6 区块及三处局部降级横幅（无白屏）
+    expect(await screen.findByText("半自动套利 · 一屏研判台")).toBeTruthy();
+    expect(await screen.findByText(/bybit 盘口超时/)).toBeTruthy();
+    expect(screen.getByText(/Astro 卡片列表超时/)).toBeTruthy();
+    expect(screen.getByText(/Event-Intel 事件防雷源失联（48s）/)).toBeTruthy();
+    expect(screen.getByLabelText("历史价差分布曲线")).toBeTruthy();
+
+    // 2) 一键静音 2h 调用后端并刷新
+    fireEvent.click(screen.getByRole("button", { name: /静音 2h/ }));
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "SOLUSDT",
+          buy_exchange: "binance",
+          sell_exchange: "bybit",
+          duration_hours: 2
+        })
+      );
+    });
+  });
+
+  it("walks UPDATE_PAUSED_EMPTY preview -> diff -> invalidation on edit -> dry_run & live confirm", async () => {
+    const draft = makePreviewDraft();
+    vi.mocked(previewWebAstroDraft).mockResolvedValue(draft);
+    vi.mocked(confirmWebAstroDraft)
+      .mockResolvedValueOnce({
+        ok: true,
+        dry_run: true,
+        action: "UPDATE_PAUSED_EMPTY",
+        message: "dry-run 权威重算通过，未写入 Astro",
+        draft
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        dry_run: false,
+        action: "UPDATE_PAUSED_EMPTY",
+        card_id: "card-paused-1",
+        message: "已原地更新空仓暂停卡 SOL-SOL（id=card-paused-1，未触发重载）",
+        draft: { ...draft, status: "confirmed", result_message: "已原地更新" }
+      });
+
+    render(<TriagePage />);
+    const openBtn = await screen.findByRole("button", { name: /预览原地更新暂停卡/ });
+    fireEvent.click(openBtn);
+
+    // 点击生成权威预览
+    const previewBtn = await screen.findByRole("button", { name: /生成权威预览与冲突检查/ });
+    fireEvent.click(previewBtn);
+
+    // 校验原地更新免重载横幅与旧值 -> 新值 Diff 表
+    expect(await screen.findByText(/命中同路线空仓暂停卡（id=card-paused-1）/)).toBeTruthy();
+    expect(screen.getAllByText("0.992032").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("0.988269").length).toBeGreaterThanOrEqual(2);
+
+    // 修改任意参数（如卡片名）必须立即作废旧预览，防提交过期参数
+    const nameInput = screen.getByLabelText("Astro 卡片名");
+    fireEvent.change(nameInput, { target: { value: "SOL-SOL2" } });
+    await waitFor(() => {
+      expect(screen.queryByText(/第二步：核对权威草案并二次确认/)).toBeNull();
+    });
+
+    // 重新生成预览 -> 演练校验 dry_run -> 填入确认名 -> 确认原地更新
+    fireEvent.change(nameInput, { target: { value: "SOL-SOL" } });
+    fireEvent.click(screen.getByRole("button", { name: /生成权威预览与冲突检查/ }));
+    expect(await screen.findByText(/第二步：核对权威草案并二次确认/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /演练校验/ }));
+    expect(await screen.findByText(/演练校验通过（未写入 Astro）/)).toBeTruthy();
+
+    const liveBtn = screen.getByRole("button", { name: /确认原地更新暂停卡/ }) as HTMLButtonElement;
+    expect(liveBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /填入 SOL-SOL/ }));
+    expect(liveBtn.disabled).toBe(false);
+    fireEvent.click(liveBtn);
+
+    await waitFor(() => {
+      expect(confirmWebAstroDraft).toHaveBeenLastCalledWith(
+        draft.draft_id,
+        expect.objectContaining({
+          confirm_pair_name: "SOL-SOL",
+          expected_action: "UPDATE_PAUSED_EMPTY",
+          dry_run: false
+        })
+      );
+    });
+    expect(await screen.findByText(/已原地更新空仓暂停卡 SOL-SOL/)).toBeTruthy();
+  });
+
+  it("handles 409 conflict, reload blackout ack, and unknown fail-closed lockout", async () => {
+    vi.mocked(previewWebAstroDraft)
+      .mockRejectedValueOnce(
+        new TriageApiError("已存在同路线运行中卡片", 409, {
+          action: "BLOCKED_ACTIVE_OR_HOLDING",
+          existing_card_id: "run-99",
+          existing_card_name: "SOL-SOL"
+        })
+      )
+      .mockResolvedValueOnce(
+        makePreviewDraft({
+          draft_id: "draft-blackout-01",
+          expected_action: "CREATE_PAUSED",
+          expected_card_id: null,
+          diff: [],
+          in_reload_blackout: true
+        })
+      );
+    vi.mocked(confirmWebAstroDraft).mockRejectedValueOnce(
+      new TriageApiError("add_pair 异常且回查未见匹配卡，已标记 unknown 严禁盲重试", 409)
+    );
+
+    render(<TriagePage />);
+    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+
+    // 1) 409 冲突展示卡片 ID 并阻断
+    fireEvent.click(await screen.findByRole("button", { name: /生成权威预览与冲突检查/ }));
+    expect(await screen.findByText(/已阻断：Astro 存在同路线冲突卡片/)).toBeTruthy();
+    expect(screen.getByText(/run-99/)).toBeTruthy();
+
+    // 2) 死线重载禁窗必须显式勾选 force_reload_ack 才解锁，且遇 unknown 后永久锁死重试
+    fireEvent.click(screen.getByRole("button", { name: /生成权威预览与冲突检查/ }));
+    expect(await screen.findByText(/force_reload_ack/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /填入 SOL-SOL/ }));
+    const createBtn = screen.getByRole("button", { name: /确认创建暂停态 Astro 卡/ }) as HTMLButtonElement;
+    expect(createBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(createBtn.disabled).toBe(false);
+    fireEvent.click(createBtn);
+
+    expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
+    expect(createBtn.disabled).toBe(true);
+  });
+
+  it("routes /triage?signal_id=... via AppShell and loads static event_intel_hmac draft via draft_id", async () => {
+    const staticDraft = makePreviewDraft({
+      draft_id: "evt-draft-00112233",
+      source: "event_intel_hmac",
+      pair_name: "URNM-URNMSTOCK",
+      expected_action: "CREATE_PAUSED",
+      diff: []
+    });
+    vi.mocked(getAstroDraft).mockResolvedValueOnce(staticDraft);
+    window.history.replaceState({}, "", "/triage?draft_id=evt-draft-00112233");
+
+    render(<AppShell />);
+
+    // AppShell 识别 /triage 路径并加载 TriagePage + 自动打开静态草案确认抽屉
+    expect(await screen.findByText("静态暂停卡草案确认")).toBeTruthy();
+    const drawer = screen.getByRole("dialog");
+    expect(within(drawer).getAllByText(/URNM-URNMSTOCK/).length).toBeGreaterThanOrEqual(2);
+    expect(within(drawer).getByText(/no_deadline_confirmed/)).toBeTruthy();
+  });
+
+  it("blocks live confirm under dry_run_only and disables CTA when can_create_paused is false", async () => {
+    // 1) 反向 SF 推荐端标记 can_create_paused=false -> 主按钮禁用
+    const revSfDossier = makeDossier({
+      astro_context: {
+        ...makeDossier().astro_context,
+        conflict_preview: {
+          action: "CREATE_PAUSED",
+          existing_card_id: null,
+          existing_card_name: null,
+          reason: "反向 SF 不可建"
+        },
+        recommended_params: {
+          ...makeDossier().astro_context.recommended_params!,
+          pair_type: "SF",
+          can_create_paused: false,
+          warnings: ["反向 SF（买合约卖现货）暂不支持半自动建暂停卡"]
+        }
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(revSfDossier);
+    const { unmount } = render(<TriagePage />);
+    const ctaBtn = (await screen.findByRole("button", { name: /预览并建暂停卡/ })) as HTMLButtonElement;
+    expect(ctaBtn.disabled).toBe(true);
+    unmount();
+
+    // 2) dry_run_only=true -> 真实提交禁用，演练校验 dry_run 保持可用
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(makeDossier());
+    vi.mocked(getAstroStatus).mockResolvedValueOnce({
+      enabled: true,
+      dry_run_only: true,
+      base_url: "http://astro.local",
+      connected: true
+    } as never);
+    const draft = makePreviewDraft();
+    vi.mocked(previewWebAstroDraft).mockResolvedValueOnce(draft);
+    vi.mocked(confirmWebAstroDraft).mockResolvedValueOnce({
+      ok: true,
+      dry_run: true,
+      action: "UPDATE_PAUSED_EMPTY",
+      message: "dry-run OK",
+      draft
+    });
+
+    render(<TriagePage />);
+    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+    expect(await screen.findByText(/ASTRO_DRY_RUN_ONLY=true/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /生成权威预览与冲突检查/ }));
+    await screen.findByText(/第二步：核对权威草案并二次确认/);
+    fireEvent.click(screen.getByRole("button", { name: /填入 SOL-SOL/ }));
+
+    const liveBtn = screen.getByRole("button", { name: /确认原地更新暂停卡/ }) as HTMLButtonElement;
+    const dryBtn = screen.getByRole("button", { name: /演练校验/ }) as HTMLButtonElement;
+    expect(liveBtn.disabled).toBe(true);
+    expect(dryBtn.disabled).toBe(false);
+    fireEvent.click(dryBtn);
+    expect(await screen.findByText(/演练校验通过（未写入 Astro）/)).toBeTruthy();
+  });
+
+  it("ignores stale out-of-order dossier responses on rapid signal switching", async () => {
+    let resolveFirst!: (val: TriageDossierResponse) => void;
+    const firstPromise = new Promise<TriageDossierResponse>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const ethDossier = makeDossier({
+      signal_id: "sig-eth-2",
+      route: {
+        ...makeDossier().route,
+        symbol: "ETHUSDT",
+        buy_exchange: "okx",
+        sell_exchange: "bybit"
+      }
+    });
+
+    vi.mocked(getTriageDossier)
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce(ethDossier);
+
+    render(<TriagePage />);
+    // 等待左侧列表渲染后迅速切到第二条 ETHUSDT
+    const ethBtn = await screen.findByRole("button", { name: /ETHUSDT/ });
+    fireEvent.click(ethBtn);
+
+    // ETHUSDT 研判单先落地
+    expect(await screen.findByRole("heading", { name: "ETHUSDT" })).toBeTruthy();
+
+    // 迟到的第一条 SOLUSDT 响应返回，必须被序列号守卫丢弃，绝不回滚覆盖当前 ETHUSDT
+    resolveFirst(makeDossier());
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "ETHUSDT" })).toBeTruthy();
+    });
+    expect(screen.queryByRole("heading", { name: "SOLUSDT" })).toBeNull();
+  });
+
+  it("redteam: propagates deadline_ms, aborts in-flight preview on edit/null, locks unknown on 502, preserves receipt on same-route refresh, and clears stale dossier on switch error", async () => {
+    const deadlineMs = NOW_MS + 60_000;
+    window.history.replaceState({}, "", `/triage?signal_id=sig-sol-1&deadline_ms=${deadlineMs}`);
+
+    // 1) 在途 preview 竞态 + InputNumber 清空为 null 作废旧草案
+    let resolveLatePreview!: (d: AstroDraftRecord) => void;
+    const latePreviewPromise = new Promise<AstroDraftRecord>((resolve) => {
+      resolveLatePreview = resolve;
+    });
+    const pepeDossier = makeDossier({
+      spread_history: {
+        ...makeDossier().spread_history,
+        source: "local_opportunity_history"
+      },
+      astro_context: {
+        ...makeDossier().astro_context,
+        recommended_params: {
+          ...makeDossier().astro_context.recommended_params!,
+          pair_type: "FR",
+          pair_name: "1000PEPE-PEPE",
+          regression_value: "0.001"
+        }
+      }
+    });
+    vi.mocked(getTriageDossier)
+      .mockResolvedValueOnce(pepeDossier)
+      .mockRejectedValueOnce(new TriageApiError("未找到对应的半自动信号", 404));
+
+    const draft502 = makePreviewDraft({
+      draft_id: "draft-502-lock",
+      pair_name: "1000PEPE-PEPE",
+      expected_action: "UPDATE_PAUSED_EMPTY"
+    });
+    vi.mocked(previewWebAstroDraft)
+      .mockReturnValueOnce(latePreviewPromise)
+      .mockResolvedValueOnce(draft502);
+    vi.mocked(confirmWebAstroDraft).mockRejectedValueOnce(
+      new TriageApiError("原地更新异常（502）", 502)
+    );
+
+    render(<TriagePage />);
+    expect(await screen.findByText("本地历史库")).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+
+    // 跨倍率 1000PEPE-PEPE 禁用 FF 选项
+    const ffRadio = screen.getByRole("radio", { name: /FF/ }) as HTMLInputElement;
+    expect(ffRadio.disabled).toBe(true);
+
+    // 触发预览后，在响应返回前清空开仓价差 -> 必立即作废且阻断按钮，迟到响应被丢弃
+    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+    fireEvent.click(previewBtn);
+    const openSpreadInput = screen.getByLabelText("开仓价差");
+    fireEvent.change(openSpreadInput, { target: { value: "" } });
+    expect(previewBtn.disabled).toBe(true);
+
+    resolveLatePreview(draft502);
+    await waitFor(() => {
+      expect(screen.queryByText(/第二步：核对权威草案并二次确认/)).toBeNull();
+    });
+
+    // 重新填入有效价差 -> 生成预览透传 deadline_ms -> 真实提交遇 502 必须锁死 unknown 且禁用重刷预览
+    fireEvent.change(openSpreadInput, { target: { value: "1.18" } });
+    fireEvent.click(previewBtn);
+    expect(await screen.findByText(/第二步：核对权威草案并二次确认/)).toBeTruthy();
+    expect(previewWebAstroDraft).toHaveBeenLastCalledWith(
+      expect.objectContaining({ deadline_ms: deadlineMs }),
+      expect.any(AbortSignal)
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /填入 1000PEPE-PEPE/ }));
+    fireEvent.click(screen.getByRole("button", { name: /确认原地更新暂停卡/ }));
+    expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 切换到另一信号且后端返回 404：立即清空旧 SOLUSDT 研判单，防止对旧标的误操作
+    fireEvent.click(screen.getByRole("button", { name: /关闭/ }));
+    const ethBtn = screen.getByRole("button", { name: /ETHUSDT/ });
+    fireEvent.click(ethBtn);
+    expect(await screen.findByText(/加载研判单失败/)).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "SOLUSDT" })).toBeNull();
+  });
+});

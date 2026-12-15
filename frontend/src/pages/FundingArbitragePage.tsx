@@ -1,4 +1,4 @@
-import { AreaChartOutlined, PlusOutlined, ReloadOutlined, SaveOutlined } from "@ant-design/icons";
+import { AreaChartOutlined, PlusOutlined, RadarChartOutlined, ReloadOutlined, SaveOutlined } from "@ant-design/icons";
 import {
   Alert,
   Button,
@@ -13,6 +13,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message
 } from "antd";
@@ -21,6 +22,7 @@ import { useCallback, useEffect, useState } from "react";
 import dayjs from "dayjs";
 import utc from "dayjs/plugin/utc";
 
+import { navigateToTriage } from "../api/triage";
 import {
   getAstroCardSettings,
   getAstroPreaddExchanges,
@@ -368,16 +370,41 @@ function buildColumns(
       )
     },
     {
-      title: "历史",
-      width: "4%",
+      title: "操作",
+      width: "7%",
       render: (_, row) => (
-        <Button
-          type="text"
-          size="small"
-          icon={<AreaChartOutlined />}
-          aria-label={`资金历史 ${row.symbol}`}
-          onClick={() => onOpenHistory(row)}
-        />
+        <Space size={2}>
+          <Tooltip title="一屏研判与暂停态建卡">
+            <Button
+              type="text"
+              size="small"
+              icon={<RadarChartOutlined />}
+              aria-label={`一屏研判 ${row.symbol}`}
+              onClick={() =>
+                navigateToTriage({
+                  symbol: row.symbol,
+                  pair_type: row.type,
+                  buy_exchange: row.long_exchange,
+                  buy_market_type: row.long_market_type,
+                  sell_exchange: row.short_exchange,
+                  sell_market_type: row.short_market_type,
+                  buy_raw_symbol: row.long_raw_symbol,
+                  sell_raw_symbol: row.short_raw_symbol,
+                  strategy_type: "FUNDING_CARRY"
+                })
+              }
+            />
+          </Tooltip>
+          <Tooltip title="资金历史统计">
+            <Button
+              type="text"
+              size="small"
+              icon={<AreaChartOutlined />}
+              aria-label={`资金历史 ${row.symbol}`}
+              onClick={() => onOpenHistory(row)}
+            />
+          </Tooltip>
+        </Space>
       )
     }
   ];
