@@ -1,7 +1,9 @@
 """Risk evidence from own executions, own funding, and own marked inventory."""
 from collections import defaultdict
 import time
+from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec, day
+from ._parse import FrozenDict, decimal_context_key, method_unhooked, stage15_perf_fast_path_enabled
 from .inventory import leg_inventory
 from .external import ExternalUnverifiable, plain, route_symbol
 from .external_accounting import midnight, history_index, settlement_state, BITGET_FUNDING
@@ -15,16 +17,87 @@ from .external_fx import NATIVE_USD, quote_band
 from .program_funding import (ADVERSE_POLICY, OWNERSHIP_KEY,
                               flush_funding_ownership, record_funding_ownership,
                               allocate_funding)
-from .storage import readonly_non_excluded_orders
+from .storage import (
+    Store,
+    _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
+    _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_ITER_ORDERS_IMPL,
+    _ORIG_STORE_ITER_ORDERS_READONLY,
+    _ORIG_STORE_PAGES,
+    _ORIG_STORE_SAVE_ORDER,
+    readonly_non_excluded_orders,
+)
 
 
-def funding_view(snapshot,contracts,orders):
+_PROGRAM_FLOATING_CACHE = WeakKeyDictionary()
+_PROGRAM_ORDERS_META_CACHE = WeakKeyDictionary()
+_ORIG_LEG_INVENTORY = leg_inventory
+_ORIG_ROUTE_SYMBOL = route_symbol
+_ORIG_PROGRAM_CONTRACT_IDENTITY = program_contract_identity
+_ORIG_KEY_CURRENCY = key_currency
+
+
+def _store_orders_full_version(store):
+    if (not stage15_perf_fast_path_enabled()
+            or not isinstance(store, Store)
+            or not method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+            or not method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+            or not method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
+            or not method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+            or not method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+            or not method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)):
+        return None
+    return store.orders_full_version()
+
+
+def _program_orders_metadata(store):
+    """按 orders_full_version 缓存 (claim_starts, crossex_identities, filled_currencies)，零跨 Store 串用。"""
+    ver = (
+        _store_orders_full_version(store)
+        if (route_symbol is _ORIG_ROUTE_SYMBOL
+            and program_contract_identity is _ORIG_PROGRAM_CONTRACT_IDENTITY
+            and key_currency is _ORIG_KEY_CURRENCY)
+        else None
+    )
+    if ver is not None:
+        with store.lock:
+            cached = _PROGRAM_ORDERS_META_CACHE.get(store)
+        if cached is not None and cached[0] == ver:
+            return cached[1]
+    starts = {}
+    identities = {}
+    filled_currencies = set()
+    for r in readonly_non_excluded_orders(store):
+        rs = route_symbol(r['instrument'])
+        at = int(float(r['created_at']) * 1000)
+        prev_at = starts.get(rs)
+        if prev_at is None or at < prev_at:
+            starts[rs] = at
+        if rs[0] == 'crossex':
+            identities[rs] = program_contract_identity(r['instrument'])
+        if dec(r.get('filled', 0)):
+            filled_currencies.add(key_currency('|'.join((*rs, r['position_side']))))
+    bundle = (FrozenDict(starts), FrozenDict(identities), frozenset(filled_currencies))
+    if ver is not None:
+        with store.lock:
+            cur_ver = store.orders_full_version()
+            if cur_ver == ver:
+                prev = _PROGRAM_ORDERS_META_CACHE.get(store)
+                if prev is None or prev[0][1:] != ver[1:] or ver[0] >= prev[0][0]:
+                    _PROGRAM_ORDERS_META_CACHE[store] = (ver, bundle)
+    return bundle
+
+
+def funding_view(snapshot,contracts,orders,*,_starts=None):
     """Remove outside positions and every non-funding cash flow before proof."""
-    starts={}
-    for order in orders:
-        key=route_symbol(order['instrument'])
-        at=int(float(order['created_at'])*1000)
-        starts[key]=min(starts.get(key,at),at)
+    if _starts is not None:
+        starts = _starts
+    else:
+        starts={}
+        for order in orders:
+            key=route_symbol(order['instrument'])
+            at=int(float(order['created_at'])*1000)
+            starts[key]=min(starts.get(key,at),at)
     def since_claim(route,row,field):
         return int(row[field])>=starts.get((route,row['symbol']),int(snapshot['program_origin']*1000))
     activity=dict(snapshot['activity'],crossex_trades=[])
@@ -150,29 +223,54 @@ _FundingStore._orig_iter_orders = _FundingStore.iter_orders
 
 
 def program_floating(store,snapshot):
-    groups = defaultdict(list)
-    for row in readonly_non_excluded_orders(store):
-        quantity=dec(row.get('filled',0))
-        if not quantity:
-            continue
-        if quantity < 0 or row.get('vwap') is None:
-            raise ValueError('program_entry_unverifiable')
-        groups[row['pair_id'], row['leg']].append(row)
+    ver = (
+        _store_orders_full_version(store)
+        if (leg_inventory is _ORIG_LEG_INVENTORY and route_symbol is _ORIG_ROUTE_SYMBOL)
+        else None
+    )
+    cache_key = (ver, decimal_context_key()) if ver is not None else None
+    active_legs = None
+    if cache_key is not None:
+        with store.lock:
+            cached = _PROGRAM_FLOATING_CACHE.get(store)
+        if cached is not None and cached[0] == cache_key:
+            active_legs = cached[1]
+    if active_legs is None:
+        groups = defaultdict(list)
+        for row in readonly_non_excluded_orders(store):
+            quantity=dec(row.get('filled',0))
+            if not quantity:
+                continue
+            if quantity < 0 or row.get('vwap') is None:
+                raise ValueError('program_entry_unverifiable')
+            groups[row['pair_id'], row['leg']].append(row)
+        legs_list = []
+        for (_, leg), orders in groups.items():
+            inventory = leg_inventory(orders, leg)
+            qty = inventory['native_qty']
+            if not qty:
+                continue
+            row = next(row for row in orders if not row['reduce_only'])
+            key='|'.join((*route_symbol(row['instrument']),row['position_side']))
+            side_sign = 1 if row['position_side']=='long' else -1
+            legs_list.append((key, qty, inventory['avg_entry_native'], side_sign))
+        active_legs = tuple(legs_list)
+        if cache_key is not None:
+            with store.lock:
+                cur_ver = store.orders_full_version()
+                if cur_ver == ver:
+                    prev = _PROGRAM_FLOATING_CACHE.get(store)
+                    if prev is None or prev[0][0][1:] != ver[1:] or ver[0] >= prev[0][0][0]:
+                        _PROGRAM_FLOATING_CACHE[store] = (cache_key, active_legs)
     values={}
-    for (_, leg), orders in groups.items():
-        inventory = leg_inventory(orders, leg)
-        qty = inventory['native_qty']
-        if not qty:
-            continue
-        row = next(row for row in orders if not row['reduce_only'])
-        key='|'.join((*route_symbol(row['instrument']),row['position_side']))
+    for key, qty, avg_entry_native, side_sign in active_legs:
         remote=dec(snapshot['positions'].get(key,0))
         if remote<=0:
             raise ValueError('program_position_mark_unknown')
         mark=dec(snapshot['notionals'][key])/remote
         if mark<=0:
             raise ValueError('program_position_mark_unknown')
-        values[key]=values.get(key,dec(0))+qty*(mark-inventory['avg_entry_native'])*(1 if row['position_side']=='long' else -1)
+        values[key]=values.get(key,dec(0))+qty*(mark-avg_entry_native)*side_sign
     return values
 
 
@@ -204,7 +302,18 @@ class ProgramAccounting:
         contracts=program_contracts(store)
         if snapshot.get('program_contracts')!=[list(k) for k in sorted(contracts)]:
             raise ValueError('program_snapshot_superseded')
-        view=funding_view(snapshot,contracts,readonly_non_excluded_orders(store))
+        identities = None
+        filled_currencies = None
+        if stage15_perf_fast_path_enabled():
+            try:
+                starts, identities, filled_currencies = _program_orders_metadata(store)
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                # 畸形订单可能触发后置校验异常，回退按原顺序执行以确保前置错误（如 program_funding_incomplete）优先抛出。
+                view=funding_view(snapshot,contracts,readonly_non_excluded_orders(store))
+            else:
+                view=funding_view(snapshot,contracts,(),_starts=starts)
+        else:
+            view=funding_view(snapshot,contracts,readonly_non_excluded_orders(store))
         activity=view['activity']
         if (activity['complete'] is not True or not 0<=now-captured<=10
                 or day(cutoff)!=day(now) or activity['to_ms']!=int(cutoff*1000)):
@@ -237,15 +346,17 @@ class ProgramAccounting:
         checkpoint['history_index']=index
         checkpoint=certify_daily(checkpoint,'daily_continuity',revision)
         post_close_bindings=crossex_post_close_funding_bindings(anchor,view)
-        ro_orders=tuple(readonly_non_excluded_orders(store))
-        identities={route_symbol(r['instrument']):program_contract_identity(r['instrument'])
-            for r in ro_orders
-            if route_symbol(r['instrument'])[0]=='crossex'}
+        if identities is None:
+            ro_orders=tuple(readonly_non_excluded_orders(store))
+            identities={route_symbol(r['instrument']):program_contract_identity(r['instrument'])
+                for r in ro_orders
+                if route_symbol(r['instrument'])[0]=='crossex'}
+            filled_currencies={key_currency('|'.join((*route_symbol(r['instrument']),r['position_side'])))
+                               for r in ro_orders if dec(r.get('filled',0))}
         funding=daily_funding=dec(0)
         estimated=False
         required=set(snapshot.get('margin_coverage',{}).get('currencies',()))-NATIVE_USD
-        required|={key_currency('|'.join((*route_symbol(r['instrument']),r['position_side'])))
-                   for r in ro_orders if dec(r.get('filled',0))}
+        required|=filled_currencies
         for route in ('crossex','bitget'):
             for row in activity[route+'_book']:
                 if route=='crossex':

@@ -4,18 +4,23 @@ from contextlib import nullcontext
 from decimal import ROUND_FLOOR
 from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec
-from ._parse import decimal_context_key, method_unhooked, risk_decimal_context
+from ._parse import decimal_context_key, method_unhooked, risk_decimal_context, stage15_perf_fast_path_enabled
 from .external import ExternalRegistry, ExternalUnverifiable, _ORIG_EXT_RECORDS, route_symbol
 from .accounts import remote_positions
 from .position_values import position_identity
 from .storage import (
     Store,
     _ORIG_STORE_CACHED_META,
+    _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
     _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_ITER_ORDERS_IMPL,
     _ORIG_STORE_ITER_ORDERS_READONLY,
     _ORIG_STORE_META,
     _ORIG_STORE_META_READONLY,
     _ORIG_STORE_META_WITH_REVISION,
+    _ORIG_STORE_ORDERS_VERSION,
+    _ORIG_STORE_PAGES,
+    _ORIG_STORE_SAVE_ORDER,
     readonly_non_excluded_orders,
 )
 
@@ -145,13 +150,30 @@ def _journal_positions_from_rows(rows):
 def journal_positions(store, *, pair_id=None):
     ro_ok = (not isinstance(store, Store)
              or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
-    ver = (store.orders_version()
-           if pair_id is None and hasattr(store, 'orders_version')
-           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-           and ro_ok
-           else None)
+    use_full = (
+        pair_id is None
+        and stage15_perf_fast_path_enabled()
+        and isinstance(store, Store)
+        and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+        and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+        and ro_ok
+        and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+        and method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+        and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+        and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+    )
+    if use_full:
+        ver = store.orders_full_version()
+        ver_tag = ('full', ver) if ver is not None else None
+    else:
+        ver = (store.orders_version()
+               if pair_id is None and hasattr(store, 'orders_version')
+               and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+               and ro_ok
+               else None)
+        ver_tag = ('ord', ver) if ver is not None else None
     with risk_decimal_context(rounding=ROUND_FLOOR):
-        cache_key = (ver, decimal_context_key()) if ver is not None else None
+        cache_key = (ver_tag, decimal_context_key()) if ver_tag is not None else None
         if cache_key is not None:
             try:
                 cached = _JOURNAL_POS_CACHE.get(store)
@@ -165,9 +187,17 @@ def journal_positions(store, *, pair_id=None):
         out = _journal_positions_from_rows(rows)
         if cache_key is not None:
             try:
-                if store.orders_version() == ver:
+                cur_ver = store.orders_full_version() if use_full else store.orders_version()
+                if cur_ver == ver:
                     prev_cached = _JOURNAL_POS_CACHE.get(store)
-                    if prev_cached is None or ver >= prev_cached[0][0]:
+                    should_store = True
+                    if prev_cached is not None:
+                        prev_tag = prev_cached[0][0]
+                        if use_full and prev_tag[0] == 'full' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
+                            should_store = False
+                        elif not use_full and prev_tag[0] == 'ord' and type(prev_tag[1]) is int and type(ver) is int and prev_tag[1] > ver:
+                            should_store = False
+                    if should_store:
                         _JOURNAL_POS_CACHE[store] = (cache_key, out)
             except TypeError:
                 pass

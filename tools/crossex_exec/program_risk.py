@@ -6,11 +6,11 @@ import math
 import os
 from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec, day
-from ._parse import MISSING, method_unhooked
+from ._parse import MISSING, decimal_context_key, method_unhooked, stage15_perf_fast_path_enabled
 from .external import digest, route_symbol
 from .inventory import replay_pair_cashflows
 from . import external_fx as external_fx_module
-from .external_fx import require_fresh_fx
+from .external_fx import NATIVE_USD, require_fresh_fx
 from .position_values import key_currency, usd_value
 from .storage import (
     Store,
@@ -38,7 +38,12 @@ USDC_LIABILITY_ZERO_KEY = 'usdc_liability_zero_at'
 
 
 _JOURNAL_FP_CACHE = WeakKeyDictionary()
+_JOURNAL_PNL_CACHE = WeakKeyDictionary()
 _MISSING = MISSING
+_ORIG_REPLAY_PAIR_CASHFLOWS = replay_pair_cashflows
+_ORIG_ROUTE_SYMBOL = route_symbol
+_ORIG_KEY_CURRENCY = key_currency
+_ORIG_USD_VALUE = usd_value
 
 
 def valid_order_timestamp_ms(order):
@@ -149,6 +154,46 @@ def journal_fingerprint(store):
 
 
 def journal_pnl(store, now, *, fx=None):
+    today = day(now)
+    use_cache = (
+        stage15_perf_fast_path_enabled()
+        and isinstance(store, Store)
+        and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+        and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+        and method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
+        and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+        and method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+        and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+        and replay_pair_cashflows is _ORIG_REPLAY_PAIR_CASHFLOWS
+        and route_symbol is _ORIG_ROUTE_SYMBOL
+        and key_currency is _ORIG_KEY_CURRENCY
+        and usd_value is _ORIG_USD_VALUE
+    )
+    ver = store.orders_full_version() if use_cache else None
+    fx_mode = fx is not None
+    cache_key = (ver, today, fx_mode, decimal_context_key()) if ver is not None else None
+    if cache_key is not None:
+        with store.lock:
+            cached = _JOURNAL_PNL_CACHE.get(store)
+        if cached is not None and cached[0] == cache_key:
+            payload = cached[1]
+            if payload[0]:
+                # 纯 USD（或 fx=None）：直接返回已按原序折叠好的精确标量
+                total, daily = payload[1], payload[2]
+            else:
+                # 含非 USD 流水：严格按原始流水顺序线性累加，杜绝有限 Decimal 精度下的 1 ULP 结合律漂移
+                total = daily = dec(0)
+                for coin, value, is_today in payload[1]:
+                    v = usd_value(value, coin, fx, now, upper=False) if coin is not None else value
+                    total += v
+                    if is_today:
+                        daily += v
+            offset = store.meta('risk_pnl_baseline', {})
+            total -= dec(offset.get('total', 0))
+            if offset.get('day') == today:
+                daily -= dec(offset.get('daily', 0))
+            return daily, total
+
     pairs = defaultdict(list)
     for r in readonly_non_excluded_orders(store):
         if r['state'] not in ('TERMINAL','REJECTED') or r.get('accounting_pending'):
@@ -158,15 +203,33 @@ def journal_pnl(store, now, *, fx=None):
             raise ValueError('program_cash_unverifiable')
         pairs[r['pair_id']].append(r)
     total = daily = dec(0)
-    today = day(now)
+    ordered_flows = [] if (cache_key is not None and fx_mode) else None
+    has_non_usd = False
     for orders in pairs.values():
         for r, at, value in replay_pair_cashflows(orders):
+            is_today = day(int(at // 1000)) == today
             if fx is not None and value:
                 coin = key_currency('|'.join((*route_symbol(r['instrument']), r['position_side'])))
+                if ordered_flows is not None:
+                    if coin in NATIVE_USD:
+                        ordered_flows.append((None, value, is_today))
+                    else:
+                        has_non_usd = True
+                        ordered_flows.append((coin, value, is_today))
                 value = usd_value(value, coin, fx, now, upper=False)
+            elif ordered_flows is not None:
+                ordered_flows.append((None, value, is_today))
             total += value
-            if day(int(at // 1000)) == today:
+            if is_today:
                 daily += value
+    if cache_key is not None:
+        entry = (False, tuple(ordered_flows)) if has_non_usd else (True, total, daily)
+        with store.lock:
+            cur_ver = store.orders_full_version()
+            if cur_ver == ver:
+                prev = _JOURNAL_PNL_CACHE.get(store)
+                if prev is None or prev[0][0][1:] != ver[1:] or ver[0] >= prev[0][0][0]:
+                    _JOURNAL_PNL_CACHE[store] = (cache_key, entry)
     offset=store.meta('risk_pnl_baseline',{})
     total-=dec(offset.get('total',0))
     if offset.get('day')==today:

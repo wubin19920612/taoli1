@@ -18,7 +18,7 @@ import time
 from time import perf_counter
 import uuid
 from .security import Credentials, REDACTOR, load_env
-from ._parse import method_unhooked, stage1_perf_fast_path_enabled
+from ._parse import method_unhooked, stage1_perf_fast_path_enabled, stage15_perf_fast_path_enabled
 from .storage import (
     Store,
     _ORIG_STORE_INST_COOLDOWNS,
@@ -66,18 +66,22 @@ from .ws_residency import (
     MAX_SLOTS,
     ResidencyPlan,
     ResidencyPlanner,
+    _PlanQuotes,
     _cooldown_active,
     _quote_volume,
     _leg_exchange_excluded,
     _leg_passes_tick_cap,
     _leg_passes_volume,
     _ws_dex_quota_pct,
+    build_pair_baseline_keys,
     collect_baseline_keys,
 )
 
 
 FATAL_REASON = 'startup_or_runtime_failed_closed'
 _UNSET = object()
+_ORIG_STORE_BASELINE_STATES_FOR_PLANNER = Store.baseline_states_for_planner
+_ORIG_STORE_PLANNER_ROWS = Store._planner_rows
 _ORIG_STORE_BASELINE_STATES = Store.baseline_states
 _ORIG_ELIGIBILITY = Universe.eligibility_details
 _ORIG_PLAN = ResidencyPlanner.plan
@@ -1830,6 +1834,8 @@ class Phase3Coordinator:
                 and cached[2] == decisions and cached[3] == bases_key and cached[4] == universe_sig
                 and cached[5] == dex_flags):
             eligible_groups, eligible_keys, self.eligible_count = cached[6], cached[7], cached[8]
+            inst_key_map = cached[9] if len(cached) > 9 else None
+            pair_bkeys_map = cached[10] if len(cached) > 10 else None
         else:
             families, groups, mappings = {}, {}, {}
             for key, inst in catalog.items():
@@ -1862,10 +1868,18 @@ class Phase3Coordinator:
                 groups.setdefault(group, []).append(inst)
             eligible_groups = tuple((identity, tuple(replace(i) for i in group))
                                     for identity, group in groups.items() if len(group) >= 2)
-            eligible_keys = tuple(i.market.key for _, group in eligible_groups for i in group)
+            if stage15_perf_fast_path_enabled():
+                inst_key_map = {id(i): i.market.key for _, group in eligible_groups for i in group}
+                eligible_keys = tuple(inst_key_map[id(i)] for _, group in eligible_groups for i in group)
+                pair_bkeys_map = build_pair_baseline_keys(eligible_groups)
+            else:
+                inst_key_map = None
+                eligible_keys = tuple(i.market.key for _, group in eligible_groups for i in group)
+                pair_bkeys_map = None
             self.eligible_count = len(eligible_keys)
             self._select_cache = (catalog_sig, copy.deepcopy(raw_mappings), copy.deepcopy(decisions),
-                                  bases_key, universe_sig, dex_flags, eligible_groups, eligible_keys, self.eligible_count)
+                                  bases_key, universe_sig, dex_flags, eligible_groups, eligible_keys,
+                                  self.eligible_count, inst_key_map, pair_bkeys_map)
         self._catalog_stamp = (catalog, len(catalog), stamp) if stamp is not None else None
         lookup = getattr(self.store, 'market_tickers', None)
         quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
@@ -1966,76 +1980,163 @@ class Phase3Coordinator:
         # 优先收集安全腿(pinned)与原驻留组及成交额合格组的基线键；冷启动 quotes={} 截断未查组时，
         # 全程启用 unknown_baseline_ineligible=True（仅已查证无行的键标 None 进 warming，未查键一律 fail-closed），
         # 且按键增量合并缓存（绝不因窄/空批次擦除已有有效裁决）。
+        stage15_fast = stage15_perf_fast_path_enabled() and _p4b_enabled()
+        plan_quotes = _PlanQuotes(quotes, volume_floors) if stage15_fast else None
+        filter_quotes = plan_quotes if plan_quotes is not None else quotes
         baseline_states = None
         unknown_baseline_ineligible = False
         bs_lookup = getattr(self.store, 'baseline_states', None)
+        native_planner_bs = False
         if fast and method_unhooked(self.store, 'baseline_states', _ORIG_STORE_BASELINE_STATES):
-            bs_lookup = getattr(self.store, 'baseline_states_for_planner', bs_lookup)
+            planner_bs = getattr(self.store, 'baseline_states_for_planner', None)
+            if planner_bs is not None:
+                bs_lookup = planner_bs
+                native_planner_bs = (
+                    type(self.store) is Store
+                    and method_unhooked(self.store, 'baseline_states_for_planner', _ORIG_STORE_BASELINE_STATES_FOR_PLANNER)
+                    and method_unhooked(self.store, '_planner_rows', _ORIG_STORE_PLANNER_ROWS)
+                )
         if bs_lookup is not None:
             unknown_baseline_ineligible = True
             pinned_set = frozenset(pinned)
             res_groups = getattr(self.planner, '_resident_groups', {})
             priority_groups = []
             normal_groups = []
+            ik_get = inst_key_map.get if inst_key_map is not None else None
             for ident, group in eligible_groups:
                 prev_res = res_groups.get(ident)
                 prev_keys = set(prev_res['keys']) if prev_res is not None else set()
-                kept = tuple(
-                    inst for inst in group
-                    if (inst.market.key in pinned_set
-                        or (not _leg_exchange_excluded(inst, excluded_ex)
-                            and _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys))
-                            and _leg_passes_tick_cap(inst, quotes, max_tick_bps, is_resident=(inst.market.key in prev_keys))))
-                )
-                if len(kept) < 2:
-                    continue
-                if prev_res is not None or any(inst.market.key in pinned_set for inst in kept):
-                    priority_groups.append((ident, kept))
+                if ik_get is not None and stage15_fast:
+                    kept_list = []
+                    has_pinned = False
+                    for inst in group:
+                        ik = ik_get(id(inst))
+                        if ik is None:
+                            ik = inst.market.key
+                        if ik in pinned_set:
+                            kept_list.append(inst)
+                            has_pinned = True
+                        elif (not _leg_exchange_excluded(inst, excluded_ex)
+                                and _leg_passes_volume(inst, filter_quotes, volume_floors, is_resident=(ik in prev_keys))
+                                and _leg_passes_tick_cap(inst, filter_quotes, max_tick_bps, is_resident=(ik in prev_keys))):
+                            kept_list.append(inst)
+                    if len(kept_list) < 2:
+                        continue
+                    kept = tuple(kept_list)
+                    if prev_res is not None or has_pinned:
+                        priority_groups.append((ident, kept))
+                    else:
+                        normal_groups.append((ident, kept))
                 else:
-                    normal_groups.append((ident, kept))
+                    kept = tuple(
+                        inst for inst in group
+                        if (inst.market.key in pinned_set
+                            or (not _leg_exchange_excluded(inst, excluded_ex)
+                                and _leg_passes_volume(inst, quotes, volume_floors, is_resident=(inst.market.key in prev_keys))
+                                and _leg_passes_tick_cap(inst, quotes, max_tick_bps, is_resident=(inst.market.key in prev_keys))))
+                    )
+                    if len(kept) < 2:
+                        continue
+                    if prev_res is not None or any(inst.market.key in pinned_set for inst in kept):
+                        priority_groups.append((ident, kept))
+                    else:
+                        normal_groups.append((ident, kept))
             if not quotes:
                 rem = max(0, 120 - len(priority_groups))
                 vol_groups = priority_groups + normal_groups[:rem]
             else:
                 vol_groups = priority_groups + normal_groups
-            needed_keys = collect_baseline_keys(vol_groups)
-            priority_keys = collect_baseline_keys(priority_groups) if priority_groups else ()
-            merged_bs = OrderedDict(self._last_baseline_states) if isinstance(self._last_baseline_states, dict) else OrderedDict()
-            try:
-                if needed_keys:
-                    fetched = bs_lookup(needed_keys)
-                    if not isinstance(fetched, dict):
-                        raise ValueError('baseline_states_invalid')
-                    for k in needed_keys:
-                        if k not in fetched:
-                            merged_bs[k] = None
-                        else:
-                            v = fetched[k]
-                            if (isinstance(v, dict)
-                                    and isinstance(v.get('ready'), bool)
-                                    and isinstance(v.get('blocked'), bool)):
-                                merged_bs[k] = {
-                                    'ready': v['ready'],
-                                    'blocked': v['blocked'],
-                                    'baseline_bps': v.get('baseline_bps'),
-                                    'mad_bps': v.get('mad_bps'),
-                                }
+            if stage15_fast and pair_bkeys_map is not None:
+                needed_keys = collect_baseline_keys(vol_groups, pair_bkeys_map=pair_bkeys_map)
+                priority_keys = collect_baseline_keys(priority_groups, pair_bkeys_map=pair_bkeys_map) if priority_groups else ()
+            else:
+                needed_keys = collect_baseline_keys(vol_groups)
+                priority_keys = collect_baseline_keys(priority_groups) if priority_groups else ()
+            if stage15_fast:
+                # self._last_baseline_states 仅由协调器主线程私有维护；
+                # 校验 fetched 成功后才原地更新，末尾以普通 dict 浅拷贝原子发布给并发读者 engine._cold_baseline_states。
+                od = (self._last_baseline_states
+                      if isinstance(self._last_baseline_states, OrderedDict)
+                      else OrderedDict(self._last_baseline_states) if isinstance(self._last_baseline_states, dict)
+                      else OrderedDict())
+                try:
+                    if needed_keys:
+                        fetched = bs_lookup(needed_keys)
+                        if not isinstance(fetched, dict):
+                            raise ValueError('baseline_states_invalid')
+                        # 先在局部列表校验组装全部本轮更新，防止异常中途半污染跨轮私有 OrderedDict。
+                        updates = []
+                        for k in needed_keys:
+                            if k not in fetched:
+                                updates.append((k, None))
                             else:
-                                # 库中返回已存在但缺失布尔 ready/blocked 或形状损坏的记录一律 fail-closed 封禁。
-                                merged_bs[k] = {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}
-                        merged_bs.move_to_end(k)
-                    # 将本轮 pinned/原驻留组键移至 LRU 最尾，且缓存容量至少覆盖本轮全量 needed_keys，绝不淘汰刚查到的键。
-                    for k in priority_keys:
-                        if k in merged_bs:
+                                v = fetched[k]
+                                if (isinstance(v, dict)
+                                        and isinstance(v.get('ready'), bool)
+                                        and isinstance(v.get('blocked'), bool)):
+                                    updates.append((k, v if native_planner_bs else {
+                                        'ready': v['ready'],
+                                        'blocked': v['blocked'],
+                                        'baseline_bps': v.get('baseline_bps'),
+                                        'mad_bps': v.get('mad_bps'),
+                                    }))
+                                else:
+                                    updates.append((k, {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}))
+                        od_move = od.move_to_end
+                        for k, val in updates:
+                            od[k] = val
+                            od_move(k)
+                        for k in priority_keys:
+                            if k in od:
+                                od_move(k)
+                        lru_cap = max(12000, len(needed_keys))
+                        while len(od) > lru_cap:
+                            od.popitem(last=False)
+                        self._last_baseline_states = od
+                        published_bs = dict(od)
+                        self.engine._cold_baseline_states = published_bs
+                        baseline_states = published_bs
+                    else:
+                        baseline_states = dict(od)
+                except Exception:
+                    baseline_states = dict(od)
+            else:
+                merged_bs = OrderedDict(self._last_baseline_states) if isinstance(self._last_baseline_states, dict) else OrderedDict()
+                try:
+                    if needed_keys:
+                        fetched = bs_lookup(needed_keys)
+                        if not isinstance(fetched, dict):
+                            raise ValueError('baseline_states_invalid')
+                        for k in needed_keys:
+                            if k not in fetched:
+                                merged_bs[k] = None
+                            else:
+                                v = fetched[k]
+                                if (isinstance(v, dict)
+                                        and isinstance(v.get('ready'), bool)
+                                        and isinstance(v.get('blocked'), bool)):
+                                    merged_bs[k] = {
+                                        'ready': v['ready'],
+                                        'blocked': v['blocked'],
+                                        'baseline_bps': v.get('baseline_bps'),
+                                        'mad_bps': v.get('mad_bps'),
+                                    }
+                                else:
+                                    # 库中返回已存在但缺失布尔 ready/blocked 或形状损坏的记录一律 fail-closed 封禁。
+                                    merged_bs[k] = {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}
                             merged_bs.move_to_end(k)
-                    lru_cap = max(12000, len(needed_keys))
-                    while len(merged_bs) > lru_cap:
-                        merged_bs.popitem(last=False)
-                    self._last_baseline_states = merged_bs
-                    self.engine._cold_baseline_states = merged_bs
-                baseline_states = merged_bs
-            except Exception:
-                baseline_states = merged_bs
+                        # 将本轮 pinned/原驻留组键移至 LRU 最尾，且缓存容量至少覆盖本轮全量 needed_keys，绝不淘汰刚查到的键。
+                        for k in priority_keys:
+                            if k in merged_bs:
+                                merged_bs.move_to_end(k)
+                        lru_cap = max(12000, len(needed_keys))
+                        while len(merged_bs) > lru_cap:
+                            merged_bs.popitem(last=False)
+                        self._last_baseline_states = merged_bs
+                        self.engine._cold_baseline_states = merged_bs
+                    baseline_states = merged_bs
+                except Exception:
+                    baseline_states = merged_bs
 
         cooldowns = self._last_cooldowns
         cooldown_read_failed = False
@@ -2068,9 +2169,14 @@ class Phase3Coordinator:
             max_open_tick_bps=max_tick_bps,
             dex_quota_pct=dex_quota_pct,
         )
+        plan_quotes_arg = (
+            plan_quotes
+            if (plan_quotes is not None and method_unhooked(self.planner, 'plan', _ORIG_PLAN))
+            else quotes
+        )
         plan = self.planner.plan(
             eligible_groups,
-            quotes,
+            plan_quotes_arg,
             pinned_keys=pinned.keys(),
             pinned_instruments=pinned,
             now=now,
@@ -2090,17 +2196,34 @@ class Phase3Coordinator:
         if getattr(self, '_w7', {}).get('sentinel_mode', 'off') != 'off' and not self._inst_cooldown_degraded:
             # Reuse the selector's resolved instruments and detached rows. Neither
             # publishing a plan nor scanning it should perform another store read.
-            insts = {i.market.key: i for _, group in eligible_groups for i in group
-                     if i.market.exchange in LEASE_EXCHANGES}
-            # Keep the V2 key present when blocked, preventing a V1 fallback.
-            states = {k: None if _cooldown_active(cooldowns, k, now) else state
-                      for k, state in (baseline_states or {}).items()}
+            if stage15_fast and inst_key_map is not None:
+                ik_get = inst_key_map.get
+                insts = {(ik_get(id(i)) or i.market.key): i for _, group in eligible_groups for i in group
+                         if i.market.exchange in LEASE_EXCHANGES}
+                active_pair_cds = (
+                    {k for k in cooldowns if _cooldown_active(cooldowns, k, now)}
+                    if isinstance(cooldowns, dict) and cooldowns else ()
+                )
+                if not active_pair_cds:
+                    states = dict(baseline_states) if baseline_states else {}
+                else:
+                    states = {k: (None if k in active_pair_cds else state)
+                              for k, state in (baseline_states or {}).items()}
+                vol_src = plan_quotes if plan_quotes is not None else quotes
+                vols_by_key = {k: _quote_volume(vol_src, k) for k in insts}
+            else:
+                insts = {i.market.key: i for _, group in eligible_groups for i in group
+                         if i.market.exchange in LEASE_EXCHANGES}
+                # Keep the V2 key present when blocked, preventing a V1 fallback.
+                states = {k: None if _cooldown_active(cooldowns, k, now) else state
+                          for k, state in (baseline_states or {}).items()}
+                vols_by_key = {k: _quote_volume(quotes, k) for k in insts}
             taker_fees, maker_fees, fee_ver = self._w7_fee_tables(now, valid_keys=insts, allow_store_fallback=True)
             maker_on, min_ex, min_tnet, conv_frac, fx_buf = self._w7_plan_params(vals)
             self._w7_plan = _DirectoryPlan(
                 mapping_at=self._w7_plan_mapping_at, mapping_rev=mapping_rev,
                 plan_gen=0, instruments_by_key=insts,
-                volumes_by_key={k: _quote_volume(quotes, k) for k in insts},
+                volumes_by_key=vols_by_key,
                 baseline_states=states, cooldown_keys=frozenset(active_inst_cd or ()),
                 ws_covered_keys=frozenset(), ws_covered_edges=frozenset(), excluded_exchanges=excluded_ex,
                 min_excess_bps=min_ex,

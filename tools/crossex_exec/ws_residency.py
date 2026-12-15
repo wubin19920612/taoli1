@@ -9,6 +9,7 @@ from ._parse import (
     coerce_finite_float as _safe_signed_float,
     coerce_nonneg_float as _safe_nonneg_float,
     coerce_pos_float as _safe_float,
+    stage15_perf_fast_path_enabled,
 )
 from .admission import OPEN_EXCLUDED_EXCHANGE_ALLOWLIST
 from .baseline import (
@@ -312,14 +313,29 @@ class _PlanQuotes:
         self.mids = {}
         self.raw_mids = {}
         if isinstance(quotes, dict):
-            for key, row in quotes.items():
-                if isinstance(row, dict):
-                    self.volumes[key] = _safe_nonneg_float(row.get("volume"))
-                    self.mids[key] = _quote_mid(quotes, key)
-                    if row.get("price_basis") != "last_trade_price" and not (isinstance(key, str) and key.startswith("lighter|")):
-                        raw_m = row.get("mid")
-                        if raw_m is not None:
-                            self.raw_mids[key] = raw_m
+            if stage15_perf_fast_path_enabled():
+                vols = self.volumes
+                mids = self.mids
+                raw_mids = self.raw_mids
+                for key, row in quotes.items():
+                    if isinstance(row, dict):
+                        vols[key] = _safe_nonneg_float(row.get("volume"))
+                        if row.get("price_basis") == "last_trade_price" or (isinstance(key, str) and key.startswith("lighter|")):
+                            mids[key] = 0.0
+                        else:
+                            raw_m = row.get("mid")
+                            mids[key] = _safe_float(raw_m)
+                            if raw_m is not None:
+                                raw_mids[key] = raw_m
+            else:
+                for key, row in quotes.items():
+                    if isinstance(row, dict):
+                        self.volumes[key] = _safe_nonneg_float(row.get("volume"))
+                        self.mids[key] = _quote_mid(quotes, key)
+                        if row.get("price_basis") != "last_trade_price" and not (isinstance(key, str) and key.startswith("lighter|")):
+                            raw_m = row.get("mid")
+                            if raw_m is not None:
+                                self.raw_mids[key] = raw_m
         self.floors = ({k: _safe_nonneg_float(v) for k, v in volume_floors.items()}
                        if isinstance(volume_floors, dict) else {})
 
@@ -352,8 +368,90 @@ def _uses_v1_baseline(inst_a, inst_b):
     )
 
 
-def collect_baseline_keys(eligible_groups):
+def build_pair_baseline_keys(eligible_groups):
+    """按 eligible_groups 预计算每对 (id(a), id(b)) 的基线键元组（与 eligible_groups 同生命周期，免疫任意腿子集变化）。"""
+    fast = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+    pair_map = {}
+    for _, group in eligible_groups:
+        for a, b in combinations(group, 2):
+            if a.market.exchange == b.market.exchange:
+                continue
+            if a.market.exchange in DEX_VENUES and b.market.exchange in DEX_VENUES:
+                continue
+            base = a.base
+            if base != b.base or not supported_base(base):
+                continue
+            if _uses_v1_baseline(a, b):
+                if fast:
+                    x, y = a.market.exchange, b.market.exchange
+                    bkeys = (f"{base}|{x}|{y}" if x < y else f"{base}|{y}|{x}",)
+                else:
+                    try:
+                        bkeys = (pair_key(base, a.market.exchange, b.market.exchange),)
+                    except ValueError:
+                        bkeys = ()
+            else:
+                items = []
+                for u, v in ((a, b), (b, a)):
+                    try:
+                        items.append(pair_key_v2(
+                            base, u.market.exchange, v.market.exchange,
+                            u.market.raw_symbol, v.market.raw_symbol,
+                            u.spec.quote, v.spec.quote,
+                        ))
+                    except ValueError:
+                        continue
+                bkeys = tuple(items)
+            pair_map[(id(a), id(b))] = bkeys
+    return pair_map
+
+
+def collect_baseline_keys(eligible_groups, *, pair_bkeys_map=None):
     """按通过预过滤的组收集去重后的 V1/V2 基线键（跳过不参与选包的 DEX<->DEX 对，供单次批量读）。"""
+    if pair_bkeys_map is not None and stage15_perf_fast_path_enabled():
+        keys = []
+        seen = set()
+        seen_add = seen.add
+        keys_append = keys.append
+        pm_get = pair_bkeys_map.get
+        for _, group in eligible_groups:
+            for a, b in combinations(group, 2):
+                bkeys = pm_get((id(a), id(b)))
+                if bkeys is not None:
+                    for k in bkeys:
+                        if k not in seen:
+                            seen_add(k)
+                            keys_append(k)
+                    continue
+                if a.market.exchange == b.market.exchange:
+                    continue
+                if a.market.exchange in DEX_VENUES and b.market.exchange in DEX_VENUES:
+                    continue
+                base = a.base
+                if base != b.base or not supported_base(base):
+                    continue
+                if _uses_v1_baseline(a, b):
+                    try:
+                        k = pair_key(base, a.market.exchange, b.market.exchange)
+                    except ValueError:
+                        continue
+                    if k not in seen:
+                        seen_add(k)
+                        keys_append(k)
+                else:
+                    for u, v in ((a, b), (b, a)):
+                        try:
+                            k = pair_key_v2(
+                                base, u.market.exchange, v.market.exchange,
+                                u.market.raw_symbol, v.market.raw_symbol,
+                                u.spec.quote, v.spec.quote,
+                            )
+                        except ValueError:
+                            continue
+                        if k not in seen:
+                            seen_add(k)
+                            keys_append(k)
+        return keys
     fast = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
     keys = []
     seen = set()
@@ -1017,11 +1115,12 @@ class ResidencyPlanner:
         dex_quota_pct=None,
     ):
         self._prune_rotations(now)
+        eligible_groups = tuple(eligible_groups)
         ex_excluded, ex_valid = _normalize_excluded_exchanges(excluded_exchanges)
         exclude_all = not ex_valid
         eff_dex_pct = _resolve_dex_quota_pct(dex_quota_pct)
         fast = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
-        if fast:
+        if fast and not isinstance(quotes, _PlanQuotes):
             quotes = _PlanQuotes(quotes, volume_floors)
         if instrument_cooldowns is not None:
             instrument_cooldowns = normalize_stored_instrument_cooldowns(instrument_cooldowns)

@@ -10,6 +10,7 @@ import uuid
 from bisect import bisect_left
 from time import perf_counter
 from collections import Counter, OrderedDict, deque, namedtuple
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import copy, deepcopy
@@ -41,6 +42,7 @@ from ._parse import (
     method_unhooked,
     risk_decimal_context,
     stage1_perf_fast_path_enabled,
+    stage15_perf_fast_path_enabled,
     validate_pair_books_sides,
 )
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
@@ -55,7 +57,8 @@ from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORI
                       _ORIG_STORE_META_WITH_REVISION,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
-                      _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
+                      _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT,
+                      _ORIG_STORE_SAVE_ORDER)
 from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
                            _ORIG_STORE_BASELINE_STATE, state_row)
 from .baseline_cache import arithmetic_context
@@ -5162,11 +5165,23 @@ class Engine:
                         self.store.event('ACCOUNT_REFRESH_SUPERSEDED',dict(started_at=started,revision=revision))
                         return
                     self._account_published_seq = seq
+                    ext_reg = getattr(self, 'external', None)
+                    has_ext_risk = bool(
+                        self.limits.program_scope
+                        or (stage15_perf_fast_path_enabled() and ext_reg is not None and ext_reg.records())
+                    )
                     def on_publish():
                         if pending:
                             flush_funding_ownership(self.store, pending, clear=False)
-                        if self.limits.program_scope:
-                            self.store.set_meta('account_risk_snapshot',plain(dict(snapshot,captured_at=started)))
+                        if has_ext_risk:
+                            if stage15_perf_fast_path_enabled():
+                                next_ver = self.store.meta('account_snapshot_version', 0) + 1
+                                self.store.set_meta(
+                                    'account_risk_snapshot',
+                                    plain(dict(snapshot, captured_at=started, snapshot_version=next_ver)),
+                                )
+                            else:
+                                self.store.set_meta('account_risk_snapshot', plain(dict(snapshot, captured_at=started)))
                     if self.limits.program_scope:
                         # A certificate belongs to one account observation. The
                         # coordinator must recompute PnL before this new cache
@@ -5180,7 +5195,7 @@ class Engine:
                     # in-memory cache values are never exposed before COMMIT succeeds.
                     self.account_cache.publish(
                         snapshot, started,
-                        on_publish=on_publish if (pending or self.limits.program_scope) else None)
+                        on_publish=on_publish if (pending or has_ext_risk) else None)
                     if _p4b_enabled():
                         self.sync_bus_fx()
                     pending.clear()
@@ -6968,7 +6983,7 @@ class Engine:
                 raise ExternalUnverifiable('external_baseline_unverifiable')
             baseline=dict(last,day=today)
             self.store.set_meta('program_daily_upnl',baseline)
-        if not last or captured>=last['captured_at']:
+        if (not last or captured>=last['captured_at']) and (not stage15_perf_fast_path_enabled() or last != observation):
             self.store.set_meta('program_last_upnl',observation)
         return baseline
 
@@ -6988,7 +7003,7 @@ class Engine:
                     # new-day observation (the position may already be closed).
                     baseline=dict(source,day=today)
                     self.store.set_meta('daily_upnl',baseline)
-            if observation and (not last or captured_at>=last['captured_at']):
+            if observation and (not last or captured_at>=last['captured_at']) and (not stage15_perf_fast_path_enabled() or last != observation):
                 self.store.set_meta('last_upnl',observation)
             return baseline
 
@@ -7061,6 +7076,18 @@ class Engine:
                 self.alert('program_income_unverifiable')
 
     def _latest_fill_observation(self):
+        if (stage15_perf_fast_path_enabled()
+                and isinstance(self.store, Store)
+                and getattr(self.executor, 'store', None) is self.store
+                and method_unhooked(self.executor, 'iter_orders', _ORIG_EXECUTOR_ITER_ORDERS)
+                and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                and method_unhooked(self.store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+                and method_unhooked(self.store, '_pages', _ORIG_STORE__PAGES)
+                and method_unhooked(self.store, 'save_order', _ORIG_STORE_SAVE_ORDER)):
+            with self.executor.lock:
+                has_pending = bool(self.executor.pending_writes)
+            if not has_pending:
+                return self.store.latest_fill_observation()
         return max((max(float(o.get('fill_observed_at',0)),float(o.get('fill_ms') or 0)/1000,
                         float(o.get('terminal_ms') or 0)/1000)
                     for o in self.executor.iter_orders() if dec(o.get('filled',0))>0),default=0)
@@ -7077,7 +7104,33 @@ class Engine:
             # The snapshot may have started before an IOC completed. It says
             # nothing about the new position; wait for a later background read.
             return None
+        use_fast_pairs = (
+            stage15_perf_fast_path_enabled()
+            and isinstance(self.store, Store)
+            and method_unhooked(self.store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+            and method_unhooked(self.store, 'pairs', _ORIG_STORE_PAIRS)
+            and method_unhooked(self.store, '_pages', _ORIG_STORE__PAGES)
+        )
         def reconciled_pairs():
+            if use_fast_pairs:
+                seen_ids = set()
+                for pair in self.store.pairs(active=True):
+                    if isinstance(pair, dict) and pair.get('id') is not None:
+                        seen_ids.add(pair['id'])
+                    if pair['state']!='CLOSED':
+                        self.refresh_pair(pair)
+                        self.save_remote(pair,snapshot)
+                        self.clear_repair_locks(pair)
+                    yield pair
+                for pair in self.store.closed_nonzero_remaining_pairs():
+                    if isinstance(pair, dict) and pair.get('id') is not None and pair['id'] in seen_ids:
+                        continue
+                    if isinstance(pair, dict) and pair.get('state')!='CLOSED':
+                        self.refresh_pair(pair)
+                        self.save_remote(pair,snapshot)
+                        self.clear_repair_locks(pair)
+                    yield pair
+                return
             for pair in self.store.iter_pairs(exclude_states=('SHADOW','SKIPPED')):
                 if pair['state']!='CLOSED':
                     self.refresh_pair(pair)
@@ -7304,8 +7357,30 @@ class Engine:
             if self.external.records():
                 with self.store.lock:
                     if self.snapshot['snapshot_version']==self.store.meta('account_snapshot_version'):
-                        self.store.set_meta('account_risk_snapshot',plain(self.snapshot))
-            equity_halt=self.limits.check_equity(self.snapshot)
+                        plain_snap = plain(self.snapshot)
+                        skip_write = False
+                        if (stage15_perf_fast_path_enabled()
+                                and isinstance(self.store, Store)
+                                and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                                and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                                and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)):
+                            existing = self.store.meta_readonly('account_risk_snapshot')
+                            if (isinstance(existing, Mapping)
+                                    and existing.get('snapshot_version') == self.snapshot['snapshot_version']
+                                    and existing.get('captured_at') == self.snapshot.get('captured_at')
+                                    and existing == plain_snap):
+                                skip_write = True
+                        if not skip_write:
+                            self.store.set_meta('account_risk_snapshot', plain_snap)
+            fast_eq = (
+                stage15_perf_fast_path_enabled()
+                and isinstance(self.limits, HardLimits)
+                and method_unhooked(self.limits, 'check_equity', _ORIG_CHECK_EQUITY)
+            )
+            equity_halt = (
+                self.limits.check_equity(self.snapshot, persist_unchanged=False)
+                if fast_eq else self.limits.check_equity(self.snapshot)
+            )
             self.roll_daily_upnl(self.snapshot,self.snapshot['captured_at'])
             self.observe_account_snapshot(self.snapshot,self.snapshot['captured_at'])
             self.observe_margin_modes(self.snapshot)
@@ -7326,7 +7401,10 @@ class Engine:
             if self.limits.program_scope:
                 projection=self.external.split(self.snapshot)
                 income=self._evaluate_program_snapshot(self.snapshot,projection)
-                equity_halt=self.limits.check_equity(self.snapshot)
+                equity_halt = (
+                    self.limits.check_equity(self.snapshot, persist_unchanged=False)
+                    if fast_eq else self.limits.check_equity(self.snapshot)
+                )
                 self.stops.recovered('external_identity_unverifiable','EXTERNAL_IDENTITY_RECOVERED',
                     dict(captured_at=self.snapshot['captured_at']))
                 self.stops.recovered('external_income_unverifiable','EXTERNAL_INCOME_RECOVERED',
@@ -14445,6 +14523,7 @@ class Engine:
                 self.store.set_meta('flatten_requested',False)
 
 
+_ORIG_EXECUTOR_ITER_ORDERS = Executor.iter_orders
 _ORIG_ENGINE_CHECK_NEW_RISK = Engine.check_new_risk
 _ORIG_ENGINE_REVIEW_PROGRAM_PROOF = Engine._review_program_proof
 _ORIG_ENGINE_PHASE3_FUNDING = Engine._phase3_funding

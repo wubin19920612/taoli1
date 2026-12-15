@@ -25,6 +25,7 @@ from ._parse import (
     method_unhooked,
     safe_json_loads as _safe_json_loads,
     stage1_perf_fast_path_enabled,
+    stage15_perf_fast_path_enabled,
     strict_json_loads as _strict_json_loads,
 )
 from .baseline import (
@@ -2313,53 +2314,97 @@ class Store(PublicStore):
                 self._expected_fp_harmless_rev = fp_harmless_rev
         return self._orders_rev_epoch
 
-    def journal_fp_version(self):
-        """返回 (effective_rev, data_version, schema_version, temp_schema_version, rev_epoch)；异常/脏事务/隔离/只读快照倒退时返回 None。"""
-        with self.lock:
-            self._ensure_not_poisoned()
-            if self.closed:
+    def _orders_version_tuple_locked(self, *, subtract_fp_harmless):
+        """内部统一 orders 版本探针（调用方已持 self.lock）：返回 5 元组或 None。"""
+        self._ensure_not_poisoned()
+        if self.closed:
+            return None
+        in_ro_snap = self._in_clean_read_snapshot()
+        in_clean_prewrite = self._in_clean_prewrite_txn()
+        if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+            if not self._orders_cache_clean_in_txn_locked():
                 return None
-            in_ro_snap = self._in_clean_read_snapshot()
-            in_clean_prewrite = self._in_clean_prewrite_txn()
-            if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
-                if not self._orders_cache_clean_in_txn_locked():
-                    return None
-                meta = self._read_orders_meta_and_pragmas_locked()
-                if meta is None:
-                    return None
-                orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver = meta
-                try:
-                    if not self._orders_triggers_intact_locked(
-                        schema_ver, temp_schema_ver, allow_trusted_txn_cache=True
-                    ):
-                        return None
-                except sqlite3.DatabaseError:
-                    return None
-                ctx = (data_ver, schema_ver, temp_schema_ver)
-                if (self._orders_rev_hwm_ctx != ctx
-                        or self._expected_fp_harmless_rev is None
-                        or orders_rev != self._orders_rev_hwm
-                        or fp_harmless_rev != self._expected_fp_harmless_rev
-                        or fp_harmless_rev < self._fp_harmless_hwm
-                        or fp_harmless_rev > orders_rev):
-                    return None
-                return (orders_rev - fp_harmless_rev, data_ver, schema_ver, temp_schema_ver, self._orders_rev_epoch)
             meta = self._read_orders_meta_and_pragmas_locked()
             if meta is None:
                 return None
             orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver = meta
             try:
-                if not self._orders_triggers_intact_locked(schema_ver, temp_schema_ver):
+                if not self._orders_triggers_intact_locked(
+                    schema_ver, temp_schema_ver, allow_trusted_txn_cache=True
+                ):
                     return None
             except sqlite3.DatabaseError:
                 return None
-            rev_epoch = self._observe_orders_revs_locked(
-                orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver,
-                in_ro_snap=in_ro_snap,
-            )
-            if rev_epoch is None:
+            ctx = (data_ver, schema_ver, temp_schema_ver)
+            if (self._orders_rev_hwm_ctx != ctx
+                    or self._expected_fp_harmless_rev is None
+                    or orders_rev != self._orders_rev_hwm
+                    or fp_harmless_rev != self._expected_fp_harmless_rev
+                    or fp_harmless_rev < self._fp_harmless_hwm
+                    or fp_harmless_rev > orders_rev):
                 return None
-            return (orders_rev - fp_harmless_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch)
+            first = (orders_rev - fp_harmless_rev) if subtract_fp_harmless else orders_rev
+            return (first, data_ver, schema_ver, temp_schema_ver, self._orders_rev_epoch)
+        meta = self._read_orders_meta_and_pragmas_locked()
+        if meta is None:
+            return None
+        orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver = meta
+        try:
+            if not self._orders_triggers_intact_locked(schema_ver, temp_schema_ver):
+                return None
+        except sqlite3.DatabaseError:
+            return None
+        rev_epoch = self._observe_orders_revs_locked(
+            orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver,
+            in_ro_snap=in_ro_snap,
+        )
+        if rev_epoch is None:
+            return None
+        first = (orders_rev - fp_harmless_rev) if subtract_fp_harmless else orders_rev
+        return (first, data_ver, schema_ver, temp_schema_ver, rev_epoch)
+
+    def journal_fp_version(self):
+        """返回 (effective_rev, data_version, schema_version, temp_schema_version, rev_epoch)；异常/脏事务/隔离/只读快照倒退时返回 None。"""
+        with self.lock:
+            return self._orders_version_tuple_locked(subtract_fp_harmless=True)
+
+    def orders_full_version(self):
+        """返回含完整 orders_rev 的 5 元组 (orders_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch)；零成交 INTENT/SENT 写入亦会立即递增。"""
+        with self.lock:
+            return self._orders_version_tuple_locked(subtract_fp_harmless=False)
+
+    def _table_cache_version_locked(self, name):
+        """返回含 PRAGMA data_version 与未归账变更偏移的 5 元组 (rev, data_ver, schema_ver, temp_schema_ver, unaccounted)；不可安全缓存时返回 None。"""
+        if self.closed:
+            return None
+        in_ro_snap = self._in_clean_read_snapshot()
+        in_clean_prewrite = self._in_clean_prewrite_txn()
+        if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+            return None
+        if self._data_version_auth_denied_until:
+            if time.monotonic() < self._data_version_auth_denied_until:
+                return None
+            self._data_version_auth_denied_until = 0.0
+        schema_key = self._meta_cache_schema_locked()
+        if schema_key is None:
+            return None
+        try:
+            row = self.db.execute(
+                'SELECT coalesce((SELECT rev FROM main.table_revision WHERE name=?), 0),'
+                ' (SELECT data_version FROM pragma_data_version)',
+                (name,),
+            ).fetchone()
+        except sqlite3.DatabaseError as err:
+            if self._is_auth_denied_error(err):
+                self._data_version_auth_denied_until = time.monotonic() + 1.0
+            return None
+        if row is None or len(row) != 2 or type(row[0]) is not int or type(row[1]) is not int:
+            return None
+        rev, data_ver = row
+        unaccounted = self.db.total_changes - self._accounted_total_changes
+        if in_ro_snap and (data_ver != self._last_data_version or unaccounted != 0):
+            return None
+        return (rev, data_ver, schema_key[0], schema_key[1], unaccounted)
 
     def orders_version(self):
         """返回基于 orders 表触发器的精确只读缓存版本；处于已写入未提交事务或已关闭时返回 None。"""
@@ -4035,22 +4080,147 @@ class Store(PublicStore):
                 and method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
                 and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
+            s15_fast = stage15_perf_fast_path_enabled()
             with self.lock:
-                if not self.db.in_transaction or self._in_clean_prewrite_txn():
-                    schema_key = self._meta_cache_schema_locked()
-                    if schema_key is not None:
-                        version = self._table_version_locked('pairs')
-                        version_key = (version, schema_key[0], schema_key[1])
+                in_ro_snap = s15_fast and self._in_clean_read_snapshot()
+                if not self.db.in_transaction or self._in_clean_prewrite_txn() or in_ro_snap:
+                    if s15_fast:
+                        if self._review_cache_valid_locked():
+                            schema_key = self._meta_cache_schema_locked()
+                            if schema_key is not None:
+                                version = self._table_version_locked('pairs')
+                                unaccounted = self.db.total_changes - self._accounted_total_changes
+                                version_key = (version, self._last_data_version, schema_key[0], schema_key[1], unaccounted)
+                            else:
+                                version_key = None
+                        else:
+                            version_key = self._table_cache_version_locked('pairs')
+                    else:
+                        schema_key = self._meta_cache_schema_locked()
+                        if schema_key is not None:
+                            version = self._table_version_locked('pairs')
+                            version_key = (version, schema_key[0], schema_key[1])
+                        else:
+                            version_key = None
+                    if version_key is not None:
                         key = (_TABLE_CACHE, 'active_pairs')
                         cached = self._ro_cache.get(key)
-                        if cached is None or cached[0] != version_key:
-                            rows = self.db.execute(
-                                "SELECT value FROM main.pairs INDEXED BY pairs_open WHERE "
-                                "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
-                                "ORDER BY rowid")
-                            cached = self._ro_cache[key] = (version_key, tuple(_safe_json_loads(r[0]) for r in rows))
-                        return deepcopy(list(cached[1])) if cached[1] else []
+                        if cached is not None and cached[0] == version_key:
+                            return deepcopy(list(cached[1])) if cached[1] else []
+                        rows = self.db.execute(
+                            "SELECT value FROM main.pairs INDEXED BY pairs_open WHERE "
+                            "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
+                            "ORDER BY rowid")
+                        items = tuple(_safe_json_loads(r[0]) for r in rows)
+                        # 只读快照内绝不反向覆盖全局 _ro_cache，防旧 WAL 视图叠加新 data_version 污染后续读。
+                        if not in_ro_snap:
+                            self._ro_cache[key] = (version_key, items)
+                        return deepcopy(list(items)) if items else []
         return list(self.iter_pairs(active))
+
+    @staticmethod
+    def _pair_definitely_closed_zero_remaining(pair):
+        """仅当 pair 确凿为 CLOSED 且所有腿 remaining 均为有限 0 时返回 True；任何畸形/异常/重复键覆盖均返回 False 保守保留。"""
+        if not isinstance(pair, dict) or pair.get('state') != 'CLOSED':
+            return False
+        instruments = pair.get('instruments')
+        remaining = pair.get('remaining')
+        if not isinstance(instruments, (list, tuple)) or not isinstance(remaining, (list, tuple)):
+            return False
+        if len(remaining) < len(instruments):
+            return False
+        for idx in range(len(instruments)):
+            try:
+                q = dec(remaining[idx])
+            except Exception:
+                return False
+            if not q.is_finite() or q != 0:
+                return False
+        return True
+
+    def closed_nonzero_remaining_pairs(self):
+        """返回 state='CLOSED'（按 SQL 提取）中仍可能贡献 local_positions 或触发异常的 pair 副本；正常全平库按 pairs 版本缓存 O(1) 返回 []。"""
+        self._ensure_not_poisoned()
+        if (not stage15_perf_fast_path_enabled()
+                or not method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
+                or not method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+                or not method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
+            return [p for p in self.iter_pairs(exclude_states=('SHADOW', 'SKIPPED'))
+                    if not self._pair_definitely_closed_zero_remaining(p)]
+        key = (_TABLE_CACHE, 'closed_nonzero_remaining_pairs')
+        with self.lock:
+            self._ensure_not_poisoned()
+            in_txn = self.db.in_transaction
+            version_key = self._table_cache_version_locked('pairs')
+            if version_key is not None:
+                cached = self._ro_cache.get(key)
+                if cached is not None and cached[0] == version_key:
+                    return deepcopy(list(cached[1])) if cached[1] else []
+            raw_rows = [
+                r[0] for r in self.db.execute(
+                    "SELECT value FROM main.pairs WHERE json_extract(value,'$.state')='CLOSED' ORDER BY rowid"
+                )
+            ]
+            if in_txn:
+                kept = tuple(
+                    p for raw in raw_rows
+                    for p in (_safe_json_loads(raw),)
+                    if not self._pair_definitely_closed_zero_remaining(p)
+                )
+                # 事务/只读快照内只读命中，绝不反向覆盖全局 _ro_cache。
+                return deepcopy(list(kept)) if kept else []
+        # 非事务态在 store.lock 外完成 JSON 解码与 remaining 判定，避免首次缓存加载拉高 store_lock.hold_ms。
+        kept = tuple(
+            p for raw in raw_rows
+            for p in (_safe_json_loads(raw),)
+            if not self._pair_definitely_closed_zero_remaining(p)
+        )
+        if version_key is not None:
+            with self.lock:
+                if not self.closed and self._table_cache_version_locked('pairs') == version_key:
+                    self._ro_cache[key] = (version_key, kept)
+        return deepcopy(list(kept)) if kept else []
+
+    @staticmethod
+    def _compute_latest_fill_observation(rows):
+        return max(
+            (max(float(o.get('fill_observed_at', 0)),
+                 float(o.get('fill_ms') or 0) / 1000,
+                 float(o.get('terminal_ms') or 0) / 1000)
+             for o in rows if dec(o.get('filled', 0)) > 0),
+            default=0,
+        )
+
+    def latest_fill_observation(self):
+        """返回全表 orders 中最大成交观测时间戳（与 Engine._latest_fill_observation 100% 等价），按 orders_full_version 缓存并在锁外解码。"""
+        self._ensure_not_poisoned()
+        if (not stage15_perf_fast_path_enabled()
+                or not method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                or not method_unhooked(self, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+                or not method_unhooked(self, '_pages', _ORIG_STORE_PAGES)
+                or not method_unhooked(self, 'save_order', _ORIG_STORE_SAVE_ORDER)):
+            return self._compute_latest_fill_observation(self.iter_orders())
+        key = (_TABLE_CACHE, 'latest_fill_observation')
+        with self.lock:
+            self._ensure_not_poisoned()
+            in_txn = self.db.in_transaction
+            ver = self._orders_version_tuple_locked(subtract_fp_harmless=False)
+            if ver is not None:
+                cached = self._ro_cache.get(key)
+                if cached is not None and cached[0] == ver:
+                    return cached[1]
+            raw_rows = [r[0] for r in self.db.execute('SELECT value FROM main.orders')]
+            if in_txn:
+                return self._compute_latest_fill_observation(_safe_json_loads(raw) for raw in raw_rows)
+        # 非事务态在 store.lock 外解码全部订单，避免未命中时拉高 store_lock.hold_ms；抛错绝不写缓存。
+        latest = self._compute_latest_fill_observation(_safe_json_loads(raw) for raw in raw_rows)
+        if ver is not None:
+            with self.lock:
+                if not self.closed and self._orders_version_tuple_locked(subtract_fp_harmless=False) == ver:
+                    prev = self._ro_cache.get(key)
+                    if prev is None or prev[0][1:] != ver[1:] or ver[0] >= prev[0][0]:
+                        self._ro_cache[key] = (ver, latest)
+        return latest
 
     def claim(self, identity, value):
         with self.lock:

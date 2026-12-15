@@ -159,11 +159,14 @@ class PublicStore:
         ''')
 
     def baseline_states_for_planner(self, keys):
-        def flag(v):
-            return bool(v) if type(v) is int and v in (0, 1) else v
-
         def decode(row):
-            return dict(ready=flag(row[1]), blocked=flag(row[2]), baseline_bps=row[3], mad_bps=row[4])
+            r1, r2 = row[1], row[2]
+            return {
+                'ready': bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1,
+                'blocked': bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2,
+                'baseline_bps': row[3],
+                'mad_bps': row[4],
+            }
 
         return self._planner_rows(keys, 'baseline_state', 'key', 'key, ready, blocked, baseline_bps, mad_bps', decode)
 
