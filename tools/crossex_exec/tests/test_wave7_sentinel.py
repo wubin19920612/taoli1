@@ -400,9 +400,54 @@ class SentinelLifecycleTests(unittest.TestCase):
         for i, (_, started, deadline) in enumerate(calls):
             self.assertAlmostEqual(started, MONO + i * .020)
             self.assertLess(started, deadline)
-            self.assertLessEqual(deadline, MONO + .150)
+            self.assertLessEqual(deadline - started, .250 + 1e-9)
+            self.assertLessEqual(deadline, MONO + .700)
         self.assertCountEqual(prewarm, plan.instruments_by_key)
         self.assertEqual(sentinel.snapshot_metrics()['ticker_errors'], 1)
+
+    def test_poll_caps_slow_venue_so_remaining_venues_are_not_starved(self):
+        plan, _ = market_round({'BTC': .20})
+        calls = []
+        now = [MONO]
+
+        def wait(seconds):
+            now[0] += seconds
+            return False
+
+        def fetch(ex, deadline):
+            started = now[0]
+            calls.append((ex, started, deadline))
+            if ex == 'binance':
+                # Simulate a venue burning its full per-venue budget and timing out.
+                now[0] = deadline
+                return None
+            # Remaining venues finish within realistic Tokyo warm RTT (25-65ms).
+            now[0] += 0.065 if ex == 'bitget' else 0.025
+            rows = {'bybit': [row_for('bybit', 'BTCUSDT', '100', '100.1')],
+                    'okx': [row_for('okx', 'BTC-USDT-SWAP', '100.2', '100.25')]}
+            return batch_for(ex, rows.get(ex, []))
+
+        okx = contract('okx', 'BTC')
+        plan = replace(
+            plan,
+            instruments_by_key=dict(plan.instruments_by_key) | {okx.market.key: okx},
+            volumes_by_key=dict(plan.volumes_by_key) | {okx.market.key: 2_000_000},
+            baseline_states=dict(plan.baseline_states) | {pair_key('BTC', 'bybit', 'okx'): state()},
+        )
+        sentinel = Sentinel(fetch, plan=plan, open_gate=GATE_OPEN, mono_clock=lambda: now[0], wall_clock=lambda: WALL)
+        with patch.object(sentinel._stop_event, 'wait', side_effect=wait):
+            (hint,), _ = sentinel.poll_once()
+        self.assertEqual([c[0] for c in calls], list(VENUES))
+        self.assertAlmostEqual(calls[0][2] - calls[0][1], 0.250)
+        for ex, started, deadline in calls[1:]:
+            self.assertGreaterEqual(deadline - started, 0.200, ex)
+        self.assertEqual((hint.buy_key, hint.sell_key), ('bybit|future|BTCUSDT', okx.market.key))
+        self.assertEqual(sentinel.snapshot_metrics()['ticker_unavailable'], 1)
+
+        with self.assertRaisesRegex(ValueError, 'invalid_sentinel_venue_budget'):
+            Sentinel(venue_budget_s=0)
+        with self.assertRaisesRegex(ValueError, 'invalid_sentinel_venue_budget'):
+            Sentinel(venue_budget_s=float('nan'))
 
     def test_daemon_recovers_from_a_round_exception_and_stops(self):
         sentinel = Sentinel(interval_s=.01)

@@ -28,6 +28,8 @@ _FIELDS = {
 _ENVELOPE_FIELDS = ('code', 'retCode', 'label', 'category', 'time', 'data', 'result', 'list')
 _MAX_PAYLOAD_BYTES = 1_000_000
 _STAGGER_S = 0.020
+_DEFAULT_POLL_BUDGET_S = 0.700
+_DEFAULT_VENUE_BUDGET_S = 0.250
 _HINT_TTL_S = 0.750
 _QUEUE_CAP = 8
 _ROUND_CAP = 2
@@ -247,7 +249,8 @@ class Sentinel:
     def __init__(
         self, tickers_fn: Callable[[str, float], bytes | None] | None = None, *,
         plan: SentinelPlan | None = None, open_gate: OpenGateSnapshot | None = None,
-        trigger_rpm: float = 60, interval_s: float = 1.0, poll_budget_s: float = 0.150,
+        trigger_rpm: float = 60, interval_s: float = 1.0, poll_budget_s: float = _DEFAULT_POLL_BUDGET_S,
+        venue_budget_s: float = _DEFAULT_VENUE_BUDGET_S,
         wall_clock: Callable[[], float] = time.time, mono_clock: Callable[[], float] = time.monotonic,
         prewarm_fn: Callable[[list[str]], None] | None = None,
     ):
@@ -257,6 +260,8 @@ class Sentinel:
             raise ValueError('invalid_sentinel_interval')
         if not (math.isfinite(poll_budget_s) and poll_budget_s > _STAGGER_S * (len(_VENUES) - 1)):
             raise ValueError('invalid_sentinel_poll_budget')
+        if not (math.isfinite(venue_budget_s) and venue_budget_s > 0):
+            raise ValueError('invalid_sentinel_venue_budget')
         self._tickers_fn = tickers_fn
         self._wall_clock = wall_clock
         self._mono_clock = mono_clock
@@ -265,6 +270,7 @@ class Sentinel:
         self._gate = open_gate if open_gate is not None else OpenGateSnapshot(False, -1, 0.0)
         self._interval_s = interval_s
         self._poll_budget_s = poll_budget_s
+        self._venue_budget_s = venue_budget_s
         self._paused = False
         self._prewarm_enabled = True
         self._control_revision = 0
@@ -539,7 +545,10 @@ class Sentinel:
             if request_at >= deadline:
                 break
             next_start = request_at + _STAGGER_S
-            venue_deadline = deadline - _STAGGER_S * (len(venues) - i - 1)
+            venue_deadline = min(
+                deadline - _STAGGER_S * (len(venues) - i - 1),
+                request_at + self._venue_budget_s,
+            )
             if request_at >= venue_deadline:
                 continue
             try:
