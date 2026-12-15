@@ -769,6 +769,467 @@ class FastIOTests(unittest.TestCase):
         self.assertEqual(accounts.mock_calls, [])
         self.assertEqual(io.snapshot_metrics()['requests'], 3)
 
+    def test_background_warm_and_ticker_do_not_starve_hot_prepare(self):
+        warm_started = threading.Event()
+        warm_count = 0
+        warm_lock = threading.Lock()
+        ticker_started = threading.Event()
+        release = threading.Event()
+        depth_barrier = threading.Barrier(5, timeout=1)
+        self.addCleanup(release.set)
+
+        def fetch(url, timeout):
+            nonlocal warm_count
+            if url == BATCH_URLS['binance']:
+                ticker_started.set()
+                release.wait(3)
+                return b'[]'
+            for ex, depth_url in URLS.items():
+                if url == depth_url:
+                    depth_barrier.wait()
+                    return encode(DEPTH[ex])
+            with warm_lock:
+                warm_count += 1
+                if warm_count >= 2:
+                    warm_started.set()
+            release.wait(3)
+            return cold_response(url, timeout)
+
+        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io.close)
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            warm_f = callers.submit(
+                io.refresh_cold, [leg('binance'), leg('gate')],
+                deadline_mono=time.monotonic() + 3, background=True,
+            )
+            ticker_f = callers.submit(io.tickers, 'binance', time.monotonic() + 3)
+            try:
+                self.assertTrue(warm_started.wait(1))
+                self.assertTrue(ticker_started.wait(1))
+                # 后台预热和 ticker 均阻塞在 binance/gate 时，热路径 5 路 depth20 仍可真并发秒过。
+                result = io.prepare(
+                    [leg('binance'), leg('gate')],
+                    [leg('okx'), leg('bybit'), leg('bitget')],
+                    deadline_mono=time.monotonic() + .5,
+                )
+            finally:
+                release.set()
+            warm_f.result(2)
+            ticker_f.result(2)
+        self.assertFalse(result.errors)
+        self.assertTrue(all(result.books))
+        self.assertEqual(set(result.peer_books), {'okx', 'bybit', 'bitget'})
+        self.assertTrue(result.cold_ok)
+        metrics = io.snapshot_metrics()
+        self.assertEqual(metrics['queue_full'], 0)
+        self.assertEqual(metrics['prepare_expired'], 0)
+
+    def test_hot_depth_and_hot_cold_run_in_parallel_on_same_exchange(self):
+        same_ex_barrier = threading.Barrier(2, timeout=1)
+        premium_waited = threading.Event()
+
+        def fetch(url, timeout):
+            if url == URLS['binance']:
+                same_ex_barrier.wait()
+                return encode(DEPTH['binance'])
+            if 'premiumIndex' in url and not premium_waited.is_set():
+                premium_waited.set()
+                same_ex_barrier.wait()
+                return cold_response(url, timeout)
+            if url == URLS['gate']:
+                return encode(DEPTH['gate'])
+            return cold_response(url, timeout)
+
+        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io.close)
+        inst = leg('binance')
+        result = io.prepare([inst, leg('gate')], [], need_cold_insts=[inst],
+                            deadline_mono=time.monotonic() + .85)
+        self.assertFalse(result.errors)
+        self.assertTrue(all(result.books))
+        self.assertTrue(result.cold_ok)
+
+    def test_lanes_share_429_backoff_and_isolate_transient_errors(self):
+        now = 10.
+        opener = Mock(side_effect=[TimeoutError(), TimeoutError(), b'depth_ok',
+                                   (429, {'Retry-After': '30'}, b'')])
+        t = LiteTransport(transport_fn=opener, mono=lambda: now)
+        self.addCleanup(t.close)
+        self.assertIsNone(t.get('binance', '/ticker', deadline_mono=now + 1, lane='ticker'))
+        self.assertIsNone(t.get_warm('binance', '/warm', deadline_mono=now + 1))
+        # ticker/warm 的瞬态超时退避绝不能污染热路径 depth20 槽位。
+        self.assertEqual(t.get('binance', '/depth', deadline_mono=now + 1), b'depth_ok')
+        self.assertEqual(t._slots['binance'].blocked_until, 0)
+        # 任意泳道收到 429 后，全泳道必须共享限流退避。
+        now += 1.
+        self.assertIsNone(t.get('binance', '/ticker', deadline_mono=now + 1, lane='ticker'))
+        self.assertEqual(opener.call_count, 4)
+        self.assertIsNone(t.get('binance', '/depth', deadline_mono=now + 1))
+        self.assertIsNone(t.get('binance', '/cold', deadline_mono=now + 1, lane='cold'))
+        self.assertIsNone(t.get_warm('binance', '/warm', deadline_mono=now + 1))
+        self.assertIsNone(t.get_maint('binance', '/maint', deadline_mono=now + 1))
+        self.assertEqual(opener.call_count, 4)
+        self.assertEqual(t.snapshot_metrics()['circuit_open'], 4)
+
+    def test_prepare_diagnostic_counters_and_background_close_cleanup(self):
+        # 1. prepare 超时记 prepare_expired（可控时钟，消除 Windows 15.625ms 调度量化抖动）
+        now = 100.
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_block(url, timeout):
+            release.wait(2)
+            return None
+
+        io_timeout = FastIO(self.market, opener=slow_block, mono=lambda: now)
+        self.addCleanup(io_timeout.close)
+        # 即使受控时钟未推进，wait 到时退出且存在未完成任务，仍必计 prepare_expired。
+        res_timeout = io_timeout.prepare([leg('binance'), leg('gate')], [],
+                                         deadline_mono=now + .03)
+        self.assertEqual(res_timeout.books, (None, None))
+        self.assertEqual(io_timeout.snapshot_metrics()['prepare_expired'], 1)
+        self.assertEqual(io_timeout.snapshot_metrics()['prepare_cold_incomplete'], 0)
+        self.assertEqual(io_timeout.snapshot_metrics()['prepare_book_failed'], 0)
+
+        # 2. 未超时但冷数据与腿盘口失败时分别计数
+        def fail_some(url, timeout):
+            if url == URLS['binance']:
+                return encode(DEPTH['binance'])
+            return None
+
+        io_fail = self.make_io(fail_some)
+        res_fail = io_fail.prepare([leg('binance'), leg('gate')], [],
+                                   need_cold_insts=[leg('binance')],
+                                   deadline_mono=time.monotonic() + 1)
+        self.assertFalse(res_fail.cold_ok)
+        self.assertEqual(io_fail.snapshot_metrics()['prepare_expired'], 0)
+        self.assertEqual(io_fail.snapshot_metrics()['prepare_cold_incomplete'], 1)
+        self.assertEqual(io_fail.snapshot_metrics()['prepare_book_failed'], 1)
+
+        # 3. 后台预热队列满计数；线程池关闭拒绝不误计 warm_queue_full；排队 background flight 取消并回收 permit
+        block = threading.Event()
+        self.addCleanup(block.set)
+        io_warm = self.make_io(cold_response)
+        started_events = [threading.Event(), threading.Event()]
+
+        def hold_worker(ev):
+            ev.set()
+            block.wait(3)
+
+        running = [io_warm._submit_warm(hold_worker, ev) for ev in started_events]
+        self.assertTrue(all(running))
+        for ev in started_events:
+            self.assertTrue(ev.wait(1))
+        queued_flight = io_warm._flight(leg('binance'), time.monotonic() + 3, None, background=True)
+        # 再填满剩余 5 个 permit，合计 8 个 permit 满载，第 9 个触发 warm_queue_full=1。
+        extra = [io_warm._submit_warm(block.wait, 3) for _ in range(5)]
+        self.assertTrue(all(extra))
+        self.assertIsNone(io_warm._submit_warm(lambda: None))
+        self.assertEqual(io_warm.snapshot_metrics()['warm_queue_full'], 1)
+        # 关闭取消排队中的 queued_flight，占位 Future 应立返 False、_flights 清空且不误增 warm_queue_full。
+        io_warm.close()
+        self.assertFalse(queued_flight.result(1))
+        self.assertFalse(io_warm._flights)
+        self.assertIsNone(io_warm._submit_warm(lambda: None))
+        self.assertEqual(io_warm.snapshot_metrics()['warm_queue_full'], 1)
+        block.set()
+        for f in running:
+            f.result(1)
+        # 等待所有 done callback 释放 permit
+        deadline_rec = time.monotonic() + 1
+        while io_warm._warm_sem._value < 8 and time.monotonic() < deadline_rec:
+            time.sleep(.01)
+        self.assertEqual(io_warm._warm_sem._value, 8)
+
+    def test_blocked_background_warm_same_instrument_does_not_block_hot_cold_prepare(self):
+        # 覆盖 P1 #1：同一合约后台预热卡在 _warm_slots 时，前台 prepare 携带 need_cold_insts 仍走空闲 _cold_slots 秒过。
+        warm_started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        inst = leg('binance')
+        accounts = Mock(fee_snapshots={inst.market.key: FeeSnapshot('0.0004', NOW)},
+                        maker_fee_snapshots={inst.market.key: FeeSnapshot('0.0002', NOW)})
+
+        def fetch(url, timeout):
+            if url == URLS['binance']:
+                return encode(DEPTH['binance'])
+            if url == URLS['gate']:
+                return encode(DEPTH['gate'])
+            # 只有后台预热线程（exec-w7-warm）才模拟阻塞，证明前台热冷拉走独立槽位与线程。
+            if threading.current_thread().name.startswith('exec-w7-warm'):
+                warm_started.set()
+                release.wait(3)
+            return cold_response(url, timeout)
+
+        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io.close)
+        with ThreadPoolExecutor(max_workers=1) as callers:
+            warm_f = callers.submit(
+                io.refresh_cold, [inst],
+                deadline_mono=time.monotonic() + 3, accounts=accounts, background=True,
+            )
+            try:
+                self.assertTrue(warm_started.wait(1))
+                result = io.prepare(
+                    [inst, leg('gate')], [],
+                    need_cold_insts=[inst], accounts=accounts,
+                    deadline_mono=time.monotonic() + .85,
+                )
+            finally:
+                release.set()
+            warm_f.result(2)
+        self.assertFalse(result.errors)
+        self.assertTrue(all(result.books))
+        self.assertTrue(result.cold_ok)
+        self.assertEqual(io.snapshot_metrics()['prepare_expired'], 0)
+
+    def test_blocked_ticker_venue_does_not_head_of_line_block_other_venues(self):
+        # 覆盖 P1 #2：首家交易所 ticker 阻塞超时后，其余交易所仍可在同一轮通过多 worker ticker 池完成。
+        release = threading.Event()
+        self.addCleanup(release.set)
+        seen = []
+
+        def fetch(url, timeout):
+            if url == BATCH_URLS['binance']:
+                release.wait(3)
+                return b'[]'
+            seen.append(url)
+            return b'[]'
+
+        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io.close)
+        try:
+            self.assertIsNone(io.tickers('binance', time.monotonic() + .04))
+            for ex in ('bybit', 'okx', 'gate', 'bitget'):
+                self.assertEqual(io.tickers(ex, time.monotonic() + .5), b'[]')
+        finally:
+            release.set()
+        self.assertEqual(seen, [BATCH_URLS['bybit'], BATCH_URLS['okx'], BATCH_URLS['gate'], BATCH_URLS['bitget']])
+
+    def test_inflight_warm_aborts_account_reads_and_publish_after_close_or_cancel(self):
+        # 覆盖 P2 #1：在途预热阻塞在 Bitget OI 期间发生 cancel_background_warm() 或 close() 后，
+        # 解除阻塞不得再调用 fees() / prewarm_bitget_settings() 或写入 funding/OI 缓存。
+        for mode in ('cancel', 'close'):
+            with self.subTest(mode=mode):
+                oi_started = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+                self.market._current_rates.clear()
+                self.market._settlements.clear()
+                self.market._funding_versions.clear()
+
+                def fetch(url, timeout):
+                    if 'open-interest' in url:
+                        oi_started.set()
+                        release.wait(3)
+                    return cold_response(url, timeout)
+
+                io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+                self.addCleanup(io.close)
+                inst = leg('bitget')
+                accounts = Mock(fee_snapshots={}, maker_fee_snapshots={})
+                flight = io._flight(inst, time.monotonic() + 3, accounts, background=True)
+                try:
+                    self.assertTrue(oi_started.wait(1))
+                    if mode == 'cancel':
+                        io.cancel_background_warm()
+                    else:
+                        io.close()
+                finally:
+                    release.set()
+                self.assertFalse(flight.result(2))
+                accounts.fees.assert_not_called()
+                accounts.prewarm_bitget_settings.assert_not_called()
+                self.assertFalse(self.market._current_rates)
+                self.assertIsNone(io.cached_oi(inst))
+
+    def test_close_disconnect_race_always_closes_slot_connection(self):
+        # 覆盖 P2 #2：_request() 即将释放 slot.lock 前并发 close()，补偿清理仍保证断开连接。
+        t = LiteTransport(mono=lambda: 10.)
+        self.addCleanup(t.close)
+        slot = t._warm_slots['binance']
+        conn = MagicMock()
+        slot.conn = conn
+        in_read = threading.Event()
+        resume = threading.Event()
+        self.addCleanup(resume.set)
+
+        def fake_read(s, url, deadline):
+            in_read.set()
+            resume.wait(2)
+            return 200, {}, b'ok'
+
+        t._read = fake_read
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            f = pool.submit(t.get_warm, 'binance', '/test', deadline_mono=15.)
+            try:
+                self.assertTrue(in_read.wait(1))
+                # 此时 worker 仍持有 slot.lock，close() 的 non-blocking acquire 会跳过该槽位。
+                t.close()
+            finally:
+                resume.set()
+            f.result(2)
+        conn.close.assert_called_once()
+        self.assertIsNone(slot.conn)
+
+    def test_close_wakes_prepare_immediately_without_counting_prepare_expired(self):
+        # 覆盖 P2 #3：close() 取消排队任务并立即唤醒 prepare()，不阻塞到完整 deadline 也不误计 prepare_expired。
+        block = threading.Event()
+        self.addCleanup(block.set)
+        io = FastIO(self.market, opener=lambda url, timeout: (block.wait(3), b'{}')[1],
+                    max_workers=2, max_pending=8)
+        self.addCleanup(io.close)
+        holders_started = [threading.Event(), threading.Event()]
+
+        def hold_hot(ev):
+            ev.set()
+            block.wait(3)
+
+        holders = [io.transport.submit(hold_hot, ev) for ev in holders_started]
+        self.assertTrue(all(holders))
+        for ev in holders_started:
+            self.assertTrue(ev.wait(1))
+        prep_started = threading.Event()
+        orig_wait = io._wait_futures
+
+        def wrapped_wait(futures, deadline, **kw):
+            prep_started.set()
+            return orig_wait(futures, deadline, **kw)
+
+        io._wait_futures = wrapped_wait
+        with ThreadPoolExecutor(max_workers=1) as callers:
+            start = time.monotonic()
+            fut = callers.submit(io.prepare, [leg('binance'), leg('gate')], [],
+                                 deadline_mono=start + 2.0)
+            self.assertTrue(prep_started.wait(1))
+            io.close()
+            bundle = fut.result(1)
+            elapsed = time.monotonic() - start
+        block.set()
+        for h in holders:
+            h.result(1)
+        self.assertLess(elapsed, .5)
+        self.assertEqual(bundle.books, (None, None))
+        self.assertFalse(bundle.cold_ok)
+        self.assertEqual(io.snapshot_metrics()['prepare_expired'], 0)
+
+    def test_blocked_background_fee_flight_does_not_block_hot_prepare(self):
+        # 覆盖 R2 P1-1：后台预热阻塞在 accounts.fees() 时，前台同合约冷拉走独立热键不被阻塞。
+        warm_in_fee = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        inst = leg('binance')
+        key = inst.market.key
+        accounts = Mock(fee_snapshots={}, maker_fee_snapshots={})
+
+        def fees(insts, *, refresh_leverage=True):
+            if threading.current_thread().name.startswith('exec-w7-warm'):
+                warm_in_fee.set()
+                release.wait(3)
+                return {}
+            accounts.fee_snapshots[key] = FeeSnapshot('0.0004', NOW)
+            accounts.maker_fee_snapshots[key] = FeeSnapshot('0.0002', NOW)
+            return {key: '0.0004'}
+
+        accounts.fees = create_autospec(fees, side_effect=fees)
+
+        def fetch(url, timeout):
+            if url == URLS['binance']:
+                return encode(DEPTH['binance'])
+            if url == URLS['gate']:
+                return encode(DEPTH['gate'])
+            return cold_response(url, timeout)
+
+        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io.close)
+        with ThreadPoolExecutor(max_workers=1) as callers:
+            warm_f = callers.submit(io.refresh_cold, [inst],
+                                    deadline_mono=time.monotonic() + 3, accounts=accounts, background=True)
+            try:
+                self.assertTrue(warm_in_fee.wait(1))
+                res = io.prepare([inst, leg('gate')], [], need_cold_insts=[inst],
+                                 accounts=accounts, deadline_mono=time.monotonic() + .85)
+            finally:
+                release.set()
+            warm_f.result(2)
+        self.assertFalse(res.errors)
+        self.assertTrue(res.cold_ok)
+        self.assertFalse(io.fee_missing(inst, accounts))
+
+    def test_hot_cold_survives_background_funding_publish_version_race(self):
+        # 覆盖 R2 P1-2：后台先起并抢先发布递增 _funding_versions 后，并发普通前台复核已发布资费有效仍成功。
+        inst = leg('binance')
+        warm_in_oi = threading.Event()
+        hot_in_oi = threading.Event()
+        release_warm = threading.Event()
+        release_hot = threading.Event()
+        self.addCleanup(release_warm.set)
+        self.addCleanup(release_hot.set)
+
+        def fetch(url, timeout):
+            if url == URLS['binance']:
+                return encode(DEPTH['binance'])
+            if url == URLS['gate']:
+                return encode(DEPTH['gate'])
+            if 'openInterest' in url:
+                if threading.current_thread().name.startswith('exec-w7-warm'):
+                    warm_in_oi.set()
+                    release_warm.wait(2)
+                elif threading.current_thread().name.startswith('exec-fast'):
+                    hot_in_oi.set()
+                    release_hot.wait(2)
+            return cold_response(url, timeout)
+
+        io = FastIO(self.market, opener=fetch, max_workers=6, max_pending=24)
+        self.addCleanup(io.close)
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            warm_f = callers.submit(io.refresh_cold, [inst],
+                                    deadline_mono=time.monotonic() + 2, background=True)
+            self.assertTrue(warm_in_oi.wait(1))
+            hot_f = callers.submit(io.prepare, [inst, leg('gate')], [], need_cold_insts=[inst],
+                                   deadline_mono=time.monotonic() + 2)
+            self.assertTrue(hot_in_oi.wait(1))
+            # 先放行后台发布，再放行前台
+            release_warm.set()
+            self.assertTrue(warm_f.result(2)[inst.market.key])
+            release_hot.set()
+            bundle = hot_f.result(2)
+        self.assertFalse(bundle.errors)
+        self.assertTrue(bundle.cold_ok)
+        self.assertIsNotNone(io.cached_oi(inst))
+
+    def test_shared_future_wait_does_not_accumulate_callbacks_and_close_no_false_queue_full(self):
+        # 覆盖 R2 P2-7 与 P2-8：重复超时共享同一 Future 不累积回调；满载关闭后再提交不误计 queue_full。
+        block = threading.Event()
+        self.addCleanup(block.set)
+        io = FastIO(self.market, opener=lambda url, timeout: (block.wait(3), cold_response(url, timeout))[1],
+                    max_workers=1, max_pending=1)
+        self.addCleanup(io.close)
+        flight = io._flight(leg('binance'), time.monotonic() + 3, None)
+        for _ in range(10):
+            io._wait_futures([flight], time.monotonic() + .005)
+        self.assertLessEqual(len(flight._done_callbacks), 1)
+        self.assertEqual(len(io._future_waiters.get(flight, ())), 0)
+        # 满载状态下关闭后再次提交，不误增 queue_full
+        before_qf = io.snapshot_metrics()['queue_full']
+        io.close()
+        self.assertIsNone(io.transport.submit(lambda: None))
+        self.assertEqual(io.snapshot_metrics()['queue_full'], before_qf)
+        block.set()
+
+    def test_injected_mono_clock_aligns_with_cold_publish_and_stale_warm_gen_rejected(self):
+        # 覆盖 R2 P2-2 与 P2-9：注入受控单调时钟时 refresh_cold 正常发布；过时 warm_gen 被直接拒绝。
+        now = 100.
+        io = FastIO(self.market, opener=cold_response, mono=lambda: now)
+        self.addCleanup(io.close)
+        inst = leg('binance')
+        stale_gen = io.current_warm_gen()
+        io.cancel_background_warm()
+        self.assertFalse(io.refresh_cold([inst], deadline_mono=now + 2, background=True,
+                                         warm_gen=stale_gen)[inst.market.key])
+        self.assertTrue(io.refresh_cold([inst], deadline_mono=now + 2, background=True,
+                                        warm_gen=io.current_warm_gen())[inst.market.key])
+
 
 if __name__ == '__main__':
     unittest.main()

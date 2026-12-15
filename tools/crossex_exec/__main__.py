@@ -780,6 +780,9 @@ class Phase3Coordinator:
             self._w7_warming.cancel()
         self._w7_warm.clear()
         if self.fast_io is not None:
+            cancel_warm = getattr(self.fast_io, 'cancel_background_warm', None)
+            if callable(cancel_warm):
+                cancel_warm()
             self.fast_io.prune_oi(valid_keys=set() if self._w7['sentinel_mode'] == 'off' else None)
         if self.sentinel is not None:
             self.sentinel.configure_polling(paused=True, prewarm_enabled=False)
@@ -872,10 +875,14 @@ class Phase3Coordinator:
             self.sentinel.configure_polling(interval_s=3. if self.mem_gate == 'soft' else 1.,
                                             paused=paused, prewarm_enabled=self.mem_gate == 'normal' and not paused)
             self._w7_polling = polling
-        if self.mem_gate != 'normal':
+        if paused or self.mem_gate != 'normal':
             self._w7_warm.clear()
             if self._w7_warming is not None:
                 self._w7_warming.cancel()
+            if self.fast_io is not None:
+                cancel_warm = getattr(self.fast_io, 'cancel_background_warm', None)
+                if callable(cancel_warm):
+                    cancel_warm()
 
     def _ensure_w7_session(self):
         if self.ws is None:
@@ -940,9 +947,19 @@ class Phase3Coordinator:
             if pair.get('state') == 'OPEN' and lease.state == BOUND:
                 table.pin(lease.lease_id, pid)
 
+    _W7_FAST_IO_WORKERS = 6
+    _W7_FAST_IO_PENDING = 24
+    _W7_PREPARE_HOT_BUDGET_S = .50
+    _W7_PREPARE_COLD_BUDGET_S = .85
+
+    def _new_w7_fast_io(self):
+        return FastIO(self.engine.market,
+                      max_workers=self._W7_FAST_IO_WORKERS,
+                      max_pending=self._W7_FAST_IO_PENDING)
+
     def _ensure_w7_io(self):
         if self.fast_io is None:
-            self.fast_io = FastIO(self.engine.market)
+            self.fast_io = self._new_w7_fast_io()
         if self._w7_pool is None:
             # Keep waits separate from FastIO's workers.
             self._w7_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='exec-prepare')
@@ -987,11 +1004,12 @@ class Phase3Coordinator:
                                                      received_mono=stamp))
             peers.append(inst)
         cold = tuple(i for i in legs if self._w7_needs_cold(i))
+        budget_s = self._W7_PREPARE_COLD_BUDGET_S if cold else self._W7_PREPARE_HOT_BUDGET_S
         future = self._w7_pool.submit(self.fast_io.prepare, legs, peers, ws_peer_books=ws_books,
                                       need_cold_insts=cold, accounts=self.engine.accounts,
                                       mapping_at=getattr(plan, 'mapping_at', self._w7_plan_mapping_at),
                                       mapping_rev=getattr(plan, 'mapping_rev', None),
-                                      deadline_mono=time.monotonic() + .4)
+                                      deadline_mono=time.monotonic() + budget_s)
         options = (dict(post_leverage=True, expected_stop_epoch=reprepare['stop_epoch'])
                    if reprepare is not None else {})
         self._w7_pending[future] = (hint, gen, options)
@@ -1008,7 +1026,15 @@ class Phase3Coordinator:
             warm = [mapping[k] for k in self._w7_warm.pop()[:2] if k in mapping]
         if warm:
             self._w7_next_warm = now + 1.
-            self._w7_warming = self._w7_pool.submit(self.fast_io.refresh_cold, warm, accounts=self.engine.accounts)
+            extra = dict(background=True)
+            get_gen = getattr(self.fast_io, 'current_warm_gen', None)
+            if callable(get_gen):
+                gen = get_gen()
+                if type(gen) is int:
+                    extra['warm_gen'] = gen
+            warm_opts = _supported_options(self.fast_io.refresh_cold, **extra)
+            self._w7_warming = self._w7_pool.submit(
+                self.fast_io.refresh_cold, warm, accounts=self.engine.accounts, **warm_opts)
 
     def _renew_w7_funding(self):
         now = time.monotonic()
@@ -1037,7 +1063,7 @@ class Phase3Coordinator:
             due.append(inst)
         if due:
             if self.fast_io is None:
-                self.fast_io = FastIO(self.engine.market)
+                self.fast_io = self._new_w7_fast_io()
             if self._w7_maintenance_pool is None:
                 self._w7_maintenance_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='exec-renew')
             self._w7_renewal = self._w7_maintenance_pool.submit(
@@ -1100,21 +1126,44 @@ class Phase3Coordinator:
         self._warm_w7(gate.allowed)
 
     def close(self, timeout=1.):
-        if self.sentinel is None and self.fast_io is None:
+        if (self.sentinel is None and self.fast_io is None
+                and self._w7_pool is None and self._w7_maintenance_pool is None):
             return True
         deadline = _MONOTONIC() + max(0., timeout)
         self._invalidate_w7()
-        stopped = self.sentinel is None or self.sentinel.stop(timeout=timeout)
+        # 两阶段关闭：先并行发出 sentinel/外层池/fast_io 关闭信号，再按统一 deadline 等待退出。
+        if self.sentinel is not None:
+            self.sentinel.stop(timeout=0)
         if self._w7_pool is not None:
-            stopped = _shutdown_pool(self._w7_pool, deadline, cancel=True) and stopped
+            self._w7_pool.shutdown(wait=False, cancel_futures=True)
         if self._w7_maintenance_pool is not None:
-            stopped = _shutdown_pool(self._w7_maintenance_pool, deadline, cancel=True) and stopped
-            self._w7_maintenance_pool = None
+            self._w7_maintenance_pool.shutdown(wait=False, cancel_futures=True)
         if self.fast_io is not None:
-            self.fast_io.close()
-        self.sentinel = self.fast_io = self._w7_pool = None
+            begin_close = getattr(self.fast_io, 'begin_close', None)
+            if callable(begin_close):
+                begin_close()
+        sentinel_stopped = self.sentinel is None or self.sentinel.stop(timeout=max(0., deadline - _MONOTONIC()))
+        if sentinel_stopped:
+            self.sentinel = None
+        fast_stopped = True
+        if self.fast_io is not None:
+            close_opts = _supported_options(self.fast_io.close, timeout=max(0., deadline - _MONOTONIC()))
+            res = self.fast_io.close(**close_opts)
+            fast_stopped = res is not False
+            if fast_stopped:
+                self.fast_io = None
+        w7_pool_stopped = True
+        if self._w7_pool is not None:
+            w7_pool_stopped = _shutdown_pool(self._w7_pool, deadline, cancel=True)
+            if w7_pool_stopped:
+                self._w7_pool = None
+        maint_pool_stopped = True
+        if self._w7_maintenance_pool is not None:
+            maint_pool_stopped = _shutdown_pool(self._w7_maintenance_pool, deadline, cancel=True)
+            if maint_pool_stopped:
+                self._w7_maintenance_pool = None
         self._w7_pending.clear()
-        return stopped
+        return sentinel_stopped and fast_stopped and w7_pool_stopped and maint_pool_stopped
 
     def _has_active_maker(self):
         active_maker_fn = getattr(self.engine, 'active_maker_pair', None)

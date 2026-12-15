@@ -1,6 +1,6 @@
 """Wave 7 public REST evidence. No engine, order, or shared public scheduler access."""
 from collections import OrderedDict
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import http.client
@@ -18,7 +18,7 @@ import zlib
 
 from tools.fill_sim.core import Book
 from .baseline import BATCH_URLS
-from .market import (ColdReads, OI_DATA_ERRORS, _parse_instrument_oi,
+from .market import (ColdReads, LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi,
                      _parse_retry_after_seconds, check_response, parse_execution_book)
 
 
@@ -71,6 +71,9 @@ class _Slot:
             self.conn = None
 
 
+_POOL_CLOSED = object()
+
+
 def _bounded_submit(pool, permits, fn, *args):
     if not permits.acquire(blocking=False):
         return None
@@ -78,9 +81,25 @@ def _bounded_submit(pool, permits, fn, *args):
         future = pool.submit(fn, *args)
     except RuntimeError:
         permits.release()
-        return None
+        return _POOL_CLOSED
     future.add_done_callback(lambda _: permits.release())
     return future
+
+
+def _join_pool_threads(pool, deadline):
+    threads = tuple(pool._threads)
+    current = threading.current_thread()
+    if deadline is not None:
+        for thread in threads:
+            if thread is current:
+                continue
+            thread.join(max(0., deadline - time.monotonic()))
+    return not any(thread.is_alive() for thread in threads)
+
+
+def _shutdown_pool(pool, deadline):
+    pool.shutdown(wait=False, cancel_futures=True)
+    return _join_pool_threads(pool, deadline)
 
 
 _MAX_RAW_BYTES = 1_500_000
@@ -150,32 +169,53 @@ class _DeadlineSocket:
 class LiteTransport:
     """opener/transport_fn(url, timeout=seconds) returns bytes or (status, headers, bytes)."""
 
-    def __init__(self, opener=None, *, transport_fn=None, mono=time.monotonic, clock=time.time):
+    def __init__(self, opener=None, *, transport_fn=None, mono=time.monotonic, clock=time.time,
+                 max_workers=6, max_pending=8):
+        if (type(max_workers) is not int or type(max_pending) is not int
+                or max_workers < 1 or max_pending < 1):
+            raise ValueError('invalid_pool_limits')
         self._open = transport_fn or opener
         self._mono, self._clock = mono, clock
         self._slots = {ex: _Slot(_Budget(rate)) for ex, rate in _RATES.items()}
-        # Share the token bucket and all 429 backoffs, but isolate transport failures.
+        # 共享单所令牌桶与 429 退避，隔离各泳道 HTTPS 连接与瞬态传输故障退避。
         self._maint_slots = {ex: _Slot(slot.budget) for ex, slot in self._slots.items()}
+        self._cold_slots = {ex: _Slot(slot.budget) for ex, slot in self._slots.items()}
+        self._warm_slots = {ex: _Slot(slot.budget) for ex, slot in self._slots.items()}
+        self._ticker_slots = {ex: _Slot(slot.budget) for ex, slot in self._slots.items()}
         self._maint_sem = threading.BoundedSemaphore(8)
+        self._warm_sem = threading.BoundedSemaphore(8)
+        self._ticker_sem = threading.BoundedSemaphore(6)
         self._lock = threading.Lock()
         self._metrics = dict(requests=0, errors=0, rate_limited=0, circuit_open=0, bytes_read=0,
                              payload_too_large=0, queue_full=0)
-        self._pending_sem = threading.BoundedSemaphore(8)
+        self._pending_sem = threading.BoundedSemaphore(max_pending)
         self._closed = False
-        # Share the two workers with FastIO. Direct calls also have a bounded
-        # wait for DNS, TLS, trickling bodies and uncooperative recording hooks.
+        # 与 FastIO 共享热路径工作线程，同时用独立多 worker ticker 池隔离大包轮询并防止单所队头阻塞。
         self._local = threading.local()
-        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='exec-fast',
-                                       initializer=self._enter_worker)
+        self.pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='exec-fast',
+                                       initializer=self._enter_worker, initargs=('hot',))
+        self._ticker_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='exec-ticker',
+                                               initializer=self._enter_worker, initargs=('ticker',))
 
-    def _enter_worker(self):
+    def _enter_worker(self, lane='hot'):
         self._local.worker = True
+        self._local.lane = lane
+
+    def _submit_to(self, pool, permits, fn, *args):
+        if self._closed:
+            return None
+        future = _bounded_submit(pool, permits, fn, *args)
+        if future is None:
+            with self._lock:
+                if not self._closed:
+                    self._metrics['queue_full'] += 1
+            return None
+        if future is _POOL_CLOSED:
+            return None
+        return future
 
     def submit(self, fn, *args):
-        future = _bounded_submit(self.pool, self._pending_sem, fn, *args)
-        if future is None:
-            self._count(queue_full=1)
-        return future
+        return self._submit_to(self.pool, self._pending_sem, fn, *args)
 
     def _count(self, **changes):
         with self._lock:
@@ -267,21 +307,51 @@ class LiteTransport:
             if conn.sock is wrapper:
                 conn.sock = sock
 
-    def get(self, ex, path, params=None, *, weight=1, deadline_mono):
-        return self._get(ex, path, params, weight, deadline_mono, maintenance=False)
+    def get(self, ex, path, params=None, *, weight=1, deadline_mono, lane=None):
+        if lane in (None, 'hot'):
+            return self._get(ex, path, params, weight, deadline_mono,
+                             slots=self._slots, pool=self.pool, permits=self._pending_sem, worker_lane='hot')
+        if lane == 'cold':
+            return self._get(ex, path, params, weight, deadline_mono,
+                             slots=self._cold_slots, pool=self.pool, permits=self._pending_sem, worker_lane='hot')
+        if lane == 'ticker':
+            return self._get(ex, path, params, weight, deadline_mono,
+                             slots=self._ticker_slots, pool=self._ticker_pool, permits=self._ticker_sem,
+                             worker_lane='ticker')
+        raise ValueError('unknown_lane')
 
     def get_maint(self, ex, path, params=None, *, weight=1, deadline_mono):
+        if self._closed:
+            return None
         # Already on FastIO's dedicated worker. Never enqueue behind depth/OI.
         if not self._maint_sem.acquire(blocking=False):
-            self._count(queue_full=1)
+            with self._lock:
+                if not self._closed:
+                    self._metrics['queue_full'] += 1
             return None
         try:
-            return self._get(ex, path, params, weight, deadline_mono, maintenance=True)
+            return self._get(ex, path, params, weight, deadline_mono, slots=self._maint_slots, direct=True)
         finally:
             self._maint_sem.release()
 
-    def _get(self, ex, path, params, weight, deadline_mono, *, maintenance):
-        if ex not in self._slots or self._closed or not math.isfinite(weight) or weight <= 0:
+    def get_warm(self, ex, path, params=None, *, weight=1, deadline_mono, cancelled=None):
+        if self._closed or (cancelled and cancelled()):
+            return None
+        # 运行在 FastIO 独立后台预热线程上，绝不与热路径 prepare 争抢槽位和线程。
+        if not self._warm_sem.acquire(blocking=False):
+            with self._lock:
+                if not self._closed:
+                    self._metrics['queue_full'] += 1
+            return None
+        try:
+            return self._get(ex, path, params, weight, deadline_mono,
+                             slots=self._warm_slots, direct=True, cancelled=cancelled)
+        finally:
+            self._warm_sem.release()
+
+    def _get(self, ex, path, params, weight, deadline_mono, *, slots, direct=False,
+             pool=None, permits=None, worker_lane='hot', cancelled=None):
+        if ex not in self._slots or self._closed or (cancelled and cancelled()) or not math.isfinite(weight) or weight <= 0:
             return None
         url = 'https://' + _HOSTS[ex] + path if path.startswith('/') else path
         parts = urlsplit(url)
@@ -300,11 +370,10 @@ class LiteTransport:
                     self._metrics['errors'] += 1
                     failed = True
 
-        slots = self._maint_slots if maintenance else self._slots
-        args = (slots[ex], url, weight, deadline_mono, fail)
+        args = (slots[ex], url, weight, deadline_mono, fail, cancelled)
         try:
             self._remaining(deadline_mono)
-            if maintenance or getattr(self._local, 'worker', False):
+            if direct or getattr(self._local, 'lane', None) == worker_lane:
                 return self._request(*args)
             def queued_request():
                 # A timed-out waiter leaves its queue permit with the worker.
@@ -313,7 +382,7 @@ class LiteTransport:
                         return None
                 return self._request(*args)
 
-            future = self.submit(queued_request)
+            future = self._submit_to(pool or self.pool, permits or self._pending_sem, queued_request)
             if future is None:
                 fail()
                 return None
@@ -325,7 +394,7 @@ class LiteTransport:
             fail()
             return None
 
-    def _request(self, slot, url, weight, deadline, fail):
+    def _request(self, slot, url, weight, deadline, fail, cancelled=None):
         left = deadline - self._mono()
         if left <= 0 or not slot.lock.acquire(timeout=left):
             fail()
@@ -333,10 +402,13 @@ class LiteTransport:
         budget = slot.budget
         try:
             now = self._mono()
-            if self._closed or now >= deadline:
+            if self._closed or now >= deadline or (cancelled and cancelled()):
                 fail()
                 return None
             for attempt in range(2):
+                if self._closed or (cancelled and cancelled()) or self._mono() >= deadline:
+                    fail()
+                    return None
                 with budget.lock:
                     now = self._mono()
                     if now < max(budget.rate_limited_until, slot.blocked_until):
@@ -356,7 +428,7 @@ class LiteTransport:
                     break
                 except (ConnectionError, http.client.HTTPException):
                     slot.disconnect()
-                    if attempt or not reused or self._mono() >= deadline:
+                    if attempt or not reused or self._closed or (cancelled and cancelled()) or self._mono() >= deadline:
                         raise
             self._count(bytes_read=len(body))
             if status == 429:
@@ -393,16 +465,36 @@ class LiteTransport:
             if self._closed:
                 slot.disconnect()
             slot.lock.release()
+            # 补偿释放锁前与 close() 并发交错的断连窗口，确保至少一方断开连接。
+            if self._closed and slot.lock.acquire(blocking=False):
+                try:
+                    slot.disconnect()
+                finally:
+                    slot.lock.release()
 
-    def close(self):
-        self._closed = True
+    def begin_close(self):
+        with self._lock:
+            self._closed = True
         self.pool.shutdown(wait=False, cancel_futures=True)
-        for slot in (*self._slots.values(), *self._maint_slots.values()):
+        self._ticker_pool.shutdown(wait=False, cancel_futures=True)
+
+    def _disconnect_all_slots(self):
+        for slot in (*self._slots.values(), *self._maint_slots.values(),
+                     *self._cold_slots.values(), *self._warm_slots.values(),
+                     *self._ticker_slots.values()):
             if slot.lock.acquire(blocking=False):
                 try:
                     slot.disconnect()
                 finally:
                     slot.lock.release()
+
+    def close(self, timeout=None):
+        self.begin_close()
+        deadline = None if timeout is None else time.monotonic() + max(0., timeout)
+        stopped = _join_pool_threads(self.pool, deadline)
+        stopped = _join_pool_threads(self._ticker_pool, deadline) and stopped
+        self._disconnect_all_slots()
+        return stopped
 
 
 @dataclass(frozen=True)
@@ -443,40 +535,179 @@ class FastBundle:
 
 
 class FastIO:
-    def __init__(self, market, transport=None, *, opener=None, transport_fn=None):
+    def __init__(self, market, transport=None, *, opener=None, transport_fn=None,
+                 max_workers=6, max_pending=8, mono=None):
         self.market = market
-        self.transport = transport or LiteTransport(opener, transport_fn=transport_fn)
+        self.transport = transport or LiteTransport(
+            opener, transport_fn=transport_fn,
+            mono=time.monotonic if mono is None else mono,
+            max_workers=max_workers, max_pending=max_pending,
+        )
         self._pool = (self.transport.pool if isinstance(self.transport, LiteTransport)
                       else ThreadPoolExecutor(max_workers=2, thread_name_prefix='exec-fast'))
+        self._mono = mono
         self._lock = threading.Lock()
         self._closed = False
+        self._warm_gen = 0
+        self._waiters = set()
+        self._warm_waiters = set()
+        self._waiter_lock = threading.Lock()
+        self._future_waiters = {}
         self._flights = {}
         self._oi = OrderedDict()
+        self._oi_source_at = {}
         self._oi_valid_keys = None
         self._submit = self.transport.submit if isinstance(self.transport, LiteTransport) else self._pool.submit
         self._maint_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='exec-w7-maint')
         self._maint_sem = threading.BoundedSemaphore(8)
+        self._warm_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='exec-w7-warm')
+        self._warm_sem = threading.BoundedSemaphore(8)
         self._fee_slot = _Budget(6)
         self._fee_flights = {}
         self._fee_metrics = dict(fee_refresh_ok=0, fee_refresh_failed=0)
+        self._io_metrics = dict(prepare_expired=0, prepare_cold_incomplete=0,
+                                prepare_book_failed=0, warm_queue_full=0)
+
+    def _now_mono(self):
+        return time.monotonic() if self._mono is None else self._mono()
+
+    def _publish_deadline(self, deadline):
+        if self._mono is None:
+            return deadline
+        rem = deadline - self._now_mono()
+        if not math.isfinite(rem) or rem <= 0:
+            return -1.
+        return time.monotonic() + rem
+
+    def current_warm_gen(self):
+        with self._lock:
+            return self._warm_gen
+
+    def cancel_background_warm(self):
+        with self._lock:
+            self._warm_gen += 1
+            waiters = tuple(self._warm_waiters)
+        for ev in waiters:
+            ev.set()
+
+    def _flight_cancelled(self, background, warm_gen):
+        return self._closed or (background and warm_gen is not None and warm_gen != self._warm_gen)
+
+    def _dispatch_future_done(self, future):
+        with self._waiter_lock:
+            callbacks = tuple(self._future_waiters.pop(future, ()))
+        for cb in callbacks:
+            cb(future)
+
+    def _wait_futures(self, futures, deadline, *, warm_gen=None):
+        items = tuple(futures)
+        if not items:
+            aborted = self._closed or (warm_gen is not None and warm_gen != self._warm_gen)
+            return set(), set(), aborted
+        pending = len(items)
+        all_done = threading.Event()
+        done_lock = threading.Lock()
+        seen = set()
+
+        def on_done(f):
+            nonlocal pending
+            with done_lock:
+                if f in seen:
+                    return
+                seen.add(f)
+                pending -= 1
+                if pending == 0:
+                    all_done.set()
+
+        # 每个共享 Future 仅注册一次完成回调，退出时注销等待者，避免重复超时累积闭包泄漏。
+        registered = []
+        to_attach = []
+        already_done = []
+        with self._waiter_lock:
+            for f in items:
+                if f.done():
+                    already_done.append(f)
+                    continue
+                bucket = self._future_waiters.get(f)
+                if bucket is None:
+                    bucket = set()
+                    self._future_waiters[f] = bucket
+                    to_attach.append(f)
+                bucket.add(on_done)
+                registered.append(f)
+        for f in already_done:
+            on_done(f)
+        for f in to_attach:
+            f.add_done_callback(self._dispatch_future_done)
+
+        with self._lock:
+            aborted = self._closed or (warm_gen is not None and warm_gen != self._warm_gen)
+            if aborted:
+                all_done.set()
+            else:
+                self._waiters.add(all_done)
+                if warm_gen is not None:
+                    self._warm_waiters.add(all_done)
+        try:
+            while not all_done.is_set():
+                if self._closed or (warm_gen is not None and warm_gen != self._warm_gen):
+                    break
+                before = self._now_mono()
+                rem = deadline - before
+                if not math.isfinite(rem) or rem <= 0:
+                    break
+                if not all_done.wait(timeout=rem) and self._mono is not None and self._now_mono() <= before:
+                    break
+        finally:
+            with self._lock:
+                self._waiters.discard(all_done)
+                if warm_gen is not None:
+                    self._warm_waiters.discard(all_done)
+            with self._waiter_lock:
+                for f in registered:
+                    bucket = self._future_waiters.get(f)
+                    if bucket is not None:
+                        bucket.discard(on_done)
+
+        done = {f for f in items if f.done()}
+        not_done = set(items) - done
+        aborted = self._closed or (warm_gen is not None and warm_gen != self._warm_gen)
+        return done, not_done, aborted
 
     def tickers(self, ex, deadline_mono):
         if ex not in _RATES:
             return None
-        return self.transport.get(ex, BATCH_URLS[ex], None, weight=5 if ex == 'binance' else 1,
+        weight = 5 if ex == 'binance' else 1
+        if isinstance(self.transport, LiteTransport):
+            return self.transport.get(ex, BATCH_URLS[ex], None, weight=weight,
+                                      deadline_mono=deadline_mono, lane='ticker')
+        return self.transport.get(ex, BATCH_URLS[ex], None, weight=weight,
                                   deadline_mono=deadline_mono)
+
+    def _submit_warm(self, fn, *args):
+        if self._closed:
+            return None
+        future = _bounded_submit(self._warm_pool, self._warm_sem, fn, *args)
+        if future is None:
+            with self._lock:
+                if not self._closed:
+                    self._io_metrics['warm_queue_full'] += 1
+            return None
+        if future is _POOL_CLOSED:
+            return None
+        return future
 
     def depth20(self, inst, deadline_mono):
         m = inst.market
         url = depth20_url(m)
         if not url:
             return None, None, 'unsupported_exchange'
-        if not math.isfinite(deadline_mono) or time.monotonic() >= deadline_mono:
+        if not math.isfinite(deadline_mono) or self._now_mono() >= deadline_mono:
             return None, None, 'timeout'
         try:
             raw = self.transport.get(m.exchange, url, None, weight=2 if m.exchange == 'binance' else 1,
                                      deadline_mono=deadline_mono)
-            wall, mono = self.market.clock(), time.monotonic()
+            wall, mono = self.market.clock(), self._now_mono()
             if mono >= deadline_mono:
                 return None, None, 'timeout'
             if raw is None:
@@ -484,7 +715,7 @@ class FastIO:
             if not _valid_stamp(mono) or not _valid_stamp(wall):
                 return None, None, 'invalid_timestamp'
             book = inst.common_book(parse_execution_book(m, inst.spec, json.loads(raw), wall))
-            if time.monotonic() >= deadline_mono:
+            if self._now_mono() >= deadline_mono:
                 return None, None, 'timeout'
             book.source = 'rest_lite'
             return book, mono, None
@@ -499,27 +730,29 @@ class FastIO:
             if (not 0 <= now - at < 120
                     or self._oi_valid_keys is not None and key not in self._oi_valid_keys):
                 del self._oi[key]
+                self._oi_source_at.pop(key, None)
                 removed += 1
         return removed
 
     def prune_oi(self, valid_keys=None, now=None) -> int:
-        now = self.market.clock() if now is None else now
         with self._lock:
+            cur = self.market.clock() if now is None else now
             if valid_keys is not None:
                 # Also fence late completions from workers on the previous directory.
                 self._oi_valid_keys = frozenset(valid_keys)
-            return self._prune_oi_locked(now)
+            return self._prune_oi_locked(cur)
 
     def cached_oi(self, inst):
         """Detached raw evidence for a later value_open_interests call with real prices."""
         key = inst.market.key
-        now = self.market.clock()
         with self._lock:
+            now = self.market.clock()
             entry = self._oi.get(key)
             if entry is None:
                 return None
             if not 0 <= now - entry[0] < 120:
                 del self._oi[key]
+                self._oi_source_at.pop(key, None)
                 return None
             self._oi.move_to_end(key)
         try:
@@ -529,6 +762,7 @@ class FastIO:
             with self._lock:
                 if self._oi.get(key) is entry:
                     del self._oi[key]
+                    self._oi_source_at.pop(key, None)
             return None
 
     def fee_missing(self, inst, accounts, now=None) -> bool:
@@ -565,34 +799,49 @@ class FastIO:
                     return True
         return not fresh(taker, ttl('taker_fee', ttl('fee', 300)))
 
-    def _prefetch_fee(self, inst, deadline, accounts):
+    def _prefetch_fee(self, inst, deadline, accounts, cancelled=None, *, background=False):
+        if self._closed or (cancelled and cancelled()):
+            return False
         if not self.fee_missing(inst, accounts):
             return True
         fees = getattr(accounts, 'fees', None)
         if not callable(fees):
             return False
         key = inst.market.key
-        # Forced and ordinary funding flights share the same account read.
-        flight_key = id(accounts), key
+        # 手续费单飞区分前后台归属：热路径保持 (id(accounts), key)，后台用独立键且可复用在途热路径。
+        hot_key = id(accounts), key
+        flight_key = (id(accounts), key, 'warm') if background else hot_key
         with self._lock:
-            now = time.monotonic()
-            if now >= deadline:
+            now = self._now_mono()
+            if now >= deadline or self._closed or (cancelled and cancelled()):
                 return False
-            existing = self._fee_flights.get(flight_key)
+            existing = None
+            if background and hot_key in self._fee_flights:
+                existing = self._fee_flights[hot_key]
+            if existing is None:
+                existing = self._fee_flights.get(flight_key)
             if existing is None:
                 if not self._fee_slot.admit(now, 1):
                     self._fee_metrics['fee_refresh_failed'] += 1
                     return False
                 self._fee_flights[flight_key] = threading.Event()
         if existing is not None:
-            return (existing.wait(max(0, deadline - time.monotonic()))
+            while not existing.is_set():
+                if self._closed or (cancelled and cancelled()):
+                    return False
+                rem = deadline - self._now_mono()
+                if not math.isfinite(rem) or rem <= 0:
+                    return False
+                existing.wait(timeout=min(.05, rem))
+            return (not self._closed
+                    and not (cancelled and cancelled())
                     and not self.fee_missing(inst, accounts))
 
         ok = False
         try:
             params = inspect.signature(fees).parameters
             options = {'refresh_leverage': False} if 'refresh_leverage' in params else {}
-            if time.monotonic() < deadline:
+            if self._now_mono() < deadline and not self._closed and not (cancelled and cancelled()):
                 if self.fee_missing(inst, accounts):
                     fees([inst], **options)
                 ok = not self.fee_missing(inst, accounts)
@@ -605,15 +854,33 @@ class FastIO:
                 self._fee_flights.pop(flight_key).set()
         return ok
 
-    def _funding_reads(self, inst, deadline, force_refresh, get):
+    def _published_funding_fresh(self, inst):
+        try:
+            now = self.market.clock()
+            row, = self.market.phase3_funding([inst], now, cache_only=True)
+        except Exception:
+            return False
+        if not isinstance(row, Mapping):
+            return False
+        captured_at = row.get('captured_at')
+        history_at = row.get('history_captured_at')
+        next_at = row.get('next')
+        return (bool(row.get('history_ok'))
+                and _valid_stamp(captured_at) and 0 <= now - captured_at < LIVE_FUNDING_TTL
+                and _valid_stamp(history_at) and 0 <= now - history_at < LIVE_FUNDING_TTL
+                and _valid_stamp(next_at) and now < next_at - 5)
+
+    def _funding_reads(self, inst, deadline, force_refresh, get, cancelled=None):
         m = inst.market
-        if not depth20_url(m) or time.monotonic() >= deadline:
+        if not depth20_url(m) or self._now_mono() >= deadline or (cancelled and cancelled()):
             return None
 
         def fetch(ex, url):
-            if time.monotonic() >= deadline:
+            if self._now_mono() >= deadline or (cancelled and cancelled()):
                 raise TimeoutError
             raw = get(ex, url, None, weight=1, deadline_mono=deadline)
+            if cancelled and cancelled():
+                raise TimeoutError
             if raw is None:
                 raise OSError('cold_request_failed')
             data = json.loads(raw)
@@ -625,55 +892,121 @@ class FastIO:
         return reads
 
     def _funding_only(self, inst, deadline, force_refresh):
+        if self._closed:
+            return False
         get = getattr(self.transport, 'get_maint', None) or self.transport.get
-        reads = self._funding_reads(inst, deadline, force_refresh, get)
-        return reads is not None and reads.publish(inst, deadline)
+        reads = self._funding_reads(inst, deadline, force_refresh, get, lambda: self._closed)
+        return reads is not None and not self._closed and reads.publish(inst, self._publish_deadline(deadline))
 
-    def _refresh_one(self, inst, deadline, accounts, force_refresh=False):
+    def _refresh_one(self, inst, deadline, accounts, force_refresh=False, background=False, warm_gen=None):
+        cancelled = lambda: self._flight_cancelled(background, warm_gen)
+        if cancelled():
+            return False
         m = inst.market
-        reads = self._funding_reads(inst, deadline, force_refresh, self.transport.get)
-        if reads is None:
+        if background:
+            if isinstance(self.transport, LiteTransport):
+                def get(ex, path, params=None, *, weight=1, deadline_mono):
+                    return self.transport.get_warm(ex, path, params, weight=weight,
+                                                   deadline_mono=deadline_mono, cancelled=cancelled)
+            else:
+                get = getattr(self.transport, 'get_warm', None) or self.transport.get
+        elif isinstance(self.transport, LiteTransport):
+            def get(ex, path, params=None, *, weight=1, deadline_mono):
+                return self.transport.get(ex, path, params, weight=weight,
+                                          deadline_mono=deadline_mono, lane='cold')
+        else:
+            get = self.transport.get
+        reads = self._funding_reads(inst, deadline, force_refresh, get, cancelled)
+        if reads is None or cancelled():
             return False
         raw = self.cached_oi(inst)
         fetched_at = None
         if raw is None:
-            raw, = reads.open_interest_payloads([inst], timeout=deadline - time.monotonic())
-            if not raw or time.monotonic() >= deadline:
+            raw, = reads.open_interest_payloads([inst], timeout=deadline - self._now_mono())
+            if not raw or self._now_mono() >= deadline or cancelled():
                 return False
             fetched_at = self.market.clock()
-        if accounts is not None and time.monotonic() < deadline:
-            self._prefetch_fee(inst, deadline, accounts)
-        if m.exchange == 'bitget' and accounts is not None:
+        if accounts is not None and self._now_mono() < deadline and not cancelled():
+            self._prefetch_fee(inst, deadline, accounts, cancelled=cancelled, background=background)
+        if m.exchange == 'bitget' and accounts is not None and not cancelled():
             prewarm = getattr(accounts, 'prewarm_bitget_settings', None)
-            if callable(prewarm) and time.monotonic() < deadline:
+            if callable(prewarm) and self._now_mono() < deadline and not cancelled():
                 prewarm(inst.symbol)
+        if cancelled():
+            return False
+        oi_source_at = None
         if fetched_at is None:
             if self.cached_oi(inst) is None:
                 return False
         else:
-            _parse_instrument_oi(inst, raw, None, self.market.clock())
-        if not reads.publish(inst, deadline):
+            parsed_oi = _parse_instrument_oi(inst, raw, None, self.market.clock())
+            if isinstance(parsed_oi, Mapping) and _valid_stamp(parsed_oi.get('at')):
+                oi_source_at = float(parsed_oi['at'])
+        if cancelled():
             return False
+        try:
+            published = reads.publish(inst, self._publish_deadline(deadline))
+        except ValueError as exc:
+            if str(exc) != 'funding_unavailable':
+                raise
+            published = False
+        if not published:
+            # 普通前台刷新仅因并发版本推进失败（含本地快照在等 OI 期间过期）时，严格复核已发布资费有效性；
+            # 强刷、后台预热或已发布资费不满足准入条件时仍严格失败。
+            with self.market._funding_lock:
+                cur_ver = self.market._funding_versions.get(m.key, 0)
+            if (force_refresh or background or cancelled()
+                    or self._now_mono() >= deadline
+                    or cur_ver == reads.version
+                    or not self._published_funding_fresh(inst)):
+                return False
         if fetched_at is not None:
-            now = self.market.clock()
             with self._lock:
+                if cancelled():
+                    return False
+                now = self.market.clock()
                 self._prune_oi_locked(now)
                 if (not 0 <= now - fetched_at < 120
                         or self._oi_valid_keys is not None and m.key not in self._oi_valid_keys):
                     return False
-                self._oi[m.key] = (fetched_at, raw)
-                self._oi.move_to_end(m.key)
-                while len(self._oi) > _MAX_OI_ENTRIES:
-                    self._oi.popitem(last=False)
+                existing = self._oi.get(m.key)
+                existing_src = self._oi_source_at.get(m.key)
+                newer_source = (existing_src is None or oi_source_at is None
+                                or oi_source_at >= existing_src)
+                if (existing is None or fetched_at >= existing[0]) and newer_source:
+                    self._oi[m.key] = (fetched_at, raw)
+                    if oi_source_at is not None:
+                        self._oi_source_at[m.key] = oi_source_at
+                    else:
+                        self._oi_source_at.pop(m.key, None)
+                    self._oi.move_to_end(m.key)
+                    while len(self._oi) > _MAX_OI_ENTRIES:
+                        old_k, _ = self._oi.popitem(last=False)
+                        self._oi_source_at.pop(old_k, None)
         return True
 
-    def _flight(self, inst, deadline, accounts, force_refresh=False):
-        key = inst.market.key, force_refresh
+    def _flight(self, inst, deadline, accounts, force_refresh=False, *, background=False, warm_gen=None):
+        hot_key = inst.market.key, force_refresh, False, None
         placeholder = Future()
         with self._lock:
             if self._closed:
                 placeholder.set_result(False)
                 return placeholder
+            if background:
+                if warm_gen is None:
+                    warm_gen = self._warm_gen
+                elif warm_gen != self._warm_gen:
+                    placeholder.set_result(False)
+                    return placeholder
+                # 若热路径已在途，后台预热可直接复用，但热路径绝不等待阻塞中的后台预热。
+                if hot_key in self._flights:
+                    existing, existing_owner = self._flights[hot_key]
+                    if accounts is None or accounts is existing_owner:
+                        return existing
+                key = inst.market.key, force_refresh, True, warm_gen
+            else:
+                warm_gen = None
+                key = hot_key
             if key in self._flights:
                 existing, existing_owner = self._flights[key]
                 if accounts is None or accounts is existing_owner:
@@ -697,7 +1030,10 @@ class FastIO:
         def run():
             result = False
             try:
-                result = bool(self._refresh_one(inst, deadline, accounts, force_refresh))
+                if background:
+                    result = bool(self._refresh_one(inst, deadline, accounts, force_refresh, True, warm_gen))
+                else:
+                    result = bool(self._refresh_one(inst, deadline, accounts, force_refresh))
             finally:
                 finish(result)
 
@@ -705,9 +1041,10 @@ class FastIO:
             if done.cancelled() or done.exception() is not None:
                 finish(False)
 
+        submit = self._submit_warm if background else self._submit
         # shutdown(cancel_futures=True) can invoke completed under the pool lock.
         try:
-            submitted = self._submit(run)
+            submitted = submit(run)
         except RuntimeError:
             submitted = None
         except Exception:
@@ -724,33 +1061,47 @@ class FastIO:
         return {key: f in done and not f.cancelled() and f.exception() is None and f.result() is True
                 for key, f in jobs.items()}
 
-    def refresh_cold(self, insts, *, deadline_mono=None, accounts=None, force_refresh=False):
-        deadline = time.monotonic() + 3 if deadline_mono is None else deadline_mono
+    def refresh_cold(self, insts, *, deadline_mono=None, accounts=None, force_refresh=False,
+                     background=False, warm_gen=None):
+        deadline = self._now_mono() + 3 if deadline_mono is None else deadline_mono
         unique = {i.market.key: i for i in insts}
-        if not math.isfinite(deadline) or time.monotonic() >= deadline:
+        if not math.isfinite(deadline) or self._now_mono() >= deadline:
             return dict.fromkeys(unique, False)
-        jobs = {key: self._flight(i, deadline, accounts, force_refresh) for key, i in unique.items()}
-        done, _ = wait(jobs.values(), timeout=max(0, deadline - time.monotonic()))
+        if background:
+            with self._lock:
+                if self._closed:
+                    return dict.fromkeys(unique, False)
+                if warm_gen is None:
+                    warm_gen = self._warm_gen
+                elif warm_gen != self._warm_gen:
+                    return dict.fromkeys(unique, False)
+        else:
+            warm_gen = None
+        jobs = {key: self._flight(i, deadline, accounts, force_refresh,
+                                  background=background, warm_gen=warm_gen)
+                for key, i in unique.items()}
+        done, _, _ = self._wait_futures(jobs.values(), deadline, warm_gen=warm_gen)
         return self._cold_results(jobs, done)
 
     def _refresh_only(self, insts, deadline_mono, submit, fn, arg):
-        deadline = time.monotonic() + 3 if deadline_mono is None else deadline_mono
+        deadline = self._now_mono() + 3 if deadline_mono is None else deadline_mono
         unique = {i.market.key: i for i in insts}
         results = dict.fromkeys(unique, False)
-        if not math.isfinite(deadline) or time.monotonic() >= deadline:
+        if not math.isfinite(deadline) or self._now_mono() >= deadline:
             return results
         jobs = {}
         for key, inst in unique.items():
             future = submit(fn, inst, deadline, arg)
             if future is not None:
                 jobs[key] = future
-        done, _ = wait(jobs.values(), timeout=max(0, deadline - time.monotonic()))
+        done, _, _ = self._wait_futures(jobs.values(), deadline)
         results.update(self._cold_results(jobs, done))
         return results
 
     def refresh_funding_only(self, insts, *, deadline_mono=None, force_refresh=True) -> dict[str, bool]:
         def submit(fn, *args):
-            return _bounded_submit(self._maint_pool, self._maint_sem, fn, *args)
+            res = _bounded_submit(self._maint_pool, self._maint_sem, fn, *args)
+            return None if res is _POOL_CLOSED else res
 
         return self._refresh_only(insts, deadline_mono, submit, self._funding_only, force_refresh)
 
@@ -759,7 +1110,7 @@ class FastIO:
 
     def prepare(self, hint_legs, peer_insts, *, ws_peer_books=None, need_cold_insts=(),
                 deadline_mono=None, accounts=None, mapping_at=None, mapping_rev=None):
-        start = time.monotonic()
+        start = self._now_mono()
         deadline = start + .40 if deadline_mono is None else deadline_mono
         if not math.isfinite(deadline):
             deadline = start
@@ -771,19 +1122,22 @@ class FastIO:
         jobs, tokens, peer_instruments = {}, {}, {}
 
         def submit_depth(pos, inst):
-            if time.monotonic() >= deadline:
+            if self._closed:
+                errors[inst.market.key] = 'closed'
+                return
+            if self._now_mono() >= deadline:
                 errors[inst.market.key] = 'timeout'
                 return
             future = self._submit(self.depth20, inst, deadline)
             if future is None:
-                errors[inst.market.key] = 'queue_full'
+                errors[inst.market.key] = 'closed' if self._closed else 'queue_full'
             else:
                 jobs[future] = pos, inst
 
         for pos, inst in enumerate(legs):
             submit_depth(pos, inst)
         for inst in peer_insts:
-            if time.monotonic() >= deadline:
+            if self._closed or self._now_mono() >= deadline:
                 break
             inst = replace(inst)
             ex = inst.market.exchange
@@ -817,14 +1171,14 @@ class FastIO:
             submit_depth(None, inst)
         unique = {i.market.key: i for i in need_cold_insts}
         cold = {key: self._flight(i, deadline, accounts) for key, i in unique.items()
-                if time.monotonic() < deadline}
-        done, _ = wait([*jobs, *cold.values()], timeout=max(0, deadline - time.monotonic()))
+                if not self._closed and self._now_mono() < deadline}
+        done, not_done, closed = self._wait_futures([*jobs, *cold.values()], deadline)
         for future, (pos, inst) in jobs.items():
             if future not in done:
-                errors[inst.market.key] = 'timeout'
+                errors[inst.market.key] = 'closed' if closed else 'timeout'
                 continue
             if future.cancelled() or future.exception():
-                errors[inst.market.key] = 'request_failed'
+                errors[inst.market.key] = 'closed' if closed and future.cancelled() else 'request_failed'
                 continue
             book, stamp, error = future.result()
             if book is None:
@@ -842,29 +1196,70 @@ class FastIO:
         status = self._cold_results(cold, done)
         for key, ok in status.items():
             if not ok:
-                errors['cold:' + key] = 'timeout' if cold[key] not in done else 'cold_unavailable'
-        finished = time.monotonic()
-        expired = finished >= deadline
-        if expired:
-            errors.update({i.market.key: 'timeout' for i in legs})
-            errors.update({'cold:' + key: 'timeout' for key in unique})
+                errors['cold:' + key] = ('closed' if closed else 'timeout') if cold[key] not in done else 'cold_unavailable'
+        finished = self._now_mono()
+        closed_abort = closed or self._closed
+        expired = (not closed_abort) and (finished >= deadline or bool(not_done))
+        if expired or closed_abort:
+            if expired:
+                errors.update({i.market.key: 'timeout' for i in legs})
+                errors.update({'cold:' + key: 'timeout' for key in unique})
+            else:
+                errors.update({i.market.key: 'closed' for i in legs if i.market.key not in errors})
+                errors.update({'cold:' + key: 'closed' for key in unique if ('cold:' + key) not in errors})
             books, monos = [None, None], [None, None]
             peers, sources, stamps, tokens = {}, {}, {}, {}
             peer_instruments.clear()
+        cold_ok = (not expired and not closed_abort
+                   and len(status) == len(unique) and all(status.values()))
+        if not closed_abort and (expired or not cold_ok or any(b is None for b in books)):
+            with self._lock:
+                if expired:
+                    self._io_metrics['prepare_expired'] += 1
+                else:
+                    if not cold_ok:
+                        self._io_metrics['prepare_cold_incomplete'] += 1
+                    if any(b is None for b in books):
+                        self._io_metrics['prepare_book_failed'] += 1
         return FastBundle(tuple(books), tuple(b.received_at if b else None for b in books), tuple(monos),
                           MappingProxyType(peers), MappingProxyType(sources), MappingProxyType(stamps),
-                          not expired and all(status.values()), (finished - start) * 1000, MappingProxyType(errors),
+                          cold_ok, (finished - start) * 1000, MappingProxyType(errors),
                           leg_instruments=legs, mapping_at=mapping_at, mapping_rev=mapping_rev, peer_tokens=MappingProxyType(tokens),
                           peer_instruments=MappingProxyType(peer_instruments))
 
     def snapshot_metrics(self):
         with self._lock:
-            return dict(self.transport.snapshot_metrics(), **self._fee_metrics)
+            return dict(self.transport.snapshot_metrics(), **self._fee_metrics, **self._io_metrics)
 
-    def close(self):
+    def begin_close(self):
+        # 第一阶段关闭：同步标记两层关闭状态、唤醒等待者并取消全部线程池排队任务。
+        if isinstance(self.transport, LiteTransport):
+            with self.transport._lock:
+                self.transport._closed = True
         with self._lock:
             self._closed = True
+            self._warm_gen += 1
+            waiters = tuple(self._waiters)
+        for ev in waiters:
+            ev.set()
         self._maint_pool.shutdown(wait=False, cancel_futures=True)
-        if not isinstance(self.transport, LiteTransport):
+        self._warm_pool.shutdown(wait=False, cancel_futures=True)
+        if isinstance(self.transport, LiteTransport):
+            self.transport.begin_close()
+        else:
             self._pool.shutdown(wait=False, cancel_futures=True)
-        self.transport.close()
+
+    def close(self, timeout=None):
+        self.begin_close()
+        if not isinstance(self.transport, LiteTransport):
+            self.transport.close()
+        deadline = None if timeout is None else time.monotonic() + max(0., timeout)
+        stopped = _join_pool_threads(self._maint_pool, deadline)
+        stopped = _join_pool_threads(self._warm_pool, deadline) and stopped
+        if isinstance(self.transport, LiteTransport):
+            stopped = _join_pool_threads(self.transport.pool, deadline) and stopped
+            stopped = _join_pool_threads(self.transport._ticker_pool, deadline) and stopped
+            self.transport._disconnect_all_slots()
+        else:
+            stopped = _join_pool_threads(self._pool, deadline) and stopped
+        return stopped

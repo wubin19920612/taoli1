@@ -780,6 +780,56 @@ class Wave7AdoptionTests(unittest.TestCase):
         self.assertIsNone(c.sentinel)
         self.assertNotIn('wave7', c.metrics())
 
+    def test_w7_prepare_hot_cold_budgets_and_background_warm_lane(self):
+        self.c._ensure_w7_io()
+        real_io = self.c.fast_io
+        self.addCleanup(real_io.close)
+        self.assertEqual(real_io.transport.pool._max_workers, 6)
+        self.assertEqual(real_io.transport._pending_sem._value, 24)
+        self.c._w7_plan = make_plan(self.legs)
+        self.c.fast_io = Mock()
+        self.c.fast_io.prepare.return_value = Mock()
+        with patch.object(self.c, '_w7_needs_cold', return_value=True), \
+                patch.object(main.time, 'monotonic', return_value=100.0):
+            self.c._prepare_w7(self.hint, self.e._w7_gate_gen)
+        f_cold, = self.c._w7_pending
+        f_cold.result(timeout=2)
+        self.c._w7_pending.clear()
+        self.assertAlmostEqual(self.c.fast_io.prepare.call_args.kwargs['deadline_mono'], 100.85, places=6)
+
+        with patch.object(self.c, '_w7_needs_cold', return_value=False), \
+                patch.object(main.time, 'monotonic', return_value=200.0):
+            self.c._prepare_w7(self.hint, self.e._w7_gate_gen)
+        f_hot, = self.c._w7_pending
+        f_hot.result(timeout=2)
+        self.c._w7_pending.clear()
+        self.assertAlmostEqual(self.c.fast_io.prepare.call_args.kwargs['deadline_mono'], 200.50, places=6)
+
+        # 验证后台预热走 background=True 独立通道
+        self.c.mem_gate = 'normal'
+        self.c._w7_next_warm = 0
+        self.c._w7_warm.append(list(self.keys))
+        self.c._warm_w7(True)
+        self.c._w7_warming.result(timeout=2)
+        self.c.fast_io.refresh_cold.assert_called_once_with(
+            list(self.legs), accounts=self.e.accounts, background=True,
+        )
+
+        # 验证 mem_gate 进入 soft 时主动撤销在途后台预热，以及 close() 失败时保留引用并在重试后才清空
+        mock_io = self.c.fast_io
+        self.mb = 798
+        self.c._apply_w7_mem_gate(self.c._w7)
+        mock_io.cancel_background_warm.assert_called_once_with()
+        mock_io.close.return_value = False
+        self.assertFalse(self.c.close(timeout=.2))
+        self.assertIs(self.c.fast_io, mock_io)
+        self.assertIn('timeout', mock_io.close.call_args.kwargs)
+        # 再次 close 仍重试并返回 False，直到真正退出才返回 True 并清空引用
+        self.assertFalse(self.c.close(timeout=.2))
+        mock_io.close.return_value = True
+        self.assertTrue(self.c.close(timeout=.2))
+        self.assertIsNone(self.c.fast_io)
+
 
 if __name__ == '__main__':
     unittest.main()
