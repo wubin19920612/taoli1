@@ -4,8 +4,14 @@ from decimal import Decimal, MAX_EMAX, MIN_EMIN, ROUND_CEILING, getcontext, loca
 import copy
 import json
 import math
+import os
 
 from tools.fill_sim.core import dec
+
+
+def stage1_perf_fast_path_enabled():
+    """阶段 1 性能优化总开关（动态读取，默认开启；设 '0' 100% 退回基线行为）。"""
+    return os.environ.get('CROSSEX_STAGE1_PERF_FAST_PATH', '1') != '0'
 
 
 class _MissingSentinel:

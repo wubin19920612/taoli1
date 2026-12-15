@@ -17,7 +17,16 @@ from weakref import WeakSet, WeakValueDictionary
 from contextlib import contextmanager
 from tools.fill_sim.core import dec
 from .security import REDACTOR
-from ._parse import NONTERMINAL, freeze_json_strict, method_unhooked, safe_json_loads as _safe_json_loads, strict_json_loads as _strict_json_loads
+from ._parse import (
+    FrozenDict,
+    FrozenList,
+    NONTERMINAL,
+    freeze_json_strict,
+    method_unhooked,
+    safe_json_loads as _safe_json_loads,
+    stage1_perf_fast_path_enabled,
+    strict_json_loads as _strict_json_loads,
+)
 from .baseline import (
     BASELINE_SAMPLE_RETENTION_SECONDS,
     INSTRUMENT_COOLDOWN_MISSING,
@@ -158,40 +167,40 @@ def _trigger_sql_mentions_orders_or_rev(sql):
     return bool(_ORDERS_OR_REV_TOKEN_RE.search(non_literal))
 
 
-def _validate_and_clone_json(value, *, _depth=0):
-    """校验纯 JSON 树并返回独立副本，拒绝未知可变对象与超深递归，杜绝共享容器穿透修改。"""
+def _validate_and_clone_json(value, *, _depth=0, freeze=False):
+    """校验纯 JSON 树并返回独立副本（freeze=True 时一步构造不可变 FrozenDict/FrozenList），拒绝未知可变对象与超深递归。"""
     if _depth > 64:
         return None, False
     kind = type(value)
     if kind in _JSON_SCALAR_TYPES:
         return value, True
-    if kind is dict:
+    if kind in (dict, FrozenDict):
         out = {}
         for k, v in value.items():
             if type(k) is not str:
                 return None, False
-            cv, ok = _validate_and_clone_json(v, _depth=_depth + 1)
+            cv, ok = _validate_and_clone_json(v, _depth=_depth + 1, freeze=freeze)
             if not ok:
                 return None, False
             out[k] = cv
-        return out, True
-    if kind is list:
+        return (FrozenDict(out) if freeze else out), True
+    if kind in (list, FrozenList):
         out = []
         for v in value:
-            cv, ok = _validate_and_clone_json(v, _depth=_depth + 1)
+            cv, ok = _validate_and_clone_json(v, _depth=_depth + 1, freeze=freeze)
             if not ok:
                 return None, False
             out.append(cv)
-        return out, True
+        return (FrozenList(out) if freeze else out), True
     return None, False
 
 
 def _clone_json_tree(value):
-    """高速纯 JSON 树深拷贝（用于已校验的缓存条目，每次迭代返回完全独立的普通 dict/list）。"""
+    """高速纯 JSON 树深拷贝（兼容 FrozenDict/FrozenList，每次迭代返回完全独立的普通可变 dict/list）。"""
     kind = type(value)
-    if kind is dict:
+    if kind in (dict, FrozenDict):
         return {k: _clone_json_tree(v) for k, v in value.items()}
-    if kind is list:
+    if kind in (list, FrozenList):
         return [_clone_json_tree(v) for v in value]
     return value
 
@@ -2116,14 +2125,29 @@ class Store(PublicStore):
             return None
         return (orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver)
 
-    def _orders_triggers_intact_locked(self, schema_ver, temp_schema_ver):
-        """完整校验 main 与 TEMP 触发器及同名表/视图遮蔽；事务内实时校验绝不发布缓存，异常立即推进 epoch。"""
+    def _orders_cache_clean_in_txn_locked(self):
+        """纯只读判定：处于 Store.transaction() 写事务中、总变更数完全归账且本事务从未触碰 orders 表。"""
+        return (
+            stage1_perf_fast_path_enabled()
+            and self._in_store_txn
+            and self.db.in_transaction
+            and not self._txn_orders_cache_tainted
+            and self._txn_standalone_order_op is None
+            and self._txn_fp_harmless_inc == 0
+            and self._trusted_write_depth == 0
+            and self._txn_start_changes == self._accounted_total_changes
+            and (self.db.total_changes - self._txn_start_changes) == self._txn_trusted_changes
+        )
+
+    def _orders_triggers_intact_locked(self, schema_ver, temp_schema_ver, *, allow_trusted_txn_cache=False):
+        """完整校验 main 与 TEMP 触发器及同名表/视图遮蔽；事务内绝不发布缓存，异常立即推进 epoch。"""
         if type(schema_ver) is not int or type(temp_schema_ver) is not int:
             self._orders_rev_epoch += 1
             self._non_excluded_orders_cache = None
             return False
         in_tx = self.db.in_transaction
-        if in_tx or schema_ver != self._orders_triggers_schema_ver:
+        bypass_cache = in_tx and not allow_trusted_txn_cache
+        if bypass_cache or schema_ver != self._orders_triggers_schema_ver:
             # 审计全库 main 触发器及关键表外键：
             # 1) orders/table_revision/pairs 严禁定义外键（阻断 ON DELETE CASCADE / SET DEFAULT 跨表隐式写）；
             # 2) orders 与 pairs 三大版本触发器必须完整且精确匹配规范化 SQL；
@@ -2191,7 +2215,7 @@ class Store(PublicStore):
                 self._orders_triggers_main_intact = main_intact
         else:
             main_intact = self._orders_triggers_main_intact
-        if in_tx or temp_schema_ver != self._orders_triggers_temp_ver:
+        if bypass_cache or temp_schema_ver != self._orders_triggers_temp_ver:
             temp_rows = self.db.execute(
                 "SELECT type, name, tbl_name, sql FROM sqlite_temp_master "
                 "WHERE type IN ('trigger','table','view')"
@@ -2293,12 +2317,33 @@ class Store(PublicStore):
         """返回 (effective_rev, data_version, schema_version, temp_schema_version, rev_epoch)；异常/脏事务/隔离/只读快照倒退时返回 None。"""
         with self.lock:
             self._ensure_not_poisoned()
-            in_ro_snap = self._in_clean_read_snapshot()
-            if (self.closed
-                    or (self.db.in_transaction
-                        and not in_ro_snap
-                        and not self._in_clean_prewrite_txn())):
+            if self.closed:
                 return None
+            in_ro_snap = self._in_clean_read_snapshot()
+            in_clean_prewrite = self._in_clean_prewrite_txn()
+            if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+                if not self._orders_cache_clean_in_txn_locked():
+                    return None
+                meta = self._read_orders_meta_and_pragmas_locked()
+                if meta is None:
+                    return None
+                orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver = meta
+                try:
+                    if not self._orders_triggers_intact_locked(
+                        schema_ver, temp_schema_ver, allow_trusted_txn_cache=True
+                    ):
+                        return None
+                except sqlite3.DatabaseError:
+                    return None
+                ctx = (data_ver, schema_ver, temp_schema_ver)
+                if (self._orders_rev_hwm_ctx != ctx
+                        or self._expected_fp_harmless_rev is None
+                        or orders_rev != self._orders_rev_hwm
+                        or fp_harmless_rev != self._expected_fp_harmless_rev
+                        or fp_harmless_rev < self._fp_harmless_hwm
+                        or fp_harmless_rev > orders_rev):
+                    return None
+                return (orders_rev - fp_harmless_rev, data_ver, schema_ver, temp_schema_ver, self._orders_rev_epoch)
             meta = self._read_orders_meta_and_pragmas_locked()
             if meta is None:
                 return None
@@ -2367,6 +2412,32 @@ class Store(PublicStore):
             return None, self.meta(key, default)
         version, value, _ = self._read_meta_revision(key, None, default)
         return version, value
+
+    def meta_revision_only(self, key):
+        """只读 meta 版本探针：仅查 main.meta_revision 与 main.meta 存在性，零 JSON 解析、零深拷贝。"""
+        if (not stage1_perf_fast_path_enabled()
+                or key in PUBLIC_KEYS
+                or not method_unhooked(self, 'meta', _ORIG_STORE_META)
+                or not method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                or not method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
+            return self.meta_with_revision(key)[0]
+        with self.lock:
+            self._ensure_not_poisoned()
+            if self.db.in_transaction and not self._in_clean_read_snapshot():
+                return None
+            cache_key = (key, _RAW_META_CACHE)
+            review = self._review_cache_valid_locked()
+            if review and cache_key in self._review_reads:
+                return self._review_reads[cache_key]
+            probe = self.db.execute(
+                'SELECT coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0),'
+                ' (SELECT 1 FROM main.meta WHERE key=?)',
+                (key, key),
+            ).fetchone()
+            version = (probe[0], probe[1] is not None)
+            if review:
+                self._review_reads[cache_key] = version
+            return version
 
     def meta_if_changed(self, key, known_rev, default=None):
         """Return a detached value only when the caller's revision is obsolete."""
@@ -3026,8 +3097,8 @@ class Store(PublicStore):
             if type(decoded.get('cid')) is not str or decoded.get('cid') != stored_cid:
                 self._non_excluded_orders_cache = None
                 return
-            cloned, ok = _validate_and_clone_json(decoded)
-            if not ok or not isinstance(cloned, dict):
+            cloned, ok = _validate_and_clone_json(decoded, freeze=True)
+            if not ok or not isinstance(cloned, FrozenDict):
                 self._non_excluded_orders_cache = None
                 return
             new_bytes = len(stored_cid.encode('utf-8')) + len(encoded.encode('utf-8'))
@@ -3066,6 +3137,38 @@ class Store(PublicStore):
             in_ro_snap = self._in_clean_read_snapshot()
             in_clean_prewrite = self._in_clean_prewrite_txn()
             if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+                if not self._orders_cache_clean_in_txn_locked():
+                    return None
+                cache = self._non_excluded_orders_cache
+                if cache is None:
+                    return None
+                meta = self._read_orders_meta_and_pragmas_locked()
+                if meta is None:
+                    return None
+                cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv = meta
+                try:
+                    triggers_ok = self._orders_triggers_intact_locked(
+                        cur_sv, cur_tsv, allow_trusted_txn_cache=True
+                    )
+                except sqlite3.DatabaseError:
+                    return None
+                if not triggers_ok:
+                    return None
+                ctx = (cur_dv, cur_sv, cur_tsv)
+                if (self._orders_rev_hwm_ctx == ctx
+                        and self._expected_fp_harmless_rev is not None
+                        and cur_fp_rev == self._expected_fp_harmless_rev
+                        and cur_rev == self._orders_rev_hwm
+                        and cur_fp_rev >= self._fp_harmless_hwm
+                        and cur_fp_rev <= cur_rev
+                        and cache.orders_rev == cur_rev
+                        and cache.data_version == cur_dv
+                        and cache.schema_version == cur_sv
+                        and cache.temp_schema_version == cur_tsv
+                        and cache.rev_epoch == self._orders_rev_epoch):
+                    if cache.snapshot is None:
+                        cache.snapshot = tuple(entry[1] for entry in cache.rows_by_cid.values())
+                    return cache.snapshot
                 return None
             meta = self._read_orders_meta_and_pragmas_locked()
             if meta is None:
@@ -3187,8 +3290,8 @@ class Store(PublicStore):
                 return None
             if type(decoded.get('cid')) is not str or decoded.get('cid') != db_cid:
                 return None
-            cloned, ok = _validate_and_clone_json(decoded)
-            if not ok or not isinstance(cloned, dict):
+            cloned, ok = _validate_and_clone_json(decoded, freeze=True)
+            if not ok or not isinstance(cloned, FrozenDict):
                 return None
             od[db_cid] = (rowid, cloned, raw_bytes)
             max_rowid = rowid
@@ -3419,6 +3522,22 @@ class Store(PublicStore):
             sent_since=sent_since, accounting_pending=accounting_pending,
             reduce_only=reduce_only, page_size=page_size, use_cache=True,
         )
+
+    def iter_orders_readonly(self, *, exclude_states=('SHADOW', 'UNSENT')):
+        """零拷贝返回非排除订单的不可变 FrozenDict 元组；不满足快速路径条件时安全退回 iter_orders。"""
+        self._ensure_not_poisoned()
+        if (stage1_perf_fast_path_enabled()
+                and isinstance(exclude_states, (tuple, list, set, frozenset))
+                and frozenset(exclude_states) == _NON_EXCLUDED_ORDERS_EXCLUDED
+                and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                and method_unhooked(self, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+                and method_unhooked(self, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+                and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)
+                and method_unhooked(self, 'save_order', _ORIG_STORE_SAVE_ORDER)):
+            snapshot = self._cached_non_excluded_orders_snapshot()
+            if snapshot is not None:
+                return snapshot
+        return self.iter_orders(exclude_states=exclude_states)
 
     def recent_rejections(self, since, ignore_cids):
         sql = f"SELECT count(*), count({_REJECTION}) FROM main.orders WHERE {_SEND_ACTIVITY}>=? AND {_COUNTABLE_ORDER}"
@@ -4242,9 +4361,11 @@ _ORIG_STORE_META_IF_CHANGED = Store.meta_if_changed
 _ORIG_STORE_META_READONLY = Store.meta_readonly
 _ORIG_STORE_SAVE_BASELINE_STATES = Store.save_baseline_states
 _ORIG_STORE_META_WITH_REVISION = Store.meta_with_revision
+_ORIG_STORE_META_REVISION_ONLY = Store.meta_revision_only
 _ORIG_STORE_CACHED_META = Store.cached_meta
 _ORIG_STORE_ITER_ORDERS = Store.iter_orders
 _ORIG_STORE_ITER_ORDERS_IMPL = Store._iter_orders_impl
+_ORIG_STORE_ITER_ORDERS_READONLY = Store.iter_orders_readonly
 _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS = Store._cached_non_excluded_orders_snapshot
 _ORIG_STORE_ITER_PAIRS = Store.iter_pairs
 _ORIG_STORE_PAIRS = Store.pairs
@@ -4261,6 +4382,22 @@ _ORIG_STORE_INST_COOLDOWNS = Store.instrument_cooldowns
 _ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
 _ORIG_STORE_READ_META_REVISION = getattr(Store, '_read_meta_revision', None)
 _ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
+
+
+def readonly_non_excluded_orders(store):
+    """集中式非排除订单只读零拷贝入口；支持原生 Store 与受控代理，其余一律退回 iter_orders。"""
+    if stage1_perf_fast_path_enabled():
+        if (isinstance(store, Store)
+                and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)):
+            return store.iter_orders_readonly(exclude_states=('SHADOW', 'UNSENT'))
+        delegate_cls = getattr(type(store), '_readonly_orders_delegate_cls', None)
+        if (delegate_cls is type(store)
+                and getattr(type(store), 'iter_orders', None) is getattr(delegate_cls, '_orig_iter_orders', None)
+                and 'iter_orders' not in vars(store)):
+            inner = getattr(store, 'store', None)
+            if inner is not None and inner is not store:
+                return readonly_non_excluded_orders(inner)
+    return store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
 
 
 class BaselineReader:

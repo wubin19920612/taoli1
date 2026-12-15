@@ -26,7 +26,7 @@ from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS, _ORIG_REQUIRE_PROGRAM_
 from .external import ExternalRegistry, _ORIG_EXT_RECORDS, route_symbol
 from .ownership import MAKER_RESERVED_PHASES, ProgramOwnership
 from .storage import (_EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
-                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_PAIRS,
+                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_ORDERS_READONLY, _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_ORDER, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_PAGES, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_CACHED_META, _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION,
@@ -609,6 +609,7 @@ class HardLimits:
                     and db is not None and (not db.in_transaction or (
                         hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()))
                     and unhooked_iter_orders and unhooked_exp_rows and unhooked_iter_pairs
+                    and method_unhooked(self.store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
                     and method_unhooked(self.store, '_pages', _ORIG_STORE_PAGES)
                     and method_unhooked(self.store, 'pairs', _ORIG_STORE_PAIRS)
                     and method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)

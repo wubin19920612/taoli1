@@ -8,6 +8,7 @@ from collections import defaultdict
 from tools.fill_sim.core import dec
 from .external import route_symbol
 from .ownership import ProgramOwnership, program_contracts, journal_positions
+from .storage import readonly_non_excluded_orders
 
 
 OWNERSHIP_KEY = 'program_funding_ownership'
@@ -49,12 +50,14 @@ def _flat_periods_only_extended(old_periods, new_periods):
     return True
 
 
-def _compute_funding_ownership(store, snapshot, at, orders):
+def _compute_funding_ownership(store, snapshot, at, orders, *, current=None):
     """Caller holds store.lock; computes next ownership state and clean-timestamp-only flag."""
     projection=ProgramOwnership(store,lambda:at).split(snapshot,pnl=False)
     owned=journal_positions(store)
-    current=list(store.iter_orders(exclude_states=('SHADOW','UNSENT')))
-    stable=orders==current
+    if current is None:
+        current=list(readonly_non_excluded_orders(store))
+    orders_list=orders if isinstance(orders,list) else list(orders)
+    stable=orders_list==current
     previous=store.meta(OWNERSHIP_KEY,{})
     prev_contracts=previous.get('contracts',{})
     state=dict(previous,version=4,contracts=dict(prev_contracts))
@@ -160,9 +163,11 @@ def _compute_funding_ownership(store, snapshot, at, orders):
 def observe_funding_ownership(store,snapshot,at,orders,*,only_if_stable=False):
     """Persist even when history is unavailable or income certification fails."""
     with store.transaction():
-        if only_if_stable and list(store.iter_orders(exclude_states=('SHADOW','UNSENT'))) != orders:
+        current=list(readonly_non_excluded_orders(store))
+        orders_list=orders if isinstance(orders,list) else list(orders)
+        if only_if_stable and current != orders_list:
             return
-        previous, state, _ = _compute_funding_ownership(store, snapshot, at, orders)
+        previous, state, _ = _compute_funding_ownership(store, snapshot, at, orders_list, current=current)
         if state['contracts'] and state!=previous:
             state['revision']=previous.get('revision',0)+1
             store.set_meta(OWNERSHIP_KEY,state)

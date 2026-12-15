@@ -35,16 +35,25 @@ from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_LIABILITIES, _ORIG_HARD_LIMITS_EXPOSURE,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
-from ._parse import check_funding_blacklist_row, decimal_context_key, method_unhooked, risk_decimal_context, validate_pair_books_sides
+from ._parse import (
+    check_funding_blacklist_row,
+    decimal_context_key,
+    method_unhooked,
+    risk_decimal_context,
+    stage1_perf_fast_path_enabled,
+    validate_pair_books_sides,
+)
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details, _ORIG_SNAPSHOT_CACHE_READ,
                          _ORIG_SNAPSHOT_CACHE_READ_READONLY, _ORIG_SNAPSHOT_CACHE_READ_READONLY_PROOF)
 from .stops import StopLocks
 from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORIG_STORE_CACHED_META,
                       _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS, _ORIG_STORE_INST_COOLDOWNS,
-                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_ORDERS_IMPL, _ORIG_STORE_ITER_PAIRS,
+                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_ORDERS_IMPL, _ORIG_STORE_ITER_ORDERS_READONLY,
+                      _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_META, _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY,
-                      _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
+                      _ORIG_STORE_META_WITH_REVISION,
+                      _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT)
 from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
@@ -7506,6 +7515,7 @@ class Engine:
                            and method_unhooked(self.store, 'mutation_token', _ORIG_STORE_MUTATION_TOKEN)
                            and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
                            and method_unhooked(self.store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+                           and method_unhooked(self.store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
                            and method_unhooked(self.store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
                            and method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
                            and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
@@ -8914,13 +8924,19 @@ class Engine:
         rev = getattr(bundle, 'mapping_rev', None)
         if rev is not None:
             with self.store.lock:
-                current_rev, _ = self.store.meta_with_revision('mapping')
+                if (stage1_perf_fast_path_enabled() and isinstance(self.store, Store)
+                        and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                        and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+                        and method_unhooked(self.store, 'meta', _ORIG_STORE_META)):
+                    current_rev = self.store.meta_revision_only('mapping')
+                else:
+                    current_rev, _ = self.store.meta_with_revision('mapping')
                 if current_rev is None and isinstance(self.store, Store):
-                    # meta_with_revision bypasses the cache inside a claim transaction.
+                    # meta_with_revision / meta_revision_only bypasses the cache inside a claim transaction.
                     row = self.store.db.execute(
-                        "SELECT rev, EXISTS(SELECT 1 FROM meta WHERE key='mapping') "
-                        "FROM meta_revision WHERE key='mapping'").fetchone()
-                    current_rev = (row[0], bool(row[1])) if row else (0, False)
+                        "SELECT coalesce((SELECT rev FROM main.meta_revision WHERE key='mapping'), 0),"
+                        " (SELECT 1 FROM main.meta WHERE key='mapping')").fetchone()
+                    current_rev = (row[0], row[1] is not None) if row else (0, False)
                 if rev != current_rev:
                     raise AdmissionError('mapping_changed')
         now, mono = self.clock(), time.monotonic()

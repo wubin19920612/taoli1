@@ -11,6 +11,7 @@ from .accounts import remote_positions
 from .position_values import position_identity
 from .external import route_symbol, digest
 from .cash_identity import cash_identity
+from .storage import readonly_non_excluded_orders
 
 
 DAILY_PROOF_VERSION = 1
@@ -499,7 +500,7 @@ def funding_continuity(store,anchor,snapshot):
     cx_open_bounds_by_pair = {}
     cx_close_pairs = defaultdict(list)
     cx_funding_times = defaultdict(list)
-    for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
+    for row in readonly_non_excluded_orders(store):
         if not dec(row.get('filled',0)):
             continue
         times = (d['ts_ms'] for d in row['fills_detail']) if row.get('fills_detail') else (row['fill_ms'],)

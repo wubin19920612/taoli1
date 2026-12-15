@@ -12,6 +12,7 @@ from types import MappingProxyType
 
 from tools.fill_sim.exchanges import check_response
 
+from ._parse import stage1_perf_fast_path_enabled
 from .baseline import BATCH_URLS, pair_key, pair_key_v2
 from .policy import Instrument
 from .ws_residency import DEX_VENUES, _leg_passes_tick_cap
@@ -329,6 +330,153 @@ class Sentinel:
                 and (self._plan is None or self._plan is plan))
 
     def _candidates(self, plan, quotes_by_key, factor):
+        if stage1_perf_fast_path_enabled():
+            excluded = plan.excluded_exchanges | DEX_VENUES
+            cooldown_keys = plan.cooldown_keys
+            ws_covered = plan.ws_covered_edges
+            taker_fees = {}
+            maker_fees = {}
+            fee_map = plan.fee_bps_by_exchange
+            maker_fee_map = plan.maker_fee_bps_by_exchange
+            for ex in _FIELDS:
+                if ex in excluded:
+                    continue
+                tf = _number(fee_map.get(ex, _DEFAULT_LEG_FEE_BPS))
+                if tf is None or tf < 0.0:
+                    continue
+                taker_fees[ex] = tf
+                if ex in maker_fee_map:
+                    raw_m = _number(maker_fee_map[ex])
+                    maker_fees[ex] = max(0.0, raw_m) if raw_m is not None else None
+                else:
+                    maker_fees[ex] = tf
+
+            inst_by_key = plan.instruments_by_key
+            by_base = defaultdict(list)
+            for key, quote in quotes_by_key.items():
+                if key in cooldown_keys:
+                    continue
+                inst = inst_by_key.get(key)
+                if (inst is not None and inst.market.market_type == 'future'
+                        and inst.market.exchange in taker_fees
+                        and _valid_bbo(quote.bid, quote.ask) and math.isfinite(quote.recv_mono)):
+                    by_base[inst.base].append((key, inst, quote))
+
+            mids, tick_ok, common, vol_cache = {}, {}, {}, {}
+            half_mult = factor * 0.5
+            half_min_excess = plan.min_excess_bps * half_mult
+            half_min_target = plan.min_target_net_bps * half_mult
+            full_min_excess = plan.min_excess_bps * factor
+            full_min_target = plan.min_target_net_bps * factor
+            maker_enabled = plan.maker_enabled
+            conv_frac = plan.convergence_fraction
+            fx_drift = plan.fx_drift_buffer_bps
+            max_tick_bps = plan.max_open_tick_bps
+            volumes_by_key = plan.volumes_by_key
+            min_vol = plan.min_quote_volume_usd
+            max_bl = plan.max_baseline_bps
+            max_mad = plan.max_baseline_mad_bps
+            isfinite = math.isfinite
+
+            for base, legs in by_base.items():
+                if len(legs) < 2:
+                    continue
+                for first, second in combinations(legs, 2):
+                    a, ai, aq = first
+                    b, bi, bq = second
+                    if (a, b) in ws_covered or (b, a) in ws_covered:
+                        continue
+                    ae, be = ai.market.exchange, bi.market.exchange
+                    if ae == be:
+                        continue
+                    fx_buf = 0.0 if ai.spec.quote == bi.spec.quote else fx_drift
+                    skew_s = 0.30 if (ae == 'gate' or be == 'gate') else 1.5
+                    ta, tb = aq.exch_ts, bq.exch_ts
+                    if not (isfinite(ta) and isfinite(tb) and min(ta, tb) > 0
+                            and max(ta, tb) <= min(ta, tb) + skew_s):
+                        continue
+                    ca = common.get(a)
+                    if ca is None and a not in common:
+                        ca = common[a] = _common_bbo(ai, aq)
+                    cb = common.get(b)
+                    if cb is None and b not in common:
+                        cb = common[b] = _common_bbo(bi, bq)
+                    if ca is None or cb is None:
+                        continue
+                    fee_a, fee_b = taker_fees[ae], taker_fees[be]
+                    maker_a, maker_b = maker_fees[ae], maker_fees[be]
+                    for (buy_key, buy, buy_quote, buy_bbo, buy_taker, buy_maker), (
+                        sell_key, sell, sell_quote, sell_bbo, sell_taker, sell_maker
+                    ) in (
+                        ((a, ai, aq, ca, fee_a, maker_a), (b, bi, bq, cb, fee_b, maker_b)),
+                        ((b, bi, bq, cb, fee_b, maker_b), (a, ai, aq, ca, fee_a, maker_a)),
+                    ):
+                        state, baseline_bps = _baseline(plan, base, buy, sell)
+                        if baseline_bps is None:
+                            continue
+                        buy_bid, buy_ask = buy_bbo
+                        sell_bid, sell_ask = sell_bbo
+                        best = None
+                        best_key = None
+                        # 1) taker_taker
+                        gross = (sell_bid / buy_ask - 1.0) * 10_000.0
+                        rt = 2.0 * (buy_taker + sell_taker)
+                        excess = gross - baseline_bps
+                        net = excess - rt - fx_buf
+                        target_net = excess * conv_frac - rt - fx_buf
+                        if (isfinite(net) and isfinite(target_net)
+                                and net >= half_min_excess and target_net >= half_min_target):
+                            best = _Candidate(buy_key, sell_key, base, 'taker_taker', buy_quote, sell_quote, net, target_net)
+                            best_key = (net >= full_min_excess and target_net >= full_min_target, net, target_net)
+                        if maker_enabled:
+                            if buy_maker is not None:
+                                gross = (sell_bid / buy_bid - 1.0) * 10_000.0
+                                rt = buy_maker + buy_taker + 2.0 * sell_taker
+                                excess = gross - baseline_bps
+                                net = excess - rt - fx_buf
+                                target_net = excess * conv_frac - rt - fx_buf
+                                if (isfinite(net) and isfinite(target_net)
+                                        and net >= half_min_excess and target_net >= half_min_target):
+                                    ck = (net >= full_min_excess and target_net >= full_min_target, net, target_net)
+                                    if best_key is None or ck > best_key:
+                                        best = _Candidate(buy_key, sell_key, base, 'maker_buy', buy_quote, sell_quote, net, target_net)
+                                        best_key = ck
+                            if sell_maker is not None:
+                                gross = (sell_ask / buy_ask - 1.0) * 10_000.0
+                                rt = 2.0 * buy_taker + sell_maker + sell_taker
+                                excess = gross - baseline_bps
+                                net = excess - rt - fx_buf
+                                target_net = excess * conv_frac - rt - fx_buf
+                                if (isfinite(net) and isfinite(target_net)
+                                        and net >= half_min_excess and target_net >= half_min_target):
+                                    ck = (net >= full_min_excess and target_net >= full_min_target, net, target_net)
+                                    if best_key is None or ck > best_key:
+                                        best = _Candidate(buy_key, sell_key, base, 'maker_sell', buy_quote, sell_quote, net, target_net)
+                                        best_key = ck
+                        if best is None:
+                            continue
+                        for key, inst, quote in (first, second):
+                            if key not in tick_ok:
+                                mids[key] = {'mid': quote.bid + (quote.ask - quote.bid) / 2.0}
+                                tick_ok[key] = _leg_passes_tick_cap(inst, mids, max_tick_bps, is_resident=False)
+                        if not (tick_ok[a] and tick_ok[b]):
+                            continue
+                        va = vol_cache.get(a)
+                        if va is None and a not in vol_cache:
+                            va = vol_cache[a] = _number(volumes_by_key.get(a))
+                        vb = vol_cache.get(b)
+                        if vb is None and b not in vol_cache:
+                            vb = vol_cache[b] = _number(volumes_by_key.get(b))
+                        if va is None or vb is None or min(va, vb) < min_vol:
+                            continue
+                        mad = _number(state.get('mad_bps'))
+                        if (state.get('ready') is not True or state.get('blocked') is not False
+                                or abs(baseline_bps) > max_bl
+                                or mad is None or not 0 <= mad <= max_mad):
+                            continue
+                        yield best
+            return
+
         by_base = defaultdict(list)
         for key, quote in quotes_by_key.items():
             inst = plan.instruments_by_key.get(key)

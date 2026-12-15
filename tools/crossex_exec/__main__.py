@@ -18,8 +18,15 @@ import time
 from time import perf_counter
 import uuid
 from .security import Credentials, REDACTOR, load_env
-from ._parse import method_unhooked
-from .storage import Store, _ORIG_STORE_INST_COOLDOWNS, _ORIG_STORE_META, _ORIG_STORE_META_READONLY
+from ._parse import method_unhooked, stage1_perf_fast_path_enabled
+from .storage import (
+    Store,
+    _ORIG_STORE_INST_COOLDOWNS,
+    _ORIG_STORE_META,
+    _ORIG_STORE_META_READONLY,
+    _ORIG_STORE_META_WITH_REVISION,
+    _ORIG_STORE_READ_META_REVISION,
+)
 from .stops import StopLocks
 from .transport import Transport
 from .adapters import CrossEx, Bitget
@@ -83,7 +90,8 @@ def _apply_optw_env_overrides(config):
         for key, value in config.items()
         if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
         or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES',
-                   'CROSSEX_WS_DEX_QUOTA_PCT', 'CROSSEX_EXCLUDED_REF_PRUNE')
+                   'CROSSEX_WS_DEX_QUOTA_PCT', 'CROSSEX_EXCLUDED_REF_PRUNE',
+                   'CROSSEX_STAGE1_PERF_FAST_PATH')
     )
 
 
@@ -1764,7 +1772,13 @@ class Phase3Coordinator:
             with self.store.lock:
                 catalog = engine.market.mapping
                 self._w7_plan_mapping_at = self.store.meta_at('mapping')
-                mapping_rev = self.store.meta_with_revision('mapping')[0]
+                if (stage1_perf_fast_path_enabled() and isinstance(self.store, Store)
+                        and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                        and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+                        and method_unhooked(self.store, 'meta', _ORIG_STORE_META)):
+                    mapping_rev = self.store.meta_revision_only('mapping')
+                else:
+                    mapping_rev = self.store.meta_with_revision('mapping')[0]
         else:
             catalog = engine.market.mapping
         fast = _p4b_enabled() and isinstance(self.store, Store)

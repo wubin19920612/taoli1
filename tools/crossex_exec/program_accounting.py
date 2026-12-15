@@ -15,6 +15,7 @@ from .external_fx import NATIVE_USD, quote_band
 from .program_funding import (ADVERSE_POLICY, OWNERSHIP_KEY,
                               flush_funding_ownership, record_funding_ownership,
                               allocate_funding)
+from .storage import readonly_non_excluded_orders
 
 
 def funding_view(snapshot,contracts,orders):
@@ -52,7 +53,7 @@ def _program_state(snapshot,contracts):
 def read_program_snapshot(accounts,store,clock,*,pending_ownership=None,timing=None):
     with store.lock:
         contracts=program_contracts(store)
-        orders=list(store.iter_orders(exclude_states=('SHADOW','UNSENT')))
+        orders=list(readonly_non_excluded_orders(store))
         anchor=store.meta('program_funding_anchor')
         origin=min((float(r['created_at']) for r in orders),default=clock())
         start=min(origin,anchor['captured_at'] if anchor else origin,midnight(clock()))
@@ -144,9 +145,13 @@ class _FundingStore:
         return self.store.iter_orders(**kwargs)
 
 
+_FundingStore._readonly_orders_delegate_cls = _FundingStore
+_FundingStore._orig_iter_orders = _FundingStore.iter_orders
+
+
 def program_floating(store,snapshot):
     groups = defaultdict(list)
-    for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
+    for row in readonly_non_excluded_orders(store):
         quantity=dec(row.get('filled',0))
         if not quantity:
             continue
@@ -199,7 +204,7 @@ class ProgramAccounting:
         contracts=program_contracts(store)
         if snapshot.get('program_contracts')!=[list(k) for k in sorted(contracts)]:
             raise ValueError('program_snapshot_superseded')
-        view=funding_view(snapshot,contracts,store.iter_orders(exclude_states=('SHADOW','UNSENT')))
+        view=funding_view(snapshot,contracts,readonly_non_excluded_orders(store))
         activity=view['activity']
         if (activity['complete'] is not True or not 0<=now-captured<=10
                 or day(cutoff)!=day(now) or activity['to_ms']!=int(cutoff*1000)):
@@ -232,14 +237,15 @@ class ProgramAccounting:
         checkpoint['history_index']=index
         checkpoint=certify_daily(checkpoint,'daily_continuity',revision)
         post_close_bindings=crossex_post_close_funding_bindings(anchor,view)
+        ro_orders=tuple(readonly_non_excluded_orders(store))
         identities={route_symbol(r['instrument']):program_contract_identity(r['instrument'])
-            for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
+            for r in ro_orders
             if route_symbol(r['instrument'])[0]=='crossex'}
         funding=daily_funding=dec(0)
         estimated=False
         required=set(snapshot.get('margin_coverage',{}).get('currencies',()))-NATIVE_USD
         required|={key_currency('|'.join((*route_symbol(r['instrument']),r['position_side'])))
-                   for r in store.iter_orders(exclude_states=('SHADOW','UNSENT')) if dec(r.get('filled',0))}
+                   for r in ro_orders if dec(r.get('filled',0))}
         for route in ('crossex','bitget'):
             for row in activity[route+'_book']:
                 if route=='crossex':

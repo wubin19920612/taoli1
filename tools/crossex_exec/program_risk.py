@@ -17,10 +17,12 @@ from .storage import (
     _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
     _ORIG_STORE_ITER_ORDERS,
     _ORIG_STORE_ITER_ORDERS_IMPL,
+    _ORIG_STORE_ITER_ORDERS_READONLY,
     _ORIG_STORE_JOURNAL_FP_VERSION,
     _ORIG_STORE_ORDERS_VERSION,
     _ORIG_STORE_PAGES,
     _ORIG_STORE_SAVE_ORDER,
+    readonly_non_excluded_orders,
 )
 
 
@@ -93,6 +95,7 @@ def journal_fingerprint(store):
         use_fp_ver = (
             iter_ok
             and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+            and method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
             and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
             and method_unhooked(store, 'journal_fp_version', _ORIG_STORE_JOURNAL_FP_VERSION)
             and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
@@ -117,7 +120,7 @@ def journal_fingerprint(store):
             cached = None
         if cached is not None and cached[0] == cache_key:
             return cached[1]
-    fp = digest([r for r in store.iter_orders(exclude_states=('SHADOW','UNSENT'))
+    fp = digest([r for r in readonly_non_excluded_orders(store)
                  if dec(r.get('filled',0)) or r['state'] in ('TERMINAL','REJECTED')])
     if cache_key is not None:
         try:
@@ -147,7 +150,7 @@ def journal_fingerprint(store):
 
 def journal_pnl(store, now, *, fx=None):
     pairs = defaultdict(list)
-    for r in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
+    for r in readonly_non_excluded_orders(store):
         if r['state'] not in ('TERMINAL','REJECTED') or r.get('accounting_pending'):
             raise ValueError('program_accounting_pending')
         qty=dec(r.get('filled',0))
@@ -345,7 +348,7 @@ def _program_usdc_debt_attribution(store, snapshot, now, prior):
         # 同组存在任意待核实/在途订单时，绝不跳过单笔继续累算赤字（防止漏算正现金流），赤字额度严格归零。
         deficit_blocked_groups = set()
         completed_pairs = defaultdict(list)
-        for order in store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
+        for order in readonly_non_excluded_orders(store):
             inst = order['instrument']
             if inst['market']['exchange'] == 'bitget':
                 continue

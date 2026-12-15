@@ -12,9 +12,11 @@ from .storage import (
     Store,
     _ORIG_STORE_CACHED_META,
     _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_ITER_ORDERS_READONLY,
     _ORIG_STORE_META,
     _ORIG_STORE_META_READONLY,
     _ORIG_STORE_META_WITH_REVISION,
+    readonly_non_excluded_orders,
 )
 
 
@@ -27,9 +29,12 @@ _ORDER_CROSSEX_IDS_CACHE = WeakKeyDictionary()
 
 def _orders_contracts_snapshot(store):
     """在 store.lock 下按 orders_version 缓存订单派生的程序合约集合（不调用 program_contract_identity，兼容历史/关闭订单）。"""
+    ro_ok = (not isinstance(store, Store)
+             or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
     ver = (store.orders_version()
            if hasattr(store, 'orders_version')
            and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           and ro_ok
            else None)
     if ver is not None:
         try:
@@ -40,7 +45,7 @@ def _orders_contracts_snapshot(store):
             return cached[1]
     frozen_owned = frozenset(
         route_symbol(order['instrument'])
-        for order in store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
+        for order in readonly_non_excluded_orders(store)
     )
     if ver is not None:
         try:
@@ -53,9 +58,12 @@ def _orders_contracts_snapshot(store):
 
 def _orders_crossex_identities_snapshot(store):
     """在 store.lock 下按 orders_version 缓存 crossex 订单合约身份，合并 ProgramOwnership.split 重复扫描。"""
+    ro_ok = (not isinstance(store, Store)
+             or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
     ver = (store.orders_version()
            if hasattr(store, 'orders_version')
            and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           and ro_ok
            else None)
     if ver is not None:
         try:
@@ -67,7 +75,7 @@ def _orders_crossex_identities_snapshot(store):
     from .cash_identity import program_contract_identity
     owned_orders = set()
     crossex_ids = {}
-    for order in store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
+    for order in readonly_non_excluded_orders(store):
         rs = route_symbol(order['instrument'])
         owned_orders.add(rs)
         if rs[0] == 'crossex':
@@ -135,9 +143,12 @@ def _journal_positions_from_rows(rows):
 
 
 def journal_positions(store, *, pair_id=None):
+    ro_ok = (not isinstance(store, Store)
+             or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
     ver = (store.orders_version()
            if pair_id is None and hasattr(store, 'orders_version')
            and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+           and ro_ok
            else None)
     with risk_decimal_context(rounding=ROUND_FLOOR):
         cache_key = (ver, decimal_context_key()) if ver is not None else None
@@ -148,10 +159,10 @@ def journal_positions(store, *, pair_id=None):
                 cached = None
             if cached is not None and cached[0] == cache_key:
                 return dict(cached[1])
-        out = _journal_positions_from_rows(
-            store.iter_orders(exclude_states=('SHADOW','UNSENT'), **(
-                {'pair_id':pair_id} if pair_id is not None else {}))
-        )
+        rows = (readonly_non_excluded_orders(store)
+                if pair_id is None
+                else store.iter_orders(exclude_states=('SHADOW', 'UNSENT'), pair_id=pair_id))
+        out = _journal_positions_from_rows(rows)
         if cache_key is not None:
             try:
                 if store.orders_version() == ver:
