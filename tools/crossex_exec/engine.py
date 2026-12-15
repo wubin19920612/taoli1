@@ -107,6 +107,38 @@ def _is_program_snapshot_superseded_unverifiable(exc):
             'condition': 'program_snapshot_superseded',
         }
     )
+
+
+# 对应 ProgramAccounting.evaluate() 已知只读核验失败条件（显式排除未知错误包装 program_evidence_invalid）。
+_PRESERVABLE_PROGRAM_INCOME_CONDITIONS = frozenset((
+    'funding_utc_boundary_unproven',
+    'funding_daily_ledger_mismatch',
+    'funding_counter_ledger_mismatch',
+    'funding_lifetime_missing',
+    'program_funding_lifetime_missing',
+    'funding_collection_counter_conflict',
+    'funding_late_checkpoint_history',
+    'program_funding_incomplete',
+    'program_history_revised_or_missing',
+    'program_snapshot_superseded',
+    'program_position_mismatch',
+    'program_funding_attribution_unverifiable',
+    'program_accounting_pending',
+    'program_position_mark_unknown',
+    'program_baseline_unverifiable',
+))
+
+
+def _is_preservable_program_income_unverifiable(exc):
+    diag = getattr(exc, 'diagnostic', None)
+    return (
+        isinstance(exc, ExternalUnverifiable)
+        and exc.args == ('program_income_unverifiable',)
+        and isinstance(diag, dict)
+        and set(diag) == {'stage', 'condition'}
+        and diag.get('stage') == 'program_income_verification'
+        and diag.get('condition') in _PRESERVABLE_PROGRAM_INCOME_CONDITIONS
+    )
 _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 _ORIG_ACCOUNTS_CHECK_INSTRUMENTS = Accounts.check_instruments
 from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
@@ -7153,7 +7185,7 @@ class Engine:
                 # Publish the proof only together with a valid risk decision. A failed
                 # check leaves the pending snapshot for the regular reconciliation loop.
                 preserve_ctx = (
-                    self.store.preserve_proofs_on_empty_abort(_is_program_snapshot_superseded_unverifiable)
+                    self.store.preserve_proofs_on_empty_abort(_is_preservable_program_income_unverifiable)
                     if hasattr(self.store, 'preserve_proofs_on_empty_abort') else nullcontext()
                 )
                 with preserve_ctx, self.store.transaction():
@@ -9967,33 +9999,55 @@ class Engine:
         sentinel = pair.get('w7_source') == 'sentinel'
         intents=[self.new_intent(pair,n,fill['quantity'],fill['limits'][n],False) for n in (0,1)]
         audit = dict(pair_id=pair['id'], fill_sim_estimate=fill, funding=funding, turnovers=turnovers)
+        prewrite_err = None
+        early_return = False
         with self.executor.lock, self.store.transaction():
+            txn_start = getattr(getattr(self.store, 'db', None), 'total_changes', None)
             blocked = self._opening_block()
             if blocked:
                 if sentinel:
-                    raise AdmissionError(blocked)
-                if item is not None:
-                    self._watch.pop(item.key, None)
-                    pair['state'] = 'SKIPPED'
+                    if (txn_start is not None and self.store.db.total_changes == txn_start
+                            and not getattr(self.store, '_txn_baseline_dirty', False)):
+                        prewrite_err = AdmissionError(blocked)
+                    else:
+                        raise AdmissionError(blocked)
+                else:
+                    if item is not None:
+                        self._watch.pop(item.key, None)
+                        pair['state'] = 'SKIPPED'
+                        self.store.pair(pair)
+                    self.store.skip(identity, blocked, stage='send')
+                    early_return = True
+            if prewrite_err is None and not early_return:
+                try:
+                    if sentinel:
+                        values = pair['config_at_open']['values']
+                        self._check_open_config(pair['config_at_open'])
+                        self._w7_check_capacity(pair['base'], values)
+                        if not self.can_open():
+                            raise AdmissionError('open_gate_changed')
+                        self._w7_final_gate(pair, pair['last_books'], values)
+                    if claim:
+                        self._claim_ws(identity, context)
+                except (AdmissionError, ValueError) as exc:
+                    # 仅在零 SQL 写入且未触及基线脏标记时避免空事务回滚清空 _no_future_after 证明。
+                    if (txn_start is not None and self.store.db.total_changes == txn_start
+                            and not getattr(self.store, '_txn_baseline_dirty', False)):
+                        prewrite_err = exc
+                    else:
+                        raise
+            if prewrite_err is None and not early_return:
+                if item is None:
                     self.store.pair(pair)
-                self.store.skip(identity, blocked, stage='send')
-                return
-            if sentinel:
-                values = pair['config_at_open']['values']
-                self._check_open_config(pair['config_at_open'])
-                self._w7_check_capacity(pair['base'], values)
-                if not self.can_open():
-                    raise AdmissionError('open_gate_changed')
-                self._w7_final_gate(pair, pair['last_books'], values)
-            if claim:
-                self._claim_ws(identity, context)
-            if item is None:
-                self.store.pair(pair)
-            else:
-                self._watch.pop(item.key)
-            self.store.event('REVIEW', audit)
-            for order in intents:
-                self.executor.prepare(order)
+                else:
+                    self._watch.pop(item.key)
+                self.store.event('REVIEW', audit)
+                for order in intents:
+                    self.executor.prepare(order)
+        if early_return:
+            return
+        if prewrite_err is not None:
+            raise prewrite_err
         results=self.executor.execute_pair(intents)
         open_stack.close()
         self._record_ws_write(pair, results)

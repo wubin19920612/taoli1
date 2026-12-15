@@ -1851,31 +1851,30 @@ class Baseline:
                     v2_ok = False
                     on_v2_error(error)
 
-        def revoke_if_expired():
-            nonlocal valid
-            if valid and not quotes_valid():
-                self._clear_quotes(now, active)
-                valid = False
+        # V1/V2 样本已落库，若抓包与样本写入仍在 20s 鲜活期内则立即发布 baseline_quotes，
+        # 避免冷启或高 IO 下后续 states_ms 跨过 20s 误将鲜活参考盘口整表清空；
+        # 消费端 admission.outlier() 始终按真实 at=now 强校验 reference_age_seconds。
+        if valid:
+            with active_transaction(self.store, active) as accepted:
+                if not accepted:
+                    return
+                valid = quotes_valid()
+                self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
+        quotes_publish_ms = round((time.monotonic() - round_mono_start) * 1000.0, 1)
 
         v2_keys.update(key for key in hot_keys if key.startswith('v2|'))
         states_mono_start = time.monotonic()
         with self.store.baseline_reader() as reader:
             v1, v2 = self._pipeline_keys(bases, v2_keys, now, sample_now, reader, active)
             try:
-                self._record_key_states(v2, sample_now, active, reader, v2=True,
-                                        before_batch=revoke_if_expired, pipeline=True)
+                self._record_key_states(v2, sample_now, active, reader, v2=True, pipeline=True)
             except Exception as error:
                 v2_ok = False
                 on_v2_error(error)
-            self._record_key_states(v1, now, active, reader, before_batch=revoke_if_expired, pipeline=True)
+            self._record_key_states(v1, now, active, reader, pipeline=True)
         states_ms = round((time.monotonic() - states_mono_start) * 1000.0, 1)
-        # V1/V2 样本与基线状态均已提交，立即发布本轮参考快照 baseline_quotes，
-        # 避免后续过期样本清理等后台维护耗时跨过 20s 窗口误将鲜活参考盘口清空。
-        with active_transaction(self.store, active) as accepted:
-            if not accepted:
-                return
-            valid = valid and quotes_valid()
-            self.store.set_meta('baseline_quotes', dict(at=now, mids=mids if valid else {}))
+        if not active():
+            return
         if published_flag is not None:
             published_flag[0] = True
         publish_ms = round((time.monotonic() - round_mono_start) * 1000.0, 1)
@@ -1883,6 +1882,7 @@ class Baseline:
             self._round_metrics['rounds'] = int(self._round_metrics.get('rounds', 0)) + 1
             if mids and not valid:
                 self._round_metrics['quotes_wiped'] = int(self._round_metrics.get('quotes_wiped', 0)) + 1
+            self._round_metrics['last_quotes_publish_ms'] = quotes_publish_ms
             self._round_metrics['last_states_ms'] = states_ms
             self._round_metrics['last_publish_ms'] = publish_ms
             self._round_metrics['max_publish_ms'] = max(

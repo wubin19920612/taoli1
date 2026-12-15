@@ -56,7 +56,8 @@ def test_both_buckets_commit_before_statistics_then_one_checkpoint(store, monkey
                 assert read.execute('SELECT bucket, at FROM baseline_samples WHERE pair_key=?',
                                     (V2,)).fetchone() == ((NOW + 31) // 30, NOW + 31)
                 assert read.execute('SELECT count(*) FROM baseline_state').fetchone()[0] == 0
-            assert store.meta('baseline_quotes') is None
+            # V1/V2 样本落库完成且仍在 20s 鲜活期内时，baseline_quotes 已先于状态计算发布。
+            assert store.meta('baseline_quotes') == dict(at=NOW + 29, mids=mids)
             valid[0] = False
         stages.append('v2' if kwargs.get('v2') else 'v1')
         return original(keys, *args, **kwargs)
@@ -76,8 +77,12 @@ def test_both_buckets_commit_before_statistics_then_one_checkpoint(store, monkey
     run_round(baseline, mids, bases, NOW + 29, quotes_valid=lambda: valid[0])
     assert stages == ['v2', 'v1', 'prune_expired_baseline_samples', 'prune_baseline_states',
                       'prune_expired_v2', 'checkpoint_wal', '_trim_heap']
-    assert store.meta('baseline_quotes') == dict(at=NOW + 29, mids={})
+    # 状态计算阶段时钟推进不再撤销已先期鲜活发布的 baseline_quotes。
+    assert store.meta('baseline_quotes') == dict(at=NOW + 29, mids=mids)
     assert store.baseline_state(V2)['latest_at'] == NOW + 31
+    # 若在进入计算前（抓包/入库阶段）quotes_valid 已为 False，仍严格 fail-closed 清空。
+    run_round(baseline, mids, bases, NOW + 59, quotes_valid=lambda: False)
+    assert store.meta('baseline_quotes') == dict(at=NOW + 59, mids={})
 
 
 def test_retention_budget_tombstone_and_cancellation(store):

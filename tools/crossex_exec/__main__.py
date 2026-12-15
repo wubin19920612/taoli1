@@ -44,6 +44,7 @@ from .manual_open import ManualOpenService
 from .quote_worker import ManualQuoteWorker, QuoteCache
 from .settings import manual_quote_ttl_seconds
 from .equity import EquityAdmin
+from tools.fill_sim.core import dec
 from tools.fill_sim.network import ShadowAPI
 from .management import phase3_runtime
 from .policy import Instrument
@@ -655,6 +656,7 @@ def read_process_memory_mb():
 class _DirectoryPlan(SentinelPlan):
     mapping_at: float | None = None
     mapping_rev: tuple | None = None
+    topology_gen: int = 0
 
 
 def _w7_settings(config):
@@ -705,8 +707,13 @@ class Phase3Coordinator:
         self._w7_session = None
         self._w7_pool = self._w7_plan = None
         self._w7_plan_gen = 0
+        self._w7_topology_gen = 0
+        self._w7_plan_fee_ver = None
+        self._w7_plan_param_sig = None
+        self._w7_store_fee_fallback = ({}, {})
         self._w7_pending = {}
         self._w7_done_stamps = {}
+        self._w7_pending_topo = {}
         self._w7_handoff_ms = deque(maxlen=64)
         self._w7_warm = deque(maxlen=1)
         self._w7_warming = None
@@ -736,6 +743,7 @@ class Phase3Coordinator:
         self._inst_cooldown_degraded = False
         self._last_plan_vals = None
         self._settings_read_failed = False
+        self._projection_read_failed = False
         def option(name, default):
             return config.get(name, os.environ.get(name, default))
 
@@ -780,6 +788,9 @@ class Phase3Coordinator:
             if future.cancel() or future.done():
                 del self._w7_pending[future]
                 self._w7_done_stamps.pop(future, None)
+                pending_topo = getattr(self, '_w7_pending_topo', None)
+                if pending_topo is not None:
+                    pending_topo.pop(future, None)
         if self._w7_warming is not None:
             self._w7_warming.cancel()
         self._w7_warm.clear()
@@ -858,6 +869,9 @@ class Phase3Coordinator:
             self.lease_table.capacity_total = self.capacity_total
             self.lease_table.max_emergency_slots = w7['emergency_slots']
         self._w7_plan = None
+        self._w7_plan_fee_ver = None
+        self._w7_plan_param_sig = None
+        self._w7_store_fee_fallback = ({}, {})
         self.next_catalog = 0
 
     def _apply_w7_mem_gate(self, w7):
@@ -904,14 +918,224 @@ class Phase3Coordinator:
                 recover()
             self._w7_session = session
 
-    def _publish_w7_plan(self):
+    @staticmethod
+    def _w7_plan_params(vals):
+        v = vals if isinstance(vals, dict) else {}
+        return (
+            bool(isinstance(vals, dict) and vals.get('maker_enabled', 0) == 1),
+            float(v.get('min_excess_bps', 15)),
+            float(v.get('min_target_net_bps', 5)),
+            float(v.get('convergence_fraction', .5)),
+            float(v.get('fx_drift_buffer_bps', 2.5)),
+        )
+
+    def _w7_fee_tables(self, now, valid_keys=None, *, allow_store_fallback=False):
+        """提取按交易所聚合的 Taker/Maker 单边费率（bps），不破坏单测 Mock 兼容性。"""
+        taker_bps, maker_bps = {}, {}
+        fee_ver = None
+
+        def _accept_rate(raw, *, is_maker):
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                rate = dec(raw)
+            except Exception:
+                return None
+            low = dec('-0.005') if is_maker else dec(0)
+            if not low <= rate < dec('0.02'):
+                return None
+            eff = max(dec(0), rate) if is_maker else rate
+            bps = float(eff * 10000)
+            return bps if math.isfinite(bps) and bps >= 0.0 else None
+
+        def _collect_snaps(snaps, target, *, is_maker):
+            if not isinstance(snaps, dict):
+                return
+            for key, snap in snaps.items():
+                if not isinstance(key, str):
+                    continue
+                if valid_keys is not None:
+                    if key not in valid_keys:
+                        continue
+                    ex = key.split('|', 1)[0]
+                else:
+                    parts = key.split('|')
+                    if len(parts) < 3 or parts[1] != 'future' or parts[0] not in LEASE_EXCHANGES:
+                        continue
+                    ex = parts[0]
+                captured_at = getattr(snap, 'captured_at', None)
+                if type(captured_at) not in (int, float) or not math.isfinite(captured_at) or not 0 <= now - captured_at <= 3600:
+                    continue
+                bps = _accept_rate(getattr(snap, 'rate', None), is_maker=is_maker)
+                if bps is not None and (ex not in target or bps < target[ex]):
+                    target[ex] = bps
+
+        try:
+            accounts = getattr(self.engine, 'accounts', None)
+            if accounts is not None:
+                bundle_fn = getattr(accounts, 'fee_snapshot_bundle', None)
+                taker_snaps = maker_snaps = None
+                if callable(bundle_fn):
+                    res = bundle_fn()
+                    if isinstance(res, tuple) and len(res) == 3:
+                        t_s, m_s, fv = res
+                        if isinstance(t_s, dict):
+                            taker_snaps = t_s
+                        if isinstance(m_s, dict):
+                            maker_snaps = m_s
+                        if type(fv) is int:
+                            fee_ver = fv
+                if taker_snaps is None:
+                    raw_t = getattr(accounts, 'fee_snapshots', None)
+                    if isinstance(raw_t, dict):
+                        taker_snaps = raw_t
+                if maker_snaps is None:
+                    raw_m = getattr(accounts, 'maker_fee_snapshots', None)
+                    if isinstance(raw_m, dict):
+                        maker_snaps = raw_m
+                if fee_ver is None:
+                    raw_fv = getattr(accounts, 'fee_version', None)
+                    if type(raw_fv) is int:
+                        fee_ver = raw_fv
+                _collect_snaps(taker_snaps, taker_bps, is_maker=False)
+                _collect_snaps(maker_snaps, maker_bps, is_maker=True)
+        except Exception:
+            pass
+
+        needed_ex = (
+            {k.split('|', 1)[0] for k in valid_keys if isinstance(k, str)} & LEASE_EXCHANGES
+            if valid_keys is not None else set(LEASE_EXCHANGES)
+        )
+        missing_t = needed_ex - set(taker_bps)
+        missing_m = needed_ex - set(maker_bps)
+        if allow_store_fallback:
+            if missing_t or missing_m:
+                try:
+                    meta_fn = getattr(self.store, 'meta_readonly', getattr(self.store, 'meta', None))
+                    meta = meta_fn('actual_fees') if callable(meta_fn) else None
+                    if isinstance(meta, dict):
+                        at = meta.get('at')
+                        if type(at) in (int, float) and math.isfinite(at) and 0 <= now - at <= 3600:
+                            times = meta.get('times') if isinstance(meta.get('times'), dict) else {}
+                            fb_t, fb_m = {}, {}
+                            for field_name, target, fb_target, missing, is_maker in (
+                                ('rates', taker_bps, fb_t, missing_t, False),
+                                ('maker_rates', maker_bps, fb_m, missing_m, True),
+                            ):
+                                if not missing:
+                                    continue
+                                rows = meta.get(field_name)
+                                if not isinstance(rows, dict):
+                                    continue
+                                for key, raw_rate in rows.items():
+                                    if not isinstance(key, str):
+                                        continue
+                                    if valid_keys is not None and key not in valid_keys:
+                                        continue
+                                    parts = key.split('|')
+                                    if len(parts) < 3 or parts[1] != 'future':
+                                        continue
+                                    ex = parts[0]
+                                    if ex not in missing:
+                                        continue
+                                    stamp = times.get(key, at)
+                                    if type(stamp) not in (int, float) or not math.isfinite(stamp) or not 0 <= now - stamp <= 3600:
+                                        continue
+                                    bps = _accept_rate(raw_rate, is_maker=is_maker)
+                                    if bps is not None:
+                                        if ex not in target or bps < target[ex]:
+                                            target[ex] = bps
+                                            fb_target[ex] = (bps, stamp)
+                                        elif bps == target[ex] and ex in fb_target and stamp > fb_target[ex][1]:
+                                            fb_target[ex] = (bps, stamp)
+                            self._w7_store_fee_fallback = (fb_t, fb_m)
+                        else:
+                            self._w7_store_fee_fallback = ({}, {})
+                    else:
+                        self._w7_store_fee_fallback = ({}, {})
+                except Exception:
+                    pass
+            else:
+                self._w7_store_fee_fallback = ({}, {})
+        elif missing_t or missing_m:
+            # 稳态零 SQL 路径：对内存快照尚未覆盖的交易所复用冷启 actual_fees 内存缓存（严守 3600s 新鲜度）。
+            fb_t, fb_m = getattr(self, '_w7_store_fee_fallback', ({}, {}))
+            for fb_src, target, missing in ((fb_t, taker_bps, missing_t), (fb_m, maker_bps, missing_m)):
+                for ex in missing:
+                    entry = fb_src.get(ex)
+                    if entry is None:
+                        continue
+                    bps, stamp = entry
+                    if type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= now - stamp <= 3600:
+                        target[ex] = bps
+        return taker_bps, maker_bps, fee_ver
+
+    def _sync_w7_plan_params(self, vals=None, *, publish=True):
+        """零 SQL 轻量同步内存费率版本与 W7 粗筛配置参数，仅在实际生效值变更时发布且不推进拓扑代际。"""
+        plan = self._w7_plan
+        if plan is None or self._w7.get('sentinel_mode', 'off') == 'off' or self._inst_cooldown_degraded:
+            return False
+        if getattr(self, '_settings_read_failed', False) or getattr(self, '_projection_read_failed', False):
+            vals = None
+        accounts = getattr(self.engine, 'accounts', None)
+        raw_fv = getattr(accounts, 'fee_version', None) if accounts is not None else None
+        cur_fv = raw_fv if type(raw_fv) is int else None
+        fee_ver_changed = cur_fv is not None and cur_fv != getattr(self, '_w7_plan_fee_ver', None)
+        param_sig_changed = False
+        new_sig = None
+        if isinstance(vals, dict):
+            try:
+                new_sig = self._w7_plan_params(vals)
+                param_sig_changed = new_sig != getattr(self, '_w7_plan_param_sig', None)
+            except Exception:
+                param_sig_changed = False
+        if not fee_ver_changed and not param_sig_changed:
+            return False
+        updates = {}
+        if fee_ver_changed:
+            now = getattr(self.engine, 'clock', time.time)()
+            taker_fees, maker_fees, fee_ver = self._w7_fee_tables(
+                now, valid_keys=plan.instruments_by_key, allow_store_fallback=False,
+            )
+            self._w7_plan_fee_ver = fee_ver
+            if (taker_fees != dict(plan.fee_bps_by_exchange)
+                    or maker_fees != dict(plan.maker_fee_bps_by_exchange)):
+                updates['fee_bps_by_exchange'] = taker_fees
+                updates['maker_fee_bps_by_exchange'] = maker_fees
+        if param_sig_changed and new_sig is not None:
+            maker_on, min_ex, min_tnet, conv_frac, fx_buf = new_sig
+            self._w7_plan_param_sig = new_sig
+            if (plan.maker_enabled != maker_on
+                    or plan.min_excess_bps != min_ex
+                    or plan.min_target_net_bps != min_tnet
+                    or plan.convergence_fraction != conv_frac
+                    or plan.fx_drift_buffer_bps != fx_buf):
+                updates.update(
+                    maker_enabled=maker_on,
+                    min_excess_bps=min_ex,
+                    min_target_net_bps=min_tnet,
+                    convergence_fraction=conv_frac,
+                    fx_drift_buffer_bps=fx_buf,
+                )
+        if not updates:
+            return False
+        self._w7_plan = replace(plan, **updates)
+        if publish:
+            self._publish_w7_plan(bump_topology=False)
+        return True
+
+    def _publish_w7_plan(self, *, bump_topology=True):
         if self._w7_plan is None or self._w7['sentinel_mode'] == 'off':
             return
         covered = frozenset(self.markets)
         edges = frozenset((a, b) for a, b in self._last_allowed_edges if a in covered and b in covered)
         self._w7_plan_gen += 1
+        if bump_topology:
+            self._w7_topology_gen = getattr(self, '_w7_topology_gen', 0) + 1
+        extra = ({'topology_gen': getattr(self, '_w7_topology_gen', 0)}
+                 if isinstance(self._w7_plan, _DirectoryPlan) else {})
         self._w7_plan = replace(self._w7_plan, plan_gen=self._w7_plan_gen,
-                                ws_covered_keys=covered, ws_covered_edges=edges)
+                                ws_covered_keys=covered, ws_covered_edges=edges, **extra)
         self._ensure_w7_io()
         if self.sentinel is None:
             self.sentinel = Sentinel(self.fast_io.tickers, trigger_rpm=self._w7['trigger_rpm'],
@@ -978,9 +1202,14 @@ class Phase3Coordinator:
         except (ValueError, TypeError, KeyError, AttributeError):
             return True
 
-    def _prepare_w7(self, hint, gen, *, reprepare=None):
+    def _prepare_w7(self, hint, gen, *, reprepare=None, expected_topo_gen=None):
         plan = self._w7_plan
-        if plan is None or hint.plan_gen != plan.plan_gen:
+        if plan is None:
+            return
+        if reprepare is not None and expected_topo_gen is not None and isinstance(plan, _DirectoryPlan):
+            if expected_topo_gen != plan.topology_gen:
+                return
+        elif hint.plan_gen != plan.plan_gen:
             return
         mapping = plan.instruments_by_key
         legs = (mapping[hint.buy_key], mapping[hint.sell_key])
@@ -1035,6 +1264,9 @@ class Phase3Coordinator:
                    if reprepare is not None else {})
         self._w7_pending[future] = (hint, gen, options)
         self._w7_done_stamps[future] = done_stamp
+        pending_topo_map = getattr(self, '_w7_pending_topo', None)
+        if pending_topo_map is not None:
+            pending_topo_map[future] = plan.topology_gen if isinstance(plan, _DirectoryPlan) else None
         future.add_done_callback(lambda _: self.hub.notify('sentinel'))
 
     def _warm_w7(self, allow_candidates):
@@ -1124,10 +1356,13 @@ class Phase3Coordinator:
         if w7['sentinel_mode'] == 'off':
             if self.fast_io is not None:
                 self.fast_io.prune_oi(valid_keys=set())
+            pending_topo_map = getattr(self, '_w7_pending_topo', None)
             for future in tuple(self._w7_pending):
                 if future.done():
                     del self._w7_pending[future]
                     self._w7_done_stamps.pop(future, None)
+                    if pending_topo_map is not None:
+                        pending_topo_map.pop(future, None)
         if not self._w7_enabled() and not (self.lease_table and self.lease_table._leases):
             return
         self._ensure_w7_session()
@@ -1142,15 +1377,24 @@ class Phase3Coordinator:
         self.sentinel.publish_open_gate(gate)
         if maker_busy or self._last_freeze_evictions or self._inst_cooldown_degraded:
             return
+        pending_topo_map = getattr(self, '_w7_pending_topo', None)
         for future, (hint, gen, *options) in tuple(self._w7_pending.items()):
             if not future.done():
                 continue
             if should_yield is not None and should_yield():
                 break
-            if (future.cancelled() or gen != gate.gen or self.mem_gate == 'hard'
-                    or self._w7_plan is not None and hint.plan_gen != self._w7_plan.plan_gen):
+            pending_topo = pending_topo_map.get(future) if pending_topo_map is not None else None
+            if self._w7_plan is None:
+                plan_mismatch = False
+            elif isinstance(self._w7_plan, _DirectoryPlan) and pending_topo is not None:
+                plan_mismatch = pending_topo != self._w7_plan.topology_gen
+            else:
+                plan_mismatch = hint.plan_gen != self._w7_plan.plan_gen
+            if future.cancelled() or gen != gate.gen or self.mem_gate == 'hard' or plan_mismatch:
                 del self._w7_pending[future]
                 self._w7_done_stamps.pop(future, None)
+                if pending_topo_map is not None:
+                    pending_topo_map.pop(future, None)
                 continue
             if drain_only and (self._w7_plan is None or not self._w7_ws_topology_synced()):
                 # 目录计划尚未刷新或 WS 拓扑已变化时，保留 pending 待本轮 refresh() 同步后再核验。
@@ -1161,9 +1405,13 @@ class Phase3Coordinator:
                     continue
                 del self._w7_pending[future]
                 self._w7_done_stamps.pop(future, None)
+                if pending_topo_map is not None:
+                    pending_topo_map.pop(future, None)
                 continue
             del self._w7_pending[future]
             done_stamp = self._w7_done_stamps.pop(future, None)
+            if pending_topo_map is not None:
+                pending_topo_map.pop(future, None)
             if future.exception() is not None:
                 self.sentinel.record_reject(hint.buy_key, hint.sell_key, time.monotonic())
                 continue
@@ -1172,7 +1420,7 @@ class Phase3Coordinator:
             res = self.engine.ingest_sentinel(hint, future.result(), w7_mode=w7['sentinel_mode'],
                                               w7_gen=gen, fast_io=self.fast_io, **(options[0] if options else {}))
             if res['status'] == 'needs_reprepare':
-                self._prepare_w7(hint, gen, reprepare=res)
+                self._prepare_w7(hint, gen, reprepare=res, expected_topo_gen=pending_topo)
                 continue
             if res['status'] == 'rejected':
                 self.sentinel.record_reject(hint.buy_key, hint.sell_key, time.monotonic())
@@ -1184,6 +1432,7 @@ class Phase3Coordinator:
                     self.lease_table.request(res['instruments'], owner_pair_id=res['pair_id'], w7_gen=gen)
         if drain_only:
             return
+        self._sync_w7_plan_params()
         if self.mem_gate != 'hard' and gate.allowed and self._w7_plan is not None:
             for _ in range(2 - len(self._w7_pending)):
                 hint = self.sentinel.pop_ready(time.monotonic(), current_inflight=len(self._w7_pending))
@@ -1832,19 +2081,26 @@ class Phase3Coordinator:
             # Keep the V2 key present when blocked, preventing a V1 fallback.
             states = {k: None if _cooldown_active(cooldowns, k, now) else state
                       for k, state in (baseline_states or {}).items()}
+            taker_fees, maker_fees, fee_ver = self._w7_fee_tables(now, valid_keys=insts, allow_store_fallback=True)
+            maker_on, min_ex, min_tnet, conv_frac, fx_buf = self._w7_plan_params(vals)
             self._w7_plan = _DirectoryPlan(
                 mapping_at=self._w7_plan_mapping_at, mapping_rev=mapping_rev,
                 plan_gen=0, instruments_by_key=insts,
                 volumes_by_key={k: _quote_volume(quotes, k) for k in insts},
                 baseline_states=states, cooldown_keys=frozenset(active_inst_cd or ()),
                 ws_covered_keys=frozenset(), ws_covered_edges=frozenset(), excluded_exchanges=excluded_ex,
-                min_excess_bps=float((vals or {}).get('min_excess_bps', 15)),
-                min_target_net_bps=float((vals or {}).get('min_target_net_bps', 5)),
+                min_excess_bps=min_ex,
+                min_target_net_bps=min_tnet,
                 min_quote_volume_usd=(volume_floors or {}).get('default', 0.),
                 max_baseline_bps=baseline_limits[0], max_baseline_mad_bps=baseline_limits[1],
                 max_open_tick_bps=max_tick_bps,
-                convergence_fraction=float((vals or {}).get('convergence_fraction', .5)),
-                fx_drift_buffer_bps=float((vals or {}).get('fx_drift_buffer_bps', 2.5)))
+                fee_bps_by_exchange=taker_fees,
+                maker_fee_bps_by_exchange=maker_fees,
+                maker_enabled=maker_on,
+                convergence_fraction=conv_frac,
+                fx_drift_buffer_bps=fx_buf)
+            self._w7_plan_fee_ver = fee_ver
+            self._w7_plan_param_sig = (maker_on, min_ex, min_tnet, conv_frac, fx_buf)
             if self.fast_io is not None:
                 self.fast_io.prune_oi(valid_keys=insts)
         return plan.markets, plan.classes
@@ -1999,12 +2255,15 @@ class Phase3Coordinator:
                     if self.warmer is not None and hasattr(self.warmer, 'reconcile'):
                         self.warmer.reconcile(active_markets.values())
                     self.engine.ws_markets = self.markets = active_markets
+                    self._sync_w7_plan_params(round_vals, publish=False)
                     self._publish_w7_plan()
                     self.classes = {k: v for k, v in self._last_target_classes.items() if k in active_markets}
                     self._synced_ws_topology_ver = synced_ver
                     self._refresh_floors(slide_budget_seconds=0.008)
                     if diagnose:
                         self._last_refresh_detail[1] = (perf_counter() - reconcile_started) * 1000
+                else:
+                    self._sync_w7_plan_params(round_vals)
                 if mode >= 2 and self._resting_register_retry:
                     self._register_resting_maker()
                 if (not self._settings_read_failed and not self._projection_read_failed
@@ -2060,6 +2319,9 @@ class Phase3Coordinator:
             self._inst_cooldown_degraded = False
             self._last_plan_vals = None
             self._settings_read_failed = False
+            self._w7_plan_fee_ver = None
+            self._w7_plan_param_sig = None
+            self._w7_store_fee_fallback = ({}, {})
         enabled = mode > 0 and os.environ.get('CROSSEX_KEEPALIVE_ENABLED', '1') != '0'
         for transport in self.transports:
             transport.keepalive = enabled

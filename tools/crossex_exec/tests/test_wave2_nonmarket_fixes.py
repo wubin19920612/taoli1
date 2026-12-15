@@ -245,25 +245,53 @@ def test_pipeline_publishes_baseline_quotes_before_prune_housekeeping_while_keep
         assert quotes_seen_before_prune[0] == dict(at=NOW, mids={'binance': '100', 'bitget': '100.1', 'okx': '100.05'})
         assert eng.baseline.latest('BTC') == dict(at=NOW, mids={'binance': '100', 'bitget': '100.1', 'okx': '100.05'})
 
-        # 2) 状态计算本身卡超过 20s（T+21s）：仍严格遵守 20s 红线，fail-closed 撤销 baseline_quotes！
+        # 2) 抓包与样本入库在 20s 内完成，后续状态计算本身卡超过 20s（T+21s）：
+        #    baseline_quotes 已在进入 states_ms 前鲜活发布（at=started2），不再被慢状态计算误清空；
+        #    消费端 admission.outlier() 仍按真实 at 强校验 reference_age_seconds。
         now[0] = NOW + 100.0
         started2 = now[0]
+        quotes_seen_in_compute = []
 
         def slow_compute_21s(*args, **kwargs):
+            quotes_seen_in_compute.append(eng.baseline.latest('BTC'))
             now[0] = started2 + 21.0
             return orig_rec(*args, **kwargs)
 
         with patch.object(eng.baseline, '_record_key_states', side_effect=slow_compute_21s):
             eng._persist_baseline_round(mids, ('BTC',), started2, (), started2 + 1.0)
-        assert eng.baseline.latest('BTC') == dict(at=started2, mids={})
+        assert quotes_seen_in_compute and quotes_seen_in_compute[0] == dict(
+            at=started2, mids={'binance': '100', 'bitget': '100.1', 'okx': '100.05'})
+        assert eng.baseline.latest('BTC') == dict(
+            at=started2, mids={'binance': '100', 'bitget': '100.1', 'okx': '100.05'})
 
-        # 3) 后台 prune 抛出异常时，record_pipeline 的 except BaseException 仍 fail-closed 清空 baseline_quotes！
+        # 3) 抓包/样本落库阶段本身跨过 20s（T+21s）：仍严守 20s 红线，fail-closed 清空 baseline_quotes！
+        now[0] = NOW + 150.0
+        started_ingest_slow = now[0]
+        orig_add = store.add_baseline_samples
+
+        def slow_add_samples(*args, **kwargs):
+            now[0] = started_ingest_slow + 21.0
+            return orig_add(*args, **kwargs)
+
+        with patch.object(store, 'add_baseline_samples', side_effect=slow_add_samples):
+            eng._persist_baseline_round(mids, ('BTC',), started_ingest_slow, (), started_ingest_slow + 1.0)
+        assert eng.baseline.latest('BTC') == dict(at=started_ingest_slow, mids={})
+
+        # 4) V1 状态计算抛异常时仍 fail-closed 清空；进入尾部 prune 后抛异常则不撤销已发布的有效盘口！
         now[0] = NOW + 200.0
         started3 = now[0]
-        with patch.object(store, 'prune_expired_baseline_samples', side_effect=RuntimeError('disk_full')):
-            with pytest.raises(RuntimeError, match='disk_full'):
+        with patch.object(eng.baseline, '_record_key_states', side_effect=RuntimeError('compute_boom')):
+            with pytest.raises(RuntimeError, match='compute_boom'):
                 eng._persist_baseline_round(mids, ('BTC',), started3, (), started3 + 1.0)
         assert eng.baseline.latest('BTC') == dict(at=started3, mids={})
+
+        now[0] = NOW + 250.0
+        started4 = now[0]
+        with patch.object(store, 'prune_expired_baseline_samples', side_effect=RuntimeError('disk_full')):
+            with pytest.raises(RuntimeError, match='disk_full'):
+                eng._persist_baseline_round(mids, ('BTC',), started4, (), started4 + 1.0)
+        assert eng.baseline.latest('BTC') == dict(
+            at=started4, mids={'binance': '100', 'bitget': '100.1', 'okx': '100.05'})
     finally:
         store.close()
 

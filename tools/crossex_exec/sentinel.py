@@ -69,11 +69,14 @@ class SentinelPlan:
     max_open_tick_bps: float | None
     # One-way estimates in bps. The coarse screen accounts for both sides of a round trip.
     fee_bps_by_exchange: Mapping[str, float] = field(default_factory=dict)
+    maker_fee_bps_by_exchange: Mapping[str, float] = field(default_factory=dict)
+    maker_enabled: bool = True
     convergence_fraction: float = 0.5
     fx_drift_buffer_bps: float = 2.5
 
     def __post_init__(self):
-        for name in ('instruments_by_key', 'volumes_by_key', 'baseline_states', 'fee_bps_by_exchange'):
+        for name in ('instruments_by_key', 'volumes_by_key', 'baseline_states',
+                     'fee_bps_by_exchange', 'maker_fee_bps_by_exchange'):
             object.__setattr__(self, name, MappingProxyType(getattr(self, name)))
 
 
@@ -362,20 +365,50 @@ class Sentinel:
                 fee_b = _number(plan.fee_bps_by_exchange.get(be, _DEFAULT_LEG_FEE_BPS))
                 if fee_a is None or fee_b is None or min(fee_a, fee_b) < 0:
                     continue
-                round_trip_fee = 2.0 * (fee_a + fee_b)
+                if ae in plan.maker_fee_bps_by_exchange:
+                    raw_ma = _number(plan.maker_fee_bps_by_exchange[ae])
+                    maker_a = max(0.0, raw_ma) if raw_ma is not None else None
+                else:
+                    maker_a = fee_a
+                if be in plan.maker_fee_bps_by_exchange:
+                    raw_mb = _number(plan.maker_fee_bps_by_exchange[be])
+                    maker_b = max(0.0, raw_mb) if raw_mb is not None else None
+                else:
+                    maker_b = fee_b
                 for (buy_key, buy, buy_quote), (sell_key, sell, sell_quote) in ((first, second), (second, first)):
                     state, baseline_bps = _baseline(plan, base, buy, sell)
                     if baseline_bps is None:
                         continue
-                    mode, gross = max(_gross_modes(common[buy_key], common[sell_key]), key=lambda item: item[1])
-                    excess = gross - baseline_bps
-                    net = excess - round_trip_fee - fx_buf
-                    target_net = excess * plan.convergence_fraction - round_trip_fee - fx_buf
-                    if not (math.isfinite(net) and math.isfinite(target_net)):
+                    buy_taker, sell_taker = (fee_a, fee_b) if buy_key == a else (fee_b, fee_a)
+                    buy_maker, sell_maker = (maker_a, maker_b) if buy_key == a else (maker_b, maker_a)
+                    passing_modes = []
+                    for mode, gross in _gross_modes(common[buy_key], common[sell_key]):
+                        if mode == 'taker_taker':
+                            round_trip_fee = 2.0 * (buy_taker + sell_taker)
+                        elif not plan.maker_enabled:
+                            continue
+                        elif mode == 'maker_buy':
+                            if buy_maker is None:
+                                continue
+                            round_trip_fee = buy_maker + buy_taker + 2.0 * sell_taker
+                        else:
+                            if sell_maker is None:
+                                continue
+                            round_trip_fee = 2.0 * buy_taker + sell_maker + sell_taker
+                        excess = gross - baseline_bps
+                        net = excess - round_trip_fee - fx_buf
+                        target_net = excess * plan.convergence_fraction - round_trip_fee - fx_buf
+                        if not (math.isfinite(net) and math.isfinite(target_net)):
+                            continue
+                        cand = _Candidate(buy_key, sell_key, base, mode, buy_quote, sell_quote, net, target_net)
+                        if cand.passes(plan, factor * 0.5):
+                            passing_modes.append(cand)
+                    if not passing_modes:
                         continue
-                    candidate = _Candidate(buy_key, sell_key, base, mode, buy_quote, sell_quote, net, target_net)
-                    if not candidate.passes(plan, factor * 0.5):
-                        continue
+                    candidate = max(
+                        passing_modes,
+                        key=lambda c: (c.passes(plan, factor), c.net, c.target_net),
+                    )
                     for key, inst, quote in (first, second):
                         if key not in tick_ok:
                             mids[key] = {'mid': quote.bid + (quote.ask - quote.bid) / 2.0}

@@ -1704,12 +1704,27 @@ class TestWave65SpeedupAndAdversarial(unittest.TestCase):
         self.assertIn(key, store._no_future_after)
         self.assertEqual(store._no_future_after._diag.get('rollback_empty_preserved', 0), 2)
 
-        # 其他 ExternalUnverifiable 诊断绝不可保留证明（同样真实经过 _certify_refresh_pending_locally）
-        def fake_eval_other_unverifiable(snapshot, projection):
+        # 已知只读外部核验失败（如瞬时财务记录缺失 program_funding_incomplete）在零 SQL 写入时应保留证明，
+        # 避免单次交易所账单接口抖动清空全库 _no_future_after 引发全表扫雪崩。
+        def fake_eval_funding_incomplete(snapshot, projection):
             err = ExternalUnverifiable('program_income_unverifiable')
             err.diagnostic = {
                 'stage': 'program_income_verification',
                 'condition': 'program_funding_incomplete',
+            }
+            raise err
+
+        eng.external_accounting = SimpleNamespace(evaluate=fake_eval_funding_incomplete)
+        self.assertFalse(eng._certify_refresh_pending_locally())
+        self.assertIn(key, store._no_future_after)
+        self.assertEqual(store._no_future_after._diag.get('rollback_empty_preserved', 0), 3)
+
+        # 未知错误包装（program_evidence_invalid）或伪造/缺失 diagnostic 绝不可保留证明
+        def fake_eval_other_unverifiable(snapshot, projection):
+            err = ExternalUnverifiable('program_income_unverifiable')
+            err.diagnostic = {
+                'stage': 'program_income_verification',
+                'condition': 'program_evidence_invalid',
             }
             raise err
 
