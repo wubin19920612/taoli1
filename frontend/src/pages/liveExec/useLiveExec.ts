@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { getLiveExec, type LiveExecResult, type LivePosition, type LiveResource, type LiveResources, type LiveSummary, type LiveTrade } from "../../api/liveExec";
-import { isPageHidden } from "../../utils/pageVisibility";
+import { isPageHidden, startAdaptivePoll } from "../../utils/pageVisibility";
 import { usePollingHealth } from "./usePollingHealth";
 
 type Results = { [K in LiveResource]?: LiveExecResult<LiveResources[K]> };
@@ -80,23 +80,30 @@ export function useLiveExec() {
       return { summary: nextSummary, positions: nextPositions };
     };
     refresh(resources);
-    const fast = window.setInterval(() => refresh(["summary", "positions"]), 5000);
-    const slow = window.setInterval(() => refresh(["trades", "stats"]), 30000);
-    const onVisibility = () => {
-      if (isPageHidden()) {
+    const stopFast = startAdaptivePoll(() => refresh(["summary", "positions"]), {
+      activeMs: 5000,
+      blurredMs: 20_000,
+      focusCatchupMinAgeMs: 5000,
+      refreshOnVisible: true,
+      onHidden: () => {
         pending.forEach(controller => controller.abort());
         pending.clear();
         setLoadingMore(false);
-      } else refresh(resources);
-    };
-    document.addEventListener("visibilitychange", onVisibility);
+      },
+    });
+    const stopSlow = startAdaptivePoll(() => refresh(["trades", "stats"]), {
+      activeMs: 30_000,
+      blurredMs: 90_000,
+      focusCatchupMinAgeMs: 30_000,
+      refreshOnVisible: true,
+    });
     return () => {
       active = false;
       refreshSummaryRef.current = async () => null;
       refreshPositionsRef.current = async () => ({ summary: null, positions: null });
-      window.clearInterval(fast); window.clearInterval(slow);
+      stopFast();
+      stopSlow();
       pending.forEach(controller => controller.abort());
-      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [record, invalidate]);
 

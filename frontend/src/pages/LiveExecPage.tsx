@@ -1,8 +1,8 @@
 import { Alert, Button, Card, Col, Descriptions, Empty, Row, Segmented, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LivePeriod, LivePosition, LiveSummary, LiveTrade, ManualOpenStatusResponse } from "../api/liveExec";
-import { isPageHidden } from "../utils/pageVisibility";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { LiveAccount, LiveFlattenStatus, LiveGroup, LiveManualCloseResponse, LivePeriod, LivePosition, LiveProgramIncome, LiveRemotePositions, LiveSummary, LiveTrade, ManualOpenStatusResponse } from "../api/liveExec";
+import { isPageHidden, startAdaptivePoll, subscribeVisibilityAndFocus } from "../utils/pageVisibility";
 import { ProfitHistogram } from "./liveExec/ProfitHistogram";
 import { useLiveExec } from "./liveExec/useLiveExec";
 import { LiveExecAdmin } from "./liveExec/LiveExecAdmin";
@@ -17,7 +17,7 @@ import { LiveManualOpenDrawer } from "./liveExec/LiveManualOpenDrawer";
 import { PollingStatus, oldestHealth } from "./liveExec/PollingStatus";
 import type { PollingHealth } from "./liveExec/usePollingHealth";
 import "./liveExec/liveExec.css";
-import { remotePositionView } from "./liveExec/remotePositionView";
+import { REMOTE_SNAPSHOT_MAX_AGE_MS, remotePositionView, remoteSnapshotFresh } from "./liveExec/remotePositionView";
 import { programRiskView } from "./liveExec/programRiskView";
 import {
   formatPairLabel,
@@ -36,6 +36,36 @@ import {
   type LiveExecDisplayCatalog,
 } from "./liveExec/liveExecDisplay";
 
+const MemoLiveExecAdmin = memo(LiveExecAdmin);
+const MemoProfitHistogram = memo(ProfitHistogram);
+
+/** 空仓巡航时计算下一次安全新鲜度红线（20s 远端快照 / 10s 程序损益 / UTC 跨日），避免每秒无意义全页重绘。 */
+function nextFreshnessDeadline(
+  remote: LiveRemotePositions | null,
+  income: LiveProgramIncome | null | undefined,
+  currentNow: number,
+): number | null {
+  let earliest = Infinity;
+  const consider = (ts: number) => {
+    if (Number.isFinite(ts) && ts > currentNow && ts < earliest) earliest = ts;
+  };
+  if (remote?.available === true && remote.stale === false && typeof remote.snapshot_at === "string") {
+    const snapshotAt = Date.parse(remote.snapshot_at);
+    if (Number.isFinite(snapshotAt)) consider(snapshotAt + REMOTE_SNAPSHOT_MAX_AGE_MS + 1);
+  }
+  if (income?.verified === true && typeof income.captured_at === "number" && Number.isFinite(income.captured_at)) {
+    const capturedMs = income.captured_at * 1000;
+    if (capturedMs > currentNow) consider(capturedMs);
+    consider(capturedMs + 10_001);
+    const utcMidnight = Date.UTC(
+      new Date(currentNow).getUTCFullYear(),
+      new Date(currentNow).getUTCMonth(),
+      new Date(currentNow).getUTCDate() + 1,
+    );
+    consider(utcMidnight + 1);
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
 type LiveTabKey = "monitor" | "stats" | "risk" | "admin";
 type TableDensity = "compact" | "wide";
 type TradeFilter = "filled" | "unfilled" | "all";
@@ -324,7 +354,11 @@ export function LiveExecPage() {
     || health.positions.unsafe
     || management.health.session.unsafe
     || !management.hasAdminSession;
-  const [now, setNow] = useState(Date.now);
+  const [, setClockTick] = useState(0);
+  const bumpClock = useCallback(() => setClockTick(v => v + 1), []);
+  const now = Date.now();
+  const lastRenderNowRef = useRef(now);
+  lastRenderNowRef.current = now;
   const [activeTab, setActiveTab] = useState<LiveTabKey>("monitor");
   const [positionView, setPositionView] = useState<TableDensity>("compact");
   const [tradeView, setTradeView] = useState<TableDensity>("compact");
@@ -389,24 +423,86 @@ export function LiveExecPage() {
 
   useEffect(() => {
     mountedRef.current = true;
-    const timer = window.setInterval(() => { if (!isPageHidden()) setNow(Date.now()); }, 1000);
     return () => {
       mountedRef.current = false;
-      window.clearInterval(timer);
       if (followUpTimerRef.current !== null) {
         window.clearTimeout(followUpTimerRef.current);
         followUpTimerRef.current = null;
       }
     };
   }, []);
+
+  const hasOpenPositions = positions.length > 0;
+  const programIncome = management.data["external-positions"]?.income;
+
+  // 无论是否持仓，始终独立精准守护 20s 远端快照 / 10s 程序损益 / UTC 跨日过期红线，不受失焦 5s 降频延迟。
+  useEffect(() => {
+    let timer: number | null = null;
+    const clear = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const schedule = () => {
+      clear();
+      if (isPageHidden()) return;
+      const current = Date.now();
+      const deadline = nextFreshnessDeadline(remote, programIncome, current);
+      if (deadline === null) {
+        if (current > lastRenderNowRef.current) {
+          const prevDeadline = nextFreshnessDeadline(remote, programIncome, lastRenderNowRef.current);
+          if (prevDeadline !== null && prevDeadline <= current) {
+            bumpClock();
+          }
+        }
+        return;
+      }
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (isPageHidden()) return;
+        bumpClock();
+        schedule();
+      }, Math.max(1, deadline - current));
+    };
+    const onVisOrFocus = () => {
+      if (isPageHidden()) clear();
+      else {
+        bumpClock();
+        schedule();
+      }
+    };
+    schedule();
+    const off = subscribeVisibilityAndFocus(onVisOrFocus);
+    return () => {
+      clear();
+      off();
+    };
+  }, [bumpClock, remote, programIncome]);
+
+  // 仅在存在活跃持仓时刷新持有时长（前台 1s、失焦 5s、隐藏零定时器）；空仓巡航时零 1s 空转。
+  useEffect(() => {
+    if (!hasOpenPositions) return undefined;
+    return startAdaptivePoll(bumpClock, {
+      activeMs: 1000,
+      blurredMs: 5000,
+      focusCatchupMinAgeMs: 1000,
+      refreshOnVisible: true,
+    });
+  }, [bumpClock, hasOpenPositions]);
   const handleManualRefresh = useCallback(() => {
     void refreshPositions();
     void management.refresh(true);
   }, [refreshPositions, management.refresh]);
   const handleRequestClose = useCallback((position: LivePosition, preferDustApi: boolean) => {
+    // 发单前实时复核远端快照新鲜度，杜绝渲染到定时器触发的毫秒窗口内误放行过期写操作。
+    if (!remoteSnapshotFresh(remote, Date.now())) {
+      bumpClock();
+      return;
+    }
     setDeskFeedback(null);
     setCloseTarget({ position, preferDustApi });
-  }, []);
+  }, [bumpClock, remote]);
   const handleRefreshCloseTarget = useCallback((nextPosition: LivePosition | null) => {
     if (!mountedRef.current) return;
     setCloseTarget(prev => (prev && nextPosition ? { ...prev, position: nextPosition } : null));
@@ -730,7 +826,7 @@ export function LiveExecPage() {
     <div className={`live-tab-pane${activeTab === "stats" ? "" : " live-tab-pane-hidden"}`} data-testid="live-tab-stats">
       <Card size="small" title={<><span>{`利润分布（近 ${stats?.days ?? "—"} 天，共 ${stats?.n ?? "—"} 笔）`}</span><PollingStatus health={health.stats} /></>}>
         <Row gutter={[16, 16]}>
-          <Col xs={24} xl={10}><Typography.Text>净收益（bp） / 笔数</Typography.Text><ProfitHistogram bins={stats?.histogram} /></Col>
+          <Col xs={24} xl={10}><Typography.Text>净收益（bp） / 笔数</Typography.Text><MemoProfitHistogram bins={stats?.histogram} /></Col>
           <Col xs={24} xl={14}><Row gutter={[12, 12]}>
             <Col xs={24} lg={12}><GroupTable title="按币种" rows={stats?.by_symbol} /></Col>
             <Col xs={24} lg={12}><GroupTable title="按交易对" rows={stats?.by_pair} pair catalog={displayCatalog} /></Col>
@@ -765,7 +861,7 @@ export function LiveExecPage() {
 
     {/* Tab 4: 参数与目录管理 */}
     <div className={`live-tab-pane${activeTab === "admin" ? "" : " live-tab-pane-hidden"}`} data-testid="live-tab-admin">
-      <LiveExecAdmin writesBlocked={allWritesBlocked} management={management} />
+      <MemoLiveExecAdmin writesBlocked={allWritesBlocked} management={management} />
     </div>
   </Space>;
 }

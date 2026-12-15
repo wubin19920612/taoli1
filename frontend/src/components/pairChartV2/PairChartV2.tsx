@@ -9,6 +9,7 @@ import {
 } from "lightweight-charts";
 import type { PairSpreadPoint, PairSpreadQueryResult } from "../../api/types";
 import { formatPriceRatio } from "../../utils/pairRatio";
+import { startAdaptivePoll } from "../../utils/pageVisibility";
 import { chartData, isFiniteNumber, latestAt, MAX_CHART_HOURS, priceFormatFor, thresholdMetric, utcSeconds } from "./data";
 import { readThresholds, writeThresholds, type Thresholds } from "./storage";
 import { useRangeSelection } from "./useRangeSelection";
@@ -47,7 +48,12 @@ function QuoteAge({ label, age }: { label: string; age?: number | null }) {
 
 function FundingSummary({ result, data }: { result: Props["result"]; data: ReturnType<typeof chartData> }) {
   const [now, setNow] = useState(Date.now);
-  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 1000); return () => window.clearInterval(timer); }, []);
+  useEffect(() => startAdaptivePoll(() => setNow(Date.now()), {
+    activeMs: 1000,
+    blurredMs: 5000,
+    focusCatchupMinAgeMs: 1000,
+    refreshOnVisible: true,
+  }), []);
   return <div className="pair-v2-funding-summary">
     <strong>资金费率 / 净结算（多左空右）</strong>
     {(["leg1", "leg2"] as const).map((leg, index) => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getHealth, listOpportunities } from "../api/client";
 import type { HealthStatus, Opportunity, OpportunityFilters } from "../api/types";
+import { isPageHidden, onPageVisible, startAdaptivePoll } from "../utils/pageVisibility";
 
 interface RadarState {
   opportunities: Opportunity[];
@@ -89,25 +90,38 @@ export function useRadarStore(
       setLoading(false);
       return undefined;
     }
-    void refresh({ force: true, showLoading: !hasLoadedRef.current });
+    if (!isPageHidden()) {
+      void refresh({ force: true, showLoading: !hasLoadedRef.current });
+    }
     if (!autoRefresh) {
+      let offVisible: (() => void) | null = null;
+      if (!hasLoadedRef.current) {
+        offVisible = onPageVisible(() => {
+          if (!hasLoadedRef.current && !isPageHidden()) {
+            void refresh({ force: true, showLoading: true });
+            offVisible?.();
+            offVisible = null;
+          }
+        });
+      }
       return () => {
+        offVisible?.();
         requestIdRef.current += 1;
         inFlightRef.current = false;
       };
     }
-    const refreshIfVisible = () => {
-      if (document.visibilityState !== "hidden") {
-        void refresh({ showLoading: false });
-      }
-    };
-    const timer = window.setInterval(refreshIfVisible, refreshIntervalMs);
-    document.addEventListener("visibilitychange", refreshIfVisible);
+    const stopPoll = startAdaptivePoll(() => {
+      void refresh({ showLoading: false });
+    }, {
+      activeMs: refreshIntervalMs,
+      blurredMs: Math.min(120_000, refreshIntervalMs * 4),
+      focusCatchupMinAgeMs: refreshIntervalMs,
+      refreshOnVisible: true,
+    });
     return () => {
       requestIdRef.current += 1;
       inFlightRef.current = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshIfVisible);
+      stopPoll();
     };
   }, [autoRefresh, enabled, refresh, refreshIntervalMs]);
 

@@ -13,7 +13,7 @@ import type {
   PremiumIndexValueStats
 } from "../api/types";
 import { resolveHistoryIntervalSeconds } from "../constants/queryLimits";
-import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
+import { isPageHidden, isWindowBlurred, subscribeVisibilityAndFocus } from "../utils/pageVisibility";
 
 dayjs.extend(utc);
 
@@ -1294,20 +1294,84 @@ export function PremiumIndexPage() {
     if (!autoRefresh || !result) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      if (isPageHidden()) return;
+    const activeMs = samplingIntervalSeconds * 1_000;
+    const blurredMs = Math.min(180_000, activeMs * 4);
+    let intervalTimer: number | null = null;
+    let leadTimer: number | null = null;
+    let lastTickAt = Date.now();
+
+    const clearTimers = () => {
+      if (leadTimer !== null) {
+        window.clearTimeout(leadTimer);
+        leadTimer = null;
+      }
+      if (intervalTimer !== null) {
+        window.clearInterval(intervalTimer);
+        intervalTimer = null;
+      }
+    };
+
+    const triggerRefresh = () => {
+      if (isPageHidden()) {
+        return;
+      }
+      lastTickAt = Date.now();
       if (!loading && !refreshing) {
         void refreshCurrent();
       }
-    }, samplingIntervalSeconds * 1_000);
-    const offVisible = onPageVisible(() => {
-      if (!loading && !refreshing) {
-        void refreshCurrent();
+    };
+
+    const startSteadyInterval = (intervalMs: number) => {
+      clearTimers();
+      if (isPageHidden()) {
+        return;
       }
+      intervalTimer = window.setInterval(triggerRefresh, intervalMs);
+    };
+
+    const scheduleWithRemaining = () => {
+      clearTimers();
+      if (isPageHidden()) {
+        return;
+      }
+      const targetMs = isWindowBlurred() ? blurredMs : activeMs;
+      const elapsed = Date.now() - lastTickAt;
+      const remaining = targetMs - elapsed;
+      if (remaining >= targetMs - 50) {
+        startSteadyInterval(targetMs);
+        return;
+      }
+      leadTimer = window.setTimeout(() => {
+        leadTimer = null;
+        if (isPageHidden()) {
+          return;
+        }
+        triggerRefresh();
+        startSteadyInterval(isWindowBlurred() ? blurredMs : activeMs);
+      }, Math.max(50, remaining));
+    };
+
+    if (!isPageHidden()) {
+      startSteadyInterval(isWindowBlurred() ? blurredMs : activeMs);
+    }
+
+    const unsubscribe = subscribeVisibilityAndFocus((reason) => {
+      if (isPageHidden()) {
+        clearTimers();
+        return;
+      }
+      const elapsed = Date.now() - lastTickAt;
+      if (reason === "visibility" || (reason === "focus" && elapsed >= activeMs)) {
+        triggerRefresh();
+        startSteadyInterval(isWindowBlurred() ? blurredMs : activeMs);
+        return;
+      }
+      scheduleWithRemaining();
     });
+
     return () => {
-      offVisible();
-      window.clearInterval(timer);
+      unsubscribe();
+      clearTimers();
     };
   }, [autoRefresh, loading, refreshCurrent, refreshing, result, samplingIntervalSeconds]);
 

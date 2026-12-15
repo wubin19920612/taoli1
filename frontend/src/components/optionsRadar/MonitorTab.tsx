@@ -14,6 +14,7 @@ import {
   type MutableRefObject
 } from "react";
 import { ApiError } from "../../api/client";
+import { startAdaptivePoll } from "../../utils/pageVisibility";
 import {
   closeOptionsMonitorPosition,
   comparePlainDecimals,
@@ -2711,7 +2712,7 @@ export function MonitorTab({
     onConsumePositionDraft?.();
   }, [active, onConsumePositionDraft, pendingPositionDraft, positionModalState.open]);
 
-  // 绝对截止时间戳倒计时（不依赖每帧减 1 飘移，卸载清除 timer）
+  // 绝对截止时间戳倒计时（不依赖每帧减 1 飘移，隐藏暂停、切回校时、卸载清除）
   useEffect(() => {
     if (cooldownDeadlineMs === null) return;
     const tick = () => {
@@ -2722,8 +2723,12 @@ export function MonitorTab({
       }
     };
     tick();
-    const timer = window.setInterval(tick, 1000);
-    return () => window.clearInterval(timer);
+    return startAdaptivePoll(tick, {
+      activeMs: 1000,
+      blurredMs: 5000,
+      focusCatchupMinAgeMs: 1000,
+      refreshOnVisible: true,
+    });
   }, [cooldownDeadlineMs]);
 
   const anyLoading = statusLoading || rulesLoading || positionsLoading || eventsLoading;

@@ -38,7 +38,7 @@ import { MarketRegimeBanner } from "../components/optionsRadar/MarketRegimeBanne
 import { MonitorTab } from "../components/optionsRadar/MonitorTab";
 import { RadarDepthDrawer, type RadarDepthTarget } from "../components/optionsRadar/RadarDepthDrawer";
 import { SellCallTab } from "../components/optionsRadar/SellCallTab";
-import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
+import { isPageHidden, isWindowBlurred, subscribeVisibilityAndFocus } from "../utils/pageVisibility";
 import "./OptionsPutPage.css";
 
 const storageKey = "taoli1:options-put-filters.v1";
@@ -824,18 +824,48 @@ export function OptionsPutPage() {
 
   useEffect(() => {
     if (!autoRefresh) return;
-    const tick = () => {
-      if (!isPageHidden()) triggerAutoRefresh();
+    let lastTriggeredAt = Date.now();
+    const blurredIntervalMs = Math.min(180_000, refreshIntervalMs * 4);
+    let timer: number | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
     };
-    let timer = window.setInterval(tick, refreshIntervalMs);
-    const unsubscribe = onPageVisible(() => {
-      tick();
-      window.clearInterval(timer);
-      timer = window.setInterval(tick, refreshIntervalMs);
+    const runNow = () => {
+      lastTriggeredAt = Date.now();
+      triggerAutoRefresh();
+    };
+    const tick = () => {
+      if (isPageHidden()) return;
+      if (isWindowBlurred() && Date.now() - lastTriggeredAt < blurredIntervalMs) return;
+      runNow();
+    };
+    const startTimer = () => {
+      stopTimer();
+      if (!isPageHidden()) {
+        timer = window.setInterval(tick, refreshIntervalMs);
+      }
+    };
+    startTimer();
+    const unsubscribe = subscribeVisibilityAndFocus((reason) => {
+      if (isPageHidden()) {
+        stopTimer();
+        return;
+      }
+      const shouldRun = reason === "visibility"
+        || (reason === "focus" && Date.now() - lastTriggeredAt >= refreshIntervalMs);
+      if (shouldRun) {
+        runNow();
+        startTimer();
+      } else if (timer === null) {
+        startTimer();
+      }
     });
     return () => {
       unsubscribe();
-      window.clearInterval(timer);
+      stopTimer();
     };
   }, [autoRefresh, triggerAutoRefresh]);
 

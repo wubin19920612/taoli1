@@ -3,6 +3,7 @@ import { createChart, HistogramSeries } from "lightweight-charts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AUTH_REQUIRED_EVENT } from "../src/api/auth";
 import { LiveExecPage } from "../src/pages/LiveExecPage";
+import { resetWindowFocusForTest } from "../src/utils/pageVisibility";
 import {
   isUnfilledCancelTrade,
   mergeDisplayCatalog,
@@ -51,6 +52,7 @@ function metricValues(section: string, rowKey: string) {
 
 beforeEach(() => {
   resetLiveExecDisplayCatalogCacheForTest();
+  resetWindowFocusForTest();
   vi.useFakeTimers();
   vi.setSystemTime(new Date("2026-11-11T08:00:00Z"));
   visibility("visible");
@@ -68,7 +70,7 @@ beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
 });
 
-afterEach(() => { cleanup(); resetLiveExecDisplayCatalogCacheForTest(); vi.useRealTimers(); vi.unstubAllGlobals(); visibility("visible"); });
+afterEach(() => { cleanup(); resetLiveExecDisplayCatalogCacheForTest(); resetWindowFocusForTest(); vi.useRealTimers(); vi.unstubAllGlobals(); visibility("visible"); });
 
 describe("实盘契约页面", () => {
   it("renders opening snapshots separately from actual PnL and order timing", async () => {
@@ -559,5 +561,28 @@ describe("实盘契约页面", () => {
     expect(isUnfilledCancelTrade({ ...baseZero, cancel_reason: "manual_close" }, merged!)).toBe(true);
     expect(isUnfilledCancelTrade({ ...baseZero, exit_reason: "manual_close" }, merged!)).toBe(false);
     expect(isUnfilledCancelTrade({ ...baseZero, legs: [], net_usd: null, fees_usd: null }, merged!)).toBe(false);
+  });
+
+  it("backs off live-exec polling when desktop window loses focus and catches up on focus", async () => {
+    render(<LiveExecPage />); await flush();
+    expect([count("summary"), count("positions")]).toEqual([1, 1]);
+
+    // 窗口失焦 15 秒内不再按 5 秒高频狂刷（应降频至 20 秒）
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect([count("summary"), count("positions")]).toEqual([1, 1]);
+
+    // 满 20 秒触发一次后台低频保活刷新
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect([count("summary"), count("positions")]).toEqual([2, 2]);
+
+    // 失焦 10 秒后重新聚焦窗口：立即补拉一次并恢复 5 秒前台节奏
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect([count("summary"), count("positions")]).toEqual([2, 2]);
+    await act(async () => { window.dispatchEvent(new Event("focus")); });
+    await flush();
+    expect([count("summary"), count("positions")]).toEqual([3, 3]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect([count("summary"), count("positions")]).toEqual([4, 4]);
   });
 });

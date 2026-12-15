@@ -27,7 +27,7 @@ import type {
   IndexComponentWatchItem,
   MarketSnapshot
 } from "../api/types";
-import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
+import { isPageHidden, startAdaptivePoll } from "../utils/pageVisibility";
 
 dayjs.extend(utc);
 
@@ -653,18 +653,35 @@ export function IndexComponentChangesPage() {
   };
 
   useEffect(() => {
-    void load();
-    void loadWatchlist();
-    const timer = window.setInterval(() => {
-      if (isPageHidden()) return;
-      void getIndexComponentAutoWatch().then(setAutoWatch).catch(() => undefined);
-    }, 15_000);
-    const offVisible = onPageVisible(() => {
-      void getIndexComponentAutoWatch().then(setAutoWatch).catch(() => undefined);
+    let active = true;
+    let initialLoaded = false;
+    const ensureInitialLoad = () => {
+      if (!active || initialLoaded || isPageHidden()) return;
+      initialLoaded = true;
+      void load();
+      void loadWatchlist();
+    };
+    ensureInitialLoad();
+    const stopPoll = startAdaptivePoll(() => {
+      if (!active || isPageHidden()) return;
+      if (!initialLoaded) {
+        ensureInitialLoad();
+        return;
+      }
+      void getIndexComponentAutoWatch()
+        .then((next) => {
+          if (active) setAutoWatch(next);
+        })
+        .catch(() => undefined);
+    }, {
+      activeMs: 15_000,
+      blurredMs: 60_000,
+      focusCatchupMinAgeMs: 15_000,
+      refreshOnVisible: true,
     });
     return () => {
-      offVisible();
-      window.clearInterval(timer);
+      active = false;
+      stopPoll();
     };
     // Initial load only; filter changes are applied by the query button.
     // eslint-disable-next-line react-hooks/exhaustive-deps

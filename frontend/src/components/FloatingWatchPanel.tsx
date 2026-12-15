@@ -44,7 +44,7 @@ import {
   removeFloatingWatchPair,
   removeFloatingWatchSymbol
 } from "../utils/floatingWatch";
-import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
+import { isPageHidden } from "../utils/pageVisibility";
 
 const REFRESH_INTERVAL_MS = 10_000;
 const POSITION_STORAGE_KEY = "taoli1:floating-watch-position.v1";
@@ -856,16 +856,39 @@ export function FloatingWatchPanel({ visible, onClose, standalone = false, hudMo
     if (!visible || collapsed) return undefined;
     let stopped = false;
     let timer: number | undefined;
-    const poll = async (skipWhenHidden = false) => {
-      if (!(skipWhenHidden && isPageHidden())) await refresh(mode);
-      if (!stopped) timer = window.setTimeout(() => void poll(true), REFRESH_INTERVAL_MS);
+    let pollSeq = 0;
+    const clear = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
     };
-    void poll();
-    const offVisible = onPageVisible(() => void refresh(mode));
+    const poll = async (skipWhenHidden = false) => {
+      const seq = ++pollSeq;
+      clear();
+      if (stopped || (skipWhenHidden && isPageHidden())) return;
+      await refresh(mode);
+      if (!stopped && seq === pollSeq && !isPageHidden()) {
+        timer = window.setTimeout(() => void poll(true), REFRESH_INTERVAL_MS);
+      }
+    };
+    if (!isPageHidden()) {
+      void poll();
+    }
+    const onVisibilityChange = () => {
+      if (isPageHidden()) {
+        pollSeq += 1;
+        clear();
+      } else {
+        void poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      offVisible();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       stopped = true;
-      if (timer !== undefined) window.clearTimeout(timer);
+      pollSeq += 1;
+      clear();
     };
   }, [collapsed, mode, refresh, visible]);
 

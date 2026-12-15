@@ -1,5 +1,6 @@
 import { AstroCardCreateModal, previewFuturesType, useAstroSubmitResult, type AstroSizingFormValues, type FuturesPreviewSelection } from "../components/astroCard/AstroCardCreateModal";
 import { getArbMvpStatus } from "../api/client";
+import { startAdaptivePoll } from "../utils/pageVisibility";
 import {
   BellOutlined,
   CloseOutlined,
@@ -1389,8 +1390,15 @@ export function InstrumentLookupPage() {
       }
     };
     void refresh();
-    const timer = autoRefresh ? window.setInterval(() => void refresh(), STATISTICS_REFRESH_MS) : undefined;
-    return () => { active = false; window.clearInterval(timer); };
+    const stopTimer = autoRefresh
+      ? startAdaptivePoll(() => void refresh(), {
+        activeMs: STATISTICS_REFRESH_MS,
+        blurredMs: Math.min(180_000, STATISTICS_REFRESH_MS * 4),
+        focusCatchupMinAgeMs: STATISTICS_REFRESH_MS,
+        refreshOnVisible: true,
+      })
+      : undefined;
+    return () => { active = false; stopTimer?.(); };
   }, [statisticsSymbol, statisticsMarketIds, autoRefresh, selectedAsset, result?.identity_ambiguous]);
   const statistics = statisticsState?.symbol === result?.symbol ? statisticsState?.value : null;
   const statisticsLoading = statisticsState?.symbol === result?.symbol && statisticsState?.loading;
@@ -1412,12 +1420,12 @@ export function InstrumentLookupPage() {
       autoRefreshPendingRef.current = true;
       void runLookup(activeSymbol, true).finally(() => { autoRefreshPendingRef.current = false; });
     };
-    const timer = window.setInterval(refresh, AUTO_REFRESH_MS);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
+    return startAdaptivePoll(refresh, {
+      activeMs: AUTO_REFRESH_MS,
+      blurredMs: Math.min(120_000, AUTO_REFRESH_MS * 4),
+      focusCatchupMinAgeMs: AUTO_REFRESH_MS,
+      refreshOnVisible: true,
+    });
   }, [activeSymbol, autoRefresh, loading, runLookup]);
 
   const availableTrendExchanges = useMemo(
@@ -1488,11 +1496,15 @@ export function InstrumentLookupPage() {
   useEffect(() => {
     if (!result?.base || result.market_count === 0 || result.identity_ambiguous) return undefined;
     const base = result.base;
-    const refresh = () => {
-      if (document.visibilityState !== "hidden") void loadMarketCap(base, marketCap?.selected_id ?? undefined, true);
-    };
-    const timer = window.setInterval(refresh, MARKET_CAP_REFRESH_MS);
-    return () => window.clearInterval(timer);
+    return startAdaptivePoll(() => {
+      void loadMarketCap(base, marketCap?.selected_id ?? undefined, true);
+    }, {
+      activeMs: MARKET_CAP_REFRESH_MS,
+      blurredMs: MARKET_CAP_REFRESH_MS * 4,
+      focusCatchupMinAgeMs: MARKET_CAP_REFRESH_MS,
+      refreshOnVisible: false,
+      visibleCatchupMinAgeMs: MARKET_CAP_REFRESH_MS,
+    });
   }, [loadMarketCap, result?.base, result?.market_count, result?.identity_ambiguous, marketCap?.selected_id]);
   const marketCounts = instrumentMarkets.reduce(
     (counts, market) => ({

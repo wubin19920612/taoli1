@@ -81,7 +81,7 @@ import { readVersion, writeVersion, type ChartVersion } from "../components/pair
 import type { RangeBacktestRange } from "../api/rangeBacktest";
 import { addFloatingWatchPair } from "../utils/floatingWatch";
 import { buildTimeScale } from "../utils/chartTimeScale";
-import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
+import { startAdaptivePoll } from "../utils/pageVisibility";
 
 dayjs.extend(utc);
 
@@ -5378,31 +5378,40 @@ export function PairMonitorPage() {
     }
   }, [fundingSummaryDraftEnd, fundingSummaryDraftStart, result]);
 
-  useEffect(() => {
+  const resultRef = useRef(result);
+  resultRef.current = result;
+  const fundingPairKey = useMemo(() => {
     if (!result) {
+      return "";
+    }
+    const values = pairFormFromResult(result);
+    return `${values.leg1_exchange}|${values.leg1_market_type}|${values.leg1_dex}|${values.leg1_symbol}|${values.leg2_exchange}|${values.leg2_market_type}|${values.leg2_dex}|${values.leg2_symbol}|${values.leg2_multiplier}`;
+  }, [result]);
+
+  useEffect(() => {
+    if (!fundingPairKey || !resultRef.current) {
       setFundingRecordStatus(null);
       setFundingRecordError("");
       return;
     }
-    void loadFundingRecordStatus(result);
-  }, [loadFundingRecordStatus, result]);
+    void loadFundingRecordStatus(resultRef.current);
+  }, [fundingPairKey, loadFundingRecordStatus]);
 
   useEffect(() => {
-    if (!result || !fundingRecordStatus?.watched) {
+    if (!fundingPairKey || !fundingRecordStatus?.watched) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      if (isPageHidden()) return;
-      void loadFundingRecordStatus(result);
-    }, 60_000);
-    const offVisible = onPageVisible(() => {
-      void loadFundingRecordStatus(result);
+    return startAdaptivePoll(() => {
+      if (resultRef.current) {
+        void loadFundingRecordStatus(resultRef.current);
+      }
+    }, {
+      activeMs: 60_000,
+      blurredMs: 180_000,
+      focusCatchupMinAgeMs: 60_000,
+      refreshOnVisible: true,
     });
-    return () => {
-      offVisible();
-      window.clearInterval(timer);
-    };
-  }, [fundingRecordStatus?.watched, loadFundingRecordStatus, result]);
+  }, [fundingPairKey, fundingRecordStatus?.watched, loadFundingRecordStatus]);
 
   useEffect(() => {
     const syncLocationSearch = () => {
@@ -5467,21 +5476,17 @@ export function PairMonitorPage() {
     if (!autoRefresh || !result) {
       return undefined;
     }
-    const timer = window.setInterval(() => {
-      if (isPageHidden()) return;
+    const activeMs = clampIntervalSeconds(resultIntervalSeconds(result)) * 1000;
+    return startAdaptivePoll(() => {
       if (!loading && !auxBusyRef.current) {
         void runQuery({ premiumMode: "current" });
       }
-    }, clampIntervalSeconds(resultIntervalSeconds(result)) * 1000);
-    const offVisible = onPageVisible(() => {
-      if (!loading && !auxBusyRef.current) {
-        void runQuery({ premiumMode: "current" });
-      }
+    }, {
+      activeMs,
+      blurredMs: Math.min(180_000, activeMs * 4),
+      focusCatchupMinAgeMs: activeMs,
+      refreshOnVisible: true,
     });
-    return () => {
-      offVisible();
-      window.clearInterval(timer);
-    };
   }, [autoRefresh, loading, result, runQuery]);
 
   const rerun = () => {

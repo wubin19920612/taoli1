@@ -43,7 +43,7 @@ import type {
   GateTwapSide,
   GateTwapSliceMode
 } from "../api/types";
-import { isPageHidden, onPageVisible } from "../utils/pageVisibility";
+import { isPageHidden, startAdaptivePoll } from "../utils/pageVisibility";
 
 dayjs.extend(utc);
 
@@ -326,23 +326,27 @@ export function GateTwapPage() {
 
   useEffect(() => {
     form.setFieldsValue(defaultValues);
-    void loadMarket();
-    void loadJobs();
-  }, [form, loadJobs, loadMarket]);
+  }, [form]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (isPageHidden()) return;
+    let active = true;
+    const poll = () => {
+      if (!active || isPageHidden()) return;
       void loadMarket();
       void loadJobs();
-    }, 5000);
-    const offVisible = onPageVisible(() => {
-      void loadMarket();
-      void loadJobs();
+    };
+    if (!isPageHidden()) {
+      poll();
+    }
+    const stopPoll = startAdaptivePoll(poll, {
+      activeMs: 5000,
+      blurredMs: 20_000,
+      focusCatchupMinAgeMs: 5000,
+      refreshOnVisible: true,
     });
     return () => {
-      offVisible();
-      window.clearInterval(timer);
+      active = false;
+      stopPoll();
     };
   }, [loadJobs, loadMarket, formContract, formSettle]);
 

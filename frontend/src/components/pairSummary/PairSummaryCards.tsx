@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { PairSpreadCurrentLeg, PairSpreadCurrentSnapshot, PairSpreadQueryResult } from "../../api/types";
 import { formatPriceRatio, priceRatio, ratioChartPoints } from "../../utils/pairRatio";
+import { startAdaptivePoll } from "../../utils/pageVisibility";
 import { countdown, fundingMetrics, nextSettlementTime, roundTripMetrics, spreadPosition } from "./metrics";
 import "./pairSummary.css";
 
@@ -42,8 +43,12 @@ function FundingSummaryCard({ current, signedPct, exchangeLabels }: {
   useEffect(() => {
     if (settlement === null) return;
     setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    return startAdaptivePoll(() => setNow(Date.now()), {
+      activeMs: 1000,
+      blurredMs: 5000,
+      focusCatchupMinAgeMs: 1000,
+      refreshOnVisible: true,
+    });
   }, [settlement]);
   const tone = funding.eightHourly === null || funding.eightHourly === 0 ? "neutral"
     : funding.eightHourly > 0 ? "positive" : "negative";

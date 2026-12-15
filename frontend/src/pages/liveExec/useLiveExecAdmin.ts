@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getLiveExecAdmin, hasLiveExecAdminSession, type LiveAdminResource, type LiveAdminResources } from "../../api/liveExec";
 import { AUTH_REQUIRED_EVENT } from "../../api/auth";
-import { isPageHidden } from "../../utils/pageVisibility";
+import { isPageHidden, isWindowBlurred, startAdaptivePoll, subscribeVisibilityAndFocus } from "../../utils/pageVisibility";
 import { usePollingHealth } from "./usePollingHealth";
-import { remoteSnapshotFresh } from "./remotePositionView";
+import { REMOTE_SNAPSHOT_MAX_AGE_MS, remoteSnapshotFresh } from "./remotePositionView";
 
 type Data = { [K in LiveAdminResource]: LiveAdminResources[K] | null };
 const snapshotResources: LiveAdminResource[] = ["external-positions", "remote-positions", "external-liabilities"];
@@ -12,9 +12,17 @@ const resources: LiveAdminResource[] = [...snapshotResources, "config", "univers
 const healthKeys = [...resources, "session"] as const;
 
 export function useLiveExecAdmin() {
-  const { health, record, invalidate, writesBlocked } = usePollingHealth(healthKeys);
   const [data, setData] = useState<Data>({ config: null, universe: null, mappings: null, "config/audit": null,
     "external-positions": null, "remote-positions": null, "external-liabilities": null });
+  const remoteSnapshotAt = data["remote-positions"]?.available === true && data["remote-positions"]?.stale === false
+    ? data["remote-positions"]?.snapshot_at
+    : null;
+  const extraDeadlines = useMemo(() => {
+    if (typeof remoteSnapshotAt !== "string") return undefined;
+    const at = Date.parse(remoteSnapshotAt);
+    return Number.isFinite(at) ? [at + REMOTE_SNAPSHOT_MAX_AGE_MS + 1] : undefined;
+  }, [remoteSnapshotAt]);
+  const { health, record, invalidate, writesBlocked } = usePollingHealth(healthKeys, extraDeadlines);
   const [errors, setErrors] = useState<Partial<Record<LiveAdminResource, string>>>({});
   const [hasAdminSession, setHasAdminSession] = useState(false);
   const current = useRef<AbortController | null>(null);
@@ -87,9 +95,11 @@ export function useLiveExecAdmin() {
   }, [record, invalidate]);
   useEffect(() => {
     mounted.current = true;
-    const visible = () => {
-      if (isPageHidden()) { current.current?.abort(); current.current = null; queued.current.clear(); invalidate(healthKeys); }
-      else void refresh();
+    const handleHidden = () => {
+      current.current?.abort();
+      current.current = null;
+      queued.current.clear();
+      invalidate(healthKeys);
     };
     const expired = () => {
       setHasAdminSession(false);
@@ -98,26 +108,71 @@ export function useLiveExecAdmin() {
       queued.current.clear();
     };
     window.addEventListener(AUTH_REQUIRED_EVENT, expired);
-    visible();
-    // Income is bound to the current ten-second snapshot. Refresh position evidence
-    // and liability observations every five seconds in the same serial lane.
+    let lastFullAt = Date.now();
     let tick = 0;
-    const timer = window.setInterval(() => {
-      void refresh(false, ++tick % 6 === 0 ? resources : ["external-positions", "remote-positions", "external-liabilities"]);
-    }, 5000);
-    document.addEventListener("visibilitychange", visible);
+    if (isPageHidden()) handleHidden();
+    else void refresh();
+    // Income is bound to the current ten-second snapshot. Refresh position evidence
+    // and liability observations every five seconds in the same serial lane (throttled when blurred).
+    const stopPoll = startAdaptivePoll(() => {
+      const now = Date.now();
+      const blurred = isWindowBlurred();
+      tick += 1;
+      const needFull = blurred
+        ? now - lastFullAt >= 120_000
+        : tick % 6 === 0 || now - lastFullAt >= 30_000;
+      if (needFull) {
+        lastFullAt = now;
+        void refresh(false, resources);
+      } else {
+        void refresh(false, snapshotResources);
+      }
+    }, {
+      activeMs: 5000,
+      blurredMs: 20_000,
+      focusCatchupMinAgeMs: 5000,
+      refreshOnVisible: false,
+      onHidden: handleHidden,
+    });
+    const offVisibilityOrFocus = subscribeVisibilityAndFocus((reason) => {
+      if (isPageHidden()) return;
+      const now = Date.now();
+      if (reason === "visibility") {
+        lastFullAt = now;
+        tick = 0;
+        void refresh();
+      } else if (reason === "focus" && now - lastFullAt >= 30_000) {
+        // 失焦期间若刚完成 5s 快照轮询，30s 慢配置源可能已过期，重新聚焦时独立立即补刷全量。
+        lastFullAt = now;
+        tick = 0;
+        void refresh(false, resources);
+      }
+    });
     return () => {
       mounted.current = false; current.current?.abort(); current.current = null;
       queued.current.clear();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", visible);
+      stopPoll();
+      offVisibilityOrFocus();
       window.removeEventListener(AUTH_REQUIRED_EVENT, expired);
     };
   }, [refresh, invalidate]);
   const snapshotFresh = remoteSnapshotFresh(data["remote-positions"], Date.now());
   const remoteHealth = health["remote-positions"];
-  return { data, errors, health: { ...health, "remote-positions": { ...remoteHealth,
-    unsafe: remoteHealth.unsafe || !snapshotFresh,
-    stale: remoteHealth.stale || (data["remote-positions"] !== null && !snapshotFresh) } },
-    writesBlocked: writesBlocked || !hasAdminSession || !snapshotFresh, refresh, hasAdminSession };
+  const mergedHealth = useMemo(() => ({
+    ...health,
+    "remote-positions": {
+      ...remoteHealth,
+      unsafe: remoteHealth.unsafe || !snapshotFresh,
+      stale: remoteHealth.stale || (data["remote-positions"] !== null && !snapshotFresh),
+    },
+  }), [health, remoteHealth, snapshotFresh, data]);
+  const allWritesBlocked = writesBlocked || !hasAdminSession || !snapshotFresh;
+  return useMemo(() => ({
+    data,
+    errors,
+    health: mergedHealth,
+    writesBlocked: allWritesBlocked,
+    refresh,
+    hasAdminSession,
+  }), [data, errors, mergedHealth, allWritesBlocked, refresh, hasAdminSession]);
 }
