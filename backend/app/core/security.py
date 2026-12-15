@@ -70,6 +70,7 @@ def browser_label(request: Request) -> str:
 
 
 _INBOX_ITEM_PATH = re.compile(r"/api/mobile/inbox/[0-9a-fA-F-]{36}")
+_MOBILE_DRAFT_CONFIRM_PATH = re.compile(r"/api/mobile/astro/drafts/[0-9a-fA-F]{16}/confirm")
 
 
 def _mobile_route(request: Request) -> bool:
@@ -78,6 +79,8 @@ def _mobile_route(request: Request) -> bool:
         return path.startswith("/api/mobile/") or path == "/api/health" or path.startswith("/api/health/")
     # P25 share inbox: low-risk personal notes, no trading effect.
     if request.method == "DELETE" and _INBOX_ITEM_PATH.fullmatch(path):
+        return True
+    if request.method == "POST" and _MOBILE_DRAFT_CONFIRM_PATH.fullmatch(path):
         return True
     return (request.method, path) in {
         ("POST", "/api/auth/logout"),
@@ -97,6 +100,7 @@ def _mobile_route(request: Request) -> bool:
         ("POST", "/api/mobile/ops/kill"),
         ("POST", "/api/mobile/cards/control"),
         ("POST", "/api/mobile/cards/params"),
+        ("POST", "/api/mobile/astro/drafts/preview"),
         ("POST", "/api/mobile/inbox"),
     }
 

@@ -1,14 +1,19 @@
+import asyncio
+from collections import deque
 import logging
+import re
 import time
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from math import isfinite
 
+from typing import Any, Awaitable, Callable, Literal
+
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.api.routes_arb_mvp import default_max_position, target_credentials
-from app.core.security import require_authentication
+from app.core.security import client_ip, require_authentication
 from app.db.repositories import SettingsRepository
 from app.models.astro import (
     AstroAlertActionResult,
@@ -33,21 +38,53 @@ from app.models.astro_preadd import (
 )
 from app.models.instrument import INSTRUMENT_LOOKUP_EXCHANGES
 from app.models.market import MarketSnapshot, MarketType
-from app.models.opportunity import Opportunity
+from app.models.opportunity import Opportunity, OpportunityType
 from app.models.orderbook import DepthValidationResult
 from app.models.pair_spread import normalize_pair_spread_symbol
 from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
+from app.services.astro_card_attempts import route_key as attempt_route_key
 from app.services.astro_client import AstroClientError, AstroSdkClient
-from app.services.astro_drafts import AstroDraftStore, MAX_DRAFT_PAYLOAD_BYTES
-from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig, _base_name, _future_pair_bases
+from app.services.astro_drafts import (
+    AstroDraftRecord,
+    AstroDraftStore,
+    MAX_DRAFT_PAYLOAD_BYTES,
+    build_authoritative_paused_pair,
+    build_equivalent_bases,
+    card_full_state_fingerprint,
+    classify_route_conflict,
+    compute_pair_diff,
+)
+from app.services.astro_fr import verify_upstream_fr_cards
+from app.services.astro_planner import (
+    AstroPairPlanner,
+    AstroPlannerConfig,
+    _base_name,
+    _fr_regression_value,
+    _future_pair_bases,
+    _raw_base_name,
+    _requires_fr,
+)
 from app.tools.astro_pause_card import (
+    _card_matches_exact_params,
     decode_plan_b64,
     is_in_reload_blackout,
-    submit_with_timeout_recheck,
     validate_and_recompute_plan,
 )
-from app.services.astro_thresholds import is_ratio_pair_type, parse_positive_decimal, parse_rate_multiply, position_to_pct
-from app.services.astro_alerts import _same_logical_exchange_route, _same_logical_route, settings_with_create_overrides
+from app.services.astro_thresholds import (
+    compact_decimal,
+    is_ratio_pair_type,
+    parse_positive_decimal,
+    parse_rate_multiply,
+    position_to_pct,
+)
+from app.services.astro_alerts import (
+    _attempt_routes,
+    _is_verified_paused_empty,
+    _same_logical_exchange_route,
+    _same_logical_route,
+    _same_route,
+    settings_with_create_overrides,
+)
 from app.services.arb_mvp_client import ArbMvpClient
 from app.services.arb_mvp_planner import ArbMvpPlanner
 from app.services.astro_preadd import AstroPreaddService
@@ -895,25 +932,769 @@ class AstroDraftCreateRequest(BaseModel):
     plan_b64: str | None = None
 
 
+class AstroDraftPreviewRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=40)
+    pair_type: Literal["FF", "SF", "FR"] = "FR"
+    pair_name: str = Field(..., min_length=1, max_length=60)
+    buy_exchange: str = Field(..., min_length=1, max_length=32)
+    sell_exchange: str = Field(..., min_length=1, max_length=32)
+    card_variant: Literal["non_gc", "gc"] = "non_gc"
+    open_spread_pct: float
+    close_spread_pct: float
+    max_trade_usdt: float
+    min_notional: float
+    max_notional: float
+    leverage: int = Field(default=1, ge=1, le=50)
+    disable_close: bool = False
+    strategy_intent: Literal["SPREAD_REVERSION", "REVERSE_FUNDING_CAPTURE"] = "SPREAD_REVERSION"
+    buy_raw_symbol: str | None = None
+    sell_raw_symbol: str | None = None
+    buy_market_type: Literal["spot", "future"] | None = None
+    sell_market_type: Literal["spot", "future"] | None = None
+    buy_hl_dex: str | None = None
+    sell_hl_dex: str | None = None
+    regression_value: str | None = None
+    rate_multiply: str | None = None
+    signal_id: str | None = None
+    deadline_ms: int | None = None
+
+
 class AstroDraftConfirmRequest(BaseModel):
     confirm_pair_name: str
+    expected_action: Literal["CREATE_PAUSED", "UPDATE_PAUSED_EMPTY"] | None = None
     deadline_ms: int | None = None
     no_deadline_confirmed: bool = False
     force_reload_ack: bool = False
     dry_run: bool = False
 
 
+_MULTIPLIER_PREFIX_RE = re.compile(r"^(10+)(?=[A-Z])")
+_DRAFT_RATE_LIMIT_MAX_BUCKETS = 512
+
+
+def _admit_draft_rate(request: Request, bucket: str, limit: int = 30) -> None:
+    """对写库与预览接口执行有界 60 秒滑动窗口限频，防止高频打爆 SQLite 与 Astro API。"""
+    store: dict[str, deque[float]] | None = getattr(request.app.state, "_astro_draft_rate_buckets", None)
+    if store is None:
+        store = {}
+        request.app.state._astro_draft_rate_buckets = store
+    identity = getattr(request.state, "auth_session_hash", None) or client_ip(request) or "anon"
+    key = f"{bucket}:{identity}"
+    now = time.time()
+    cutoff = now - 60.0
+    for stale in [k for k, dq in store.items() if not dq or dq[-1] <= cutoff]:
+        del store[stale]
+    if key not in store and len(store) >= _DRAFT_RATE_LIMIT_MAX_BUCKETS:
+        oldest_key = min(store, key=lambda k: store[k][-1])
+        del store[oldest_key]
+    dq = store.setdefault(key, deque())
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
+    if len(dq) >= limit:
+        raise HTTPException(status_code=429, detail=f"草案接口请求过于频繁（每分钟上限 {limit} 次），请稍后再试")
+    dq.append(now)
+
+
+def _norm_exchange_for_lookup(raw_ex: str) -> str:
+    val = str(raw_ex or "").strip().lower()
+    if val.startswith("gc-"):
+        val = val[3:]
+    if val == "hl":
+        return "hyperliquid"
+    return val
+
+
+def _has_multiplier_prefix_mismatch(pair_name: str, buy_raw: str | None, sell_raw: str | None) -> bool:
+    left_base = _raw_base_name(buy_raw)
+    right_base = _raw_base_name(sell_raw)
+    if (not left_base or not right_base) and "-" in pair_name:
+        parts = [p.strip().upper() for p in pair_name.split("-", 1)]
+        left_base = left_base or parts[0]
+        right_base = right_base or parts[1]
+    if not left_base or not right_base or left_base == right_base:
+        return False
+    m_left = _MULTIPLIER_PREFIX_RE.match(left_base)
+    m_right = _MULTIPLIER_PREFIX_RE.match(right_base)
+    return (m_left.group(1) if m_left else "") != (m_right.group(1) if m_right else "")
+
+
+async def _shielded_persist(coro: Awaitable[Any], label: str) -> None:
+    """在 CancelledError/二次取消下用 asyncio.shield 独立保护 unknown 落盘，防止双表残留 submitting/pending。"""
+    task = asyncio.ensure_future(coro)
+
+    def _on_done(done: asyncio.Future[Any]) -> None:
+        if not done.cancelled():
+            exc = done.exception()
+            if exc is not None:
+                logger.error("Shielded persist failed (%s): %s", label, exc)
+
+    task.add_done_callback(_on_done)
+    try:
+        await asyncio.shield(task)
+    except BaseException:
+        logger.warning("Shielded persist interrupted (%s); keeping write task alive", label)
+
+
 def _draft_store(request: Request) -> AstroDraftStore:
     store = getattr(request.app.state, "astro_draft_store", None)
     if store is None:
-        store = AstroDraftStore()
+        store = AstroDraftStore(db=getattr(request.app.state, "db", None))
         request.app.state.astro_draft_store = store
     return store
 
 
+async def preview_paused_draft(
+    request: Request,
+    body: AstroDraftPreviewRequest,
+    *,
+    source: Literal["web_session", "mobile_p256"],
+) -> dict[str, Any]:
+    """权威重算人工微调后的暂停态 Astro 草案，实时查重返回 CREATE_PAUSED / UPDATE_PAUSED_EMPTY 或 409 冲突阻断。"""
+    settings = request.app.state.settings
+    max_lev = int(getattr(settings, "mobile_max_leverage", 10))
+    client = _astro_client(request)
+    astro_alert_service = getattr(request.app.state, "astro_alert_service", None)
+
+    # 0) 显式阻断反向 SF（买合约卖现货），禁止静默按 buy_mt=spot 颠倒双腿
+    if body.pair_type == "SF" and (body.buy_market_type == "future" or body.sell_market_type == "spot"):
+        raise HTTPException(
+            status_code=422,
+            detail="反向 SF（买合约卖现货）暂不支持半自动建暂停卡，请在 Astro 原生核实底仓后配置 FS",
+        )
+
+    # 0.5) 从实时快照与身份核验服务反查双腿 price_multiplier 与 _requires_fr / manual_card 门禁
+    live_reg: Decimal | None = None
+    snapshot_store = getattr(request.app.state, "snapshot_store", None)
+    buy_ex_norm = _norm_exchange_for_lookup(body.buy_exchange)
+    sell_ex_norm = _norm_exchange_for_lookup(body.sell_exchange)
+    expected_buy_mt = MarketType.SPOT if body.pair_type == "SF" else MarketType.FUTURE
+    expected_sell_mt = MarketType.FUTURE
+    matched_opp: Opportunity | None = None
+    if snapshot_store is not None:
+        sym_up = body.symbol.strip().upper()
+        for opp in snapshot_store.get_opportunities():
+            if opp.symbol.upper() != sym_up:
+                continue
+            if opp.buy_exchange.lower() != buy_ex_norm or opp.sell_exchange.lower() != sell_ex_norm:
+                continue
+            if opp.buy_market_type != expected_buy_mt or opp.sell_market_type != expected_sell_mt:
+                continue
+            if body.buy_raw_symbol and opp.buy_raw_symbol and opp.buy_raw_symbol != body.buy_raw_symbol:
+                continue
+            if body.sell_raw_symbol and opp.sell_raw_symbol and opp.sell_raw_symbol != body.sell_raw_symbol:
+                continue
+            if body.buy_hl_dex and opp.buy_dex and opp.buy_dex.lower() != body.buy_hl_dex.strip().lower():
+                continue
+            if body.sell_hl_dex and opp.sell_dex and opp.sell_dex.lower() != body.sell_hl_dex.strip().lower():
+                continue
+            matched_opp = opp
+            break
+
+        if matched_opp is not None:
+            validation_service = getattr(request.app.state, "market_validation", None) or getattr(
+                astro_alert_service, "market_validation", None
+            )
+            if validation_service is not None and getattr(request.app.state, "market_validation", None) is not None:
+                risk_settings, _ = await _manual_risk_settings(request)
+                matched_opp, review_err = await _review_manual_opportunity(
+                    request, matched_opp, risk_settings, ManualReview()
+                )
+                if review_err is not None:
+                    raise HTTPException(status_code=422, detail=review_err)
+            if matched_opp.identity_enforced and (
+                matched_opp.validation is None or not matched_opp.validation.capabilities.manual_card
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="当前标的身份核验未通过 manual_card 门禁，已阻断半自动预览建卡",
+                )
+            if matched_opp.type == OpportunityType.FF:
+                if _requires_fr(matched_opp) and body.pair_type == "FF":
+                    raise HTTPException(
+                        status_code=422,
+                        detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+                    )
+                live_reg = _fr_regression_value(matched_opp)
+                if body.pair_type == "FR" and live_reg is None:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="双腿合约价格倍率缺失或无效，无法锁定 FR regressionValue",
+                    )
+        else:
+            all_markets = snapshot_store.get_all_markets()
+            buy_mkt = next(
+                (
+                    m
+                    for m in all_markets
+                    if m.symbol.upper() == sym_up
+                    and m.exchange.lower() == buy_ex_norm
+                    and m.market_type == expected_buy_mt
+                    and (not body.buy_raw_symbol or m.raw_symbol == body.buy_raw_symbol)
+                    and (not body.buy_hl_dex or (m.dex or "main").lower() == body.buy_hl_dex.strip().lower())
+                ),
+                None,
+            )
+            sell_mkt = next(
+                (
+                    m
+                    for m in all_markets
+                    if m.symbol.upper() == sym_up
+                    and m.exchange.lower() == sell_ex_norm
+                    and m.market_type == expected_sell_mt
+                    and (not body.sell_raw_symbol or m.raw_symbol == body.sell_raw_symbol)
+                    and (not body.sell_hl_dex or (m.dex or "main").lower() == body.sell_hl_dex.strip().lower())
+                ),
+                None,
+            )
+            if buy_mkt is not None and sell_mkt is not None and expected_buy_mt == MarketType.FUTURE:
+                b_mul = parse_positive_decimal(buy_mkt.symbol_alias_price_multiplier)
+                s_mul = parse_positive_decimal(sell_mkt.symbol_alias_price_multiplier)
+                distinct_bases = _raw_base_name(buy_mkt.raw_symbol) != _raw_base_name(sell_mkt.raw_symbol)
+                if b_mul is not None and s_mul is not None:
+                    live_reg = s_mul / b_mul
+                if body.pair_type == "FF" and (distinct_bases or live_reg is None or live_reg != Decimal("1")):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+                    )
+
+    # 离线兜底：即便快照缺失，跨原始名或带连字符异名对也不得使用 FF
+    if body.pair_type == "FF":
+        rb_left = _raw_base_name(body.buy_raw_symbol)
+        rb_right = _raw_base_name(body.sell_raw_symbol)
+        if rb_left and rb_right and rb_left != rb_right:
+            raise HTTPException(
+                status_code=422,
+                detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+            )
+        if "-" in body.pair_name:
+            p_left, p_right = (p.strip().upper() for p in body.pair_name.split("-", 1))
+            if p_left and p_right and p_left != p_right:
+                raise HTTPException(
+                    status_code=422,
+                    detail="跨名或存在价格倍率的合约对必须使用 FR 比率卡，禁止选择 FF",
+                )
+
+    initial_reg = body.regression_value
+    if body.pair_type == "FR" and live_reg is not None:
+        if initial_reg not in (None, ""):
+            req_reg = parse_positive_decimal(initial_reg)
+            if req_reg is None or req_reg != live_reg:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"提交的 regression_value({initial_reg}) 与实时合约价格倍率"
+                        f"({compact_decimal(live_reg)}) 不一致，已阻断防错价"
+                    ),
+                )
+        initial_reg = compact_decimal(live_reg)
+
+    hl_gc_supported = True
+    if body.card_variant == "gc" and any(
+        ex.strip().lower() in {"hyperliquid", "hl", "gc-hl"}
+        for ex in (body.buy_exchange, body.sell_exchange)
+    ):
+        hl_cat = getattr(astro_alert_service, "hl_gc_catalog", None)
+        if hl_cat is not None:
+            for side_ex, side_raw, side_dex in (
+                (body.buy_exchange, body.buy_raw_symbol, body.buy_hl_dex),
+                (body.sell_exchange, body.sell_raw_symbol, body.sell_hl_dex),
+            ):
+                if side_ex.strip().lower() in {"hyperliquid", "hl", "gc-hl"}:
+                    if hasattr(hl_cat, "supports_dex"):
+                        try:
+                            hl_gc_supported = bool(await hl_cat.supports_dex(side_dex or "main"))
+                        except Exception:  # noqa: BLE001
+                            hl_gc_supported = True
+
+    pair, errors = build_authoritative_paused_pair(
+        pair_type=body.pair_type,
+        pair_name=body.pair_name,
+        buy_exchange=body.buy_exchange,
+        sell_exchange=body.sell_exchange,
+        card_variant=body.card_variant,
+        open_spread_pct=body.open_spread_pct,
+        close_spread_pct=body.close_spread_pct,
+        max_trade_usdt=body.max_trade_usdt,
+        min_notional=body.min_notional,
+        max_notional=body.max_notional,
+        leverage=body.leverage,
+        disable_close=body.disable_close,
+        strategy_intent=body.strategy_intent,
+        buy_raw_symbol=body.buy_raw_symbol,
+        sell_raw_symbol=body.sell_raw_symbol,
+        buy_hl_dex=body.buy_hl_dex,
+        sell_hl_dex=body.sell_hl_dex,
+        regression_value=initial_reg or "1",
+        rate_multiply=body.rate_multiply or "1",
+        max_leverage=max_lev,
+        hl_gc_supported=hl_gc_supported,
+    )
+    if pair is None:
+        raise HTTPException(status_code=422, detail={"errors": list(errors)})
+
+    try:
+        existing_pairs = await client.list_pairs()
+    except AstroClientError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=f"查询 Astro 现存卡片失败: {exc.message}") from exc
+
+    eq_bases = build_equivalent_bases(
+        pair["name"],
+        symbol=body.symbol,
+        buy_raw_symbol=body.buy_raw_symbol,
+        sell_raw_symbol=body.sell_raw_symbol,
+    )
+    conflict = classify_route_conflict(existing_pairs, pair, equivalent_bases=eq_bases)
+    if conflict.action == "BLOCKED_ACTIVE_OR_HOLDING":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "action": conflict.action,
+                "message": conflict.reason,
+                "existing_card_id": conflict.expected_card_id,
+                "existing_card_name": conflict.existing_card.get("name") if conflict.existing_card else None,
+            },
+        )
+
+    diff: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    effective_reg = initial_reg or "1"
+    effective_mult = body.rate_multiply or "1"
+
+    # CREATE_PAUSED 若缺少实时倍率且未显式提供 regression_value，但标的存在 1000x 等倍率前缀差，禁止回退 "1"
+    if (
+        conflict.action == "CREATE_PAUSED"
+        and body.pair_type == "FR"
+        and live_reg is None
+        and body.regression_value in (None, "")
+        and _has_multiplier_prefix_mismatch(pair["name"], body.buy_raw_symbol, body.sell_raw_symbol)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="跨倍率合约对缺少实时倍率或显式 regression_value，已拒绝按默认值 1 新建卡片",
+        )
+
+    # 若命中同路线空仓暂停卡，原地更新必须继承原卡 regressionValue 与 rateMultiply 重算，防止破坏原卡倍率基准
+    if conflict.action == "UPDATE_PAUSED_EMPTY" and conflict.existing_card is not None:
+        if body.pair_type == "FR":
+            effective_reg = str(conflict.existing_card.get("regressionValue") or "1")
+            effective_mult = str(conflict.existing_card.get("rateMultiply") or "1")
+            pair, errors = build_authoritative_paused_pair(
+                pair_type=body.pair_type,
+                pair_name=str(conflict.existing_card.get("name") or body.pair_name),
+                buy_exchange=body.buy_exchange,
+                sell_exchange=body.sell_exchange,
+                card_variant=body.card_variant,
+                open_spread_pct=body.open_spread_pct,
+                close_spread_pct=body.close_spread_pct,
+                max_trade_usdt=body.max_trade_usdt,
+                min_notional=body.min_notional,
+                max_notional=body.max_notional,
+                leverage=body.leverage,
+                disable_close=body.disable_close,
+                strategy_intent=body.strategy_intent,
+                buy_raw_symbol=body.buy_raw_symbol,
+                sell_raw_symbol=body.sell_raw_symbol,
+                buy_hl_dex=body.buy_hl_dex,
+                sell_hl_dex=body.sell_hl_dex,
+                regression_value=effective_reg,
+                rate_multiply=effective_mult,
+                max_leverage=max_lev,
+                hl_gc_supported=hl_gc_supported,
+            )
+            if pair is None:
+                raise HTTPException(status_code=422, detail={"errors": list(errors)})
+        diff = compute_pair_diff(conflict.existing_card, pair)
+        warnings.append(conflict.reason)
+
+    now_ms = int(time.time() * 1000)
+    in_blackout = (
+        conflict.action == "CREATE_PAUSED"
+        and body.deadline_ms is not None
+        and body.deadline_ms > 0
+        and is_in_reload_blackout(now_ms, body.deadline_ms)
+    )
+    if in_blackout:
+        warnings.append("当前处于关键死线 T-5m~T+2m 重载禁窗，新建卡片将触发 astro-core 重载，需显式确认 force_reload_ack")
+    if body.open_spread_pct < 0:
+        warnings.append("开仓条件为负值且已自动锁定禁止清仓，开启后价差倒挂也可能开仓")
+
+    plan_record: dict[str, Any] = {
+        "symbol": body.symbol.upper(),
+        "signal_id": body.signal_id,
+        "pair_type": body.pair_type,
+        "pair_name": pair["name"],
+        "strategy_intent": body.strategy_intent,
+        "buy_exchange": body.buy_exchange.lower(),
+        "buy_raw_symbol": body.buy_raw_symbol,
+        "sell_exchange": body.sell_exchange.lower(),
+        "sell_raw_symbol": body.sell_raw_symbol,
+        "buy_hl_dex": body.buy_hl_dex,
+        "sell_hl_dex": body.sell_hl_dex,
+        "card_variant": body.card_variant,
+        "open_spread_pct": str(body.open_spread_pct),
+        "close_spread_pct": str(body.close_spread_pct),
+        "open_position": pair["openPosition"],
+        "close_position": pair["closePosition"],
+        "status": False,
+        "disable_open": True,
+        "disable_close": pair["disableClose"],
+        "max_trade_usdt": pair["maxTradeUSDT"],
+        "min_notional": pair["minNotional"],
+        "max_notional": pair["maxNotional"],
+        "leverage": pair["leverage"],
+        "regression_value": effective_reg,
+        "rate_multiply": effective_mult,
+        "deadline_ms": body.deadline_ms,
+    }
+
+    store = _draft_store(request)
+    rec, store_errors = store.create_preview_draft(
+        source=source,
+        plan=plan_record,
+        authoritative_pair=pair,
+        expected_action=conflict.action,  # type: ignore[arg-type]
+        expected_card_id=conflict.expected_card_id,
+        expected_state_fingerprint=conflict.expected_state_fingerprint,
+        diff=diff,
+        warnings=warnings,
+        now_ms=now_ms,
+    )
+    if rec is None:
+        raise HTTPException(status_code=422, detail={"errors": list(store_errors)})
+    await store.persist(rec, now_ms=now_ms)
+    out = rec.to_public_dict(now_ms=now_ms)
+    out["in_reload_blackout"] = in_blackout
+    out["conflict_reason"] = conflict.reason
+    return out
+
+
+async def execute_confirm_paused_draft(
+    request: Request,
+    draft_id: str,
+    body: AstroDraftConfirmRequest,
+    *,
+    allowed_sources: frozenset[str],
+    pre_write_lock_guard: Callable[[], Awaitable[None]] | None = None,
+) -> dict[str, Any]:
+    """统一执行暂停态草案二次确认提交：共用 astro_alert_service.pair_lock、astro_card_attempts 账本与空仓指纹核验。"""
+    store = _draft_store(request)
+    rec = await store.get_async(draft_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    if rec.source not in allowed_sources:
+        raise HTTPException(status_code=403, detail=f"当前入口无权确认来源为 {rec.source} 的草案")
+
+    astro_alert_service = getattr(request.app.state, "astro_alert_service", None)
+    eq_bases = build_equivalent_bases(
+        str(rec.authoritative_pair.get("name") or ""),
+        symbol=rec.plan.get("symbol"),
+        buy_raw_symbol=rec.plan.get("buy_raw_symbol"),
+        sell_raw_symbol=rec.plan.get("sell_raw_symbol"),
+    )
+
+    rec.in_flight_refs += 1
+    try:
+        async with rec.lock, store.unified_pair_locks(
+            astro_alert_service, rec.authoritative_pair, equivalent_bases=eq_bases
+        ):
+            now_ms = int(time.time() * 1000)
+            if rec.status == "confirmed":
+                return {
+                    "ok": True,
+                    "already_confirmed": True,
+                    "message": rec.result_message,
+                    "draft": rec.to_public_dict(now_ms=now_ms),
+                }
+            if rec.status in ("submitting", "unknown"):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"草案当前处于 {rec.status} 状态（{rec.result_message or '上笔提交结果未明'}），严禁盲重试，请先只读核查 Astro 卡片列表",
+                )
+            if rec.is_expired(now_ms):
+                rec.status = "expired"
+                await store.persist(rec, now_ms=now_ms)
+                raise HTTPException(status_code=410, detail="草案已过期，禁止提交")
+
+            expected_name = str(rec.authoritative_pair.get("name", ""))
+            if body.confirm_pair_name.strip() != expected_name:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"二次确认卡片名不匹配：期望 {expected_name}",
+                )
+            if body.expected_action is not None and body.expected_action != rec.expected_action:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"确认动作不匹配：草案动作为 {rec.expected_action}，收到 {body.expected_action}",
+                )
+
+            hmac_secret = getattr(request.app.state.settings, "astro_draft_hmac_secret", "").strip()
+            if rec.source == "event_intel_hmac":
+                if not hmac_secret:
+                    raise HTTPException(status_code=503, detail="未配置 ASTRO_DRAFT_HMAC_SECRET，已拒绝确认外部静态草案")
+                recheck = validate_and_recompute_plan(rec.plan, now_ms=now_ms, hmac_secret=hmac_secret)
+                if not recheck.ok or recheck.authoritative_pair is None:
+                    raise HTTPException(status_code=422, detail={"errors": list(recheck.errors)})
+                authoritative_pair = dict(recheck.authoritative_pair)
+            else:
+                authoritative_pair = dict(rec.authoritative_pair)
+                authoritative_pair["status"] = False
+                authoritative_pair["disableOpen"] = True
+
+            if body.dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "action": rec.expected_action,
+                    "message": "dry-run 权威重算通过，未写入 Astro",
+                    "authoritative_pair": authoritative_pair,
+                    "draft": rec.to_public_dict(now_ms=now_ms),
+                }
+
+            settings = request.app.state.settings
+            if getattr(settings, "astro_dry_run_only", True):
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前 taoli1 处于 ASTRO_DRY_RUN_ONLY=true 模式，已拒绝真实写入 Astro（可用 dry_run=true 预览）",
+                )
+            if not getattr(settings, "astro_manual_card_create", False):
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前 taoli1 未开启 ASTRO_MANUAL_CARD_CREATE=true，已拒绝人工建卡写入 Astro（可用 dry_run=true 预览）",
+                )
+
+            # 移动端在统一 pair_lock 内二次复核急停开关与 session_generation，杜绝并发穿透
+            if pre_write_lock_guard is not None:
+                await pre_write_lock_guard()
+
+            client = _astro_client(request)
+            try:
+                existing_pairs = await client.list_pairs()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(status_code=502, detail=f"提交前只读 list() 失败，已终止写入: {exc}") from exc
+
+            # list() 后二次复核草案有效期与上游 FR 契约
+            now_after_list = int(time.time() * 1000)
+            if rec.is_expired(now_after_list):
+                rec.status = "expired"
+                await store.persist(rec, now_ms=now_after_list)
+                raise HTTPException(status_code=410, detail="草案在 list() 复核期间已过期，禁止提交")
+
+            if str(authoritative_pair.get("type", "")).upper() == "FR":
+                is_dynamic = rec.source != "event_intel_hmac"
+                fr_ok, fr_msg = verify_upstream_fr_cards(
+                    existing_pairs,
+                    active_only=is_dynamic,
+                    soft_if_few=is_dynamic,
+                )
+                if not fr_ok:
+                    raise HTTPException(status_code=409, detail=f"上游 FR 契约熔断拦截: {fr_msg}")
+
+            # 分支 A：原地更新已存在的空仓暂停卡（不触发 astro-core 全局重载）
+            if rec.expected_action == "UPDATE_PAUSED_EMPTY":
+                target = next(
+                    (c for c in existing_pairs if str(c.get("id") or "") == str(rec.expected_card_id or "")),
+                    None,
+                )
+                if target is None:
+                    raise HTTPException(status_code=409, detail="目标暂停卡已不存在，请重新预览")
+                if not _is_verified_paused_empty(target):
+                    raise HTTPException(status_code=409, detail="目标卡片已开启或产生持仓，严禁覆盖，请刷新后人工处理")
+                if card_full_state_fingerprint(target) != rec.expected_state_fingerprint:
+                    raise HTTPException(status_code=409, detail="目标卡片状态已变化（可能被网页或手机修改），请重新预览")
+
+                merged = dict(target)
+                for field_key in (
+                    "openPosition",
+                    "closePosition",
+                    "disableClose",
+                    "maxTradeUSDT",
+                    "minNotional",
+                    "maxNotional",
+                    "leverage",
+                ):
+                    merged[field_key] = authoritative_pair[field_key]
+                merged["status"] = False
+                merged["disableOpen"] = True
+
+                rec.status = "submitting"
+                await store.persist(rec, now_ms=now_after_list)
+                try:
+                    await client.update_pair(merged)
+                except BaseException as exc:
+                    rec.status = "unknown"
+                    rec.result_message = f"原地更新中断或异常（{type(exc).__name__}: {exc}），状态未明禁止盲重试"
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=int(time.time() * 1000)),
+                        "astro_drafts:update_unknown",
+                    )
+                    if isinstance(exc, Exception):
+                        raise HTTPException(status_code=502, detail=rec.result_message) from exc
+                    raise
+
+                rec.status = "confirmed"
+                rec.confirmed_at_ms = int(time.time() * 1000)
+                rec.result_message = f"已原地更新空仓暂停卡 {expected_name}（id={rec.expected_card_id}，未触发重载）"
+                await store.persist(rec, now_ms=rec.confirmed_at_ms)
+                return {
+                    "ok": True,
+                    "already_confirmed": False,
+                    "action": "UPDATE_PAUSED_EMPTY",
+                    "card_id": rec.expected_card_id,
+                    "message": rec.result_message,
+                    "draft": rec.to_public_dict(now_ms=rec.confirmed_at_ms),
+                }
+
+            # 分支 B：新建暂停态 Astro 卡（严格校验死线禁窗、逻辑路线查重与统一 attempts SQLite 账本）
+            effective_deadline = body.deadline_ms if body.deadline_ms is not None else rec.plan.get("deadline_ms")
+            if rec.source == "event_intel_hmac":
+                if effective_deadline is not None and effective_deadline <= 0:
+                    raise HTTPException(status_code=409, detail=f"非法 deadline_ms={effective_deadline}（必须为正整数毫秒时间戳）")
+                if effective_deadline is None and not body.no_deadline_confirmed:
+                    raise HTTPException(status_code=409, detail="缺少事件死线 deadline_ms，请提供 --deadline-ms 或显式确认 no_deadline_confirmed=True")
+            if effective_deadline is not None and effective_deadline > 0:
+                if is_in_reload_blackout(now_after_list, int(effective_deadline)) and not body.force_reload_ack:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="当前处于关键死线 T-5m ~ T+2m 禁窗，禁止新建卡片触发 astro-core 重载（如确需强制建卡请传 force_reload_ack=True）",
+                    )
+
+            conflict_now = classify_route_conflict(existing_pairs, authoritative_pair, equivalent_bases=eq_bases)
+            if conflict_now.action != "CREATE_PAUSED":
+                rec.status = "failed"
+                rec.result_message = f"查重命中已有卡片，拒绝重复 add：{conflict_now.reason}"
+                await store.persist(rec, now_ms=now_after_list)
+                raise HTTPException(status_code=409, detail=rec.result_message)
+
+            attempts = getattr(astro_alert_service, "attempts", None)
+            if attempts is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Astro 统一尝试账本（attempts）未就绪，按 Fail-Closed 策略拒绝真实写入 Astro",
+                )
+            canonical_base = _base_name(str(rec.plan.get("symbol") or expected_name.split("-", 1)[0]))
+            raw_pair_bases = (
+                tuple(expected_name.split("-", 1)) if "-" in expected_name else (canonical_base, canonical_base)
+            )
+            primary_attempt_key = attempt_route_key(authoritative_pair)
+            for route_cand in _attempt_routes(authoritative_pair, canonical_base, raw_pair_bases):  # type: ignore[arg-type]
+                rk = attempt_route_key(route_cand)
+                existing_att = await attempts.get(rk)
+                if not existing_att or existing_att["state"] not in {"pending", "unknown"}:
+                    continue
+                if any(_same_route(card, route_cand) for card in existing_pairs):
+                    await attempts.mark(rk, "reconciled", "远端已看到该路线")
+                    rec.status = "failed"
+                    rec.result_message = f"查重命中远端已落地卡片（对账已核销 {rk}），拒绝重复建卡"
+                    await store.persist(rec, now_ms=now_after_list)
+                    raise HTTPException(status_code=409, detail=rec.result_message)
+                rec.status = "failed"
+                rec.result_message = f"统一尝试账本存在同路线 {existing_att['state']} 未明记录，严禁盲重试"
+                await store.persist(rec, now_ms=now_after_list)
+                raise HTTPException(status_code=409, detail=rec.result_message)
+
+            rec.status = "submitting"
+            await store.persist(rec, now_ms=now_after_list)
+            await attempts.mark_pending(authoritative_pair, source="manual", open_enabled=False)
+
+            try:
+                await client.add_pair(authoritative_pair)
+            except BaseException as add_exc:
+                if not isinstance(add_exc, Exception):
+                    rec.status = "unknown"
+                    rec.result_message = f"add_pair 被取消或中断({type(add_exc).__name__})，状态未明禁止盲重试"
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=int(time.time() * 1000)),
+                        "astro_drafts:add_unknown",
+                    )
+                    await _shielded_persist(
+                        attempts.mark(primary_attempt_key, "unknown", rec.result_message),
+                        "astro_card_attempts:add_unknown",
+                    )
+                    raise
+                # 显式 4xx 业务拒单可直接判 failed；其余超时/网络异常必须先只读 list() 回查防盲重
+                if isinstance(add_exc, AstroClientError) and add_exc.explicitly_rejected:
+                    rec.status = "failed"
+                    rec.result_message = f"Astro 显式拒绝新建卡片: {add_exc.message}"
+                    await store.persist(rec, now_ms=int(time.time() * 1000))
+                    await attempts.mark(primary_attempt_key, "failed", rec.result_message)
+                    raise HTTPException(status_code=add_exc.status_code, detail=rec.result_message) from add_exc
+
+                try:
+                    after_cards = await client.list_pairs()
+                except Exception as list_exc:  # noqa: BLE001
+                    rec.status = "unknown"
+                    rec.result_message = (
+                        f"add_pair 异常({add_exc})且二次 list() 回查失败({list_exc})，结果未明严禁盲重试"
+                    )
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=int(time.time() * 1000)),
+                        "astro_drafts:recheck_failed_unknown",
+                    )
+                    await _shielded_persist(
+                        attempts.mark(primary_attempt_key, "unknown", rec.result_message),
+                        "astro_card_attempts:recheck_failed_unknown",
+                    )
+                    raise HTTPException(status_code=409, detail=rec.result_message) from add_exc
+
+                # 超时回查强制使用同类型精确路线 _same_route + 严格倍率/阈值核对
+                recheck_match = next(
+                    (c for c in after_cards if _same_route(c, authoritative_pair)),
+                    None,
+                )
+                if recheck_match is not None and _card_matches_exact_params(recheck_match, authoritative_pair):
+                    rec.status = "confirmed"
+                    rec.confirmed_at_ms = int(time.time() * 1000)
+                    rec.result_message = f"add_pair 超时({add_exc})但回查确认暂停卡已按精确参数落库（阻止重复重试）"
+                    await store.persist(rec, now_ms=rec.confirmed_at_ms)
+                    await attempts.mark(primary_attempt_key, "created", rec.result_message)
+                    return {
+                        "ok": True,
+                        "already_confirmed": False,
+                        "action": "CREATE_PAUSED",
+                        "card_id": recheck_match.get("id"),
+                        "message": rec.result_message,
+                        "draft": rec.to_public_dict(now_ms=rec.confirmed_at_ms),
+                    }
+
+                rec.status = "unknown"
+                rec.result_message = f"add_pair 异常({add_exc})且回查未见精确匹配卡，已标记 unknown 严禁自动重试"
+                await _shielded_persist(
+                    store.persist(rec, now_ms=int(time.time() * 1000)),
+                    "astro_drafts:recheck_miss_unknown",
+                )
+                await _shielded_persist(
+                    attempts.mark(primary_attempt_key, "unknown", rec.result_message),
+                    "astro_card_attempts:recheck_miss_unknown",
+                )
+                raise HTTPException(status_code=409, detail=rec.result_message) from add_exc
+
+            rec.status = "confirmed"
+            rec.confirmed_at_ms = int(time.time() * 1000)
+            rec.result_message = f"已安全创建暂停态 Astro 卡 {expected_name}（status=False, disableOpen=True）"
+            await store.persist(rec, now_ms=rec.confirmed_at_ms)
+            await attempts.mark(primary_attempt_key, "created", rec.result_message)
+            return {
+                "ok": True,
+                "already_confirmed": False,
+                "action": "CREATE_PAUSED",
+                "message": rec.result_message,
+                "draft": rec.to_public_dict(now_ms=rec.confirmed_at_ms),
+            }
+    finally:
+        rec.in_flight_refs = max(0, rec.in_flight_refs - 1)
+
+
 @router.post("/drafts")
 async def create_astro_draft(payload: AstroDraftCreateRequest, request: Request) -> dict:
-    """接收情报端短 TTL 零凭据草案，按权威 FR 公式独立重算校验并暂存（零 Astro 写入权限）。"""
+    """接收情报端短 TTL 零凭据静态草案（强制 HMAC Fail-Closed，未配密钥返 503，零 Astro 写入权限）。"""
+    _admit_draft_rate(request, "ingest_draft", limit=30)
+    hmac_secret = getattr(request.app.state.settings, "astro_draft_hmac_secret", "").strip()
+    if not hmac_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="未配置 ASTRO_DRAFT_HMAC_SECRET，已按 Fail-Closed 策略拒绝接收外部静态草案",
+        )
     if payload.plan is not None:
         plan_obj = payload.plan
     elif payload.plan_b64:
@@ -926,13 +1707,22 @@ async def create_astro_draft(payload: AstroDraftCreateRequest, request: Request)
     else:
         raise HTTPException(status_code=400, detail="必须提供 plan 或 plan_b64")
 
-    hmac_secret = getattr(request.app.state.settings, "astro_draft_hmac_secret", "")
-    rec, errors = _draft_store(request).create(plan_obj, hmac_secret=hmac_secret)
+    store = _draft_store(request)
+    rec, errors = store.create(plan_obj, hmac_secret=hmac_secret, source="event_intel_hmac")
     if rec is None:
         raise HTTPException(status_code=422, detail={"errors": list(errors)})
+    await store.persist(rec)
     out = rec.to_public_dict()
     out["review_path"] = f"/api/astro/drafts/{rec.draft_id}"
     return out
+
+
+@router.post("/drafts/preview")
+async def preview_web_astro_draft(payload: AstroDraftPreviewRequest, request: Request) -> dict:
+    """Web 端研判台人工微调预览：权威重算 FF/SF/FR 暂停态参数并执行同路线冲突检查。"""
+    await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
+    _admit_draft_rate(request, "web_preview", limit=30)
+    return await preview_paused_draft(request, payload, source="web_session")
 
 
 @router.get("/drafts")
@@ -951,12 +1741,13 @@ async def get_astro_draft(
     deadline_ms: int | None = Query(default=None),
 ) -> dict:
     await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
-    rec = _draft_store(request).get(draft_id)
+    rec = await _draft_store(request).get_async(draft_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="Draft not found")
     now_ms = int(time.time() * 1000)
     data = rec.to_public_dict(now_ms=now_ms)
-    data["in_reload_blackout"] = is_in_reload_blackout(now_ms, deadline_ms) if (deadline_ms and deadline_ms > 0) else False
+    eff_dl = deadline_ms if (deadline_ms and deadline_ms > 0) else rec.plan.get("deadline_ms")
+    data["in_reload_blackout"] = is_in_reload_blackout(now_ms, int(eff_dl)) if (eff_dl and int(eff_dl) > 0) else False
     return data
 
 
@@ -966,91 +1757,12 @@ async def confirm_astro_draft(
     body: AstroDraftConfirmRequest,
     request: Request,
 ) -> dict:
-    """人工核对二次确认后提交 Astro 安全暂停卡（严格认证 + 按路线共享锁 + unknown 防盲重试）。"""
+    """Web 端人工核对二次确认后提交 Astro 安全暂停卡（严格认证 + 统一 pair_lock + 统一 attempts 账本）。"""
     await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
-    store = _draft_store(request)
-    rec = store.get(draft_id)
-    if rec is None:
-        raise HTTPException(status_code=404, detail="Draft not found")
-
-    rec.in_flight_refs += 1
-    try:
-        route_lock = store.route_lock(rec.authoritative_pair)
-        async with rec.lock, route_lock:
-            now_ms = int(time.time() * 1000)
-            if rec.status == "confirmed":
-                return {"ok": True, "already_confirmed": True, "message": rec.result_message, "draft": rec.to_public_dict(now_ms=now_ms)}
-            if rec.status in ("submitting", "unknown"):
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"草案当前处于 {rec.status} 状态（{rec.result_message or '上笔提交结果未明'}），严禁盲重试，请先只读核查 Astro 卡片列表",
-                )
-            if rec.is_expired(now_ms):
-                rec.status = "expired"
-                raise HTTPException(status_code=410, detail="草案已过期，禁止提交")
-
-            expected_name = str(rec.authoritative_pair.get("name", ""))
-            if body.confirm_pair_name.strip() != expected_name:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"二次确认卡片名不匹配：期望 {expected_name}",
-                )
-
-            hmac_secret = getattr(request.app.state.settings, "astro_draft_hmac_secret", "")
-            recheck = validate_and_recompute_plan(rec.plan, now_ms=now_ms, hmac_secret=hmac_secret)
-            if not recheck.ok or recheck.authoritative_pair is None:
-                raise HTTPException(status_code=422, detail={"errors": list(recheck.errors)})
-
-            if body.dry_run:
-                return {
-                    "ok": True,
-                    "dry_run": True,
-                    "message": "dry-run 权威重算通过，未写入 Astro",
-                    "authoritative_pair": recheck.authoritative_pair,
-                    "draft": rec.to_public_dict(now_ms=now_ms),
-                }
-
-            settings = request.app.state.settings
-            if getattr(settings, "astro_dry_run_only", True):
-                raise HTTPException(
-                    status_code=403,
-                    detail="当前 taoli1 处于 ASTRO_DRY_RUN_ONLY=true 模式，已拒绝真实写入 Astro（可用 dry_run=true 预览）",
-                )
-            if not getattr(settings, "astro_manual_card_create", False):
-                raise HTTPException(
-                    status_code=403,
-                    detail="当前 taoli1 未开启 ASTRO_MANUAL_CARD_CREATE=true，已拒绝人工建卡写入 Astro（可用 dry_run=true 预览）",
-                )
-
-            client = _astro_client(request)
-            rec.status = "submitting"
-            try:
-                ok, msg, uncertain = await submit_with_timeout_recheck(
-                    client,
-                    recheck.authoritative_pair,
-                    plan=rec.plan,
-                    deadline_ms=body.deadline_ms,
-                    no_deadline_confirmed=body.no_deadline_confirmed,
-                    force_reload_ack=body.force_reload_ack,
-                    hmac_secret=hmac_secret,
-                )
-            except BaseException as exc:
-                rec.status = "unknown"
-                rec.result_message = f"提交阶段中断或异常（{type(exc).__name__}: {exc}），状态未明禁止盲重试"
-                if isinstance(exc, Exception):
-                    raise HTTPException(status_code=502, detail=rec.result_message) from exc
-                raise
-
-            rec.result_message = msg
-            if ok:
-                rec.status = "confirmed"
-                rec.confirmed_at_ms = int(time.time() * 1000)
-            elif uncertain:
-                rec.status = "unknown"
-                raise HTTPException(status_code=409, detail=msg)
-            else:
-                rec.status = "failed"
-                raise HTTPException(status_code=409, detail=msg)
-            return {"ok": True, "already_confirmed": False, "message": msg, "draft": rec.to_public_dict()}
-    finally:
-        rec.in_flight_refs = max(0, rec.in_flight_refs - 1)
+    _admit_draft_rate(request, "web_confirm", limit=20)
+    return await execute_confirm_paused_draft(
+        request,
+        draft_id,
+        body,
+        allowed_sources=frozenset({"event_intel_hmac", "web_session"}),
+    )

@@ -123,6 +123,14 @@ class Settings:
     astro_request_timeout_seconds: float = 10.0
     astro_draft_ingest_token: str = ""
     astro_draft_hmac_secret: str = ""
+    mobile_card_create_enabled: bool = False
+    semi_auto_push_enabled: bool = False
+    semi_signal_supersede_legacy_spread_push: bool = False
+    event_intel_export_dir: str = ""
+    event_intel_stale_seconds: float = 30.0
+    pingdeck_base_url: str = ""
+    pingdeck_semi_opp_token: str = field(default="", repr=False)
+    semi_triage_web_base_url: str = ""
     shadow_enabled: bool = False
     shadow_min_open_pct: float = 0.2
     shadow_child_max_rss_mb: float = 250
@@ -506,6 +514,16 @@ def get_settings() -> Settings:
         astro_request_timeout_seconds=float(os.getenv("ASTRO_REQUEST_TIMEOUT_SECONDS", "10")),
         astro_draft_ingest_token=os.getenv("ASTRO_DRAFT_INGEST_TOKEN", "").strip(),
         astro_draft_hmac_secret=os.getenv("ASTRO_DRAFT_HMAC_SECRET", "").strip(),
+        mobile_card_create_enabled=bool_env("MOBILE_CARD_CREATE_ENABLED", False),
+        semi_auto_push_enabled=bool_env("SEMI_AUTO_PUSH_ENABLED", False),
+        semi_signal_supersede_legacy_spread_push=bool_env(
+            "SEMI_SIGNAL_SUPERSEDE_LEGACY_SPREAD_PUSH", False
+        ),
+        event_intel_export_dir=os.getenv("EVENT_INTEL_EXPORT_DIR", "").strip(),
+        event_intel_stale_seconds=float(os.getenv("EVENT_INTEL_STALE_SECONDS", "30")),
+        pingdeck_base_url=os.getenv("PINGDECK_BASE_URL", "").strip(),
+        pingdeck_semi_opp_token=os.getenv("PINGDECK_SEMI_OPP_TOKEN", "").strip(),
+        semi_triage_web_base_url=os.getenv("SEMI_TRIAGE_WEB_BASE_URL", "").strip(),
         shadow_enabled=bool_env("SHADOW_ENABLED", False),
         shadow_min_open_pct=float(os.getenv("SHADOW_MIN_OPEN_PCT", "0.2")),
         shadow_max_open=int(os.getenv("SHADOW_MAX_OPEN", "1500")),

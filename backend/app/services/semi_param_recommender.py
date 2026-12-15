@@ -1,0 +1,250 @@
+"""半自动研判台策略自适应 Astro 参数推荐引擎（防追低成本线下单、负基差强保 open > close、禁 both 双建）。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import isfinite
+from typing import Any
+
+from app.models.astro import AstroFuturesCardType
+from app.models.market import MarketType
+from app.models.opportunity import Opportunity, OpportunityType
+from app.models.settings import AstroCardSettings
+from app.services.astro_planner import (
+    _base_name,
+    _fr_regression_value,
+    _future_pair_bases,
+    _requires_fr,
+)
+from app.services.astro_thresholds import compact_decimal
+from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
+from app.services.market_labels import astro_exchange_id, astro_pair_route_variants
+from app.services.orderbook_validator import NotionalLadderResult
+from app.services.semi_signal_engine import BaselineStats
+
+
+@dataclass(frozen=True)
+class RecommendedAstroParams:
+    strategy_type: str
+    strategy_intent: str  # SPREAD_REVERSION | REVERSE_FUNDING_CAPTURE
+    pair_type: str  # FF | SF | FR
+    pair_name: str
+    card_variant: str  # non_gc | gc（严禁 both）
+    available_variants: tuple[str, ...]
+    open_spread_pct: float
+    close_spread_pct: float
+    disable_close: bool
+    max_trade_usdt: float
+    min_notional: float
+    max_notional: float
+    leverage: int
+    rationale: tuple[str, ...]
+    warnings: tuple[str, ...]
+    regression_value: str = "1"
+    can_create_paused: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy_type": self.strategy_type,
+            "strategy_intent": self.strategy_intent,
+            "pair_type": self.pair_type,
+            "pair_name": self.pair_name,
+            "card_variant": self.card_variant,
+            "available_variants": list(self.available_variants),
+            "open_spread_pct": round(self.open_spread_pct, 4),
+            "close_spread_pct": round(self.close_spread_pct, 4),
+            "disable_close": self.disable_close,
+            "max_trade_usdt": self.max_trade_usdt,
+            "min_notional": self.min_notional,
+            "max_notional": self.max_notional,
+            "leverage": self.leverage,
+            "regression_value": self.regression_value,
+            "can_create_paused": self.can_create_paused,
+            "rationale": list(self.rationale),
+            "warnings": list(self.warnings),
+        }
+
+
+def _select_single_variant(
+    opportunity: Opportunity,
+    *,
+    preferred: str,
+    hl_gc_supported: bool,
+) -> tuple[str, tuple[str, ...]]:
+    """根据当前交易所路线返回可用单一变体（绝不返回 both），100% 复用 astro_pair_route_variants。"""
+    probe_pair = {
+        "buyEx": astro_exchange_id(
+            opportunity.buy_exchange, opportunity.buy_market_type, opportunity.buy_raw_symbol, opportunity.symbol
+        ),
+        "sellEx": astro_exchange_id(
+            opportunity.sell_exchange, opportunity.sell_market_type, opportunity.sell_raw_symbol, opportunity.symbol
+        ),
+    }
+    variants: list[str] = []
+    for candidate in ("non_gc", "gc"):
+        routes = astro_pair_route_variants(
+            probe_pair, candidate, hl_gc_supported=hl_gc_supported  # type: ignore[arg-type]
+        )
+        if routes:
+            variants.append(candidate)
+    if not variants:
+        return "non_gc", ()
+    pref = preferred if preferred in ("non_gc", "gc") else "non_gc"
+    chosen = pref if pref in variants else variants[0]
+    return chosen, tuple(variants)
+
+
+def recommend_astro_params(
+    opportunity: Opportunity,
+    *,
+    strategy_type: str = "SPREAD_REVERSION",
+    card_settings: AstroCardSettings | None = None,
+    baseline: BaselineStats | None = None,
+    ladder: NotionalLadderResult | None = None,
+    hl_gc_supported: bool = True,
+    min_net_edge_pct: float = 0.15,
+    max_leverage_limit: int = 10,
+) -> RecommendedAstroParams:
+    """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
+    settings = card_settings or AstroCardSettings()
+    rationale: list[str] = []
+    warnings: list[str] = []
+
+    # 1) 确定卡类型、卡名、倍率基准与建卡资格（FR 比率卡 / FF / SF；显式阻断反向 SF 与缺失倍率）
+    can_create_paused = True
+    regression_value = "1"
+    if opportunity.type == OpportunityType.SF:
+        pair_type = "SF"
+        pair_name = _base_name(opportunity.symbol)
+        if opportunity.buy_market_type == MarketType.FUTURE and opportunity.sell_market_type == MarketType.SPOT:
+            can_create_paused = False
+            warnings.append("反向 SF（买合约卖现货）暂不支持半自动建暂停卡，需具备现货底仓并在 Astro 原生确认 FS 方向")
+    else:
+        default_ft: AstroFuturesCardType = settings.futures_card_type
+        ref_dec = _fr_regression_value(opportunity)
+        if ref_dec is None:
+            can_create_paused = False
+            warnings.append("双腿合约价格倍率缺失或无效，已阻断半自动建卡防错价")
+        else:
+            regression_value = compact_decimal(ref_dec)
+        use_fr = _requires_fr(opportunity) or default_ft == "FR"
+        bases = _future_pair_bases(opportunity)
+        if use_fr and bases is not None:
+            pair_type = "FR"
+            pair_name = f"{bases[0]}-{bases[1]}"
+            if ref_dec is not None and ref_dec != 1:
+                rationale.append(f"跨倍率合约对已自动锁定 FR regressionValue={regression_value}")
+        else:
+            pair_type = "FF"
+            pair_name = _base_name(opportunity.symbol)
+
+    if opportunity.identity_enforced and (
+        opportunity.validation is None or not opportunity.validation.capabilities.manual_card
+    ):
+        can_create_paused = False
+        warnings.append("当前标的身份核验未通过 manual_card 门禁，已阻断半自动建卡")
+
+    # 2) 单一执行路线变体（禁止 both）
+    pref_variant = settings.card_variant if settings.card_variant in ("non_gc", "gc") else "non_gc"
+    chosen_variant, available_variants = _select_single_variant(
+        opportunity,
+        preferred=pref_variant,
+        hl_gc_supported=hl_gc_supported,
+    )
+    if not available_variants:
+        can_create_paused = False
+        warnings.append("当前交易所组合在 Astro 中暂无可用映射路线")
+
+    # 3) 提取双边手续费、实时可执行价差与逆风资费补偿
+    fees_pct = max(0.0, opportunity.open_spread_pct - opportunity.fee_adjusted_open_pct)
+    live_spread = opportunity.open_spread_pct if isfinite(opportunity.open_spread_pct) else 0.0
+    vwap_open = live_spread
+    if ladder is not None and ladder.ok and ladder.tiers:
+        ref = min(ladder.tiers, key=lambda t: abs(t.notional_usdt - 500.0))
+        if ref.executable_open_pct is not None and isfinite(ref.executable_open_pct):
+            vwap_open = ref.executable_open_pct
+
+    funding_cycle = next_cycle_funding_edge_pct(opportunity)
+    if funding_cycle is None:
+        funding_cycle = current_cycle_funding_edge_pct(opportunity)
+    unfavorable_funding = abs(funding_cycle) if (funding_cycle is not None and funding_cycle < 0) else 0.0
+
+    # 4) 按策略推导开/清仓线与 disableClose
+    strategy_intent = "SPREAD_REVERSION"
+    if strategy_type == "FUNDING_CARRY":
+        strategy_intent = "REVERSE_FUNDING_CAPTURE"
+        open_pct = round(vwap_open - 0.03, 4)
+        disable_close = True
+        if open_pct < 0:
+            close_pct = round(open_pct - 0.50, 4)
+            rationale.append("负基差吃息模式：强锁禁止自动清仓，平仓线设为开仓线下方 0.50% 以满足 Astro open > close 契约")
+            warnings.append("开仓条件为负值：手动开启后价差倒挂也可能立即开仓，且已锁定禁止自动清仓")
+        else:
+            close_pct = round(min(open_pct - 0.25, max(0.0, open_pct - 0.50)), 4)
+            if close_pct >= open_pct:
+                close_pct = round(open_pct - 0.50, 4)
+            rationale.append("资费套利模式：默认锁定禁止自动清仓，待吃满目标资费周期后再手动设清仓线退出")
+    else:
+        # SPREAD_REVERSION / EVENT_DRIVEN 价差回归
+        base_close = settings.close_position_floor_pct + unfavorable_funding * settings.unfavorable_funding_weight
+        if baseline is not None and baseline.p50 is not None and isfinite(baseline.p50):
+            base_close = max(base_close, baseline.p50 + 0.05)
+            rationale.append(f"清仓线参考 24h 中位数 {baseline.p50:.2f}% + 0.05% 回归留余")
+        else:
+            rationale.append(f"清仓线按归零底线 + 逆风资费补偿设为 {base_close:.2f}%")
+        close_pct = round(base_close, 4)
+
+        # 防追低烂价差：开仓线不得低于「清仓线 + 双边手续费 + 最小净利门槛」
+        profitable_floor = close_pct + fees_pct + max(0.05, min_net_edge_pct)
+        candidate_open = vwap_open - 0.05
+        if candidate_open < profitable_floor:
+            open_pct = round(profitable_floor, 4)
+            rationale.append(
+                f"实时盘口已回落（{vwap_open:.2f}%），开仓线守住成本+净利底线 {open_pct:.2f}% 不追低"
+            )
+            if open_pct > live_spread:
+                warnings.append("行情已回落至成本底线下方，建卡并开启后将挂单等待二次脉冲")
+        else:
+            open_pct = round(candidate_open, 4)
+            rationale.append(f"开仓线按 500U 实时 VWAP({vwap_open:.2f}%) 留 0.05% 吃单余量设为 {open_pct:.2f}%")
+            if open_pct <= live_spread:
+                warnings.append("按当前实时价差，后续一旦手动开启该卡将立即满足开仓条件")
+
+        if close_pct >= open_pct:
+            close_pct = round(open_pct - max(0.10, settings.close_position_buffer_pct), 4)
+        disable_close = open_pct < 0
+        if disable_close:
+            strategy_intent = "REVERSE_FUNDING_CAPTURE"
+            warnings.append("开仓条件为负值，已自动锁定 disableClose=True")
+
+    # 5) 金额与杠杆安全边界及深度容量提示
+    leverage = max(1, min(int(settings.leverage), max(1, int(max_leverage_limit))))
+    max_trade_usdt = float(settings.max_trade_usdt)
+    min_notional = float(settings.min_notional)
+    max_notional = max(min_notional, float(settings.max_notional))
+
+    if ladder is not None and ladder.ok and ladder.max_positive_edge_usdt > 0:
+        safe_cap = ladder.max_positive_edge_usdt * 0.30
+        if max_trade_usdt > safe_cap:
+            warnings.append(
+                f"当前单次下单 {max_trade_usdt:.0f}U 高于盘口正边际容量({ladder.max_positive_edge_usdt:.0f}U) 的 30%（建议 ≤ {max(10.0, safe_cap):.0f}U）"
+            )
+
+    return RecommendedAstroParams(
+        strategy_type=strategy_type,
+        strategy_intent=strategy_intent,
+        pair_type=pair_type,
+        pair_name=pair_name,
+        card_variant=chosen_variant,
+        available_variants=available_variants,
+        open_spread_pct=open_pct,
+        close_spread_pct=close_pct,
+        disable_close=disable_close,
+        max_trade_usdt=max_trade_usdt,
+        min_notional=min_notional,
+        max_notional=max_notional,
+        leverage=leverage,
+        rationale=tuple(rationale),
+        warnings=tuple(dict.fromkeys(warnings)),
+        regression_value=regression_value,
+        can_create_paused=can_create_paused,
+    )

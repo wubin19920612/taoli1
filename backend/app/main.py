@@ -52,6 +52,7 @@ from app.api import (
     routes_mobile_admin,
     routes_mobile_pair,
     routes_trade_availability,
+    routes_triage,
     stream,
 )
 from app.core.config import Settings, get_settings
@@ -116,6 +117,16 @@ from app.services.announcements import (
 )
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
+from app.services.astro_drafts import AstroDraftStore
+from app.services.event_intel_context import EventIntelContextReader
+from app.services.fake_opportunity import FakeOpportunityScorer
+from app.services.semi_signal_engine import (
+    RollingSpreadBaseline,
+    SemiSignalDispatcher,
+    SemiSignalEngine,
+    SemiSignalRepository,
+)
+from app.services.triage_dossier import TriageDossierService
 from app.services.astro_planner import AstroPairPlanner, AstroPlannerConfig
 from app.services.astro_preadd import AstroPreaddService
 from app.services.collector import MarketCollector, default_exchange_adapters, run_collector_loop
@@ -544,6 +555,9 @@ async def _process_alert_match(
     # Only fixed metadata and durations belong in this log, never messages/settings.
     key = f"{match.rule.id}:{match.opportunity.id}"
     is_big_spread = match.rule.id == BIG_SPREAD_RULE_ID
+    supersede_legacy_spread = bool(
+        getattr(app_settings, "semi_signal_supersede_legacy_spread_push", False)
+    )
     delivery_engine = app.state.big_spread_alert_engine if is_big_spread else app.state.alert_engine
     delivery_keys = [key]
     if is_big_spread and settings.big_spread_alert_symbol_cooldown_seconds > 0:
@@ -564,6 +578,39 @@ async def _process_alert_match(
 
     status = "sent"
     try:
+        # 切流接管非大价差旧规则：前置短路跳过 20s 外部诊断与自动建卡，按正常冷却抑制 60s 重试刷库
+        if supersede_legacy_spread and not is_big_spread:
+            status = "muted"
+            event = AlertEvent(
+                rule_id=match.rule.id,
+                opportunity_id=match.opportunity.id,
+                symbol=match.opportunity.symbol,
+                status=status,
+                message=f"已由半自动 semi-opp 接管：{match.opportunity.symbol}（{match.rule.name}）",
+                created_at=datetime.now(UTC),
+            )
+            delivery_engine.record_delivery_result(match, "sent", now=event.created_at)
+            state_write_ok = True
+            try:
+                async with write_lock:
+                    for delivery_key in delivery_keys:
+                        state = delivery_engine.export_state(delivery_key)
+                        await delivery_store.record(
+                            delivery_key, state.last_sent_at, state.retry_after, state.retry_attempts,
+                        )
+            except Exception:
+                logger.exception("alert delivery state write failed: %s", key)
+                status = "state_write_failed"
+                state_write_ok = False
+            try:
+                async with write_lock:
+                    await event_repo.create(event)
+            except Exception:
+                logger.exception("alert event write failed: %s", key)
+                status = "event_write_failed"
+                return False
+            return state_write_ok
+
         card_summary = "未创建（自动建卡未启用）"
         card_condition_failure = False
         existing_card_skipped = False
@@ -585,7 +632,7 @@ async def _process_alert_match(
             "trade_availability_service",
             None,
         )
-        if trade_availability_service is not None:
+        if trade_availability_service is not None and not supersede_legacy_spread:
             try:
                 with timed("diag"):
                     availability_report = await asyncio.wait_for(
@@ -649,6 +696,7 @@ async def _process_alert_match(
         )
         astro_processing_failed = False
         if (astro_alert_service is not None and not signal_condition_failure
+                and not supersede_legacy_spread
                 and (not is_big_spread or settings.big_spread_alert_auto_create)):
             try:
                 card_settings = _astro_card_settings_for_opportunity(
@@ -852,8 +900,13 @@ async def _process_alert_match(
             if big_spread_is_muted(latest_opportunity or match.opportunity, latest_settings, datetime.now(UTC)):
                 fast_eligibility_failed = True
                 message += "；路线已屏蔽（big_spread_muted）"
+        clean_phone_message: str | None = None
         if fast_eligibility_failed or (not is_big_spread and (signal_condition_failure or existing_card_skipped)):
             status = "muted"
+        elif supersede_legacy_spread:
+            status = "muted"
+            clean_phone_message = message
+            message += "；已由半自动 semi-opp 接管" if is_big_spread else "\n\n已由半自动 semi-opp 接管"
         elif not is_big_spread and alert_template.suppress_when_card_conditions_fail and card_condition_failure:
             status = "muted"
         elif not getattr(app.state, "feishu_live_send_enabled", True):
@@ -902,7 +955,13 @@ async def _process_alert_match(
             message=message,
             created_at=datetime.now(UTC),
         )
-        delivery_engine.record_delivery_result(match, status, now=event.created_at)
+        # 切流接管的大价差进入正常冷却（非 60s 退避重试），同时事件审计仍保留 muted 状态
+        cooldown_status = (
+            "sent"
+            if (supersede_legacy_spread and not fast_eligibility_failed and status == "muted")
+            else status
+        )
+        delivery_engine.record_delivery_result(match, cooldown_status, now=event.created_at)
         state_write_ok = True
         try:
             async with write_lock:
@@ -916,10 +975,18 @@ async def _process_alert_match(
             logger.exception("alert delivery state write failed: %s", key)
             status = "state_write_failed"
             state_write_ok = False
-        if is_big_spread and status == "sent":
+        if is_big_spread and (
+            status == "sent" or (supersede_legacy_spread and not fast_eligibility_failed)
+        ):
             try:
                 await _maybe_send_big_spread_phone(
-                    app, match, settings, message, event, delivery_store, write_lock,
+                    app,
+                    match,
+                    settings,
+                    clean_phone_message if clean_phone_message is not None else message,
+                    event,
+                    delivery_store,
+                    write_lock,
                 )
             except Exception as exc:
                 # The text/card have already succeeded. Phone failures must never
@@ -1268,6 +1335,40 @@ def create_app(
             # A post-create mark that times out leaves the route unknown; wait longer.
             await attempts_db.execute("PRAGMA busy_timeout=15000")
         app.state.astro_alert_service.attempts = AstroCardAttemptRepository(attempts_db)
+        drafts_db = (
+            db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
+        )
+        if drafts_db is not db:
+            await drafts_db.execute("PRAGMA busy_timeout=10000")
+        app.state.astro_draft_store = AstroDraftStore(db=drafts_db)
+        await app.state.astro_draft_store.initialize_from_db()
+        app.state.event_intel_context = EventIntelContextReader(
+            app_settings.event_intel_export_dir,
+            stale_seconds=app_settings.event_intel_stale_seconds,
+        )
+        app.state.fake_opportunity_scorer = FakeOpportunityScorer(max_markets=8_000, max_series=1_000)
+        app.state.semi_spread_baseline = RollingSpreadBaseline()
+        await app.state.semi_spread_baseline.backfill_from_history(db)
+        semi_db = (
+            db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
+        )
+        app.state.semi_signal_repo = SemiSignalRepository(semi_db)
+        app.state.semi_signal_dispatcher = SemiSignalDispatcher(
+            app.state.semi_signal_repo,
+            base_url=app_settings.pingdeck_base_url,
+            hook_token=app_settings.pingdeck_semi_opp_token,
+            web_base_url=app_settings.semi_triage_web_base_url,
+        )
+        app.state.triage_dossier_service = TriageDossierService(
+            baseline=app.state.semi_spread_baseline,
+            event_intel=app.state.event_intel_context,
+        )
+        app.state.semi_signal_engine = SemiSignalEngine(
+            baseline=app.state.semi_spread_baseline,
+            event_intel=app.state.event_intel_context,
+            orderbook_validator=None,
+            repo=app.state.semi_signal_repo,
+        )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
         app.state.phone_price_alert_rule_repo = PhonePriceAlertRuleRepository(db)
@@ -1681,6 +1782,46 @@ def create_app(
                         supervisor, lambda consumer=consumer: consumer.run(stop_event), name=name,
                     )
             app.state.orderbook_validator = OrderBookDepthValidator(exchange_adapters)
+            app.state.semi_signal_engine.orderbook_validator = app.state.orderbook_validator
+            if start_background_workers or app_settings.semi_auto_push_enabled:
+                async def _run_semi_signal_loop() -> None:
+                    last_funding_scan = 0.0
+                    while not stop_event.is_set():
+                        try:
+                            now = datetime.now(UTC)
+                            risk = await app.state.settings_repo.get_risk_settings()
+                            markets = store.get_all_markets()
+                            opps = store.get_opportunities()
+                            app.state.fake_opportunity_scorer.score(markets, opps, now)
+                            if app_settings.semi_auto_push_enabled:
+                                await app.state.semi_signal_engine.evaluate_spread_opportunities(
+                                    opps,
+                                    markets,
+                                    risk,
+                                    fake_scorer=app.state.fake_opportunity_scorer,
+                                    now=now,
+                                )
+                                now_m = monotonic()
+                                if now_m - last_funding_scan >= 30.0:
+                                    last_funding_scan = now_m
+                                    f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
+                                    await app.state.semi_signal_engine.evaluate_funding_opportunities(
+                                        markets, risk, funding_settings=f_settings, now=now
+                                    )
+                                await app.state.semi_signal_engine.reconcile_active_signals(opps, now=now)
+                                await app.state.semi_signal_dispatcher.flush_pending()
+                            else:
+                                app.state.semi_signal_engine.observe_baseline(opps, risk, now=now)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("semi-signal-loop tick failed")
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+                        except TimeoutError:
+                            pass
+
+                _start_background_task(supervisor, _run_semi_signal_loop, name="semi-signal-loop")
             app.state.shadow_consumer = shadow_consumer
             _start_background_task(
                 supervisor,
@@ -1836,6 +1977,7 @@ def create_app(
                     "options_put_service",
                     "feishu_notifier",
                     "fcm",
+                    "semi_signal_dispatcher",
                 )
                 for adapter in exchange_adapters:
                     client = getattr(adapter, "client", None)
@@ -1859,6 +2001,10 @@ def create_app(
                         await preset_db.close()
                     if attempts_db is not db:
                         await attempts_db.close()
+                    if drafts_db is not db:
+                        await drafts_db.close()
+                    if semi_db is not db:
+                        await semi_db.close()
                     if ah_anchor_db is not None and ah_anchor_db is not db:
                         await ah_anchor_db.close()
                     if bn_offhours_db is not None and bn_offhours_db is not db:
@@ -2012,6 +2158,7 @@ def create_app(
         routes_market_identities.router,
         routes_mobile.router,
         routes_mobile_admin.router,
+        routes_triage.router,
         routes_admin.router,
         stream.router,
     ):

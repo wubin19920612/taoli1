@@ -1,0 +1,420 @@
+"""跨进程只读 Event-Intel 防雷上下文读取器（持久化父目录挂载 + inode/mtime 感知 + >30s Fail-Closed）。
+
+严禁对单文件做 Docker bind mount（宿主机 os.replace 换 inode 会导致容器永久冻结旧快照）。
+要求宿主机持久化导出目录（如 /var/lib/evradar/export）只读挂载至容器（如 /var/run/evradar-export:ro），
+本模块每次通过父目录按文件名重开 active_context.json，检测 (st_ino, st_mtime_ns, st_size) 变化后刷新内存缓存。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import logging
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+ACTIVE_CONTEXT_FILENAME = "active_context.json"
+SUPPORTED_SCHEMA_VERSION = 1
+
+# 派息 / 公司行动高敏感美股与 ETF 基础标的（当防雷源失联 >30s 时自动降级为 WATCH）
+DIVIDEND_SENSITIVE_BASES = frozenset({
+    "EWY", "EWT", "EWZ", "ARTY", "URNM", "SQQQ", "SOXS", "SOXL", "KORU",
+    "QQQ", "SPY", "IWM", "TLT", "GLD", "SLV", "USO", "NVDA", "TSLA", "AAPL",
+    "MSFT", "META", "AMZN", "GOOGL", "MSTR", "COIN", "AMD", "PLTR", "MUU",
+})
+
+
+def _normalize_asset_base(symbol: str) -> str:
+    s = str(symbol or "").strip().upper()
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    for suffix in ("-USDT-SWAP", "-USD-SWAP", "_UMCBL", "STOCKUSDT", "USDT", "USDC", "USD", "-PERP", "_PERP"):
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)]
+            break
+    s = s.replace("-", "").replace("_", "").replace("/", "")
+    return s
+
+
+def is_dividend_sensitive_symbol(
+    symbol: str,
+    *,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+    extra_bases: frozenset[str] = frozenset(),
+) -> bool:
+    """判断标的是否属于美股/ETF 等派息敏感标的（防雷源失联时降级禁止强推）。"""
+    for dex in (buy_hl_dex, sell_hl_dex):
+        if dex and str(dex).strip().lower() not in {"", "main"}:
+            return True
+    for raw in (buy_raw_symbol, sell_raw_symbol, symbol):
+        text = str(raw or "").strip().upper()
+        if ":" in text or "STOCK" in text:
+            return True
+        base = _normalize_asset_base(text)
+        if base in DIVIDEND_SENSITIVE_BASES or base in extra_bases:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class EventIntelRedFlag:
+    code: str
+    severity: str  # hard | warning
+    title: str
+    detail: str
+    venue: str = ""
+    expires_at_ms: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "title": self.title,
+            "detail": self.detail,
+            "venue": self.venue,
+            "expires_at_ms": self.expires_at_ms,
+        }
+
+
+@dataclass(frozen=True)
+class EventIntelSymbolContext:
+    configured: bool
+    stale: bool
+    stale_age_seconds: float | None
+    stale_reason: str
+    dividend_sensitive: bool
+    downgrade_to_watch: bool
+    red_flags: tuple[EventIntelRedFlag, ...] = ()
+    active_events: tuple[dict[str, Any], ...] = ()
+    generated_at_ms: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "configured": self.configured,
+            "stale": self.stale,
+            "stale_age_seconds": self.stale_age_seconds,
+            "stale_reason": self.stale_reason,
+            "dividend_sensitive": self.dividend_sensitive,
+            "downgrade_to_watch": self.downgrade_to_watch,
+            "generated_at_ms": self.generated_at_ms,
+            "red_flags": [flag.to_dict() for flag in self.red_flags],
+            "active_events": list(self.active_events),
+        }
+
+
+@dataclass
+class _CachedSnapshot:
+    stat_key: tuple[int, int, int]
+    payload: dict[str, Any]
+    corp_bases: frozenset[str] = field(default_factory=frozenset)
+
+
+class EventIntelContextReader:
+    """无网络端口、零共享 SQLite 的只读防雷上下文读取器。"""
+
+    def __init__(
+        self,
+        export_dir: str | Path = "",
+        *,
+        stale_seconds: float = 30.0,
+        filename: str = ACTIVE_CONTEXT_FILENAME,
+    ) -> None:
+        self.export_dir = Path(str(export_dir).strip()) if str(export_dir).strip() else None
+        self.stale_seconds = max(5.0, float(stale_seconds))
+        self.filename = filename
+        self._cached: _CachedSnapshot | None = None
+
+    @property
+    def configured(self) -> bool:
+        return self.export_dir is not None
+
+    def _snapshot_path(self) -> Path | None:
+        if self.export_dir is None:
+            return None
+        return self.export_dir / self.filename
+
+    def _load_payload(self) -> tuple[dict[str, Any] | None, str]:
+        path = self._snapshot_path()
+        if path is None:
+            return None, ""
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            self._cached = None
+            return None, "active_context.json 缺失"
+        except OSError as exc:
+            self._cached = None
+            return None, f"读取防雷快照失败: {type(exc).__name__}"
+
+        stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if self._cached is not None and self._cached.stat_key == stat_key:
+            return self._cached.payload, ""
+
+        try:
+            raw = path.read_bytes()
+            if len(raw) > 2 * 1024 * 1024:
+                return None, "防雷快照超过 2 MiB 安全上限"
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001 - corrupt export fails closed to stale
+            return None, f"防雷快照解析失败: {type(exc).__name__}"
+
+        if not isinstance(parsed, dict):
+            return None, "防雷快照格式非法（非 JSON 对象）"
+        if parsed.get("schema_version") != SUPPORTED_SCHEMA_VERSION:
+            return None, f"防雷快照 schema_version 不支持: {parsed.get('schema_version')}"
+
+        corp_bases: set[str] = set()
+        for item in parsed.get("corp_actions") or ():
+            if isinstance(item, dict) and item.get("asset"):
+                corp_bases.add(_normalize_asset_base(str(item["asset"])))
+        self._cached = _CachedSnapshot(
+            stat_key=stat_key,
+            payload=parsed,
+            corp_bases=frozenset(corp_bases),
+        )
+        return parsed, ""
+
+    def health(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        if not self.configured:
+            return {"configured": False, "stale": False, "stale_reason": "", "generated_at_ms": None}
+        payload, err = self._load_payload()
+        if payload is None:
+            return {"configured": True, "stale": True, "stale_reason": err, "generated_at_ms": None}
+        gen_ms = int(payload.get("generated_at_ms") or 0)
+        writer_healthy = payload.get("writer_healthy") is True
+        age_s = max(0.0, (ts - gen_ms) / 1000.0) if gen_ms > 0 else float("inf")
+        stale = (not writer_healthy) or (gen_ms <= 0) or (age_s > self.stale_seconds)
+        reason = ""
+        if not writer_healthy:
+            reason = "Event-Intel 写者健康检查异常"
+        elif gen_ms <= 0:
+            reason = "防雷快照缺少 generated_at_ms"
+        elif age_s > self.stale_seconds:
+            reason = f"事件防雷源失联 {int(age_s)}s（超过 {int(self.stale_seconds)}s 阈值）"
+        return {
+            "configured": True,
+            "stale": stale,
+            "stale_age_seconds": round(age_s, 1) if gen_ms > 0 else None,
+            "stale_reason": reason,
+            "generated_at_ms": gen_ms or None,
+        }
+
+    def get_symbol_context(
+        self,
+        symbol: str,
+        *,
+        exchanges: tuple[str, ...] = (),
+        buy_raw_symbol: str | None = None,
+        sell_raw_symbol: str | None = None,
+        buy_hl_dex: str | None = None,
+        sell_hl_dex: str | None = None,
+        now_ms: int | None = None,
+    ) -> EventIntelSymbolContext:
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        base = _normalize_asset_base(symbol)
+        ex_set = {str(ex).strip().lower() for ex in exchanges if ex}
+
+        if not self.configured:
+            sensitive = is_dividend_sensitive_symbol(
+                symbol,
+                buy_raw_symbol=buy_raw_symbol,
+                sell_raw_symbol=sell_raw_symbol,
+                buy_hl_dex=buy_hl_dex,
+                sell_hl_dex=sell_hl_dex,
+            )
+            return EventIntelSymbolContext(
+                configured=False,
+                stale=False,
+                stale_age_seconds=None,
+                stale_reason="",
+                dividend_sensitive=sensitive,
+                downgrade_to_watch=False,
+            )
+
+        payload, err = self._load_payload()
+        extra_bases = self._cached.corp_bases if self._cached is not None else frozenset()
+        sensitive = is_dividend_sensitive_symbol(
+            symbol,
+            buy_raw_symbol=buy_raw_symbol,
+            sell_raw_symbol=sell_raw_symbol,
+            buy_hl_dex=buy_hl_dex,
+            sell_hl_dex=sell_hl_dex,
+            extra_bases=extra_bases,
+        )
+
+        if payload is None:
+            flag = EventIntelRedFlag(
+                code="EVENT_INTEL_STALE",
+                severity="hard" if sensitive else "warning",
+                title="事件防雷源失联",
+                detail=f"{err}，请人工核查公告/派息/充提状态",
+            )
+            return EventIntelSymbolContext(
+                configured=True,
+                stale=True,
+                stale_age_seconds=None,
+                stale_reason=err,
+                dividend_sensitive=sensitive,
+                downgrade_to_watch=sensitive,
+                red_flags=(flag,),
+            )
+
+        gen_ms = int(payload.get("generated_at_ms") or 0)
+        writer_healthy = payload.get("writer_healthy") is True
+        age_s = max(0.0, (ts - gen_ms) / 1000.0) if gen_ms > 0 else None
+        stale = (not writer_healthy) or (age_s is None) or (age_s > self.stale_seconds)
+        stale_reason = ""
+        red_flags: list[EventIntelRedFlag] = []
+        active_events: list[dict[str, Any]] = []
+
+        if stale:
+            if not writer_healthy:
+                stale_reason = "Event-Intel 写者异常"
+            elif age_s is None:
+                stale_reason = "防雷快照时间戳缺失"
+            else:
+                stale_reason = f"事件防雷源失联 {int(age_s)}s"
+            red_flags.append(
+                EventIntelRedFlag(
+                    code="EVENT_INTEL_STALE",
+                    severity="hard" if sensitive else "warning",
+                    title="事件防雷源失联",
+                    detail=f"{stale_reason}，请人工核查公告/派息/充提状态",
+                )
+            )
+
+        # 1) 大额派息 / 公司行动（命中即硬红灯，严禁按常规费率开反方向）
+        for item in payload.get("corp_actions") or ():
+            if not isinstance(item, dict):
+                continue
+            item_base = _normalize_asset_base(str(item.get("asset") or ""))
+            if item_base != base:
+                continue
+            exp = item.get("expires_at_ms")
+            if isinstance(exp, int) and exp > 0 and exp <= ts:
+                continue
+            is_large = bool(item.get("is_large", True))
+            title = str(item.get("title") or f"{base} 派息/公司行动窗口")
+            detail = str(item.get("detail") or "处于派息/公司行动窗口，严禁按常规费率盲目开反向单")
+            red_flags.append(
+                EventIntelRedFlag(
+                    code="CORP_ACTION_DIVIDEND",
+                    severity="hard" if is_large else "warning",
+                    title=title,
+                    detail=detail,
+                    venue=str(item.get("venue") or ""),
+                    expires_at_ms=exp if isinstance(exp, int) else None,
+                )
+            )
+            active_events.append({"kind": "corp_action", **item})
+
+        # 2) 充提通道暂停 / 关闭（命中参与交易所或全标的即硬红灯）
+        for item in payload.get("closed_corridors") or ():
+            if not isinstance(item, dict):
+                continue
+            item_base = _normalize_asset_base(str(item.get("asset") or ""))
+            if item_base != base:
+                continue
+            venue = str(item.get("venue") or "").strip().lower()
+            if ex_set and venue and venue not in ex_set:
+                continue
+            chain = str(item.get("chain") or "")
+            red_flags.append(
+                EventIntelRedFlag(
+                    code="CORRIDOR_SUSPENDED",
+                    severity="hard",
+                    title=f"{venue or '交易所'} 充提通道受限",
+                    detail=str(item.get("detail") or f"{base} ({chain or '主网'}) 充提关闭或暂停"),
+                    venue=venue,
+                )
+            )
+            active_events.append({"kind": "corridor", **item})
+
+        # 3) 脱锚冻结
+        for item in payload.get("depeg_freezes") or ():
+            if not isinstance(item, dict):
+                continue
+            item_base = _normalize_asset_base(str(item.get("asset") or ""))
+            if item_base != base:
+                continue
+            venue = str(item.get("venue") or "").strip().lower()
+            red_flags.append(
+                EventIntelRedFlag(
+                    code="DEPEG_FREEZE",
+                    severity="hard",
+                    title="脱锚风险冻结",
+                    detail=str(item.get("detail") or f"{base} 触发 Event-Intel 脱锚风控冻结"),
+                    venue=venue,
+                )
+            )
+            active_events.append({"kind": "depeg", **item})
+
+        # 4) Hyperliquid HIP-3 护栏触顶 / 休市（仅当路线涉及 Hyperliquid 或未指定交易所时生效，防误杀 Bybit<->OKX）
+        involves_hl = (not ex_set) or bool(ex_set & {"hyperliquid", "hl", "gc-hl"})
+        for item in payload.get("hip3_guardrails") or ():
+            if not isinstance(item, dict):
+                continue
+            item_base = _normalize_asset_base(str(item.get("asset") or ""))
+            if item_base != base:
+                continue
+            state = str(item.get("state") or "HIT").upper()
+            active_events.append({"kind": "hip3_guardrail", **item})
+            if not involves_hl:
+                continue
+            red_flags.append(
+                EventIntelRedFlag(
+                    code="HIP3_GUARDRAIL_HIT",
+                    severity="hard" if state in {"HIT", "LOCKED", "HALTED"} else "warning",
+                    title=f"HL HIP-3 护栏 ({state})",
+                    detail=str(item.get("detail") or f"{base} 触发或逼近 Hyperliquid HIP-3 价格护栏"),
+                    venue="hyperliquid",
+                )
+            )
+
+        # 5) 近期资费上限/周期静默异动
+        for item in payload.get("funding_param_events") or ():
+            if not isinstance(item, dict):
+                continue
+            item_base = _normalize_asset_base(str(item.get("asset") or ""))
+            if item_base != base:
+                continue
+            exp = item.get("expires_at_ms")
+            if isinstance(exp, int) and exp > 0 and exp <= ts:
+                continue
+            red_flags.append(
+                EventIntelRedFlag(
+                    code="FUNDING_CAP_CHANGE",
+                    severity="warning",
+                    title="资费参数异动",
+                    detail=str(item.get("detail") or f"{base} 近期发生资金费上限/周期变更"),
+                    venue=str(item.get("venue") or ""),
+                    expires_at_ms=exp if isinstance(exp, int) else None,
+                )
+            )
+            active_events.append({"kind": "funding_param", **item})
+
+        # 6) 其他活跃事件摘要
+        for item in payload.get("active_opportunities") or ():
+            if not isinstance(item, dict):
+                continue
+            if _normalize_asset_base(str(item.get("asset") or "")) == base:
+                active_events.append({"kind": "event_opportunity", **item})
+
+        return EventIntelSymbolContext(
+            configured=True,
+            stale=stale,
+            stale_age_seconds=round(age_s, 1) if age_s is not None else None,
+            stale_reason=stale_reason,
+            dividend_sensitive=sensitive,
+            downgrade_to_watch=(stale and sensitive),
+            red_flags=tuple(red_flags),
+            active_events=tuple(active_events[:10]),
+            generated_at_ms=gen_ms or None,
+        )

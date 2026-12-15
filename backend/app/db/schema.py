@@ -975,6 +975,56 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
           ON options_alert_events(source_type, source_id, created_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_options_alert_events_status
           ON options_alert_events(delivery_status, created_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS semi_signals (
+          signal_id TEXT PRIMARY KEY,
+          signal_key TEXT NOT NULL UNIQUE,
+          strategy_type TEXT NOT NULL CHECK(strategy_type IN ('SPREAD_REVERSION','FUNDING_CARRY','EVENT_DRIVEN')),
+          symbol TEXT NOT NULL,
+          pair_type TEXT NOT NULL,
+          route_json TEXT NOT NULL,
+          metrics_json TEXT NOT NULL,
+          red_flags_json TEXT NOT NULL DEFAULT '[]',
+          score REAL NOT NULL DEFAULT 0,
+          status TEXT NOT NULL CHECK(status IN ('ACTIVE','EXPIRED','INVALIDATED','DISMISSED')),
+          delivery_state TEXT NOT NULL CHECK(delivery_state IN ('pending_push','active_pushed','pending_dismiss','dismissed','push_failed')),
+          source_version INTEGER NOT NULL DEFAULT 1,
+          expires_at_ms INTEGER NOT NULL,
+          dismiss_reason TEXT NOT NULL DEFAULT '',
+          retry_after_ms INTEGER NOT NULL DEFAULT 0,
+          retry_count INTEGER NOT NULL DEFAULT 0,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_semi_signals_status_updated
+          ON semi_signals(status, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_semi_signals_delivery_retry
+          ON semi_signals(delivery_state, retry_after_ms);
+
+        CREATE TABLE IF NOT EXISTS astro_drafts (
+          draft_id TEXT PRIMARY KEY,
+          source TEXT NOT NULL CHECK(source IN ('event_intel_hmac','web_session','mobile_p256')),
+          route_key TEXT NOT NULL,
+          pair_name TEXT NOT NULL,
+          pair_type TEXT NOT NULL,
+          expected_action TEXT NOT NULL CHECK(expected_action IN ('CREATE_PAUSED','UPDATE_PAUSED_EMPTY')),
+          expected_card_id TEXT,
+          expected_state_fingerprint TEXT,
+          plan_json TEXT NOT NULL,
+          authoritative_pair_json TEXT NOT NULL,
+          diff_json TEXT NOT NULL DEFAULT '[]',
+          warnings_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL CHECK(status IN ('pending','submitting','confirmed','failed','unknown','expired')),
+          result_message TEXT NOT NULL DEFAULT '',
+          created_at_ms INTEGER NOT NULL,
+          expires_at_ms INTEGER NOT NULL,
+          confirmed_at_ms INTEGER,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_astro_drafts_created
+          ON astro_drafts(created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_astro_drafts_status_updated
+          ON astro_drafts(status, updated_at_ms DESC);
         """
     )
     await _ensure_opportunity_history_columns(db)

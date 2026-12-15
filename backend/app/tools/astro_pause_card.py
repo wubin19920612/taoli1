@@ -222,7 +222,16 @@ def _dec_eq(a: Any, b: Any) -> bool:
 
 
 def _card_matches_exact_params(card: dict[str, Any], expected: dict[str, Any]) -> bool:
-    """超时回查严格核对暂停状态、开平阈值及全部风控限额字段，防将并发创建的不同参数卡误判成功。"""
+    """超时回查严格核对卡片类型、暂停状态、倍率基准、开平阈值及全部风控限额字段，防将并发创建的不同参数卡误判成功。"""
+    exp_type = str(expected.get("type") or "").strip().upper()
+    card_type = str(card.get("type") or "").strip().upper()
+    if exp_type and card_type != exp_type:
+        return False
+    if exp_type == "FR":
+        if not _dec_eq(card.get("regressionValue") or "1", expected.get("regressionValue") or "1"):
+            return False
+        if not _dec_eq(card.get("rateMultiply") or "1", expected.get("rateMultiply") or "1"):
+            return False
     return (
         card.get("status") is False
         and card.get("disableOpen") is True

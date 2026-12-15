@@ -14,6 +14,13 @@ import json
 from pathlib import Path
 from typing import Any, Literal
 
+from app.services.astro_thresholds import (
+    parse_positive_decimal,
+    parse_rate_multiply,
+    ratio_position,
+    strict_close_position,
+)
+
 FORMULA_VERSION = "FR-v1"
 ASTRO_POSITION_QUANTUM = Decimal("0.000001")
 TWO = Decimal("2")
@@ -85,12 +92,53 @@ def compute_fr_positions(
     return op, cp, disable_close
 
 
-def verify_upstream_fr_cards(cards: list[dict[str, Any]], *, min_samples: int = 3) -> tuple[bool, str]:
-    """提交前只读 list() 上游 FR 抽检熔断：任一标准 FR 卡违反 open < close 即拒写。"""
+def compute_fr_positions_dynamic(
+    open_spread_pct: Decimal | float | int | str,
+    close_spread_pct: Decimal | float | int | str,
+    intent: StrategyIntent = "SPREAD_REVERSION",
+    *,
+    regression_value: Any = Decimal("1"),
+    rate_multiply: Any = Decimal("1"),
+) -> tuple[str, str, bool]:
+    """统一 FR 比率卡权威公式：
+    - 当 regressionValue==1 且 rateMultiply==1 时严格保持 FR-v1 6 位小数黄金向量契约；
+    - 当存在合约倍率/基准缩放（如 1000PEPE-PEPE、rateMultiply='K'）时走动态有效精度量化，防止 1000 倍错价。
+    """
+    s_open = _to_dec(open_spread_pct, "open_spread_pct")
+    s_close = _to_dec(close_spread_pct, "close_spread_pct")
+    if s_open <= s_close:
+        raise ValueError(f"FR 开仓价差必须严格大于平仓价差: open={s_open}%, close={s_close}%")
+    ref = Decimal("1") if regression_value in (None, "") else parse_positive_decimal(regression_value)
+    mult = parse_rate_multiply(rate_multiply)
+    if ref is None or mult is None:
+        raise ValueError(f"FR regressionValue/rateMultiply 无效: ref={regression_value!r}, mult={rate_multiply!r}")
+    if ref == ONE and mult == ONE:
+        return compute_fr_positions(s_open, s_close, intent)
+    op, q_open = ratio_position(s_open, regression_value=ref, rate_multiply=mult)
+    cp_raw, q_close = ratio_position(s_close, regression_value=ref, rate_multiply=mult)
+    cp, _ = strict_close_position(op, cp_raw, is_ratio=True, quantum=min(q_open, q_close))
+    disable_close = (intent == "REVERSE_FUNDING_CAPTURE") or (s_open < 0)
+    return op, cp, disable_close
+
+
+def verify_upstream_fr_cards(
+    cards: list[dict[str, Any]],
+    *,
+    min_samples: int = 3,
+    active_only: bool = False,
+    soft_if_few: bool = False,
+) -> tuple[bool, str]:
+    """提交前只读 list() 上游 FR 抽检熔断：任一标准 FR 卡违反 open < close 即拒写。
+
+    - active_only=True 时仅抽检 status is True 的活跃标准 FR 卡，避免被历史废弃暂停测试卡全局误锁；
+    - soft_if_few=True 时当活跃样本不足 min_samples 降级为软提醒放行，不死锁正常建卡。
+    """
     checked = 0
     violations: list[str] = []
     for card in cards:
         if str(card.get("type", "")).upper() != "FR":
+            continue
+        if active_only and card.get("status") is not True:
             continue
         if str(card.get("regressionValue", "")) != "1" or str(card.get("rateMultiply", "")) != "1":
             continue
@@ -111,6 +159,8 @@ def verify_upstream_fr_cards(cards: list[dict[str, Any]], *, min_samples: int = 
     if violations:
         return False, f"上游 FR 契约方向漂移: {', '.join(violations[:5])}"
     if checked < min_samples:
+        if soft_if_few:
+            return True, f"上游活跃标准 FR 样本较少 ({checked} < {min_samples})，已跳过硬熔断（请核对参数）"
         return False, f"上游可用 FR 抽检样本不足 ({checked} < {min_samples})"
     return True, f"上游 FR 契约核验通过（{checked} 张标准 FR 卡均满足 openPosition < closePosition）"
 

@@ -1,5 +1,9 @@
+import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Protocol
+from datetime import UTC, datetime
+from time import monotonic
+from typing import Protocol, Sequence
 
 from app.models.market import MarketType
 from app.models.opportunity import Opportunity
@@ -30,6 +34,85 @@ class FillResult:
     filled_usdt: float
     base_size: float
     vwap: float | None
+
+
+@dataclass(frozen=True)
+class NotionalTierEvaluation:
+    notional_usdt: float
+    buy_filled_usdt: float
+    sell_filled_usdt: float
+    fully_filled: bool
+    buy_vwap: float | None
+    sell_vwap: float | None
+    executable_open_pct: float | None
+    slippage_loss_pct: float | None
+    cost_pct: float
+    funding_edge_pct: float
+    net_edge_pct: float | None
+
+
+@dataclass(frozen=True)
+class NotionalLadderResult:
+    ok: bool
+    fetched_at_ms: int
+    price_band_pct: float
+    buy_depth_usdt: float | None
+    sell_depth_usdt: float | None
+    min_depth_usdt: float | None
+    buy_book_age_ms: int | None
+    sell_book_age_ms: int | None
+    max_positive_edge_usdt: float
+    tiers: tuple[NotionalTierEvaluation, ...]
+    blockers: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+DEFAULT_LADDER_NOTIONALS: tuple[float, ...] = (200.0, 500.0, 1000.0, 3000.0)
+_LADDER_CACHE_MAX_ENTRIES = 256
+
+
+def _max_positive_edge_notional(
+    buy_asks: list[OrderBookLevel],
+    sell_bids: list[OrderBookLevel],
+    *,
+    band_pct: float,
+    cost_pct: float,
+) -> float:
+    """在指定价格带内计算扣除双边费用后仍保持正开仓边际的最大可吃名义额（单调二分精确解）。"""
+    if not buy_asks or not sell_bids:
+        return 0.0
+    top_ask = buy_asks[0].price
+    top_bid = sell_bids[0].price
+    if top_ask <= 0 or top_bid <= 0:
+        return 0.0
+    if ((top_bid - top_ask) / top_ask * 100.0 - cost_pct) <= EPSILON:
+        return 0.0
+    buy_probe = _fill_quote_notional(buy_asks, float("inf"), side="ask", band_pct=band_pct)
+    sell_probe = _fill_quote_notional(sell_bids, float("inf"), side="bid", band_pct=band_pct)
+    max_q = min(buy_probe.depth_usdt, sell_probe.depth_usdt)
+    if max_q <= EPSILON:
+        return 0.0
+
+    def _edge_at(notional: float) -> float:
+        bf = _fill_quote_notional(buy_asks, notional, side="ask", band_pct=band_pct)
+        sf = _fill_quote_notional(sell_bids, notional, side="bid", band_pct=band_pct)
+        if bf.vwap is None or sf.vwap is None or bf.vwap <= 0:
+            return -1e9
+        if bf.filled_usdt + EPSILON < notional or sf.filled_usdt + EPSILON < notional:
+            return -1e9
+        return (sf.vwap - bf.vwap) / bf.vwap * 100.0 - cost_pct
+
+    if _edge_at(max_q) > EPSILON:
+        return round(max_q, 2)
+
+    lo, hi = 0.0, max_q
+    for _ in range(24):
+        mid = (lo + hi) * 0.5
+        if _edge_at(mid) > EPSILON:
+            lo = mid
+        else:
+            hi = mid
+    return round(lo, 2)
 
 
 def _is_level_inside_band(
@@ -106,9 +189,240 @@ def _exception_message(exc: BaseException) -> str:
 
 
 class OrderBookDepthValidator:
-    def __init__(self, adapters: list[OrderBookAdapter], limit: int = 20) -> None:
+    def __init__(
+        self,
+        adapters: list[OrderBookAdapter],
+        limit: int = 20,
+        *,
+        leg_timeout_seconds: float = 10.0,
+        ladder_cache_ttl_seconds: float = 3.0,
+    ) -> None:
         self.adapters = {adapter.name.lower(): adapter for adapter in adapters}
         self.limit = limit
+        self.leg_timeout_seconds = leg_timeout_seconds
+        self.ladder_cache_ttl_seconds = ladder_cache_ttl_seconds
+        self._ladder_cache: OrderedDict[tuple[object, ...], tuple[float, NotionalLadderResult]] = OrderedDict()
+        self._ladder_flights: dict[tuple[object, ...], asyncio.Task[NotionalLadderResult]] = {}
+
+    async def _fetch_leg_book(
+        self,
+        adapter: OrderBookAdapter,
+        symbol: str,
+        market_type: MarketType,
+        raw_symbol: str,
+        timeout_seconds: float,
+    ) -> OrderBookSnapshot | None:
+        coro = adapter.fetch_order_book(symbol, market_type, raw_symbol, self.limit)
+        if timeout_seconds > 0:
+            return await asyncio.wait_for(coro, timeout=timeout_seconds)
+        return await coro
+
+    async def _fetch_both_books(
+        self,
+        opportunity: Opportunity,
+        buy_adapter: OrderBookAdapter,
+        sell_adapter: OrderBookAdapter,
+        *,
+        timeout_seconds: float,
+    ) -> tuple[OrderBookSnapshot | BaseException | None, OrderBookSnapshot | BaseException | None]:
+        """并发拉取买卖双腿深度，彻底消除原有串行 await 带来的双倍延迟。"""
+        buy_raw_symbol = opportunity.buy_raw_symbol or opportunity.symbol
+        sell_raw_symbol = opportunity.sell_raw_symbol or opportunity.symbol
+        buy_res, sell_res = await asyncio.gather(
+            self._fetch_leg_book(
+                buy_adapter, opportunity.symbol, opportunity.buy_market_type, buy_raw_symbol, timeout_seconds
+            ),
+            self._fetch_leg_book(
+                sell_adapter, opportunity.symbol, opportunity.sell_market_type, sell_raw_symbol, timeout_seconds
+            ),
+            return_exceptions=True,
+        )
+        return buy_res, sell_res
+
+    async def evaluate_notional_ladder(
+        self,
+        opportunity: Opportunity,
+        risk_settings: RiskSettings,
+        *,
+        notionals: Sequence[float] = DEFAULT_LADDER_NOTIONALS,
+        leg_timeout_seconds: float = 2.0,
+        force_refresh: bool = False,
+    ) -> NotionalLadderResult:
+        """单次并发抓回双腿 depth20，并在内存一次计算多档名义额的 VWAP、净收益与最大正边际容量。"""
+        normalized_notionals = tuple(float(n) for n in notionals if float(n) > 0)
+        if not normalized_notionals:
+            normalized_notionals = DEFAULT_LADDER_NOTIONALS
+        band_pct = risk_settings.orderbook_depth_band_pct
+        cache_key = (
+            opportunity.symbol,
+            opportunity.buy_exchange.lower(),
+            opportunity.buy_market_type.value,
+            opportunity.buy_raw_symbol or opportunity.symbol,
+            opportunity.sell_exchange.lower(),
+            opportunity.sell_market_type.value,
+            opportunity.sell_raw_symbol or opportunity.symbol,
+            round(band_pct, 6),
+            normalized_notionals,
+        )
+        now_mono = monotonic()
+        if not force_refresh and self.ladder_cache_ttl_seconds > 0:
+            cached = self._ladder_cache.get(cache_key)
+            if cached is not None and now_mono - cached[0] < self.ladder_cache_ttl_seconds:
+                self._ladder_cache.move_to_end(cache_key)
+                return cached[1]
+            inflight = self._ladder_flights.get(cache_key)
+            if inflight is not None and not inflight.done():
+                return await asyncio.shield(inflight)
+
+        async def _compute() -> NotionalLadderResult:
+            fetched_at_ms = int(datetime.now(UTC).timestamp() * 1000)
+            blockers: list[str] = []
+            warnings: list[str] = []
+            buy_adapter = self.adapters.get(opportunity.buy_exchange.lower())
+            sell_adapter = self.adapters.get(opportunity.sell_exchange.lower())
+            if buy_adapter is None:
+                blockers.append(f"{opportunity.buy_exchange} 订单簿适配器不可用")
+            if sell_adapter is None:
+                blockers.append(f"{opportunity.sell_exchange} 订单簿适配器不可用")
+            if blockers:
+                return NotionalLadderResult(
+                    ok=False,
+                    fetched_at_ms=fetched_at_ms,
+                    price_band_pct=band_pct,
+                    buy_depth_usdt=None,
+                    sell_depth_usdt=None,
+                    min_depth_usdt=None,
+                    buy_book_age_ms=None,
+                    sell_book_age_ms=None,
+                    max_positive_edge_usdt=0.0,
+                    tiers=(),
+                    blockers=tuple(blockers),
+                    warnings=tuple(warnings),
+                )
+
+            assert buy_adapter is not None and sell_adapter is not None
+            buy_raw_symbol = opportunity.buy_raw_symbol or opportunity.symbol
+            sell_raw_symbol = opportunity.sell_raw_symbol or opportunity.symbol
+            buy_leg = market_leg_label(
+                opportunity.buy_exchange, opportunity.buy_market_type, buy_raw_symbol, opportunity.symbol
+            )
+            sell_leg = market_leg_label(
+                opportunity.sell_exchange, opportunity.sell_market_type, sell_raw_symbol, opportunity.symbol
+            )
+            buy_res, sell_res = await self._fetch_both_books(
+                opportunity, buy_adapter, sell_adapter, timeout_seconds=leg_timeout_seconds
+            )
+            if isinstance(buy_res, BaseException):
+                if not isinstance(buy_res, Exception):
+                    raise buy_res
+                blockers.append(f"买入侧订单簿请求失败：{buy_leg}，{_exception_message(buy_res)}")
+                buy_book = None
+            else:
+                buy_book = buy_res
+            if isinstance(sell_res, BaseException):
+                if not isinstance(sell_res, Exception):
+                    raise sell_res
+                blockers.append(f"卖出侧订单簿请求失败：{sell_leg}，{_exception_message(sell_res)}")
+                sell_book = None
+            else:
+                sell_book = sell_res
+
+            if not blockers:
+                if buy_book is None:
+                    blockers.append(f"买入侧订单簿不可用：{buy_leg}")
+                if sell_book is None:
+                    blockers.append(f"卖出侧订单簿不可用：{sell_leg}")
+            if blockers or buy_book is None or sell_book is None:
+                return NotionalLadderResult(
+                    ok=False,
+                    fetched_at_ms=fetched_at_ms,
+                    price_band_pct=band_pct,
+                    buy_depth_usdt=None,
+                    sell_depth_usdt=None,
+                    min_depth_usdt=None,
+                    buy_book_age_ms=None,
+                    sell_book_age_ms=None,
+                    max_positive_edge_usdt=0.0,
+                    tiers=(),
+                    blockers=tuple(blockers),
+                    warnings=tuple(warnings),
+                )
+
+            now_dt = datetime.now(UTC)
+            fetched_at_ms = int(now_dt.timestamp() * 1000)
+            buy_age_ms = max(0, int((now_dt - buy_book.timestamp).total_seconds() * 1000))
+            sell_age_ms = max(0, int((now_dt - sell_book.timestamp).total_seconds() * 1000))
+            cost = _cost_pct(opportunity)
+            funding_edge = funding_edge_pct(opportunity)
+            tiers: list[NotionalTierEvaluation] = []
+            buy_depth_usdt = 0.0
+            sell_depth_usdt = 0.0
+            for notional in normalized_notionals:
+                buy_fill = _fill_quote_notional(buy_book.asks, notional, side="ask", band_pct=band_pct)
+                sell_fill = _fill_quote_notional(sell_book.bids, notional, side="bid", band_pct=band_pct)
+                buy_depth_usdt = buy_fill.depth_usdt
+                sell_depth_usdt = sell_fill.depth_usdt
+                fully_filled = (
+                    buy_fill.filled_usdt + EPSILON >= notional
+                    and sell_fill.filled_usdt + EPSILON >= notional
+                )
+                exec_open: float | None = None
+                slip_loss: float | None = None
+                net_edge: float | None = None
+                if buy_fill.vwap is not None and sell_fill.vwap is not None and buy_fill.vwap > 0:
+                    exec_open = (sell_fill.vwap - buy_fill.vwap) / buy_fill.vwap * 100.0
+                    slip_loss = opportunity.open_spread_pct - exec_open
+                    net_edge = exec_open - cost + funding_edge
+                tiers.append(
+                    NotionalTierEvaluation(
+                        notional_usdt=notional,
+                        buy_filled_usdt=buy_fill.filled_usdt,
+                        sell_filled_usdt=sell_fill.filled_usdt,
+                        fully_filled=fully_filled,
+                        buy_vwap=buy_fill.vwap,
+                        sell_vwap=sell_fill.vwap,
+                        executable_open_pct=exec_open,
+                        slippage_loss_pct=slip_loss,
+                        cost_pct=cost,
+                        funding_edge_pct=funding_edge,
+                        net_edge_pct=net_edge,
+                    )
+                )
+            max_pos_usdt = _max_positive_edge_notional(
+                buy_book.asks, sell_book.bids, band_pct=band_pct, cost_pct=cost
+            )
+            result = NotionalLadderResult(
+                ok=True,
+                fetched_at_ms=fetched_at_ms,
+                price_band_pct=band_pct,
+                buy_depth_usdt=buy_depth_usdt,
+                sell_depth_usdt=sell_depth_usdt,
+                min_depth_usdt=min(buy_depth_usdt, sell_depth_usdt),
+                buy_book_age_ms=buy_age_ms,
+                sell_book_age_ms=sell_age_ms,
+                max_positive_edge_usdt=max_pos_usdt,
+                tiers=tuple(tiers),
+                blockers=(),
+                warnings=tuple(warnings),
+            )
+            if self.ladder_cache_ttl_seconds > 0:
+                self._ladder_cache[cache_key] = (monotonic(), result)
+                self._ladder_cache.move_to_end(cache_key)
+                while len(self._ladder_cache) > _LADDER_CACHE_MAX_ENTRIES:
+                    self._ladder_cache.popitem(last=False)
+            return result
+
+        if force_refresh:
+            return await _compute()
+
+        task = asyncio.create_task(_compute())
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        self._ladder_flights[cache_key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._ladder_flights.get(cache_key) is task:
+                self._ladder_flights.pop(cache_key, None)
 
     async def validate(
         self,
@@ -154,30 +468,27 @@ class OrderBookDepthValidator:
             sell_raw_symbol,
             opportunity.symbol,
         )
-        try:
-            buy_book = await buy_adapter.fetch_order_book(
-                opportunity.symbol,
-                opportunity.buy_market_type,
-                buy_raw_symbol,
-                self.limit,
-            )
-        except Exception as exc:  # noqa: BLE001 - report validation blocker instead of aborting alert.
+        buy_res, sell_res = await self._fetch_both_books(
+            opportunity, buy_adapter, sell_adapter, timeout_seconds=self.leg_timeout_seconds
+        )
+        if isinstance(buy_res, BaseException):
+            if not isinstance(buy_res, Exception):
+                raise buy_res
             blockers.append(
                 f"买入侧订单簿请求失败："
-                f"{buy_leg}，{_exception_message(exc)}"
+                f"{buy_leg}，{_exception_message(buy_res)}"
             )
-        try:
-            sell_book = await sell_adapter.fetch_order_book(
-                opportunity.symbol,
-                opportunity.sell_market_type,
-                sell_raw_symbol,
-                self.limit,
-            )
-        except Exception as exc:  # noqa: BLE001 - report validation blocker instead of aborting alert.
+        else:
+            buy_book = buy_res
+        if isinstance(sell_res, BaseException):
+            if not isinstance(sell_res, Exception):
+                raise sell_res
             blockers.append(
                 f"卖出侧订单簿请求失败："
-                f"{sell_leg}，{_exception_message(exc)}"
+                f"{sell_leg}，{_exception_message(sell_res)}"
             )
+        else:
+            sell_book = sell_res
         if blockers:
             return self._result(
                 opportunity,

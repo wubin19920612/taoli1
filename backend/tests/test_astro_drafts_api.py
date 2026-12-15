@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 from app.api import routes_astro
 from app.core.config import Settings
 from app.core.security import require_dashboard_password
+from app.services.astro_alerts import AstroAlertService
+from app.services.astro_card_attempts import route_key as attempt_route_key
 from app.services.astro_fr import FORMULA_VERSION, compute_fr_positions
 from app.tools.astro_pause_card import compute_draft_hash, compute_draft_signature
 
@@ -72,7 +74,10 @@ class _FakeAstroClient:
         self.cards.append(dict(pair))
 
 
-def _make_plan(*, ttl_ms: int = 300_000, tamper: bool = False) -> dict[str, Any]:
+_DEFAULT_HMAC = "unit-test-draft-hmac-secret"
+
+
+def _make_plan(*, ttl_ms: int = 300_000, tamper: bool = False, hmac_secret: str | None = _DEFAULT_HMAC) -> dict[str, Any]:
     op, cp, dc = compute_fr_positions("-5.8", "-15.0", "REVERSE_FUNDING_CAPTURE")
     now_ms = int(time.time() * 1000)
     plan: dict[str, Any] = {
@@ -102,9 +107,31 @@ def _make_plan(*, ttl_ms: int = 300_000, tamper: bool = False) -> dict[str, Any]
         "expires_at_ms": now_ms + ttl_ms,
     }
     plan["draft_hash"] = compute_draft_hash(plan)
+    if hmac_secret:
+        plan["draft_sig"] = compute_draft_signature(plan["draft_hash"], hmac_secret)
     if tamper:
         plan["open_position"] = "0.999999"
     return plan
+
+
+class _MemAttemptRepo:
+    """隔离单测用的最小内存尝试账本，避免 TestClient 同步线程跨循环触碰 aiosqlite。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict[str, Any]] = {}
+
+    async def get(self, key: str) -> dict[str, Any] | None:
+        return self.rows.get(key)
+
+    async def mark_pending(self, pair: dict[str, Any], *, source: str, open_enabled: bool) -> str:
+        rk = attempt_route_key(pair)
+        self.rows[rk] = {"route_key": rk, "state": "pending", "source": source, "open_enabled": open_enabled, "message": ""}
+        return rk
+
+    async def mark(self, key: str, state: str, message: str = "") -> None:
+        row = self.rows.setdefault(key, {"route_key": key})
+        row["state"] = state
+        row["message"] = message
 
 
 def _build_client(
@@ -113,7 +140,8 @@ def _build_client(
     manual_card_create: bool = True,
     auth_enabled: bool = True,
     dashboard_auth_disabled: bool = False,
-    hmac_secret: str = "",
+    hmac_secret: str = _DEFAULT_HMAC,
+    attach_attempts: bool = True,
 ) -> tuple[TestClient, _FakeAstroClient]:
     app = FastAPI()
     app.state.settings = Settings(
@@ -129,6 +157,10 @@ def _build_client(
     )
     fake = _FakeAstroClient()
     app.state.astro_client = fake
+    if attach_attempts:
+        svc = AstroAlertService(fake, app.state.settings)  # type: ignore[arg-type]
+        svc.attempts = _MemAttemptRepo()  # type: ignore[assignment]
+        app.state.astro_alert_service = svc
     app.include_router(routes_astro.router, prefix="/api", dependencies=[Depends(require_dashboard_password)])
     return TestClient(app), fake
 
@@ -229,9 +261,18 @@ def test_security_and_audit_guards_on_origin_main_auth() -> None:
     ).status_code == 403
     assert fake_dry.added == []
 
+    # 0) 未配置 ASTRO_DRAFT_HMAC_SECRET 强制 Fail-Closed 返回 503，绝不静默跳过验签
+    c_no_hmac, _ = _build_client(dry_run_only=False, manual_card_create=True, hmac_secret="")
+    r_no_hmac = c_no_hmac.post(
+        "/api/astro/drafts",
+        headers={"X-Draft-Token": "draft-only-token"},
+        json={"plan": _make_plan(hmac_secret=None)},
+    )
+    assert r_no_hmac.status_code == 503
+
     # 3) HL DEX 绑定、HMAC 签名、deadline_ms=0 及 add 超时落 unknown 防盲重
     c_hmac, fake_h = _build_client(dry_run_only=False, manual_card_create=True, hmac_secret="top-hmac-key")
-    hl_bad = _make_plan()
+    hl_bad = _make_plan(hmac_secret=None)
     hl_bad["buy_exchange"] = "hyperliquid"
     hl_bad["buy_raw_symbol"] = "xyz:URNM"
     hl_bad["buy_hl_dex"] = None
@@ -239,7 +280,7 @@ def test_security_and_audit_guards_on_origin_main_auth() -> None:
     hl_bad["draft_sig"] = compute_draft_signature(hl_bad["draft_hash"], "top-hmac-key")
     assert c_hmac.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": hl_bad}).status_code == 422
 
-    p_unsigned = _make_plan()
+    p_unsigned = _make_plan(hmac_secret=None)
     assert c_hmac.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": p_unsigned}).status_code == 422
     p_signed = dict(p_unsigned, draft_sig=compute_draft_signature(p_unsigned["draft_hash"], "top-hmac-key"))
     r_s = c_hmac.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": p_signed})
@@ -271,3 +312,27 @@ def test_security_and_audit_guards_on_origin_main_auth() -> None:
         json={"confirm_pair_name": "URNM-URNMSTOCK", "no_deadline_confirmed": True},
     )
     assert r_t2.status_code == 409 and "unknown" in r_t2.json()["detail"] and add_calls == 1
+
+
+def test_draft_confirm_fails_closed_without_attempts_and_rate_limits_ingest() -> None:
+    # 1) 缺少统一 attempts 账本时真实 confirm 必须 Fail-Closed 返回 503 且零写 Astro
+    c_no_att, fake_no_att = _build_client(dry_run_only=False, manual_card_create=True, attach_attempts=False)
+    r_cr = c_no_att.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": _make_plan()})
+    assert r_cr.status_code == 200
+    did = r_cr.json()["draft_id"]
+    r_cf = c_no_att.post(
+        f"/api/astro/drafts/{did}/confirm",
+        headers={"x-api-token": _VALID_API_TOKEN},
+        json={"confirm_pair_name": "URNM-URNMSTOCK", "no_deadline_confirmed": True},
+    )
+    assert r_cf.status_code == 503 and "attempts" in r_cf.json()["detail"]
+    assert fake_no_att.added == []
+
+    # 2) POST /api/astro/drafts 超过每分钟 30 次触发 429 限流
+    c_rl, _ = _build_client(dry_run_only=True)
+    plan = _make_plan()
+    for _ in range(30):
+        resp = c_rl.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": plan})
+        assert resp.status_code == 200
+    resp_31 = c_rl.post("/api/astro/drafts", headers={"X-Draft-Token": "draft-only-token"}, json={"plan": plan})
+    assert resp_31.status_code == 429

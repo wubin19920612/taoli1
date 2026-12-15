@@ -32,7 +32,18 @@ from app.api import (
     routes_mobile_premium,
     routes_mobile_price_watch,
 )
-from app.api.routes_astro import list_astro_pairs
+from app.api.routes_astro import (
+    AstroDraftConfirmRequest,
+    AstroDraftPreviewRequest,
+    execute_confirm_paused_draft,
+    list_astro_pairs,
+    preview_paused_draft,
+)
+from app.api.routes_triage import (
+    _triage_service,
+    list_triage_signals,
+    resolve_dossier_spec,
+)
 from app.api.routes_instruments import _risk_settings
 from app.api.routes_pair_spread import (
     _resolved_leg,
@@ -361,8 +372,9 @@ class _CardControlRoute(_MobileInputRoute):
             with ExitStack() as stack:
                 if request.method == "POST":
                     service = getattr(request.app.state, "mobile_card_control", None)
-                    if service is not None and request.url.path in (
-                        "/api/mobile/ops/challenge", "/api/mobile/ops/unlock",
+                    if service is not None and (
+                        request.url.path in ("/api/mobile/ops/challenge", "/api/mobile/ops/unlock")
+                        or request.url.path.startswith("/api/mobile/astro/drafts")
                     ):
                         request.state.ops_session_gen = stack.enter_context(
                             service.session_operation(request.state.auth_session_hash)
@@ -445,7 +457,134 @@ async def update_card_params(payload: CardParamsUpdate, request: Request):
     return await request.app.state.mobile_card_control.update_params(request, request.state.auth_session_hash, payload)
 
 
+@controls.post("/astro/drafts/preview")
+async def mobile_preview_astro_draft(payload: AstroDraftPreviewRequest, request: Request):
+    """手机端权威预览暂停态 Astro 草案：强制先过滑动窗口限频与 P-256 指纹/TOTP 解锁窗，未解锁严禁写 SQLite 或查 Astro。"""
+    service = request.app.state.mobile_card_control
+    if not getattr(request.app.state.settings, "mobile_card_create_enabled", False):
+        raise HTTPException(503, "手机端建暂停卡未启用")
+    session_hash = request.state.auth_session_hash
+    service._admit_attempt(service._attempts, session_hash, 20)
+    session_gen = getattr(request.state, "ops_session_gen", None)
+    service.require_unlock(session_hash)
+    if session_gen is not None:
+        service._check_session_generation(session_hash, session_gen)
+    return await preview_paused_draft(request, payload, source="mobile_p256")
+
+
+@controls.post("/astro/drafts/{draft_id}/confirm")
+async def mobile_confirm_astro_draft(
+    draft_id: str,
+    payload: AstroDraftConfirmRequest,
+    request: Request,
+):
+    """手机端确认创建/原地更新暂停态 Astro 卡：锁内二次校验急停开关与 session_generation，成功后写审计并全设备急推。"""
+    service = request.app.state.mobile_card_control
+    if not getattr(request.app.state.settings, "mobile_card_create_enabled", False):
+        raise HTTPException(503, "手机端建暂停卡未启用")
+    session_hash = request.state.auth_session_hash
+    service._admit_attempt(service._attempts, session_hash, 20)
+    session_gen = getattr(request.state, "ops_session_gen", None)
+    method = service.require_unlock(session_hash)
+    if session_gen is not None:
+        service._check_session_generation(session_hash, session_gen)
+
+    async def _lock_inside_guard() -> None:
+        if not await service.control_enabled():
+            raise HTTPException(503, "手机改卡已停用或急停，已拦截本次建卡")
+        if not getattr(request.app.state.settings, "mobile_card_create_enabled", False):
+            raise HTTPException(503, "手机端建暂停卡已停用")
+        service.require_unlock(session_hash)
+        if session_gen is not None:
+            service._check_session_generation(session_hash, session_gen)
+
+    result = await execute_confirm_paused_draft(
+        request,
+        draft_id,
+        payload,
+        allowed_sources=frozenset({"mobile_p256"}),
+        pre_write_lock_guard=_lock_inside_guard,
+    )
+    if result.get("ok") and not result.get("dry_run") and not result.get("already_confirmed"):
+        pair_name = str(result.get("draft", {}).get("pair_name") or payload.confirm_pair_name)
+        action_label = "原地更新暂停卡" if result.get("action") == "UPDATE_PAUSED_EMPTY" else "新建暂停卡"
+        title = f"手机端{action_label}：{pair_name}"
+        body_text = f"解锁方式：{method}；结果：{result.get('message', '')}"
+        mobile_alert_repo = getattr(request.app.state, "mobile_alert_repo", None)
+        if mobile_alert_repo is not None:
+            try:
+                await mobile_alert_repo.record(
+                    kind="card_control", title=title, body=body_text, level="urgent", card_name=pair_name,
+                )
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).warning("手机建暂停卡审计写入失败 pair=%s", pair_name)
+        mobile_push = getattr(request.app.state, "mobile_push", None)
+        if mobile_push is not None:
+            try:
+                await mobile_push.send_urgent(
+                    kind="card_control",
+                    title=title,
+                    body=body_text,
+                    card_id=str(result.get("card_id") or ""),
+                    card_name=pair_name,
+                )
+            except Exception:  # noqa: BLE001
+                logging.getLogger(__name__).warning("手机建暂停卡紧急推送失败 pair=%s", pair_name)
+    return result
+
+
 router.include_router(controls)
+
+
+@router.get("/triage/signals", dependencies=[Depends(require_session)])
+async def mobile_triage_signals(
+    request: Request,
+    active_only: bool = Query(default=True),
+    include_watch: bool = Query(default=True),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    return await list_triage_signals(request, active_only=active_only, include_watch=include_watch, limit=limit)
+
+
+@router.get("/triage/dossier", dependencies=[Depends(require_session)])
+async def mobile_triage_dossier(
+    request: Request,
+    signal_id: str | None = Query(default=None),
+    draft_id: str | None = Query(default=None),
+    symbol: str | None = Query(default=None),
+    pair_type: str = Query(default="FF"),
+    buy_exchange: str | None = Query(default=None),
+    buy_market_type: str = Query(default="future"),
+    sell_exchange: str | None = Query(default=None),
+    sell_market_type: str = Query(default="future"),
+    buy_raw_symbol: str | None = Query(default=None),
+    sell_raw_symbol: str | None = Query(default=None),
+    buy_hl_dex: str | None = Query(default=None),
+    sell_hl_dex: str | None = Query(default=None),
+    strategy_type: str = Query(default="SPREAD_REVERSION"),
+    hours: int = Query(default=24, ge=6, le=72),
+    force_refresh: bool = Query(default=False),
+):
+    """只读一屏研判单（丢机未解锁态仅可看只读证据与推荐参数，零写库、零写 Astro）。"""
+    spec = await resolve_dossier_spec(
+        request,
+        signal_id=signal_id,
+        draft_id=draft_id,
+        symbol=symbol,
+        pair_type=pair_type,
+        buy_exchange=buy_exchange,
+        buy_market_type=buy_market_type,
+        sell_exchange=sell_exchange,
+        sell_market_type=sell_market_type,
+        buy_raw_symbol=buy_raw_symbol,
+        sell_raw_symbol=sell_raw_symbol,
+        buy_hl_dex=buy_hl_dex,
+        sell_hl_dex=sell_hl_dex,
+        strategy_type=strategy_type,
+    )
+    return await _triage_service(request).build_dossier(
+        request.app.state, spec, hours=hours, force_refresh=force_refresh
+    )
 
 
 @router.get("/session", status_code=204, dependencies=[Depends(require_session)])
