@@ -35,7 +35,7 @@ from .baseline import (
     supported_base,
 )
 from .universe import Universe
-from .engine import Engine, _p4b_enabled, _shutdown_pool, _supported_options
+from .engine import Engine, _p4b_enabled, _shutdown_pool, _supported_options, excluded_ref_prune_enabled
 from .background import exception_details
 from .limits import DEFAULT_VAR, DEFAULT_ENV
 from .reporting import report
@@ -81,7 +81,8 @@ def _apply_optw_env_overrides(config):
         (key, value)
         for key, value in config.items()
         if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
-        or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES', 'CROSSEX_WS_DEX_QUOTA_PCT')
+        or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES',
+                   'CROSSEX_WS_DEX_QUOTA_PCT', 'CROSSEX_EXCLUDED_REF_PRUNE')
     )
 
 
@@ -986,6 +987,11 @@ class Phase3Coordinator:
         if reprepare is not None and legs != tuple(reprepare['instruments']):
             return
         venues = {i.market.exchange for i in legs}
+        try:
+            open_excluded_exchanges()
+            excluded_ref_prune_enabled()
+        except ValueError:
+            return
         peers, ws_books = [], {}
         now = self.engine.clock()
         for key, inst in mapping.items():
@@ -1610,6 +1616,7 @@ class Phase3Coordinator:
         max_tick_bps = None
         try:
             excluded_ex = open_excluded_exchanges()
+            excluded_ref_prune_enabled()
             raw_tick_cap = maker.max_open_tick_bps()
             max_tick_bps = raw_tick_cap if raw_tick_cap > 0 else None
         except ValueError as cfg_err:
