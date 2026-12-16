@@ -26,7 +26,15 @@ def _triage_service(request: Request) -> TriageDossierService:
         baseline = getattr(request.app.state, "semi_spread_baseline", None) or RollingSpreadBaseline()
         intel = getattr(request.app.state, "event_intel_context", None) or EventIntelContextReader()
         delisting = getattr(request.app.state, "delisting_context", None)
-        svc = TriageDossierService(baseline=baseline, event_intel=intel, delisting_index=delisting)
+        pf_mem = getattr(request.app.state, "premium_funding_memory", None)
+        fr_idx = getattr(request.app.state, "funding_rule_index", None)
+        svc = TriageDossierService(
+            baseline=baseline,
+            event_intel=intel,
+            delisting_index=delisting,
+            premium_funding_memory=pf_mem,
+            funding_rule_index=fr_idx,
+        )
         request.app.state.triage_dossier_service = svc
     return svc
 

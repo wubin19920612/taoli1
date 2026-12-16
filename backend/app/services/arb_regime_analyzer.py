@@ -1,0 +1,1231 @@
+"""跨所永续/期现套利结构判别引擎（溢价指数 + 资费周期/上限 + 整点重置防抖 + 6 态 DAG）。
+
+核心设计原则：
+1. 高价差本身不是套利机会，价差 vs 溢价指数 vs 资费周期/上限的动态错位才是机会；
+2. 高负/正溢价 + 1h vs 4h 结算周期错配 + 费率触顶且价差已充分折现时，正开挨资费血亏、反开挨价差回归砸盘，
+   直接判定 PRICED_IN_FUNDING_TRAP（正反皆不宜），禁止主动推送且研判台亮红警；
+3. 精准捕捉三类高价值择时窗口：
+   - PREMIUM_COLLAPSE_LAG（溢价骤降但价差滞后 → 优先正开）
+   - PREMIUM_SURGE_LAG（溢价/高频资费刚起势但价差未拉 → 按方向提示反开或顺息正开埋伏）
+   - FUNDING_INTERVAL_CHANGE（资费周期/上限公告或实时周期跳变窗口，正交叠加绝不遮盖主风险态）
+4. 系统无法高置信度归类时一律进入 MANUAL_REVIEW，并将全部核心决策因子完整输出交人工判断。
+"""
+from __future__ import annotations
+
+from array import array
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import logging
+from math import copysign, isfinite, isnan
+import time
+from typing import Any
+
+from app.exchanges.base import next_aligned_funding_time
+from app.models.announcement import AnnouncementKind, ExchangeAnnouncement
+from app.models.market import MarketSnapshot, MarketType
+from app.models.opportunity import Opportunity
+from app.services.delisting_context import _expand_base_keys, _extract_delisting_base
+
+logger = logging.getLogger(__name__)
+
+TRAP_FLAG_CODE = "PRICED_IN_FUNDING_TRAP"
+FUNDING_MISMATCH_FLAG_CODE = "FUNDING_HEADWIND_MISMATCH"
+FUNDING_RESET_FLAG_CODE = "FUNDING_RESET_WINDOW"
+FUNDING_RULE_CHANGE_FLAG_CODE = "FUNDING_RULE_CHANGE_NOTICE"
+HIGH_P50_FLAG_CODE = "HIGH_STRUCTURAL_BASIS_P50"
+BELOW_P50_FLAG_CODE = "BELOW_BASELINE_P50"
+QUOTE_STALE_FLAG_CODE = "QUOTE_STALE"
+BOTH_OUTLIER_FLAG_CODE = "BOTH_LEGS_OUTLIER"
+
+_PF_BUCKET_SECONDS = 60
+_PF_WINDOW_BUCKETS = 65  # 保留约 65 分钟 1m 桶
+_PF_MAX_MARKETS = 8_000
+_NAN = float("nan")
+
+_FUNDING_RULE_INCLUDE_KEYWORDS = (
+    "funding rate interval",
+    "funding rate settlement frequency",
+    "funding fee execution frequency",
+    "funding interval",
+    "funding rate limit",
+    "funding rate cap",
+    "capped funding rate",
+    "funding fee interval",
+    "funding rate frequency",
+    "资金费率时间周期",
+    "资金费率结算周期",
+    "资金费率周期",
+    "资金费率间隔",
+    "资金费率执行频率",
+    "资金费率结算频率",
+    "资金费率限额",
+    "资金费率上限",
+    "资金费率上下限",
+    "资金费率频率",
+    "资金费率区间",
+)
+_FUNDING_RULE_EXCLUDE_KEYWORDS = (
+    "dividend",
+    "分红",
+    "股息",
+    "派息",
+    "delist",
+    "下架",
+    "下线",
+)
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _is_finite_num(val: float | None) -> bool:
+    return val is not None and isfinite(val)
+
+
+def _market_pf_key(exchange: str, market_type: str | MarketType, symbol: str, raw_symbol: str | None = None, dex: str | None = None) -> tuple[str, str, str, str]:
+    mt = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
+    dex_norm = (dex or "").strip().lower()
+    return (exchange.strip().lower(), mt, symbol.strip().upper(), dex_norm)
+
+
+def build_spot_median_map(
+    markets: list[MarketSnapshot],
+    *,
+    now: datetime,
+    excluded_exchanges: frozenset[str] = frozenset(),
+    max_age_seconds: float = 60.0,
+) -> dict[str, float]:
+    """仅用同标的同刻健康【现货】中位价构建兜底参考（严禁混入永续合约，防止集体贴水掩盖真实溢价）。"""
+    ts = now.timestamp()
+    by_sym: dict[str, list[float]] = {}
+    for m in markets:
+        if m.market_type != MarketType.SPOT:
+            continue
+        if m.exchange.lower() in excluded_exchanges:
+            continue
+        if m.bid <= 0 or m.ask <= 0 or m.bid > m.ask:
+            continue
+        local_dt = _as_utc(m.timestamp)
+        if local_dt is not None and (ts - local_dt.timestamp()) > max_age_seconds:
+            continue
+        mid = (m.bid + m.ask) / 2.0
+        if isfinite(mid) and mid > 0:
+            by_sym.setdefault(m.symbol.upper(), []).append(mid)
+    medians: dict[str, float] = {}
+    for sym, vals in by_sym.items():
+        vals.sort()
+        n = len(vals)
+        medians[sym] = vals[n // 2] if n % 2 == 1 else (vals[n // 2 - 1] + vals[n // 2]) / 2.0
+    return medians
+
+
+def resolve_leg_premium_pct(
+    market: MarketSnapshot | None,
+    *,
+    opp_mark_index_diff_pct: float | None = None,
+    spot_median_price: float | None = None,
+) -> tuple[float | None, str]:
+    """统一解析单腿溢价指数百分比：交易所原生 premium > mark/index > 同标的现货中位价兜底。"""
+    if market is not None:
+        if market.market_type == MarketType.SPOT:
+            return 0.0, "spot"
+        if _is_finite_num(market.premium_index_pct):
+            return float(market.premium_index_pct), "exchange_premium"
+        if (
+            _is_finite_num(market.mark_price)
+            and _is_finite_num(market.index_price)
+            and float(market.index_price) > 0
+        ):
+            return (float(market.mark_price) - float(market.index_price)) / float(market.index_price) * 100.0, "mark_index"
+    if _is_finite_num(opp_mark_index_diff_pct):
+        return float(opp_mark_index_diff_pct), "mark_index"
+    if market is not None and _is_finite_num(spot_median_price) and float(spot_median_price) > 0:
+        mid = (market.bid + market.ask) / 2.0
+        if isfinite(mid) and mid > 0:
+            return (mid - float(spot_median_price)) / float(spot_median_price) * 100.0, "spot_median"
+    return None, "unavailable"
+
+
+def compute_spot_spread_pct(
+    markets: list[MarketSnapshot],
+    *,
+    symbol: str,
+    buy_exchange: str,
+    sell_exchange: str,
+    now: datetime,
+    max_age_seconds: float = 60.0,
+) -> float | None:
+    """计算同刻买卖双所现货对照价差（用于拆解合约价差中多少是纯现货差、多少是纯合约资费贴水）。"""
+    sym_u = symbol.upper()
+    b_ex = buy_exchange.lower()
+    s_ex = sell_exchange.lower()
+    ts = now.timestamp()
+    b_spot: MarketSnapshot | None = None
+    s_spot: MarketSnapshot | None = None
+    for m in markets:
+        if m.market_type != MarketType.SPOT or m.symbol.upper() != sym_u:
+            continue
+        if m.bid <= 0 or m.ask <= 0:
+            continue
+        dt = _as_utc(m.timestamp)
+        if dt is not None and (ts - dt.timestamp()) > max_age_seconds:
+            continue
+        ex = m.exchange.lower()
+        if ex == b_ex and (b_spot is None or m.timestamp > b_spot.timestamp):
+            b_spot = m
+        elif ex == s_ex and (s_spot is None or m.timestamp > s_spot.timestamp):
+            s_spot = m
+    if b_spot is None or s_spot is None:
+        return None
+    denom = b_spot.ask + s_spot.bid
+    if denom <= 0:
+        return None
+    return 2.0 * (s_spot.bid - b_spot.ask) / denom * 100.0
+
+
+class _MarketPFRing:
+    """紧凑有界单市场 60m 溢价/资费/周期环形缓冲（array('I') + array('f') + array('b')）。"""
+
+    __slots__ = ("buckets", "premiums", "fundings", "intervals")
+
+    def __init__(self) -> None:
+        self.buckets = array("I")
+        self.premiums = array("f")
+        self.fundings = array("f")
+        self.intervals = array("b")
+
+    def observe(self, bucket: int, prem: float | None, fr: float | None, iv: int | None) -> None:
+        p_val = float(prem) if _is_finite_num(prem) else _NAN
+        f_val = float(fr) if _is_finite_num(fr) else _NAN
+        i_val = max(0, min(127, int(iv))) if (iv is not None and iv > 0) else 0
+        if self.buckets and self.buckets[-1] == bucket:
+            if not isnan(p_val):
+                self.premiums[-1] = p_val
+            if not isnan(f_val):
+                self.fundings[-1] = f_val
+            if i_val > 0:
+                self.intervals[-1] = i_val
+            return
+        if self.buckets and bucket < self.buckets[-1]:
+            return
+        self.buckets.append(bucket)
+        self.premiums.append(p_val)
+        self.fundings.append(f_val)
+        self.intervals.append(i_val)
+        cutoff = max(0, bucket - _PF_WINDOW_BUCKETS)
+        drop = 0
+        n = len(self.buckets)
+        while drop < n and (self.buckets[drop] < cutoff or (n - drop) > _PF_WINDOW_BUCKETS):
+            drop += 1
+        if drop > 0:
+            del self.buckets[:drop]
+            del self.premiums[:drop]
+            del self.fundings[:drop]
+            del self.intervals[:drop]
+
+
+class RollingPremiumFundingMemory:
+    """跨所永续 60m 溢价/资费/周期轻记忆（上限 8,000 市场，内存约 4~8 MiB）。"""
+
+    def __init__(self, *, max_markets: int = _PF_MAX_MARKETS) -> None:
+        self.max_markets = max(128, int(max_markets))
+        self._rings: OrderedDict[tuple[str, str, str, str], _MarketPFRing] = OrderedDict()
+
+    def observe_markets(
+        self,
+        markets: list[MarketSnapshot],
+        *,
+        excluded_exchanges: frozenset[str] = frozenset(),
+        now: datetime | None = None,
+    ) -> int:
+        current = _as_utc(now) or datetime.now(UTC)
+        now_s = int(current.timestamp())
+        bucket = now_s // _PF_BUCKET_SECONDS
+        spot_medians = build_spot_median_map(markets, now=current, excluded_exchanges=excluded_exchanges)
+        observed = 0
+        for m in markets:
+            if m.market_type != MarketType.FUTURE:
+                continue
+            if m.exchange.lower() in excluded_exchanges:
+                continue
+            prem, _src = resolve_leg_premium_pct(m, spot_median_price=spot_medians.get(m.symbol.upper()))
+            if prem is None and m.funding_rate_pct is None and m.funding_interval_hours is None:
+                continue
+            key = _market_pf_key(m.exchange, m.market_type, m.symbol, m.raw_symbol, m.dex)
+            ring = self._rings.get(key)
+            if ring is None:
+                while len(self._rings) >= self.max_markets:
+                    self._rings.popitem(last=False)
+                ring = _MarketPFRing()
+                self._rings[key] = ring
+            else:
+                self._rings.move_to_end(key)
+            ring.observe(bucket, prem, m.funding_rate_pct, m.funding_interval_hours)
+            observed += 1
+        return observed
+
+    def recent_effective_funding(
+        self,
+        key: tuple[str, str, str, str],
+        *,
+        now_s: int,
+        min_age_s: int = 180,
+        max_age_s: int = 1800,
+    ) -> float | None:
+        """取 3~30 分钟前最近一次显著有效费率（供整点刚结算重置防抖回代）。"""
+        ring = self._rings.get(key)
+        if ring is None or not ring.buckets:
+            return None
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - max(1, max_age_s // _PF_BUCKET_SECONDS)
+        max_b = cur_b - max(1, min_age_s // _PF_BUCKET_SECONDS)
+        for idx in range(len(ring.buckets) - 1, -1, -1):
+            b = ring.buckets[idx]
+            if b > max_b:
+                continue
+            if b < min_b:
+                break
+            val = ring.fundings[idx]
+            if not isnan(val) and abs(val) >= 0.15:
+                return float(val)
+        return None
+
+    def premium_stats_60m(
+        self,
+        key: tuple[str, str, str, str],
+        *,
+        now_s: int,
+    ) -> tuple[float | None, float | None, int]:
+        """返回 `(60m内绝对值最大溢价带符号, 12~60m前早期基准溢价带符号, 有效样本数)`。"""
+        ring = self._rings.get(key)
+        if ring is None or not ring.buckets:
+            return None, None, 0
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - 60
+        earlier_max_b = cur_b - 12
+        peak: float | None = None
+        earlier_vals: list[float] = []
+        count = 0
+        for idx in range(len(ring.buckets)):
+            b = ring.buckets[idx]
+            if b < min_b or b > cur_b:
+                continue
+            val = ring.premiums[idx]
+            if isnan(val):
+                continue
+            fval = float(val)
+            count += 1
+            if peak is None or abs(fval) > abs(peak):
+                peak = fval
+            if b <= earlier_max_b:
+                earlier_vals.append(fval)
+        earlier: float | None = None
+        if earlier_vals:
+            earlier_vals.sort()
+            earlier = earlier_vals[len(earlier_vals) // 2]
+        return peak, earlier, count
+
+    def interval_change_60m(
+        self,
+        key: tuple[str, str, str, str],
+        *,
+        now_s: int,
+    ) -> tuple[int, int] | None:
+        """若 60m 内某合约结算周期发生跳变（如 4h→1h），返回 `(old_iv, new_iv)`。"""
+        ring = self._rings.get(key)
+        if ring is None or len(ring.buckets) < 2:
+            return None
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - 60
+        first_iv: int | None = None
+        last_iv: int | None = None
+        for idx in range(len(ring.buckets)):
+            b = ring.buckets[idx]
+            if b < min_b or b > cur_b:
+                continue
+            iv = int(ring.intervals[idx])
+            if iv <= 0:
+                continue
+            if first_iv is None:
+                first_iv = iv
+            last_iv = iv
+        if first_iv is not None and last_iv is not None and first_iv != last_iv:
+            return first_iv, last_iv
+        return None
+
+
+@dataclass(frozen=True)
+class FundingRuleChangeNotice:
+    exchange: str
+    base_symbol: str
+    title: str
+    published_at: datetime
+    url: str = ""
+
+    def to_dict(self, *, on_route_leg: bool = False) -> dict[str, Any]:
+        return {
+            "exchange": self.exchange,
+            "symbol": self.base_symbol,
+            "title": self.title[:140],
+            "published_at": self.published_at.isoformat(),
+            "url": self.url,
+            "on_route_leg": on_route_leg,
+        }
+
+
+def build_funding_rule_change_map(
+    announcements: list[ExchangeAnnouncement],
+    *,
+    now: datetime,
+    max_age_hours: int = 72,
+) -> dict[str, list[FundingRuleChangeNotice]]:
+    """从公告列表构建 72h 资费周期/费率上限变更轻索引（严格排除分红/股息与下架公告）。"""
+    now_utc = _as_utc(now) or datetime.now(UTC)
+    cutoff = now_utc - timedelta(hours=max_age_hours)
+    seen: dict[tuple[str, str, str], FundingRuleChangeNotice] = {}
+    for ann in announcements:
+        if ann.kind == AnnouncementKind.DELISTING:
+            continue
+        pub = _as_utc(ann.published_at) or now_utc
+        if pub < cutoff:
+            continue
+        title_combined = f"{ann.title or ''} {ann.title_zh or ''}".lower()
+        if any(kw in title_combined for kw in _FUNDING_RULE_EXCLUDE_KEYWORDS):
+            continue
+        if not any(kw in title_combined for kw in _FUNDING_RULE_INCLUDE_KEYWORDS):
+            continue
+        ex = (ann.exchange or "").strip().lower()
+        if not ex:
+            continue
+        display_title = (ann.title_zh or ann.title or "").strip() or f"{ex} 资费周期/上限变更公告"
+        title_key = display_title[:48].lower()
+        for raw_sym in ann.symbols or ():
+            base = _extract_delisting_base(raw_sym, skip_leveraged_tokens=True)
+            if not base:
+                continue
+            for sym_k in _expand_base_keys(base):
+                k = (sym_k, ex, title_key)
+                prev = seen.get(k)
+                cand = FundingRuleChangeNotice(
+                    exchange=ex,
+                    base_symbol=sym_k,
+                    title=display_title,
+                    published_at=pub,
+                    url=ann.url_zh or ann.url or "",
+                )
+                if prev is None or (cand.published_at > prev.published_at) or (bool(ann.title_zh) and not any("\u4e00" <= c <= "\u9fff" for c in prev.title)):
+                    seen[k] = cand
+    by_sym: dict[str, list[FundingRuleChangeNotice]] = {}
+    for notice in seen.values():
+        by_sym.setdefault(notice.base_symbol, []).append(notice)
+    for items in by_sym.values():
+        items.sort(key=lambda n: n.published_at.timestamp(), reverse=True)
+    return by_sym
+
+
+class FundingRuleChangeIndex:
+    """30s TTL 只读资费周期/限额变更公告轻缓存索引（禁止热路径直查 SQLite）。"""
+
+    def __init__(self, *, refresh_ttl_seconds: float = 30.0) -> None:
+        self._ttl_seconds = max(5.0, float(refresh_ttl_seconds))
+        self._lock = asyncio.Lock()
+        self._last_refresh_mono: float | None = None
+        self._by_symbol: dict[str, list[FundingRuleChangeNotice]] = {}
+
+    def load_announcements(self, announcements: list[ExchangeAnnouncement], *, now: datetime | None = None) -> int:
+        current = _as_utc(now) or datetime.now(UTC)
+        self._by_symbol = build_funding_rule_change_map(announcements, now=current)
+        self._last_refresh_mono = time.monotonic()
+        return len(self._by_symbol)
+
+    async def refresh_if_stale(
+        self,
+        announcement_repo: Any | None,
+        *,
+        now: datetime | None = None,
+        force: bool = False,
+    ) -> bool:
+        if announcement_repo is None:
+            return False
+        now_mono = time.monotonic()
+        if not force and self._last_refresh_mono is not None and (now_mono - self._last_refresh_mono) < self._ttl_seconds:
+            return False
+        async with self._lock:
+            now_mono = time.monotonic()
+            if not force and self._last_refresh_mono is not None and (now_mono - self._last_refresh_mono) < self._ttl_seconds:
+                return False
+            current = _as_utc(now) or datetime.now(UTC)
+            try:
+                if hasattr(announcement_repo, "list_recent_funding_rule_changes"):
+                    rows = await announcement_repo.list_recent_funding_rule_changes(
+                        published_since=current - timedelta(hours=72),
+                        limit=150,
+                    )
+                else:
+                    rows = await announcement_repo.list(limit=120)
+                self._by_symbol = build_funding_rule_change_map(rows, now=current)
+                self._last_refresh_mono = time.monotonic()
+                return True
+            except Exception as exc:  # noqa: BLE001 - 公告降级绝不阻断主流程
+                logger.warning("FundingRuleChangeIndex refresh failed: %s", type(exc).__name__)
+                return False
+
+    def match_symbol(
+        self,
+        symbol: str,
+        *,
+        buy_exchange: str = "",
+        sell_exchange: str = "",
+        buy_raw_symbol: str | None = None,
+        sell_raw_symbol: str | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        if not self._by_symbol:
+            return []
+        current = _as_utc(now) or datetime.now(UTC)
+        cutoff = current - timedelta(hours=72)
+        keys: set[str] = set()
+        for raw in (symbol, buy_raw_symbol, sell_raw_symbol):
+            if not raw:
+                continue
+            b = _extract_delisting_base(raw, skip_leveraged_tokens=False)
+            if b:
+                keys.update(_expand_base_keys(b))
+        route_exs = {ex.strip().lower() for ex in (buy_exchange, sell_exchange) if ex and ex.strip()}
+        seen: set[tuple[str, str]] = set()
+        ranked: list[tuple[int, float, dict[str, Any]]] = []
+        for k in keys:
+            for n in self._by_symbol.get(k, ()):
+                if n.published_at < cutoff:
+                    continue
+                dk = (n.exchange, n.title[:48].lower())
+                if dk in seen:
+                    continue
+                seen.add(dk)
+                on_leg = n.exchange in route_exs
+                ranked.append((0 if on_leg else 1, -n.published_at.timestamp(), n.to_dict(on_route_leg=on_leg)))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in ranked[:5]]
+
+
+@dataclass(frozen=True)
+class LegFundingPremiumState:
+    exchange: str
+    market_type: str
+    premium_pct: float | None
+    premium_source: str
+    premium_peak_60m_pct: float | None
+    premium_earlier_pct: float | None
+    raw_funding_rate_pct: float | None
+    effective_funding_rate_pct: float | None
+    interval_hours: int | None
+    minutes_to_settlement: float | None
+    next_settlement_time: datetime | None
+    cap_pct: float | None
+    floor_pct: float | None
+    is_capped: bool
+    cap_source: str  # exchange | heuristic | none
+    reset_suspected: bool
+    reset_fallback_rate_pct: float | None
+    interval_changed_from: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "exchange": self.exchange,
+            "market_type": self.market_type,
+            "premium_pct": round(self.premium_pct, 4) if _is_finite_num(self.premium_pct) else None,
+            "premium_source": self.premium_source,
+            "premium_peak_60m_pct": round(self.premium_peak_60m_pct, 4) if _is_finite_num(self.premium_peak_60m_pct) else None,
+            "raw_funding_rate_pct": round(self.raw_funding_rate_pct, 4) if _is_finite_num(self.raw_funding_rate_pct) else None,
+            "effective_funding_rate_pct": round(self.effective_funding_rate_pct, 4) if _is_finite_num(self.effective_funding_rate_pct) else None,
+            "interval_hours": self.interval_hours,
+            "minutes_to_settlement": round(self.minutes_to_settlement, 1) if _is_finite_num(self.minutes_to_settlement) else None,
+            "cap_pct": round(self.cap_pct, 4) if _is_finite_num(self.cap_pct) else None,
+            "floor_pct": round(self.floor_pct, 4) if _is_finite_num(self.floor_pct) else None,
+            "is_capped": self.is_capped,
+            "cap_source": self.cap_source,
+            "reset_suspected": self.reset_suspected,
+            "interval_changed_from": self.interval_changed_from,
+        }
+
+
+def _fold_next_settlement_time(
+    next_time: datetime | None,
+    interval_hours: int | None,
+    now: datetime,
+) -> datetime | None:
+    """将 OKX next_period 等超出 1 个完整周期的下下期结算时刻折叠回当期 (0, interval] 窗口。"""
+    t = _as_utc(next_time)
+    if t is None or interval_hours is None or interval_hours <= 0:
+        return t
+    step_s = float(interval_hours) * 3600.0
+    step = timedelta(hours=interval_hours)
+    diff_s = (t - now).total_seconds()
+    if diff_s > step_s + 60.0:
+        while diff_s > step_s + 60.0:
+            t = t - step
+            diff_s = (t - now).total_seconds()
+        if diff_s <= 0.0:
+            t = t + step
+    return t
+
+
+def _evaluate_leg_state(
+    *,
+    exchange: str,
+    market_type: MarketType,
+    side: str,
+    symbol: str,
+    market: MarketSnapshot | None,
+    opp_fr: float | None,
+    opp_next_fr: float | None,
+    opp_iv: int | None,
+    opp_next_time: datetime | None,
+    opp_mark_diff: float | None,
+    spot_median_price: float | None,
+    memory: RollingPremiumFundingMemory | None,
+    now: datetime,
+) -> LegFundingPremiumState:
+    ex_low = exchange.strip().lower()
+    if market_type == MarketType.SPOT:
+        return LegFundingPremiumState(
+            exchange=ex_low,
+            market_type="spot",
+            premium_pct=0.0,
+            premium_source="spot",
+            premium_peak_60m_pct=None,
+            premium_earlier_pct=None,
+            raw_funding_rate_pct=0.0,
+            effective_funding_rate_pct=0.0,
+            interval_hours=None,
+            minutes_to_settlement=None,
+            next_settlement_time=None,
+            cap_pct=None,
+            floor_pct=None,
+            is_capped=False,
+            cap_source="none",
+            reset_suspected=False,
+            reset_fallback_rate_pct=None,
+        )
+
+    now_s = int(now.timestamp())
+    prem, prem_src = resolve_leg_premium_pct(
+        market,
+        opp_mark_index_diff_pct=opp_mark_diff,
+        spot_median_price=spot_median_price,
+    )
+    raw_fr = (
+        market.funding_rate_pct
+        if (market is not None and _is_finite_num(market.funding_rate_pct))
+        else (opp_fr if _is_finite_num(opp_fr) else opp_next_fr)
+    )
+    iv = (
+        market.funding_interval_hours
+        if (market is not None and market.funding_interval_hours and market.funding_interval_hours > 0)
+        else (opp_iv if (opp_iv and opp_iv > 0) else 8)
+    )
+    is_okx_next_period = (
+        ex_low == "okx"
+        and market is not None
+        and (market.funding_method or "").strip().lower() == "next_period"
+        and _is_finite_num(market.funding_rate_pct)
+    )
+    next_t = _fold_next_settlement_time(
+        market.funding_next_time
+        if (market is not None and market.funding_next_time is not None)
+        else opp_next_time,
+        iv,
+        now,
+    )
+    cap_pct = market.funding_cap_pct if (market is not None and _is_finite_num(market.funding_cap_pct)) else None
+    floor_pct = market.funding_floor_pct if (market is not None and _is_finite_num(market.funding_floor_pct)) else None
+
+    pf_key = _market_pf_key(ex_low, market_type, symbol, market.raw_symbol if market else None, market.dex if market else None)
+    peak_60m: float | None = None
+    earlier_prem: float | None = None
+    prev_fr: float | None = None
+    iv_changed_from: int | None = None
+    if memory is not None:
+        peak_60m, earlier_prem, _cnt = memory.premium_stats_60m(pf_key, now_s=now_s)
+        prev_fr = memory.recent_effective_funding(pf_key, now_s=now_s)
+        iv_chg = memory.interval_change_60m(pf_key, now_s=now_s)
+        if iv_chg is not None:
+            iv_changed_from = iv_chg[0]
+
+    rem_s: float | None = None
+    if next_t is not None:
+        rem_s = (next_t - now).total_seconds()
+    mins_to_settle = (rem_s / 60.0) if rem_s is not None else None
+
+    # 整点刚结算重置防抖（覆盖全部周期 1h/2h/4h/8h，同时覆盖时钟延迟 -60s..0s；OKX next_period 当期已锁死则跳过）
+    iv_s = float(iv) * 3600.0
+    in_reset_window = False
+    if not is_okx_next_period:
+        if rem_s is not None:
+            elapsed_s = iv_s - rem_s
+            in_reset_window = (0.0 <= elapsed_s <= 300.0) or (-60.0 <= rem_s <= 0.0)
+        else:
+            # 无精确 next_time 时按整点对齐边界后 5 分钟判断
+            in_reset_window = (now_s % int(iv_s)) <= 300
+
+    eff_fr = float(raw_fr) if _is_finite_num(raw_fr) else None
+    reset_suspected = False
+    reset_fallback: float | None = None
+    if (
+        in_reset_window
+        and eff_fr is not None
+        and abs(eff_fr) < 0.08
+        and prem is not None
+        and abs(prem) >= 0.45
+    ):
+        reset_suspected = True
+        if prev_fr is not None and (prev_fr * prem > 0):
+            reset_fallback = prev_fr
+            eff_fr = prev_fr
+        elif abs(prem) >= 0.80:
+            cap_bound = abs(floor_pct) if (prem < 0 and _is_finite_num(floor_pct) and abs(float(floor_pct)) > 0) else (
+                abs(cap_pct) if (prem > 0 and _is_finite_num(cap_pct) and abs(float(cap_pct)) > 0) else 1.0
+            )
+            reset_fallback = copysign(min(abs(prem) * 0.25, cap_bound), prem)
+            eff_fr = reset_fallback
+
+    # 与平衡点引擎同源对齐：未命中 60m 重置记忆恢复时，周期初 TWAP 爬升段（如过整点 6m~24m 表面费率仍偏低但溢价极深）
+    # 对付息腿按物理有界凸组合 alpha*reported + (1-alpha)*steady_rate 保守折算（绝不超越稳态上限误杀大肉脉冲）
+    if (
+        not is_okx_next_period
+        and not reset_suspected
+        and market is not None
+        and prem is not None
+        and abs(prem) >= 0.50
+    ):
+        from app.services.triage_equilibrium import project_leg_funding
+
+        proj = project_leg_funding(
+            market,
+            side=side,
+            now=now,
+            peer_index_median=spot_median_price,
+        )
+        if proj.twap_ramping_warning and proj.progress_ratio <= 0.40:
+            w = max(0.0, min(1.0, proj.progress_ratio))
+            base_rep = float(eff_fr) if eff_fr is not None else proj.steady_rate_pct
+            blended = w * base_rep + (1.0 - w) * proj.steady_rate_pct
+            if proj.floor_pct is not None and proj.cap_pct is not None:
+                blended = min(max(blended, proj.floor_pct), proj.cap_pct)
+            cur_cf = (-eff_fr if side == "long" else eff_fr) if eff_fr is not None else 0.0
+            blend_cf = -blended if side == "long" else blended
+            if eff_fr is None or blend_cf < cur_cf:
+                eff_fr = blended
+                reset_suspected = True
+                reset_fallback = blended
+
+    is_capped = False
+    cap_source = "none"
+    if eff_fr is not None:
+        if cap_pct is not None and cap_pct > 0 and eff_fr >= cap_pct * 0.92:
+            is_capped = True
+            cap_source = "exchange"
+        elif floor_pct is not None and floor_pct < 0 and eff_fr <= floor_pct * 0.92:
+            is_capped = True
+            cap_source = "exchange"
+        elif cap_pct is None and floor_pct is None and abs(eff_fr) >= 0.95 and prem is not None and abs(prem) >= 2.0:
+            is_capped = True
+            cap_source = "heuristic"
+
+    return LegFundingPremiumState(
+        exchange=ex_low,
+        market_type="future",
+        premium_pct=prem,
+        premium_source=prem_src,
+        premium_peak_60m_pct=peak_60m,
+        premium_earlier_pct=earlier_prem,
+        raw_funding_rate_pct=float(raw_fr) if _is_finite_num(raw_fr) else None,
+        effective_funding_rate_pct=eff_fr,
+        interval_hours=iv,
+        minutes_to_settlement=mins_to_settle,
+        next_settlement_time=next_t,
+        cap_pct=cap_pct,
+        floor_pct=floor_pct,
+        is_capped=is_capped,
+        cap_source=cap_source,
+        reset_suspected=reset_suspected,
+        reset_fallback_rate_pct=reset_fallback,
+        interval_changed_from=iv_changed_from,
+    )
+
+
+def _count_settlements_in_window(
+    next_time: datetime | None,
+    interval_hours: int | None,
+    now: datetime,
+    horizon_hours: int,
+) -> int:
+    if interval_hours is None or interval_hours <= 0:
+        return 0
+    step = timedelta(hours=interval_hours)
+    t = _fold_next_settlement_time(next_time, interval_hours, now)
+    if t is None:
+        t = next_aligned_funding_time(now, interval_hours)
+    # 推进至严格大于 now 的首个结算点（防止过期 5~60s 的 next_time 多算一次已结现金流）
+    while t <= now:
+        t = t + step
+    end = now + timedelta(hours=horizon_hours)
+    cnt = 0
+    while t <= end:
+        cnt += 1
+        t = t + step
+    return cnt
+
+
+def simulate_funding_windows(
+    buy: LegFundingPremiumState,
+    sell: LegFundingPremiumState,
+    now: datetime,
+) -> tuple[float | None, float | None, float | None, float | None]:
+    """返回 `(hourly_net_pct, expected_1h_net, expected_4h_net, expected_8h_net)`。"""
+    buy_hr: float | None = 0.0 if buy.market_type == "spot" else (
+        (buy.effective_funding_rate_pct / float(buy.interval_hours))
+        if (buy.effective_funding_rate_pct is not None and buy.interval_hours)
+        else None
+    )
+    sell_hr: float | None = 0.0 if sell.market_type == "spot" else (
+        (sell.effective_funding_rate_pct / float(sell.interval_hours))
+        if (sell.effective_funding_rate_pct is not None and sell.interval_hours)
+        else None
+    )
+    hourly_net = (sell_hr - buy_hr) if (buy_hr is not None and sell_hr is not None) else None
+
+    def _window_net(h: int) -> float | None:
+        if buy.market_type == "future" and buy.effective_funding_rate_pct is None:
+            return None
+        if sell.market_type == "future" and sell.effective_funding_rate_pct is None:
+            return None
+        b_cnt = 0 if buy.market_type == "spot" else _count_settlements_in_window(buy.next_settlement_time, buy.interval_hours, now, h)
+        s_cnt = 0 if sell.market_type == "spot" else _count_settlements_in_window(sell.next_settlement_time, sell.interval_hours, now, h)
+        b_cf = 0.0 if buy.market_type == "spot" else (-float(buy.effective_funding_rate_pct or 0.0) * b_cnt)
+        s_cf = 0.0 if sell.market_type == "spot" else (float(sell.effective_funding_rate_pct or 0.0) * s_cnt)
+        return b_cf + s_cf
+
+    return hourly_net, _window_net(1), _window_net(4), _window_net(8)
+
+
+def _classify_premium_trend(buy: LegFundingPremiumState, sell: LegFundingPremiumState) -> str:
+    cur_vals = [abs(x) for x in (buy.premium_pct, sell.premium_pct) if _is_finite_num(x)]
+    if not cur_vals:
+        return "unknown"
+    max_cur = max(cur_vals)
+
+    peak_vals = [abs(x) for x in (buy.premium_peak_60m_pct, sell.premium_peak_60m_pct) if _is_finite_num(x)]
+    earlier_vals = [abs(x) for x in (buy.premium_earlier_pct, sell.premium_earlier_pct) if _is_finite_num(x)]
+    max_peak = max(peak_vals) if peak_vals else None
+    max_earlier = max(earlier_vals) if earlier_vals else None
+
+    if max_peak is not None and max_peak >= 2.0 and max_cur <= 1.2 and max_cur <= max_peak * 0.5:
+        return "collapsing"
+    if max_cur >= 1.5 and max_earlier is not None and (max_cur - max_earlier) >= 0.8:
+        return "surging"
+    if max_cur >= 2.0 and max_earlier is not None and max_earlier >= 1.2:
+        return "sustained_extreme"
+    if max_cur < 1.5:
+        return "normal"
+    return "unknown"
+
+
+@dataclass(frozen=True)
+class ArbitrageRegimeReport:
+    code: str  # PRICED_IN_FUNDING_TRAP | PREMIUM_COLLAPSE_LAG | PREMIUM_SURGE_LAG | FUNDING_INTERVAL_CHANGE | PURE_SPREAD_IMPULSE | MANUAL_REVIEW
+    label: str
+    direction_advice: str  # AVOID_BOTH | OPEN_FORWARD | WATCH_REVERSE | WATCH_FORWARD_CARRY | WATCH_RULE_CHANGE | MANUAL_REVIEW
+    confidence: str  # high | medium | low
+    headline: str
+    reasons: tuple[str, ...]
+    rule_change_active: bool
+    funding_rule_changes: tuple[dict[str, Any], ...]
+    buy_leg: LegFundingPremiumState
+    sell_leg: LegFundingPremiumState
+    premium_gap_pct: float | None
+    premium_trend: str
+    spot_spread_pct: float | None
+    futures_minus_spot_basis_pct: float | None
+    interval_mismatch: str | None
+    hourly_net_funding_pct: float | None
+    expected_1h_net_funding_pct: float | None
+    expected_4h_net_funding_pct: float | None
+    expected_8h_net_funding_pct: float | None
+    ladder_funding_override_pct: float | None
+    ladder_funding_label: str
+    conservative_funding_drag_pct: float | None
+    below_baseline_p50: bool
+    structural_high_p50: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "label": self.label,
+            "direction_advice": self.direction_advice,
+            "confidence": self.confidence,
+            "headline": self.headline,
+            "reasons": list(self.reasons),
+            "rule_change_active": self.rule_change_active,
+            "funding_rule_changes": list(self.funding_rule_changes),
+            "buy_leg": self.buy_leg.to_dict(),
+            "sell_leg": self.sell_leg.to_dict(),
+            "premium_gap_pct": round(self.premium_gap_pct, 4) if _is_finite_num(self.premium_gap_pct) else None,
+            "premium_trend": self.premium_trend,
+            "spot_spread_pct": round(self.spot_spread_pct, 4) if _is_finite_num(self.spot_spread_pct) else None,
+            "futures_minus_spot_basis_pct": round(self.futures_minus_spot_basis_pct, 4) if _is_finite_num(self.futures_minus_spot_basis_pct) else None,
+            "interval_mismatch": self.interval_mismatch,
+            "hourly_net_funding_pct": round(self.hourly_net_funding_pct, 4) if _is_finite_num(self.hourly_net_funding_pct) else None,
+            "expected_1h_net_funding_pct": round(self.expected_1h_net_funding_pct, 4) if _is_finite_num(self.expected_1h_net_funding_pct) else None,
+            "expected_4h_net_funding_pct": round(self.expected_4h_net_funding_pct, 4) if _is_finite_num(self.expected_4h_net_funding_pct) else None,
+            "expected_8h_net_funding_pct": round(self.expected_8h_net_funding_pct, 4) if _is_finite_num(self.expected_8h_net_funding_pct) else None,
+            "ladder_funding_override_pct": round(self.ladder_funding_override_pct, 4) if _is_finite_num(self.ladder_funding_override_pct) else None,
+            "ladder_funding_label": self.ladder_funding_label,
+            "below_baseline_p50": self.below_baseline_p50,
+            "structural_high_p50": self.structural_high_p50,
+        }
+
+
+def analyze_arb_regime(
+    *,
+    symbol: str,
+    buy_exchange: str,
+    buy_market_type: MarketType,
+    sell_exchange: str,
+    sell_market_type: MarketType,
+    markets: list[MarketSnapshot],
+    opp: Opportunity | None,
+    buy_market: MarketSnapshot | None = None,
+    sell_market: MarketSnapshot | None = None,
+    baseline_p50_pct: float | None = None,
+    delta_from_p50_pct: float | None = None,
+    strategy_type: str = "SPREAD_REVERSION",
+    memory: RollingPremiumFundingMemory | None = None,
+    funding_rule_index: FundingRuleChangeIndex | None = None,
+    excluded_exchanges: frozenset[str] = frozenset(),
+    now: datetime | None = None,
+) -> ArbitrageRegimeReport:
+    """对单条套利路线执行完整结构判别与全因子透明输出（严格互斥 DAG + 正交规则变更标）。"""
+    current = _as_utc(now) or datetime.now(UTC)
+    sym_u = symbol.strip().upper()
+    b_ex = buy_exchange.strip().lower()
+    s_ex = sell_exchange.strip().lower()
+
+    if buy_market is None:
+        buy_market = next(
+            (
+                m
+                for m in markets
+                if m.exchange.lower() == b_ex
+                and m.market_type == buy_market_type
+                and m.symbol.upper() == sym_u
+                and (not opp or not opp.buy_raw_symbol or m.raw_symbol == opp.buy_raw_symbol)
+            ),
+            None,
+        )
+    if sell_market is None:
+        sell_market = next(
+            (
+                m
+                for m in markets
+                if m.exchange.lower() == s_ex
+                and m.market_type == sell_market_type
+                and m.symbol.upper() == sym_u
+                and (not opp or not opp.sell_raw_symbol or m.raw_symbol == opp.sell_raw_symbol)
+            ),
+            None,
+        )
+
+    spot_medians = build_spot_median_map(markets, now=current, excluded_exchanges=excluded_exchanges)
+    spot_med = spot_medians.get(sym_u)
+    spot_spread = compute_spot_spread_pct(
+        markets,
+        symbol=sym_u,
+        buy_exchange=b_ex,
+        sell_exchange=s_ex,
+        now=current,
+    )
+
+    buy_state = _evaluate_leg_state(
+        exchange=b_ex,
+        market_type=buy_market_type,
+        side="long",
+        symbol=sym_u,
+        market=buy_market,
+        opp_fr=opp.funding_rate_buy_pct if opp else None,
+        opp_next_fr=opp.funding_next_rate_buy_pct if opp else None,
+        opp_iv=opp.buy_funding_interval_hours if opp else None,
+        opp_next_time=opp.funding_next_time_buy if opp else None,
+        opp_mark_diff=opp.mark_index_diff_buy_pct if opp else None,
+        spot_median_price=spot_med,
+        memory=memory,
+        now=current,
+    )
+    sell_state = _evaluate_leg_state(
+        exchange=s_ex,
+        market_type=sell_market_type,
+        side="short",
+        symbol=sym_u,
+        market=sell_market,
+        opp_fr=opp.funding_rate_sell_pct if opp else None,
+        opp_next_fr=opp.funding_next_rate_sell_pct if opp else None,
+        opp_iv=opp.sell_funding_interval_hours if opp else None,
+        opp_next_time=opp.funding_next_time_sell if opp else None,
+        opp_mark_diff=opp.mark_index_diff_sell_pct if opp else None,
+        spot_median_price=spot_med,
+        memory=memory,
+        now=current,
+    )
+
+    hourly_net, exp_1h, exp_4h, exp_8h = simulate_funding_windows(buy_state, sell_state, current)
+    premium_gap = (
+        (sell_state.premium_pct - buy_state.premium_pct)
+        if (_is_finite_num(buy_state.premium_pct) and _is_finite_num(sell_state.premium_pct))
+        else None
+    )
+    premium_trend = _classify_premium_trend(buy_state, sell_state)
+
+    open_spread = float(opp.open_spread_pct) if (opp and _is_finite_num(opp.open_spread_pct)) else None
+    fee_adj_open = float(opp.fee_adjusted_open_pct) if (opp and _is_finite_num(opp.fee_adjusted_open_pct)) else open_spread
+    futures_minus_spot = (
+        (open_spread - spot_spread)
+        if (open_spread is not None and spot_spread is not None and (buy_market_type == MarketType.FUTURE or sell_market_type == MarketType.FUTURE))
+        else None
+    )
+
+    interval_mismatch: str | None = None
+    if (
+        buy_state.market_type == "future"
+        and sell_state.market_type == "future"
+        and buy_state.interval_hours
+        and sell_state.interval_hours
+        and buy_state.interval_hours != sell_state.interval_hours
+    ):
+        interval_mismatch = f"{buy_state.interval_hours}h vs {sell_state.interval_hours}h"
+
+    any_reset = buy_state.reset_suspected or sell_state.reset_suspected
+    has_sub4h_leg = any(
+        leg.market_type == "future" and leg.interval_hours is not None and leg.interval_hours < 4
+        for leg in (buy_state, sell_state)
+    )
+    eff_single_diff: float | None = None
+    if buy_state.effective_funding_rate_pct is not None and sell_state.effective_funding_rate_pct is not None:
+        eff_single_diff = sell_state.effective_funding_rate_pct - buy_state.effective_funding_rate_pct
+
+    # 计算注入 depth20 阶梯表的保守资费覆盖值与信号引擎统一逆风扣减（覆盖周期错配、整点重置及任意 <4h 高频单腿）
+    ladder_override: float | None = None
+    ladder_label = "单次资费"
+    if interval_mismatch is not None or any_reset or has_sub4h_leg:
+        if exp_4h is not None and exp_4h < 0:
+            cands = [exp_4h]
+            if eff_single_diff is not None:
+                cands.append(eff_single_diff)
+            ladder_override = min(cands)
+            ladder_label = (
+                "4h错配保守"
+                if interval_mismatch
+                else ("防抖4h保守" if any_reset else "高频4h保守")
+            )
+        elif any_reset and eff_single_diff is not None:
+            ladder_override = eff_single_diff
+            ladder_label = "整点防抖折算"
+        elif interval_mismatch and hourly_net is not None:
+            min_iv = min(buy_state.interval_hours or 1, sell_state.interval_hours or 1)
+            cands = [hourly_net * min_iv]
+            if eff_single_diff is not None:
+                cands.append(eff_single_diff)
+            ladder_override = min(cands)
+            ladder_label = f"{min_iv}h短周期折算"
+
+    drag_cands = [0.0]
+    if eff_single_diff is not None:
+        drag_cands.append(eff_single_diff)
+    if (interval_mismatch is not None or any_reset or has_sub4h_leg) and exp_4h is not None:
+        drag_cands.append(exp_4h)
+    conservative_drag = min(drag_cands)
+
+    rule_changes = (
+        funding_rule_index.match_symbol(
+            sym_u,
+            buy_exchange=b_ex,
+            sell_exchange=s_ex,
+            buy_raw_symbol=opp.buy_raw_symbol if opp else (buy_market.raw_symbol if buy_market else None),
+            sell_raw_symbol=opp.sell_raw_symbol if opp else (sell_market.raw_symbol if sell_market else None),
+            now=current,
+        )
+        if funding_rule_index is not None
+        else []
+    )
+    live_iv_jump = (buy_state.interval_changed_from is not None) or (sell_state.interval_changed_from is not None)
+    rule_change_active = bool(live_iv_jump or any(item.get("on_route_leg") for item in rule_changes) or rule_changes)
+
+    p50 = float(baseline_p50_pct) if _is_finite_num(baseline_p50_pct) else None
+    delta_p50 = (
+        float(delta_from_p50_pct)
+        if _is_finite_num(delta_from_p50_pct)
+        else ((open_spread - p50) if (open_spread is not None and p50 is not None) else None)
+    )
+    below_p50 = bool(strategy_type == "SPREAD_REVERSION" and open_spread is not None and p50 is not None and open_spread < p50)
+    structural_high_p50 = bool(strategy_type == "SPREAD_REVERSION" and p50 is not None and p50 >= 1.0)
+
+    abs_prems = [abs(x) for x in (buy_state.premium_pct, sell_state.premium_pct) if _is_finite_num(x)]
+    max_abs_prem = max(abs_prems) if abs_prems else None
+    abs_frs = [abs(x) for x in (buy_state.effective_funding_rate_pct, sell_state.effective_funding_rate_pct) if _is_finite_num(x)]
+    max_abs_fr = max(abs_frs) if abs_frs else None
+
+    reasons: list[str] = []
+    if buy_state.premium_pct is not None or sell_state.premium_pct is not None:
+        bp = f"{buy_state.premium_pct:+.2f}%" if buy_state.premium_pct is not None else "—"
+        sp = f"{sell_state.premium_pct:+.2f}%" if sell_state.premium_pct is not None else "—"
+        reasons.append(f"溢价指数：买腿 {bp} / 卖腿 {sp}")
+    if interval_mismatch is not None:
+        reasons.append(f"结算周期错配：{interval_mismatch}")
+    if hourly_net is not None or exp_4h is not None:
+        h_txt = f"{hourly_net:+.2f}%/h" if hourly_net is not None else "—"
+        f4_txt = f"{exp_4h:+.2f}%/4h" if exp_4h is not None else "—"
+        reasons.append(f"周期对齐净资费：{h_txt}（未来4h预计 {f4_txt}）")
+    if buy_state.is_capped or sell_state.is_capped:
+        capped_legs = [x for x in (f"买腿({buy_state.exchange})" if buy_state.is_capped else "", f"卖腿({sell_state.exchange})" if sell_state.is_capped else "") if x]
+        reasons.append(f"费率逼近/触及上限：{'、'.join(capped_legs)}")
+    if any_reset:
+        reasons.append("检测到刚过整点结算重置窗，已按近期有效费率/溢价保守折算防假顺风")
+    if spot_spread is not None and futures_minus_spot is not None:
+        reasons.append(f"同刻现货价差 {spot_spread:+.2f}%，纯合约贴水/基差 {futures_minus_spot:+.2f}%")
+    if live_iv_jump:
+        reasons.append("近60m实时监测到结算周期跳变")
+    elif rule_changes:
+        reasons.append(f"72h内有资费周期/限额公告：{rule_changes[0]['title'][:42]}")
+
+    # ========== 6 态严格互斥主状态 DAG（TRAP > COLLAPSE_LAG > SURGE_LAG > RULE_CHANGE > PURE_IMPULSE > MANUAL_REVIEW） ==========
+    extreme_distortion = (
+        (max_abs_prem is not None and max_abs_prem >= 1.5)
+        or (max_abs_fr is not None and max_abs_fr >= 0.50)
+    )
+    severe_headwind = (
+        (hourly_net is not None and hourly_net <= -0.25)
+        or (exp_4h is not None and exp_4h <= -1.0)
+    )
+    net_after_4h = (fee_adj_open + exp_4h) if (fee_adj_open is not None and exp_4h is not None) else None
+    not_beating_funding = (
+        (net_after_4h is not None and net_after_4h < 0.20)
+        or (
+            delta_p50 is not None
+            and exp_4h is not None
+            and delta_p50 < max(1.2, 0.6 * abs(exp_4h))
+            and (net_after_4h is None or net_after_4h < 1.5)
+        )
+    )
+    trap_structural_or_cold = (
+        (p50 is not None and p50 >= 1.0)
+        or premium_trend == "sustained_extreme"
+        or (max_abs_prem is not None and max_abs_prem >= 2.0 and net_after_4h is not None and net_after_4h <= 0.0)
+    )
+
+    if (
+        extreme_distortion
+        and severe_headwind
+        and open_spread is not None
+        and open_spread >= 1.5
+        and premium_trend != "collapsing"
+        and trap_structural_or_cold
+        and not_beating_funding
+    ):
+        code = "PRICED_IN_FUNDING_TRAP"
+        label = "高溢价错配僵局"
+        direction_advice = "AVOID_BOTH"
+        confidence = "high"
+        headline = "正反皆不宜：高溢价与资费错配已被价差充分折现，正开扛资费血亏、反开吃逆向价差风险极高"
+    elif (
+        premium_trend == "collapsing"
+        and open_spread is not None
+        and open_spread >= 1.0
+        and (hourly_net is None or hourly_net > -0.25)
+        and (exp_4h is None or exp_4h > -1.0)
+    ):
+        code = "PREMIUM_COLLAPSE_LAG"
+        label = "溢价骤降·价差滞后"
+        direction_advice = "OPEN_FORWARD"
+        confidence = "high"
+        headline = "优先正开窗口：极端溢价已大幅收敛但盘口价差尚未回落，可重点评估正开吃回归"
+    elif (
+        open_spread is not None
+        and abs(open_spread) <= 0.8
+        and premium_trend not in {"collapsing", "sustained_extreme"}
+        and not structural_high_p50
+        and hourly_net is not None
+        and (
+            (premium_trend == "surging" and abs(hourly_net) >= 0.10)
+            or abs(hourly_net) >= 0.25
+        )
+        and (hourly_net < 0 or open_spread >= -0.3)
+    ):
+        code = "PREMIUM_SURGE_LAG"
+        if hourly_net < 0:
+            label = "溢价初起·反开窗口"
+            direction_advice = "WATCH_REVERSE"
+            buy_paying_pos = (buy_state.effective_funding_rate_pct or 0.0) > abs(sell_state.effective_funding_rate_pct or 0.0)
+            driver_txt = "买腿高正费初起" if buy_paying_pos else "卖腿高频负费初起"
+            headline = f"关注反开/吃资费窗口：{driver_txt}而跨所价差尚未拉开，反方向布局兼具资费顺风与价差扩张空间"
+        else:
+            label = "溢价初起·顺息正开"
+            direction_advice = "WATCH_FORWARD_CARRY"
+            headline = "关注顺息正开窗口：本方向资费顺风初起而盘口价差尚低，可关注提前正开埋伏"
+        confidence = "medium"
+    elif rule_change_active:
+        code = "FUNDING_INTERVAL_CHANGE"
+        label = "资费周期/上限切换"
+        direction_advice = "WATCH_RULE_CHANGE"
+        confidence = "medium"
+        headline = "资费规则切换窗口：近期有结算周期或费率上限变化，均衡价差易阶跃重定价，请人工重点盯盘"
+    elif (
+        open_spread is not None
+        and not structural_high_p50
+        and not below_p50
+        and (hourly_net is None or hourly_net > -0.15)
+        and (exp_4h is None or exp_4h > -0.50)
+        and (max_abs_prem is None or max_abs_prem < 2.0)
+        and not any_reset
+    ):
+        code = "PURE_SPREAD_IMPULSE"
+        label = "纯价差脉冲"
+        direction_advice = "OPEN_FORWARD"
+        confidence = "high" if max_abs_prem is not None else "medium"
+        headline = "常规正开结构：基线位于正常回归区且无明显高溢价/资费周期错配，可按深度与滑点评估正开"
+    else:
+        code = "MANUAL_REVIEW"
+        label = "指标复杂·人工研判"
+        direction_advice = "MANUAL_REVIEW"
+        confidence = "low"
+        headline = "当前盘面指标混合或超出单一规则边界，已列出全部溢价、资费周期与基线因子交由人工拍板"
+
+    return ArbitrageRegimeReport(
+        code=code,
+        label=label,
+        direction_advice=direction_advice,
+        confidence=confidence,
+        headline=headline,
+        reasons=tuple(reasons),
+        rule_change_active=rule_change_active,
+        funding_rule_changes=tuple(rule_changes),
+        buy_leg=buy_state,
+        sell_leg=sell_state,
+        premium_gap_pct=premium_gap,
+        premium_trend=premium_trend,
+        spot_spread_pct=spot_spread,
+        futures_minus_spot_basis_pct=futures_minus_spot,
+        interval_mismatch=interval_mismatch,
+        hourly_net_funding_pct=hourly_net,
+        expected_1h_net_funding_pct=exp_1h,
+        expected_4h_net_funding_pct=exp_4h,
+        expected_8h_net_funding_pct=exp_8h,
+        ladder_funding_override_pct=ladder_override,
+        ladder_funding_label=ladder_label,
+        conservative_funding_drag_pct=conservative_drag,
+        below_baseline_p50=below_p50,
+        structural_high_p50=structural_high_p50,
+    )

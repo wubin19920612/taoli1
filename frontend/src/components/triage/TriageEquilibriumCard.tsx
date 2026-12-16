@@ -421,6 +421,17 @@ export function TriageEquilibriumCard({
           />
         ) : null}
 
+        {(() => {
+          const linkedNotes = (analysis.rationale ?? []).filter((r) => r.includes("联动"));
+          return linkedNotes.length > 0 ? (
+            <Alert
+              type="info"
+              showIcon
+              message={linkedNotes.join("；")}
+            />
+          ) : null;
+        })()}
+
         {/* 可折叠明细：终值资费时间轴 + 反手评估 + 同币多所横向 PK */}
         <Collapse
           size="small"

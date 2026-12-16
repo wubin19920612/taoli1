@@ -107,6 +107,8 @@ export interface TriageDepthBlock {
   status: TriageSectionStatus;
   fetched_at_ms: number;
   error: string;
+  top_open_pct?: number | null;
+  funding_label?: string;
   buy_depth_usdt: number | null;
   sell_depth_usdt: number | null;
   min_depth_usdt: number | null;
@@ -114,6 +116,59 @@ export interface TriageDepthBlock {
   sell_book_age_ms: number | null;
   max_positive_edge_usdt: number;
   tiers: TriageDepthTier[];
+}
+
+export interface TriageRegimeLegState {
+  exchange: string;
+  market_type: string;
+  premium_pct: number | null;
+  premium_source: string;
+  premium_peak_60m_pct: number | null;
+  raw_funding_rate_pct: number | null;
+  effective_funding_rate_pct: number | null;
+  interval_hours: number | null;
+  minutes_to_settlement: number | null;
+  cap_pct: number | null;
+  floor_pct: number | null;
+  is_capped: boolean;
+  cap_source: string;
+  reset_suspected: boolean;
+  interval_changed_from?: number | null;
+}
+
+export interface TriageFundingRuleChangeItem {
+  exchange: string;
+  symbol: string;
+  title: string;
+  published_at: string;
+  url: string;
+  on_route_leg: boolean;
+}
+
+export interface TriageRegimeAnalysis {
+  code: string;
+  label: string;
+  direction_advice: string;
+  confidence: string;
+  headline: string;
+  reasons: string[];
+  rule_change_active: boolean;
+  funding_rule_changes: TriageFundingRuleChangeItem[];
+  buy_leg: TriageRegimeLegState;
+  sell_leg: TriageRegimeLegState;
+  premium_gap_pct: number | null;
+  premium_trend: string;
+  spot_spread_pct: number | null;
+  futures_minus_spot_basis_pct: number | null;
+  interval_mismatch: string | null;
+  hourly_net_funding_pct: number | null;
+  expected_1h_net_funding_pct: number | null;
+  expected_4h_net_funding_pct: number | null;
+  expected_8h_net_funding_pct: number | null;
+  ladder_funding_override_pct: number | null;
+  ladder_funding_label: string;
+  below_baseline_p50: boolean;
+  structural_high_p50: boolean;
 }
 
 export interface VenueAnchorEntry {
@@ -495,6 +550,7 @@ export interface TriageDossierResponse {
     soft_warnings: TriageRedFlag[];
   };
   equilibrium_analysis?: TriageEquilibriumAnalysis | null;
+  regime_analysis?: TriageRegimeAnalysis | null;
   depth_ladder: TriageDepthBlock;
   venue_anchor: TriageVenueAnchorBlock;
   spread_history: TriageSpreadHistoryBlock;
