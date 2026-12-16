@@ -23,14 +23,17 @@ from ._parse import (
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
+    stage3c_perf_fast_path_enabled,
 )
 from .storage import (
     Store,
     _ORIG_STORE_INST_COOLDOWNS,
+    _ORIG_STORE_MARKET_TICKERS,
     _ORIG_STORE_META,
     _ORIG_STORE_META_READONLY,
     _ORIG_STORE_META_WITH_REVISION,
     _ORIG_STORE_READ_META_REVISION,
+    _ORIG_STORE_REPLACE_PUBLIC_ROWS,
 )
 from .stops import StopLocks
 from .transport import Transport
@@ -90,6 +93,8 @@ from .ws_residency import (
 FATAL_REASON = 'startup_or_runtime_failed_closed'
 _UNSET = object()
 _ORIG_STORE_BASELINE_STATES_FOR_PLANNER = Store.baseline_states_for_planner
+_ORIG_PHASE3_RUNTIME = phase3_runtime
+_ORIG_WAVE7_SETTINGS = wave7_settings
 _ORIG_STORE_PLANNER_ROWS = Store._planner_rows
 _ORIG_STORE_BASELINE_STATES = Store.baseline_states
 _ORIG_ELIGIBILITY = Universe.eligibility_details
@@ -104,7 +109,8 @@ def _apply_optw_env_overrides(config):
         if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
         or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES',
                    'CROSSEX_WS_DEX_QUOTA_PCT', 'CROSSEX_EXCLUDED_REF_PRUNE',
-                   'CROSSEX_STAGE1_PERF_FAST_PATH', 'CROSSEX_STAGE3_PERF_FAST_PATH')
+                   'CROSSEX_STAGE1_PERF_FAST_PATH', 'CROSSEX_STAGE3_PERF_FAST_PATH',
+                   'CROSSEX_STAGE3C_PERF_FAST_PATH', 'CROSSEX_BUS_SHADOW_DIAG')
     )
 
 
@@ -770,6 +776,9 @@ class Phase3Coordinator:
         self._reconcile_count = 0
         self._retire_count = 0
         self._last_baseline_states = None
+        self._last_bs_ro_epoch = None
+        self._last_bs_needed_keys = None
+        self._last_bs_published = None
         self._last_cooldowns = None
         self._last_instrument_cooldowns = None
         self._last_instrument_cooldown_active = _UNSET
@@ -782,6 +791,9 @@ class Phase3Coordinator:
 
         self._projection = None
         self._projection_wall = None
+        self._projection_cd_bounds = None
+        self._refresh_fast_token = None
+        self._mem_probe_cache = (0.0, 0.0)
         self._catalog_stamp = None
         try:
             self._burst_max = max(1, int(option('CROSSEX_OPTW_WS_BURST_MAX', '4')))
@@ -913,7 +925,16 @@ class Phase3Coordinator:
         self.next_catalog = 0
 
     def _apply_w7_mem_gate(self, w7):
-        self.mem_mb = self.mem_reader()
+        if stage3c_perf_fast_path_enabled() and self.mem_reader is read_process_memory_mb:
+            now_m = getattr(time, 'monotonic', time.time)()
+            cached_ts, cached_val = getattr(self, '_mem_probe_cache', (0.0, 0.0))
+            if cached_ts > 0.0 and 0.0 <= now_m - cached_ts < 1.0:
+                self.mem_mb = cached_val
+            else:
+                self.mem_mb = self.mem_reader()
+                self._mem_probe_cache = (now_m, self.mem_mb)
+        else:
+            self.mem_mb = self.mem_reader()
         if self.mem_mb >= w7['mem_hard_mb']:
             self.mem_gate = 'hard'
         elif self.mem_mb >= w7['mem_soft_mb']:
@@ -2022,8 +2043,16 @@ class Phase3Coordinator:
                                   bases_key, universe_sig, dex_flags, eligible_groups, eligible_keys,
                                   self.eligible_count, inst_key_map, pair_bkeys_map)
         self._catalog_stamp = (catalog, len(catalog), stamp) if stamp is not None else None
-        lookup = getattr(self.store, 'market_tickers', None)
-        quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
+        s3c_fast = stage3c_perf_fast_path_enabled()
+        quotes_preparsed = None
+        if (s3c_fast and isinstance(self.store, Store)
+                and method_unhooked(self.store, 'market_tickers', _ORIG_STORE_MARKET_TICKERS)
+                and method_unhooked(self.store, '_planner_rows', _ORIG_STORE_PLANNER_ROWS)
+                and method_unhooked(self.store, 'replace_public_rows', _ORIG_STORE_REPLACE_PUBLIC_ROWS)):
+            _, quotes, quotes_preparsed = self.store.market_tickers_ro(eligible_keys)
+        else:
+            lookup = getattr(self.store, 'market_tickers', None)
+            quotes = lookup(eligible_keys) if lookup is not None else (self.store.meta('market_tickers', {}) or {})
         pinned, complete = self._pinned_instruments()
         if getattr(self, 'lease_table', None) is not None:
             for key in self.lease_table._active_keys():
@@ -2122,7 +2151,8 @@ class Phase3Coordinator:
         # 全程启用 unknown_baseline_ineligible=True（仅已查证无行的键标 None 进 warming，未查键一律 fail-closed），
         # 且按键增量合并缓存（绝不因窄/空批次擦除已有有效裁决）。
         stage15_fast = stage15_perf_fast_path_enabled() and _p4b_enabled()
-        plan_quotes = _PlanQuotes(quotes, volume_floors) if stage15_fast else None
+        plan_quotes = (_PlanQuotes(quotes, volume_floors, preparsed=quotes_preparsed)
+                       if stage15_fast else None)
         filter_quotes = plan_quotes if plan_quotes is not None else quotes
         baseline_states = None
         unknown_baseline_ineligible = False
@@ -2144,6 +2174,12 @@ class Phase3Coordinator:
             priority_groups = []
             normal_groups = []
             ik_get = inst_key_map.get if inst_key_map is not None else None
+            tick_cap_sel = None
+            tick_cache_sel = None
+            if s3c_fast and stage15_fast and max_tick_bps is not None:
+                from ._parse import coerce_nonneg_float as _sel_nonneg_f
+                tick_cap_sel = _sel_nonneg_f(max_tick_bps)
+                tick_cache_sel = {}
             for ident, group in eligible_groups:
                 prev_res = res_groups.get(ident)
                 prev_keys = set(prev_res['keys']) if prev_res is not None else set()
@@ -2158,8 +2194,10 @@ class Phase3Coordinator:
                             kept_list.append(inst)
                             has_pinned = True
                         elif (not _leg_exchange_excluded(inst, excluded_ex)
-                                and _leg_passes_volume(inst, filter_quotes, volume_floors, is_resident=(ik in prev_keys))
-                                and _leg_passes_tick_cap(inst, filter_quotes, max_tick_bps, is_resident=(ik in prev_keys))):
+                                and _leg_passes_volume(inst, filter_quotes, volume_floors, is_resident=(ik in prev_keys), inst_key=ik)
+                                and _leg_passes_tick_cap(
+                                    inst, filter_quotes, max_tick_bps, is_resident=(ik in prev_keys),
+                                    inst_key=ik, cap_parsed=tick_cap_sel, tick_cache=tick_cache_sel)):
                             kept_list.append(inst)
                     if len(kept_list) < 2:
                         continue
@@ -2193,7 +2231,99 @@ class Phase3Coordinator:
             else:
                 needed_keys = collect_baseline_keys(vol_groups)
                 priority_keys = collect_baseline_keys(priority_groups) if priority_groups else ()
-            if stage15_fast:
+            if stage15_fast and s3c_fast and native_planner_bs and hasattr(self.store, 'baseline_states_for_planner_ro'):
+                od = (self._last_baseline_states
+                      if isinstance(self._last_baseline_states, OrderedDict)
+                      else OrderedDict(self._last_baseline_states) if isinstance(self._last_baseline_states, dict)
+                      else OrderedDict())
+                try:
+                    if needed_keys:
+                        prev_needed = getattr(self, '_last_bs_needed_keys', None)
+                        prev_pub = getattr(self, '_last_bs_published', None)
+                        prev_ep = getattr(self, '_last_bs_ro_epoch', None)
+                        same_keys = (
+                            prev_needed == needed_keys
+                            and prev_pub is not None
+                            and len(od) == len(prev_pub)
+                            and len(od) <= max(12000, len(needed_keys))
+                        )
+                        ro_ep, ro_cache = self.store.baseline_states_for_planner(
+                            None, _ro_epoch=(prev_ep if same_keys else None),
+                        )
+                        if ro_ep is not None and ro_cache is None and same_keys:
+                            published_bs = prev_pub
+                            self.engine._cold_baseline_states = published_bs
+                            baseline_states = published_bs
+                        elif ro_ep is not None and ro_cache is not None:
+                            lru_cap = max(12000, len(needed_keys))
+                            if len(od) + len(needed_keys) <= lru_cap:
+                                for k in needed_keys:
+                                    v = ro_cache.get(k)
+                                    if v is None:
+                                        od[k] = None
+                                    elif isinstance(v.get('ready'), bool) and isinstance(v.get('blocked'), bool):
+                                        od[k] = v
+                                    else:
+                                        od[k] = {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}
+                            else:
+                                od_move = od.move_to_end
+                                for k in needed_keys:
+                                    v = ro_cache.get(k)
+                                    if v is None:
+                                        od[k] = None
+                                    elif isinstance(v.get('ready'), bool) and isinstance(v.get('blocked'), bool):
+                                        od[k] = v
+                                    else:
+                                        od[k] = {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}
+                                    od_move(k)
+                                for k in priority_keys:
+                                    if k in od:
+                                        od_move(k)
+                                while len(od) > lru_cap:
+                                    od.popitem(last=False)
+                            self._last_baseline_states = od
+                            published_bs = dict(od)
+                            self._last_bs_ro_epoch = ro_ep
+                            self._last_bs_needed_keys = needed_keys
+                            self._last_bs_published = published_bs
+                            self.engine._cold_baseline_states = published_bs
+                            baseline_states = published_bs
+                        else:
+                            fetched = bs_lookup(needed_keys)
+                            if not isinstance(fetched, dict):
+                                raise ValueError('baseline_states_invalid')
+                            updates = []
+                            for k in needed_keys:
+                                if k not in fetched:
+                                    updates.append((k, None))
+                                else:
+                                    v = fetched[k]
+                                    if isinstance(v, dict) and isinstance(v.get('ready'), bool) and isinstance(v.get('blocked'), bool):
+                                        updates.append((k, v))
+                                    else:
+                                        updates.append((k, {'ready': False, 'blocked': True, 'baseline_bps': None, 'mad_bps': None}))
+                            od_move = od.move_to_end
+                            for k, val in updates:
+                                od[k] = val
+                                od_move(k)
+                            for k in priority_keys:
+                                if k in od:
+                                    od_move(k)
+                            lru_cap = max(12000, len(needed_keys))
+                            while len(od) > lru_cap:
+                                od.popitem(last=False)
+                            self._last_baseline_states = od
+                            published_bs = dict(od)
+                            self._last_bs_ro_epoch = None
+                            self._last_bs_needed_keys = None
+                            self._last_bs_published = None
+                            self.engine._cold_baseline_states = published_bs
+                            baseline_states = published_bs
+                    else:
+                        baseline_states = dict(od)
+                except Exception:
+                    baseline_states = dict(od)
+            elif stage15_fast:
                 # self._last_baseline_states 仅由协调器主线程私有维护；
                 # 校验 fetched 成功后才原地更新，末尾以普通 dict 浅拷贝原子发布给并发读者 engine._cold_baseline_states。
                 od = (self._last_baseline_states
@@ -2309,6 +2439,7 @@ class Phase3Coordinator:
             excluded_exchanges=excluded_ex,
             max_open_tick_bps=max_tick_bps,
             dex_quota_pct=dex_quota_pct,
+            inst_keys_hint=inst_key_map if s3c_fast else None,
         )
         plan_quotes_arg = (
             plan_quotes
@@ -2346,7 +2477,8 @@ class Phase3Coordinator:
                     if isinstance(cooldowns, dict) and cooldowns else ()
                 )
                 if not active_pair_cds:
-                    states = dict(baseline_states) if baseline_states else {}
+                    states = (baseline_states if (s3c_fast and baseline_states is getattr(self, '_last_bs_published', None))
+                              else (dict(baseline_states) if baseline_states else {}))
                 else:
                     states = {k: (None if k in active_pair_cds else state)
                               for k, state in (baseline_states or {}).items()}
@@ -2430,18 +2562,145 @@ class Phase3Coordinator:
                 if (active is None or active[0] != (cooldown_rev, orders - harmless)
                         or not active[1] <= now < active[2] or previous is not None and now < previous):
                     return None
+                self._projection_cd_bounds = (active[1], active[2])
                 return mode, tuple(values), active[4], id(route)
         except Exception:
             pass
         return None
 
+    def _w7_env_fingerprint(self):
+        env_file = getattr(self, '_env_file', None)
+        if env_file is None:
+            return ('cfg', tuple(sorted((k, v) for k, v in self.config.items() if k.startswith('CROSSEX_W7_'))))
+        try:
+            st = os.stat(env_file)
+            return ('file', st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return ('file_missing',)
+
+    def _record_refresh_fast_token(self, mode, row_version):
+        if (not stage3c_perf_fast_path_enabled() or mode <= 0 or getattr(self, 'invalid', False)
+                or self.ws is None or not hasattr(self.ws, 'status_snapshot')
+                or type(self.store) is not Store
+                or not hasattr(self.store, 'quick_change_token')
+                or getattr(self, '_projection_cd_bounds', None) is None):
+            self._refresh_fast_token = None
+            return
+        db_tok = self.store.quick_change_token()
+        if db_tok is None:
+            self._refresh_fast_token = None
+            return
+        cd_lo, cd_hi = self._projection_cd_bounds
+        wall_now = getattr(self, '_projection_wall', None)
+        if wall_now is None:
+            self._refresh_fast_token = None
+            return
+        route = getattr(self.engine.market, 'lighter_market_ids', None)
+        self._projection_route = route
+        self._refresh_fast_token = (
+            db_tok,
+            mode,
+            row_version,
+            self.ws,
+            getattr(self, '_w7_session', None),
+            self.config.get('CROSSEX_PHASE3_MODE'),
+            self._w7_env_fingerprint(),
+            id(route),
+            cd_lo,
+            cd_hi,
+            wall_now,
+        )
+
+    def _try_fast_skip_refresh(self):
+        """阶段 3C WP-8A（P0-7）refresh() 零延迟安全快跳：DB/WS/冷却/配置任一变动 0ms 退回完整路径。"""
+        if not stage3c_perf_fast_path_enabled():
+            self._refresh_fast_token = None
+            return False
+        tok = getattr(self, '_refresh_fast_token', None)
+        if tok is None:
+            return False
+        if (phase3_runtime is not _ORIG_PHASE3_RUNTIME or wave7_settings is not _ORIG_WAVE7_SETTINGS
+                or type(self.store) is not Store
+                or not method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                or not method_unhooked(self.store, 'instrument_cooldowns', _ORIG_STORE_INST_COOLDOWNS)
+                or 'orders_pairs_version' in vars(self.store)):
+            self._refresh_fast_token = None
+            return False
+        (db_tok, last_mode, last_ver, last_ws, last_w7_sess,
+         last_cfg_mode, last_w7_env, last_route_id, cd_lo, cd_hi, last_wall) = tok
+        if (self.ws is not last_ws or last_ws is None or getattr(self, 'invalid', False)
+                or getattr(self.engine, 'phase3_mode', None) != last_mode
+                or self.version != last_ver
+                or getattr(self, '_w7_session', None) != last_w7_sess
+                or last_w7_sess != getattr(self.engine, 'ws_session', None)
+                or getattr(self, '_w7_config_sig', None) != getattr(self, '_w7_applied_sig', None)
+                or getattr(self, '_resting_register_retry', False)
+                or getattr(self, '_w7_capacity_changed', False)
+                or self.config.get('CROSSEX_PHASE3_MODE') != last_cfg_mode):
+            self._refresh_fast_token = None
+            return False
+        now_m = getattr(time, 'monotonic', time.time)()
+        if now_m >= self.next_catalog:
+            self._refresh_fast_token = None
+            return False
+        stop_file = getattr(self.engine, 'stop_file', None)
+        if (getattr(self.engine, 'shutdown_requested', False)
+                or getattr(self.engine, 'risk', None) == 'STOP'
+                or (stop_file is not None and stop_file.exists())):
+            self._refresh_fast_token = None
+            return False
+        try:
+            ws_snap = last_ws.status_snapshot()
+        except Exception:
+            self._refresh_fast_token = None
+            return False
+        if ws_snap != (self._synced_ws_topology_ver, False):
+            self._refresh_fast_token = None
+            return False
+        stops = getattr(self.engine, 'stops', None)
+        if type(stops) is StopLocks:
+            if stops.dirty or stops._pending_adds or stops._uncommitted_adds or stops._reasons:
+                self._refresh_fast_token = None
+                return False
+        elif stops:
+            self._refresh_fast_token = None
+            return False
+        market = self.engine.market
+        if (hasattr(market, 'lighter_routing')
+                and (type(market) is not MarketData or 'lighter_routing' in vars(market))):
+            self._refresh_fast_token = None
+            return False
+        route = getattr(market, 'lighter_market_ids', None)
+        if id(route) != last_route_id:
+            self._refresh_fast_token = None
+            return False
+        if self._w7_env_fingerprint() != last_w7_env:
+            self._refresh_fast_token = None
+            return False
+        wall_now = getattr(self.engine, 'clock', time.time)()
+        if not (cd_lo <= wall_now < cd_hi and wall_now >= last_wall):
+            self._refresh_fast_token = None
+            return False
+        if not self.store.quick_unchanged_since(db_tok):
+            self._refresh_fast_token = None
+            return False
+        self._projection_wall = wall_now
+        self._refresh_fast_token = (
+            db_tok, last_mode, last_ver, last_ws, last_w7_sess,
+            last_cfg_mode, last_w7_env, last_route_id, cd_lo, cd_hi, wall_now,
+        )
+        return True
+
     def refresh(self):
-        self._sync_w7_settings()
-        if self.ws is not None and self._w7_session != getattr(self.engine, 'ws_session', None):
-            self._ensure_w7_session()
         diagnose = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
         if diagnose:
             self._last_refresh_detail[0] = self._last_refresh_detail[1] = 0.0
+        if self._try_fast_skip_refresh():
+            return
+        self._refresh_fast_token = None
+        self._sync_w7_settings()
+        if self.ws is not None and self._w7_session != getattr(self.engine, 'ws_session', None):
+            self._ensure_w7_session()
         row = phase3_runtime(self.store, self.config.get('CROSSEX_PHASE3_MODE'))
         invalid = row.get('source') == 'invalid'
         if invalid and not getattr(self, 'invalid', False):
@@ -2473,6 +2732,7 @@ class Phase3Coordinator:
                   and not (has_pending and now >= self._next_pending_drain) and not self._resting_register_retry)
         projection = self._refresh_projection(mode) if steady else None
         if projection is not None and projection == self._projection:
+            self._record_refresh_fast_token(mode, row['version'])
             return
         self._projection = None
         self._projection_read_failed = False
@@ -2548,6 +2808,8 @@ class Phase3Coordinator:
                         and not self._inst_cooldown_degraded and not self._last_freeze_evictions
                         and not getattr(self, '_pinned_lighter_routing_dirty', False)):
                     self._projection = projection
+                    if projection is not None and steady:
+                        self._record_refresh_fast_token(mode, row['version'])
             return
         self._last_plan = None
         self._last_maker_pair = None
@@ -2735,6 +2997,7 @@ class Phase3Coordinator:
         burst_clock = getattr(time, 'perf_counter', mono)
         seq = next_tick = 0
         more = shadow_due = account_refresh_due = maker_step_due = floor_refresh_due = manual_close_due = False
+        sentinel_due = runtime_refresh_due = False
         shadow_before_burst = False
         last_pending_reconcile_ver = None
 
@@ -2788,9 +3051,13 @@ class Phase3Coordinator:
                     self._drain_ready_w7_pending(should_yield=safety_pending)
                 tick_due = mono() >= next_tick
                 w7_topo_stale = bool(self._w7_pending and not self._w7_ws_topology_synced())
-                if tick_due or not more or self.ws is None or w7_topo_stale:
+                had_runtime_refresh = runtime_refresh_due
+                had_account_refresh = account_refresh_due
+                had_manual_close = manual_close_due
+                if tick_due or runtime_refresh_due or not more or self.ws is None or w7_topo_stale:
                     started = mono()
                     self.refresh()
+                    runtime_refresh_due = False
                     ms = (mono() - started) * 1000
                     self._timings['refresh_ms'].append(ms)
                     if diagnose and ms > 50.0:
@@ -2843,7 +3110,19 @@ class Phase3Coordinator:
                             or (_p4b_enabled() and mono() >= getattr(self, '_next_floor_refresh', 0.0))):
                         floor_refresh_due = bool(self._refresh_floors(
                             slide_budget_seconds=0.008, should_yield=safety_pending))
-                self._step_wave7(maker_busy=maker_busy)
+                w7_step_due = (
+                    not stage3c_perf_fast_path_enabled()
+                    or self.ws is None
+                    or tick_due
+                    or sentinel_due
+                    or had_runtime_refresh
+                    or had_account_refresh
+                    or had_manual_close
+                    or bool(self._w7_pending)
+                )
+                if w7_step_due:
+                    self._step_wave7(maker_busy=maker_busy)
+                    sentinel_due = False
                 serviced = False
                 if (shadow_before_burst and not maker_busy and not watched and not safety_pending()):
                     service_shadow()
@@ -2940,6 +3219,9 @@ class Phase3Coordinator:
                     maker_step_due = True
                 if wake_kinds.intersection(('phase3_runtime', 'runtime_config')):
                     floor_refresh_due = True
+                    runtime_refresh_due = True
+                if 'sentinel' in wake_kinds:
+                    sentinel_due = True
                 if 'phase3_runtime' in wake_kinds:
                     more = False
                 if 'shadow' in wake_kinds:

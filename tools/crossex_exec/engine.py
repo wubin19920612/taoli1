@@ -44,6 +44,7 @@ from ._parse import (
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
+    stage3c_perf_fast_path_enabled,
     validate_pair_books_sides,
 )
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
@@ -55,11 +56,11 @@ from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORI
                       _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_ORDERS_IMPL, _ORIG_STORE_ITER_ORDERS_READONLY,
                       _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_META, _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY,
-                      _ORIG_STORE_META_WITH_REVISION,
+                      _ORIG_STORE_META_REVISION_ONLY, _ORIG_STORE_META_WITH_REVISION,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT,
-                      _ORIG_STORE_SAVE_ORDER)
+                      _ORIG_STORE_SAVE_ORDER, _ORIG_STORE_SET_META)
 from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
                            _ORIG_STORE_BASELINE_STATE, state_row)
 from .baseline_cache import WindowCache, arithmetic_context
@@ -156,9 +157,9 @@ def _is_preservable_program_income_unverifiable(exc):
     )
 _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 _ORIG_ACCOUNTS_CHECK_INSTRUMENTS = Accounts.check_instruments
-from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, plain
+from .external import ExternalRegistry, ExternalAdmin, ExternalUnverifiable, _ORIG_EXT_CHECK_ORDER, plain
 from .external_accounting import ExternalAccounting
-from .ownership import (ProgramOwnership, bounded_pair_positions, retain_crash_claims,
+from .ownership import (ProgramOwnership, _ORIG_PROG_CHECK_ORDER, bounded_pair_positions, retain_crash_claims,
                         journal_positions, program_contracts, require_program_observation)
 from .program_accounting import ProgramAccounting, read_program_snapshot
 from .program_funding import flush_funding_ownership
@@ -172,7 +173,7 @@ from . import program_risk as program_risk_module
 from .program_risk import (require_program_proof, program_notionals, _ORIG_REQUIRE_PROGRAM_PROOF,
                            _ORIG_REQUIRE_FRESH_FX, _ORIG_JOURNAL_FINGERPRINT)
 from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
-from .trigger_bus import Candidate, _Suppression
+from .trigger_bus import Candidate, CandidateBus, _ORIG_BUS_SET_PAIR_FLOORS, _Suppression
 from .management import phase3_runtime
 from .history import ALLOWED_FILTER_KINDS, HistoryStatsCollector, collect_history_stats
 from .transport import AdmitWaitCollector, collect_admit_wait
@@ -376,6 +377,7 @@ _ORIG_FX_CHECKED_QUOTE = external_fx_module.checked_quote
 _ORIG_PREWARMER_FUNDING = Prewarmer.funding
 _ORIG_PREWARMER_INTERESTS = Prewarmer.interests
 _ORIG_PREWARMER_PREFLIGHT_VERSIONS = Prewarmer.preflight_versions
+_ORIG_ACCOUNTS_FEE_PRESENCE_VERSIONS = Accounts.fee_presence_versions
 _ORIG_OPENING_LIMITS_FUNDING = OpeningLimits.funding
 _ORIG_OPENING_LIMITS_FLAT = OpeningLimits.flat
 
@@ -1117,11 +1119,20 @@ class Engine:
         self._last_floor_publish_mono = 0.0
         self._last_floor_sync_meta = None
         self._transient_floor_cache = {}
+        self._hot_bkeys_cache = None
+        self._last_persisted_risk_snap_key = None
+        self._last_persisted_risk_snap_obj = None
         if isinstance(store, Store):
-            store.register_floor_invalidator(self._invalidate_bus_floors, self._mark_bus_floors_stale)
+            store.register_floor_invalidator(
+                self._invalidate_bus_floors,
+                self._mark_bus_floors_stale,
+                self._bus_compiled_hot_bkeys,
+            )
         self._risk_pass_cache = None
         self._ws_retry_lock = threading.Lock()
         self._ws_pair_cooldowns = (None, {})
+        self._hot_baseline_hint_cache = OrderedDict()
+        self._sup_ingest_baseline_meta = OrderedDict()
         self._watch = {}
         self._watch_prefetch = {}
         self._watch_recent_until: dict[tuple[str, str], float] = {}
@@ -2005,7 +2016,7 @@ class Engine:
         if not self._runtime_current():
             raise ValueError('open_gate_changed')
         for i in instruments:
-            self.external.check_order(dict(instrument=i.dump()))
+            self._check_external_instrument(i)
         if pair.get('origin') != 'manual':
             check_open_excluded_exchanges(instruments)
         config=pair.get('config_at_open')
@@ -2024,6 +2035,31 @@ class Engine:
             current=self.universe.resolve([self.market.mapping[i.market.key] for i in instruments])
             if [i.dump() for i in current]!=[i.dump() for i in instruments]:
                 raise ValueError('send_catalog_changed')
+
+    def _check_external_instrument(self, inst):
+        """阶段 3C WP-8C（P2-2）零 dump 合约隔离校验：ExternalRegistry 直调 forbidden()，ProgramOwnership 走 check_instrument()。"""
+        if stage3c_perf_fast_path_enabled():
+            ext = self.external
+            ext_type = type(ext)
+            if ext_type is ExternalRegistry and method_unhooked(ext, 'check_order', _ORIG_EXT_CHECK_ORDER):
+                route = 'bitget' if inst.market.exchange == 'bitget' else 'crossex'
+                if ext.forbidden(route, inst.symbol):
+                    raise ValueError('external_contract_forbidden')
+                return
+            if ext_type is ProgramOwnership and method_unhooked(ext, 'check_order', _ORIG_PROG_CHECK_ORDER):
+                ext.check_instrument(inst)
+                return
+        self.external.check_order(dict(instrument=inst.dump()))
+
+    def _bus_shadow_diag_enabled(self) -> bool:
+        """阶段 3C WP-8C（D3）：F1 live 模式默认关闭 bus_shadow / f1_shadow 纯影子计数，可经 CROSSEX_BUS_SHADOW_DIAG=1 随时恢复。"""
+        raw = os.environ.get('CROSSEX_BUS_SHADOW_DIAG')
+        if raw is not None and raw.strip() != '':
+            return raw.strip() != '0'
+        if stage3c_perf_fast_path_enabled() and _safe_f1_mode() == 'live':
+            if method_unhooked(self, '_bus_shadow_reject', _ORIG_ENGINE_BUS_SHADOW_REJECT):
+                return False
+        return True
 
     def _send_room(self, config, orders):
         snapshot = self.account_cache.read()
@@ -4499,6 +4535,28 @@ class Engine:
         a, b = (i.market.exchange for i in legs)
         return pair_key(legs[0].base, a, b), a > b
 
+    def _bus_compiled_hot_bkeys(self):
+        """零锁返回 bus 当前已编译边的热基线键集合，供 Store._queue_floor_changes_locked 过滤冷键通知（P0-5）。"""
+        bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
+        if bus is None:
+            return None
+        edges_obj = getattr(bus, '_edges', None)
+        if edges_obj is None:
+            return None
+        if not edges_obj:
+            return frozenset()
+        cache = self._hot_bkeys_cache
+        if cache is not None and cache[0] is edges_obj:
+            return cache[1]
+        hot = set()
+        for adj in edges_obj.values():
+            for pair, legs, _, _ in adj:
+                hot.add(pair)
+                hot.add(self._floor_edge_key(legs)[0])
+        hot_frozen = frozenset(hot)
+        self._hot_bkeys_cache = (edges_obj, hot_frozen)
+        return hot_frozen
+
     def _mark_bus_floors_stale(self, keys):
         bus = getattr(getattr(self, 'ws_books', None), 'bus', None)
         if hasattr(bus, 'enqueue_floor_invalidation'):
@@ -4580,9 +4638,11 @@ class Engine:
             return False
         self._ensure_bus_suppression_hooks(bus)
         s3_fast = stage3_perf_fast_path_enabled()
+        s3c_fast = stage3c_perf_fast_path_enabled()
         now = self.clock()
         more_slides = False
         if not s3_fast:
+            self._floor_delta_ctx = None
             deadline = time.monotonic() + slide_budget_seconds if slide_budget_seconds is not None else None
             if _p4b_enabled() and hasattr(self.baseline, 'slide_cached_for_floors'):
                 raw_edges = bus.floor_edges()
@@ -4607,7 +4667,122 @@ class Engine:
                 existing_transient = None
             else:
                 existing_transient = dict(transient_cache)
-        if _p4b_enabled() and hasattr(self.baseline, 'slide_cached_for_floors'):
+
+        p4b_on = _p4b_enabled()
+        cache_obj = getattr(self.baseline, '_cache', None)
+        delta_capable = (
+            s3c_fast and p4b_on
+            and isinstance(bus, CandidateBus)
+            and method_unhooked(bus, 'set_pair_floors', _ORIG_BUS_SET_PAIR_FLOORS)
+            and isinstance(cache_obj, WindowCache)
+            and method_unhooked(cache_obj, 'get', _ORIG_WINDOW_CACHE_GET)
+            and hasattr(cache_obj, 'peek_meta')
+            and hasattr(bus, 'floor_delta_probe')
+            and hasattr(bus, 'patch_pair_floors')
+            and hasattr(bus, 'floor_edges_with_ref')
+        )
+        if not delta_capable:
+            self._floor_delta_ctx = None
+
+        dctx = getattr(self, '_floor_delta_ctx', None) if (delta_capable and not inflight_now) else None
+        if dctx is not None:
+            try:
+                global_dirty, stale_keys, dirty_pairs, edges_obj, fx_ver, _ = bus.floor_delta_probe(
+                    now, time.monotonic(), horizon=2.5, expected_pairs=dctx['published_pairs']
+                )
+                cfg = self.settings.read()
+                disable_now = bool(cfg.get('fallback') or self.baseline._is_window_truncated(now - WINDOW_SECONDS))
+                f1_mode = _safe_f1_mode()
+                ctx = arithmetic_context()
+                fee_global_ver = getattr(self.accounts, 'fee_version', None) if f1_mode == 'live' else None
+                g_clear = self.store._floor_state.global_clear_epoch
+                unacc = self.store.unaccounted_changes() if hasattr(self.store, 'unaccounted_changes') else 0
+                global_sig = (
+                    bus, edges_obj, cfg.get('values'), self._bus_fx_alignment,
+                    f1_mode, ctx, bus.enter, bus.exit, fee_global_ver, g_clear, fx_ver, unacc,
+                )
+                if not global_dirty and not disable_now and not dctx['disabled'] and dctx['global_sig'] == global_sig:
+                    edges_by_bkey = dctx['edges_by_bkey']
+                    bkey_epochs = dctx['bkey_epochs']
+                    bkey_meta_sig = dctx['bkey_meta_sig']
+                    transient_bkeys = dctx['transient_bkeys']
+                    bkey_by_pair = dctx['bkey_by_pair']
+                    store_ref = self.store
+                    dirty_bkeys = set()
+                    for bk in edges_by_bkey:
+                        cur_ep = store_ref.baseline_floor_key_epoch(bk)
+                        meta = cache_obj.peek_meta(bk)
+                        cur_msig = (True, meta.token, meta.revision) if meta is not None else (False, None, None)
+                        left_exp = False
+                        if meta is not None:
+                            f_at = meta.stats.get('first_at')
+                            if isinstance(f_at, (int, float)) and math.isfinite(f_at) and f_at + WINDOW_SECONDS <= now:
+                                left_exp = True
+                        if (cur_ep != bkey_epochs.get(bk) or cur_msig != bkey_meta_sig.get(bk)
+                                or bk in stale_keys or bk in transient_bkeys or left_exp):
+                            dirty_bkeys.add(bk)
+                    for pair in dirty_pairs:
+                        bk = bkey_by_pair.get(pair)
+                        if bk is not None:
+                            dirty_bkeys.add(bk)
+                    if not dirty_bkeys and not stale_keys and not dirty_pairs and not inflight_now:
+                        self._last_floor_sync_meta = (True, bool(edges_by_bkey), False)
+                        return False
+                    delta_raw_edges = [
+                        (pair, legs) for bk in dirty_bkeys for pair, legs in edges_by_bkey[bk]
+                    ]
+                    if delta_raw_edges and len(delta_raw_edges) <= max(16, dctx['all_pairs_count'] // 3):
+                        if hasattr(self.baseline, 'slide_cached_for_floors'):
+                            more_slides = self._prepare_bus_floor_cache(
+                                delta_raw_edges, now, budget_seconds=slide_budget_seconds,
+                                should_yield=should_yield, transient_out=transient_out,
+                                existing_transient=existing_transient,
+                            )
+                        with self._floor_sync_lock:
+                            round_at2 = round_fn() if callable(round_fn) else None
+                            still_inflight = round_at2 is not None and self.clock() >= round_at2
+                            if not still_inflight:
+                                transient_cache.clear()
+                            elif transient_out:
+                                transient_cache.update(transient_out)
+                            mono_now = time.monotonic()
+                            last_pub = getattr(self, '_last_floor_publish_mono', 0.0)
+                            publish_now = (not more_slides) or (mono_now - last_pub >= 0.05)
+                            if publish_now:
+                                transient_snap = dict(transient_cache) if transient_cache else None
+                                committed, delta_floors, pre_ep, pre_meta = self._sync_bus_floors_delta(
+                                    bus=bus, now=now, delta_raw_edges=delta_raw_edges,
+                                    dirty_bkeys=dirty_bkeys,
+                                    expected_values=cfg.get('values'),
+                                    expected_fee_ver=fee_global_ver,
+                                    expected_f1_mode=f1_mode,
+                                    has_any_edges=bool(edges_by_bkey),
+                                    transient_stats=transient_snap,
+                                )
+                                if committed:
+                                    pub_pairs = dctx['published_pairs']
+                                    for bk in dirty_bkeys:
+                                        bkey_epochs[bk] = pre_ep[bk]
+                                        bkey_meta_sig[bk] = pre_meta[bk]
+                                        if transient_snap is not None and bk in transient_snap:
+                                            transient_bkeys.add(bk)
+                                        else:
+                                            transient_bkeys.discard(bk)
+                                        for pair, _ in edges_by_bkey[bk]:
+                                            if pair in delta_floors:
+                                                pub_pairs.add(pair)
+                                            else:
+                                                pub_pairs.discard(pair)
+                                    self._last_floor_publish_mono = time.monotonic()
+                                    return more_slides
+                                # 差量期间全局配置/费率并发变更，立即失效上下文并退回全量同步。
+                                self._floor_delta_ctx = None
+                            else:
+                                return more_slides
+            except Exception:
+                self._floor_delta_ctx = None
+
+        if p4b_on and hasattr(self.baseline, 'slide_cached_for_floors'):
             raw_edges = bus.floor_edges()
             if raw_edges:
                 more_slides = self._prepare_bus_floor_cache(
@@ -4615,7 +4790,7 @@ class Engine:
                     should_yield=should_yield, transient_out=transient_out,
                     existing_transient=existing_transient)
         with self._floor_sync_lock:
-            round_at2 = round_fn() if (_p4b_enabled() and callable(round_fn)) else None
+            round_at2 = round_fn() if (p4b_on and callable(round_fn)) else None
             still_inflight = round_at2 is not None and self.clock() >= round_at2
             if not still_inflight:
                 transient_cache.clear()
@@ -4626,30 +4801,107 @@ class Engine:
             publish_now = (not more_slides) or (mono_now - last_pub >= 0.05)
             if publish_now:
                 transient_snap = dict(transient_cache) if transient_cache else None
-                self._sync_bus_floors(bus=bus, now=now, transient_stats=transient_snap)
+                self._sync_bus_floors(bus=bus, now=now, transient_stats=transient_snap,
+                                      record_delta_ctx=delta_capable)
                 self._last_floor_publish_mono = time.monotonic()
         return more_slides
 
-    def _sync_bus_floors(self, *, bus=None, now=None, transient_stats=None):
+    def _sync_bus_floors_delta(self, *, bus, now, delta_raw_edges, dirty_bkeys, expected_values,
+                               expected_fee_ver, expected_f1_mode, has_any_edges, transient_stats=None):
+        """阶段 3C WP-8A 差量地板快照与 patch_pair_floors 提交：在计算 _floor_snapshot 的同一 store.lock 内预采样版本防 TOCTOU。"""
+        key_fee_vers_box = []
+        cache_obj = self.baseline._cache
+        with self.store._floor_delivery(), self.store.lock:
+            floor_epoch = self.store._floor_state.epoch
+            config = self.settings.read()
+            disable = config.get('fallback') or self.baseline._is_window_truncated(now - WINDOW_SECONDS)
+            if disable or config.get('values') != expected_values:
+                return False, {}, {}, {}
+            cur_f1 = _safe_f1_mode()
+            if cur_f1 != expected_f1_mode:
+                return False, {}, {}, {}
+            if cur_f1 == 'live' and getattr(self.accounts, 'fee_version', None) != expected_fee_ver:
+                return False, {}, {}, {}
+            pre_bkey_epochs = {bk: self.store.baseline_floor_key_epoch(bk) for bk in dirty_bkeys}
+            pre_bkey_meta = {}
+            for bk in dirty_bkeys:
+                meta = cache_obj.peek_meta(bk)
+                pre_bkey_meta[bk] = (True, meta.token, meta.revision) if meta is not None else (False, None, None)
+            floors, fx_ver, fee_ver = self._floor_snapshot(
+                bus, now, config, delta_raw_edges,
+                transient_stats=transient_stats,
+                out_key_fee_vers=key_fee_vers_box,
+            )
+        key_fee_vers = key_fee_vers_box[0] if key_fee_vers_box else None
+        if key_fee_vers is not None:
+            current_fn = lambda: (
+                self.store._floor_state.epoch == floor_epoch
+                and self.accounts.fee_rate_versions(key_fee_vers) == key_fee_vers
+            )
+        else:
+            current_fn = lambda: (
+                self.store._floor_state.epoch == floor_epoch
+                and (fee_ver is None or getattr(self.accounts, 'fee_version', None) == fee_ver)
+            )
+        dirty_pairs = {pair for pair, _ in delta_raw_edges}
+        res = bus.patch_pair_floors(floors, pairs=dirty_pairs, now=now, fx_version=fx_ver, current=current_fn)
+        committed = (res is not False)
+        self._last_floor_sync_meta = (committed, has_any_edges, False)
+        return committed, floors, pre_bkey_epochs, pre_bkey_meta
+
+    def _sync_bus_floors(self, *, bus=None, now=None, transient_stats=None, record_delta_ctx=False):
         bus = bus if bus is not None else getattr(getattr(self, 'ws_books', None), 'bus', None)
         if not hasattr(bus, 'floor_edges'):
             return True
         now = self.clock() if now is None else now
         if not _p4b_enabled():
+            self._floor_delta_ctx = None
             if bus._pair_floors:
                 bus.clear_pair_floors(now=now)
             self._last_floor_sync_meta = (True, False, True)
             return True
         s3_fast = stage3_perf_fast_path_enabled()
-        raw_edges = bus.floor_edges()
+        if record_delta_ctx and hasattr(bus, 'floor_edges_with_ref'):
+            edges_obj, raw_edges = bus.floor_edges_with_ref()
+        else:
+            edges_obj, raw_edges = None, bus.floor_edges()
+        edges_by_bkey = None
+        bkey_by_pair = None
+        if record_delta_ctx and edges_obj is not None:
+            edges_by_bkey = {}
+            bkey_by_pair = {}
+            for pair, legs in raw_edges:
+                bk, _ = self._floor_edge_key(legs)
+                edges_by_bkey.setdefault(bk, []).append((pair, legs))
+                bkey_by_pair[pair] = bk
         key_fee_vers_box = []
+        pre_bkey_epochs = None
+        pre_bkey_meta = None
+        pre_f1_mode = None
+        pre_fee_global_ver = None
+        pre_unacc = 0
+        pre_bus_fx_ver = None
         with self.store._floor_delivery(), self.store.lock:
             floor_epoch = self.store._floor_state.epoch
+            g_clear = self.store._floor_state.global_clear_epoch
             config = self.settings.read()
             disable = config.get('fallback') or self.baseline._is_window_truncated(now - WINDOW_SECONDS)
             if disable:
                 floors, fx_ver, fee_ver = {}, None, None
             else:
+                if edges_by_bkey is not None:
+                    cache_obj = self.baseline._cache
+                    pre_bkey_epochs = {bk: self.store.baseline_floor_key_epoch(bk) for bk in edges_by_bkey}
+                    pre_bkey_meta = {}
+                    for bk in edges_by_bkey:
+                        meta = cache_obj.peek_meta(bk)
+                        pre_bkey_meta[bk] = (
+                            (True, meta.token, meta.revision) if meta is not None else (False, None, None)
+                        )
+                    pre_f1_mode = _safe_f1_mode()
+                    pre_fee_global_ver = getattr(self.accounts, 'fee_version', None) if pre_f1_mode == 'live' else None
+                    pre_unacc = self.store.unaccounted_changes() if hasattr(self.store, 'unaccounted_changes') else 0
+                    pre_bus_fx_ver = getattr(bus, '_fx_version', None)
                 floors, fx_ver, fee_ver = self._floor_snapshot(
                     bus, now, config, raw_edges,
                     transient_stats=transient_stats if s3_fast else None,
@@ -4669,6 +4921,26 @@ class Engine:
         res = bus.set_pair_floors(floors, now=now, fx_version=fx_ver, current=current_fn)
         committed = (res is not False)
         self._last_floor_sync_meta = (committed, bool(raw_edges), bool(disable))
+        if (record_delta_ctx and committed and not disable and edges_obj is not None
+                and edges_by_bkey is not None and pre_bkey_epochs is not None):
+            snap_fx_ver = fx_ver if fx_ver is not None else pre_bus_fx_ver
+            self._floor_delta_ctx = dict(
+                global_sig=(
+                    bus, edges_obj, deepcopy(config.get('values')), self._bus_fx_alignment,
+                    pre_f1_mode, arithmetic_context(), bus.enter, bus.exit,
+                    pre_fee_global_ver, g_clear, snap_fx_ver, pre_unacc,
+                ),
+                edges_by_bkey=edges_by_bkey,
+                bkey_by_pair=bkey_by_pair,
+                all_pairs_count=len(raw_edges),
+                bkey_epochs=pre_bkey_epochs,
+                bkey_meta_sig=pre_bkey_meta,
+                published_pairs=set(floors),
+                transient_bkeys=(set(transient_stats) & edges_by_bkey.keys()) if transient_stats else set(),
+                disabled=False,
+            )
+        elif not committed or disable or not record_delta_ctx:
+            self._floor_delta_ctx = None
         return committed
 
     def _prepare_bus_floor_cache(self, raw_edges, now, *, deadline=None, budget_seconds=None,
@@ -6385,7 +6657,7 @@ class Engine:
             validate_resolved_market(inst.market, inst, self.store)
             if (inst.mapping_id or '') != mapping:
                 raise ValueError('mapping_unconfirmed')
-            self.external.check_order(dict(instrument=inst.dump()))
+            self._check_external_instrument(inst)
         try:
             check_dex_open_switches(instruments, config['values'], maker_open=False)
         except ValueError:
@@ -7635,24 +7907,74 @@ class Engine:
                 if _p4b_enabled():
                     self.sync_bus_fx()
                 self.snapshot=self.account_cache.read()
+            snap_id_obj = self.snapshot
+            if (stage3c_perf_fast_path_enabled()
+                    and isinstance(self.account_cache, SnapshotCache)
+                    and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)):
+                with self.account_cache.lock:
+                    pub_val = self.account_cache._published_value
+                    pub_tok = self.account_cache._publish_token
+                    if (pub_val is not None and pub_tok is not None
+                            and self.account_cache.is_published(pub_val)
+                            and pub_val.get('snapshot_version') == self.snapshot.get('snapshot_version')
+                            and pub_val.get('captured_at') == self.snapshot.get('captured_at')):
+                        snap_id_obj = pub_tok
             if self.external.records():
                 with self.store.lock:
                     if self.snapshot['snapshot_version']==self.store.meta('account_snapshot_version'):
-                        plain_snap = plain(self.snapshot)
+                        meta_unhooked = (
+                            isinstance(self.store, Store)
+                            and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                            and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                            and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                        )
+                        s3c_snap_ok = (
+                            stage3c_perf_fast_path_enabled()
+                            and meta_unhooked
+                            and method_unhooked(self.store, 'set_meta', _ORIG_STORE_SET_META)
+                            and method_unhooked(self.store, 'meta_revision_only', _ORIG_STORE_META_REVISION_ONLY)
+                            and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+                            and not self.store.db.in_transaction
+                        )
                         skip_write = False
-                        if (stage15_perf_fast_path_enabled()
-                                and isinstance(self.store, Store)
-                                and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
-                                and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
-                                and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)):
-                            existing = self.store.meta_readonly('account_risk_snapshot')
-                            if (isinstance(existing, Mapping)
-                                    and existing.get('snapshot_version') == self.snapshot['snapshot_version']
-                                    and existing.get('captured_at') == self.snapshot.get('captured_at')
-                                    and existing == plain_snap):
-                                skip_write = True
+                        if s3c_snap_ok:
+                            mrev = self.store.meta_revision_only('account_risk_snapshot')
+                            if mrev is not None and mrev[1]:
+                                snap_key = (
+                                    id(self.store),
+                                    mrev,
+                                    id(snap_id_obj),
+                                    self.snapshot['snapshot_version'],
+                                    self.snapshot.get('captured_at'),
+                                )
+                                if (self._last_persisted_risk_snap_obj is snap_id_obj
+                                        and self._last_persisted_risk_snap_key == snap_key):
+                                    skip_write = True
                         if not skip_write:
-                            self.store.set_meta('account_risk_snapshot', plain_snap)
+                            plain_snap = plain(self.snapshot)
+                            if stage15_perf_fast_path_enabled() and meta_unhooked:
+                                existing = self.store.meta_readonly('account_risk_snapshot')
+                                if (isinstance(existing, Mapping)
+                                        and existing.get('snapshot_version') == self.snapshot['snapshot_version']
+                                        and existing.get('captured_at') == self.snapshot.get('captured_at')
+                                        and existing == plain_snap):
+                                    skip_write = True
+                            if not skip_write:
+                                self.store.set_meta('account_risk_snapshot', plain_snap)
+                            if s3c_snap_ok:
+                                mrev_after = self.store.meta_revision_only('account_risk_snapshot')
+                                if mrev_after is not None and mrev_after[1]:
+                                    self._last_persisted_risk_snap_key = (
+                                        id(self.store),
+                                        mrev_after,
+                                        id(snap_id_obj),
+                                        self.snapshot['snapshot_version'],
+                                        self.snapshot.get('captured_at'),
+                                    )
+                                    self._last_persisted_risk_snap_obj = snap_id_obj
+                                else:
+                                    self._last_persisted_risk_snap_key = None
+                                    self._last_persisted_risk_snap_obj = None
             fast_eq = (
                 stage15_perf_fast_path_enabled()
                 and isinstance(self.limits, HardLimits)
@@ -8076,7 +8398,7 @@ class Engine:
         except ValueError:
             return None
         ol = self.opening_limits
-        return (
+        base_fp = (
             optw3_funding_fingerprint(),
             excluded_ex,
             prune_on,
@@ -8085,22 +8407,45 @@ class Engine:
             str(getattr(ol, 'baseline_bps', '')),
             str(getattr(ol, 'baseline_mad_bps', '')),
         )
+        if stage3c_perf_fast_path_enabled():
+            ud_rev = (self.store.universe_decisions_rev_hint()
+                      if hasattr(self.store, 'universe_decisions_rev_hint') else None)
+            return base_fp + (str(getattr(ol, 'funding_rate_8h', '')), ud_rev)
+        return base_fp
 
     def _stage3_suppression_validator(self, pair, sup, now):
-        """在 bus._lock 之外执行的轻量版本令牌核验（零 store.lock）。"""
+        """在 bus._lock 之外执行的轻量版本令牌核验（零 store.lock；阶段 3C 零 prewarmer/accounts 锁）。"""
         try:
             pre_ver, b_rev_tok, fee_ver, _cfg_ver, stop_ep, limits_fp, ctx_key, _acct_ver, _cd_rev = sup.token
             if self._stop_epoch != stop_ep:
                 return False
-            if sup.baseline_key is not None and hasattr(self.store, 'baseline_floor_key_epoch'):
+            if hasattr(self.store, 'baseline_floor_key_epoch'):
                 st_ep_exp = (b_rev_tok[1] if isinstance(b_rev_tok, tuple) and len(b_rev_tok) == 2 else None)
                 if st_ep_exp is not None and self.store.baseline_floor_key_epoch(sup.baseline_key) != st_ep_exp:
                     return False
+            s3c_fast = stage3c_perf_fast_path_enabled()
             pre_warmer = self._prewarmer
-            if pre_warmer is None or pre_warmer.preflight_versions(pair) != pre_ver:
+            if pre_warmer is None:
+                return False
+            if (s3c_fast and isinstance(pre_warmer, Prewarmer)
+                    and method_unhooked(pre_warmer, 'preflight_versions', _ORIG_PREWARMER_PREFLIGHT_VERSIONS)):
+                floor, f_vers, o_vers, a_gens = pre_warmer._preflight_ver_snap
+                k0, k1 = pair
+                if (
+                    (f_vers.get(k0, floor), o_vers.get(k0, floor), a_gens.get(k0, 0)),
+                    (f_vers.get(k1, floor), o_vers.get(k1, floor), a_gens.get(k1, 0)),
+                ) != pre_ver:
+                    return False
+            elif pre_warmer.preflight_versions(pair) != pre_ver:
                 return False
             if hasattr(self.accounts, 'fee_presence_versions'):
-                if self.accounts.fee_presence_versions(pair) != fee_ver:
+                if (s3c_fast and isinstance(self.accounts, Accounts)
+                        and method_unhooked(self.accounts, 'fee_presence_versions', _ORIG_ACCOUNTS_FEE_PRESENCE_VERSIONS)):
+                    fsnap = self.accounts._fee_presence_ver_snap
+                    k0, k1 = pair
+                    if (fsnap.get(k0, 0), fsnap.get(k1, 0)) != fee_ver:
+                        return False
+                elif self.accounts.fee_presence_versions(pair) != fee_ver:
                     return False
             if decimal_context_key() != ctx_key:
                 return False
@@ -8110,6 +8455,69 @@ class Engine:
             return True
         except Exception:
             return False
+
+    def _make_stage3_batch_validator(self):
+        """阶段 3C WP-6 批级抑制校验器：单批仅算 1 次 env_fp/decimal_context_key 并走原子快照零锁校验。"""
+        if not stage3c_perf_fast_path_enabled() or not method_unhooked(
+            self, '_stage3_suppression_validator', _ORIG_ENGINE_STAGE3_SUPPRESSION_VALIDATOR
+        ):
+            return self._stage3_suppression_validator
+        env_fp = self._stage3_env_limits_fp()
+        if env_fp is None:
+            return lambda _pair, _sup, _now: False
+        ctx_key = decimal_context_key()
+        store = self.store
+        floor_ep_fn = store.baseline_floor_key_epoch if hasattr(store, 'baseline_floor_key_epoch') else None
+        pre_warmer = self._prewarmer
+        use_pre_snap = (
+            isinstance(pre_warmer, Prewarmer)
+            and method_unhooked(pre_warmer, 'preflight_versions', _ORIG_PREWARMER_PREFLIGHT_VERSIONS)
+        )
+        accounts = self.accounts
+        has_fee_pres = hasattr(accounts, 'fee_presence_versions')
+        use_fee_snap = (
+            has_fee_pres and isinstance(accounts, Accounts)
+            and method_unhooked(accounts, 'fee_presence_versions', _ORIG_ACCOUNTS_FEE_PRESENCE_VERSIONS)
+        )
+
+        def _validate_in_batch(pair, sup, now):
+            try:
+                pre_ver, b_rev_tok, fee_ver, _cfg_ver, stop_ep, limits_fp, sup_ctx, _acct_ver, _cd_rev = sup.token
+                if self._stop_epoch != stop_ep:
+                    return False
+                if ctx_key != sup_ctx:
+                    return False
+                if env_fp != limits_fp[1]:
+                    return False
+                if floor_ep_fn is not None:
+                    st_ep_exp = (b_rev_tok[1] if isinstance(b_rev_tok, tuple) and len(b_rev_tok) == 2 else None)
+                    if st_ep_exp is not None and floor_ep_fn(sup.baseline_key) != st_ep_exp:
+                        return False
+                if pre_warmer is None:
+                    return False
+                if use_pre_snap:
+                    floor, f_vers, o_vers, a_gens = pre_warmer._preflight_ver_snap
+                    k0, k1 = pair
+                    if (
+                        (f_vers.get(k0, floor), o_vers.get(k0, floor), a_gens.get(k0, 0)),
+                        (f_vers.get(k1, floor), o_vers.get(k1, floor), a_gens.get(k1, 0)),
+                    ) != pre_ver:
+                        return False
+                elif pre_warmer.preflight_versions(pair) != pre_ver:
+                    return False
+                if has_fee_pres:
+                    if use_fee_snap:
+                        fsnap = accounts._fee_presence_ver_snap
+                        k0, k1 = pair
+                        if (fsnap.get(k0, 0), fsnap.get(k1, 0)) != fee_ver:
+                            return False
+                    elif accounts.fee_presence_versions(pair) != fee_ver:
+                        return False
+                return True
+            except Exception:
+                return False
+
+        return _validate_in_batch
 
     def _ensure_bus_suppression_hooks(self, bus):
         if bus is None or not hasattr(bus, 'set_suppression_hooks'):
@@ -8310,37 +8718,63 @@ class Engine:
                 and (_ORIG_STORE_READ_META_REVISION is None
                      or method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION))
                 and method_unhooked(self.baseline, '_is_window_truncated', _ORIGINAL_WINDOW_TRUNCATED))
+        hint_state_row = None
+        hint_pruned_val = None
+        hint_cooldowns = None
+        hint_ver_tok = None
+        s3c_fast = stage3c_perf_fast_path_enabled()
         with getattr(self.store, 'lock', nullcontext()):
             in_txn = bool(getattr(getattr(self.store, 'db', None), 'in_transaction', False))
             if fast and not in_txn:
-                self._ws_preflight_sql['baseline_state'] += 1
-                self._ws_preflight_sql['baseline_revision'] += 1
-                row = self.store.db.execute(
-                    BASELINE_HINT_SQL,
-                    (key,),
-                ).fetchone()
-                if row is None:
-                    return False
-                candidate_state = state_row(row[:10])
+                use_hot_lru = s3c_fast and hasattr(self.store, 'baseline_hint_version_locked')
+                cur_hint_ver = self.store.baseline_hint_version_locked(key) if use_hot_lru else None
+                hot_cache = getattr(self, '_hot_baseline_hint_cache', None) if cur_hint_ver is not None else None
+                cached_hit_row = None
+                if hot_cache is not None:
+                    c_entry = hot_cache.get(key)
+                    if c_entry is not None and c_entry[0] == cur_hint_ver:
+                        hot_cache.move_to_end(key)
+                        cached_hit_row = c_entry
+                if cached_hit_row is not None:
+                    _, candidate_state, revision, cooldowns, pruned_val = cached_hit_row
+                else:
+                    self._ws_preflight_sql['baseline_state'] += 1
+                    self._ws_preflight_sql['baseline_revision'] += 1
+                    row = self.store.db.execute(
+                        BASELINE_HINT_SQL,
+                        (key,),
+                    ).fetchone()
+                    if row is None:
+                        return False
+                    candidate_state = state_row(row[:10])
+                    cd_key = (self.store, self.store.db, row[13], row[14] is not None)
+                    known_cd_key, cooldowns = self._ws_pair_cooldowns
+                    if cd_key != known_cd_key:
+                        cooldowns = json.loads(row[14]) if row[14] is not None else {}
+                        self._ws_pair_cooldowns = cd_key, cooldowns
+                    pruned_val = json.loads(row[15]) if row[15] is not None else None
+                    revision = (row[10], row[11], row[12])
+                    if hot_cache is not None:
+                        hot_cache[key] = (cur_hint_ver, candidate_state, revision, cooldowns, pruned_val)
+                        hot_cache.move_to_end(key)
+                        while len(hot_cache) > 256:
+                            hot_cache.popitem(last=False)
                 checked = candidate_state.get('checked_at')
                 if (candidate_state.get('ready') is not True or candidate_state.get('blocked') is not False
                         or type(checked) not in (int, float) or not math.isfinite(checked)
                         or not 0 <= now - checked < RECHECK_SECONDS):
                     return False
-                cd_key = (self.store, self.store.db, row[13], row[14] is not None)
-                known_cd_key, cooldowns = self._ws_pair_cooldowns
-                if cd_key != known_cd_key:
-                    cooldowns = json.loads(row[14]) if row[14] is not None else {}
-                    self._ws_pair_cooldowns = cd_key, cooldowns
                 if cooldowns.get(key, 0) > now:
                     return False
-                pruned_raw = row[15]
-                if pruned_raw is not None:
-                    pruned = json.loads(pruned_raw)
-                    if type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned:
+                if pruned_val is not None:
+                    if type(pruned_val) in (int, float) and math.isfinite(pruned_val) and since < pruned_val:
                         return False
                 state = candidate_state
-                revision = (row[10], row[11], row[12])
+                if cur_hint_ver is not None:
+                    hint_state_row = candidate_state
+                    hint_pruned_val = pruned_val
+                    hint_cooldowns = cooldowns
+                    hint_ver_tok = cur_hint_ver
             else:
                 snap_fn = getattr(self.store, 'read_snapshot', None)
                 with snap_fn() if callable(snap_fn) and not in_txn else nullcontext():
@@ -8414,10 +8848,17 @@ class Engine:
                 sample_times.extend((flat_state.get('first_at'), flat_state.get('latest_at')))
             if (out_hint is not None and exact_cache and (not reverse or entry.reversed_stats is not None)
                     and isinstance(self.store, Store) and _p4a_enabled()):
-                out_hint.append(VerifiedBaselineHint(
-                    key, is_v2, reverse, revision, entry.context, entry.since, entry.until, entry.no_future,
-                    MappingProxyType(dict(entry.stats)), MappingProxyType(dict(entry.reversed_stats)) if reverse else None,
-                    entry.stamps_bytes, self.baseline, self.store))
+                if s3c_fast and hint_ver_tok is not None and hint_state_row is not None:
+                    out_hint.append(VerifiedBaselineHint(
+                        key, is_v2, reverse, revision, entry.context, entry.since, entry.until, entry.no_future,
+                        MappingProxyType(dict(entry.stats)), MappingProxyType(dict(entry.reversed_stats)) if reverse else None,
+                        entry.stamps_bytes, self.baseline, self.store,
+                        hint_state_row, hint_pruned_val, hint_cooldowns, hint_ver_tok))
+                else:
+                    out_hint.append(VerifiedBaselineHint(
+                        key, is_v2, reverse, revision, entry.context, entry.since, entry.until, entry.no_future,
+                        MappingProxyType(dict(entry.stats)), MappingProxyType(dict(entry.reversed_stats)) if reverse else None,
+                        entry.stamps_bytes, self.baseline, self.store))
         return True
 
     def _check_ws_preflight(self, instruments, limits, values=None, *, mark_reject=None, mark_class_a=None):
@@ -8670,15 +9111,30 @@ class Engine:
                                               if hasattr(self.store, 'meta_revision_only') else None)
                                 if cur_cd_rev == sup_cd_rev:
                                     b_ep_ok = (
-                                        sup.baseline_key is None
-                                        or b_st_ep is None
+                                        b_st_ep is None
                                         or not hasattr(self.store, 'baseline_floor_key_epoch')
                                         or self.store.baseline_floor_key_epoch(sup.baseline_key) == b_st_ep
                                     )
                                     if b_ep_ok and (sup.baseline_key is None or self.store.baseline_revision(sup.baseline_key) == b_rev):
-                                        vol_ok = True
-                                        if (sup.reason in ('funding_diff', 'funding_unavailable',
-                                                           'funding_unknown_or_near', 'funding_blacklist', 'oi_missing')
+                                        ingest_base_ok = True
+                                        if sup.baseline_key is None and stage3c_perf_fast_path_enabled():
+                                            bmeta_map = getattr(self, '_sup_ingest_baseline_meta', None)
+                                            bmeta = bmeta_map.get(key) if bmeta_map is not None else None
+                                            if bmeta is not None and bmeta[0] is sup:
+                                                _, bm_key, bm_rev, bm_ep, bm_unacc, bm_until = bmeta
+                                                if (bm_until is not None and now >= bm_until):
+                                                    ingest_base_ok = False
+                                                elif (hasattr(self.store, 'unaccounted_changes')
+                                                      and self.store.unaccounted_changes() != bm_unacc):
+                                                    ingest_base_ok = False
+                                                elif (bm_ep is not None and hasattr(self.store, 'baseline_floor_key_epoch')
+                                                      and self.store.baseline_floor_key_epoch(bm_key) != bm_ep):
+                                                    ingest_base_ok = False
+                                                elif self.store.baseline_revision(bm_key) != bm_rev:
+                                                    ingest_base_ok = False
+                                        vol_ok = ingest_base_ok
+                                        if (vol_ok and sup.reason in ('funding_diff', 'funding_unavailable',
+                                                                      'funding_unknown_or_near', 'funding_blacklist', 'oi_missing')
                                                 and callable(getattr(self.market, 'cached_turnovers', None))):
                                             try:
                                                 self.check_cached_volumes(legs, cur_cfg['values'])
@@ -9675,7 +10131,7 @@ class Engine:
             if inst.market.key != key or inst.market.market_type != 'future':
                 raise AdmissionError('market_unmapped')
             validate_resolved_market(original.market, inst, store=self.store)
-            self.external.check_order(dict(instrument=inst.dump()))
+            self._check_external_instrument(inst)
         check_open_excluded_exchanges(instruments)
         check_dex_open_switches(instruments, values, maker_open=False)
         base = instruments[0].base
@@ -9721,7 +10177,7 @@ class Engine:
                             require_program_proof(self.store, snapshot, self.clock(), readonly=True)
                         self._check_open_config(config)
                         for inst in instruments:
-                            self.external.check_order(dict(instrument=inst.dump()))
+                            self._check_external_instrument(inst)
                         self._w7_check_capacity(base, values)
                         block = self._open_gate_block_reason(
                             lambda: self._w7_live_allowed(mode, gen), started, initial_stop_epoch=initial_stop_epoch)
@@ -9825,7 +10281,41 @@ class Engine:
                     ev_until = _funding_evidence_until(warmer_cur, instruments, funding_rows)
                     if ev_until is None or not dec(at_now) < ev_until:
                         return
-                    class_a_suppression = ('funding_blacklist', float(ev_until), at_now, None, None)
+                    if stage3c_perf_fast_path_enabled():
+                        with risk_decimal_context(rounding=ROUND_CEILING):
+                            cur_breach = False
+                            for frow in (funding_rows or ()):
+                                if isinstance(frow, dict) and frow.get('rate') is not None and not isinstance(frow.get('rate'), bool):
+                                    if abs(dec(frow['rate'])) > dec('.005'):
+                                        cur_breach = True
+                                        break
+                        if not cur_breach:
+                            # P0-4：当前 |rate|<=0.005 时，必须并入 24h 历史尖峰精确滚出时刻 max(t_spike)+86400。
+                            at_d = dec(at_now)
+                            win_lo = at_d - dec(86400)
+                            spike_ts = []
+                            with warmer_cur.lock:
+                                for inst in instruments:
+                                    hist = warmer_cur.history.get(inst.market.key)
+                                    if not hist or len(hist) < 3:
+                                        return
+                                    for ts_v, r_v in hist[2]:
+                                        td, rd = dec(ts_v), dec(r_v)
+                                        if win_lo <= td <= at_d and abs(rd) > dec('.005'):
+                                            spike_ts.append(td)
+                            if not spike_ts:
+                                return
+                            rollout_d = max(spike_ts) + dec(86400)
+                            if rollout_d < ev_until:
+                                ev_until = rollout_d
+                            if not at_d < ev_until:
+                                return
+                    ev_f = float(ev_until)
+                    if stage3c_perf_fast_path_enabled() and math.isfinite(ev_f) and dec(ev_f) > ev_until:
+                        ev_f = math.nextafter(ev_f, -math.inf)
+                    if not (math.isfinite(ev_f) and at_now < ev_f):
+                        return
+                    class_a_suppression = ('funding_blacklist', ev_f, at_now, None, None)
                 elif reason_name == 'oi_missing':
                     if not _oi_missing_permanent(warmer_cur, instruments, at_now):
                         return
@@ -9951,7 +10441,7 @@ class Engine:
                     return
                 instruments=[mapping[m.key] for m in markets]
                 for i in instruments:
-                    self.external.check_order(dict(instrument=i.dump()))
+                    self._check_external_instrument(i)
                 if not observed:
                     check_open_excluded_exchanges(instruments)
             finally:
@@ -9999,7 +10489,12 @@ class Engine:
                              |{i.spec.base+i.spec.quote for i in instruments})
             if candidate is None and payload['symbol'] not in allowed_symbols:
                 raise ValueError('trigger_base_mismatch')
-            active=self.store.pairs(active=True)
+            if (stage3c_perf_fast_path_enabled() and isinstance(self.store, Store)
+                    and method_unhooked(self.store, 'pairs', _ORIG_STORE_PAIRS)
+                    and hasattr(self.store, 'active_pairs_ro')):
+                active = self.store.active_pairs_ro()
+            else:
+                active = self.store.pairs(active=True)
             if len(active)>=min(3,values['max_open_pairs']) or any(p['base']==base for p in active):
                 raise AdmissionError('position_limit')
             if candidate is None:
@@ -10219,12 +10714,14 @@ class Engine:
                 if candidate is not None:
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'fee_ready')
                 ws_fast = candidate is not None and _p4a_enabled()
+                shadow_diag_on = self._bus_shadow_diag_enabled()
                 try:
-                    shadow_reject = ws_fast and self._bus_shadow_reject(candidate, instruments, baseline, values)
+                    shadow_reject = (ws_fast and shadow_diag_on
+                                     and self._bus_shadow_reject(candidate, instruments, baseline, values))
                 except Exception:
                     shadow_reject = None
                 f1_ctx = []
-                f1_reject = (candidate is not None
+                f1_reject = (candidate is not None and shadow_diag_on
                              and self._f1_shadow_reject(candidate, instruments, baseline, values, out=f1_ctx))
                 pending_leverage = None
                 bg_ver_before = getattr(self.accounts, '_bitget_settings_version', 0)
@@ -10393,7 +10890,7 @@ class Engine:
                                     if self.limits.program_scope:
                                         require_program_proof(self.store, snapshot, self.clock())
                                     for inst in instruments:
-                                        self.external.check_order(dict(instrument=inst.dump()))
+                                        self._check_external_instrument(inst)
                                     if self.settings.read() != config:
                                         raise ValueError('config_version_changed')
                                     block_reason = self._open_gate_block_reason(
@@ -10552,14 +11049,21 @@ class Engine:
                         if sup_bus is not None and hasattr(sup_bus, 'suppress_pair'):
                             self._ensure_bus_suppression_hooks(sup_bus)
                             sup_reason, sup_u_wall, sup_min_wall, sup_bkey, sup_brev_pair = class_a_suppression
+                            s3c_fast = stage3c_perf_fast_path_enabled()
                             if sup_bkey is None:
-                                sup_bkey = (self._v2_baseline_key(base, instruments)
-                                            if self._uses_v2_baseline(instruments)
-                                            else pair_key(base, *(i.market.exchange for i in instruments)))
-                                with self.store.lock:
-                                    sup_brev = self.store.baseline_revision(sup_bkey)
-                                    sup_st_ep = (self.store.baseline_floor_key_epoch(sup_bkey)
+                                if s3c_fast:
+                                    # WP-8B（P1-1）：非基线类 Class A 抑制解耦单键基线，仅保留全局清理 epoch。
+                                    sup_brev = None
+                                    sup_st_ep = (self.store.baseline_floor_key_epoch(None)
                                                  if hasattr(self.store, 'baseline_floor_key_epoch') else None)
+                                else:
+                                    sup_bkey = (self._v2_baseline_key(base, instruments)
+                                                if self._uses_v2_baseline(instruments)
+                                                else pair_key(base, *(i.market.exchange for i in instruments)))
+                                    with self.store.lock:
+                                        sup_brev = self.store.baseline_revision(sup_bkey)
+                                        sup_st_ep = (self.store.baseline_floor_key_epoch(sup_bkey)
+                                                     if hasattr(self.store, 'baseline_floor_key_epoch') else None)
                             elif isinstance(sup_brev_pair, tuple) and len(sup_brev_pair) == 2:
                                 sup_brev, sup_st_ep = sup_brev_pair
                             else:
@@ -10568,10 +11072,16 @@ class Engine:
                                     if hasattr(self.store, 'baseline_floor_key_epoch') else None
                                 )
                             now_sup = float(self.clock())
-                            u_wall = min(sup_u_wall, now_sup + 30.0)
-                            # 若本轮已采集 6h 基线样本起止时间，资费/OI 抑制截止时间必须同步收紧至基线有效上界。
-                            if (sup_reason in ('funding_diff', 'funding_unavailable', 'funding_unknown_or_near',
-                                               'funding_blacklist', 'oi_missing')
+                            # P0-4：缺数据类保持 30s 上限，仅确定性阈值超标类在 3C 下放宽至 120s。
+                            if s3c_fast and sup_reason in ('funding_diff', 'funding_unknown_or_near', 'funding_blacklist'):
+                                ttl_cap = 120.0
+                            else:
+                                ttl_cap = 30.0
+                            u_wall = min(sup_u_wall, now_sup + ttl_cap)
+                            # 若本轮已采集 6h 基线样本起止时间，仅旧路径收紧至基线有效上界（3C 下非基线抑制已解耦）。
+                            if (not s3c_fast
+                                    and sup_reason in ('funding_diff', 'funding_unavailable', 'funding_unknown_or_near',
+                                                       'funding_blacklist', 'oi_missing')
                                     and len(sample_times) >= 2):
                                 try:
                                     s_first, s_latest = float(sample_times[0]), float(sample_times[1])
@@ -10581,7 +11091,7 @@ class Engine:
                                 except (TypeError, ValueError):
                                     pass
                             if math.isfinite(u_wall) and now_sup < u_wall:
-                                u_mono = time.monotonic() + min(30.0, max(0.0, u_wall - now_sup))
+                                u_mono = time.monotonic() + min(ttl_cap, max(0.0, u_wall - now_sup))
                                 has_fee_pres = hasattr(self.accounts, 'fee_presence_versions')
                                 pre_v_sup = (
                                     s3_pre_v_gate if s3_pre_v_gate is not None
@@ -10618,7 +11128,7 @@ class Engine:
                                     )
                                     # 再次确认写入前 prewarm/fee/stop/baseline 版本与状态均未发生并发跳变。
                                     base_ok = (
-                                        self.store.baseline_revision(sup_bkey) == sup_brev
+                                        (sup_bkey is None or self.store.baseline_revision(sup_bkey) == sup_brev)
                                         and (sup_st_ep is None
                                              or not hasattr(self.store, 'baseline_floor_key_epoch')
                                              or self.store.baseline_floor_key_epoch(sup_bkey) == sup_st_ep)
@@ -10636,10 +11146,37 @@ class Engine:
                                                      or self.store.baseline_floor_key_epoch(sup_bkey) == sup_st_ep)
                                             )
                                         try:
-                                            sup_bus.suppress_pair(reject_key, sup_obj, check_fn=_sup_current_fn)
+                                            installed_sup = sup_bus.suppress_pair(reject_key, sup_obj, check_fn=_sup_current_fn)
                                         except TypeError:
+                                            installed_sup = False
                                             if _sup_current_fn():
-                                                sup_bus.suppress_pair(reject_key, sup_obj)
+                                                installed_sup = sup_bus.suppress_pair(reject_key, sup_obj)
+                                        if installed_sup and s3c_fast and sup_bkey is None:
+                                            try:
+                                                bm_key = (self._v2_baseline_key(base, instruments)
+                                                          if self._uses_v2_baseline(instruments)
+                                                          else pair_key(base, *(i.market.exchange for i in instruments)))
+                                                bm_until = None
+                                                if len(sample_times) >= 2:
+                                                    s_first, s_latest = float(sample_times[0]), float(sample_times[1])
+                                                    s_age = float(values.get('max_reference_age_seconds', 90))
+                                                    if all(math.isfinite(x) for x in (s_first, s_latest, s_age)):
+                                                        bm_until = min(s_first + WINDOW_SECONDS, s_latest + s_age)
+                                                with self.store.lock:
+                                                    bm_rev = self.store.baseline_revision(bm_key)
+                                                    bm_ep = (self.store.baseline_floor_key_epoch(bm_key)
+                                                             if hasattr(self.store, 'baseline_floor_key_epoch') else None)
+                                                    bm_unacc = (self.store.unaccounted_changes()
+                                                                if hasattr(self.store, 'unaccounted_changes') else 0)
+                                                bmeta_map = getattr(self, '_sup_ingest_baseline_meta', None)
+                                                if bmeta_map is None:
+                                                    bmeta_map = self._sup_ingest_baseline_meta = OrderedDict()
+                                                bmeta_map[reject_key] = (sup_obj, bm_key, bm_rev, bm_ep, bm_unacc, bm_until)
+                                                bmeta_map.move_to_end(reject_key)
+                                                while len(bmeta_map) > 512:
+                                                    bmeta_map.popitem(last=False)
+                                            except Exception:
+                                                pass
                     except Exception:
                         pass
                 if reason == 'review_failed_closed':
@@ -15231,6 +15768,8 @@ _ORIG_ENGINE_OPENING_REVIEW = Engine.opening_review
 _ORIG_ENGINE_REVIEW_ENTRY = Engine._review_entry
 _ORIG_ENGINE_FETCH_OPENING_BOOKS = Engine.fetch_opening_books
 _ORIG_ENGINE_FEES_FOR = Engine.fees_for
+_ORIG_ENGINE_STAGE3_SUPPRESSION_VALIDATOR = Engine._stage3_suppression_validator
+_ORIG_ENGINE_BUS_SHADOW_REJECT = Engine._bus_shadow_reject
 _ORIG_SIZE_PLAN = size_plan
 _ORIG_POLICY_REVIEW = review
 _ORIG_CALL_SIZE_PLAN = _call_size_plan

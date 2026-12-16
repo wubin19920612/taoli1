@@ -10,7 +10,7 @@ import sys
 import threading
 import zlib
 
-from ._parse import stage3_perf_fast_path_enabled
+from ._parse import stage3_perf_fast_path_enabled, stage3c_perf_fast_path_enabled
 
 
 CACHE_BYTES = 96*1024*1024
@@ -361,6 +361,7 @@ class WindowCache:
         self._hot_keys = set()
         self.hot_evictions = 0
         self._short_view_keys = set()
+        self._short_at = {}
 
     def pin_hot_keys(self, keys):
         pinned = set()
@@ -445,6 +446,7 @@ class WindowCache:
                                         break
                                     self.bytes -= self.entries.pop(victim).charge
                                     self._short_view_keys.discard(victim)
+                                    self._short_at.pop(victim, None)
                         if self.bytes + delta <= self.budget:
                             promoted = replace(
                                 cur,
@@ -476,6 +478,7 @@ class WindowCache:
                 if _cache_key_base(key) not in bases:
                     self.bytes -= self.entries.pop(key).charge
                     self._short_view_keys.discard(key)
+                    self._short_at.pop(key, None)
                     self.admit_new = True
 
     def prune_expired_v2(self, cutoff):
@@ -492,6 +495,7 @@ class WindowCache:
                     self.bytes -= self.entries.pop(key).charge
                     self._hot_keys.discard(key)
                     self._short_view_keys.discard(key)
+                    self._short_at.pop(key, None)
                     removed_any = True
             if removed_any:
                 if not compress_on or (self.bytes <= int(self.budget * 0.85) and len(self.entries) < CACHE_ENTRIES):
@@ -508,6 +512,7 @@ class WindowCache:
                 if entry.until < cutoff or (latest is not None and latest < cutoff):
                     self.bytes -= self.entries.pop(key).charge
                     self._short_view_keys.discard(key)
+                    self._short_at.pop(key, None)
             if (not self.admit_new and self.bytes <= int(self.budget * 0.85)
                     and len(self.entries) < CACHE_ENTRIES):
                 self.admit_new = True
@@ -566,6 +571,7 @@ class WindowCache:
                 if old is not None:
                     self.bytes -= old.charge
                     self._short_view_keys.discard(key)
+                    self._short_at.pop(key, None)
                     self.admit_new = True
             return
         with self.lock:
@@ -593,6 +599,7 @@ class WindowCache:
                 if old is not None:
                     self.bytes -= old.charge
                     self._short_view_keys.discard(key)
+                    self._short_at.pop(key, None)
                     self.admit_new = True
             return
         with self.lock:
@@ -659,6 +666,7 @@ class WindowCache:
             if old is not None:
                 self.bytes -= self.entries.pop(key).charge
                 self._short_view_keys.discard(key)
+                self._short_at.pop(key, None)
             while self.entries and (self.bytes+charge > self.budget or len(self.entries) >= CACHE_ENTRIES):
                 victim = next(iter(self.entries))
                 if victim in self._hot_keys:
@@ -667,6 +675,7 @@ class WindowCache:
                 if victim in self._hot_keys and os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0':
                     self.hot_evictions += 1
                 self._short_view_keys.discard(victim)
+                self._short_at.pop(victim, None)
             self.entries[key] = entry
             self.bytes += charge
             return ret_token
@@ -715,16 +724,32 @@ class WindowCache:
             self.entries[key] = replace(entry, charge=entry.charge+extra, reversed_stats=dict(reversed_stats))
             self.bytes += extra
 
+    def get_short_at(self, key, parent):
+        with self.lock:
+            rec = self._short_at.get(key)
+            if rec is not None and rec[0] is parent.stamps_bytes:
+                return rec[1]
+            return parent.short_at
+
     def short_view(self, key, parent, reverse, lo, hi, now):
+        s3c_fast = stage3c_perf_fast_path_enabled()
         with self.lock:
             entry = self.entries.get(key)
             if entry is None or entry.compressed or entry.stamps_bytes is not parent.stamps_bytes:
                 return None
-            last = entry.short_at
-            if last is None or now > last:
-                self.entries[key] = replace(entry, short_at=now)
-            elif now < last:
-                return None
+            if s3c_fast:
+                rec = self._short_at.get(key)
+                last = rec[1] if (rec is not None and rec[0] is entry.stamps_bytes) else entry.short_at
+                if last is None or now > last:
+                    self._short_at[key] = (entry.stamps_bytes, now)
+                elif now < last:
+                    return None
+            else:
+                last = entry.short_at
+                if last is None or now > last:
+                    self.entries[key] = replace(entry, short_at=now)
+                elif now < last:
+                    return None
             view = entry.short_views[reverse]
             if view is not None and (view.lo, view.hi) == (lo, hi):
                 return view
@@ -733,17 +758,28 @@ class WindowCache:
         # Each direction owns at most one immutable slice. Include Decimal coefficient storage.
         charge = 512 + sys.getsizeof(values) + sys.getsizeof(center) + sum(map(sys.getsizeof, values))
         view = ShortView(lo, hi, values, center, charge)
+        s3c_fast = stage3c_perf_fast_path_enabled()
         with self.lock:
             entry = self.entries.get(key)
-            if (entry is None or entry.compressed or entry.stamps_bytes is not parent.stamps_bytes
-                    or (entry.short_at is not None and now < entry.short_at)):
+            if entry is None or entry.compressed or entry.stamps_bytes is not parent.stamps_bytes:
+                return
+            if s3c_fast:
+                rec = self._short_at.get(key)
+                last = rec[1] if (rec is not None and rec[0] is entry.stamps_bytes) else entry.short_at
+                if last is not None and now < last:
+                    return
+            elif entry.short_at is not None and now < entry.short_at:
                 return
             views = list(entry.short_views)
             old = views[reverse]
             extra = charge - (old.charge if old else 0)
             if self.bytes + extra <= self.budget:
                 views[reverse] = view
-                self.entries[key] = replace(entry, short_views=tuple(views), short_at=now,
-                                            charge=entry.charge+extra)
+                if s3c_fast:
+                    self._short_at[key] = (entry.stamps_bytes, now)
+                    self.entries[key] = replace(entry, short_views=tuple(views), charge=entry.charge+extra)
+                else:
+                    self.entries[key] = replace(entry, short_views=tuple(views), short_at=now,
+                                                charge=entry.charge+extra)
                 self.bytes += extra
                 self._short_view_keys.add(key)

@@ -1,15 +1,27 @@
 """Exact market eligibility and explicitly confirmed denomination mappings."""
+from collections import OrderedDict
 from dataclasses import replace
 import hashlib
 import json
 from itertools import combinations
 import re
+import threading
 import time
 from types import MappingProxyType
 
 from tools.fill_sim.core import dec
+from ._parse import method_unhooked, stage3c_perf_fast_path_enabled
 from .policy import BinanceCategory, Instrument, UNBOUNDED_MAX_SIZE_VENUES, validate_spec
 from .settings import volume_floor
+from .storage import (
+    Store,
+    _ORIG_STORE_MAPPING_SNAPSHOT,
+    _ORIG_STORE_META,
+    _ORIG_STORE_META_WITH_REVISION,
+    _ORIG_STORE_READ_META_REVISION,
+    _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT,
+    _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT,
+)
 
 
 FORBIDDEN = ('pre_ipo', 'commodity')
@@ -101,6 +113,8 @@ class Universe:
     def __init__(self, store, clock=time.time):
         self.store, self.clock = store, clock
         self._inheritance_cache = None
+        self._resolve_lock = threading.Lock()
+        self._resolve_cache = OrderedDict()
 
     def catalog(self):
         if hasattr(self.store, 'mapping_snapshot'):
@@ -354,6 +368,39 @@ class Universe:
         instruments = list(instruments)
         if len(instruments) != 2 or instruments[0].market.exchange == instruments[1].market.exchange:
             raise ValueError('identity_mismatch')
+        use_cache = (
+            stage3c_perf_fast_path_enabled()
+            and catalog is None and by_base is None and decisions is None
+            and isinstance(self.store, Store)
+            and hasattr(self.store, 'universe_resolve_version')
+            and method_unhooked(self, 'eligibility', _ORIG_UNIVERSE_ELIGIBILITY)
+            and method_unhooked(self, 'eligibility_details', _ORIG_UNIVERSE_ELIGIBILITY_DETAILS)
+            and method_unhooked(self, 'catalog', _ORIG_UNIVERSE_CATALOG)
+            and method_unhooked(self, '_inheritance_snapshot', _ORIG_UNIVERSE_INHERITANCE_SNAPSHOT)
+            and method_unhooked(self, '_decisions_ro', _ORIG_UNIVERSE_DECISIONS_RO)
+            and method_unhooked(self, '_confirmed_mappings_for', _ORIG_UNIVERSE_CONFIRMED_MAPPINGS_FOR)
+            and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+            and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+            and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+            and method_unhooked(self.store, 'mapping_snapshot', _ORIG_STORE_MAPPING_SNAPSHOT)
+            and method_unhooked(self.store, 'universe_decisions_snapshot', _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT)
+            and method_unhooked(self.store, 'symbol_mappings_snapshot', _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT)
+        )
+        cache_ver = None
+        cache_key = None
+        rlock = getattr(self, '_resolve_lock', None)
+        if use_cache and rlock is not None:
+            cache_ver = self.store.universe_resolve_version()
+            if cache_ver is not None:
+                i0, i1 = instruments[0], instruments[1]
+                cache_key = (id(i0), id(i1))
+                with rlock:
+                    rc = getattr(self, '_resolve_cache', None)
+                    if rc is not None:
+                        entry = rc.get(cache_key)
+                        if entry is not None and entry[0] == cache_ver and entry[1] is i0 and entry[2] is i1:
+                            rc.move_to_end(cache_key)
+                            return list(entry[3])
         explicit_catalog = catalog is not None
         if decisions is None:
             decisions = self._decisions_ro()
@@ -376,6 +423,16 @@ class Universe:
         kinds = [self.eligibility(i, catalog=elig_catalog, decisions=decisions, by_base=by_base) for i in instruments]
         if kinds[0] != kinds[1]:
             raise ValueError('category_unconfirmed')
+        if cache_ver is not None and cache_key is not None and rlock is not None:
+            if self.store.universe_resolve_version() == cache_ver:
+                with rlock:
+                    rc = getattr(self, '_resolve_cache', None)
+                    if rc is None:
+                        rc = self._resolve_cache = OrderedDict()
+                    rc[cache_key] = (cache_ver, i0, i1, tuple(instruments))
+                    rc.move_to_end(cache_key)
+                    while len(rc) > 512:
+                        rc.popitem(last=False)
         return instruments
 
     def volume_venues(self, instruments, values):
@@ -472,3 +529,11 @@ class Universe:
                 effective_category=effective,underlying_market=market,eligible=eligible,category_source=source,
                 needs_classification=not eligible and not i.trading_blocked and effective not in FORBIDDEN and not decision.get('excluded',False)))
         return list(result.values())
+
+
+_ORIG_UNIVERSE_ELIGIBILITY = Universe.eligibility
+_ORIG_UNIVERSE_ELIGIBILITY_DETAILS = Universe.eligibility_details
+_ORIG_UNIVERSE_CATALOG = Universe.catalog
+_ORIG_UNIVERSE_INHERITANCE_SNAPSHOT = Universe._inheritance_snapshot
+_ORIG_UNIVERSE_DECISIONS_RO = Universe._decisions_ro
+_ORIG_UNIVERSE_CONFIRMED_MAPPINGS_FOR = Universe._confirmed_mappings_for

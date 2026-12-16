@@ -454,6 +454,7 @@ class Accounts:
         self._fee_delta_callbacks = []
         self._fee_rate_ver_by_key = {}
         self._fee_presence_ver_by_key = {}
+        self._fee_presence_ver_snap = {}
         self._fee_refresh_stats = dict(last_at=0.0, requested=0, taker_ok=0, maker_ok=0,
                                        taker_missing=0, maker_missing=0, targeted_bitget_fallbacks=0)
         self.leverages={}
@@ -654,6 +655,7 @@ class Accounts:
             now = None
         rate_changed = set()
         newly_valid = set()
+        presence_dirty = False
         all_keys = old_taker.keys() | taker.keys() | old_maker.keys() | maker.keys()
         for key in all_keys:
             ot, nt = old_taker.get(key), taker.get(key)
@@ -683,6 +685,9 @@ class Accounts:
                 newly_valid.add(key)
             if t_revoked or m_revoked or t_recovered or m_recovered:
                 self._fee_presence_ver_by_key[key] = self._fee_presence_ver_by_key.get(key, 0) + 1
+                presence_dirty = True
+        if presence_dirty:
+            self._fee_presence_ver_snap = dict(self._fee_presence_ver_by_key)
         self.fee_snapshots, self.maker_fee_snapshots = taker, maker
         self.fee_version += 1
         return (

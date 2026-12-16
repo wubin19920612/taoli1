@@ -4,7 +4,13 @@ from contextlib import nullcontext
 from decimal import ROUND_FLOOR
 from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec
-from ._parse import decimal_context_key, method_unhooked, risk_decimal_context, stage15_perf_fast_path_enabled
+from ._parse import (
+    decimal_context_key,
+    method_unhooked,
+    risk_decimal_context,
+    stage15_perf_fast_path_enabled,
+    stage3c_perf_fast_path_enabled,
+)
 from .external import ExternalRegistry, ExternalUnverifiable, _ORIG_EXT_RECORDS, route_symbol
 from .accounts import remote_positions
 from .position_values import position_identity
@@ -15,12 +21,17 @@ from .storage import (
     _ORIG_STORE_ITER_ORDERS,
     _ORIG_STORE_ITER_ORDERS_IMPL,
     _ORIG_STORE_ITER_ORDERS_READONLY,
+    _ORIG_STORE_ITER_PAIRS,
     _ORIG_STORE_META,
     _ORIG_STORE_META_READONLY,
+    _ORIG_STORE_META_REVISION_ONLY,
     _ORIG_STORE_META_WITH_REVISION,
+    _ORIG_STORE_ORDERS_FULL_VERSION,
     _ORIG_STORE_ORDERS_VERSION,
     _ORIG_STORE_PAGES,
+    _ORIG_STORE_READ_META_REVISION,
     _ORIG_STORE_SAVE_ORDER,
+    _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED,
     readonly_non_excluded_orders,
 )
 
@@ -30,6 +41,35 @@ MAKER_ACTIVE_PHASES = MAKER_RESERVED_PHASES | frozenset(('REDUCING', 'SETTLING',
 _JOURNAL_POS_CACHE = WeakKeyDictionary()
 _ORDER_CONTRACTS_CACHE = WeakKeyDictionary()
 _ORDER_CROSSEX_IDS_CACHE = WeakKeyDictionary()
+_RESERVED_CONTRACTS_CACHE = WeakKeyDictionary()
+_PROGRAM_CONTRACTS_CACHE = WeakKeyDictionary()
+
+
+def _dual_orders_pairs_version(store):
+    """阶段 3C P1-6：返回双表强绑定版本 (orders_full_version(), _table_cache_version_locked('pairs'))，任一 None 或被 hook 立即返回 None。"""
+    if (not stage3c_perf_fast_path_enabled()
+            or not isinstance(store, Store)
+            or not method_unhooked(store, 'orders_full_version', _ORIG_STORE_ORDERS_FULL_VERSION)
+            or not method_unhooked(store, '_table_cache_version_locked', _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED)
+            or not method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+            or not method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+            or not method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
+            or not method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+            or not method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+            or not method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+            or not method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+            or not method_unhooked(store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)):
+        return None
+    with store.lock:
+        if getattr(store, '_read_snapshot_depth', 0) > 0:
+            return None
+        ord_ver = store.orders_full_version()
+        if ord_ver is None:
+            return None
+        pairs_ver = store._table_cache_version_locked('pairs')
+        if pairs_ver is None:
+            return None
+        return (ord_ver, pairs_ver)
 
 
 def _orders_contracts_snapshot(store):
@@ -97,18 +137,75 @@ def _orders_crossex_identities_snapshot(store):
 
 
 def reserved_contracts(store):
+    if (stage3c_perf_fast_path_enabled()
+            and isinstance(store, Store)
+            and method_unhooked(store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+            and method_unhooked(store, '_table_cache_version_locked', _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED)):
+        with store.lock:
+            if getattr(store, '_read_snapshot_depth', 0) > 0:
+                return {route_symbol(inst) for pair in store.active_pairs_ro()
+                        if pair.get('entry_mode') == 'maker_taker' and pair.get('maker_phase') in MAKER_ACTIVE_PHASES
+                        for inst in pair['instruments']}
+            pver = store._table_cache_version_locked('pairs')
+            if pver is not None:
+                try:
+                    cached = _RESERVED_CONTRACTS_CACHE.get(store)
+                except TypeError:
+                    cached = None
+                if cached is not None and cached[0] == pver:
+                    return set(cached[1])
+                res = frozenset(
+                    route_symbol(inst) for pair in store.iter_pairs(active=True)
+                    if pair.get('entry_mode') == 'maker_taker' and pair.get('maker_phase') in MAKER_ACTIVE_PHASES
+                    for inst in pair['instruments']
+                )
+                try:
+                    if store._table_cache_version_locked('pairs') == pver:
+                        _RESERVED_CONTRACTS_CACHE[store] = (pver, res)
+                except TypeError:
+                    pass
+                return set(res)
     return {route_symbol(inst) for pair in store.iter_pairs(active=True)
             if pair.get('entry_mode') == 'maker_taker' and pair.get('maker_phase') in MAKER_ACTIVE_PHASES
             for inst in pair['instruments']}
 
 
 def program_contracts(store):
-    # INTENT publication and every admission read share Store.lock; orders_version invalidates on any orders write.
+    # INTENT publication and every admission read share Store.lock; dual orders+pairs version invalidates on any write.
     with store.lock:
+        dual_ver = _dual_orders_pairs_version(store)
+        claims_ok = (
+            dual_ver is not None
+            and method_unhooked(store, 'meta', _ORIG_STORE_META)
+            and method_unhooked(store, 'cached_meta', _ORIG_STORE_CACHED_META)
+            and method_unhooked(store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+            and method_unhooked(store, 'meta_revision_only', _ORIG_STORE_META_REVISION_ONLY)
+            and method_unhooked(store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+        )
+        cache_key = None
+        if claims_ok:
+            claims_rev = store.meta_revision_only('program_crash_claims')
+            if claims_rev is not None:
+                cache_key = (dual_ver, claims_rev)
+                try:
+                    cached = _PROGRAM_CONTRACTS_CACHE.get(store)
+                except TypeError:
+                    cached = None
+                if cached is not None and cached[0] == cache_key:
+                    return set(cached[1])
         meta = getattr(store, 'cached_meta', store.meta)
-        claims={tuple(k) for k in meta('program_crash_claims',[])}
+        claims = {tuple(k) for k in meta('program_crash_claims', [])}
         owned_orders = _orders_contracts_snapshot(store)
-        return claims|reserved_contracts(store)|set(owned_orders)
+        result = claims | reserved_contracts(store) | set(owned_orders)
+        if cache_key is not None:
+            try:
+                cur_dual = _dual_orders_pairs_version(store)
+                cur_claims = store.meta_revision_only('program_crash_claims')
+                if cur_dual is not None and (cur_dual, cur_claims) == cache_key:
+                    _PROGRAM_CONTRACTS_CACHE[store] = (cache_key, frozenset(result))
+            except TypeError:
+                pass
+        return result
 
 
 def retain_crash_claims(store):
@@ -162,7 +259,12 @@ def journal_positions(store, *, pair_id=None):
         and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
         and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
     )
-    if use_full:
+    s3c_dual = pair_id is None and stage3c_perf_fast_path_enabled() and isinstance(store, Store)
+    dual_ver = _dual_orders_pairs_version(store) if s3c_dual else None
+    if dual_ver is not None:
+        ver = dual_ver
+        ver_tag = ('dual', dual_ver)
+    elif use_full:
         ver = store.orders_full_version()
         ver_tag = ('full', ver) if ver is not None else None
     else:
@@ -187,15 +289,21 @@ def journal_positions(store, *, pair_id=None):
         out = _journal_positions_from_rows(rows)
         if cache_key is not None:
             try:
-                cur_ver = store.orders_full_version() if use_full else store.orders_version()
+                ver_kind = ver_tag[0]
+                cur_ver = (
+                    _dual_orders_pairs_version(store) if ver_kind == 'dual'
+                    else (store.orders_full_version() if ver_kind == 'full' else store.orders_version())
+                )
                 if cur_ver == ver:
                     prev_cached = _JOURNAL_POS_CACHE.get(store)
                     should_store = True
                     if prev_cached is not None:
                         prev_tag = prev_cached[0][0]
-                        if use_full and prev_tag[0] == 'full' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
+                        if ver_kind == 'dual' and prev_tag[0] == 'dual' and prev_tag[1][0][1:] == ver[0][1:] and prev_tag[1][0][0] > ver[0][0]:
                             should_store = False
-                        elif not use_full and prev_tag[0] == 'ord' and type(prev_tag[1]) is int and type(ver) is int and prev_tag[1] > ver:
+                        elif ver_kind == 'full' and prev_tag[0] == 'full' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
+                            should_store = False
+                        elif ver_kind == 'ord' and prev_tag[0] == 'ord' and type(prev_tag[1]) is int and type(ver) is int and prev_tag[1] > ver:
                             should_store = False
                     if should_store:
                         _JOURNAL_POS_CACHE[store] = (cache_key, out)
@@ -257,6 +365,17 @@ class ProgramOwnership(ExternalRegistry):
         if order.get('reduce_only',False):
             return
         target = route_symbol(order['instrument'])
+        self._check_program_target(target)
+
+    def check_instrument(self, inst):
+        """阶段 3C WP-8C（P2-2）零 dump 合约隔离校验：等价于 check_order(dict(instrument=inst.dump()))。"""
+        route = 'bitget' if inst.market.exchange == 'bitget' else 'crossex'
+        target = (route, inst.symbol)
+        if self.forbidden(*target):
+            raise ValueError('external_contract_forbidden')
+        self._check_program_target(target)
+
+    def _check_program_target(self, target):
         with self.store.lock:
             if (os.environ.get('CROSSEX_OPTW_P3_FAST_PATH', '1') != '0'
                     and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
@@ -302,3 +421,6 @@ def require_program_observation(store,observation):
     if (set(projection['positions'])!=set(positions)
             or sum(map(dec,positions.values()),dec(0))!=dec(observation['upnl'])):
         raise ValueError('program_baseline_unverifiable')
+
+
+_ORIG_PROG_CHECK_ORDER = ProgramOwnership.check_order

@@ -21,7 +21,12 @@ from zlib import crc32
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
-from ._parse import method_unhooked, stage3_perf_fast_path_enabled, strict_nonneg_float as _finite_nonneg_float
+from ._parse import (
+    method_unhooked,
+    stage3_perf_fast_path_enabled,
+    stage3c_perf_fast_path_enabled,
+    strict_nonneg_float as _finite_nonneg_float,
+)
 from .baseline_cache import (WindowCache, WindowMeta, LazySortedValues, _cache_compress_enabled,
                              advance_window, arithmetic_context)
 
@@ -46,7 +51,9 @@ BASELINE_SAMPLE_RETENTION_SECONDS = 36000  # 10h 样本留存（相对 6h 窗口
 FRESH_SECONDS = 90
 VerifiedBaselineHint = namedtuple(
     'VerifiedBaselineHint',
-    'key is_v2 reverse revision context since until no_future stats reversed_stats stamps_bytes baseline store',
+    'key is_v2 reverse revision context since until no_future stats reversed_stats stamps_bytes baseline store '
+    'state_row_data pruned_val cooldowns_map hint_ver_token',
+    defaults=(None, None, None, None),
 )
 BASELINE_HINT_SQL = (
     "SELECT s.key, s.baseline_bps, s.mad_bps, s.count, s.first_at, s.latest_at,"
@@ -811,6 +818,7 @@ class Baseline:
         self._diag = Counter()
         self._diag_lock = threading.Lock()
         self._zero_verified = set()
+        self._last_short_verified = None
         # Only sampling rounds serialize here. Admission/status/account reads
         # never wait for this lock, nor does Engine.close().
         self._record_lock = threading.Lock()
@@ -1015,7 +1023,9 @@ class Baseline:
         while True:
             if before_batch is not None:
                 before_batch()
-            batch = list(islice(keys, 512 if v2 else 1024))
+            s3c_fast = stage3c_perf_fast_path_enabled()
+            batch_sz = 256 if s3c_fast else (512 if v2 else 1024)
+            batch = list(islice(keys, batch_sz))
             if not batch:
                 return
             computed = []
@@ -1034,8 +1044,18 @@ class Baseline:
                                 iter_kw['diag_counts'] = fs_diag
                         except (TypeError, ValueError):
                             pass
+                    zero_ver = self._zero_verified
                     for key, revision, incremental, added in reader.iter_baseline_windows(
                             batch, now - WINDOW_SECONDS, now, entries, **iter_kw):
+                        if (s3c_fast and revision == (0, 0, None) and not incremental and not added
+                                and key in zero_ver):
+                            computed.append((
+                                key,
+                                {'baseline_bps': None, 'mad_bps': None, 'count': 0, 'first_at': None, 'latest_at': None},
+                                revision,
+                                None,
+                            ))
+                            continue
                         want_rev = p4b_hot_rev and self._cache.is_hot(key)
                         result = self._calculate(
                             key, now, reverse=want_rev, speculative_reverse=want_rev,
@@ -1071,6 +1091,8 @@ class Baseline:
                 else:
                     base, a, b = key.split('|')
                     self.status(base, a, b, now, active=active, preserve_newer=True)
+            if s3c_fast:
+                time.sleep(0)
 
     def _retry_pipeline_state(self, key, now, active):
         # Re-read a racing bucket and reconcile under the same write watermark.
@@ -1588,12 +1610,30 @@ class Baseline:
             if context is not None and entry is not None and entry.no_future:
                 stamps = memoryview(entry.stamps_bytes).cast('d')
                 lo, hi = bisect_left(stamps, since), bisect_right(stamps, now)
+                s3c_fast = stage3c_perf_fast_path_enabled()
+                short_at_val = (self._cache.get_short_at(key, entry)
+                                if (s3c_fast and hasattr(self._cache, 'get_short_at')) else entry.short_at)
                 view = self._cache.short_view(key, entry, reverse, lo, hi, now)
                 cache_slice = (entry.context == context and entry.since <= since and entry.until <= now
-                               and (entry.short_at is None or now >= entry.short_at)
+                               and (short_at_val is None or now >= short_at_val)
                                and hi-lo >= 16 and 0 <= now-stamps[hi-1] <= 60)
                 if cache_slice and view is not None:
                     with self.store.lock:
+                        lv = getattr(self, '_last_short_verified', None) if s3c_fast else None
+                        if (lv is not None and lv[0] == key
+                                and _baseline_revision_clean(lv[1], entry)
+                                and hasattr(self.store, 'baseline_hint_version_locked')
+                                and method_unhooked(self, '_is_window_truncated', _ORIGINAL_WINDOW_TRUNCATED)
+                                and self.store.baseline_hint_version_locked(key, expected=lv[2]) == lv[2]):
+                            from .storage import Store, _ORIG_STORE_BASELINE_REVISION
+                            if (isinstance(self.store, Store)
+                                    and method_unhooked(self.store, 'baseline_revision', _ORIG_STORE_BASELINE_REVISION)):
+                                pruned_lv = lv[3]
+                                trunc_lv = (type(pruned_lv) in (int, float)
+                                            and math.isfinite(pruned_lv) and since < pruned_lv)
+                                if not trunc_lv:
+                                    return self._short_result(dec(baseline_6h_bps), gross_top_bps,
+                                                              view.values, view.median, ordered=True)
                         if (self._verified_revision(self.store, key, entry)
                                 and not self._is_window_truncated(since)):
                             return self._short_result(dec(baseline_6h_bps), gross_top_bps,
@@ -1755,24 +1795,46 @@ class Baseline:
             return None
 
         state = None
+        s3c_fast = stage3c_perf_fast_path_enabled()
         with store.lock:
             if not store.db.in_transaction:
-                row = store.db.execute(BASELINE_HINT_SQL, (key,)).fetchone()
-                if row is not None:
-                    cd_key = (store, store.db, row[13], row[14] is not None)
-                    known_cd_key, cooldowns = self._hint_pair_cooldowns
-                    if cd_key != known_cd_key:
-                        cooldowns = json.loads(row[14]) if row[14] is not None else {}
-                        self._hint_pair_cooldowns = cd_key, cooldowns
-                    if cooldowns.get(key, 0) > now:
-                        raise ValueError('pair_cooldown')
-                    cur_rev = row[10:13]
-                    if _baseline_revision_clean(cur_rev, hint):
-                        pruned = json.loads(row[15]) if row[15] is not None else None
+                reused_hint_row = False
+                if (s3c_fast and hint.state_row_data is not None and hint.hint_ver_token is not None
+                        and hasattr(store, 'baseline_hint_version_locked')):
+                    cur_ver = store.baseline_hint_version_locked(key, expected=hint.hint_ver_token)
+                    if cur_ver is not None and cur_ver == hint.hint_ver_token:
+                        reused_hint_row = True
+                        if hint.cooldowns_map is not None and hint.cooldowns_map.get(key, 0) > now:
+                            raise ValueError('pair_cooldown')
+                        pruned = hint.pruned_val
                         truncated = type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned
                         state = self._read_only_state(
-                            key, hint.stats, state_row(row[:10]), now, hint.revision, truncated=truncated,
+                            key, hint.stats, hint.state_row_data, now, hint.revision, truncated=truncated,
                             check_recovery=not is_v2, _stamps_bytes=hint.stamps_bytes)
+                        if state is not None:
+                            self._last_short_verified = (key, hint.revision, cur_ver, pruned)
+                if not reused_hint_row:
+                    row = store.db.execute(BASELINE_HINT_SQL, (key,)).fetchone()
+                    if row is not None:
+                        cd_key = (store, store.db, row[13], row[14] is not None)
+                        known_cd_key, cooldowns = self._hint_pair_cooldowns
+                        if cd_key != known_cd_key:
+                            cooldowns = json.loads(row[14]) if row[14] is not None else {}
+                            self._hint_pair_cooldowns = cd_key, cooldowns
+                        if cooldowns.get(key, 0) > now:
+                            raise ValueError('pair_cooldown')
+                        cur_rev = row[10:13]
+                        if _baseline_revision_clean(cur_rev, hint):
+                            pruned = json.loads(row[15]) if row[15] is not None else None
+                            truncated = type(pruned) in (int, float) and math.isfinite(pruned) and since < pruned
+                            state = self._read_only_state(
+                                key, hint.stats, state_row(row[:10]), now, hint.revision, truncated=truncated,
+                                check_recovery=not is_v2, _stamps_bytes=hint.stamps_bytes)
+                            if (state is not None and s3c_fast and store._review_cache_valid_locked()
+                                    and hasattr(store, 'baseline_hint_version_locked')):
+                                ver_after = store.baseline_hint_version_locked(key)
+                                if ver_after is not None:
+                                    self._last_short_verified = (key, cur_rev, ver_after, pruned)
         if state is None:
             self._count_diag('reuse_miss')
             return None
@@ -2030,9 +2092,13 @@ class Baseline:
                     self._v2_prune_after = rows[-1] if len(rows) == 256 else ''
                     stale_v2 = [k for k in rows if k not in hot_keys and k not in v2_keys]
                     if stale_v2:
-                        self.store.db.executemany(
-                            'DELETE FROM baseline_state WHERE key=?', [(k,) for k in stale_v2]
-                        )
+                        if (stage3c_perf_fast_path_enabled()
+                                and hasattr(self.store, 'delete_stale_v2_baseline_states')):
+                            self.store.delete_stale_v2_baseline_states(stale_v2)
+                        else:
+                            self.store.db.executemany(
+                                'DELETE FROM baseline_state WHERE key=?', [(k,) for k in stale_v2]
+                            )
         if (v1_ok or v2_ok) and active():
             self._checkpoint_wal(active)
             _trim_heap()
