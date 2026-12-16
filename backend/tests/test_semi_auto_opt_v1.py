@@ -1016,6 +1016,56 @@ async def test_mobile_triage_permanent_blacklist_add_list_remove_and_permissions
         # 8) 非法标的不允许通配符 *
         bad = client.post("/api/mobile/triage/mute", json={"symbol": "*", "permanent": True})
         assert bad.status_code == 422
+
+        # 9) 交易所永久黑名单：拉黑 hyperliquid -> 立刻撤旧活跃信号 + 清理 WATCH + 阻断大价差 + 不写 ignored_exchanges + 保留于 set_risk_settings + 支持随时移除
+        sig_hl = SemiAutoSignalCandidate(
+            signal_id="sig-hl-ex",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "AAVEUSDT", "okx", "future", "hyperliquid", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="AAVEUSDT",
+            pair_type="FF",
+            route={"symbol": "AAVEUSDT", "pair_type": "FF", "buy_exchange": "okx", "buy_market_type": "future", "sell_exchange": "hyperliquid", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 2.2, "net_edge_pct": 1.8},
+            red_flags=(),
+            score=85.0,
+            expires_at_ms=now_ms + 300_000,
+            created_at_ms=now_ms,
+        )
+        await semi_repo.upsert_actionable(sig_hl, now_ms=now_ms)
+        engine._watch_queue = [sig_hl]
+
+        r_ex = client.post(
+            "/api/mobile/triage/mute",
+            json={"exchange": "HyperLiquid", "permanent": True, "reason": "手机端永久拉黑交易所"},
+        )
+        assert r_ex.status_code == 200, r_ex.text
+        d_ex = r_ex.json()
+        assert d_ex["scope"] == "exchange" and d_ex["exchange"] == "hyperliquid"
+        assert d_ex["dismissed_signals"] == 1 and d_ex["pruned_watch"] == 1
+        assert "hyperliquid" in d_ex["muted_exchanges"]
+        assert d_ex["items"][0]["scope"] == "exchange" and d_ex["items"][0]["exchange"] == "hyperliquid"
+        assert engine.watch_queue == []
+        assert engine._matches_runtime_mutes(sig_hl, datetime.now(UTC)) is True
+
+        # 不污染 RiskSettings.ignored_exchanges（不停止行情采集），且普通保存 RiskSettings 不会误清空 triage_muted_exchanges
+        risk_after = await settings_repo.get_risk_settings()
+        assert risk_after.ignored_exchanges == []
+        assert risk_after.triage_muted_exchanges == ["hyperliquid"]
+        from app.services.big_spread_alert import big_spread_is_muted
+        hl_opp = _mk_opp("AAVEUSDT", "okx", "hyperliquid", open_pct=2.2, now=now_dt)
+        assert big_spread_is_muted(hl_opp, risk_after, now_dt) is True
+        await settings_repo.set_risk_settings(RiskSettings(min_volume_24h_usdt=750_000))
+        risk_preserved = await settings_repo.get_risk_settings()
+        assert risk_preserved.triage_muted_exchanges == ["hyperliquid"]
+
+        # 移除交易所黑名单
+        r_ex_rem = client.post("/api/mobile/triage/mutes/remove", json={"exchange": "hyperliquid"})
+        assert r_ex_rem.status_code == 200
+        assert r_ex_rem.json()["removed"] is True
+        assert r_ex_rem.json()["muted_exchanges"] == []
+        assert engine._matches_runtime_mutes(sig_hl, datetime.now(UTC)) is False
+        assert client.post("/api/mobile/triage/mute", json={"exchange": "*"}).status_code == 422
     finally:
         await auth_store.close()
         await db.close()

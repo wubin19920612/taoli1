@@ -518,6 +518,7 @@ export type BigSpreadMuteCreate = BigSpreadMuteRoute & {
 
 export interface RiskSettings {
   big_spread_alert_mutes?: BigSpreadMute[];
+  triage_muted_exchanges?: string[];
   big_spread_alert_enabled?: boolean;
   big_spread_alert_pct?: number;
   big_spread_alert_hits?: number;

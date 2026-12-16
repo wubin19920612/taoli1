@@ -342,11 +342,12 @@ export interface TriageDossierQuery {
 
 export interface TriageMuteItem {
   symbol: string;
+  exchange?: string | null;
   buy_exchange: string;
   sell_exchange: string;
   both_directions: boolean;
   permanent: boolean;
-  scope: "symbol" | "route";
+  scope: "exchange" | "symbol" | "route";
   until: string | null;
   note: string;
   created_at: string;
@@ -354,12 +355,15 @@ export interface TriageMuteItem {
 
 export interface TriageMutesResponse {
   items: TriageMuteItem[];
+  muted_exchanges?: string[];
+  default_excluded_exchanges?: string[];
   total: number;
   permanent_count: number;
 }
 
 export interface TriageMuteRequest {
-  symbol: string;
+  symbol?: string;
+  exchange?: string;
   buy_exchange?: string;
   sell_exchange?: string;
   duration_hours?: 2 | 24 | null;
@@ -371,19 +375,23 @@ export interface TriageMuteRequest {
 export interface TriageMuteResponse {
   ok: boolean;
   symbol: string;
+  exchange?: string | null;
   buy_exchange: string;
   sell_exchange: string;
   both_directions?: boolean;
   permanent?: boolean;
-  scope?: "symbol" | "route";
+  scope?: "exchange" | "symbol" | "route";
   expires_at: string | null;
   dismissed_signals: number;
   pruned_watch?: number;
+  muted_exchanges?: string[];
+  default_excluded_exchanges?: string[];
   items?: TriageMuteItem[];
 }
 
 export interface TriageUnmuteRequest {
-  symbol: string;
+  symbol?: string;
+  exchange?: string;
   buy_exchange?: string;
   sell_exchange?: string;
 }
@@ -392,8 +400,11 @@ export interface TriageUnmuteResponse {
   ok: boolean;
   removed: boolean;
   symbol: string;
+  exchange?: string | null;
   buy_exchange: string;
   sell_exchange: string;
+  muted_exchanges?: string[];
+  default_excluded_exchanges?: string[];
   items: TriageMuteItem[];
 }
 

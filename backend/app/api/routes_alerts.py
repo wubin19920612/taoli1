@@ -24,14 +24,22 @@ async def list_big_spread_mutes(request: Request) -> list[BigSpreadMute]:
 async def create_big_spread_mute(mute: BigSpreadMuteCreate, request: Request) -> list[BigSpreadMute]:
     stored = BigSpreadMute.model_validate(mute.model_dump(exclude={"duration_hours"}))
     try:
-        return await _settings_repo(request).mutate_big_spread_mutes(stored, mute=stored)
+        saved = await _settings_repo(request).mutate_big_spread_mutes(stored, mute=stored)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail="大价差屏蔽列表最多 500 条") from exc
+    engine = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        engine.sync_runtime_mutes(saved)
+    return saved
 
 
 @router.delete("/big-spread-mutes", response_model=list[BigSpreadMute])
 async def delete_big_spread_mute(route: BigSpreadMuteRoute, request: Request) -> list[BigSpreadMute]:
-    return await _settings_repo(request).mutate_big_spread_mutes(route)
+    saved = await _settings_repo(request).mutate_big_spread_mutes(route)
+    engine = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        engine.sync_runtime_mutes(saved)
+    return saved
 
 
 def _rule_repo(request: Request) -> AlertRuleRepository:

@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -245,6 +246,7 @@ class RiskSettings(BaseModel):
     big_spread_phone_max_per_night: int = Field(default=3, ge=0, le=20)
     big_spread_phone_new_symbol_days: int = Field(default=7, ge=0, le=90)
     big_spread_alert_mutes: list[BigSpreadMute] = Field(default_factory=list, max_length=500)
+    triage_muted_exchanges: list[str] = Field(default_factory=list, max_length=64)
     min_volume_24h_usdt: float = Field(default=1_000_000, ge=0)
     stale_after_seconds: int = Field(default=30, ge=5)
     huge_spread_pct: float = Field(default=10.0, ge=0)
@@ -275,6 +277,24 @@ class RiskSettings(BaseModel):
         now = datetime.now(UTC)
         mutes = [BigSpreadMute.model_validate(item) for item in value]
         return [item for item in mutes if item.is_active(now)]
+
+    @field_validator("triage_muted_exchanges", mode="before")
+    @classmethod
+    def normalize_triage_muted_exchanges(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        seen: set[str] = set()
+        out: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str):
+                raise ValueError("exchange must be a string")
+            ex = raw.strip().lower()
+            if not ex or not re.fullmatch(r"[a-z0-9_-]{1,32}", ex):
+                raise ValueError("invalid muted exchange name")
+            if ex not in seen:
+                seen.add(ex)
+                out.append(ex)
+        return out
 
 
 class AlertMessageTemplateSettings(BaseModel):

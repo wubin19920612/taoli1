@@ -1704,9 +1704,14 @@ class SettingsRepository:
     async def set_risk_settings(self, settings: RiskSettings) -> RiskSettings:
         async with self._risk_settings_lock:
             payload = settings.model_dump()
-            if "big_spread_alert_mutes" not in settings.model_fields_set:
+            need_mutes = "big_spread_alert_mutes" not in settings.model_fields_set
+            need_triage_ex = "triage_muted_exchanges" not in settings.model_fields_set
+            if need_mutes or need_triage_ex:
                 current = await self._get_risk_settings_unlocked()
-                payload["big_spread_alert_mutes"] = current.big_spread_alert_mutes
+                if need_mutes:
+                    payload["big_spread_alert_mutes"] = current.big_spread_alert_mutes
+                if need_triage_ex:
+                    payload["triage_muted_exchanges"] = current.triage_muted_exchanges
             return await self._save_risk_settings_unlocked(RiskSettings.model_validate(payload))
 
     async def _save_risk_settings_unlocked(self, settings: RiskSettings) -> RiskSettings:
@@ -1767,6 +1772,30 @@ class SettingsRepository:
             updated = RiskSettings.model_validate(payload)
             saved = await self._save_risk_settings_unlocked(updated)
             return saved.big_spread_alert_mutes, removed
+
+    async def mutate_triage_muted_exchanges_atomic(
+        self,
+        exchange: str,
+        *,
+        add: bool,
+    ) -> tuple[RiskSettings, bool]:
+        """持锁原子增删半自动研判交易所黑名单，返回 (最新 RiskSettings, 是否实际变更/移除)。"""
+        ex = exchange.strip().lower()
+        async with self._risk_settings_lock:
+            settings = await self._get_risk_settings_unlocked()
+            current = list(settings.triage_muted_exchanges)
+            existed = ex in current
+            if add:
+                next_list = current if existed else [*current, ex]
+                changed = not existed
+            else:
+                next_list = [item for item in current if item != ex]
+                changed = existed
+            payload = settings.model_dump()
+            payload["triage_muted_exchanges"] = next_list
+            updated = RiskSettings.model_validate(payload)
+            saved = await self._save_risk_settings_unlocked(updated)
+            return saved, changed
 
     async def get_alert_message_template(self) -> AlertMessageTemplateSettings:
         cursor = await self.db.execute(

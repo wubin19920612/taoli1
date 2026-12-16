@@ -72,7 +72,12 @@ async def update_risk_settings(
     settings: RiskSettings,
     request: Request,
 ) -> RiskSettings:
-    return await _settings_repo(request).set_risk_settings(settings)
+    saved = await _settings_repo(request).set_risk_settings(settings)
+    engine = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        engine.sync_runtime_mutes(saved.big_spread_alert_mutes)
+        engine.sync_runtime_muted_exchanges(saved.triage_muted_exchanges)
+    return saved
 
 
 @router.get("/alert-message-template", response_model=AlertMessageTemplateSettings)

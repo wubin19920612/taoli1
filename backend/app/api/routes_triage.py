@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import re
 import time
 from typing import Literal
 
@@ -122,8 +123,12 @@ async def resolve_dossier_spec(
     )
 
 
+_EXCHANGE_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+
 class TriageMuteRequest(BaseModel):
-    symbol: str = Field(..., min_length=1, max_length=40)
+    symbol: str = Field(default="", max_length=40)
+    exchange: str | None = Field(default=None, max_length=32)
     buy_exchange: str = Field(default="*", max_length=32)
     sell_exchange: str = Field(default="*", max_length=32)
     duration_hours: Literal[2, 24] | None = 2
@@ -133,9 +138,33 @@ class TriageMuteRequest(BaseModel):
 
 
 class TriageUnmuteRequest(BaseModel):
-    symbol: str = Field(..., min_length=1, max_length=40)
+    symbol: str = Field(default="", max_length=40)
+    exchange: str | None = Field(default=None, max_length=32)
     buy_exchange: str = Field(default="*", max_length=32)
     sell_exchange: str = Field(default="*", max_length=32)
+
+
+def _normalize_valid_exchange(raw: str | None) -> str:
+    ex = (raw or "").strip().lower()
+    if not ex or not _EXCHANGE_NAME_RE.fullmatch(ex):
+        raise HTTPException(status_code=422, detail="交易所名称无效（仅支持字母、数字、下划线或短横线）")
+    return ex
+
+
+def _serialize_exchange_mute(exchange: str) -> dict:
+    ex = exchange.strip().lower()
+    return {
+        "symbol": "*",
+        "exchange": ex,
+        "buy_exchange": ex,
+        "sell_exchange": "*",
+        "both_directions": True,
+        "permanent": True,
+        "scope": "exchange",
+        "until": None,
+        "note": "永久屏蔽该交易所全部半自动提醒",
+        "created_at": "",
+    }
 
 
 def _serialize_triage_mute(item: BigSpreadMute) -> dict:
@@ -143,6 +172,7 @@ def _serialize_triage_mute(item: BigSpreadMute) -> dict:
     scope = "symbol" if (item.buy_exchange == "*" and item.sell_exchange == "*") else "route"
     return {
         "symbol": item.symbol,
+        "exchange": None,
         "buy_exchange": item.buy_exchange,
         "sell_exchange": item.sell_exchange,
         "both_directions": bool(item.both_directions),
@@ -154,10 +184,25 @@ def _serialize_triage_mute(item: BigSpreadMute) -> dict:
     }
 
 
-def _serialize_active_triage_mutes(mutes: list[BigSpreadMute], now: datetime) -> list[dict]:
+def _serialize_active_triage_mutes(
+    mutes: list[BigSpreadMute],
+    now: datetime,
+    muted_exchanges: list[str] | None = None,
+) -> list[dict]:
+    ex_items = [_serialize_exchange_mute(ex) for ex in (muted_exchanges or []) if ex and ex.strip()]
     active = [m for m in mutes if m.is_active(now)]
     active.sort(key=lambda m: (0 if m.until is None else 1, -m.created_at.timestamp()))
-    return [_serialize_triage_mute(m) for m in active]
+    return [*ex_items, *(_serialize_triage_mute(m) for m in active)]
+
+
+def _default_excluded_exchanges(request: Request) -> list[str]:
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        return sorted(engine.excluded_signal_exchanges)
+    settings = getattr(request.app.state, "settings", None)
+    if settings is not None and hasattr(settings, "semi_signal_excluded_exchange_set"):
+        return sorted(settings.semi_signal_excluded_exchange_set)
+    return []
 
 
 @router.get("/signals")
@@ -224,15 +269,21 @@ async def get_triage_dossier(
 
 @router.get("/mutes")
 async def list_triage_mutes(request: Request) -> dict:
-    """列出当前生效的研判屏蔽项（含永久黑名单与临时静音，永久项优先）。"""
+    """列出当前生效的研判屏蔽项（含交易所黑名单、永久整币/路线黑名单与临时静音，永久项优先）。"""
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
     now = datetime.now(UTC)
     risk = await settings_repo.get_risk_settings()
-    items = _serialize_active_triage_mutes(risk.big_spread_alert_mutes, now)
+    items = _serialize_active_triage_mutes(
+        risk.big_spread_alert_mutes,
+        now,
+        muted_exchanges=risk.triage_muted_exchanges,
+    )
     return {
         "items": items,
+        "muted_exchanges": list(risk.triage_muted_exchanges),
+        "default_excluded_exchanges": _default_excluded_exchanges(request),
         "total": len(items),
         "permanent_count": sum(1 for item in items if item["permanent"]),
     }
@@ -240,13 +291,56 @@ async def list_triage_mutes(request: Request) -> dict:
 
 @router.post("/mute")
 async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dict:
-    """复用既有 RiskSettings.big_spread_alert_mutes 执行 2h/24h 静音或永久黑名单（until=None），并同步撤旧活跃与 WATCH 信号。"""
+    """执行交易所永久黑名单、整币/路线 2h/24h 静音或永久黑名单（until=None），并同步撤旧活跃与 WATCH 信号。"""
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
 
     now = datetime.now(UTC)
     now_ms = int(now.timestamp() * 1000)
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+    repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
+
+    # 交易所级永久黑名单（不中断 collector 行情采集与标的查询，仅屏蔽研判提醒/大价差告警）
+    if payload.exchange is not None and payload.exchange.strip() != "":
+        ex = _normalize_valid_exchange(payload.exchange)
+        try:
+            saved_risk, _ = await settings_repo.mutate_triage_muted_exchanges_atomic(ex, add=True)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail="屏蔽交易所数量已达上限（最多 64 个）") from exc
+        if engine is not None:
+            engine.sync_runtime_muted_exchanges(saved_risk.triage_muted_exchanges)
+        reason_text = payload.reason.strip() or "研判台永久拉黑交易所"
+        dismissed = 0
+        if repo is not None:
+            dismissed = await repo.mark_dismiss_matching_exchange(
+                ex,
+                reason=f"{reason_text}（{ex}）",
+                now_ms=now_ms,
+            )
+        pruned_watch = engine.prune_watch_matching_exchange(ex) if engine is not None else 0
+        items = _serialize_active_triage_mutes(
+            saved_risk.big_spread_alert_mutes,
+            now,
+            muted_exchanges=saved_risk.triage_muted_exchanges,
+        )
+        return {
+            "ok": True,
+            "symbol": "*",
+            "exchange": ex,
+            "buy_exchange": ex,
+            "sell_exchange": "*",
+            "both_directions": True,
+            "permanent": True,
+            "scope": "exchange",
+            "expires_at": None,
+            "dismissed_signals": dismissed,
+            "pruned_watch": pruned_watch,
+            "muted_exchanges": list(saved_risk.triage_muted_exchanges),
+            "default_excluded_exchanges": _default_excluded_exchanges(request),
+            "items": items,
+        }
+
     is_permanent = bool(payload.permanent or payload.duration_hours is None)
     expires_at = None if is_permanent else (now + timedelta(hours=int(payload.duration_hours)))
     sym = normalize_mute_symbol(payload.symbol)
@@ -277,11 +371,9 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
         raise HTTPException(status_code=422, detail="屏蔽与黑名单列表最多 500 条") from exc
 
     dismiss_label = f"{reason_text}（永久黑名单）" if is_permanent else f"{reason_text}（{payload.duration_hours}h）"
-    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
     if engine is not None:
         engine.sync_runtime_mutes(saved_mutes)
     dismissed = 0
-    repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
     if repo is not None:
         dismissed = await repo.mark_dismiss_matching_symbol(
             new_mute.symbol,
@@ -299,10 +391,16 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
             sell_exchange=new_mute.sell_exchange,
             both_directions=new_mute.both_directions,
         )
-    items = _serialize_active_triage_mutes(saved_mutes, now)
+    latest_risk = await settings_repo.get_risk_settings()
+    items = _serialize_active_triage_mutes(
+        saved_mutes,
+        now,
+        muted_exchanges=latest_risk.triage_muted_exchanges,
+    )
     return {
         "ok": True,
         "symbol": new_mute.symbol,
+        "exchange": None,
         "buy_exchange": new_mute.buy_exchange,
         "sell_exchange": new_mute.sell_exchange,
         "both_directions": new_mute.both_directions,
@@ -311,18 +409,45 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
         "expires_at": expires_at.isoformat() if expires_at is not None else None,
         "dismissed_signals": dismissed,
         "pruned_watch": pruned_watch,
+        "muted_exchanges": list(latest_risk.triage_muted_exchanges),
+        "default_excluded_exchanges": _default_excluded_exchanges(request),
         "items": items,
     }
 
 
 @router.post("/mutes/remove")
 async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> dict:
-    """从黑名单或临时静音列表中移除指定条目。"""
+    """从交易所黑名单、永久整币/路线黑名单或临时静音列表中移除指定条目。"""
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
 
     now = datetime.now(UTC)
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+
+    raw_exchange = payload.exchange.strip() if payload.exchange is not None else ""
+    if raw_exchange or (payload.symbol.strip() == "*" and payload.buy_exchange.strip() not in {"", "*"}):
+        ex = _normalize_valid_exchange(raw_exchange or payload.buy_exchange)
+        saved_risk, existed = await settings_repo.mutate_triage_muted_exchanges_atomic(ex, add=False)
+        if engine is not None:
+            engine.sync_runtime_muted_exchanges(saved_risk.triage_muted_exchanges)
+        items = _serialize_active_triage_mutes(
+            saved_risk.big_spread_alert_mutes,
+            now,
+            muted_exchanges=saved_risk.triage_muted_exchanges,
+        )
+        return {
+            "ok": True,
+            "removed": existed,
+            "symbol": "*",
+            "exchange": ex,
+            "buy_exchange": ex,
+            "sell_exchange": "*",
+            "muted_exchanges": list(saved_risk.triage_muted_exchanges),
+            "default_excluded_exchanges": _default_excluded_exchanges(request),
+            "items": items,
+        }
+
     sym = normalize_mute_symbol(payload.symbol)
     buy_ex = payload.buy_exchange.strip().lower() or "*"
     sell_ex = payload.sell_exchange.strip().lower() or "*"
@@ -336,15 +461,22 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
         mute=None,
         dedupe_reverse_bidirectional=True,
     )
-    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
     if engine is not None:
         engine.sync_runtime_mutes(saved_mutes)
-    items = _serialize_active_triage_mutes(saved_mutes, now)
+    latest_risk = await settings_repo.get_risk_settings()
+    items = _serialize_active_triage_mutes(
+        saved_mutes,
+        now,
+        muted_exchanges=latest_risk.triage_muted_exchanges,
+    )
     return {
         "ok": True,
         "removed": existed,
         "symbol": route.symbol,
+        "exchange": None,
         "buy_exchange": route.buy_exchange,
         "sell_exchange": route.sell_exchange,
+        "muted_exchanges": list(latest_risk.triage_muted_exchanges),
+        "default_excluded_exchanges": _default_excluded_exchanges(request),
         "items": items,
     }

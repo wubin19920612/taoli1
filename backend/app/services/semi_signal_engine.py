@@ -1003,6 +1003,30 @@ class SemiSignalRepository:
                     count += 1
         return count
 
+    async def mark_dismiss_matching_exchange(
+        self,
+        exchange: str,
+        *,
+        reason: str = "交易所已加入黑名单",
+        now_ms: int | None = None,
+    ) -> int:
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        ex = exchange.strip().lower()
+        if not ex:
+            return 0
+        active = await self.list_status_active(limit=500)
+        count = 0
+        for sig in active:
+            route = sig["route"]
+            b = str(route.get("buy_exchange", "")).lower()
+            s = str(route.get("sell_exchange", "")).lower()
+            if b == ex or s == ex:
+                if await self.mark_pending_dismiss(
+                    sig["signal_id"], status="DISMISSED", reason=reason, now_ms=ts
+                ):
+                    count += 1
+        return count
+
     async def record_delivery_outcome(
         self,
         signal_id: str,
@@ -1404,18 +1428,32 @@ class SemiSignalEngine:
         self._watch_queue: list[SemiAutoSignalCandidate] = []
         # 实时运行时静音/黑名单快照（防 evaluate 在途挂起恢复后用旧 risk_settings 复活刚屏蔽信号）
         self._runtime_mutes: dict[tuple[str, str, str], BigSpreadMute] = {}
+        self._runtime_muted_exchanges: frozenset[str] = frozenset()
 
     def sync_runtime_mutes(self, mutes: list[BigSpreadMute]) -> None:
         """由 /triage/mute 与 /triage/mutes/remove 原子同步最新屏蔽快照，阻断在途评估复活。"""
         now = datetime.now(UTC)
         self._runtime_mutes = {m.route_key: m for m in mutes if m.is_active(now)}
 
+    def sync_runtime_muted_exchanges(self, exchanges: list[str]) -> None:
+        """原子同步最新交易所黑名单，阻断在途评估复活刚拉黑的交易所信号。"""
+        self._runtime_muted_exchanges = frozenset(ex.strip().lower() for ex in exchanges if ex and ex.strip())
+
+    def _effective_excluded_exchanges(self, risk_settings: RiskSettings | None) -> frozenset[str]:
+        base = self.excluded_signal_exchanges | self._runtime_muted_exchanges
+        if risk_settings is None:
+            return base
+        user_muted = frozenset(ex.strip().lower() for ex in risk_settings.triage_muted_exchanges if ex and ex.strip())
+        return base | ignored_exchange_set(risk_settings) | user_muted
+
     def _matches_runtime_mutes(self, cand: SemiAutoSignalCandidate, now: datetime) -> bool:
+        b = str(cand.route.get("buy_exchange", "")).lower()
+        s = str(cand.route.get("sell_exchange", "")).lower()
+        if self._runtime_muted_exchanges and (b in self._runtime_muted_exchanges or s in self._runtime_muted_exchanges):
+            return True
         if not self._runtime_mutes:
             return False
         sym_norm = normalize_mute_symbol(cand.symbol)
-        b = str(cand.route.get("buy_exchange", "")).lower()
-        s = str(cand.route.get("sell_exchange", "")).lower()
         for m in self._runtime_mutes.values():
             if not m.is_active(now) or normalize_mute_symbol(m.symbol) != sym_norm:
                 continue
@@ -1457,6 +1495,24 @@ class SemiSignalEngine:
             self._watch_queue = kept
         return removed
 
+    def prune_watch_matching_exchange(self, exchange: str) -> int:
+        """交易所加入黑名单后立即从内存 WATCH 队列剔除涉及该交易所的全部条目。"""
+        ex = exchange.strip().lower()
+        if not ex:
+            return 0
+        kept: list[SemiAutoSignalCandidate] = []
+        removed = 0
+        for item in self._watch_queue:
+            b = str(item.route.get("buy_exchange", "")).lower()
+            s = str(item.route.get("sell_exchange", "")).lower()
+            if b == ex or s == ex:
+                removed += 1
+                continue
+            kept.append(item)
+        if removed:
+            self._watch_queue = kept
+        return removed
+
     def _track_breakout(self, route_k: str, is_breaking_out: bool, now_s: int) -> float:
         if not is_breaking_out:
             self._breakout_started_s.pop(route_k, None)
@@ -1484,7 +1540,7 @@ class SemiSignalEngine:
         """在仅观察/未开启推送时持续用有效快照刷新 24h 基线（前置禁所与成交额过滤防 LRU 抖动）。"""
         current = now or datetime.now(UTC)
         now_s = int(current.timestamp())
-        effective_excluded = ignored_exchange_set(risk_settings) | self.excluded_signal_exchanges
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
         baseline_min_vol = min(self.thresholds.min_volume_24h_usdt, self.thresholds.baseline_min_volume_24h_usdt)
         for opp in opportunities:
             if opp.type == OpportunityType.SS or self._is_reverse_sf(opp):
@@ -1591,7 +1647,7 @@ class SemiSignalEngine:
         now_s = int(current.timestamp())
         now_ms = int(current.timestamp() * 1000)
         ignored = ignored_exchange_set(risk_settings)
-        effective_excluded = ignored | self.excluded_signal_exchanges
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
         anchor_max_age = max(30.0, float(risk_settings.stale_after_seconds))
         frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
         th = self.thresholds
@@ -1894,7 +1950,7 @@ class SemiSignalEngine:
             )
 
         # 落库与覆盖 WATCH 前按最新运行时黑名单二次过滤，防止 await 期间用户刚屏蔽的信号被复活
-        if self._runtime_mutes:
+        if self._runtime_mutes or self._runtime_muted_exchanges:
             filter_now = datetime.now(UTC)
             raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
             watch_items = [c for c in watch_items if not self._matches_runtime_mutes(c, filter_now)]
@@ -1923,7 +1979,7 @@ class SemiSignalEngine:
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
         ignored = ignored_exchange_set(risk_settings)
-        effective_excluded = ignored | self.excluded_signal_exchanges
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
         resolved_f_settings = funding_settings or FundingArbitrageSettings()
         min_f_vol = max(0.0, float(getattr(resolved_f_settings, "min_volume_24h_usdt", 0.0) or 0.0))
 
@@ -2108,7 +2164,7 @@ class SemiSignalEngine:
             )
             raw_actionable.append(signal_cand)
 
-        if self._runtime_mutes:
+        if self._runtime_mutes or self._runtime_muted_exchanges:
             filter_now = datetime.now(UTC)
             raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
 
@@ -2132,11 +2188,7 @@ class SemiSignalEngine:
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
         active = await self.repo.list_status_active(limit=500)
-        effective_excluded = (
-            (ignored_exchange_set(risk_settings) | self.excluded_signal_exchanges)
-            if risk_settings is not None
-            else self.excluded_signal_exchanges
-        )
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
         opp_by_route: dict[str, Opportunity] = {}
         for opp in opportunities:
             rk = baseline_route_key(

@@ -674,6 +674,15 @@ class TriageDossierService:
                 "title": f"含默认排除所 ({', '.join(hit_excluded)})",
                 "detail": "该交易所已被半自动主动信号流默认排除，请额外核实滑点、深度与脱锚风险",
             })
+        user_muted_ex = {ex.strip().lower() for ex in risk_settings.triage_muted_exchanges if ex and ex.strip()}
+        hit_user_muted_ex = sorted({spec.buy_exchange.lower(), spec.sell_exchange.lower()} & user_muted_ex)
+        if hit_user_muted_ex:
+            soft_warnings.append({
+                "code": "USER_MUTED_EXCHANGE",
+                "severity": "warning",
+                "title": f"含已拉黑交易所 ({', '.join(hit_user_muted_ex)})",
+                "detail": "该交易所已被您加入研判黑名单（已屏蔽主动提醒，可在「黑名单」中随时移除）",
+            })
         if opp is not None:
             if not is_opportunity_tradable(opp, now):
                 hard_flags.append({"code": "MARKET_CLOSED", "severity": "hard", "title": "标的当前休市", "detail": "不可开仓"})
@@ -688,7 +697,7 @@ class TriageDossierService:
         if conflict_preview and conflict_preview["action"] == "BLOCKED_ACTIVE_OR_HOLDING":
             hard_flags.append({"code": "ASTRO_CONFLICT_CARD", "severity": "hard", "title": "Astro 存在同路线运行/持仓卡", "detail": conflict_preview["reason"]})
 
-        is_muted = opp is not None and big_spread_is_muted(opp, risk_settings, now)
+        is_muted = bool(hit_user_muted_ex) or (opp is not None and big_spread_is_muted(opp, risk_settings, now))
         if hard_flags:
             verdict_level = "RED_BLOCKED"
             verdict_label = "存在硬红灯，严禁盲开"

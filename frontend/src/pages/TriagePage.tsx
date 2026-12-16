@@ -225,9 +225,10 @@ export function TriagePage() {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mutes, setMutes] = useState<TriageMuteItem[]>([]);
+  const [defaultExcludedExchanges, setDefaultExcludedExchanges] = useState<string[]>([]);
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
   const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
-  const [muteLoading, setMuteLoading] = useState<"2h" | "24h" | "perm_route" | "perm_symbol" | null>(null);
+  const [muteLoading, setMuteLoading] = useState<string | null>(null);
   const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
 
@@ -259,6 +260,9 @@ export function TriagePage() {
       setRecentDrafts(draftsResp);
       if (mutesResp && Array.isArray(mutesResp.items)) {
         setMutes(mutesResp.items);
+        if (Array.isArray(mutesResp.default_excluded_exchanges)) {
+          setDefaultExcludedExchanges(mutesResp.default_excluded_exchanges);
+        }
       }
       setQueueNowMs(Date.now());
       setSignalsError(null);
@@ -489,19 +493,79 @@ export function TriagePage() {
     }
   };
 
+  const handleMuteExchange = async (exchange: string) => {
+    const ex = exchange.trim().toLowerCase();
+    if (!ex || muteOpBusyRef.current) return;
+    muteOpBusyRef.current = true;
+    setMuteLoading(`perm_ex:${ex}`);
+    const snapshotRoute = dossier?.route ?? null;
+    const snapshotStrategy = dossier?.verdict.strategy_type;
+    const startQuery = activeQueryRef.current;
+    const startQueryJson = JSON.stringify(startQuery ?? null);
+    try {
+      const res = await muteTriageRoute({
+        exchange: ex,
+        permanent: true,
+        duration_hours: null,
+        reason: "研判台永久拉黑交易所"
+      });
+      if (Array.isArray(res.items)) {
+        setMutes(res.items);
+      }
+      if (Array.isArray(res.default_excluded_exchanges)) {
+        setDefaultExcludedExchanges(res.default_excluded_exchanges);
+      }
+      message.success(`已永久拉黑交易所 ${ex}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
+      if (snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
+        const routeQuery: TriageDossierQuery = startQuery?.signal_id
+          ? {
+              symbol: snapshotRoute.symbol,
+              pair_type: snapshotRoute.pair_type,
+              buy_exchange: snapshotRoute.buy_exchange,
+              buy_market_type: snapshotRoute.buy_market_type,
+              sell_exchange: snapshotRoute.sell_exchange,
+              sell_market_type: snapshotRoute.sell_market_type,
+              buy_raw_symbol: snapshotRoute.buy_raw_symbol ?? undefined,
+              sell_raw_symbol: snapshotRoute.sell_raw_symbol ?? undefined,
+              buy_hl_dex: snapshotRoute.buy_hl_dex ?? undefined,
+              sell_hl_dex: snapshotRoute.sell_hl_dex ?? undefined,
+              strategy_type: snapshotStrategy
+            }
+          : (activeQueryRef.current ?? {});
+        if (startQuery?.signal_id) {
+          setActiveQuery(routeQuery);
+        } else {
+          void loadDossier(routeQuery, { forceRefresh: true });
+        }
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      muteOpBusyRef.current = false;
+      setMuteLoading(null);
+    }
+  };
+
   const handleRemoveMute = async (item: TriageMuteItem) => {
     if (muteOpBusyRef.current) return;
     muteOpBusyRef.current = true;
-    const key = `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
+    const isEx = item.scope === "exchange" || Boolean(item.exchange);
+    const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+    const key = isEx ? `ex|${exName}` : `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
     setRemovingMuteKey(key);
     try {
-      const res = await removeTriageMute({
-        symbol: item.symbol,
-        buy_exchange: item.buy_exchange,
-        sell_exchange: item.sell_exchange
-      });
+      const res = await removeTriageMute(
+        isEx
+          ? { symbol: "*", exchange: exName, buy_exchange: exName, sell_exchange: "*" }
+          : {
+              symbol: item.symbol,
+              buy_exchange: item.buy_exchange,
+              sell_exchange: item.sell_exchange
+            }
+      );
       setMutes(res.items);
-      message.success(`已移出屏蔽/黑名单：${item.symbol}`);
+      message.success(`已移出屏蔽/黑名单：${isEx ? `交易所 ${exName}` : item.symbol}`);
       void loadSignals({ silent: true, skipMutes: true });
       const latestQuery = activeQueryRef.current;
       if (latestQuery) {
@@ -1051,6 +1115,39 @@ export function TriagePage() {
                     >
                       拉黑整币
                     </Button>
+                    {(() => {
+                      const mutedExSet = new Set(
+                        mutes
+                          .filter((m) => m.scope === "exchange" || Boolean(m.exchange))
+                          .map((m) => (m.exchange || m.buy_exchange || "").toLowerCase())
+                      );
+                      const buyEx = dossier.route.buy_exchange.toLowerCase();
+                      const sellEx = dossier.route.sell_exchange.toLowerCase();
+                      const buyDisabled = mutedExSet.has(buyEx) || defaultExcludedExchanges.includes(buyEx);
+                      const sellDisabled = mutedExSet.has(sellEx) || defaultExcludedExchanges.includes(sellEx);
+                      return (
+                        <>
+                          <Button
+                            danger={!buyDisabled}
+                            loading={muteLoading === `perm_ex:${buyEx}`}
+                            disabled={buyDisabled || dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                            onClick={() => void handleMuteExchange(dossier.route.buy_exchange)}
+                          >
+                            {buyDisabled ? `${dossier.route.buy_exchange} 已屏蔽` : `拉黑 ${dossier.route.buy_exchange}`}
+                          </Button>
+                          {sellEx !== buyEx ? (
+                            <Button
+                              danger={!sellDisabled}
+                              loading={muteLoading === `perm_ex:${sellEx}`}
+                              disabled={sellDisabled || dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                              onClick={() => void handleMuteExchange(dossier.route.sell_exchange)}
+                            >
+                              {sellDisabled ? `${dossier.route.sell_exchange} 已屏蔽` : `拉黑 ${dossier.route.sell_exchange}`}
+                            </Button>
+                          ) : null}
+                        </>
+                      );
+                    })()}
                     <Button
                       icon={<LineChartOutlined />}
                       onClick={() => openPairMonitorFromDossier(dossier)}
@@ -1336,54 +1433,87 @@ export function TriagePage() {
       <Drawer
         title={`屏蔽与黑名单管理（共 ${mutes.length} 项）`}
         open={mutesDrawerOpen}
-        width={460}
+        width={480}
         onClose={() => setMutesDrawerOpen(false)}
       >
-        {mutes.length === 0 ? (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="暂无永久黑名单或临时静音项。在研判页点击「静音」或「永久拉黑」后会归集到这里，支持随时移除。"
-          />
-        ) : (
-          <Space direction="vertical" size={10} style={{ width: "100%" }}>
-            {mutes.map((item) => {
-              const key = `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
-              const scopeLabel = item.scope === "symbol"
-                ? "整币全部路线"
-                : `${item.buy_exchange} ${item.both_directions ? "↔" : "→"} ${item.sell_exchange}`;
-              return (
-                <Card key={key} size="small">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <Space direction="vertical" size={2}>
-                      <Space size={6} wrap>
-                        <strong>{item.symbol}</strong>
-                        <Tag color={item.permanent ? "red" : "orange"}>
-                          {item.permanent ? "永久黑名单" : "临时静音"}
-                        </Tag>
-                        <Tag>{scopeLabel}</Tag>
+        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <Card size="small" title="按交易所快速永久拉黑（不影响行情采集与标的查询）">
+            <Space size={[6, 6]} wrap>
+              {["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"].map((ex) => {
+                const already = mutes.some(
+                  (m) => (m.scope === "exchange" || Boolean(m.exchange)) && (m.exchange || m.buy_exchange).toLowerCase() === ex
+                );
+                const isDefault = defaultExcludedExchanges.includes(ex);
+                return (
+                  <Button
+                    key={ex}
+                    size="small"
+                    danger={!already && !isDefault}
+                    disabled={already || isDefault || muteLoading !== null || removingMuteKey !== null}
+                    onClick={() => void handleMuteExchange(ex)}
+                  >
+                    {already ? `${ex} (已拉黑)` : isDefault ? `${ex} (默认排除)` : `+ 拉黑 ${ex}`}
+                  </Button>
+                );
+              })}
+            </Space>
+            {defaultExcludedExchanges.length > 0 ? (
+              <Typography.Text type="secondary" style={{ display: "block", marginTop: 6, fontSize: 12 }}>
+                服务端默认排除：{defaultExcludedExchanges.join("、")}（通过环境变量控制）
+              </Typography.Text>
+            ) : null}
+          </Card>
+
+          {mutes.length === 0 ? (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description="暂无永久黑名单或临时静音项。在研判页点击「静音」或「永久拉黑」后会归集到这里，支持随时移除。"
+            />
+          ) : (
+            <Space direction="vertical" size={10} style={{ width: "100%" }}>
+              {mutes.map((item) => {
+                const isEx = item.scope === "exchange" || Boolean(item.exchange);
+                const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+                const key = isEx ? `ex|${exName}` : `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
+                const scopeLabel = isEx
+                  ? "屏蔽该所全部信号"
+                  : item.scope === "symbol"
+                    ? "整币全部路线"
+                    : `${item.buy_exchange} ${item.both_directions ? "↔" : "→"} ${item.sell_exchange}`;
+                return (
+                  <Card key={key} size="small">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <Space direction="vertical" size={2}>
+                        <Space size={6} wrap>
+                          <strong>{isEx ? exName : item.symbol}</strong>
+                          <Tag color={item.permanent ? "red" : "orange"}>
+                            {isEx ? "交易所黑名单" : item.permanent ? "永久黑名单" : "临时静音"}
+                          </Tag>
+                          <Tag>{scopeLabel}</Tag>
+                        </Space>
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          {item.permanent
+                            ? "长期屏蔽（不自动过期）"
+                            : `到期：${item.until ? new Date(item.until).toLocaleString() : "-"}`}
+                          {item.note ? ` · ${item.note}` : ""}
+                        </Typography.Text>
                       </Space>
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        {item.permanent
-                          ? "长期屏蔽（不自动过期）"
-                          : `到期：${item.until ? new Date(item.until).toLocaleString() : "-"}`}
-                        {item.note ? ` · ${item.note}` : ""}
-                      </Typography.Text>
-                    </Space>
-                    <Button
-                      size="small"
-                      danger
-                      loading={removingMuteKey === key}
-                      disabled={removingMuteKey !== null || muteLoading !== null}
-                      onClick={() => void handleRemoveMute(item)}
-                    >
-                      移除
-                    </Button>
-                  </div>
-                </Card>
-              );
-            })}
-          </Space>
-        )}
+                      <Button
+                        size="small"
+                        danger
+                        loading={removingMuteKey === key}
+                        disabled={removingMuteKey !== null || muteLoading !== null}
+                        onClick={() => void handleRemoveMute(item)}
+                      >
+                        移除
+                      </Button>
+                    </div>
+                  </Card>
+                );
+              })}
+            </Space>
+          )}
+        </Space>
       </Drawer>
 
       <AstroDraftDrawer

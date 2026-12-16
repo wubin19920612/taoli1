@@ -1813,6 +1813,7 @@ def create_app(
                                 if now_m - last_funding_scan >= 30.0:
                                     last_funding_scan = now_m
                                     try:
+                                        risk = await app.state.settings_repo.get_risk_settings()
                                         f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
                                         sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
                                         trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
@@ -1828,6 +1829,7 @@ def create_app(
                                     except Exception:
                                         logger.exception("semi-signal-loop funding evaluation failed")
                                 try:
+                                    risk = await app.state.settings_repo.get_risk_settings()
                                     await app.state.semi_signal_engine.reconcile_active_signals(
                                         opps, risk_settings=risk, now=now
                                     )

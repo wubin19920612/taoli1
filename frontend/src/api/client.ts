@@ -442,8 +442,8 @@ export async function getPremiumIndexAlertStatus(): Promise<{
 }
 
 export async function updateRiskSettings(settings: RiskSettings): Promise<RiskSettings> {
-  // Mutes use atomic route mutations; a stale risk form must not replace their list.
-  const { big_spread_alert_mutes: _mutes, ...risk } = settings;
+  // Mutes and exchange blacklists use atomic mutations; a stale risk form must not overwrite them.
+  const { big_spread_alert_mutes: _mutes, triage_muted_exchanges: _triageMutedExchanges, ...risk } = settings;
   return fetchJson<RiskSettings>("/settings/risk", {
     method: "PUT",
     body: JSON.stringify(risk)

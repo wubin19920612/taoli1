@@ -42,8 +42,12 @@ def delivery_rule(rules: list[AlertRule], settings: RiskSettings) -> AlertRule:
 
 
 def big_spread_is_muted(opportunity: Opportunity, settings: RiskSettings, now: datetime) -> bool:
-    symbol = normalize_mute_symbol(opportunity.symbol)
     buy, sell = opportunity.buy_exchange.lower(), opportunity.sell_exchange.lower()
+    if settings.triage_muted_exchanges:
+        muted_ex = {ex.strip().lower() for ex in settings.triage_muted_exchanges if ex and ex.strip()}
+        if buy in muted_ex or sell in muted_ex:
+            return True
+    symbol = normalize_mute_symbol(opportunity.symbol)
     for mute in settings.big_spread_alert_mutes:
         if mute.symbol != symbol or not mute.is_active(now):
             continue

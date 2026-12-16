@@ -935,5 +935,63 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       });
     });
     expect(await within(drawer).findByText(/暂无永久黑名单或临时静音项/)).toBeTruthy();
+
+    // 2) 在抽屉内一键按交易所永久拉黑 hyperliquid -> 显示「交易所黑名单」标签 -> 移除恢复
+    const exItem = {
+      symbol: "*",
+      exchange: "hyperliquid",
+      buy_exchange: "hyperliquid",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange" as const,
+      until: null,
+      note: "永久屏蔽该交易所全部半自动提醒",
+      created_at: ""
+    };
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "*",
+      exchange: "hyperliquid",
+      buy_exchange: "hyperliquid",
+      sell_exchange: "*",
+      permanent: true,
+      scope: "exchange",
+      expires_at: null,
+      dismissed_signals: 2,
+      muted_exchanges: ["hyperliquid"],
+      items: [exItem]
+    });
+    vi.mocked(removeTriageMute).mockResolvedValueOnce({
+      ok: true,
+      removed: true,
+      symbol: "*",
+      exchange: "hyperliquid",
+      buy_exchange: "hyperliquid",
+      sell_exchange: "*",
+      muted_exchanges: [],
+      items: []
+    });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: /\+ 拉黑 hyperliquid/ }));
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          exchange: "hyperliquid",
+          permanent: true,
+          duration_hours: null
+        })
+      );
+    });
+    expect(await within(drawer).findByText("交易所黑名单")).toBeTruthy();
+    fireEvent.click(within(drawer).getByRole("button", { name: /移\s*除/ }));
+    await waitFor(() => {
+      expect(removeTriageMute).toHaveBeenLastCalledWith({
+        symbol: "*",
+        exchange: "hyperliquid",
+        buy_exchange: "hyperliquid",
+        sell_exchange: "*"
+      });
+    });
   });
 });
