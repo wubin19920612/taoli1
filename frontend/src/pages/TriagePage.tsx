@@ -1,6 +1,7 @@
 import {
   AudioMutedOutlined,
   CheckCircleOutlined,
+  DownOutlined,
   ExclamationCircleOutlined,
   LineChartOutlined,
   RadarChartOutlined,
@@ -16,6 +17,7 @@ import {
   Button,
   Card,
   Drawer,
+  Dropdown,
   Empty,
   Input,
   Segmented,
@@ -78,6 +80,25 @@ const OUTLIER_LEG_LABEL: Record<string, { text: string; color: string }> = {
   none: { text: "双腿贴近中位价", color: "default" },
   unknown: { text: "参考所不足", color: "default" }
 };
+
+const QUICK_MUTE_EXCHANGES = ["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"] as const;
+
+function normalizeMuteSymbolClient(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[-_/]/g, "");
+}
+
+function isExchangeMuteItem(item: TriageMuteItem): boolean {
+  return item.scope === "exchange" || (item.symbol === "*" && Boolean(item.exchange));
+}
+
+function isExchangeSymbolMuteItem(item: TriageMuteItem): boolean {
+  if (isExchangeMuteItem(item)) return false;
+  return item.scope === "exchange_symbol" || (item.buy_exchange === "*") !== (item.sell_exchange === "*");
+}
+
+function exchangeSymbolMuteVenue(item: TriageMuteItem): string {
+  return (item.buy_exchange === "*" ? item.sell_exchange : item.buy_exchange).trim().toLowerCase();
+}
 
 function fmtSignedPct(v: number | null | undefined, digits = 2): string {
   if (typeof v !== "number" || !Number.isFinite(v)) return "—";
@@ -229,6 +250,8 @@ export function TriagePage() {
   const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
   const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
   const [muteLoading, setMuteLoading] = useState<string | null>(null);
+  const [quickExSymExchange, setQuickExSymExchange] = useState<string>("gate");
+  const [quickExSymSymbol, setQuickExSymSymbol] = useState<string>("");
   const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
 
@@ -547,11 +570,81 @@ export function TriagePage() {
     }
   };
 
+  const handleMuteExchangeSymbol = async (
+    exchange: string,
+    targetSymbol?: string,
+    opts: { loadingKey?: string } = {}
+  ): Promise<boolean> => {
+    const ex = exchange.trim().toLowerCase();
+    const sym = normalizeMuteSymbolClient(targetSymbol ?? dossier?.route.symbol ?? "");
+    if (!ex || !sym || sym === "*" || muteOpBusyRef.current) return false;
+    muteOpBusyRef.current = true;
+    setMuteLoading(opts.loadingKey ?? `perm_ex_sym:${ex}`);
+    const snapshotRoute = dossier?.route ?? null;
+    const snapshotStrategy = dossier?.verdict.strategy_type;
+    const startQuery = activeQueryRef.current;
+    const startQueryJson = JSON.stringify(startQuery ?? null);
+    try {
+      const res = await muteTriageRoute({
+        symbol: sym,
+        buy_exchange: ex,
+        sell_exchange: "*",
+        duration_hours: null,
+        permanent: true,
+        both_directions: true,
+        reason: "研判台单所单币永久黑名单"
+      });
+      if (Array.isArray(res.items)) {
+        setMutes(res.items);
+      }
+      if (Array.isArray(res.default_excluded_exchanges)) {
+        setDefaultExcludedExchanges(res.default_excluded_exchanges);
+      }
+      message.success(`已永久拉黑 ${ex} 的 ${res.symbol}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
+      const hitsCurrent =
+        snapshotRoute !== null &&
+        normalizeMuteSymbolClient(snapshotRoute.symbol) === normalizeMuteSymbolClient(res.symbol) &&
+        (snapshotRoute.buy_exchange.toLowerCase() === ex || snapshotRoute.sell_exchange.toLowerCase() === ex);
+      if (hitsCurrent && snapshotRoute && JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
+        const routeQuery: TriageDossierQuery = startQuery?.signal_id
+          ? {
+              symbol: snapshotRoute.symbol,
+              pair_type: snapshotRoute.pair_type,
+              buy_exchange: snapshotRoute.buy_exchange,
+              buy_market_type: snapshotRoute.buy_market_type,
+              sell_exchange: snapshotRoute.sell_exchange,
+              sell_market_type: snapshotRoute.sell_market_type,
+              buy_raw_symbol: snapshotRoute.buy_raw_symbol ?? undefined,
+              sell_raw_symbol: snapshotRoute.sell_raw_symbol ?? undefined,
+              buy_hl_dex: snapshotRoute.buy_hl_dex ?? undefined,
+              sell_hl_dex: snapshotRoute.sell_hl_dex ?? undefined,
+              strategy_type: snapshotStrategy
+            }
+          : (activeQueryRef.current ?? {});
+        if (startQuery?.signal_id) {
+          setActiveQuery(routeQuery);
+        } else {
+          void loadDossier(routeQuery, { forceRefresh: true });
+        }
+      }
+      return true;
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      muteOpBusyRef.current = false;
+      setMuteLoading(null);
+    }
+  };
+
   const handleRemoveMute = async (item: TriageMuteItem) => {
     if (muteOpBusyRef.current) return;
     muteOpBusyRef.current = true;
-    const isEx = item.scope === "exchange" || Boolean(item.exchange);
+    const isEx = isExchangeMuteItem(item);
+    const isExSym = isExchangeSymbolMuteItem(item);
     const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+    const exSymVenue = exchangeSymbolMuteVenue(item);
     const key = isEx ? `ex|${exName}` : `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
     setRemovingMuteKey(key);
     try {
@@ -565,7 +658,11 @@ export function TriagePage() {
             }
       );
       setMutes(res.items);
-      message.success(`已移出屏蔽/黑名单：${isEx ? `交易所 ${exName}` : item.symbol}`);
+      message.success(
+        `已移出屏蔽/黑名单：${
+          isEx ? `交易所 ${exName}` : isExSym ? `${exSymVenue} · ${item.symbol}` : item.symbol
+        }`
+      );
       void loadSignals({ silent: true, skipMutes: true });
       const latestQuery = activeQueryRef.current;
       if (latestQuery) {
@@ -1116,35 +1213,90 @@ export function TriagePage() {
                       拉黑整币
                     </Button>
                     {(() => {
+                      const normSym = normalizeMuteSymbolClient(dossier.route.symbol);
                       const mutedExSet = new Set(
                         mutes
-                          .filter((m) => m.scope === "exchange" || Boolean(m.exchange))
+                          .filter((m) => isExchangeMuteItem(m))
                           .map((m) => (m.exchange || m.buy_exchange || "").toLowerCase())
+                      );
+                      const mutedExSymSet = new Set(
+                        mutes
+                          .filter(
+                            (m) =>
+                              isExchangeSymbolMuteItem(m)
+                              && m.permanent
+                              && m.both_directions
+                              && normalizeMuteSymbolClient(m.symbol) === normSym
+                          )
+                          .map((m) => exchangeSymbolMuteVenue(m))
                       );
                       const buyEx = dossier.route.buy_exchange.toLowerCase();
                       const sellEx = dossier.route.sell_exchange.toLowerCase();
-                      const buyDisabled = mutedExSet.has(buyEx) || defaultExcludedExchanges.includes(buyEx);
-                      const sellDisabled = mutedExSet.has(sellEx) || defaultExcludedExchanges.includes(sellEx);
+                      const buyExBlocked = mutedExSet.has(buyEx) || defaultExcludedExchanges.includes(buyEx);
+                      const sellExBlocked = mutedExSet.has(sellEx) || defaultExcludedExchanges.includes(sellEx);
+                      const buyExSymBlocked = buyExBlocked || mutedExSymSet.has(buyEx);
+                      const sellExSymBlocked = sellExBlocked || mutedExSymSet.has(sellEx);
+                      const wholeExMenuItems = [
+                        {
+                          key: `ex:${buyEx}`,
+                          label: buyExBlocked
+                            ? `${dossier.route.buy_exchange} 整所已屏蔽`
+                            : `拉黑整个 ${dossier.route.buy_exchange}（全部标的）`,
+                          danger: !buyExBlocked,
+                          disabled: buyExBlocked,
+                          onClick: () => void handleMuteExchange(dossier.route.buy_exchange)
+                        },
+                        ...(sellEx !== buyEx
+                          ? [
+                              {
+                                key: `ex:${sellEx}`,
+                                label: sellExBlocked
+                                  ? `${dossier.route.sell_exchange} 整所已屏蔽`
+                                  : `拉黑整个 ${dossier.route.sell_exchange}（全部标的）`,
+                                danger: !sellExBlocked,
+                                disabled: sellExBlocked,
+                                onClick: () => void handleMuteExchange(dossier.route.sell_exchange)
+                              }
+                            ]
+                          : [])
+                      ];
                       return (
                         <>
                           <Button
-                            danger={!buyDisabled}
-                            loading={muteLoading === `perm_ex:${buyEx}`}
-                            disabled={buyDisabled || dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                            onClick={() => void handleMuteExchange(dossier.route.buy_exchange)}
+                            danger={!buyExSymBlocked}
+                            loading={muteLoading === `perm_ex_sym:${buyEx}`}
+                            disabled={buyExSymBlocked || dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                            onClick={() => void handleMuteExchangeSymbol(dossier.route.buy_exchange, dossier.route.symbol)}
                           >
-                            {buyDisabled ? `${dossier.route.buy_exchange} 已屏蔽` : `拉黑 ${dossier.route.buy_exchange}`}
+                            {buyExSymBlocked
+                              ? `${dossier.route.buy_exchange}·本币已屏蔽`
+                              : `仅拉黑 ${dossier.route.buy_exchange} 本币`}
                           </Button>
                           {sellEx !== buyEx ? (
                             <Button
-                              danger={!sellDisabled}
-                              loading={muteLoading === `perm_ex:${sellEx}`}
-                              disabled={sellDisabled || dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                              onClick={() => void handleMuteExchange(dossier.route.sell_exchange)}
+                              danger={!sellExSymBlocked}
+                              loading={muteLoading === `perm_ex_sym:${sellEx}`}
+                              disabled={sellExSymBlocked || dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                              onClick={() => void handleMuteExchangeSymbol(dossier.route.sell_exchange, dossier.route.symbol)}
                             >
-                              {sellDisabled ? `${dossier.route.sell_exchange} 已屏蔽` : `拉黑 ${dossier.route.sell_exchange}`}
+                              {sellExSymBlocked
+                                ? `${dossier.route.sell_exchange}·本币已屏蔽`
+                                : `仅拉黑 ${dossier.route.sell_exchange} 本币`}
                             </Button>
                           ) : null}
+                          <Dropdown
+                            trigger={["click"]}
+                            menu={{ items: wholeExMenuItems }}
+                            disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                          >
+                            <Button
+                              danger={!(buyExBlocked && sellExBlocked)}
+                              loading={muteLoading === `perm_ex:${buyEx}` || muteLoading === `perm_ex:${sellEx}`}
+                              disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                            >
+                              拉黑整所 <DownOutlined />
+                            </Button>
+                          </Dropdown>
                         </>
                       );
                     })()}
@@ -1439,9 +1591,9 @@ export function TriagePage() {
         <Space direction="vertical" size={12} style={{ width: "100%" }}>
           <Card size="small" title="按交易所快速永久拉黑（不影响行情采集与标的查询）">
             <Space size={[6, 6]} wrap>
-              {["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"].map((ex) => {
+              {QUICK_MUTE_EXCHANGES.map((ex) => {
                 const already = mutes.some(
-                  (m) => (m.scope === "exchange" || Boolean(m.exchange)) && (m.exchange || m.buy_exchange).toLowerCase() === ex
+                  (m) => isExchangeMuteItem(m) && (m.exchange || m.buy_exchange).toLowerCase() === ex
                 );
                 const isDefault = defaultExcludedExchanges.includes(ex);
                 return (
@@ -1464,6 +1616,60 @@ export function TriagePage() {
             ) : null}
           </Card>
 
+          <Card size="small" title="按「交易所 + 标的」永久拉黑（仅屏蔽该所该币）">
+            <Space.Compact style={{ width: "100%" }}>
+              <Select
+                size="small"
+                style={{ width: 132 }}
+                aria-label="选择要屏蔽的交易所"
+                value={quickExSymExchange}
+                disabled={muteLoading !== null || removingMuteKey !== null}
+                onChange={(val) => setQuickExSymExchange(val)}
+                options={Array.from(
+                  new Set([
+                    ...QUICK_MUTE_EXCHANGES,
+                    ...(dossier ? [dossier.route.buy_exchange.toLowerCase(), dossier.route.sell_exchange.toLowerCase()] : [])
+                  ])
+                ).map((ex) => ({ value: ex, label: ex }))}
+              />
+              <Input
+                size="small"
+                aria-label="输入要屏蔽的标的"
+                placeholder={dossier ? `标的，如 ${dossier.route.symbol}` : "标的，如 GIGADEVUSDT"}
+                value={quickExSymSymbol}
+                disabled={muteLoading !== null || removingMuteKey !== null}
+                onChange={(e) => setQuickExSymSymbol(e.target.value)}
+                onPressEnter={() => {
+                  void handleMuteExchangeSymbol(quickExSymExchange, quickExSymSymbol, {
+                    loadingKey: "perm_ex_sym_quick"
+                  }).then((ok) => {
+                    if (ok) setQuickExSymSymbol("");
+                  });
+                }}
+              />
+              <Button
+                size="small"
+                danger
+                loading={muteLoading === "perm_ex_sym_quick"}
+                disabled={
+                  !normalizeMuteSymbolClient(quickExSymSymbol)
+                  || normalizeMuteSymbolClient(quickExSymSymbol) === "*"
+                  || muteLoading !== null
+                  || removingMuteKey !== null
+                }
+                onClick={() => {
+                  void handleMuteExchangeSymbol(quickExSymExchange, quickExSymSymbol, {
+                    loadingKey: "perm_ex_sym_quick"
+                  }).then((ok) => {
+                    if (ok) setQuickExSymSymbol("");
+                  });
+                }}
+              >
+                + 拉黑所+币
+              </Button>
+            </Space.Compact>
+          </Card>
+
           {mutes.length === 0 ? (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
@@ -1472,14 +1678,33 @@ export function TriagePage() {
           ) : (
             <Space direction="vertical" size={10} style={{ width: "100%" }}>
               {mutes.map((item) => {
-                const isEx = item.scope === "exchange" || Boolean(item.exchange);
+                const isEx = isExchangeMuteItem(item);
+                const isExSym = isExchangeSymbolMuteItem(item);
                 const exName = (item.exchange || item.buy_exchange || "").trim().toLowerCase();
+                const exSymVenue = exchangeSymbolMuteVenue(item);
                 const key = isEx ? `ex|${exName}` : `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
                 const scopeLabel = isEx
                   ? "屏蔽该所全部信号"
-                  : item.scope === "symbol"
-                    ? "整币全部路线"
-                    : `${item.buy_exchange} ${item.both_directions ? "↔" : "→"} ${item.sell_exchange}`;
+                  : isExSym
+                    ? `仅屏蔽 ${exSymVenue}${
+                        item.both_directions
+                          ? "（双方向）"
+                          : item.buy_exchange === "*"
+                            ? "（仅卖方）"
+                            : "（仅买方）"
+                      }`
+                    : item.scope === "symbol"
+                      ? "整币全部路线"
+                      : `${item.buy_exchange} ${item.both_directions ? "↔" : "→"} ${item.sell_exchange}`;
+                const badgeText = isEx
+                  ? "交易所黑名单"
+                  : isExSym
+                    ? item.permanent
+                      ? "所+币黑名单"
+                      : "所+币静音"
+                    : item.permanent
+                      ? "永久黑名单"
+                      : "临时静音";
                 return (
                   <Card key={key} size="small">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
@@ -1487,7 +1712,7 @@ export function TriagePage() {
                         <Space size={6} wrap>
                           <strong>{isEx ? exName : item.symbol}</strong>
                           <Tag color={item.permanent ? "red" : "orange"}>
-                            {isEx ? "交易所黑名单" : item.permanent ? "永久黑名单" : "临时静音"}
+                            {badgeText}
                           </Tag>
                           <Tag>{scopeLabel}</Tag>
                         </Space>

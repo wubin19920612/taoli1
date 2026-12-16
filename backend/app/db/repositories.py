@@ -1741,6 +1741,7 @@ class SettingsRepository:
         *,
         mute: BigSpreadMute | None = None,
         dedupe_reverse_bidirectional: bool = False,
+        dedupe_reverse_unidirectional: bool = False,
     ) -> tuple[list[BigSpreadMute], bool]:
         """持锁原子增删屏蔽/黑名单条目，返回 (最新生效列表, 是否移除了既有匹配项)。"""
         async with self._risk_settings_lock:
@@ -1749,8 +1750,6 @@ class SettingsRepository:
                 (route.symbol, route.sell_exchange, route.buy_exchange)
                 if (
                     dedupe_reverse_bidirectional
-                    and route.buy_exchange != "*"
-                    and route.sell_exchange != "*"
                     and route.buy_exchange != route.sell_exchange
                 )
                 else None
@@ -1761,7 +1760,15 @@ class SettingsRepository:
                 if item.route_key == route.route_key:
                     removed = True
                     continue
-                if rev_key is not None and item.both_directions and item.route_key == rev_key:
+                if (
+                    rev_key is not None
+                    and (
+                        item.both_directions
+                        or (mute is not None and mute.both_directions)
+                        or dedupe_reverse_unidirectional
+                    )
+                    and item.route_key == rev_key
+                ):
                     removed = True
                     continue
                 mutes.append(item)

@@ -347,7 +347,7 @@ export interface TriageMuteItem {
   sell_exchange: string;
   both_directions: boolean;
   permanent: boolean;
-  scope: "exchange" | "symbol" | "route";
+  scope: "exchange" | "exchange_symbol" | "symbol" | "route";
   until: string | null;
   note: string;
   created_at: string;
@@ -380,7 +380,7 @@ export interface TriageMuteResponse {
   sell_exchange: string;
   both_directions?: boolean;
   permanent?: boolean;
-  scope?: "exchange" | "symbol" | "route";
+  scope?: "exchange" | "exchange_symbol" | "symbol" | "route";
   expires_at: string | null;
   dismissed_signals: number;
   pruned_watch?: number;

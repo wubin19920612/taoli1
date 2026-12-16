@@ -1069,3 +1069,222 @@ async def test_mobile_triage_permanent_blacklist_add_list_remove_and_permissions
     finally:
         await auth_store.close()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_exchange_symbol_permanent_blacklist_isolation_canonicalization_and_dossier_warning() -> None:
+    """验证「单交易所 + 单标的」永久黑名单隔离性、反向规范化、不误判整所及研判单告警/无实时机会静音判定。"""
+    import time
+    from app.api import routes_mobile, routes_triage
+    from app.core.security import COOKIE_NAME, SessionScopeMiddleware
+    from app.db.auth import AuthStore, session_hash
+    from app.db.repositories import SettingsRepository
+    from app.models.settings import BigSpreadMute
+    from app.services.big_spread_alert import big_spread_is_muted, route_is_muted
+    from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
+
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    auth_store = await AuthStore.open(":memory:")
+    try:
+        settings_repo = SettingsRepository(db)
+        semi_repo = SemiSignalRepository(db)
+        baseline = RollingSpreadBaseline()
+        engine = SemiSignalEngine(baseline=baseline, event_intel=EventIntelContextReader(""), repo=semi_repo)
+
+        now_dt = datetime.now(UTC)
+        now_ms = int(now_dt.timestamp() * 1000)
+
+        def _mk_sig(sid: str, sym: str, buy_ex: str, sell_ex: str, tier: str = "ACTIONABLE") -> SemiAutoSignalCandidate:
+            return SemiAutoSignalCandidate(
+                signal_id=sid,
+                signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", sym, buy_ex, "future", sell_ex, "future"),
+                strategy_type="SPREAD_REVERSION",
+                tier=tier,
+                symbol=sym,
+                pair_type="FF",
+                route={
+                    "symbol": sym,
+                    "pair_type": "FF",
+                    "buy_exchange": buy_ex,
+                    "buy_market_type": "future",
+                    "sell_exchange": sell_ex,
+                    "sell_market_type": "future",
+                },
+                metrics={"open_spread_pct": 2.5, "net_edge_pct": 2.0},
+                red_flags=(),
+                score=85.0,
+                expires_at_ms=now_ms + 300_000,
+                created_at_ms=now_ms,
+            )
+
+        sig_giga_buy_gate = _mk_sig("sig-giga-bg", "GIGADEVUSDT", "gate", "binance")
+        sig_giga_sell_gate = _mk_sig("sig-giga-sg", "GIGADEVUSDT", "binance", "gate")
+        sig_giga_other = _mk_sig("sig-giga-oth", "GIGADEVUSDT", "binance", "bybit")
+        sig_eth_gate = _mk_sig("sig-eth-g", "ETHUSDT", "gate", "binance")
+        for s in (sig_giga_buy_gate, sig_giga_sell_gate, sig_giga_other, sig_eth_gate):
+            await semi_repo.upsert_actionable(s, now_ms=now_ms)
+
+        watch_giga_gate = _mk_sig("w-giga-gate", "GIGADEVUSDT", "okx", "gate", tier="WATCH")
+        watch_giga_other = _mk_sig("w-giga-other", "GIGADEVUSDT", "okx", "bybit", tier="WATCH")
+        watch_eth_gate = _mk_sig("w-eth-gate", "ETHUSDT", "gate", "bybit", tier="WATCH")
+        engine._watch_queue = [watch_giga_gate, watch_giga_other, watch_eth_gate]
+
+        # 预置一条历史反向单边通配规则 ("*", "gate", both_directions=True)，验证添加时能原子合并无重复
+        await settings_repo.mutate_big_spread_mutes_atomic(
+            BigSpreadMute(symbol="GIGADEVUSDT", buy_exchange="*", sell_exchange="gate", both_directions=True, until=None),
+            mute=BigSpreadMute(symbol="GIGADEVUSDT", buy_exchange="*", sell_exchange="gate", both_directions=True, until=None),
+        )
+
+        app = FastAPI()
+        app.add_middleware(SessionScopeMiddleware)
+        app.include_router(routes_triage.router, prefix="/api", dependencies=[Depends(require_dashboard_password)])
+        app.include_router(routes_mobile.router, prefix="/api")
+        app.state.settings = Settings(
+            environment="test",
+            dashboard_password="secret-password",
+            dashboard_totp_secret=base64.b32encode(b"12345678901234567890").decode(),
+        )
+        app.state.auth_store = auth_store
+        app.state.settings_repo = settings_repo
+        app.state.semi_signal_repo = semi_repo
+        app.state.semi_signal_engine = engine
+
+        raw_tok = "c3" * 32
+        tok_hash = session_hash(raw_tok)
+        now_s = time.time()
+        await auth_store.db.execute(
+            """
+            INSERT INTO auth_sessions (id_hash, created_at, expires_at, last_seen_at, ip, user_agent, scope)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tok_hash, now_s, now_s + 3600, now_s, "127.0.0.1", "astro-mobile", "mobile_readonly"),
+        )
+        await auth_store.db.commit()
+
+        client = TestClient(app)
+        client.cookies.set(COOKIE_NAME, raw_tok)
+
+        # 1) 传 symbol + exchange（即使同时传了 exchange，因 symbol 非空也不得误判成整所拉黑！）
+        r_mute = client.post(
+            "/api/mobile/triage/mute",
+            json={
+                "symbol": "GIGADEV-USDT",
+                "exchange": "Gate",
+                "permanent": True,
+                "reason": "Gate 该币价格异常",
+            },
+        )
+        assert r_mute.status_code == 200, r_mute.text
+        d = r_mute.json()
+        assert d["scope"] == "exchange_symbol"
+        assert d["symbol"] == "GIGADEVUSDT"
+        assert d["exchange"] is None  # 必须保持 None，确保旧版 0.22.3 App 不误判为整所黑名单
+        assert d["buy_exchange"] == "gate"
+        assert d["sell_exchange"] == "*"
+        assert d["both_directions"] is True
+        assert d["permanent"] is True
+        assert d["dismissed_signals"] == 2  # 仅撤旧 GIGADEVUSDT 含 gate 的买/卖双方向
+        assert d["pruned_watch"] == 1
+        assert d["muted_exchanges"] == []  # 严禁污染整所黑名单
+        assert len(d["items"]) == 1  # 已原子去重历史 ("*", "gate") 反向项
+        assert d["items"][0]["scope"] == "exchange_symbol" and d["items"][0]["exchange"] is None
+
+        # 2) 验证精准隔离：不伤其他所同币、不伤同所其他币，且不污染 ignored_exchanges
+        active_remaining = await semi_repo.list_status_active(limit=20)
+        assert {row["signal_id"] for row in active_remaining} == {"sig-giga-oth", "sig-eth-g"}
+        assert {item["signal_id"] for item in engine.watch_queue} == {"w-giga-other", "w-eth-gate"}
+
+        risk_after = await settings_repo.get_risk_settings()
+        assert risk_after.ignored_exchanges == []
+        assert risk_after.triage_muted_exchanges == []
+        assert big_spread_is_muted(_mk_opp("GIGADEVUSDT", "gate", "binance", open_pct=3.0, now=now_dt), risk_after, now_dt) is True
+        assert big_spread_is_muted(_mk_opp("GIGADEVUSDT", "binance", "gate", open_pct=3.0, now=now_dt), risk_after, now_dt) is True
+        assert big_spread_is_muted(_mk_opp("GIGADEVUSDT", "binance", "bybit", open_pct=3.0, now=now_dt), risk_after, now_dt) is False
+        assert big_spread_is_muted(_mk_opp("ETHUSDT", "gate", "binance", open_pct=3.0, now=now_dt), risk_after, now_dt) is False
+        assert route_is_muted("GIGADEVUSDT", "okx", "gate", risk_after, now_dt) is True
+        assert engine._matches_runtime_mutes(sig_giga_sell_gate, now_dt) is True
+        assert engine._matches_runtime_mutes(sig_giga_other, now_dt) is False
+        assert engine._matches_runtime_mutes(sig_eth_gate, now_dt) is False
+
+        # 3) TriageDossierService 在无实时 opp（opp=None）时仍应准确返回 muted=True 与 USER_MUTED_EXCHANGE_SYMBOL 告警
+        class _EmptyStore:
+            def get_all_markets(self):
+                return []
+
+            def get_opportunities(self):
+                return []
+
+        app.state.snapshot_store = _EmptyStore()
+        dossier_svc = TriageDossierService(baseline=baseline, event_intel=EventIntelContextReader(""))
+        dossier_hit = await dossier_svc.build_dossier(
+            app.state,
+            DossierRouteSpec(
+                symbol="GIGADEVUSDT",
+                pair_type="FF",
+                buy_exchange="binance",
+                buy_market_type=MarketType.FUTURE,
+                sell_exchange="gate",
+                sell_market_type=MarketType.FUTURE,
+            ),
+        )
+        assert dossier_hit["verdict"]["muted"] is True
+        assert any(w["code"] == "USER_MUTED_EXCHANGE_SYMBOL" for w in dossier_hit["verdict"]["soft_warnings"])
+
+        dossier_miss = await dossier_svc.build_dossier(
+            app.state,
+            DossierRouteSpec(
+                symbol="GIGADEVUSDT",
+                pair_type="FF",
+                buy_exchange="binance",
+                buy_market_type=MarketType.FUTURE,
+                sell_exchange="bybit",
+                sell_market_type=MarketType.FUTURE,
+            ),
+        )
+        assert dossier_miss["verdict"]["muted"] is False
+        assert not any(w["code"] == "USER_MUTED_EXCHANGE_SYMBOL" for w in dossier_miss["verdict"]["soft_warnings"])
+
+        # 4) 非法交易所名返回 422
+        assert client.post(
+            "/api/mobile/triage/mute",
+            json={"symbol": "GIGADEVUSDT", "buy_exchange": "gate$bad", "sell_exchange": "*", "permanent": True},
+        ).status_code == 422
+
+        # 5) 支持按反向 ("*", "gate") 或 (symbol + exchange) 随时移除，并同步恢复运行时引擎
+        r_rem = client.post(
+            "/api/mobile/triage/mutes/remove",
+            json={"symbol": "GIGADEVUSDT", "buy_exchange": "*", "sell_exchange": "gate"},
+        )
+        assert r_rem.status_code == 200 and r_rem.json()["removed"] is True
+        assert r_rem.json()["items"] == []
+        assert engine._matches_runtime_mutes(sig_giga_sell_gate, now_dt) is False
+
+        # 6) 兼容旧单向单边通配项 ("*", "gate", both_directions=False)：升级双方向黑名单时原子覆盖不残留，且支持按 {symbol, exchange} 移除
+        uni_old = BigSpreadMute(
+            symbol="GIGADEVUSDT",
+            buy_exchange="*",
+            sell_exchange="gate",
+            both_directions=False,
+            until=None,
+        )
+        await settings_repo.mutate_big_spread_mutes_atomic(uni_old, mute=uni_old)
+        r_uni_rem = client.post(
+            "/api/mobile/triage/mutes/remove",
+            json={"symbol": "GIGADEVUSDT", "exchange": "gate"},
+        )
+        assert r_uni_rem.status_code == 200 and r_uni_rem.json()["removed"] is True
+        assert r_uni_rem.json()["items"] == []
+
+        await settings_repo.mutate_big_spread_mutes_atomic(uni_old, mute=uni_old)
+        r_upgrade = client.post(
+            "/api/mobile/triage/mute",
+            json={"symbol": "GIGADEVUSDT", "buy_exchange": "gate", "sell_exchange": "*", "permanent": True, "both_directions": True},
+        )
+        assert r_upgrade.status_code == 200
+        assert len(r_upgrade.json()["items"]) == 1
+        assert r_upgrade.json()["items"][0]["buy_exchange"] == "gate"
+        assert r_upgrade.json()["items"][0]["both_directions"] is True
+    finally:
+        await auth_store.close()
+        await db.close()

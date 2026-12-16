@@ -993,5 +993,142 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
         sell_exchange: "*"
       });
     });
+
+    // 3) 抽屉内按「交易所 + 标的」快速拉黑 gate 的 GIGADEVUSDT -> 显示「所+币黑名单」并支持移除
+    const exSymItem = {
+      symbol: "GIGADEVUSDT",
+      exchange: null,
+      buy_exchange: "gate",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange_symbol" as const,
+      until: null,
+      note: "研判台单所单币永久黑名单",
+      created_at: new Date(NOW_MS).toISOString()
+    };
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "GIGADEVUSDT",
+      exchange: null,
+      buy_exchange: "gate",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange_symbol",
+      expires_at: null,
+      dismissed_signals: 1,
+      items: [exSymItem]
+    });
+    vi.mocked(removeTriageMute).mockResolvedValueOnce({
+      ok: true,
+      removed: true,
+      symbol: "GIGADEVUSDT",
+      exchange: null,
+      buy_exchange: "gate",
+      sell_exchange: "*",
+      items: []
+    });
+
+    const symInput = within(drawer).getByLabelText("输入要屏蔽的标的");
+    fireEvent.change(symInput, { target: { value: "GIGADEV-USDT" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: /\+ 拉黑所\+币/ }));
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          symbol: "GIGADEVUSDT",
+          buy_exchange: "gate",
+          sell_exchange: "*",
+          permanent: true,
+          duration_hours: null,
+          both_directions: true
+        })
+      );
+    });
+    expect(await within(drawer).findByText("所+币黑名单")).toBeTruthy();
+    expect(within(drawer).getByText("仅屏蔽 gate（双方向）")).toBeTruthy();
+    expect((symInput as HTMLInputElement).value).toBe("");
+
+    fireEvent.click(within(drawer).getByRole("button", { name: /移\s*除/ }));
+    await waitFor(() => {
+      expect(removeTriageMute).toHaveBeenLastCalledWith({
+        symbol: "GIGADEVUSDT",
+        buy_exchange: "gate",
+        sell_exchange: "*"
+      });
+    });
+
+    // 4) 临时/单向所+币静音不得误禁用永久拉黑按钮；升级为永久双方向后按钮才禁用显示「bybit·本币已屏蔽」
+    const tempBybitSolItem = {
+      symbol: "SOLUSDT",
+      exchange: null,
+      buy_exchange: "*",
+      sell_exchange: "bybit",
+      both_directions: false,
+      permanent: false,
+      scope: "exchange_symbol" as const,
+      until: new Date(NOW_MS + 7_200_000).toISOString(),
+      note: "单向临时静音",
+      created_at: new Date(NOW_MS).toISOString()
+    };
+    const bybitSolItem = {
+      symbol: "SOLUSDT",
+      exchange: null,
+      buy_exchange: "bybit",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange_symbol" as const,
+      until: null,
+      note: "研判台单所单币永久黑名单",
+      created_at: new Date(NOW_MS).toISOString()
+    };
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "SOLUSDT",
+      exchange: null,
+      buy_exchange: "*",
+      sell_exchange: "bybit",
+      both_directions: false,
+      permanent: false,
+      scope: "exchange_symbol",
+      expires_at: tempBybitSolItem.until,
+      dismissed_signals: 0,
+      items: [tempBybitSolItem]
+    });
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "SOLUSDT",
+      exchange: null,
+      buy_exchange: "bybit",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "exchange_symbol",
+      expires_at: null,
+      dismissed_signals: 1,
+      items: [bybitSolItem]
+    });
+    const bybitBtn = screen.getByRole("button", { name: /仅拉黑 bybit 本币/ }) as HTMLButtonElement;
+    fireEvent.click(bybitBtn);
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenCalledTimes(4);
+    });
+    // 仍处于临时单向状态：按钮继续可用以支持升级为永久双方向黑名单
+    expect((screen.getByRole("button", { name: /仅拉黑 bybit 本币/ }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /仅拉黑 bybit 本币/ }));
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          symbol: "SOLUSDT",
+          buy_exchange: "bybit",
+          sell_exchange: "*",
+          permanent: true,
+          both_directions: true
+        })
+      );
+    });
+    const blockedBtn = (await screen.findByRole("button", { name: /bybit·本币已屏蔽/ })) as HTMLButtonElement;
+    expect(blockedBtn.disabled).toBe(true);
   });
 });

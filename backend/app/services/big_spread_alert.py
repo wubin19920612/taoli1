@@ -41,22 +41,64 @@ def delivery_rule(rules: list[AlertRule], settings: RiskSettings) -> AlertRule:
     )
 
 
-def big_spread_is_muted(opportunity: Opportunity, settings: RiskSettings, now: datetime) -> bool:
-    buy, sell = opportunity.buy_exchange.lower(), opportunity.sell_exchange.lower()
+def route_is_muted(
+    symbol: str,
+    buy_exchange: str,
+    sell_exchange: str,
+    settings: RiskSettings,
+    now: datetime,
+) -> bool:
+    buy, sell = buy_exchange.strip().lower(), sell_exchange.strip().lower()
     if settings.triage_muted_exchanges:
         muted_ex = {ex.strip().lower() for ex in settings.triage_muted_exchanges if ex and ex.strip()}
         if buy in muted_ex or sell in muted_ex:
             return True
-    symbol = normalize_mute_symbol(opportunity.symbol)
+    norm_symbol = normalize_mute_symbol(symbol)
     for mute in settings.big_spread_alert_mutes:
-        if mute.symbol != symbol or not mute.is_active(now):
+        if normalize_mute_symbol(mute.symbol) != norm_symbol or not mute.is_active(now):
             continue
+
         def matches(first: str, second: str) -> bool:
-            return (mute.buy_exchange in {"*", first}
-                    and mute.sell_exchange in {"*", second})
+            return mute.buy_exchange in {"*", first} and mute.sell_exchange in {"*", second}
+
         if matches(buy, sell) or (mute.both_directions and matches(sell, buy)):
             return True
     return False
+
+
+def matching_exchange_symbol_mutes(
+    symbol: str,
+    buy_exchange: str,
+    sell_exchange: str,
+    settings: RiskSettings,
+    now: datetime,
+) -> list[str]:
+    """返回命中当前路线的「单交易所 + 单标的」屏蔽交易所列表（升序去重）。"""
+    buy, sell = buy_exchange.strip().lower(), sell_exchange.strip().lower()
+    norm_symbol = normalize_mute_symbol(symbol)
+    hit: set[str] = set()
+    for mute in settings.big_spread_alert_mutes:
+        if normalize_mute_symbol(mute.symbol) != norm_symbol or not mute.is_active(now):
+            continue
+        if (mute.buy_exchange == "*") == (mute.sell_exchange == "*"):
+            continue
+        direct = mute.buy_exchange in {"*", buy} and mute.sell_exchange in {"*", sell}
+        reverse = mute.both_directions and mute.buy_exchange in {"*", sell} and mute.sell_exchange in {"*", buy}
+        if direct or reverse:
+            ex = mute.sell_exchange if mute.buy_exchange == "*" else mute.buy_exchange
+            if ex and ex != "*":
+                hit.add(ex)
+    return sorted(hit)
+
+
+def big_spread_is_muted(opportunity: Opportunity, settings: RiskSettings, now: datetime) -> bool:
+    return route_is_muted(
+        opportunity.symbol,
+        opportunity.buy_exchange,
+        opportunity.sell_exchange,
+        settings,
+        now,
+    )
 
 
 def big_spread_eligible(

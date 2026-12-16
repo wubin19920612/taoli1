@@ -25,7 +25,11 @@ from app.services.astro_drafts import (
     build_equivalent_bases,
     classify_route_conflict,
 )
-from app.services.big_spread_alert import big_spread_is_muted
+from app.services.big_spread_alert import (
+    big_spread_is_muted,
+    matching_exchange_symbol_mutes,
+    route_is_muted,
+)
 from app.services.data_filters import ignored_exchange_set
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
@@ -683,6 +687,24 @@ class TriageDossierService:
                 "title": f"含已拉黑交易所 ({', '.join(hit_user_muted_ex)})",
                 "detail": "该交易所已被您加入研判黑名单（已屏蔽主动提醒，可在「黑名单」中随时移除）",
             })
+        hit_user_muted_ex_sym = [
+            ex
+            for ex in matching_exchange_symbol_mutes(
+                spec.symbol,
+                spec.buy_exchange,
+                spec.sell_exchange,
+                risk_settings,
+                now,
+            )
+            if ex not in user_muted_ex
+        ]
+        if hit_user_muted_ex_sym:
+            soft_warnings.append({
+                "code": "USER_MUTED_EXCHANGE_SYMBOL",
+                "severity": "warning",
+                "title": f"含已屏蔽所+标的 ({spec.symbol.upper()} @ {', '.join(hit_user_muted_ex_sym)})",
+                "detail": "该交易所上的此标的已被您加入研判黑名单（仅屏蔽该所该币，不影响其他所或其他币，可在「黑名单」中随时移除）",
+            })
         if opp is not None:
             if not is_opportunity_tradable(opp, now):
                 hard_flags.append({"code": "MARKET_CLOSED", "severity": "hard", "title": "标的当前休市", "detail": "不可开仓"})
@@ -697,7 +719,11 @@ class TriageDossierService:
         if conflict_preview and conflict_preview["action"] == "BLOCKED_ACTIVE_OR_HOLDING":
             hard_flags.append({"code": "ASTRO_CONFLICT_CARD", "severity": "hard", "title": "Astro 存在同路线运行/持仓卡", "detail": conflict_preview["reason"]})
 
-        is_muted = bool(hit_user_muted_ex) or (opp is not None and big_spread_is_muted(opp, risk_settings, now))
+        is_muted = (
+            bool(hit_user_muted_ex)
+            or route_is_muted(spec.symbol, spec.buy_exchange, spec.sell_exchange, risk_settings, now)
+            or (opp is not None and big_spread_is_muted(opp, risk_settings, now))
+        )
         if hard_flags:
             verdict_level = "RED_BLOCKED"
             verdict_label = "存在硬红灯，严禁盲开"

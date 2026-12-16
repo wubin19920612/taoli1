@@ -167,11 +167,20 @@ def _serialize_exchange_mute(exchange: str) -> dict:
     }
 
 
+def _resolve_triage_mute_scope(item: BigSpreadMute) -> Literal["symbol", "exchange_symbol", "route"]:
+    if item.buy_exchange == "*" and item.sell_exchange == "*":
+        return "symbol"
+    if (item.buy_exchange == "*") != (item.sell_exchange == "*"):
+        return "exchange_symbol"
+    return "route"
+
+
 def _serialize_triage_mute(item: BigSpreadMute) -> dict:
     is_perm = item.until is None
-    scope = "symbol" if (item.buy_exchange == "*" and item.sell_exchange == "*") else "route"
+    scope = _resolve_triage_mute_scope(item)
     return {
         "symbol": item.symbol,
+        # 仅 scope="exchange" 整所黑名单填充 exchange，确保旧版客户端不将单所单币误判为整所拉黑
         "exchange": None,
         "buy_exchange": item.buy_exchange,
         "sell_exchange": item.sell_exchange,
@@ -301,9 +310,12 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
     engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
     repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
 
-    # 交易所级永久黑名单（不中断 collector 行情采集与标的查询，仅屏蔽研判提醒/大价差告警）
-    if payload.exchange is not None and payload.exchange.strip() != "":
-        ex = _normalize_valid_exchange(payload.exchange)
+    raw_symbol = payload.symbol.strip()
+    raw_exchange = payload.exchange.strip() if payload.exchange is not None else ""
+
+    # 交易所级永久黑名单（仅当 symbol 为空或 "*" 时生效，不中断 collector 行情采集与标的查询）
+    if raw_exchange and raw_symbol in {"", "*"}:
+        ex = _normalize_valid_exchange(raw_exchange)
         try:
             saved_risk, _ = await settings_repo.mutate_triage_muted_exchanges_atomic(ex, add=True)
         except ValidationError as exc:
@@ -343,17 +355,39 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
 
     is_permanent = bool(payload.permanent or payload.duration_hours is None)
     expires_at = None if is_permanent else (now + timedelta(hours=int(payload.duration_hours)))
-    sym = normalize_mute_symbol(payload.symbol)
-    buy_ex = payload.buy_exchange.strip().lower() or "*"
-    sell_ex = payload.sell_exchange.strip().lower() or "*"
-    reason_text = payload.reason.strip() or ("研判台永久黑名单" if is_permanent else "研判台一键静音")
+    sym = normalize_mute_symbol(raw_symbol)
+    if raw_exchange:
+        # 指定 symbol + exchange 时规范落盘为单交易所+单标的双向屏蔽 (sym, ex, "*", both_directions=True)
+        buy_ex = _normalize_valid_exchange(raw_exchange)
+        sell_ex = "*"
+        both_dirs = True
+    else:
+        buy_ex = payload.buy_exchange.strip().lower() or "*"
+        sell_ex = payload.sell_exchange.strip().lower() or "*"
+        both_dirs = bool(payload.both_directions)
+        if (buy_ex == "*") != (sell_ex == "*"):
+            single_ex = _normalize_valid_exchange(sell_ex if buy_ex == "*" else buy_ex)
+            if both_dirs:
+                buy_ex, sell_ex = single_ex, "*"
+            elif buy_ex == "*":
+                sell_ex = single_ex
+            else:
+                buy_ex = single_ex
+
+    is_ex_sym = (buy_ex == "*") != (sell_ex == "*")
+    default_reason = (
+        ("研判台单所单币永久黑名单" if is_permanent else "研判台单所单币一键静音")
+        if is_ex_sym
+        else ("研判台永久黑名单" if is_permanent else "研判台一键静音")
+    )
+    reason_text = payload.reason.strip() or default_reason
 
     try:
         new_mute = BigSpreadMute(
             symbol=sym,
             buy_exchange=buy_ex,
             sell_exchange=sell_ex,
-            both_directions=payload.both_directions,
+            both_directions=both_dirs,
             until=expires_at,
             note=reason_text,
             created_at=now,
@@ -405,7 +439,7 @@ async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dic
         "sell_exchange": new_mute.sell_exchange,
         "both_directions": new_mute.both_directions,
         "permanent": is_permanent,
-        "scope": "symbol" if (new_mute.buy_exchange == "*" and new_mute.sell_exchange == "*") else "route",
+        "scope": _resolve_triage_mute_scope(new_mute),
         "expires_at": expires_at.isoformat() if expires_at is not None else None,
         "dismissed_signals": dismissed,
         "pruned_watch": pruned_watch,
@@ -425,8 +459,9 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
     now = datetime.now(UTC)
     engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
 
+    raw_symbol = payload.symbol.strip()
     raw_exchange = payload.exchange.strip() if payload.exchange is not None else ""
-    if raw_exchange or (payload.symbol.strip() == "*" and payload.buy_exchange.strip() not in {"", "*"}):
+    if raw_symbol in {"", "*"} and (raw_exchange or payload.buy_exchange.strip() not in {"", "*"}):
         ex = _normalize_valid_exchange(raw_exchange or payload.buy_exchange)
         saved_risk, existed = await settings_repo.mutate_triage_muted_exchanges_atomic(ex, add=False)
         if engine is not None:
@@ -448,9 +483,13 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
             "items": items,
         }
 
-    sym = normalize_mute_symbol(payload.symbol)
-    buy_ex = payload.buy_exchange.strip().lower() or "*"
-    sell_ex = payload.sell_exchange.strip().lower() or "*"
+    sym = normalize_mute_symbol(raw_symbol)
+    if raw_exchange:
+        buy_ex = _normalize_valid_exchange(raw_exchange)
+        sell_ex = "*"
+    else:
+        buy_ex = payload.buy_exchange.strip().lower() or "*"
+        sell_ex = payload.sell_exchange.strip().lower() or "*"
     try:
         route = BigSpreadMuteRoute(symbol=sym, buy_exchange=buy_ex, sell_exchange=sell_ex)
     except ValidationError as exc:
@@ -460,6 +499,7 @@ async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> 
         route,
         mute=None,
         dedupe_reverse_bidirectional=True,
+        dedupe_reverse_unidirectional=bool(raw_exchange),
     )
     if engine is not None:
         engine.sync_runtime_mutes(saved_mutes)
