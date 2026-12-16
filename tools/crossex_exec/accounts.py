@@ -451,6 +451,9 @@ class Accounts:
         self._fee_lock = threading.Lock()
         self.fee_version = 0
         self._fee_change_callbacks = []
+        self._fee_delta_callbacks = []
+        self._fee_rate_ver_by_key = {}
+        self._fee_presence_ver_by_key = {}
         self._fee_refresh_stats = dict(last_at=0.0, requested=0, taker_ok=0, maker_ok=0,
                                        taker_missing=0, maker_missing=0, targeted_bitget_fallbacks=0)
         self.leverages={}
@@ -595,18 +598,115 @@ class Accounts:
         with self._fee_lock:
             self._fee_change_callbacks.append(cb)
 
+    def register_fee_delta_callback(self, cb):
+        """注册细粒度费率变更回调，签名 cb(rate_changed_or_revoked_keys, newly_valid_keys)。"""
+        with self._fee_lock:
+            self._fee_delta_callbacks.append(cb)
+
+    def fee_rate_ver(self, key) -> int:
+        with self._fee_lock:
+            return self._fee_rate_ver_by_key.get(key, 0)
+
+    def fee_presence_ver(self, key) -> int:
+        with self._fee_lock:
+            return self._fee_presence_ver_by_key.get(key, 0)
+
+    def fee_rate_versions(self, keys) -> dict[str, int]:
+        with self._fee_lock:
+            vers = self._fee_rate_ver_by_key
+            return {k: vers.get(k, 0) for k in keys}
+
+    def fee_presence_versions(self, keys) -> tuple[int, ...]:
+        with self._fee_lock:
+            vers = self._fee_presence_ver_by_key
+            return tuple(vers.get(k, 0) for k in keys)
+
+    def fee_snapshot_bundle_with_vers(self, keys):
+        with self._fee_lock:
+            vers = self._fee_rate_ver_by_key
+            return (
+                dict(self.fee_snapshots),
+                dict(self.maker_fee_snapshots),
+                self.fee_version,
+                {k: vers.get(k, 0) for k in keys},
+            )
+
+    @staticmethod
+    def _fee_rate_equal(old_snap, new_snap) -> bool:
+        if old_snap is new_snap:
+            return True
+        if old_snap is None or new_snap is None:
+            return False
+        if old_snap.rate == new_snap.rate:
+            return True
+        try:
+            return dec(old_snap.rate) == dec(new_snap.rate)
+        except ValueError:
+            return False
+
     def _publish_fee_snapshots_locked(self, taker, maker, *, pruned_refresh_times=False):
         if not pruned_refresh_times and taker == self.fee_snapshots and maker == self.maker_fee_snapshots:
-            return ()
+            return (), (), frozenset(), frozenset()
+        old_taker, old_maker = self.fee_snapshots, self.maker_fee_snapshots
+        try:
+            now = self.clock()
+        except Exception:
+            now = None
+        rate_changed = set()
+        newly_valid = set()
+        all_keys = old_taker.keys() | taker.keys() | old_maker.keys() | maker.keys()
+        for key in all_keys:
+            ot, nt = old_taker.get(key), taker.get(key)
+            om, nm = old_maker.get(key), maker.get(key)
+            if ot == nt and om == nm:
+                continue
+            t_revoked = ot is not None and nt is None
+            m_revoked = om is not None and nm is None
+            t_changed = ot is not None and nt is not None and not self._fee_rate_equal(ot, nt)
+            m_changed = om is not None and nm is not None and not self._fee_rate_equal(om, nm)
+            if t_revoked or m_revoked or t_changed or m_changed:
+                self._fee_rate_ver_by_key[key] = self._fee_rate_ver_by_key.get(key, 0) + 1
+                rate_changed.add(key)
+            if now is not None:
+                ot_fresh = ot is not None and 0 <= now - ot.captured_at < 3600
+                nt_valid = nt is not None and 0 <= now - nt.captured_at <= 3600
+                om_fresh = om is not None and 0 <= now - om.captured_at < 3600
+                nm_valid = nm is not None and 0 <= now - nm.captured_at <= 3600
+            else:
+                ot_fresh = ot is not None
+                nt_valid = nt is not None
+                om_fresh = om is not None
+                nm_valid = nm is not None
+            t_recovered = (not ot_fresh) and nt_valid
+            m_recovered = (not om_fresh) and nm_valid
+            if t_recovered or m_recovered:
+                newly_valid.add(key)
+            if t_revoked or m_revoked or t_recovered or m_recovered:
+                self._fee_presence_ver_by_key[key] = self._fee_presence_ver_by_key.get(key, 0) + 1
         self.fee_snapshots, self.maker_fee_snapshots = taker, maker
         self.fee_version += 1
-        return tuple(self._fee_change_callbacks)
+        return (
+            tuple(self._fee_change_callbacks),
+            tuple(self._fee_delta_callbacks),
+            frozenset(rate_changed),
+            frozenset(newly_valid),
+        )
 
     @staticmethod
     def _notify_fee_change(callbacks):
         for callback in callbacks:
             try:
                 callback()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _notify_fee_delta(callbacks, rate_changed, newly_valid):
+        if not callbacks or (not rate_changed and not newly_valid):
+            return
+        for callback in callbacks:
+            try:
+                callback(rate_changed, newly_valid)
             except Exception:
                 pass
 
@@ -635,12 +735,13 @@ class Accounts:
             with self._fee_lock:
                 refresh_times = self._fee_refresh_times
                 self._fee_refresh_times = {k: t for k, t in refresh_times.items() if k in allowed}
-                callbacks = self._publish_fee_snapshots_locked(
+                callbacks, delta_cbs, rate_changed, newly_valid = self._publish_fee_snapshots_locked(
                     {k: v for k, v in self.fee_snapshots.items() if k in allowed},
                     {k: v for k, v in self.maker_fee_snapshots.items() if k in allowed},
                     pruned_refresh_times=len(self._fee_refresh_times) != len(refresh_times),
                 )
             self._notify_fee_change(callbacks)
+            self._notify_fee_delta(delta_cbs, rate_changed, newly_valid)
         if not instruments:
             return {}
         cross_at = self.clock()
@@ -731,7 +832,7 @@ class Accounts:
                 self._fee_refresh_times[key] = captured_at
                 self._update_fee_snapshot(new_fees, key, taker, captured_at)
                 self._update_fee_snapshot(new_maker, key, maker, captured_at)
-            callbacks = self._publish_fee_snapshots_locked(new_fees, new_maker)
+            callbacks, delta_cbs, rate_changed, newly_valid = self._publish_fee_snapshots_locked(new_fees, new_maker)
             taker_ok, maker_ok = len(allowed & new_fees.keys()), len(allowed & new_maker.keys())
             self._fee_refresh_stats = dict(
                 last_at=last_at, requested=len(allowed), taker_ok=taker_ok, maker_ok=maker_ok,
@@ -739,6 +840,7 @@ class Accounts:
                 targeted_bitget_fallbacks=targeted_fallbacks,
             )
         self._notify_fee_change(callbacks)
+        self._notify_fee_delta(delta_cbs, rate_changed, newly_valid)
         if refresh_leverage:
             self.refresh_cross_leverage(prune=prune)
         return mapped

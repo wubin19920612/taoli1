@@ -1,12 +1,14 @@
 """候选只是协调器复核的提示。挂单对冲腿告警独立于候选队列。"""
 from collections import defaultdict, deque, OrderedDict
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import math
 import os
 import threading
 import time
+
+from ._parse import stage3_perf_fast_path_enabled
 
 class WakeHub:
     def __init__(self):
@@ -48,6 +50,22 @@ class _Crossing:
     bounds: tuple
     revisions: tuple = ()
     received_at: tuple = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Suppression:
+    """阶段 3A WP-2 纯 Class A（无盘口/无 10m 短窗依赖）抑制记录。"""
+    reason: str
+    until_wall: float
+    until_mono: float
+    epochs: tuple
+    token: tuple
+    min_wall: float = 0.0
+    baseline_key: str | None = None
+
+
+_SUPPRESSED_SKIP = object()
+_INVALID_TOP = object()
 
 
 def _hard_edge_invariants(buy, sell):
@@ -109,8 +127,10 @@ class CandidateBus:
         self._peers = {}
         self._align_cache = {}
         self._top_cache = {}
+        self._top_bytes_cache = {}
         self._bounds_cache = {}
         self._fx_bounds = {}
+        self._fx_bounds_ro = {}
         self._fx_version = 0
         self._fx_expiry_seq = 0
         self._pair_floors = {}
@@ -119,6 +139,12 @@ class CandidateBus:
         self._stale_floors = deque()
         self._invalidated_floors = {}
         self._pair_activity_gen = {}
+        self._suppressed = OrderedDict()
+        self._suppressed_by_key = {}
+        self._suppression_cap = 512
+        self._suppression_active_fn = None
+        self._suppression_validator_fn = None
+        self._suppression_owner = None
         self.drain_floor_changes = None
         self.floor_source_key = None
         self._instruments = {}
@@ -151,6 +177,7 @@ class CandidateBus:
         with self._lock:
             prev = self._fx_bounds.get(coin)
             self._fx_bounds[coin] = (lo, hi, exp)
+            self._fx_bounds_ro = dict(self._fx_bounds)
             if prev is not None and prev[0] == lo and prev[1] == hi and exp >= prev[2]:
                 if exp > prev[2]:
                     self._fx_expiry_seq += 1
@@ -215,7 +242,135 @@ class CandidateBus:
             self._floor_seq += 1
             self._index_floors_locked()
 
-    def _drain_stale_locked(self):
+    def set_suppression_hooks(self, *, active_fn=None, validator_fn=None, owner=None):
+        with self._lock:
+            self._suppression_active_fn = active_fn
+            self._suppression_validator_fn = validator_fn
+            self._suppression_owner = owner
+
+    def _track_suppressed_locked(self, pair):
+        for k in pair:
+            bucket = self._suppressed_by_key.get(k)
+            if bucket is None:
+                self._suppressed_by_key[k] = {pair}
+            else:
+                bucket.add(pair)
+
+    def _untrack_suppressed_locked(self, pair):
+        for k in pair:
+            bucket = self._suppressed_by_key.get(k)
+            if bucket is not None:
+                bucket.discard(pair)
+                if not bucket:
+                    del self._suppressed_by_key[k]
+
+    def _pop_suppressed_locked(self, pair):
+        removed = self._suppressed.pop(pair, None)
+        if removed is not None:
+            self._untrack_suppressed_locked(pair)
+        return removed
+
+    def _expire_suppressions_locked(self, key, now, mono_now=None):
+        bucket = self._suppressed_by_key.get(key)
+        if not bucket:
+            return False
+        if mono_now is None:
+            mono_now = time.monotonic()
+        expired = []
+        for pair in bucket:
+            sup = self._suppressed.get(pair)
+            if sup is None or not (sup.min_wall <= now < sup.until_wall) or mono_now >= sup.until_mono:
+                expired.append(pair)
+        if not expired:
+            return False
+        for pair in expired:
+            self._pop_suppressed_locked(pair)
+            self._touch_pair_locked(pair)
+        return True
+
+    def suppress_pair(self, pair, suppression: _Suppression, *, check_fn=None) -> bool:
+        """原子写入纯 Class A 抑制并清除 _crossings/_pending；可选 check_fn 在 bus._lock 内二次防 TOCTOU 复核。"""
+        with self._lock:
+            self._drain_stale_locked()
+            if pair[0] not in self._instruments or pair[1] not in self._instruments:
+                return False
+            if not any(p == pair for p, *_ in self._edges.get(pair[0], ())):
+                return False
+            if check_fn is not None and not check_fn():
+                return False
+            self._suppressed[pair] = suppression
+            self._suppressed.move_to_end(pair)
+            self._track_suppressed_locked(pair)
+            while len(self._suppressed) > self._suppression_cap:
+                evicted, _ = self._suppressed.popitem(last=False)
+                self._untrack_suppressed_locked(evicted)
+            # P0-3：写入抑制时原子清除 _pending 与 _crossings，绝不留残留 _crossings。
+            self._pending.pop(pair, None)
+            self._crossings.pop(pair, None)
+            self._untrack_pair_locked(pair)
+            self._touch_pair_locked(pair)
+            return True
+
+    def get_suppression(self, pair, now=None):
+        with self._lock:
+            self._drain_stale_locked()
+            sup = self._suppressed.get(pair)
+            if sup is None:
+                return None
+            if now is not None and (not (sup.min_wall <= now < sup.until_wall) or time.monotonic() >= sup.until_mono):
+                self._pop_suppressed_locked(pair)
+                self._touch_pair_locked(pair)
+                return None
+            return sup
+
+    def suppression_count(self) -> int:
+        with self._lock:
+            return len(self._suppressed)
+
+    def clear_suppressions(self, *, pairs=None, keys=None, reasons=None, now=None, read_books=None, reevaluate=True) -> int:
+        """事件驱动清除抑制，并在锁外对仍新鲜的盘口执行 _relaxed 级即时重评（<1ms 唤醒）。"""
+        relaxed = []
+        with self._lock:
+            self._drain_stale_locked()
+            if not self._suppressed:
+                return 0
+            if pairs is None and keys is None:
+                candidates = tuple(self._suppressed)
+            else:
+                cand_set = set()
+                if pairs is not None:
+                    for p in pairs:
+                        if p in self._suppressed:
+                            cand_set.add(p)
+                if keys is not None:
+                    for k in keys:
+                        bucket = self._suppressed_by_key.get(k)
+                        if bucket:
+                            cand_set.update(bucket)
+                candidates = tuple(cand_set)
+            for pair in candidates:
+                sup = self._suppressed.get(pair)
+                if sup is None:
+                    continue
+                if reasons is not None and sup.reason not in reasons:
+                    continue
+                self._pop_suppressed_locked(pair)
+                self._touch_pair_locked(pair)
+                relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
+            graph = self._edges
+            fx = self._fx_version
+            published = self._pair_floors if os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0' else None
+            reader = read_books or self._reader
+        if reevaluate and relaxed and reader:
+            now_at = time.time() if now is None else now
+            for pair, crossing, generation in relaxed:
+                self.update(pair[0], now_at, reader, now_at, _relaxed=(pair, graph, fx, published, crossing, generation))
+        return len(relaxed)
+
+    def clear_suppressions_for_keys(self, keys, *, reasons=None, now=None, read_books=None, reevaluate=True) -> int:
+        return self.clear_suppressions(keys=keys, reasons=reasons, now=now, read_books=read_books, reevaluate=reevaluate)
+
+    def _drain_stale_locked(self, unsuppressed_out=None):
         if not self._stale_floors:
             return False
         keys = set()
@@ -233,6 +388,22 @@ class CandidateBus:
                 removed[pair] = row
         self._invalidated_floors.update(removed)
         self._remove_floors_locked(removed)
+        if self._suppressed:
+            removed_sups = []
+            for pair, sup in list(self._suppressed.items()):
+                bkey = sup.baseline_key
+                if (global_change or pair in keys or (bkey is not None and bkey in keys)
+                        or self.floor_source_key is None):
+                    removed_sups.append(pair)
+                elif pair[0] in self._instruments and pair[1] in self._instruments:
+                    legs = (self._instruments[pair[0]], self._instruments[pair[1]])
+                    if self.floor_source_key(legs)[0] in keys:
+                        removed_sups.append(pair)
+            for pair in removed_sups:
+                self._pop_suppressed_locked(pair)
+                self._touch_pair_locked(pair)
+                if unsuppressed_out is not None:
+                    unsuppressed_out.append(pair)
         return True
 
     def _expire_floors_locked(self, key, now):
@@ -251,25 +422,27 @@ class CandidateBus:
         with self._lock:
             drained = self._drain_stale_locked()
             expired = self._expire_floors_locked(key, now)
-            return drained or expired
+            sup_expired = self._expire_suppressions_locked(key, now) if stage3_perf_fast_path_enabled() else False
+            return drained or expired or sup_expired
 
     def _touch_pair_locked(self, pair):
         self._pair_activity_gen[pair] = self._pair_activity_gen.get(pair, 0) + 1
 
     def set_pair_floors(self, floors, *, read_books=None, now=None, fx_version=None, current=None):
-        self._replace_floors(floors, None, read_books, now, fx_version, current)
+        return self._replace_floors(floors, None, read_books, now, fx_version, current)
 
     def clear_pair_floors(self, pairs=None, *, read_books=None, now=None):
-        self._replace_floors({}, None if pairs is None else set(pairs), read_books, now, None)
+        return self._replace_floors({}, None if pairs is None else set(pairs), read_books, now, None)
 
     def _replace_floors(self, floors, remove, reader, now, fx_version, current=None):
         now = time.time() if now is None else now
         enabled = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
         relaxed = []
+        drained_sups = []
         with self._lock:
-            self._drain_stale_locked()
+            self._drain_stale_locked(unsuppressed_out=drained_sups)
             if current is not None and not current():
-                return
+                return False
             graph, fx = self._edges, self._fx_version
             old = self._pair_floors
             updated = {}
@@ -316,11 +489,18 @@ class CandidateBus:
             if old != updated:
                 self._pair_floors = updated
                 self._index_floors_locked()
-            published = self._pair_floors
+            if drained_sups:
+                relaxed_pairs = {p for p, _, _ in relaxed}
+                for pair in drained_sups:
+                    if pair not in relaxed_pairs:
+                        relaxed_pairs.add(pair)
+                        relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
+            published = self._pair_floors if enabled else None
             reader = reader or self._reader
-        if reader and enabled:
+        if reader and (enabled or drained_sups):
             for pair, crossing, generation in relaxed:
                 self.update(pair[0], now, reader, now, _relaxed=(pair, graph, fx, published, crossing, generation))
+        return True
 
     def _pair_uses_fx_coin(self, pair, coin=None):
         buy_inst = self._instruments.get(pair[0])
@@ -340,6 +520,7 @@ class CandidateBus:
                 self._fx_bounds.clear()
             else:
                 self._fx_bounds.pop(coin, None)
+            self._fx_bounds_ro = dict(self._fx_bounds)
             self._fx_version += 1
             self._bounds_cache = {}
             for pair in self._pair_activity_gen:
@@ -457,13 +638,28 @@ class CandidateBus:
             self._invalidated_floors = {p: row for p, row in self._invalidated_floors.items() if p in pairs}
             self._edges = edges
             self._peers = peers
+            old_instruments = self._instruments
+            new_instruments = {i.market.key: i for group in groups.values() for i in group}
             self._align_cache = {}
             self._top_cache = {}
+            self._top_bytes_cache = {}
             self._bounds_cache = {}
-            self._instruments = {i.market.key: i for group in groups.values() for i in group}
+            self._instruments = new_instruments
             self._reader = read_books
             self._checker = check_books
             self._hedge_view = hedge_view
+            compile_relaxed = []
+            if self._suppressed:
+                changed_keys = {
+                    k for k in (old_instruments.keys() | new_instruments.keys())
+                    if old_instruments.get(k) != new_instruments.get(k)
+                }
+                for pair in tuple(self._suppressed):
+                    if pair not in pairs:
+                        self._pop_suppressed_locked(pair)
+                    elif pair[0] in changed_keys or pair[1] in changed_keys:
+                        self._pop_suppressed_locked(pair)
+                        compile_relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
             # 修改某个合约的规格时，其余有向边保留首次越线时间和队列位置。
             for table in (self._crossings, self._pending):
                 for pair in table.keys() - pairs:
@@ -474,6 +670,15 @@ class CandidateBus:
                 active_by_key.setdefault(pair[1], set()).add(pair)
             self._active_by_key = active_by_key
             self._active_ver += 1
+            compile_graph = self._edges
+            compile_fx = self._fx_version
+            compile_floors = self._pair_floors
+            compile_reader = self._reader
+        if compile_relaxed and compile_reader and stage3_perf_fast_path_enabled():
+            now_at = time.time()
+            for pair, crossing, generation in compile_relaxed:
+                self.update(pair[0], now_at, compile_reader, now_at,
+                            _relaxed=(pair, compile_graph, compile_fx, compile_floors, crossing, generation))
 
     def _track_pair_locked(self, pair):
         for k in pair:
@@ -514,6 +719,11 @@ class CandidateBus:
                 self._pending.pop(pair, None)
                 self._crossings.pop(pair, None)
                 self._untrack_pair_locked(pair)
+            bucket = self._suppressed_by_key.get(key)
+            if bucket:
+                for pair in tuple(bucket):
+                    self._pop_suppressed_locked(pair)
+                    self._touch_pair_locked(pair)
 
     def register_hedge(self, market_key, side=None, *, max_age=1.0, limit_price=None, remaining_qty=None):
         """side 为对冲方向；省略时买卖两侧均受监控。传 None 注销。"""
@@ -645,6 +855,11 @@ class CandidateBus:
             for key in keys:
                 for pair, *_ in self._edges.get(key, ()):
                     self._touch_pair_locked(pair)
+                bucket = self._suppressed_by_key.get(key)
+                if bucket:
+                    for pair in tuple(bucket):
+                        self._pop_suppressed_locked(pair)
+                        self._touch_pair_locked(pair)
             if self._hedge_key is None or self._hedge_key not in keys:
                 return
             self._hedge_valid = False
@@ -653,7 +868,8 @@ class CandidateBus:
         self.hub.notify("maker_urgent")
 
     def check_top(self, key, old, new, now):
-        if self._hedge_key is None:
+        hedge_key = self._hedge_key
+        if hedge_key is None or key != hedge_key:
             return
         with self._lock:
             if key != self._hedge_key:
@@ -723,6 +939,19 @@ class CandidateBus:
             ask_lo = math.nextafter(af, 0.0) if math.isfinite(af) else None
         return (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi)
 
+    @classmethod
+    def _compute_market_top_from_bytes(cls, inst, raw_bid_b, raw_ask_b, tick):
+        """按顶档原始 ASCII 字节解析并严格校验有限正值，保留原 Decimal.as_integer_ratio() 精确 _align_tick。"""
+        try:
+            raw_bid = Decimal(raw_bid_b.decode('ascii'))
+            raw_ask = Decimal(raw_ask_b.decode('ascii'))
+        except (InvalidOperation, UnicodeDecodeError, ValueError, AttributeError):
+            return None
+        if not (raw_bid.is_finite() and raw_bid > 0 and raw_ask.is_finite() and raw_ask > 0):
+            return None
+        res = cls._compute_market_top(inst, raw_bid, raw_ask, inst.quantity_multiplier, tick)
+        return (inst, raw_bid_b, raw_ask_b, tick, res[4], res[5], res[6], res[7], res[8])
+
     def update(self, key, received_at, read_books, now, *, depth_changed=True, changed=True,
                fast_snap=None, token_factory=None, _relaxed=None):
         """相邻边逐对取同一读锁快照；绝不持总线锁调用盘口读接口。"""
@@ -738,12 +967,18 @@ class CandidateBus:
             guard = self._build_enter_guard(enter)
             self._enter_guard_cache = guard
         enabled = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
+        s3_fast = stage3_perf_fast_path_enabled()
+        sup_active_fn = self._suppression_active_fn
+        sup_validator_fn = self._suppression_validator_fn
+        sup_active = s3_fast and (sup_active_fn is None or bool(sup_active_fn()))
         initial_graph = None
         force_full = False
         while True:
             with self._lock:
                 self._drain_stale_locked()
                 self._expire_floors_locked(key, now)
+                if sup_active:
+                    self._expire_suppressions_locked(key, now)
                 if initial_graph is None:
                     if not _relaxed:
                         for pair, *_ in self._edges.get(key, ()):
@@ -759,24 +994,33 @@ class CandidateBus:
                     return
                 align_cache = self._align_cache
                 top_cache = self._top_cache
+                top_bytes_cache = self._top_bytes_cache
                 bounds_cache = self._bounds_cache
-                fx_snap = dict(self._fx_bounds) if self._fx_bounds else {}
+                fx_snap = self._fx_bounds_ro if s3_fast else (dict(self._fx_bounds) if self._fx_bounds else {})
                 fx_ver = self._fx_version
                 fx_exp_seq = self._fx_expiry_seq
                 active_for_key = True if force_full else bool(self._active_by_key.get(key))
                 start_ver = self._active_ver
+                sup_pairs = self._suppressed_by_key.get(key) if sup_active else None
+                sup_snap = ({p: self._suppressed[p] for p in sup_pairs if p in self._suppressed}
+                            if sup_pairs else None)
             adj = graph.get(key, ())
             if not adj:
                 return
             outcomes = []
             saw_missing_fx = False
+            sup_skipped = {}
+            sup_expired = {}
+            mono_now = time.monotonic() if sup_snap else 0.0
             if fast_snap is not None:
                 skew_valid = _isfinite(max_skew_ms) and max_skew_ms > 0
                 local_top = {}
                 _compute_top = self._compute_market_top
+                _compute_top_bytes = self._compute_market_top_from_bytes
                 snap_get = fast_snap.get
                 local_get = local_top.get
                 top_get = top_cache.get
+                top_b_get = top_bytes_cache.get
                 bounds_get = bounds_cache.get
                 for pair, legs, buy_tick, sell_tick in adj:
                     row = floors.get(pair) if floors else None
@@ -802,42 +1046,92 @@ class CandidateBus:
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
                         continue
+                    if sup_snap is not None and pair in sup_snap:
+                        sup = sup_snap[pair]
+                        if (sup.epochs == (sa[2], sb[2])
+                                and sup.min_wall <= now < sup.until_wall
+                                and mono_now < sup.until_mono
+                                and (sup_validator_fn is None or sup_validator_fn(pair, sup, now))):
+                            sup_skipped[pair] = sup
+                            if active_for_key:
+                                outcomes.append((pair, _SUPPRESSED_SKIP, None, None))
+                            continue
+                        sup_expired[pair] = sup
                     bt = local_get(bk)
                     if bt is None:
                         b_inst_s, b_view = sa[0], sa[1]
-                        raw_bid, raw_ask = b_view.bids[0][0], b_view.asks[0][0]
-                        qm = b_inst_s.quantity_multiplier
-                        tc = top_get(bk)
-                        if (tc is not None
-                                and (tc[0] is raw_bid or tc[0] == raw_bid)
-                                and (tc[1] is raw_ask or tc[1] == raw_ask)
-                                and tc[2] == qm and tc[3] is buy_tick):
-                            bt = tc
+                        rb_b = getattr(b_view, 'raw_top_bid_px', None) if s3_fast else None
+                        ra_b = getattr(b_view, 'raw_top_ask_px', None) if s3_fast else None
+                        if rb_b is not None and ra_b is not None:
+                            tc = top_b_get(bk)
+                            if (tc is not None and tc[0] is b_inst_s
+                                    and tc[1] == rb_b and tc[2] == ra_b and tc[3] is buy_tick):
+                                bt = tc
+                            else:
+                                bt = _compute_top_bytes(b_inst_s, rb_b, ra_b, buy_tick)
+                                if bt is None:
+                                    bt = _INVALID_TOP
+                                else:
+                                    top_bytes_cache[bk] = bt
                         else:
-                            bt = _compute_top(b_inst_s, raw_bid, raw_ask, qm, buy_tick)
-                            top_cache[bk] = bt
+                            raw_bid, raw_ask = b_view.bids[0][0], b_view.asks[0][0]
+                            qm = b_inst_s.quantity_multiplier
+                            tc = top_get(bk)
+                            if (tc is not None
+                                    and (tc[0] is raw_bid or tc[0] == raw_bid)
+                                    and (tc[1] is raw_ask or tc[1] == raw_ask)
+                                    and tc[2] == qm and tc[3] is buy_tick):
+                                bt = tc
+                            else:
+                                bt = _compute_top(b_inst_s, raw_bid, raw_ask, qm, buy_tick)
+                                top_cache[bk] = bt
                         local_top[bk] = bt
-                    st = local_get(sk)
-                    if st is None:
-                        s_inst_s, s_view = sb[0], sb[1]
-                        raw_bid, raw_ask = s_view.bids[0][0], s_view.asks[0][0]
-                        qm = s_inst_s.quantity_multiplier
-                        tc = top_get(sk)
-                        if (tc is not None
-                                and (tc[0] is raw_bid or tc[0] == raw_bid)
-                                and (tc[1] is raw_ask or tc[1] == raw_ask)
-                                and tc[2] == qm and tc[3] is sell_tick):
-                            st = tc
-                        else:
-                            st = _compute_top(s_inst_s, raw_bid, raw_ask, qm, sell_tick)
-                            top_cache[sk] = st
-                        local_top[sk] = st
-                    fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
-                    if fx_mult is None:
-                        saw_missing_fx = True
+                    if bt is _INVALID_TOP:
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
                         continue
+                    st = local_get(sk)
+                    if st is None:
+                        s_inst_s, s_view = sb[0], sb[1]
+                        rb_b = getattr(s_view, 'raw_top_bid_px', None) if s3_fast else None
+                        ra_b = getattr(s_view, 'raw_top_ask_px', None) if s3_fast else None
+                        if rb_b is not None and ra_b is not None:
+                            tc = top_b_get(sk)
+                            if (tc is not None and tc[0] is s_inst_s
+                                    and tc[1] == rb_b and tc[2] == ra_b and tc[3] is sell_tick):
+                                st = tc
+                            else:
+                                st = _compute_top_bytes(s_inst_s, rb_b, ra_b, sell_tick)
+                                if st is None:
+                                    st = _INVALID_TOP
+                                else:
+                                    top_bytes_cache[sk] = st
+                        else:
+                            raw_bid, raw_ask = s_view.bids[0][0], s_view.asks[0][0]
+                            qm = s_inst_s.quantity_multiplier
+                            tc = top_get(sk)
+                            if (tc is not None
+                                    and (tc[0] is raw_bid or tc[0] == raw_bid)
+                                    and (tc[1] is raw_ask or tc[1] == raw_ask)
+                                    and tc[2] == qm and tc[3] is sell_tick):
+                                st = tc
+                            else:
+                                st = _compute_top(s_inst_s, raw_bid, raw_ask, qm, sell_tick)
+                                top_cache[sk] = st
+                        local_top[sk] = st
+                    if st is _INVALID_TOP:
+                        if active_for_key:
+                            outcomes.append((pair, None, None, None))
+                        continue
+                    if s3_fast and a_inst.spec.quote == b_inst.spec.quote:
+                        fx_mult = 1.0
+                    else:
+                        fx_mult = self._fx_multiplier(a_inst, b_inst, now, fx_snap)
+                        if fx_mult is None:
+                            saw_missing_fx = True
+                            if active_for_key:
+                                outcomes.append((pair, None, None, None))
+                            continue
                     bc = bounds_get(pair)
                     if bc is not None and bc[0] is bt and bc[1] is st and bc[4] == fx_mult:
                         if not active_for_key and bc[3] < enter:
@@ -869,7 +1163,7 @@ class CandidateBus:
                             continue
                     outcomes.append((pair, bounds, (sa, sb),
                                      sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
-                if not outcomes and not active_for_key:
+                if not outcomes and not active_for_key and not sup_expired:
                     if graph is not self._edges or (
                             self._active_ver == start_ver
                             and not (saw_missing_fx and fx_exp_seq != self._fx_expiry_seq)
@@ -892,6 +1186,16 @@ class CandidateBus:
                     if books is None:
                         outcomes.append((pair, None, None, None))
                         continue
+                    if sup_snap is not None and pair in sup_snap:
+                        sup = sup_snap[pair]
+                        if (sup.epochs == token.epochs
+                                and sup.min_wall <= now < sup.until_wall
+                                and mono_now < sup.until_mono
+                                and (sup_validator_fn is None or sup_validator_fn(pair, sup, now))):
+                            sup_skipped[pair] = sup
+                            outcomes.append((pair, _SUPPRESSED_SKIP, None, None))
+                            continue
+                        sup_expired[pair] = sup
                     buy, sell = books
                     buy_bid_px = buy.bids[0][0]
                     bk_key = (pair[0], False)
@@ -938,6 +1242,10 @@ class CandidateBus:
             with self._lock:
                 self._drain_stale_locked()
                 self._expire_floors_locked(key, now)
+                if sup_expired:
+                    for p_exp, old_sup in sup_expired.items():
+                        if self._suppressed.get(p_exp) is old_sup:
+                            self._pop_suppressed_locked(p_exp)
                 if graph is not self._edges:
                     return
                 if enabled and floors is not self._pair_floors:
@@ -955,7 +1263,13 @@ class CandidateBus:
                     force_full = True
                     continue
                 fx_changed = self._fx_version != fx_ver
+                mono_commit = time.monotonic() if (sup_active and self._suppressed) else 0.0
                 for pair, bounds, tok_or_snap, pair_first in outcomes:
+                    if bounds is _SUPPRESSED_SKIP:
+                        had_p = self._pending.pop(pair, None) is not None
+                        if self._crossings.pop(pair, None) is not None or had_p:
+                            self._untrack_pair_locked(pair)
+                        continue
                     if _relaxed:
                         crossing = self._crossings.get(pair)
                         if crossing is not _relaxed[4] or self._pair_activity_gen.get(pair, 0) != _relaxed[5]:
@@ -990,6 +1304,16 @@ class CandidateBus:
                         epochs = (sa[2], sb[2])
                     else:
                         epochs = tok_or_snap.epochs
+                    if sup_active and pair in self._suppressed:
+                        cur_sup = self._suppressed[pair]
+                        if (cur_sup.epochs == epochs
+                                and cur_sup.min_wall <= now < cur_sup.until_wall
+                                and mono_commit < cur_sup.until_mono):
+                            had_p = self._pending.pop(pair, None) is not None
+                            if self._crossings.pop(pair, None) is not None or had_p:
+                                self._untrack_pair_locked(pair)
+                            continue
+                        self._pop_suppressed_locked(pair)
                     row = floors.get(pair) if floors else None
                     if self._valid_floor(row, now, fx_ver):
                         enter, exit_level, version = row[0], row[1], row[3]

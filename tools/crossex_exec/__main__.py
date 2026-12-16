@@ -18,7 +18,12 @@ import time
 from time import perf_counter
 import uuid
 from .security import Credentials, REDACTOR, load_env
-from ._parse import method_unhooked, stage1_perf_fast_path_enabled, stage15_perf_fast_path_enabled
+from ._parse import (
+    method_unhooked,
+    stage1_perf_fast_path_enabled,
+    stage15_perf_fast_path_enabled,
+    stage3_perf_fast_path_enabled,
+)
 from .storage import (
     Store,
     _ORIG_STORE_INST_COOLDOWNS,
@@ -99,7 +104,7 @@ def _apply_optw_env_overrides(config):
         if key.startswith(('CROSSEX_OPTW_', 'CROSSEX_OPTW2_', 'CROSSEX_OPTW3_', 'CROSSEX_BASELINE_'))
         or key in ('CROSSEX_MAX_OPEN_TICK_BPS', 'CROSSEX_OPEN_EXCLUDED_EXCHANGES',
                    'CROSSEX_WS_DEX_QUOTA_PCT', 'CROSSEX_EXCLUDED_REF_PRUNE',
-                   'CROSSEX_STAGE1_PERF_FAST_PATH')
+                   'CROSSEX_STAGE1_PERF_FAST_PATH', 'CROSSEX_STAGE3_PERF_FAST_PATH')
     )
 
 
@@ -1877,10 +1882,25 @@ class Phase3Coordinator:
                 slide_budget_seconds=slide_budget_seconds, should_yield=should_yield))
             if more:
                 self._next_floor_refresh = 0.0
+                self._floor_empty_backoff_idx = 0
             else:
                 bus = getattr(self.ws, 'bus', None)
                 now = self.engine.clock()
                 rem = bus.next_floor_wait(now) if hasattr(bus, 'next_floor_wait') else None
+                if stage3_perf_fast_path_enabled():
+                    sync_meta = getattr(self.engine, '_last_floor_sync_meta', None)
+                    if isinstance(sync_meta, tuple) and len(sync_meta) == 3:
+                        committed, has_edges, disabled = sync_meta
+                    else:
+                        committed, has_edges, disabled = True, False, False
+                    if (not committed) or (has_edges and not disabled and rem is None):
+                        backoff = (0.25, 0.5, 1.0, 2.0)
+                        idx = getattr(self, '_floor_empty_backoff_idx', 0)
+                        wait_s = backoff[min(idx, len(backoff) - 1)]
+                        self._floor_empty_backoff_idx = min(idx + 1, len(backoff) - 1)
+                        self._next_floor_refresh = time.monotonic() + wait_s
+                        return False
+                    self._floor_empty_backoff_idx = 0
                 def p99(name):
                     samples = sorted(getattr(self, '_timings', {}).get(name, ()))
                     return samples[(99 * len(samples) - 1) // 100] if samples else 0.0

@@ -17,7 +17,7 @@ import threading
 import time
 
 from tools.fill_sim.core import Book, dec
-from ._parse import risk_decimal_context
+from ._parse import risk_decimal_context, stage3_perf_fast_path_enabled
 from . import _md_layout as L
 from .md_link import MdLink, encode_json_frame
 from .md_shadow import WsShadowComparator
@@ -70,12 +70,58 @@ def _materialize_levels(raw_levels: tuple[tuple[bytes, bytes], ...], factor) -> 
     return tuple(out)
 
 
+def _split_levels_blob(blob: bytes, bid_n: int, ask_n: int):
+    """仅在极少数真正访问 .bids/.asks 时才从紧凑 raw_levels_blob 切分顶 5 档原始字节。"""
+    pos = 0
+    total = len(blob)
+    bids = []
+    for _ in range(bid_n):
+        if pos >= total:
+            raise ValueError('invalid_level')
+        px_len = blob[pos]
+        pos += 1
+        if pos + px_len >= total:
+            raise ValueError('invalid_level')
+        px = blob[pos:pos + px_len]
+        pos += px_len
+        qty_len = blob[pos]
+        pos += 1
+        if pos + qty_len > total:
+            raise ValueError('invalid_level')
+        qty = blob[pos:pos + qty_len]
+        pos += qty_len
+        bids.append((px, qty))
+    asks = []
+    for _ in range(ask_n):
+        if pos >= total:
+            raise ValueError('invalid_level')
+        px_len = blob[pos]
+        pos += 1
+        if pos + px_len >= total:
+            raise ValueError('invalid_level')
+        px = blob[pos:pos + px_len]
+        pos += px_len
+        qty_len = blob[pos]
+        pos += 1
+        if pos + qty_len > total:
+            raise ValueError('invalid_level')
+        qty = blob[pos:pos + qty_len]
+        pos += qty_len
+        asks.append((px, qty))
+    return tuple(bids), tuple(asks)
+
+
 class _LazyBookView:
     """惰性 Decimal 薄镜像：IPC 收包零 Decimal 解析，仅在评估/读盘口按需物化并缓存顶 5 档。"""
 
     __slots__ = (
         '_raw_bids',
         '_raw_asks',
+        '_levels_blob',
+        '_bid_n',
+        '_ask_n',
+        'raw_top_bid_px',
+        'raw_top_ask_px',
         '_factor',
         '_bids',
         '_asks',
@@ -89,8 +135,8 @@ class _LazyBookView:
 
     def __init__(
         self,
-        raw_bids: tuple[tuple[bytes, bytes], ...],
-        raw_asks: tuple[tuple[bytes, bytes], ...],
+        raw_bids: tuple[tuple[bytes, bytes], ...] | None,
+        raw_asks: tuple[tuple[bytes, bytes], ...] | None,
         factor,
         *,
         received_at: float,
@@ -101,9 +147,25 @@ class _LazyBookView:
         received_mono: float,
         cached_bids: tuple | None = None,
         cached_asks: tuple | None = None,
+        levels_blob: bytes | None = None,
+        bid_n: int = 0,
+        ask_n: int = 0,
+        raw_top_bid_px: bytes | None = None,
+        raw_top_ask_px: bytes | None = None,
     ):
         self._raw_bids = raw_bids
         self._raw_asks = raw_asks
+        self._levels_blob = levels_blob
+        self._bid_n = bid_n
+        self._ask_n = ask_n
+        if raw_top_bid_px is not None:
+            self.raw_top_bid_px = raw_top_bid_px
+        else:
+            self.raw_top_bid_px = raw_bids[0][0] if raw_bids else b''
+        if raw_top_ask_px is not None:
+            self.raw_top_ask_px = raw_top_ask_px
+        else:
+            self.raw_top_ask_px = raw_asks[0][0] if raw_asks else b''
         self._factor = factor
         self._bids = cached_bids
         self._asks = cached_asks
@@ -114,10 +176,57 @@ class _LazyBookView:
         self.exchange_ms = exchange_ms
         self.received_mono = received_mono
 
+    @classmethod
+    def from_levels_blob(
+        cls,
+        raw_levels_blob: bytes,
+        bid_n: int,
+        ask_n: int,
+        raw_top_bid_px: bytes,
+        raw_top_ask_px: bytes,
+        factor,
+        *,
+        received_at: float,
+        exchange_at: float,
+        shard_epoch: int,
+        slot_epoch: int,
+        exchange_ms: int,
+        received_mono: float,
+    ) -> '_LazyBookView':
+        view = cls.__new__(cls)
+        view._raw_bids = None
+        view._raw_asks = None
+        view._levels_blob = raw_levels_blob
+        view._bid_n = bid_n
+        view._ask_n = ask_n
+        view.raw_top_bid_px = raw_top_bid_px
+        view.raw_top_ask_px = raw_top_ask_px
+        view._factor = factor
+        view._bids = None
+        view._asks = None
+        view.received_at = received_at
+        view.exchange_at = exchange_at
+        view.shard_epoch = shard_epoch
+        view.slot_epoch = slot_epoch
+        view.exchange_ms = exchange_ms
+        view.received_mono = received_mono
+        return view
+
+    def _ensure_raw_levels(self) -> None:
+        if self._raw_bids is None or self._raw_asks is None:
+            blob = self._levels_blob
+            if blob is None:
+                self._raw_bids = ()
+                self._raw_asks = ()
+            else:
+                self._raw_bids, self._raw_asks = _split_levels_blob(blob, self._bid_n, self._ask_n)
+
     @property
     def bids(self) -> tuple[tuple[Decimal, Decimal], ...]:
         val = self._bids
         if val is None:
+            if self._raw_bids is None:
+                self._ensure_raw_levels()
             val = _materialize_levels(self._raw_bids, self._factor)
             self._bids = val
         return val
@@ -126,6 +235,8 @@ class _LazyBookView:
     def asks(self) -> tuple[tuple[Decimal, Decimal], ...]:
         val = self._asks
         if val is None:
+            if self._raw_asks is None:
+                self._ensure_raw_levels()
             val = _materialize_levels(self._raw_asks, self._factor)
             self._asks = val
         return val
@@ -140,19 +251,24 @@ class _LazyBookView:
         exchange_ms: int,
         received_mono: float,
     ) -> '_LazyBookView':
-        return _LazyBookView(
-            self._raw_bids,
-            self._raw_asks,
-            self._factor,
-            received_at=received_at,
-            exchange_at=exchange_at,
-            shard_epoch=shard_epoch,
-            slot_epoch=slot_epoch,
-            exchange_ms=exchange_ms,
-            received_mono=received_mono,
-            cached_bids=self._bids,
-            cached_asks=self._asks,
-        )
+        view = _LazyBookView.__new__(_LazyBookView)
+        view._raw_bids = self._raw_bids
+        view._raw_asks = self._raw_asks
+        view._levels_blob = self._levels_blob
+        view._bid_n = self._bid_n
+        view._ask_n = self._ask_n
+        view.raw_top_bid_px = self.raw_top_bid_px
+        view.raw_top_ask_px = self.raw_top_ask_px
+        view._factor = self._factor
+        view._bids = self._bids
+        view._asks = self._asks
+        view.received_at = received_at
+        view.exchange_at = exchange_at
+        view.shard_epoch = shard_epoch
+        view.slot_epoch = slot_epoch
+        view.exchange_ms = exchange_ms
+        view.received_mono = received_mono
+        return view
 
 
 @dataclass(slots=True)
@@ -1450,12 +1566,345 @@ class MdBooks:
         if is_gap_for_shadow and key is not None and self._shadow_observer is not None:
             self._shadow_observer.on_rust_gap(key)
 
-    def _on_book_batch(self, _batch_mono_ns: int, _batch_flags: int, records: list[dict]) -> None:
+    def _on_book_batch(self, _batch_mono_ns: int, _batch_flags: int, records: list) -> None:
         if not records:
             return
         if not self._is_shadow and self.bus.drain_floor_changes is not None:
             self.bus.drain_floor_changes(blocking=False)
 
+        if not stage3_perf_fast_path_enabled():
+            self._on_book_batch_legacy(_batch_mono_ns, _batch_flags, records)
+            return
+
+        perf_ns = time.perf_counter_ns
+        t0 = perf_ns()
+        ipc_arrival_mono = self._mono()
+        check_top_before = self._stage_check_top_ns
+        now = self._clock()
+        frames_handled = 0
+        invalidated_keys: list[str] = []
+        shadow_views: list[tuple[str, _LazyBookView]] = []
+        frame_events: list[tuple] = []
+
+        is_shadow = self._is_shadow
+        top_kind = L.RECORD_KIND_TOP
+        touch_kind = L.RECORD_KIND_TOUCH
+        f_changed = L.BOOK_FLAG_CHANGED
+        f_top_px = L.BOOK_FLAG_TOP_PX_CHANGED
+        f_depth = L.BOOK_FLAG_DEPTH_CHANGED
+
+        # Lock 1：单次批锁校验并更新本批全部槽视图，产出原始帧序 frame_events（绝不持锁调 bus）。
+        with self._lock:
+            if not self._connected:
+                return
+            idx_to_key = self._idx_to_key
+            slots = self._slots
+            session_gen = self._session_gen
+            seen_non_skip: set[str] = set()
+            for rec in records:
+                is_tup = isinstance(rec, tuple)
+                if is_tup:
+                    kind = rec[0]
+                    idx = rec[1]
+                    slot_epoch = rec[2]
+                    rust_se = rec[3]
+                    rflags = rec[4]
+                    revision = rec[5]
+                    recv_mono = rec[6] / 1_000_000_000
+                    recv_wall = rec[7] / 1_000_000_000
+                    exch_ms = rec[8]
+                    exch_at = exch_ms / 1000.0
+                else:
+                    idx = rec['idx']
+                    slot_epoch = rec['slot_epoch']
+                    rust_se = rec['rust_shard_epoch']
+                    kind = rec['record_kind']
+                    rflags = rec['record_flags']
+                    recv_mono = rec['recv_mono_ns'] / 1_000_000_000
+                    recv_wall = rec['recv_wall_ns'] / 1_000_000_000
+                    exch_ms = int(rec['exch_ms'])
+                    exch_at = exch_ms / 1000.0
+                    revision = int(rec['revision'])
+
+                key = idx_to_key.get(idx)
+                if key is None:
+                    continue
+                slot = slots.get(key)
+                if slot is None or not slot.enabled or slot.epoch != slot_epoch:
+                    continue
+                if not slot.ack or slot.rust_shard_epoch != rust_se:
+                    continue
+                comp_se = _composite_shard_epoch(session_gen, rust_se)
+
+                # 第二道时钟防线：单槽单调钟严格不倒退
+                if not (math.isfinite(recv_mono) and recv_mono > 0.0 and recv_mono >= slot.last_received_mono):
+                    slot.revision = max(slot.revision + 1, revision)
+                    slot.view = None
+                    self._invalidate_eval(key)
+                    seen_non_skip.discard(key)
+                    invalidated_keys.append(key)
+                    frame_events.append((None, key))
+                    self._metrics['mono_regressions'] += 1
+                    continue
+
+                old = slot.view
+                if kind == top_kind:
+                    if is_tup:
+                        bid_n = rec[9]
+                        ask_n = rec[10]
+                        if not bid_n or not ask_n:
+                            continue
+                        view = _LazyBookView.from_levels_blob(
+                            rec[13],
+                            bid_n,
+                            ask_n,
+                            rec[11],
+                            rec[12],
+                            slot.factor,
+                            received_at=recv_wall,
+                            exchange_at=exch_at,
+                            shard_epoch=comp_se,
+                            slot_epoch=slot_epoch,
+                            exchange_ms=exch_ms,
+                            received_mono=recv_mono,
+                        )
+                    else:
+                        raw_bids = tuple(rec['bids'])
+                        raw_asks = tuple(rec['asks'])
+                        if not raw_bids or not raw_asks:
+                            continue
+                        view = _LazyBookView(
+                            raw_bids,
+                            raw_asks,
+                            slot.factor,
+                            received_at=recv_wall,
+                            exchange_at=exch_at,
+                            shard_epoch=comp_se,
+                            slot_epoch=slot_epoch,
+                            exchange_ms=exch_ms,
+                            received_mono=recv_mono,
+                        )
+                elif kind == touch_kind:
+                    if old is None or (old.shard_epoch, old.slot_epoch) != (comp_se, slot_epoch):
+                        continue
+                    view = old.touch_copy(
+                        received_at=recv_wall,
+                        exchange_at=exch_at,
+                        shard_epoch=comp_se,
+                        slot_epoch=slot_epoch,
+                        exchange_ms=exch_ms,
+                        received_mono=recv_mono,
+                    )
+                else:
+                    continue
+
+                slot.last_received_mono = recv_mono
+                slot.revision = max(slot.revision + 1, revision)
+                slot.view = view
+                frames_handled += 1
+                self._metrics['book_records'] += 1
+
+                if is_shadow:
+                    shadow_views.append((key, view))
+                    continue
+
+                self._reveal_spec_locked(key, slot, view, now)
+                changed = bool(rflags & f_changed) or old is None
+                top_px_changed = bool(rflags & f_top_px) or old is None
+                depth_changed = bool(rflags & f_depth) or old is None
+                no_batch_pending = key not in seen_non_skip
+                skip_clean = (
+                    not changed and not depth_changed and no_batch_pending
+                    and self._can_skip_eval_locked(key, view, now, top_only=False)
+                )
+                skip_top = (
+                    changed and not top_px_changed and no_batch_pending
+                    and self._can_skip_eval_locked(key, view, now, top_only=True)
+                )
+                if not skip_clean and not skip_top:
+                    self._invalidate_eval(key)
+                    seen_non_skip.add(key)
+                frame_events.append((key, old, view, changed, depth_changed, skip_clean, skip_top))
+
+        if is_shadow:
+            obs = self._shadow_observer
+            if obs is not None:
+                for key, view in shadow_views:
+                    obs.on_rust_book(key, view, ipc_arrival_mono=ipc_arrival_mono)
+            return
+
+        # 锁外阶段 1：严格按原始到达顺序逐帧不折叠执行 check_top（P0-5），并汇总 batch_updates。
+        batch_updates: dict[str, tuple] = {}
+        re_invalidate_keys: set[str] = set()
+        bus = self.bus
+        check_top_fn = bus.check_top
+        has_expired_floor_fn = bus.has_expired_floor
+        has_active_fn = bus.has_active
+        for ev in frame_events:
+            key = ev[0]
+            if key is None:
+                batch_updates.pop(ev[1], None)
+                continue
+            _, old, view, changed, depth_changed, skip_clean, skip_top = ev
+            ct0 = perf_ns()
+            check_top_fn(key, old, view, now)
+            self._stage_check_top_ns += max(0, perf_ns() - ct0)
+
+            if skip_clean and key not in batch_updates:
+                if not has_expired_floor_fn(key, now):
+                    continue
+                re_invalidate_keys.add(key)
+            if skip_top and key not in batch_updates:
+                if not has_active_fn(key) and not has_expired_floor_fn(key, now):
+                    continue
+                re_invalidate_keys.add(key)
+
+            prev = batch_updates.get(key)
+            if prev is None:
+                batch_updates[key] = (view, changed, depth_changed, now)
+            else:
+                batch_updates[key] = (view, prev[1] or changed, prev[2] or depth_changed, now)
+
+        if invalidated_keys:
+            bus.invalidate(invalidated_keys)
+
+        t_parse_end = perf_ns()
+        check_top_delta = max(0, self._stage_check_top_ns - check_top_before)
+        parse_ns = max(0, (t_parse_end - t0) - check_top_delta)
+        cand_ns = check_top_delta
+        cand_updates = 0
+
+        if batch_updates:
+            tc0 = perf_ns()
+            if self._router is not None:
+                if re_invalidate_keys:
+                    with self._lock:
+                        for mk in re_invalidate_keys:
+                            self._invalidate_eval(mk)
+                for key, (view, changed, depth_changed, published_at) in batch_updates.items():
+                    cand_updates += 1
+                    self._router._update_candidates(
+                        key, view, published_at, depth_changed=depth_changed, changed=changed)
+            else:
+                # 锁外收集 peer 并集，准备 Lock 2 单次批量采集。
+                peer_info: dict[str, tuple] = {}
+                all_needed_peers: set[str] = set()
+                stale_keys: list[str] = []
+                for key, (view, changed, depth_changed, published_at) in batch_updates.items():
+                    if not fresh_book(view, published_at, 1.0) or not self._fresh_mono_receipt(view, 1.0):
+                        stale_keys.append(key)
+                        re_invalidate_keys.add(key)
+                        continue
+                    graph_obj, peers, max_skew_ms = bus.peer_snapshot(key)
+                    if not peers:
+                        continue
+                    peer_info[key] = (graph_obj, peers, max_skew_ms)
+                    all_needed_peers.update(peers)
+
+                # Lock 2：单次批量 _invalidate_eval + 一次性采集全部 peer 共享快照。
+                shared_snap: dict[str, tuple] = {}
+                shared_future: set[str] = set()
+                gen = 0
+                if re_invalidate_keys or peer_info:
+                    with self._lock:
+                        for mk in re_invalidate_keys:
+                            self._invalidate_eval(mk)
+                        for key in peer_info:
+                            self._invalidate_eval(key)
+                        gen = self._eval_gen
+                        for mk in all_needed_peers:
+                            entry, fut = self._collect_snap_entry_locked(mk, now)
+                            if entry is not None:
+                                shared_snap[mk] = entry
+                            elif fut:
+                                shared_future.add(mk)
+
+                # 锁外阶段 2：逐 key 调 bus.update；全部完成后再统一采样 had_active 与 half_margin。
+                for key in stale_keys:
+                    bus.clear_key(key)
+                updated_keys: list[str] = []
+                for key, (graph_obj, peers, max_skew_ms) in peer_info.items():
+                    view, changed, depth_changed, published_at = batch_updates[key]
+                    cand_updates += 1
+                    if key not in shared_snap:
+                        bus.clear_key(key)
+                        continue
+                    bus.update(
+                        key,
+                        view.received_at,
+                        self.read_books,
+                        published_at,
+                        fast_snap=shared_snap,
+                        token_factory=BookToken,
+                        depth_changed=depth_changed,
+                        changed=changed,
+                    )
+                    updated_keys.append(key)
+                new_eval_states: dict[str, tuple] = {}
+                _nextafter = math.nextafter
+                _ninf = -math.inf
+                for key in updated_keys:
+                    graph_obj, peers, max_skew_ms = peer_info[key]
+                    view, _changed, _depth_changed, published_at = batch_updates[key]
+                    has_future_peer = any(mk != key and mk in shared_future for mk in peers)
+                    if not has_future_peer and math.isfinite(max_skew_ms) and max_skew_ms > 0:
+                        had_active = has_active_fn(key)
+                        my_entry = shared_snap[key]
+                        my_ms = my_entry[4]
+                        min_fresh_until = _nextafter(
+                            (view.received_at if view.received_at <= view.exchange_at else view.exchange_at) + 1.0,
+                            _ninf,
+                        )
+                        half_margin = max_skew_ms * 0.5
+                        for mk in peers:
+                            if mk == key:
+                                continue
+                            entry = shared_snap.get(mk)
+                            if entry is None:
+                                continue
+                            pv = entry[1]
+                            peer_exp = _nextafter(
+                                (pv.received_at if pv.received_at <= pv.exchange_at else pv.exchange_at) + 1.0,
+                                _ninf,
+                            )
+                            if peer_exp < min_fresh_until:
+                                min_fresh_until = peer_exp
+                            diff = abs(my_ms - entry[4])
+                            margin = (max_skew_ms - diff) * 0.5 if diff <= max_skew_ms else (diff - max_skew_ms) * 0.5
+                            if margin < half_margin:
+                                half_margin = margin
+                        if half_margin > 0:
+                            new_eval_states[key] = (
+                                graph_obj,
+                                max_skew_ms,
+                                (view.shard_epoch, view.slot_epoch),
+                                published_at,
+                                my_ms,
+                                min_fresh_until,
+                                half_margin,
+                                had_active,
+                            )
+
+                # Lock 3：单次批量回写 _eval_state。
+                if new_eval_states:
+                    with self._lock:
+                        if self._eval_gen == gen:
+                            cur_edges = bus._edges
+                            for key, st_tuple in new_eval_states.items():
+                                if st_tuple[0] is cur_edges:
+                                    self._eval_state[key] = st_tuple
+            cand_ns += max(0, perf_ns() - tc0)
+        elif re_invalidate_keys:
+            with self._lock:
+                for mk in re_invalidate_keys:
+                    self._invalidate_eval(mk)
+
+        if frames_handled or cand_updates:
+            self._record_stage_timing(parse_ns, cand_ns, frames_handled, cand_updates)
+
+    _on_book_batch._accepts_fast_records = True
+
+    def _on_book_batch_legacy(self, _batch_mono_ns: int, _batch_flags: int, records: list[dict]) -> None:
         perf_ns = time.perf_counter_ns
         t0 = perf_ns()
         ipc_arrival_mono = self._mono()
@@ -1467,16 +1916,28 @@ class MdBooks:
         frames_handled = 0
 
         for rec in records:
-            idx = rec['idx']
-            slot_epoch = rec['slot_epoch']
-            rust_se = rec['rust_shard_epoch']
-            kind = rec['record_kind']
-            rflags = rec['record_flags']
-            recv_mono = rec['recv_mono_ns'] / 1_000_000_000
-            recv_wall = rec['recv_wall_ns'] / 1_000_000_000
-            exch_ms = int(rec['exch_ms'])
-            exch_at = exch_ms / 1000.0
-            revision = int(rec['revision'])
+            if isinstance(rec, tuple):
+                kind = rec[0]
+                idx = rec[1]
+                slot_epoch = rec[2]
+                rust_se = rec[3]
+                rflags = rec[4]
+                revision = int(rec[5])
+                recv_mono = rec[6] / 1_000_000_000
+                recv_wall = rec[7] / 1_000_000_000
+                exch_ms = int(rec[8])
+                exch_at = exch_ms / 1000.0
+            else:
+                idx = rec['idx']
+                slot_epoch = rec['slot_epoch']
+                rust_se = rec['rust_shard_epoch']
+                kind = rec['record_kind']
+                rflags = rec['record_flags']
+                recv_mono = rec['recv_mono_ns'] / 1_000_000_000
+                recv_wall = rec['recv_wall_ns'] / 1_000_000_000
+                exch_ms = int(rec['exch_ms'])
+                exch_at = exch_ms / 1000.0
+                revision = int(rec['revision'])
 
             with self._lock:
                 if not self._connected:
@@ -1505,8 +1966,11 @@ class MdBooks:
 
                 old = slot.view
                 if kind == L.RECORD_KIND_TOP:
-                    raw_bids = tuple(rec['bids'])
-                    raw_asks = tuple(rec['asks'])
+                    if isinstance(rec, tuple):
+                        raw_bids, raw_asks = _split_levels_blob(rec[13], rec[9], rec[10])
+                    else:
+                        raw_bids = tuple(rec['bids'])
+                        raw_asks = tuple(rec['asks'])
                     if not raw_bids or not raw_asks:
                         continue
                     view = _LazyBookView(
@@ -2654,7 +3118,7 @@ class HybridWsRouter:
                         except Exception:
                             self._shadow_callback_errors += 1
 
-    def _on_book_batch(self, batch_mono_ns: int, batch_flags: int, records: list[dict]) -> None:
+    def _on_book_batch(self, batch_mono_ns: int, batch_flags: int, records: list) -> None:
         if self.live_md is not None and self.shadow_md is None:
             self.live_md._on_book_batch(batch_mono_ns, batch_flags, records)
             return
@@ -2666,7 +3130,8 @@ class HybridWsRouter:
         with self.live_md._lock:
             live_ids = set(self.live_md._idx_to_key)
         for rec in records:
-            if rec['idx'] in live_ids:
+            rec_idx = rec[1] if isinstance(rec, tuple) else rec['idx']
+            if rec_idx in live_ids:
                 live_recs.append(rec)
             else:
                 shadow_recs.append(rec)
@@ -2674,6 +3139,8 @@ class HybridWsRouter:
             self.live_md._on_book_batch(batch_mono_ns, batch_flags, live_recs)
         if shadow_recs:
             self.shadow_md._on_book_batch(batch_mono_ns, batch_flags, shadow_recs)
+
+    _on_book_batch._accepts_fast_records = True
 
     def _on_slot_event(self, ev: dict) -> None:
         if self.live_md is not None:

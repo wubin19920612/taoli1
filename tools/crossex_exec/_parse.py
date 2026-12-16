@@ -19,6 +19,11 @@ def stage15_perf_fast_path_enabled():
     return os.environ.get('CROSSEX_STAGE15_PERF_FAST_PATH', '1') != '0'
 
 
+def stage3_perf_fast_path_enabled():
+    """阶段 3A CPU/唤醒优化总开关（动态读取，默认开启；设 '0' 100% 退回 7a31d7b 基线语义）。"""
+    return os.environ.get('CROSSEX_STAGE3_PERF_FAST_PATH', '1') != '0'
+
+
 class _MissingSentinel:
     """不可被 copy/deepcopy 复制成新实例的缺键哨兵，用于在 Store 与 FakeDatabase 上精确区分键不存在与 JSON null/false/[]。"""
     __slots__ = ()
