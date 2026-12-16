@@ -1640,6 +1640,8 @@ def create_app(
                 "loop-stall-watchdog", loop_stall_watchdog.run, restart=False, critical=False,
             )
         if start_background_workers:
+            # 在任何后台 worker 与辅助连接启动前预完成 mobile_push_devices 建表迁移，避免与后台查询或首个 HTTP 写事务撞锁，同时保留关闭后台时的懒迁移语义
+            await app.state.mobile_push_repo._ensure_schema()
             binance_adapter = next((a for a in exchange_adapters if a.name == "binance"), None)
             schedule_fetcher = getattr(binance_adapter, "fetch_trading_schedule", None)
             if schedule_fetcher is not None and (

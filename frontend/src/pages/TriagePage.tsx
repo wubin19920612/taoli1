@@ -24,6 +24,7 @@ import {
   Select,
   Space,
   Spin,
+  Switch,
   Table,
   Tag,
   Tooltip,
@@ -238,6 +239,7 @@ export function TriagePage() {
   const [searchKeyword, setSearchKeyword] = useState("");
   const [hours, setHours] = useState<number>(24);
   const [targetRr, setTargetRr] = useState<number>(2.0);
+  const [dossierAutoRefresh, setDossierAutoRefresh] = useState<boolean>(false);
   const [presetOverride, setPresetOverride] = useState<AstroDraftPresetOverride | null>(null);
   const presetNonceRef = useRef(0);
 
@@ -269,6 +271,7 @@ export function TriagePage() {
   const signalsAbortRef = useRef<AbortController | null>(null);
   const dossierSeqRef = useRef(0);
   const dossierAbortRef = useRef<AbortController | null>(null);
+  const dossierInFlightRef = useRef(false);
   const lastQueryIdRef = useRef<string>("");
   const activeQueryRef = useRef<TriageDossierQuery | null>(activeQuery);
   activeQueryRef.current = activeQuery;
@@ -316,8 +319,12 @@ export function TriagePage() {
   }, []);
 
   const loadDossier = useCallback(
-    async (query: TriageDossierQuery | null, opts: { hoursOverride?: number; forceRefresh?: boolean } = {}) => {
+    async (
+      query: TriageDossierQuery | null,
+      opts: { hoursOverride?: number; forceRefresh?: boolean; silent?: boolean } = {}
+    ) => {
       if (!query) {
+        dossierInFlightRef.current = false;
         setDossier(null);
         setSelectedDraft(null);
         setDossierError(null);
@@ -326,14 +333,20 @@ export function TriagePage() {
       }
       const nextId = queryIdentityKey(query);
       const switchedTarget = nextId !== lastQueryIdRef.current;
+      if (opts.silent && !switchedTarget && dossierInFlightRef.current) {
+        return;
+      }
       lastQueryIdRef.current = nextId;
 
       const seq = ++dossierSeqRef.current;
       dossierAbortRef.current?.abort();
       const controller = new AbortController();
       dossierAbortRef.current = controller;
-      setDossierLoading(true);
-      setDossierError(null);
+      dossierInFlightRef.current = true;
+      if (!opts.silent) {
+        setDossierLoading(true);
+        setDossierError(null);
+      }
       if (switchedTarget) {
         // 切换目标信号/草案时立即清空旧研判单并关闭抽屉，彻底杜绝跨标的误操作
         setDossier(null);
@@ -356,17 +369,23 @@ export function TriagePage() {
         if (seq !== dossierSeqRef.current) return;
         setDossier(dosResp);
         setSelectedDraft(draftResp);
+        setDossierError(null);
         if (draftResp && draftResp.source === "event_intel_hmac") {
           setDrawerOpen(true);
         }
       } catch (err) {
         if (controller.signal.aborted || seq !== dossierSeqRef.current) return;
-        setDossier(null);
-        setSelectedDraft(null);
-        setDrawerOpen(false);
+        if (!opts.silent) {
+          setDossier(null);
+          setSelectedDraft(null);
+          setDrawerOpen(false);
+        }
         setDossierError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (seq === dossierSeqRef.current) setDossierLoading(false);
+        if (seq === dossierSeqRef.current) {
+          dossierInFlightRef.current = false;
+          if (!opts.silent) setDossierLoading(false);
+        }
       }
     },
     [hours, targetRr]
@@ -405,9 +424,27 @@ export function TriagePage() {
   useEffect(() => {
     void loadDossier(activeQuery, { hoursOverride: hours });
     return () => {
+      dossierInFlightRef.current = false;
       dossierAbortRef.current?.abort();
     };
   }, [activeQuery, hours, targetRr, loadDossier]);
+
+  // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单抽屉打开时自动暂停）
+  useEffect(() => {
+    if (!dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen) return;
+    const stop = startAdaptivePoll(
+      () => {
+        if (dossierInFlightRef.current) return;
+        const latest = activeQueryRef.current;
+        if (!latest) return;
+        void loadDossier(latest, { hoursOverride: hours, silent: true });
+      },
+      { activeMs: 10_000, blurredMs: 30_000, refreshOnVisible: true }
+    );
+    return () => {
+      stop();
+    };
+  }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, hours, loadDossier]);
 
   // P1-4：切换反手或同币横向 PK 路线时必须构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
@@ -950,13 +987,28 @@ export function TriagePage() {
             刷新队列
           </Button>
           {dossier ? (
-            <Button
-              icon={<SyncOutlined />}
-              loading={dossierLoading}
-              onClick={() => void loadDossier(activeQuery, { forceRefresh: true })}
-            >
-              强刷实时盘口
-            </Button>
+            <>
+              <Tooltip title="开启后每 10 秒静默刷新当前研判盘口与平衡点（打开建卡抽屉或切到后台时自动暂停）">
+                <Space size={6} align="center" style={{ padding: "0 4px" }}>
+                  <Switch
+                    size="small"
+                    aria-label="详情自动刷新10s"
+                    checked={dossierAutoRefresh}
+                    onChange={setDossierAutoRefresh}
+                  />
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    自动刷新 10s{dossierAutoRefresh && (drawerOpen || mutesDrawerOpen) ? "（暂停）" : ""}
+                  </Typography.Text>
+                </Space>
+              </Tooltip>
+              <Button
+                icon={<SyncOutlined />}
+                loading={dossierLoading}
+                onClick={() => void loadDossier(activeQuery, { forceRefresh: true })}
+              >
+                强刷实时盘口
+              </Button>
+            </>
           ) : null}
         </div>
       </header>
