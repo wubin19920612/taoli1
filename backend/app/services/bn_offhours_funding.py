@@ -784,9 +784,12 @@ class BnOffhoursFundingMonitor:
         ):
             return
         try:
+            journal_only = bool(
+                getattr(getattr(self.notifier, "config", None), "journal_only", False)
+            )
             await self.notifier.send_text(
                 alert_text(c, depth, cfg),
-                record_mobile=False,
+                record_mobile=journal_only,
                 kind="bn_offhours_funding",
                 symbol=c.bn.symbol,
                 level="normal",

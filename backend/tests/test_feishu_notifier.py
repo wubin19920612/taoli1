@@ -720,3 +720,144 @@ async def test_webhook_connect_error_and_invalid_json_redact_secret_url() -> Non
     assert secret_token not in str(json_exc.value)
     assert json_exc.value.__cause__ is None
     assert json_exc.value.__suppress_context__ is True
+
+
+
+@pytest.mark.asyncio
+async def test_journal_only_mode_skips_feishu_http_but_records_mobile_and_pingdeck_events() -> None:
+    """FEISHU_WEBHOOK_ENABLED=false（journal_only=True）时跳过飞书 HTTP POST，照常落库供 PingDeck 桥接与 App 推送消费。"""
+    import httpx
+    from app.services.eqn_news import EqnNewsMonitor
+
+    recorded: list[dict] = []
+    pushed: list[tuple] = []
+
+    class _FakeRepo:
+        async def record(self, **kwargs):
+            recorded.append(kwargs)
+
+    class _FakePush:
+        def queue_big_spread(self, title, body, symbol):
+            pushed.append(("big_spread", title, symbol))
+
+        def queue_feishu(self, kind, title, body, urgent=False):
+            pushed.append(("feishu", kind, title, urgent))
+
+    def _forbid_http(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"journal_only 模式下严禁向飞书发起 HTTP 请求: {request.url}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_forbid_http)) as client:
+        notifier = FeishuNotifier(
+            FeishuConfig(webhook_url="", journal_only=True),
+            client=client,
+        )
+        notifier.event_repo = _FakeRepo()
+        notifier.mobile_push = _FakePush()  # type: ignore[attr-defined]
+        assert notifier.can_send_text is True
+
+        await notifier.send_alert(AlertRule(name="FF spread"), make_opportunity(), prebuilt_text="价差告警正文")
+        await notifier.send_text("[币安] 公告\n标题：下架公告", kind="announcement", symbol="PNUTUSDT")
+
+        # EqnNewsMonitor 在 journal_only 模式下也不得请求飞书 Webhook，但仍落库
+        eqn = EqnNewsMonitor(None, notifier)  # type: ignore[arg-type]
+        await eqn._deliver("【方程式·价格异动】BTC 60s 涨 3%")
+        await notifier.aclose()
+
+    assert len(recorded) == 3
+    assert {r["kind"] for r in recorded} == {"spread", "announcement", "eqn_news"}
+    assert len(pushed) == 3
+
+
+def test_settings_feishu_webhook_enabled_flag_and_app_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """FEISHU_WEBHOOK_ENABLED=false 与 FEISHU_LIVE_SEND_ENABLED 组合语义校验（默认关闭时绝不误开 journal_only）。"""
+    from app.core.config import get_settings
+    from app.main import create_app
+
+    get_settings.cache_clear()
+    try:
+        # 1) LIVE=true + WEBHOOK=false -> journal_only=True, webhook_url="", can_send_text=True
+        monkeypatch.setenv("FEISHU_LIVE_SEND_ENABLED", "true")
+        monkeypatch.setenv("FEISHU_WEBHOOK_ENABLED", "false")
+        monkeypatch.setenv("FEISHU_WEBHOOK_URL", "https://open.feishu.cn/open-apis/bot/v2/hook/secret-demo")
+        s_journal = get_settings()
+        assert s_journal.feishu_live_send_enabled is True
+        assert s_journal.feishu_webhook_enabled is False
+        app_journal = create_app(settings=s_journal, start_collector=False, start_background_workers=False)
+        assert app_journal.state.feishu_notifier.config.journal_only is True
+        assert app_journal.state.feishu_notifier.config.webhook_url == ""
+        assert app_journal.state.feishu_notifier.can_send_text is True
+
+        # 2) LIVE=false + WEBHOOK=false -> journal_only=False, can_send_text=False
+        get_settings.cache_clear()
+        monkeypatch.setenv("FEISHU_LIVE_SEND_ENABLED", "false")
+        monkeypatch.setenv("FEISHU_WEBHOOK_ENABLED", "false")
+        s_off = get_settings()
+        app_off = create_app(settings=s_off, start_collector=False, start_background_workers=False)
+        assert app_off.state.feishu_notifier.config.journal_only is False
+        assert app_off.state.feishu_notifier.can_send_text is False
+    finally:
+        get_settings.cache_clear()
+
+
+
+@pytest.mark.asyncio
+async def test_journal_only_redacts_configured_secrets_and_options_monitor_gates_record_mobile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """二轮红队 P1-2 / P2-3 回归：journal_only 仍脱敏 .env 飞书密钥，且 OptionsRadarMonitor 诚实报告未配 Webhook 并按 record_mobile 门控。"""
+    from app.core.config import get_settings
+    from app.main import create_app
+    from app.models.options_monitor import OptionsMonitorSettings
+    from app.services.options.monitor_service import OptionsRadarMonitor
+
+    secret_hook = "https://open.feishu.cn/open-apis/bot/v2/hook/secret-journal-998877"
+    secret_sign = "super-feishu-sign-secret-xyz"
+    get_settings.cache_clear()
+    try:
+        monkeypatch.setenv("FEISHU_LIVE_SEND_ENABLED", "true")
+        monkeypatch.setenv("FEISHU_WEBHOOK_ENABLED", "false")
+        monkeypatch.setenv("FEISHU_WEBHOOK_URL", secret_hook)
+        monkeypatch.setenv("FEISHU_SECRET", secret_sign)
+        s = get_settings()
+        app = create_app(settings=s, start_collector=False, start_background_workers=False)
+        notifier = app.state.feishu_notifier
+        assert notifier.config.webhook_url == ""
+        assert notifier.config.journal_only is True
+
+        captured: list[dict] = []
+
+        class _CaptureRepo:
+            async def record(self, **kwargs):
+                captured.append(kwargs)
+
+        notifier.event_repo = _CaptureRepo()
+        # 即使 announcement 保留普通外链（keep_links=True），也必须彻底脱敏配置里的 Webhook URL 与签名密钥
+        await notifier.send_text(
+            f"[币安] 公告\n标题：测试脱敏\n回调 {secret_hook} 密钥 {secret_sign}",
+            kind="announcement",
+        )
+        await notifier.aclose()
+        assert len(captured) == 1
+        assert secret_hook not in captured[0]["body"]
+        assert secret_sign not in captured[0]["body"]
+
+        # OptionsRadarMonitor 在 journal_only=True, webhook_configured=False 下：
+        # 1) record_mobile=False -> shadow；record_mobile=True -> live
+        # 2) send_test_notify 明确拦截不伪造发送成功
+        mon = OptionsRadarMonitor(
+            repo=None,  # type: ignore[arg-type]
+            put_service=None,  # type: ignore[arg-type]
+            radar_service=None,  # type: ignore[arg-type]
+            feishu_notifier=notifier,
+            env_monitor_enabled=True,
+            env_notify_enabled=True,
+            feishu_live_send_enabled=True,
+            feishu_webhook_configured=False,
+            feishu_journal_only=True,
+        )
+        assert mon.effective_mode(OptionsMonitorSettings(enabled=True, record_mobile=False), settings_corrupted=False) == "shadow"
+        assert mon.effective_mode(OptionsMonitorSettings(enabled=True, record_mobile=True), settings_corrupted=False) == "live"
+        test_res = await mon.send_test_notify()
+        assert test_res.ok is False and test_res.delivery_status == "failed"
+    finally:
+        get_settings.cache_clear()

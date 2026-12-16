@@ -1547,7 +1547,10 @@ def create_app(
         preadd_notifier = getattr(app.state, "feishu_notifier", None)
         preadd_alert_sender = (
             preadd_notifier.send_text
-            if getattr(getattr(preadd_notifier, "config", None), "webhook_url", "")
+            if (
+                getattr(preadd_notifier, "can_send_text", False)
+                or getattr(getattr(preadd_notifier, "config", None), "webhook_url", "")
+            )
             else None
         )
         app.state.astro_preadd_service = AstroPreaddService(
@@ -1604,7 +1607,12 @@ def create_app(
                 feishu_live_send_enabled=app_settings.feishu_live_send_enabled,
                 feishu_webhook_configured=bool(
                     app_settings.feishu_live_send_enabled
+                    and app_settings.feishu_webhook_enabled
                     and app_settings.feishu_webhook_url.strip()
+                ),
+                feishu_journal_only=bool(
+                    app_settings.feishu_live_send_enabled
+                    and not app_settings.feishu_webhook_enabled
                 ),
             )
         except Exception as exc:  # noqa: BLE001 - 可选监控初始化失败绝不阻断主应用启动
@@ -2179,11 +2187,16 @@ def create_app(
         [GateAccountPositionProvider(gate_twap_client)]
     )
     app.state.feishu_live_send_enabled = app_settings.feishu_live_send_enabled
-    feishu_text_send_enabled = app_settings.feishu_live_send_enabled
+    feishu_webhook_send_enabled = (
+        app_settings.feishu_live_send_enabled and app_settings.feishu_webhook_enabled
+    )
+    feishu_journal_only = (
+        app_settings.feishu_live_send_enabled and not app_settings.feishu_webhook_enabled
+    )
     app.state.feishu_notifier = FeishuNotifier(
         FeishuConfig(
-            webhook_url=app_settings.feishu_webhook_url if feishu_text_send_enabled else "",
-            secret=app_settings.feishu_secret if feishu_text_send_enabled else "",
+            webhook_url=app_settings.feishu_webhook_url if feishu_webhook_send_enabled else "",
+            secret=app_settings.feishu_secret if feishu_webhook_send_enabled else "",
             app_id=app_settings.feishu_app_id if app_settings.feishu_live_send_enabled else "",
             app_secret=app_settings.feishu_app_secret if app_settings.feishu_live_send_enabled else "",
             alert_chat_id=app_settings.feishu_alert_chat_id if app_settings.feishu_live_send_enabled else "",
@@ -2194,6 +2207,12 @@ def create_app(
             ],
             phone_user_id_type=app_settings.feishu_phone_user_id_type,
             phone_enabled=app_settings.feishu_live_send_enabled and app_settings.feishu_phone_enabled,
+            journal_only=feishu_journal_only,
+            redact_secrets=(
+                tuple(s for s in (app_settings.feishu_webhook_url, app_settings.feishu_secret) if s)
+                if app_settings.feishu_live_send_enabled
+                else ()
+            ),
         )
     )
     app.add_middleware(

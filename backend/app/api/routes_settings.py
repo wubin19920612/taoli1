@@ -62,7 +62,10 @@ async def premium_index_alert_status(request: Request) -> dict:
     running = bool(
         monitor is not None and settings.multi_exchange_premium_alert_enabled
         and request.app.state.feishu_live_send_enabled
-        and getattr(getattr(notifier, "config", None), "webhook_url", "")
+        and (
+            getattr(notifier, "can_send_text", False)
+            or getattr(getattr(notifier, "config", None), "webhook_url", "")
+        )
     )
     return {"running": running, **(monitor.status if monitor else {})}
 

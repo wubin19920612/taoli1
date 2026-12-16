@@ -487,8 +487,9 @@ class MultiExchangePremiumMonitor:
             while not stop_event.is_set():
                 try:
                     notifier = self.app.state.feishu_notifier
-                    if self.app.state.feishu_live_send_enabled and getattr(
-                        getattr(notifier, "config", None), "webhook_url", ""
+                    if self.app.state.feishu_live_send_enabled and (
+                        getattr(notifier, "can_send_text", False)
+                        or getattr(getattr(notifier, "config", None), "webhook_url", "")
                     ):
                         await self.run_once()
                 except Exception:

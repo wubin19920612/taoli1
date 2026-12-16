@@ -812,6 +812,11 @@ class SemiSignalRepository:
                     )
                     old_pushed_count = old_wave_count if inferred_delivered else 0
                     old_first_pushed_ms = old_first_ms if old_pushed_count > 0 else None
+                old_cycle_delivered = bool(old_raw_metrics.get("_cycle_delivered"))
+                old_delivered_net = _finite_float(old_raw_metrics.get("_last_delivered_net_edge_pct"))
+                old_delivered_ended_ms = _valid_epoch_ms(old_raw_metrics.get("_last_delivered_ended_at_ms"))
+                old_delivered_end_status = str(old_raw_metrics.get("_last_delivered_end_status") or "")
+                old_delivered_has_delist = bool(old_raw_metrics.get("_last_delivered_has_delisting"))
                 old_pushed_net = old_raw_metrics.get(
                     "_last_pushed_net_edge_pct",
                     old_raw_metrics.get("conservative_net_edge_pct", old_raw_metrics.get("net_edge_pct")),
@@ -855,6 +860,13 @@ class SemiSignalRepository:
                     silent_metrics["_wave_pushed_count"] = old_pushed_count
                     silent_metrics["_wave_first_pushed_at_ms"] = old_first_pushed_ms
                     silent_metrics["_active_on_pingdeck"] = old_active_on_pd
+                    silent_metrics["_cycle_delivered"] = old_cycle_delivered
+                    if old_delivered_net is not None:
+                        silent_metrics["_last_delivered_net_edge_pct"] = old_delivered_net
+                    if old_delivered_ended_ms is not None:
+                        silent_metrics["_last_delivered_ended_at_ms"] = old_delivered_ended_ms
+                        silent_metrics["_last_delivered_end_status"] = old_delivered_end_status
+                        silent_metrics["_last_delivered_has_delisting"] = old_delivered_has_delist
                     silent_metrics["_wave_last_seen_at_ms"] = ts
                     await self.db.execute(
                         """
@@ -919,6 +931,27 @@ class SemiSignalRepository:
                     pushed_metrics["_wave_pushed_count"] = next_pushed_count
                     pushed_metrics["_wave_first_pushed_at_ms"] = next_first_pushed_ms
                     pushed_metrics["_active_on_pingdeck"] = old_active_on_pd
+                    # 仅在线升级延续当次激活送达位；非活跃重激活开启新周期，必须等待实际送达成功才置 True
+                    pushed_metrics["_cycle_delivered"] = old_cycle_delivered if is_live_active else False
+                    if old_delivered_net is not None:
+                        pushed_metrics["_last_delivered_net_edge_pct"] = old_delivered_net
+                    # 若旧活跃周期曾真实送达且自然过期未经过 mark_pending_dismiss，在被重激活覆写前先固化其终态
+                    if (
+                        (not is_live_active)
+                        and existing["status"] == "ACTIVE"
+                        and int(existing["expires_at_ms"]) <= ts
+                        and old_cycle_delivered
+                    ):
+                        prev_delist = any(
+                            isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE for f in old_red_flags
+                        )
+                        pushed_metrics["_last_delivered_ended_at_ms"] = int(existing["expires_at_ms"])
+                        pushed_metrics["_last_delivered_end_status"] = "EXPIRED"
+                        pushed_metrics["_last_delivered_has_delisting"] = prev_delist
+                    elif old_delivered_ended_ms is not None:
+                        pushed_metrics["_last_delivered_ended_at_ms"] = old_delivered_ended_ms
+                        pushed_metrics["_last_delivered_end_status"] = old_delivered_end_status
+                        pushed_metrics["_last_delivered_has_delisting"] = old_delivered_has_delist
                     pushed_metrics["_wave_last_seen_at_ms"] = ts
                     next_ver = int(existing["source_version"]) + 1
                     # 过期/失效路线重新激活时重置 created_at_ms，避免历史 created_at_ms 造成 TTL 显示失真；同脉冲升级则保留原 created_at_ms
@@ -959,6 +992,7 @@ class SemiSignalRepository:
                 init_metrics["_wave_pushed_count"] = 0
                 init_metrics["_wave_first_pushed_at_ms"] = None
                 init_metrics["_active_on_pingdeck"] = False
+                init_metrics["_cycle_delivered"] = False
                 init_metrics["_wave_last_seen_at_ms"] = ts
                 await self.db.execute(
                     """
@@ -1056,6 +1090,124 @@ class SemiSignalRepository:
             rows = await cur.fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    async def list_latest_delivered_by_group(
+        self,
+        strategy_type: str,
+        symbols: list[str],
+        *,
+        now_ms: int,
+    ) -> dict[str, dict[str, Any]]:
+        """批量查询指定策略与币种最近一条已实际送达 PingDeck 且已结束的历史记录，驱动同币重推冷却。"""
+        norm_syms = sorted({str(s).upper() for s in symbols if s})
+        if not norm_syms:
+            return {}
+        placeholders = ",".join("?" for _ in norm_syms)
+        async with self._lock, self.db.execute(
+            f"""
+            SELECT symbol, status, delivery_state, dismiss_reason,
+                   expires_at_ms, updated_at_ms, metrics_json, red_flags_json
+            FROM semi_signals
+            WHERE strategy_type = ?
+              AND UPPER(symbol) IN ({placeholders})
+            """,
+            (strategy_type, *norm_syms),
+        ) as cur:
+            rows = await cur.fetchall()
+
+        latest: dict[str, dict[str, Any]] = {}
+        latest_dismissed_ms: dict[str, int] = {}
+        for row in rows:
+            status = str(row["status"] or "")
+            exp_ms = int(row["expires_at_ms"])
+            upd_ms = int(row["updated_at_ms"])
+            sym_u = str(row["symbol"]).upper()
+            raw_metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else {}
+            if not isinstance(raw_metrics, dict):
+                raw_metrics = {}
+            raw_flags = json.loads(row["red_flags_json"]) if row["red_flags_json"] else []
+            row_has_delisting = any(
+                isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE
+                for f in (raw_flags if isinstance(raw_flags, list) else [])
+            )
+
+            # 独立追踪同币最近一次手动静音/DISMISSED 时刻（不受是否送达过滤），避免旧路线 INVALIDATED 反向锁死刚解除静音的币
+            if status == "DISMISSED":
+                dis_ts = _valid_epoch_ms(raw_metrics.get("_last_delivered_ended_at_ms"))
+                if dis_ts is None or str(raw_metrics.get("_last_delivered_end_status") or "") != "DISMISSED":
+                    dis_ts = min(exp_ms, upd_ms)
+                prev_dis = latest_dismissed_ms.get(sym_u)
+                if prev_dis is None or dis_ts > prev_dis:
+                    latest_dismissed_ms[sym_u] = dis_ts
+
+            # 跳过仍在有效期内的活跃信号（已在 active_by_group 处理）
+            if status == "ACTIVE" and exp_ms > now_ms:
+                continue
+
+            has_cycle_tracking = "_cycle_delivered" in raw_metrics
+            cand_ended_ms: int | None = None
+            cand_status = status
+            cand_net: float | None = None
+            cand_delist = row_has_delisting
+
+            if has_cycle_tracking:
+                cycle_delivered = bool(raw_metrics.get("_cycle_delivered"))
+                if status == "ACTIVE" and exp_ms <= now_ms and cycle_delivered:
+                    # 当次已送达信号自然过期尚未经 mark_pending_dismiss
+                    cand_ended_ms = exp_ms
+                    cand_status = "EXPIRED"
+                    cand_net = _finite_float(
+                        raw_metrics.get(
+                            "_last_delivered_net_edge_pct",
+                            raw_metrics.get("conservative_net_edge_pct", raw_metrics.get("net_edge_pct")),
+                        )
+                    )
+                    cand_delist = row_has_delisting
+                else:
+                    # 统一读取固化后的最近真实送达终态，杜绝未送达/push_failed 或 dismiss 重试污染冷却起点与破冷却门槛
+                    cand_ended_ms = _valid_epoch_ms(raw_metrics.get("_last_delivered_ended_at_ms"))
+                    cand_status = str(raw_metrics.get("_last_delivered_end_status") or status)
+                    cand_net = _finite_float(raw_metrics.get("_last_delivered_net_edge_pct"))
+                    cand_delist = bool(raw_metrics.get("_last_delivered_has_delisting"))
+            else:
+                # 兼容升级前旧数据行（无 _cycle_delivered 追踪位）
+                if "_wave_pushed_count" in raw_metrics:
+                    delivered = (_valid_nonneg_int(raw_metrics.get("_wave_pushed_count")) or 0) > 0
+                else:
+                    delivered = (
+                        str(row["delivery_state"] or "") != "push_failed"
+                        and str(row["dismiss_reason"] or "") != "发送前已过期"
+                    )
+                if delivered:
+                    cand_ended_ms = (
+                        exp_ms
+                        if (status == "EXPIRED" or (status == "ACTIVE" and exp_ms <= now_ms))
+                        else min(exp_ms, upd_ms)
+                    )
+                    cand_net = _finite_float(
+                        raw_metrics.get(
+                            "_last_pushed_net_edge_pct",
+                            raw_metrics.get("conservative_net_edge_pct", raw_metrics.get("net_edge_pct")),
+                        )
+                    )
+
+            if cand_ended_ms is None:
+                continue
+            prev = latest.get(sym_u)
+            if prev is not None and cand_ended_ms <= int(prev["ended_at_ms"]):
+                continue
+            latest[sym_u] = {
+                "status": cand_status,
+                "ended_at_ms": cand_ended_ms,
+                "last_pushed_net_edge_pct": cand_net,
+                "has_delisting": cand_delist,
+            }
+
+        for sym_u, info in latest.items():
+            dis_ts = latest_dismissed_ms.get(sym_u)
+            if dis_ts is not None and dis_ts >= int(info["ended_at_ms"]):
+                info["status"] = "DISMISSED"
+        return latest
+
     async def list_pending_deliveries(self, *, now_ms: int, limit: int = 20) -> list[dict[str, Any]]:
         async with self._lock, self.db.execute(
             """
@@ -1082,7 +1234,7 @@ class SemiSignalRepository:
         next_status = status if status in ("EXPIRED", "INVALIDATED", "DISMISSED") else "INVALIDATED"
         async with self._lock:
             async with self.db.execute(
-                "SELECT delivery_state, source_version, metrics_json FROM semi_signals WHERE signal_id = ?",
+                "SELECT delivery_state, source_version, metrics_json, red_flags_json FROM semi_signals WHERE signal_id = ?",
                 (signal_id,),
             ) as cur:
                 row = await cur.fetchone()
@@ -1097,8 +1249,25 @@ class SemiSignalRepository:
             # 仅当卡片从未在 PingDeck 展出过时直接标 dismissed；若旧版仍在展（即便新版升级处于 pending_push），必须发远端 dismiss 防残留
             new_delivery = "pending_dismiss" if active_on_pd else "dismissed"
             next_ver = int(row["source_version"]) + 1
-            # 若升级版尚未送达就被撤旧，将展示报数回正为真实已送达次数，避免撤旧卡虚标未发出的报数
             metrics_updated = False
+            # 仅当本激活周期确实已送达时，才固化最近已送达终态（避免未送达/push_failed 覆写冷却起点，且免疫后续 dismiss 重试推高 updated_at_ms）
+            cycle_was_delivered = (
+                bool(raw_metrics.get("_cycle_delivered"))
+                if "_cycle_delivered" in raw_metrics
+                else active_on_pd
+            )
+            if cycle_was_delivered:
+                raw_flags = json.loads(row["red_flags_json"]) if row["red_flags_json"] else []
+                has_delist = any(
+                    isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE
+                    for f in (raw_flags if isinstance(raw_flags, list) else [])
+                )
+                raw_metrics["_last_delivered_ended_at_ms"] = ts
+                raw_metrics["_last_delivered_end_status"] = next_status
+                raw_metrics["_last_delivered_has_delisting"] = has_delist
+                raw_metrics["_cycle_delivered"] = False
+                metrics_updated = True
+            # 若升级版尚未送达就被撤旧，将展示报数回正为真实已送达次数，避免撤旧卡虚标未发出的报数
             if active_on_pd and row["delivery_state"] != "active_pushed" and "_wave_pushed_count" in raw_metrics:
                 delivered_cnt = _valid_positive_int(raw_metrics.get("_wave_pushed_count"))
                 if delivered_cnt is not None and raw_metrics.get("wave_trigger_count") != delivered_cnt:
@@ -1226,6 +1395,12 @@ class SemiSignalRepository:
                     raw_metrics["_wave_pushed_count"] = next_pushed
                     raw_metrics["_wave_first_pushed_at_ms"] = first_pushed
                     raw_metrics["_active_on_pingdeck"] = True
+                    raw_metrics["_cycle_delivered"] = True
+                    delivered_net = _finite_float(
+                        raw_metrics.get("conservative_net_edge_pct", raw_metrics.get("net_edge_pct"))
+                    )
+                    if delivered_net is not None:
+                        raw_metrics["_last_delivered_net_edge_pct"] = delivered_net
                     raw_metrics["first_triggered_at_ms"] = first_pushed
                     raw_metrics["wave_trigger_count"] = next_pushed
                 else:
@@ -2298,6 +2473,14 @@ class SemiSignalThresholds:
     max_depth_checks_per_round: int = 5
     max_depth_checks_per_symbol: int = 2
     route_switch_score_margin: float = 5.0
+    route_switch_urgent_score_margin: float = 15.0
+    route_switch_min_hold_seconds: float = 60.0
+    route_switch_absent_confirm_ticks: int = 3
+    repush_cooldown_seconds: float = 300.0
+    delisting_repush_cooldown_seconds: float = 1_800.0
+    repush_breakout_edge_delta_pct: float = 0.50
+    delisting_repush_breakout_edge_delta_pct: float = 2.00
+    breakout_reset_grace_seconds: float = 60.0
     invalidation_spread_ratio: float = 0.60
     invalidation_confirm_ticks: int = DEFAULT_INVALIDATION_CONFIRM_TICKS
     wave_continuity_window_seconds: int = DEFAULT_WAVE_CONTINUITY_WINDOW_SECONDS
@@ -2410,14 +2593,16 @@ class SemiSignalEngine:
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
         )
-        # 有界追踪突发偏离首次出现时间（区分 3m 脉冲与 >15m 持续结构性脱锚）
-        self._breakout_started_s: OrderedDict[str, int] = OrderedDict()
+        # 有界追踪突发偏离首次出现时间与最近确认时间（区分 3m 脉冲与 >15m 持续结构性脱锚，抗单拍闪断清零）
+        self._breakout_state: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._watch_queue: list[SemiAutoSignalCandidate] = []
         # 实时运行时静音/黑名单快照（防 evaluate 在途挂起恢复后用旧 risk_settings 复活刚屏蔽信号）
         self._runtime_mutes: dict[tuple[str, str, str], BigSpreadMute] = {}
         self._runtime_muted_exchanges: frozenset[str] = frozenset()
         # 价差回落撤旧防抖计数：signal_id -> (source_version, 连续回落拍数)，巡检末尾按活跃集合裁剪保持有界
         self._spread_drop_streaks: dict[str, tuple[int, int]] = {}
+        # 活跃路线缺席计数：(symbol, strategy_type) -> (incumbent_signal_key, 连续缺席拍数)，防单拍掉队触发 5s 乒乓切换
+        self._route_absent_streaks: dict[tuple[str, str], tuple[str, int]] = {}
 
     def sync_runtime_mutes(self, mutes: list[BigSpreadMute]) -> None:
         """由 /triage/mute 与 /triage/mutes/remove 原子同步最新屏蔽快照，阻断在途评估复活。"""
@@ -2503,17 +2688,25 @@ class SemiSignalEngine:
         return removed
 
     def _track_breakout(self, route_k: str, is_breaking_out: bool, now_s: int) -> float:
+        grace_s = max(0.0, float(self.thresholds.breakout_reset_grace_seconds))
+        state = self._breakout_state.get(route_k)
         if not is_breaking_out:
-            self._breakout_started_s.pop(route_k, None)
+            # 宽容窗口内单拍闪断/短踩 p90 不清零起点，避免长期脱锚（如下架币）永远攒不到 15m 压降线
+            if state is not None and (now_s - state[1]) > grace_s:
+                self._breakout_state.pop(route_k, None)
             return 0.0
-        started = self._breakout_started_s.get(route_k)
-        if started is None:
-            while len(self._breakout_started_s) >= MAX_BASELINE_ROUTES:
-                self._breakout_started_s.popitem(last=False)
-            self._breakout_started_s[route_k] = now_s
+        if state is None or (now_s - state[1]) > grace_s or now_s < state[0]:
+            if state is not None:
+                # 先弹出旧槽位再重新插入队尾，避免重置键滞留在 LRU 队首被立刻淘汰
+                self._breakout_state.pop(route_k, None)
+            while len(self._breakout_state) >= MAX_BASELINE_ROUTES:
+                self._breakout_state.popitem(last=False)
+            self._breakout_state[route_k] = (now_s, now_s)
             return 0.0
-        self._breakout_started_s.move_to_end(route_k)
-        return max(0.0, float(now_s - started))
+        started_s = state[0]
+        self._breakout_state[route_k] = (started_s, max(state[1], now_s))
+        self._breakout_state.move_to_end(route_k)
+        return max(0.0, float(now_s - started_s))
 
     @staticmethod
     def _is_reverse_sf(opp: Opportunity) -> bool:
@@ -2583,14 +2776,39 @@ class SemiSignalEngine:
         active_by_group: dict[tuple[str, str], list[dict[str, Any]]],
         *,
         now_ms: int,
+        suppressed_out: list[SemiAutoSignalCandidate] | None = None,
     ) -> list[SemiAutoSignalCandidate]:
-        """同币同策略最优去重折叠：每组仅保留 1 条主推路线，其余折入 alt_routes，并带防抖切换撤旧。"""
+        """同币同策略最优去重折叠：每组仅保留 1 条主推路线，其余折入 alt_routes，并带乒乓切换防抖与同币重推冷却。"""
         by_symbol: dict[str, list[SemiAutoSignalCandidate]] = {}
         for cand in candidates:
             by_symbol.setdefault(cand.symbol.upper(), []).append(cand)
 
+        # 清理本策略下已不再活跃的缺席防抖计数，保证内存严格有界
+        if self._route_absent_streaks:
+            for k in [key for key in self._route_absent_streaks if key[1] == strategy_type and key not in active_by_group]:
+                self._route_absent_streaks.pop(k, None)
+
         winners: list[SemiAutoSignalCandidate] = []
         switch_margin = max(0.0, float(self.thresholds.route_switch_score_margin))
+        urgent_switch_margin = max(switch_margin, float(self.thresholds.route_switch_urgent_score_margin))
+        min_hold_s = max(0.0, float(self.thresholds.route_switch_min_hold_seconds))
+        absent_confirm = max(1, int(self.thresholds.route_switch_absent_confirm_ticks))
+        base_cooldown_s = max(0.0, float(self.thresholds.repush_cooldown_seconds))
+        delist_cooldown_s = max(base_cooldown_s, float(self.thresholds.delisting_repush_cooldown_seconds))
+        breakout_delta_pct = max(0.0, float(self.thresholds.repush_breakout_edge_delta_pct))
+        delist_breakout_delta_pct = max(
+            breakout_delta_pct, float(self.thresholds.delisting_repush_breakout_edge_delta_pct)
+        )
+
+        # 仅对当前无活跃信号的新触发/重激活币种批量查一次近期已送达记录，避免 N+1 查询
+        cooldown_lookup_syms = [
+            sym for sym in by_symbol if not active_by_group.get((sym, strategy_type))
+        ]
+        recent_delivered: dict[str, dict[str, Any]] = {}
+        if self.repo is not None and cooldown_lookup_syms and (base_cooldown_s > 0 or delist_cooldown_s > 0):
+            recent_delivered = await self.repo.list_latest_delivered_by_group(
+                strategy_type, cooldown_lookup_syms, now_ms=now_ms
+            )
 
         for sym, group in by_symbol.items():
             # 按同路线去重（保留最高分）后降序排列
@@ -2611,10 +2829,83 @@ class SemiSignalEngine:
             if existing_primary is not None:
                 incumbent_key = str(existing_primary["signal_key"])
                 incumbent = next((c for c in ranked if c.signal_key == incumbent_key), None)
-                if incumbent is not None and best.signal_key != incumbent.signal_key:
-                    if (best.score - incumbent.score) < switch_margin:
-                        # 新挑战路线分差未过防抖阈值：保留原活跃路线，并将挑战路线刷入 alt_routes
-                        chosen = incumbent
+                incumbent_age_s = max(0.0, (now_ms - int(existing_primary["created_at_ms"])) / 1000.0)
+                if incumbent is not None:
+                    self._route_absent_streaks.pop((sym, strategy_type), None)
+                    if best.signal_key != incumbent.signal_key:
+                        req_margin = urgent_switch_margin if incumbent_age_s < min_hold_s else switch_margin
+                        if (best.score - incumbent.score) < req_margin:
+                            # 新挑战路线分差未过防抖阈值（60s 驻留期内需 >=15 分压倒性优势）：保留原活跃路线并将挑战路线刷入 alt_routes
+                            chosen = incumbent
+                else:
+                    # 原活跃路线本拍缺席（常见于单拍行情闪烁或 depth20 卡 500U 边界）：
+                    # 必须连续缺席 >= absent_confirm 拍且已满最短驻留期才允许切换，杜绝 5s 乒乓互撤刷屏
+                    prev_k, prev_cnt = self._route_absent_streaks.get((sym, strategy_type), ("", 0))
+                    absent_cnt = (prev_cnt + 1) if prev_k == incumbent_key else 1
+                    if absent_cnt < absent_confirm or incumbent_age_s < min_hold_s:
+                        self._route_absent_streaks[(sym, strategy_type)] = (incumbent_key, absent_cnt)
+                        if suppressed_out is not None:
+                            suppressed_out.append(
+                                SemiAutoSignalCandidate(
+                                    signal_id=chosen.signal_id,
+                                    signal_key=chosen.signal_key,
+                                    strategy_type=chosen.strategy_type,
+                                    tier="WATCH",
+                                    symbol=chosen.symbol,
+                                    pair_type=chosen.pair_type,
+                                    route=chosen.route,
+                                    metrics=chosen.metrics,
+                                    red_flags=chosen.red_flags,
+                                    score=chosen.score,
+                                    expires_at_ms=chosen.expires_at_ms,
+                                    created_at_ms=chosen.created_at_ms,
+                                )
+                            )
+                        continue
+                    self._route_absent_streaks.pop((sym, strategy_type), None)
+            else:
+                # 同币当前无活跃信号：校验撤旧/到期后的同币重推冷却（用户手动解除静音的 DISMISSED 不触发冷却）
+                prev_info = recent_delivered.get(sym)
+                if prev_info is not None and prev_info["status"] != "DISMISSED":
+                    cand_has_delist = any(
+                        isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE
+                        for f in chosen.red_flags
+                    )
+                    is_delisting = cand_has_delist or bool(prev_info.get("has_delisting"))
+                    cd_s = delist_cooldown_s if is_delisting else base_cooldown_s
+                    elapsed_s = (now_ms - int(prev_info["ended_at_ms"])) / 1000.0
+                    if cd_s > 0 and -5.0 <= elapsed_s < cd_s:
+                        new_net = _finite_float(
+                            chosen.metrics.get(
+                                "conservative_net_edge_pct", chosen.metrics.get("net_edge_pct")
+                            )
+                        )
+                        prev_net = _finite_float(prev_info.get("last_pushed_net_edge_pct"))
+                        req_breakout = delist_breakout_delta_pct if is_delisting else breakout_delta_pct
+                        breaks_cooldown = (
+                            new_net is not None
+                            and prev_net is not None
+                            and new_net >= prev_net + req_breakout
+                        )
+                        if not breaks_cooldown:
+                            if suppressed_out is not None:
+                                suppressed_out.append(
+                                    SemiAutoSignalCandidate(
+                                        signal_id=chosen.signal_id,
+                                        signal_key=chosen.signal_key,
+                                        strategy_type=chosen.strategy_type,
+                                        tier="WATCH",
+                                        symbol=chosen.symbol,
+                                        pair_type=chosen.pair_type,
+                                        route=chosen.route,
+                                        metrics=chosen.metrics,
+                                        red_flags=chosen.red_flags,
+                                        score=chosen.score,
+                                        expires_at_ms=chosen.expires_at_ms,
+                                        created_at_ms=chosen.created_at_ms,
+                                    )
+                                )
+                            continue
 
             alts = [c for c in ranked if c.signal_key != chosen.signal_key]
             winner = _with_alt_routes(chosen, alts)
@@ -3068,12 +3359,16 @@ class SemiSignalEngine:
             raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
             watch_items = [c for c in watch_items if not self._matches_runtime_mutes(c, filter_now)]
 
+        cooldown_suppressed: list[SemiAutoSignalCandidate] = []
         actionable = await self._dedupe_and_persist_group_winners(
             "SPREAD_REVERSION",
             raw_actionable,
             active_by_group,
             now_ms=now_ms,
+            suppressed_out=cooldown_suppressed,
         )
+        if cooldown_suppressed:
+            watch_items.extend(cooldown_suppressed)
 
         watch_items.sort(key=lambda item: item.score, reverse=True)
         self._watch_queue = watch_items[:MAX_WATCH_IN_MEMORY]

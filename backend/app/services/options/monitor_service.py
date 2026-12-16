@@ -392,6 +392,7 @@ class OptionsRadarMonitor:
         env_notify_enabled: bool = False,
         feishu_live_send_enabled: bool = False,
         feishu_webhook_configured: bool = False,
+        feishu_journal_only: bool = False,
         wall: Callable[[], float] = time.time,
         fetch_timeout_seconds: float = 20.0,
         notify_timeout_seconds: float = 12.0,
@@ -405,6 +406,7 @@ class OptionsRadarMonitor:
         self.env_notify_enabled = bool(env_notify_enabled)
         self.feishu_live_send_enabled = bool(feishu_live_send_enabled)
         self.feishu_webhook_configured = bool(feishu_webhook_configured)
+        self.feishu_journal_only = bool(feishu_journal_only)
         self.wall = wall
         self.fetch_timeout_seconds = max(0.05, float(fetch_timeout_seconds))
         self.notify_timeout_seconds = max(0.05, float(notify_timeout_seconds))
@@ -489,10 +491,13 @@ class OptionsRadarMonitor:
         """综合环境变量、配置健康度、总开关与飞书就绪态推导当前有效运行模式。"""
         if not self.env_monitor_enabled or settings_corrupted or not settings.enabled:
             return "disabled"
+        delivery_ready = self.feishu_webhook_configured or (
+            self.feishu_journal_only and bool(settings.record_mobile)
+        )
         if (
             self.env_notify_enabled
             and self.feishu_live_send_enabled
-            and self.feishu_webhook_configured
+            and delivery_ready
             and self.feishu_notifier is not None
         ):
             return "live"
@@ -654,7 +659,10 @@ class OptionsRadarMonitor:
     ) -> DeliveryStatus:
         """在无 DB 锁状态下向飞书投递已落库 `delivery_unknown` 事件，超时/未知/回写错绝不盲重发。"""
         notifier = self.feishu_notifier
-        if notifier is None or not self.feishu_live_send_enabled or not self.feishu_webhook_configured:
+        delivery_ready = self.feishu_webhook_configured or (
+            self.feishu_journal_only and bool(record_mobile)
+        )
+        if notifier is None or not self.feishu_live_send_enabled or not delivery_ready:
             try:
                 await self.repo.mark_event_failed(event_id, error_name="NotifierNotReady")
             except Exception as exc:  # noqa: BLE001

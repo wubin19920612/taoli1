@@ -79,6 +79,8 @@ class FeishuConfig:
     phone_user_ids: list[str] | None = None
     phone_user_id_type: str = "open_id"
     phone_enabled: bool = False
+    journal_only: bool = False
+    redact_secrets: tuple[str, ...] = ()
 
 
 class FeishuNotifier:
@@ -98,7 +100,12 @@ class FeishuNotifier:
 
     async def _record(self, text: str, *, kind, symbol, level):
         try:
-            secrets = (self.config.webhook_url, self.config.secret, self.config.app_secret)
+            secrets = (
+                self.config.webhook_url,
+                self.config.secret,
+                self.config.app_secret,
+                *self.config.redact_secrets,
+            )
             body = _event_text(text, secrets)
             title = next((line.strip() for line in body.splitlines() if line.strip()), "提醒")[:160]
             if kind is None and title.startswith("【方程式·"):
@@ -146,6 +153,11 @@ class FeishuNotifier:
             logger.warning("Failed to record mobile alert event")
 
     @property
+    def can_send_text(self) -> bool:
+        """是否具备文本/告警投递能力（飞书 Webhook 或仅事件库/PingDeck 桥接静默模式）。"""
+        return bool(self.config.webhook_url) or bool(self.config.journal_only)
+
+    @property
     def client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(timeout=10)
@@ -169,6 +181,17 @@ class FeishuNotifier:
         template: AlertMessageTemplateSettings | None = None,
         prebuilt_text: str | None = None,
     ) -> None:
+        if self.config.journal_only:
+            text = prebuilt_text or build_alert_message(
+                rule,
+                opportunity,
+                dashboard_url,
+                observations=observations,
+                template=template,
+            )
+            kind = "big_spread" if getattr(rule, "id", None) == BIG_SPREAD_RULE_ID else "spread"
+            self._schedule_record(text, kind=kind, symbol=opportunity.symbol)
+            return
         if not self.config.webhook_url:
             raise RuntimeError("Feishu webhook is not configured")
         payload = self._build_payload(
@@ -193,6 +216,10 @@ class FeishuNotifier:
         symbol: str | None = None,
         level: str = "normal",
     ) -> None:
+        if self.config.journal_only:
+            if record_mobile:
+                self._schedule_record(text, kind=kind, symbol=symbol, level=level)
+            return
         if not self.config.webhook_url:
             raise RuntimeError("Feishu webhook is not configured")
         payload: dict = {

@@ -79,7 +79,7 @@ class EqnNewsMonitor:
             self._failures.clear()
 
     async def _deliver(self, text: str) -> None:
-        if self.notifier.config.webhook_url:
+        if self.notifier.config.webhook_url and not getattr(self.notifier.config, "journal_only", False):
             try:
                 async with asyncio.timeout(DELIVERY_TIMEOUT_SECONDS):
                     await self.notifier.send_text(text, record_mobile=False)

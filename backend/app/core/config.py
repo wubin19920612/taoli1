@@ -83,6 +83,7 @@ class Settings:
     feishu_phone_user_id_type: str = "open_id"
     feishu_phone_enabled: bool = False
     feishu_live_send_enabled: bool = False
+    feishu_webhook_enabled: bool = True
     dashboard_password: str = ""
     account_credentials_master_key: str = ""
     history_enabled: bool = True
@@ -470,6 +471,7 @@ def get_settings() -> Settings:
         feishu_phone_user_id_type=os.getenv("FEISHU_PHONE_USER_ID_TYPE", "open_id").strip() or "open_id",
         feishu_phone_enabled=bool_env("FEISHU_PHONE_ENABLED", False),
         feishu_live_send_enabled=feishu_live_send_enabled,
+        feishu_webhook_enabled=bool_env("FEISHU_WEBHOOK_ENABLED", True),
         dashboard_password=os.getenv("DASHBOARD_PASSWORD", ""),
         account_credentials_master_key=os.getenv("ACCOUNT_CREDENTIALS_MASTER_KEY", "").strip(),
         history_enabled=bool_env("HISTORY_ENABLED", True),

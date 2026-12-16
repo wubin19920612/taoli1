@@ -628,3 +628,327 @@ def test_pingdeck_payload_renders_first_triggered_for_active_dismiss_cross_day_a
     p_dirty = render_semi_signal_pingdeck_payload(sig_dirty, is_dismiss=False, now_ms=t0_ms)
     assert _field_by_label(p_dirty, "首报时间") is None
     assert "首报 " not in p_dirty["body"]
+
+
+@pytest.mark.asyncio
+async def test_route_switch_anti_pingpong_absent_confirm_and_min_hold() -> None:
+    """复现 PNUTUSDT 6s 乒乓互切：原活跃路线单拍缺席或未满最短驻留期 60s 时绝不切走，连续缺席 3 拍且满 60s 后平稳切换。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        engine = SemiSignalEngine(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            repo=repo,
+            thresholds=SemiSignalThresholds(
+                route_switch_score_margin=5.0,
+                route_switch_min_hold_seconds=60.0,
+                route_switch_absent_confirm_ticks=3,
+            ),
+        )
+        t0 = datetime(2026, 12, 16, 14, 53, 27, tzinfo=UTC)
+        t0_ms = int(t0.timestamp() * 1000)
+
+        def _mk_route_cand(sig_id: str, sell_ex: str, score: float, ts_ms: int) -> SemiAutoSignalCandidate:
+            return SemiAutoSignalCandidate(
+                signal_id=sig_id,
+                signal_key=signal_key_for_route("SPREAD_REVERSION", "SF", "PNUTUSDT", "okx", "spot", sell_ex, "future"),
+                strategy_type="SPREAD_REVERSION",
+                tier="ACTIONABLE",
+                symbol="PNUTUSDT",
+                pair_type="SF",
+                route={
+                    "symbol": "PNUTUSDT",
+                    "pair_type": "SF",
+                    "buy_exchange": "okx",
+                    "buy_market_type": "spot",
+                    "sell_exchange": sell_ex,
+                    "sell_market_type": "future",
+                },
+                metrics={"open_spread_pct": 5.5, "conservative_net_edge_pct": 4.8},
+                red_flags=(),
+                score=score,
+                expires_at_ms=ts_ms + 180_000,
+                created_at_ms=ts_ms,
+            )
+
+        # 初始路线 okx->hyperliquid (78 分) 胜出并送达
+        hl_init = _mk_route_cand("hl-1", "hyperliquid", 78.0, t0_ms)
+        await repo.upsert_actionable(hl_init, now_ms=t0_ms)
+        await repo.record_delivery_outcome("hl-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t0_ms)
+
+        async def _active_map(ts_ms: int) -> dict[tuple[str, str], list[dict[str, Any]]]:
+            out: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for s in await repo.list_recent(active_only=True, limit=200, now_ms=ts_ms):
+                out.setdefault((str(s["symbol"]).upper(), str(s["strategy_type"])), []).append(s)
+            return out
+
+        # 6s 后：okx->hl 单拍掉队，仅 okx->bybit (65 分) 候选 -> 必须按住不切！
+        bybit_c = _mk_route_cand("bb-1", "bybit", 65.0, t0_ms + 6_000)
+        w1 = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [bybit_c], await _active_map(t0_ms + 6_000), now_ms=t0_ms + 6_000
+        )
+        assert w1 == []
+        assert (await repo.get("hl-1"))["status"] == "ACTIVE"  # type: ignore[index]
+
+        # 15s 后：两路都在，bybit 仅高出 10 分（88 vs 78，< 驻留期内压倒性门槛 15 分），仍保留原路线防抖
+        hl_15 = _mk_route_cand("hl-15", "hyperliquid", 78.0, t0_ms + 15_000)
+        bb_mid = _mk_route_cand("bb-mid", "bybit", 88.0, t0_ms + 15_000)
+        w2 = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [hl_15, bb_mid], await _active_map(t0_ms + 15_000), now_ms=t0_ms + 15_000
+        )
+        assert len(w2) == 1 and w2[0].route["sell_exchange"] == "hyperliquid"
+        assert (await repo.get("hl-1"))["status"] == "ACTIVE"  # type: ignore[index]
+
+        # 满 65s 后：okx->hl 连续缺席 1 拍、2 拍仍不切，第 3 拍缺席才平滑切换至 okx->bybit
+        for idx, offset_s in enumerate((65, 70, 75), start=1):
+            ts_i = t0_ms + offset_s * 1000
+            bb_i = _mk_route_cand(f"bb-{offset_s}", "bybit", 72.0, ts_i)
+            w_i = await engine._dedupe_and_persist_group_winners(
+                "SPREAD_REVERSION", [bb_i], await _active_map(ts_i), now_ms=ts_i
+            )
+            if idx < 3:
+                assert w_i == []
+                assert (await repo.get("hl-1"))["status"] == "ACTIVE"  # type: ignore[index]
+            else:
+                assert len(w_i) == 1 and w_i[0].route["sell_exchange"] == "bybit"
+                assert (await repo.get("hl-1"))["status"] == "INVALIDATED"  # type: ignore[index]
+                assert ("PNUTUSDT", "SPREAD_REVERSION") not in engine._route_absent_streaks
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_group_repush_cooldown_delisting_longer_cooldown_and_breakout_override() -> None:
+    """撤旧/到期后同币进入重推冷却（常规 5m / 下架币 30m），跨路线接力同样受控，显著扩容破冷却，手动解除静音与未送达不受冷却。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        engine = SemiSignalEngine(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            repo=repo,
+            thresholds=SemiSignalThresholds(
+                repush_cooldown_seconds=300.0,
+                delisting_repush_cooldown_seconds=1_800.0,
+                repush_breakout_edge_delta_pct=0.50,
+                delisting_repush_breakout_edge_delta_pct=2.00,
+            ),
+        )
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+        t0_ms = int(t0.timestamp() * 1000)
+
+        # 1) 常规币 CLOUSDT：送达后失效，2m 后常规反弹进冷却被压入 suppressed(WATCH)；扩容 +0.55% 可破冷却；满 5m 后正常放行
+        clo1 = _mk_cand(sig_id="clo-cd-1", symbol="CLOUSDT", open_pct=0.70, net_pct=0.30, now_ms=t0_ms)
+        await repo.upsert_actionable(clo1, now_ms=t0_ms)
+        await repo.record_delivery_outcome("clo-cd-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t0_ms + 500)
+        await repo.mark_pending_dismiss("clo-cd-1", status="INVALIDATED", reason="价差已回落", now_ms=t0_ms + 30_000)
+        await repo.record_delivery_outcome("clo-cd-1", expected_state="pending_dismiss", ok=True, retryable=False, now_ms=t0_ms + 31_000)
+
+        suppressed: list[SemiAutoSignalCandidate] = []
+        # 2m 后同币甚至换路线（gate->binance）常规反弹（net 0.45%，仅 +0.15% < +0.50%）：必须被同币冷却压入 WATCH
+        clo_other_route = SemiAutoSignalCandidate(
+            signal_id="clo-cd-2",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "CLOUSDT", "gate", "future", "binance", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="CLOUSDT",
+            pair_type="FF",
+            route={"symbol": "CLOUSDT", "pair_type": "FF", "buy_exchange": "gate", "buy_market_type": "future", "sell_exchange": "binance", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 0.75, "conservative_net_edge_pct": 0.45},
+            red_flags=(),
+            score=75.0,
+            expires_at_ms=t0_ms + 150_000 + 180_000,
+            created_at_ms=t0_ms + 150_000,
+        )
+        w_cool = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [clo_other_route], {}, now_ms=t0_ms + 150_000, suppressed_out=suppressed
+        )
+        assert w_cool == []
+        assert len(suppressed) == 1 and suppressed[0].tier == "WATCH"
+
+        # 2m30s 后净边际暴涨到 0.85%（+0.55% >= +0.50%）：允许破冷却重推
+        clo_break = _mk_cand(sig_id="clo-cd-3", symbol="CLOUSDT", open_pct=1.10, net_pct=0.85, now_ms=t0_ms + 180_000)
+        w_break = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [clo_break], {}, now_ms=t0_ms + 180_000
+        )
+        assert len(w_break) == 1
+
+        # 2) 下架币 PNUTUSDT：送达后到期，10m 后 +0.82% 抖动（5.33 -> 6.15）仍在 30m 冷却且未达 +2.0% 破冷却门槛 -> 压降 WATCH；31m 后放行
+        delist_flag = {"code": "DELISTING_ANNOUNCED", "severity": "warning", "title": "下架币：Bybit"}
+        pnut1 = SemiAutoSignalCandidate(
+            **{
+                **_mk_cand(sig_id="pnut-1", symbol="PNUTUSDT", open_pct=5.55, net_pct=5.33, now_ms=t0_ms).__dict__,
+                "red_flags": (delist_flag,),
+            }
+        )
+        await repo.upsert_actionable(pnut1, now_ms=t0_ms)
+        await repo.record_delivery_outcome("pnut-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t0_ms + 500)
+        await repo.mark_pending_dismiss("pnut-1", status="EXPIRED", reason="已超过有效时间窗口", now_ms=t0_ms + 180_000)
+
+        t_10m = t0_ms + 180_000 + 600_000
+        pnut_noise = SemiAutoSignalCandidate(
+            **{
+                **_mk_cand(sig_id="pnut-2", symbol="PNUTUSDT", open_pct=6.35, net_pct=6.15, now_ms=t_10m).__dict__,
+                "red_flags": (delist_flag,),
+            }
+        )
+        sup_delist: list[SemiAutoSignalCandidate] = []
+        assert await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [pnut_noise], {}, now_ms=t_10m, suppressed_out=sup_delist
+        ) == []
+        assert len(sup_delist) == 1 and sup_delist[0].tier == "WATCH"
+
+        # 满 31 分钟后正常放行
+        t_31m = t0_ms + 180_000 + 31 * 60_000
+        pnut_after = SemiAutoSignalCandidate(
+            **{
+                **_mk_cand(sig_id="pnut-3", symbol="PNUTUSDT", open_pct=6.10, net_pct=5.80, now_ms=t_31m).__dict__,
+                "red_flags": (delist_flag,),
+            }
+        )
+        w_pnut = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [pnut_after], {}, now_ms=t_31m
+        )
+        assert len(w_pnut) == 1
+
+        # 3) 用户主动静音（DISMISSED）后手动解除，或先前未送达（push_failed），均不施加冷却
+        await repo.record_delivery_outcome("pnut-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t_31m + 500)
+        await repo.mark_pending_dismiss("pnut-1", status="DISMISSED", reason="用户一键静音", now_ms=t_31m + 10_000)
+        t_unmute = t_31m + 30_000
+        pnut_unmute = SemiAutoSignalCandidate(
+            **{
+                **_mk_cand(sig_id="pnut-4", symbol="PNUTUSDT", open_pct=5.90, net_pct=5.60, now_ms=t_unmute).__dict__,
+                "red_flags": (delist_flag,),
+            }
+        )
+        w_unmute = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [pnut_unmute], {}, now_ms=t_unmute
+        )
+        assert len(w_unmute) == 1
+    finally:
+        await db.close()
+
+
+def test_track_breakout_grace_window_prevents_single_tick_reset_and_resets_after_quiet_gap() -> None:
+    """60s 宽容窗口内单拍闪断/短踩 p90 不清零突破起点，使持续脱锚真实累计 >900s；静默超 60s 正常复位。"""
+    engine = SemiSignalEngine(
+        baseline=RollingSpreadBaseline(),
+        event_intel=EventIntelContextReader(""),
+        thresholds=SemiSignalThresholds(breakout_reset_grace_seconds=60.0),
+    )
+    rk = "SF:PNUTUSDT:okx:spot:bybit:future"
+    t0 = 1_797_400_000
+
+    assert engine._track_breakout(rk, True, t0) == 0.0
+    for step in range(30, 330, 30):
+        dur = engine._track_breakout(rk, True, t0 + step)
+    assert dur == 300.0
+    # 单拍闪断（距上次确认仅 10s <= 60s）：不得清零起点
+    assert engine._track_breakout(rk, False, t0 + 310) == 0.0
+    assert engine._track_breakout(rk, True, t0 + 320) == 320.0
+    # 持续推进至 920s（超过 persistent_depeg_seconds=900s）
+    for step in range(360, 960, 40):
+        dur = engine._track_breakout(rk, True, t0 + step)
+    assert dur == 920.0
+
+    # 静默超过 60s（+65s 仍为 False，再恢复 True）：起点必须重置为 0.0
+    assert engine._track_breakout(rk, False, t0 + 920 + 65) == 0.0
+    assert rk not in engine._breakout_state
+    assert engine._track_breakout(rk, True, t0 + 920 + 70) == 0.0
+
+
+
+@pytest.mark.asyncio
+async def test_redteam_round2_cycle_delivered_cooldown_isolation_and_dismiss_override() -> None:
+    """二轮红队 P1-1 / P2-1 / P2-2 回归：波段内 push_failed 不误触冷却也不虚抬破冷却门槛；多路线未送达静音不被旧路线反向锁冷却；缺席抑制入 WATCH 与 LRU 刷新。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        engine = SemiSignalEngine(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            repo=repo,
+            thresholds=SemiSignalThresholds(
+                invalidation_confirm_ticks=1,
+                repush_cooldown_seconds=300.0,
+                repush_breakout_edge_delta_pct=0.50,
+                route_switch_min_hold_seconds=60.0,
+                route_switch_absent_confirm_ticks=3,
+            ),
+        )
+        t0 = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+        t0_ms = int(t0.timestamp() * 1000)
+
+        # 1) [P1-1] v1 (net=0.30) 送达并于 +30s 撤旧 -> 满 5m 后（仍在 30m 波段内）重激活 v2 (net=1.20) 但 push_failed + 巡检覆写 dismissed
+        #    随后立即重试 v3 (net=0.40)：绝不能因 v2 未送达而误施加新 5m 冷却，也不能用 v2 的 1.20 虚抬破冷却门槛！
+        c1 = _mk_cand(sig_id="iso-1", symbol="ISOUSDT", open_pct=0.70, net_pct=0.30, now_ms=t0_ms)
+        await repo.upsert_actionable(c1, now_ms=t0_ms)
+        await repo.record_delivery_outcome("iso-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t0_ms + 500)
+        await repo.mark_pending_dismiss("iso-1", status="INVALIDATED", reason="价差已回落", now_ms=t0_ms + 30_000)
+        # 模拟 dismiss 重试推迟 120s 才落完，不得把冷却起点从 +30s 后移到 +150s
+        await repo.record_delivery_outcome("iso-1", expected_state="pending_dismiss", ok=True, retryable=False, now_ms=t0_ms + 150_000)
+
+        # +340s（距真实撤旧 +30s 已 310s > 300s，但距重试完成 +150s 仅 190s）：必须已出冷却放行 v2
+        t_v2 = t0_ms + 340_000
+        c2 = _mk_cand(sig_id="iso-2", symbol="ISOUSDT", open_pct=1.60, net_pct=1.20, now_ms=t_v2)
+        w2 = await engine._dedupe_and_persist_group_winners("SPREAD_REVERSION", [c2], {}, now_ms=t_v2)
+        assert len(w2) == 1
+        # v2 推送永久失败并被巡检覆写为 INVALIDATED/dismissed
+        await repo.record_delivery_outcome("iso-1", expected_state="pending_push", ok=False, retryable=False, now_ms=t_v2 + 1_000)
+        assert await engine.reconcile_active_signals([], now=datetime.fromtimestamp((t_v2 + 5_000) / 1000.0, tz=UTC)) == 1
+        # 10s 后 v3（net=0.40）来袭：v2 从未送达，冷却锚点仍停留在 +30s（早已过 5m），必须直接放行
+        t_v3 = t_v2 + 15_000
+        c3 = _mk_cand(sig_id="iso-3", symbol="ISOUSDT", open_pct=0.80, net_pct=0.40, now_ms=t_v3)
+        w3 = await engine._dedupe_and_persist_group_winners("SPREAD_REVERSION", [c3], {}, now_ms=t_v3)
+        assert len(w3) == 1
+
+        # 2) [P2-1] 路线 A 送达并 INVALIDATED -> 路线 B 尚在 pending_push 时用户静音（DISMISSED）后手动解除 -> 不得被路线 A 反向锁冷却
+        a_cand = _mk_cand(sig_id="ra-1", symbol="MULTIUSDT", open_pct=0.90, net_pct=0.50, now_ms=t0_ms)
+        await repo.upsert_actionable(a_cand, now_ms=t0_ms)
+        await repo.record_delivery_outcome("ra-1", expected_state="pending_push", ok=True, retryable=False, now_ms=t0_ms + 500)
+        await repo.mark_pending_dismiss("ra-1", status="INVALIDATED", reason="价差已回落", now_ms=t0_ms + 20_000)
+        await repo.record_delivery_outcome("ra-1", expected_state="pending_dismiss", ok=True, retryable=False, now_ms=t0_ms + 21_000)
+
+        b_cand = SemiAutoSignalCandidate(
+            signal_id="rb-1",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "MULTIUSDT", "gate", "future", "binance", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="MULTIUSDT",
+            pair_type="FF",
+            route={"symbol": "MULTIUSDT", "pair_type": "FF", "buy_exchange": "gate", "buy_market_type": "future", "sell_exchange": "binance", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 1.0, "conservative_net_edge_pct": 0.6},
+            red_flags=(),
+            score=80.0,
+            expires_at_ms=t0_ms + 200_000,
+            created_at_ms=t0_ms + 25_000,
+        )
+        await repo.upsert_actionable(b_cand, now_ms=t0_ms + 25_000)
+        # 路线 B 未送达即被用户静音
+        await repo.mark_pending_dismiss("rb-1", status="DISMISSED", reason="用户一键静音", now_ms=t0_ms + 26_000)
+        # 30s 后解除静音再触发：必须放行
+        w_multi = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [b_cand], {}, now_ms=t0_ms + 56_000
+        )
+        assert len(w_multi) == 1
+
+        # 3) [P2-2] 活跃路线缺席被防抖抑制时，挑战者进入 suppressed_out(WATCH) 保持可见；且 _track_breakout 重置键移到队尾
+        sup_absent: list[SemiAutoSignalCandidate] = []
+        active_multi = {("MULTIUSDT", "SPREAD_REVERSION"): [await repo.get("rb-1")]}  # type: ignore[list-item]
+        w_hold = await engine._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION", [a_cand], active_multi, now_ms=t0_ms + 60_000, suppressed_out=sup_absent
+        )
+        assert w_hold == []
+        assert len(sup_absent) == 1 and sup_absent[0].tier == "WATCH"
+
+        # _track_breakout 重置已有路由键后必须位于 OrderedDict 队尾
+        engine._track_breakout("R1", True, 1_000)
+        engine._track_breakout("R2", True, 1_010)
+        engine._track_breakout("R1", True, 1_200)  # 超 60s 静默重置 R1
+        assert list(engine._breakout_state.keys())[-1] == "R1"
+    finally:
+        await db.close()
