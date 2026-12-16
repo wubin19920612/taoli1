@@ -90,9 +90,9 @@ hello = json.dumps({
     't0_wall_ns': t0_w,
     'mode': 'shadow',
 }, allow_nan=False).encode('utf-8')
-s.sendall(hdr_struct.pack(len(hello), L.FRAME_MAGIC, L.PROTO_VERSION, L.MSG_HELLO, L.FLAG_URGENT, 1) + hello)
+s.sendall(hdr_struct.pack(len(hello), L.FRAME_MAGIC, L.PROTOCOL_VERSION, L.MSG_HELLO, L.FLAG_URGENT, 1) + hello)
 plen, magic, ver, mtype, _flags, _seq = hdr_struct.unpack(recv_exact(s, hdr_struct.size))
-assert magic == L.FRAME_MAGIC and ver == L.PROTO_VERSION and mtype == L.MSG_WELCOME, (magic, ver, mtype)
+assert magic == L.FRAME_MAGIC and ver == L.PROTOCOL_VERSION and mtype == L.MSG_WELCOME, (magic, ver, mtype)
 welcome = json.loads(recv_exact(s, plen).decode('utf-8'))
 t2_m = time.monotonic_ns()
 assert welcome.get('layout_fingerprint') == L.LAYOUT_FINGERPRINT, welcome
@@ -100,7 +100,7 @@ assert welcome.get('top_levels_n') == L.TOP_LEVELS_N, welcome
 t1_m = int(welcome['t1_mono_ns'])
 assert t0_m <= t1_m <= t2_m, (t0_m, t1_m, t2_m)
 gb = json.dumps({'release': True, 'reason': 'verify_probe'}, allow_nan=False).encode('utf-8')
-s.sendall(hdr_struct.pack(len(gb), L.FRAME_MAGIC, L.PROTO_VERSION, L.MSG_GOODBYE, L.FLAG_URGENT, 2) + gb)
+s.sendall(hdr_struct.pack(len(gb), L.FRAME_MAGIC, L.PROTOCOL_VERSION, L.MSG_GOODBYE, L.FLAG_URGENT, 2) + gb)
 s.close()
 print('UDS_HANDSHAKE_OK', sock_path, f'rtt_us={(t2_m - t0_m) / 1000.0:.1f}', f'fp={L.LAYOUT_FINGERPRINT}')
 " "${SOCK_PATH}"
