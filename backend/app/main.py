@@ -118,6 +118,7 @@ from app.services.announcements import (
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
 from app.services.astro_drafts import AstroDraftStore
+from app.services.arb_regime_analyzer import FundingRuleChangeIndex, RollingPremiumFundingMemory
 from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.fake_opportunity import FakeOpportunityScorer
@@ -1385,11 +1386,15 @@ def create_app(
             web_base_url=app_settings.semi_triage_web_base_url,
         )
         app.state.delisting_context = DelistingContextIndex()
+        app.state.premium_funding_memory = RollingPremiumFundingMemory()
+        app.state.funding_rule_index = FundingRuleChangeIndex()
         app.state.triage_dossier_service = TriageDossierService(
             baseline=app.state.semi_spread_baseline,
             event_intel=app.state.event_intel_context,
             excluded_signal_exchanges=excluded_semi,
             delisting_index=app.state.delisting_context,
+            premium_funding_memory=app.state.premium_funding_memory,
+            funding_rule_index=app.state.funding_rule_index,
         )
         app.state.semi_signal_engine = SemiSignalEngine(
             baseline=app.state.semi_spread_baseline,
@@ -1398,6 +1403,8 @@ def create_app(
             repo=app.state.semi_signal_repo,
             excluded_signal_exchanges=excluded_semi,
             delisting_index=app.state.delisting_context,
+            premium_funding_memory=app.state.premium_funding_memory,
+            funding_rule_index=app.state.funding_rule_index,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1824,14 +1831,14 @@ def create_app(
                             opps = store.get_opportunities()
                             app.state.fake_opportunity_scorer.score(markets, opps, now)
                             try:
-                                await app.state.delisting_context.refresh_if_stale(
-                                    getattr(app.state, "announcement_repo", None),
-                                    now=now,
-                                )
+                                ann_repo = getattr(app.state, "announcement_repo", None)
+                                await app.state.delisting_context.refresh_if_stale(ann_repo, now=now)
+                                await app.state.funding_rule_index.refresh_if_stale(ann_repo, now=now)
                             except asyncio.CancelledError:
                                 raise
                             except Exception:
-                                logger.exception("semi-signal-loop delisting context refresh failed")
+                                logger.exception("semi-signal-loop announcement context refresh failed")
+                            app.state.semi_signal_engine.observe_markets(markets, risk, now=now)
                             if app_settings.semi_auto_push_enabled:
                                 try:
                                     await app.state.semi_signal_engine.evaluate_spread_opportunities(
@@ -1867,7 +1874,7 @@ def create_app(
                                 try:
                                     risk = await app.state.settings_repo.get_risk_settings()
                                     await app.state.semi_signal_engine.reconcile_active_signals(
-                                        opps, risk_settings=risk, now=now
+                                        opps, markets=markets, risk_settings=risk, now=now
                                     )
                                 except asyncio.CancelledError:
                                     raise

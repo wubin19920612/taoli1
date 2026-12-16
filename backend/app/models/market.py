@@ -24,6 +24,9 @@ class MarketSnapshot(BaseModel):
     funding_next_rate_pct: float | None = None
     funding_interval_hours: int | None = None
     funding_next_time: datetime | None = None
+    funding_cap_pct: float | None = None
+    funding_floor_pct: float | None = None
+    premium_index_pct: float | None = None
     mark_price: float | None = None
     index_price: float | None = None
     timestamp: datetime

@@ -70,8 +70,10 @@ class BybitAdapter(ExchangeAdapter):
                 continue
             symbol, base, quote = normalize_usdt_symbol(raw)
             funding = parse_float(item.get("fundingRate"))
+            funding_cap = parse_float(item.get("fundingCap"))
             interval = parse_float(item.get("fundingIntervalHour"))
             turnover = parse_float(item.get("turnover24h"))
+            cap_pct = abs(funding_cap) * 100 if (funding_cap is not None and funding_cap > 0 and market_type == MarketType.FUTURE) else None
             rows.append(
                 MarketSnapshot(
                     symbol=symbol,
@@ -87,6 +89,8 @@ class BybitAdapter(ExchangeAdapter):
                     funding_rate_pct=funding * 100 if funding is not None else None,
                     funding_interval_hours=int(interval) if interval is not None and market_type == MarketType.FUTURE else None,
                     funding_next_time=parse_datetime_ms(item.get("nextFundingTime")),
+                    funding_cap_pct=cap_pct,
+                    funding_floor_pct=-cap_pct if cap_pct is not None else None,
                     mark_price=parse_float(item.get("markPrice")),
                     index_price=parse_float(item.get("indexPrice")),
                     timestamp=now,

@@ -52,6 +52,9 @@ class OKXAdapter(ExchangeAdapter):
             item = funding_by_symbol.get(row.raw_symbol, {})
             funding = parse_float(item.get("fundingRate"))
             next_funding = parse_float(item.get("nextFundingRate"))
+            max_funding = parse_float(item.get("maxFundingRate"))
+            min_funding = parse_float(item.get("minFundingRate"))
+            premium = parse_float(item.get("premium"))
             funding_time = parse_datetime_ms(item.get("fundingTime"))
             next_funding_time = parse_datetime_ms(item.get("nextFundingTime"))
             interval_hours = _funding_interval_hours(funding_time, next_funding_time) or 8
@@ -72,6 +75,9 @@ class OKXAdapter(ExchangeAdapter):
                         "funding_next_rate_pct": next_funding * 100 if next_funding is not None else None,
                         "funding_interval_hours": interval_hours,
                         "funding_next_time": resolved_next_time,
+                        "funding_cap_pct": max_funding * 100 if max_funding is not None else None,
+                        "funding_floor_pct": min_funding * 100 if min_funding is not None else None,
+                        "premium_index_pct": premium * 100 if premium is not None else None,
                         "contract_size_multiplier": contract_multipliers.get(
                             row.raw_symbol
                         ),

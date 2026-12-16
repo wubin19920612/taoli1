@@ -1158,4 +1158,100 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(screen.getAllByText(/⚠️ 下架币：Gate\(合约 12-16 16:00\)/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/本路线含下架所：Gate/)).toBeTruthy();
   });
+
+  it("renders PRICED_IN_FUNDING_TRAP regime analysis, 4h/1h mismatch factors, top_open_pct and non-negative slippage", async () => {
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        verdict: {
+          ...makeDossier().verdict,
+          level: "RED_BLOCKED",
+          label: "高溢价资费错配僵局 · 正反皆不宜",
+          hard_flags: [
+            {
+              code: "PRICED_IN_FUNDING_TRAP",
+              severity: "hard",
+              title: "高溢价错配僵局 · 正反皆不宜",
+              detail: "正反皆不宜：高溢价与资费错配已被价差充分折现"
+            }
+          ]
+        },
+        depth_ladder: {
+          ...makeDossier().depth_ladder,
+          top_open_pct: 3.08,
+          funding_label: "4h错配保守",
+          tiers: [
+            {
+              ...makeDossier().depth_ladder.tiers[0],
+              slippage_loss_pct: 0,
+              net_edge_pct: -4.07
+            }
+          ]
+        },
+        regime_analysis: {
+          code: "PRICED_IN_FUNDING_TRAP",
+          label: "高溢价错配僵局",
+          direction_advice: "AVOID_BOTH",
+          confidence: "high",
+          headline: "正反皆不宜：高溢价与资费错配已被价差充分折现",
+          reasons: ["溢价指数：买腿 -16.77% / 卖腿 -12.61%", "结算周期错配：4h vs 1h"],
+          rule_change_active: false,
+          funding_rule_changes: [],
+          buy_leg: {
+            exchange: "okx",
+            market_type: "future",
+            premium_pct: -16.77,
+            premium_source: "exchange_premium",
+            premium_peak_60m_pct: -16.77,
+            raw_funding_rate_pct: -1.0,
+            effective_funding_rate_pct: -1.0,
+            interval_hours: 4,
+            minutes_to_settlement: 180,
+            cap_pct: 1.0,
+            floor_pct: -1.0,
+            is_capped: true,
+            cap_source: "exchange",
+            reset_suspected: false
+          },
+          sell_leg: {
+            exchange: "bybit",
+            market_type: "future",
+            premium_pct: -12.61,
+            premium_source: "mark_index",
+            premium_peak_60m_pct: -12.61,
+            raw_funding_rate_pct: 0.0012,
+            effective_funding_rate_pct: -1.56,
+            interval_hours: 1,
+            minutes_to_settlement: 59,
+            cap_pct: 2.0,
+            floor_pct: -2.0,
+            is_capped: true,
+            cap_source: "exchange",
+            reset_suspected: true
+          },
+          premium_gap_pct: 4.16,
+          premium_trend: "sustained_extreme",
+          spot_spread_pct: 1.06,
+          futures_minus_spot_basis_pct: 3.14,
+          interval_mismatch: "4h vs 1h",
+          hourly_net_funding_pct: -1.31,
+          expected_1h_net_funding_pct: -1.56,
+          expected_4h_net_funding_pct: -5.24,
+          expected_8h_net_funding_pct: -10.48,
+          ladder_funding_override_pct: -5.24,
+          ladder_funding_label: "4h错配保守",
+          below_baseline_p50: true,
+          structural_high_p50: true
+        }
+      })
+    );
+
+    render(<TriagePage />);
+    expect(await screen.findByText(/结构判定：高溢价错配僵局/)).toBeTruthy();
+    expect(screen.getByText(/周期错配 4h vs 1h/)).toBeTruthy();
+    expect(screen.getByText(/整点重置防抖生效/)).toBeTruthy();
+    expect(screen.getByText(/4h错配保守/)).toBeTruthy();
+    expect(screen.getByText("0.00%")).toBeTruthy();
+    expect(screen.getByText("买腿触顶 (-1%)")).toBeTruthy();
+    expect(screen.getByText("卖腿触顶 (-2%)")).toBeTruthy();
+  });
 });

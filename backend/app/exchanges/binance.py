@@ -33,7 +33,8 @@ class BinanceAdapter(ExchangeAdapter):
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
         book = await self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/bookTicker")
         premium = await self.get_json(f"{self.futures_base_url}/fapi/v1/premiumIndex")
-        interval_by_symbol = await self._fetch_funding_intervals()
+        funding_meta = await self._fetch_funding_meta()
+        interval_by_symbol = {k: v[0] for k, v in funding_meta.items() if v[0] is not None}
         volume_by_symbol = await self._fetch_future_24h_volumes()
         contract_multipliers = await self._fetch_contract_multipliers()
         tradfi_underlying_types = getattr(contract_multipliers, "tradfi_underlying_types", {})
@@ -48,6 +49,7 @@ class BinanceAdapter(ExchangeAdapter):
             item = premium_by_symbol.get(snapshot.raw_symbol, {})
             funding = parse_float(item.get("lastFundingRate"))
             interval_hours = interval_by_symbol.get(snapshot.raw_symbol, 8)
+            cap_pct, floor_pct = (funding_meta[snapshot.raw_symbol][1], funding_meta[snapshot.raw_symbol][2]) if snapshot.raw_symbol in funding_meta else (None, None)
             next_time = parse_datetime_ms(item.get("nextFundingTime")) or next_aligned_funding_time(
                 now,
                 interval_hours,
@@ -59,6 +61,8 @@ class BinanceAdapter(ExchangeAdapter):
                         "funding_next_rate_pct": None,
                         "funding_interval_hours": interval_hours,
                         "funding_next_time": next_time,
+                        "funding_cap_pct": cap_pct,
+                        "funding_floor_pct": floor_pct,
                         "mark_price": parse_float(item.get("markPrice")),
                         "index_price": parse_float(item.get("indexPrice")),
                         "volume_24h_usdt": volume_by_symbol.get(snapshot.raw_symbol),
@@ -143,18 +147,30 @@ class BinanceAdapter(ExchangeAdapter):
             timestamp=ex_ts,
         )
 
-    async def _fetch_funding_intervals(self) -> dict[str, int]:
+    async def _fetch_funding_meta(self) -> dict[str, tuple[int | None, float | None, float | None]]:
+        """复用 fapi/v1/fundingInfo 一次读取周期与上下限（未在列表内的常规合约留 None 不伪造 cap）。"""
         try:
             rows = await self.get_json(f"{self.futures_base_url}/fapi/v1/fundingInfo")
         except Exception:  # noqa: BLE001 - interval metadata is supplementary.
             return {}
-        intervals: dict[str, int] = {}
+        meta: dict[str, tuple[int | None, float | None, float | None]] = {}
         for item in rows if isinstance(rows, list) else []:
             symbol = item.get("symbol")
+            if not symbol:
+                continue
             interval = parse_float(item.get("fundingIntervalHours"))
-            if symbol and interval is not None and interval > 0:
-                intervals[symbol] = int(interval)
-        return intervals
+            cap = parse_float(item.get("adjustedFundingRateCap"))
+            floor = parse_float(item.get("adjustedFundingRateFloor"))
+            meta[symbol] = (
+                int(interval) if interval is not None and interval > 0 else None,
+                cap * 100 if cap is not None else None,
+                floor * 100 if floor is not None else None,
+            )
+        return meta
+
+    async def _fetch_funding_intervals(self) -> dict[str, int]:
+        meta = await self._fetch_funding_meta()
+        return {sym: iv for sym, (iv, _cap, _floor) in meta.items() if iv is not None}
 
     def _parse_book_tickers(self, data: list[dict], market_type: MarketType) -> list[MarketSnapshot]:
         rows: list[MarketSnapshot] = []

@@ -19,6 +19,19 @@ from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.pair_spread import PairSpreadLegQuery, SUPPORTED_PAIR_SPREAD_EXCHANGES
 from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
+from app.services.arb_regime_analyzer import (
+    BELOW_P50_FLAG_CODE,
+    BOTH_OUTLIER_FLAG_CODE,
+    FUNDING_MISMATCH_FLAG_CODE,
+    FUNDING_RESET_FLAG_CODE,
+    FUNDING_RULE_CHANGE_FLAG_CODE,
+    FundingRuleChangeIndex,
+    HIGH_P50_FLAG_CODE,
+    QUOTE_STALE_FLAG_CODE,
+    RollingPremiumFundingMemory,
+    TRAP_FLAG_CODE,
+    analyze_arb_regime,
+)
 from app.services.astro_alerts import _same_logical_pair_identity
 from app.services.astro_drafts import (
     build_authoritative_paused_pair,
@@ -118,10 +131,14 @@ class TriageDossierService:
         total_budget_seconds: float = _DOSSIER_TOTAL_BUDGET_SECONDS,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
         delisting_index: DelistingContextIndex | None = None,
+        premium_funding_memory: RollingPremiumFundingMemory | None = None,
+        funding_rule_index: FundingRuleChangeIndex | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
         self.delisting_index = delisting_index
+        self.premium_funding_memory = premium_funding_memory
+        self.funding_rule_index = funding_rule_index
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
         )
@@ -343,6 +360,29 @@ class TriageDossierService:
         base_stats = self.baseline.stats(
             rk, current_spread_pct=opp.open_spread_pct if opp else None, now_s=now_s
         )
+        pf_mem: RollingPremiumFundingMemory | None = (
+            self.premium_funding_memory or getattr(app_state, "premium_funding_memory", None)
+        )
+        fr_idx: FundingRuleChangeIndex | None = (
+            self.funding_rule_index or getattr(app_state, "funding_rule_index", None)
+        )
+        sym_markets = [m for m in markets if m.symbol.upper() == spec.symbol.upper()]
+        regime = analyze_arb_regime(
+            symbol=spec.symbol,
+            buy_exchange=spec.buy_exchange,
+            buy_market_type=spec.buy_market_type,
+            sell_exchange=spec.sell_exchange,
+            sell_market_type=spec.sell_market_type,
+            markets=sym_markets,
+            opp=opp,
+            baseline_p50_pct=base_stats.p50,
+            delta_from_p50_pct=base_stats.delta_from_p50_pct,
+            strategy_type=spec.strategy_type,
+            memory=pf_mem,
+            funding_rule_index=fr_idx,
+            excluded_exchanges=ignored | self.excluded_signal_exchanges,
+            now=now,
+        )
 
         # 4 路并发异步上游子任务（每路带独立超时，且整体受 2.5s 硬预算约束）
         async def _load_depth() -> tuple[str, NotionalLadderResult | None, str]:
@@ -350,16 +390,24 @@ class TriageDossierService:
             if validator is None or opp is None:
                 return "unavailable", None, "实时机会或订单簿适配器未就绪"
             try:
-                res = await asyncio.wait_for(
-                    validator.evaluate_notional_ladder(
-                        opp,
-                        risk_settings,
-                        notionals=DEFAULT_LADDER_NOTIONALS,
-                        leg_timeout_seconds=1.8,
-                        force_refresh=force_refresh,
-                    ),
-                    timeout=2.0,
-                )
+                ladder_kwargs: dict[str, Any] = {
+                    "notionals": DEFAULT_LADDER_NOTIONALS,
+                    "leg_timeout_seconds": 1.8,
+                    "force_refresh": force_refresh,
+                }
+                if regime.ladder_funding_override_pct is not None:
+                    ladder_kwargs["funding_edge_override_pct"] = regime.ladder_funding_override_pct
+                try:
+                    res = await asyncio.wait_for(
+                        validator.evaluate_notional_ladder(opp, risk_settings, **ladder_kwargs),
+                        timeout=2.0,
+                    )
+                except TypeError:
+                    ladder_kwargs.pop("funding_edge_override_pct", None)
+                    res = await asyncio.wait_for(
+                        validator.evaluate_notional_ladder(opp, risk_settings, **ladder_kwargs),
+                        timeout=2.0,
+                    )
                 return ("ok" if res.ok else "degraded"), res, "；".join(res.blockers)
             except TimeoutError:
                 return "degraded", None, "订单簿拉取超时(2.0s)"
@@ -528,6 +576,11 @@ class TriageDossierService:
                         seen_keys.add(k)
                         items.append(d)
 
+            if ann_repo is not None and fr_idx is not None:
+                try:
+                    await asyncio.wait_for(fr_idx.refresh_if_stale(ann_repo, now=now), timeout=0.4)
+                except Exception:  # noqa: BLE001
+                    pass
             if ann_repo is not None and len(items) < 8:
                 try:
                     anns = await asyncio.wait_for(ann_repo.list(limit=40), timeout=0.9)
@@ -605,6 +658,28 @@ class TriageDossierService:
         news_status, news_items, delist_flag, news_err = _unpack(tasks[2], ("degraded", [], None, "超过研判总预算"))
         astro_status, astro_pairs, hl_gc_supported, astro_err = _unpack(tasks[3], ("degraded", [], True, "超过研判总预算"))
 
+        # 若 _load_news 刚刷新了资费周期变更索引，或 base_stats.p50 缺失但历史库有 p50，用最新内存缓存重算一次 regime（<0.2ms）
+        hist_stats_p50 = (hist_data.get("stats") or {}).get("p50")
+        if fr_idx is not None or (base_stats.p50 is None and hist_stats_p50 is not None):
+            effective_p50 = base_stats.p50 if base_stats.p50 is not None else hist_stats_p50
+            effective_delta = base_stats.delta_from_p50_pct if base_stats.p50 is not None else None
+            regime = analyze_arb_regime(
+                symbol=spec.symbol,
+                buy_exchange=spec.buy_exchange,
+                buy_market_type=spec.buy_market_type,
+                sell_exchange=spec.sell_exchange,
+                sell_market_type=spec.sell_market_type,
+                markets=sym_markets,
+                opp=opp,
+                baseline_p50_pct=effective_p50,
+                delta_from_p50_pct=effective_delta,
+                strategy_type=spec.strategy_type,
+                memory=pf_mem,
+                funding_rule_index=fr_idx,
+                excluded_exchanges=ignored | self.excluded_signal_exchanges,
+                now=now,
+            )
+
         # 区块 5：资金费率 + 近端结算净入账 + Event-Intel 上下文
         funding_block: dict[str, Any] = {
             "status": "ok" if opp is not None else "unavailable",
@@ -626,8 +701,44 @@ class TriageDossierService:
         if opp is not None:
             schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
             trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
+            # 若任一腿处于整点重置防抖态，用防抖有效费率构造只读副本代入近端结算预览，防止重置瞬时归零渲染绿色“近端结算通过”冲突框
+            guarded_sym_markets = list(sym_markets)
+            if regime.buy_leg.reset_suspected or regime.sell_leg.reset_suspected:
+                guarded_sym_markets = []
+                for m in sym_markets:
+                    ex_l = m.exchange.lower()
+                    if (
+                        regime.buy_leg.reset_suspected
+                        and ex_l == spec.buy_exchange.lower()
+                        and m.market_type == spec.buy_market_type
+                        and regime.buy_leg.effective_funding_rate_pct is not None
+                    ):
+                        guarded_sym_markets.append(
+                            m.model_copy(
+                                update={
+                                    "funding_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                                    "funding_next_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                                }
+                            )
+                        )
+                    elif (
+                        regime.sell_leg.reset_suspected
+                        and ex_l == spec.sell_exchange.lower()
+                        and m.market_type == spec.sell_market_type
+                        and regime.sell_leg.effective_funding_rate_pct is not None
+                    ):
+                        guarded_sym_markets.append(
+                            m.model_copy(
+                                update={
+                                    "funding_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                                    "funding_next_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                                }
+                            )
+                        )
+                    else:
+                        guarded_sym_markets.append(m)
             f_preview = build_funding_arbitrage_preview(
-                [m for m in markets if m.symbol.upper() == spec.symbol.upper()],
+                guarded_sym_markets,
                 now=now,
                 trading_schedule=trading_schedule,
             )
@@ -643,7 +754,11 @@ class TriageDossierService:
                 None,
             )
             if matched_fc is not None:
-                funding_block["immediate_settlement"] = compute_immediate_settlement_check(matched_fc, now).to_dict()
+                settle_dict = compute_immediate_settlement_check(matched_fc, now).to_dict()
+                if regime.code == "PRICED_IN_FUNDING_TRAP" and settle_dict.get("ok"):
+                    settle_dict["ok"] = False
+                    settle_dict["reason"] = "高溢价资费错配僵局（防抖/4h净息逆风），近端结算校验不放行"
+                funding_block["immediate_settlement"] = settle_dict
 
         # 区块 6：Astro 现存卡片态势 + 推荐建卡参数 + 同路线冲突预览
         recommended = None
@@ -720,11 +835,80 @@ class TriageDossierService:
                             "bExPosition": card.get("bExPosition"),
                         })
 
-        # 区块 1：结论与红绿灯（汇总所有硬红灯与软提醒）
+        # 区块 1：结论与红绿灯（汇总所有硬红灯、套利结构判别与软提醒）
         hard_flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity == "hard"]
         soft_warnings: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity != "hard"]
         if delist_flag is not None:
             soft_warnings.insert(0, delist_flag)
+        if regime.code == "PRICED_IN_FUNDING_TRAP":
+            hard_flags.insert(
+                0,
+                {
+                    "code": TRAP_FLAG_CODE,
+                    "severity": "hard",
+                    "title": "高溢价错配僵局 · 正反皆不宜",
+                    "detail": regime.headline,
+                },
+            )
+        else:
+            if (
+                (regime.hourly_net_funding_pct is not None and regime.hourly_net_funding_pct <= -0.15)
+                or (regime.expected_4h_net_funding_pct is not None and regime.expected_4h_net_funding_pct <= -0.50)
+            ):
+                soft_warnings.append({
+                    "code": FUNDING_MISMATCH_FLAG_CODE,
+                    "severity": "warning",
+                    "title": (
+                        f"资费逆风/周期错配 ({regime.interval_mismatch})"
+                        if regime.interval_mismatch
+                        else "资费显著逆风"
+                    ),
+                    "detail": (
+                        f"周期对齐每小时净资费 {regime.hourly_net_funding_pct or 0.0:+.2f}%/h，"
+                        f"未来 4h 预计净资费 {regime.expected_4h_net_funding_pct or 0.0:+.2f}%"
+                    ),
+                })
+            if regime.buy_leg.reset_suspected or regime.sell_leg.reset_suspected:
+                soft_warnings.append({
+                    "code": FUNDING_RESET_FLAG_CODE,
+                    "severity": "warning",
+                    "title": "刚过结算整点（费率重置防抖中）",
+                    "detail": "刚结算后瞬时归零不计作顺风，已按近期有效费率与溢价保守折算",
+                })
+        if regime.rule_change_active:
+            soft_warnings.append({
+                "code": FUNDING_RULE_CHANGE_FLAG_CODE,
+                "severity": "warning",
+                "title": "资费周期/费率上限切换窗口",
+                "detail": (
+                    regime.funding_rule_changes[0]["title"][:120]
+                    if regime.funding_rule_changes
+                    else "近 60 分钟监测到合约结算周期跳变，注意均衡价差阶跃重定价"
+                ),
+            })
+        # PREMIUM_COLLAPSE_LAG 状态下旧 24h 基线尚未换血，豁免高 P50 / 跌破 P50 告警避免左右互搏
+        if regime.code != "PREMIUM_COLLAPSE_LAG":
+            if regime.structural_high_p50 and regime.code != "PRICED_IN_FUNDING_TRAP":
+                soft_warnings.append({
+                    "code": HIGH_P50_FLAG_CODE,
+                    "severity": "warning",
+                    "title": f"高 P50 结构性贴水（24h 中位 {(base_stats.p50 if base_stats.p50 is not None else (hist_data.get('stats') or {}).get('p50') or 0.0):+.2f}%）",
+                    "detail": "价差常态停留在高位而非 0% 附近，大概率由资金费率或流动性溢价驱动，难以回归归零",
+                })
+            if regime.below_baseline_p50:
+                soft_warnings.append({
+                    "code": BELOW_P50_FLAG_CODE,
+                    "severity": "warning",
+                    "title": "当前价差已跌破 24h 中位数 P50",
+                    "detail": "当前开仓价差低于 24h 常态中位，不再处于脉冲高位，请谨慎追入",
+                })
+        if anchor.outlier_leg == "both":
+            soft_warnings.append({
+                "code": BOTH_OUTLIER_FLAG_CODE,
+                "severity": "warning",
+                "title": "双腿均相对全市场偏离（非单所插针）",
+                "detail": "买卖两腿均明显偏离跨所锚定价带中位，需结合溢价与资费结构复核",
+            })
         hit_excluded = sorted({spec.buy_exchange.lower(), spec.sell_exchange.lower()} & self.excluded_signal_exchanges)
         if hit_excluded:
             soft_warnings.append({
@@ -774,6 +958,22 @@ class TriageDossierService:
         if conflict_preview and conflict_preview["action"] == "BLOCKED_ACTIVE_OR_HOLDING":
             hard_flags.append({"code": "ASTRO_CONFLICT_CARD", "severity": "hard", "title": "Astro 存在同路线运行/持仓卡", "detail": conflict_preview["reason"]})
 
+        quote_age_ms = max(0, int((now - opp.last_seen_at).total_seconds() * 1000)) if opp else None
+        if quote_age_ms is not None and quote_age_ms > 30_000:
+            soft_warnings.append({
+                "code": QUOTE_STALE_FLAG_CODE,
+                "severity": "warning",
+                "title": f"报价已陈旧（{int(quote_age_ms // 1000)}s 前）",
+                "detail": "快照报价距今超过 30 秒，请以实时盘口阶梯为准或点刷新重检",
+            })
+        if regime.code == "MANUAL_REVIEW" and not hard_flags and not soft_warnings:
+            soft_warnings.append({
+                "code": "REGIME_MANUAL_REVIEW",
+                "severity": "warning",
+                "title": "盘面结构混合，需人工复核",
+                "detail": regime.headline,
+            })
+
         is_muted = (
             bool(hit_user_muted_ex)
             or route_is_muted(spec.symbol, spec.buy_exchange, spec.sell_exchange, risk_settings, now)
@@ -781,7 +981,11 @@ class TriageDossierService:
         )
         if hard_flags:
             verdict_level = "RED_BLOCKED"
-            verdict_label = "存在硬红灯，严禁盲开"
+            verdict_label = (
+                "高溢价资费错配僵局 · 正反皆不宜"
+                if any(f.get("code") == TRAP_FLAG_CODE for f in hard_flags)
+                else "存在硬红灯，严禁盲开"
+            )
         elif soft_warnings or depth_status != "ok":
             verdict_level = "AMBER_CAUTION"
             verdict_label = "需人工复核提醒项"
@@ -789,12 +993,12 @@ class TriageDossierService:
             verdict_level = "GREEN_FOCUS"
             verdict_label = "核心门禁通过，可重点评估"
 
-        quote_age_ms = max(0, int((now - opp.last_seen_at).total_seconds() * 1000)) if opp else None
-
         depth_block: dict[str, Any] = {
             "status": depth_status,
             "fetched_at_ms": ladder.fetched_at_ms if ladder else now_ms,
             "error": depth_err,
+            "top_open_pct": ladder.top_open_pct if ladder else None,
+            "funding_label": regime.ladder_funding_label,
             "buy_depth_usdt": ladder.buy_depth_usdt if ladder else None,
             "sell_depth_usdt": ladder.sell_depth_usdt if ladder else None,
             "min_depth_usdt": ladder.min_depth_usdt if ladder else None,
@@ -856,6 +1060,7 @@ class TriageDossierService:
                 "hard_flags": hard_flags,
                 "soft_warnings": soft_warnings,
             },
+            "regime_analysis": regime.to_dict(),
             "depth_ladder": depth_block,
             "venue_anchor": {
                 "status": "ok" if anchor.ladder else "unavailable",

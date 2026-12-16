@@ -31,6 +31,16 @@ from app.models.funding_arbitrage import FundingArbitrageCandidate, FundingArbit
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.settings import BigSpreadMute, RiskSettings, normalize_mute_symbol
+from app.services.arb_regime_analyzer import (
+    ArbitrageRegimeReport,
+    FUNDING_MISMATCH_FLAG_CODE,
+    FUNDING_RESET_FLAG_CODE,
+    FUNDING_RULE_CHANGE_FLAG_CODE,
+    FundingRuleChangeIndex,
+    RollingPremiumFundingMemory,
+    TRAP_FLAG_CODE,
+    analyze_arb_regime,
+)
 from app.services.big_spread_alert import big_spread_is_muted
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
@@ -1187,6 +1197,15 @@ def render_semi_signal_pingdeck_payload(
         {"label": "策略类型", "value": strategy_zh, "short": True},
     ])
     other_flags = [f for f in raw_flags if not (isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE)]
+    regime_code = str(metrics.get("regime_code") or "")
+    regime_label = str(metrics.get("regime_label") or "")
+    if regime_code in {"PREMIUM_COLLAPSE_LAG", "PREMIUM_SURGE_LAG", "FUNDING_INTERVAL_CHANGE"} and regime_label:
+        fields.append({
+            "label": "结构判定",
+            "value": regime_label[:80],
+            "short": True,
+            "tone": "success" if regime_code == "PREMIUM_COLLAPSE_LAG" else "warning",
+        })
     if other_flags:
         warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
         fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
@@ -1446,6 +1465,8 @@ class SemiSignalEngine:
         excluded_ref_exchanges: frozenset[str] = DEFAULT_EXCLUDED_REF_EXCHANGES,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
         delisting_index: DelistingContextIndex | None = None,
+        premium_funding_memory: RollingPremiumFundingMemory | None = None,
+        funding_rule_index: FundingRuleChangeIndex | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
@@ -1453,6 +1474,8 @@ class SemiSignalEngine:
         self.repo = repo
         self.thresholds = thresholds or SemiSignalThresholds()
         self.delisting_index = delisting_index
+        self.premium_funding_memory = premium_funding_memory or RollingPremiumFundingMemory()
+        self.funding_rule_index = funding_rule_index
         self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
@@ -1563,6 +1586,21 @@ class SemiSignalEngine:
     @staticmethod
     def _is_reverse_sf(opp: Opportunity) -> bool:
         return opp.buy_market_type == MarketType.FUTURE and opp.sell_market_type == MarketType.SPOT
+
+    def observe_markets(
+        self,
+        markets: list[MarketSnapshot],
+        risk_settings: RiskSettings | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """统一每 5s 记录全所永续溢价/资费/周期轻记忆（无论是否开启推送均执行，确保研判详情不断档）。"""
+        effective_excluded = self._effective_excluded_exchanges(risk_settings)
+        return self.premium_funding_memory.observe_markets(
+            markets,
+            excluded_exchanges=effective_excluded,
+            now=now,
+        )
 
     def observe_baseline(
         self,
@@ -1697,9 +1735,16 @@ class SemiSignalEngine:
                 if st == "SPREAD_REVERSION":
                     active_keys_by_symbol.setdefault(sym_u, set()).add(str(sig["signal_key"]))
 
-        # 第一步：前置禁所与低成交额过滤后再写 24h 基线（彻底根治 LRU 抖动），并粗筛候选
+        # 第一步：同步刷新 60m 溢价/资费轻记忆，前置禁所与低成交额过滤后再写 24h 基线，并粗筛候选
+        self.premium_funding_memory.observe_markets(
+            markets, excluded_exchanges=effective_excluded, now=current
+        )
+        markets_by_sym: dict[str, list[MarketSnapshot]] = {}
+        for m in markets:
+            markets_by_sym.setdefault(m.symbol.upper(), []).append(m)
+
         pre_candidates: list[
-            tuple[float, str, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], float, bool, float]
+            tuple[float, str, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], float, bool, float, ArbitrageRegimeReport]
         ] = []
         watch_items: list[SemiAutoSignalCandidate] = []
 
@@ -1816,6 +1861,73 @@ class SemiSignalEngine:
                     ).to_dict()
                 )
 
+            sym_markets = markets_by_sym.get(opp.symbol.upper(), [])
+            regime = analyze_arb_regime(
+                symbol=opp.symbol,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                markets=sym_markets,
+                opp=opp,
+                baseline_p50_pct=stats_before.p50,
+                delta_from_p50_pct=stats_before.delta_from_p50_pct,
+                strategy_type="SPREAD_REVERSION",
+                memory=self.premium_funding_memory,
+                funding_rule_index=self.funding_rule_index,
+                excluded_exchanges=effective_excluded,
+                now=current,
+            )
+            if regime.code == "PRICED_IN_FUNDING_TRAP":
+                flags.insert(
+                    0,
+                    EventIntelRedFlag(
+                        code=TRAP_FLAG_CODE,
+                        severity="hard",
+                        title="高溢价错配僵局（正反皆不宜）",
+                        detail=regime.headline,
+                    ).to_dict(),
+                )
+            else:
+                if (
+                    (regime.hourly_net_funding_pct is not None and regime.hourly_net_funding_pct <= -0.15)
+                    or (regime.expected_4h_net_funding_pct is not None and regime.expected_4h_net_funding_pct <= -0.50)
+                ):
+                    flags.append(
+                        EventIntelRedFlag(
+                            code=FUNDING_MISMATCH_FLAG_CODE,
+                            severity="warning",
+                            title=(
+                                f"资费逆风/错配 ({regime.interval_mismatch})"
+                                if regime.interval_mismatch
+                                else "资费逆风提醒"
+                            ),
+                            detail=f"折算每小时 {regime.hourly_net_funding_pct or 0.0:+.2f}%/h，未来4h预计 {regime.expected_4h_net_funding_pct or 0.0:+.2f}%",
+                        ).to_dict()
+                    )
+                if regime.buy_leg.reset_suspected or regime.sell_leg.reset_suspected:
+                    flags.append(
+                        EventIntelRedFlag(
+                            code=FUNDING_RESET_FLAG_CODE,
+                            severity="warning",
+                            title="刚过结算整点（费率重置防抖）",
+                            detail="结算后瞬时归零不计顺风，已按近期有效费率/溢价保守折算",
+                        ).to_dict()
+                    )
+            if regime.rule_change_active:
+                flags.append(
+                    EventIntelRedFlag(
+                        code=FUNDING_RULE_CHANGE_FLAG_CODE,
+                        severity="warning",
+                        title="资费周期/上限切换窗口",
+                        detail=(
+                            regime.funding_rule_changes[0]["title"][:90]
+                            if regime.funding_rule_changes
+                            else "监测到结算周期跳变，注意均衡价差重定价"
+                        ),
+                    ).to_dict()
+                )
+
             hard_blocked = any(f["severity"] == "hard" for f in flags)
             is_persistent_depeg = (
                 duration_s > th.persistent_depeg_seconds
@@ -1859,6 +1971,7 @@ class SemiSignalEngine:
                         breakout_duration_s=duration_s,
                         is_fresh_impulse=is_fresh_impulse,
                         now_ms=now_ms,
+                        regime=regime,
                     )
                 )
                 continue
@@ -1874,7 +1987,7 @@ class SemiSignalEngine:
                 sell_hl_dex=opp.sell_dex,
             )
             pre_candidates.append(
-                (coarse_score, sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, vol)
+                (coarse_score, sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, vol, regime)
             )
 
         # 第二步：按同币筛选最多 max_depth_checks_per_symbol 路（强制保送现存 ACTIVE 路线防配额饥饿误杀），再跨币取 Top-K 做 depth20 预检
@@ -1916,15 +2029,27 @@ class SemiSignalEngine:
         )
         raw_actionable: list[SemiAutoSignalCandidate] = []
         depth_checks = 0
-        for coarse_score, _sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, vol in depth_candidates:
+        for coarse_score, _sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, vol, regime in depth_candidates:
             ladder: NotionalLadderResult | None = None
             tier = "ACTIONABLE"
             final_score = coarse_score
             if self.orderbook_validator is not None and depth_checks < th.max_depth_checks_per_round:
                 depth_checks += 1
-                ladder = await self.orderbook_validator.evaluate_notional_ladder(
-                    opp, risk_settings, notionals=DEFAULT_LADDER_NOTIONALS, leg_timeout_seconds=2.0
-                )
+                ladder_kwargs: dict[str, Any] = {
+                    "notionals": DEFAULT_LADDER_NOTIONALS,
+                    "leg_timeout_seconds": 2.0,
+                }
+                if regime.ladder_funding_override_pct is not None:
+                    ladder_kwargs["funding_edge_override_pct"] = regime.ladder_funding_override_pct
+                try:
+                    ladder = await self.orderbook_validator.evaluate_notional_ladder(
+                        opp, risk_settings, **ladder_kwargs
+                    )
+                except TypeError:
+                    ladder_kwargs.pop("funding_edge_override_pct", None)
+                    ladder = await self.orderbook_validator.evaluate_notional_ladder(
+                        opp, risk_settings, **ladder_kwargs
+                    )
                 ref_tier = self._pick_reference_tier(ladder, th.reference_notional_usdt)
                 req_cap = (
                     th.new_listing_min_positive_edge_capacity_usdt
@@ -1939,8 +2064,11 @@ class SemiSignalEngine:
                         if ref_tier.spread_net_edge_pct is not None
                         else (ref_tier.executable_open_pct - ref_tier.cost_pct)
                     )
-                    # 价差回归保守净边际：逆风资费必扣，顺风资费绝不虚增价差脉冲门槛
-                    conservative_net = spread_net + min(0.0, float(ref_tier.funding_edge_pct))
+                    # 价差回归保守净边际：逆风资费必扣（含周期错配/整点重置/高频 <4h 单腿 4h 窗口保守净资费），顺风资费绝不虚增门槛
+                    funding_drag = min(0.0, float(ref_tier.funding_edge_pct))
+                    if regime.conservative_funding_drag_pct is not None:
+                        funding_drag = min(funding_drag, float(regime.conservative_funding_drag_pct))
+                    conservative_net = spread_net + funding_drag
 
                 if (
                     not ladder.ok
@@ -1974,13 +2102,14 @@ class SemiSignalEngine:
                 breakout_duration_s=duration_s,
                 is_fresh_impulse=is_fresh_impulse,
                 now_ms=now_ms,
+                regime=regime,
             )
             if tier == "ACTIONABLE":
                 raw_actionable.append(cand)
             else:
                 watch_items.append(cand)
 
-        for coarse_score, _sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, _vol in overflow_pre:
+        for coarse_score, _sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, _vol, regime in overflow_pre:
             watch_items.append(
                 self._build_spread_candidate(
                     opp,
@@ -1993,6 +2122,7 @@ class SemiSignalEngine:
                     breakout_duration_s=duration_s,
                     is_fresh_impulse=is_fresh_impulse,
                     now_ms=now_ms,
+                    regime=regime,
                 )
             )
 
@@ -2097,6 +2227,7 @@ class SemiSignalEngine:
 
             long_mkt = market_by_key.get((cand.long_exchange.lower(), cand.long_market_type, cand.long_raw_symbol))
             short_mkt = market_by_key.get((cand.short_exchange.lower(), cand.short_market_type, cand.short_raw_symbol))
+            probe_opp: Opportunity | None = None
             if long_mkt is not None and short_mkt is not None:
                 mode = "SF" if cand.type == "SF" else "FF"
                 probe_opp = build_directional_opportunity(
@@ -2112,6 +2243,36 @@ class SemiSignalEngine:
                     continue
                 if big_spread_is_muted(probe_opp, risk_settings, current):
                     continue
+
+            sym_mkts = by_sym.get(cand.symbol.upper(), [])
+            fc_regime = analyze_arb_regime(
+                symbol=cand.symbol,
+                buy_exchange=cand.long_exchange,
+                buy_market_type=MarketType(cand.long_market_type),
+                sell_exchange=cand.short_exchange,
+                sell_market_type=MarketType(cand.short_market_type),
+                markets=sym_mkts,
+                opp=probe_opp,
+                buy_market=long_mkt,
+                sell_market=short_mkt,
+                strategy_type="FUNDING_CARRY",
+                memory=self.premium_funding_memory,
+                funding_rule_index=self.funding_rule_index,
+                excluded_exchanges=effective_excluded,
+                now=current,
+            )
+            if fc_regime.code == "PRICED_IN_FUNDING_TRAP":
+                continue
+            # 若任一腿命中整点重置防抖，用防抖后的有效费率重算近端结算，杜绝重置瞬间假顺风误推资费套利
+            if fc_regime.buy_leg.reset_suspected or fc_regime.sell_leg.reset_suspected:
+                eff_long_fr = fc_regime.buy_leg.effective_funding_rate_pct
+                eff_short_fr = fc_regime.sell_leg.effective_funding_rate_pct
+                cand = cand.model_copy(
+                    update={
+                        "long_funding_rate_pct": eff_long_fr if eff_long_fr is not None else cand.long_funding_rate_pct,
+                        "short_funding_rate_pct": eff_short_fr if eff_short_fr is not None else cand.short_funding_rate_pct,
+                    }
+                )
 
             settle_chk = compute_immediate_settlement_check(cand, current)
             if not settle_chk.ok:
@@ -2216,6 +2377,10 @@ class SemiSignalEngine:
                     "short_funding_interval_hours": cand.short_funding_interval_hours,
                     "volume_24h_usdt": cand.volume_24h_usdt,
                     "depth_usdt": cand.depth_usdt,
+                    "regime_code": fc_regime.code,
+                    "regime_label": fc_regime.label,
+                    "direction_advice": fc_regime.direction_advice,
+                    "rule_change_active": fc_regime.rule_change_active,
                 },
                 red_flags=tuple(flags),
                 score=round(score, 2),
@@ -2239,16 +2404,22 @@ class SemiSignalEngine:
         self,
         opportunities: list[Opportunity],
         *,
+        markets: list[MarketSnapshot] | None = None,
         risk_settings: RiskSettings | None = None,
         now: datetime | None = None,
     ) -> int:
-        """每 5s 巡检全部 ACTIVE 信号（按 status='ACTIVE' 索引查询防漏检）：到期、禁所/静音、价差回落或硬红灯立即标 pending_dismiss。"""
+        """每 5s 巡检全部 ACTIVE 信号（按 status='ACTIVE' 索引查询防漏检）：到期、禁所/静音、价差回落、硬红灯或转入错配僵局立即标 pending_dismiss。"""
         if self.repo is None:
             return 0
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
+        now_s = int(current.timestamp())
         active = await self.repo.list_status_active(limit=500)
         effective_excluded = self._effective_excluded_exchanges(risk_settings)
+        markets_by_sym: dict[str, list[MarketSnapshot]] = {}
+        if markets:
+            for m in markets:
+                markets_by_sym.setdefault(m.symbol.upper(), []).append(m)
         opp_by_route: dict[str, Opportunity] = {}
         for opp in opportunities:
             rk = baseline_route_key(
@@ -2345,6 +2516,67 @@ class SemiSignalEngine:
                         now_ms=now_ms,
                     )
                     dismissed += 1
+                    continue
+                if markets is not None:
+                    base_st = self.baseline.stats(rk, current_spread_pct=latest.open_spread_pct, now_s=now_s)
+                    live_regime = analyze_arb_regime(
+                        symbol=latest.symbol,
+                        buy_exchange=latest.buy_exchange,
+                        buy_market_type=latest.buy_market_type,
+                        sell_exchange=latest.sell_exchange,
+                        sell_market_type=latest.sell_market_type,
+                        markets=markets_by_sym.get(latest.symbol.upper(), []),
+                        opp=latest,
+                        baseline_p50_pct=base_st.p50,
+                        delta_from_p50_pct=base_st.delta_from_p50_pct,
+                        strategy_type="SPREAD_REVERSION",
+                        memory=self.premium_funding_memory,
+                        funding_rule_index=self.funding_rule_index,
+                        excluded_exchanges=effective_excluded,
+                        now=current,
+                    )
+                    if live_regime.code == "PRICED_IN_FUNDING_TRAP":
+                        await self.repo.mark_pending_dismiss(
+                            sig["signal_id"],
+                            status="INVALIDATED",
+                            reason="转入高溢价资费错配僵局（正反皆不宜）",
+                            now_ms=now_ms,
+                        )
+                        dismissed += 1
+            elif sig["strategy_type"] == "FUNDING_CARRY" and markets is not None:
+                b_mt = MarketType(str(route.get("buy_market_type") or "future"))
+                s_mt = MarketType(str(route.get("sell_market_type") or "future"))
+                rk_fc = baseline_route_key(
+                    "SF" if sig["pair_type"] == "SF" else "FF",
+                    sig["symbol"],
+                    buy_ex,
+                    b_mt.value,
+                    sell_ex,
+                    s_mt.value,
+                )
+                latest_fc = opp_by_route.get(rk_fc)
+                live_fc_regime = analyze_arb_regime(
+                    symbol=str(sig["symbol"]),
+                    buy_exchange=buy_ex,
+                    buy_market_type=b_mt,
+                    sell_exchange=sell_ex,
+                    sell_market_type=s_mt,
+                    markets=markets_by_sym.get(str(sig["symbol"]).upper(), []),
+                    opp=latest_fc,
+                    strategy_type="FUNDING_CARRY",
+                    memory=self.premium_funding_memory,
+                    funding_rule_index=self.funding_rule_index,
+                    excluded_exchanges=effective_excluded,
+                    now=current,
+                )
+                if live_fc_regime.code == "PRICED_IN_FUNDING_TRAP":
+                    await self.repo.mark_pending_dismiss(
+                        sig["signal_id"],
+                        status="INVALIDATED",
+                        reason="资费机会已转入高溢价错配僵局（正反皆不宜）",
+                        now_ms=now_ms,
+                    )
+                    dismissed += 1
         return dismissed
 
     @staticmethod
@@ -2366,6 +2598,7 @@ class SemiSignalEngine:
         breakout_duration_s: float,
         is_fresh_impulse: bool,
         now_ms: int,
+        regime: ArbitrageRegimeReport | None = None,
     ) -> SemiAutoSignalCandidate:
         sig_key = signal_key_for_route(
             "SPREAD_REVERSION",
@@ -2387,7 +2620,10 @@ class SemiSignalEngine:
                 if ref_tier.spread_net_edge_pct is not None
                 else (ref_tier.executable_open_pct - ref_tier.cost_pct)
             )
-            conservative_net = spread_net + min(0.0, float(ref_tier.funding_edge_pct))
+            funding_drag = min(0.0, float(ref_tier.funding_edge_pct))
+            if regime is not None and regime.conservative_funding_drag_pct is not None:
+                funding_drag = min(funding_drag, float(regime.conservative_funding_drag_pct))
+            conservative_net = spread_net + funding_drag
         metrics: dict[str, Any] = {
             "open_spread_pct": round(opp.open_spread_pct, 4),
             "close_spread_pct": round(opp.close_spread_pct, 4),
@@ -2408,6 +2644,15 @@ class SemiSignalEngine:
             "volume_24h_usdt": known_volume_24h_usdt(opp),
             "opportunity_id": opp.id,
         }
+        if regime is not None:
+            metrics["regime_code"] = regime.code
+            metrics["regime_label"] = regime.label
+            metrics["direction_advice"] = regime.direction_advice
+            metrics["rule_change_active"] = regime.rule_change_active
+            if regime.hourly_net_funding_pct is not None:
+                metrics["hourly_net_funding_pct"] = round(regime.hourly_net_funding_pct, 4)
+            if regime.expected_4h_net_funding_pct is not None:
+                metrics["expected_4h_net_funding_pct"] = round(regime.expected_4h_net_funding_pct, 4)
         return SemiAutoSignalCandidate(
             signal_id=uuid4().hex[:16],
             signal_key=sig_key,

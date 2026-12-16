@@ -66,6 +66,56 @@ class NotionalLadderResult:
     tiers: tuple[NotionalTierEvaluation, ...]
     blockers: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    top_open_pct: float | None = None
+
+
+def _apply_funding_override(
+    result: NotionalLadderResult,
+    funding_edge_override_pct: float | None,
+) -> NotionalLadderResult:
+    """在命中纯盘口缓存之后叠加周期对齐的保守资费边际，不污染盘口缓存键。"""
+    if funding_edge_override_pct is None or not result.tiers:
+        return result
+    override = float(funding_edge_override_pct)
+    updated_tiers: list[NotionalTierEvaluation] = []
+    for t in result.tiers:
+        spread_net = (
+            t.spread_net_edge_pct
+            if t.spread_net_edge_pct is not None
+            else (t.executable_open_pct - t.cost_pct if t.executable_open_pct is not None else None)
+        )
+        net_edge = (spread_net + override) if spread_net is not None else None
+        updated_tiers.append(
+            NotionalTierEvaluation(
+                notional_usdt=t.notional_usdt,
+                buy_filled_usdt=t.buy_filled_usdt,
+                sell_filled_usdt=t.sell_filled_usdt,
+                fully_filled=t.fully_filled,
+                buy_vwap=t.buy_vwap,
+                sell_vwap=t.sell_vwap,
+                executable_open_pct=t.executable_open_pct,
+                slippage_loss_pct=t.slippage_loss_pct,
+                cost_pct=t.cost_pct,
+                funding_edge_pct=override,
+                net_edge_pct=net_edge,
+                spread_net_edge_pct=spread_net,
+            )
+        )
+    return NotionalLadderResult(
+        ok=result.ok,
+        fetched_at_ms=result.fetched_at_ms,
+        price_band_pct=result.price_band_pct,
+        buy_depth_usdt=result.buy_depth_usdt,
+        sell_depth_usdt=result.sell_depth_usdt,
+        min_depth_usdt=result.min_depth_usdt,
+        buy_book_age_ms=result.buy_book_age_ms,
+        sell_book_age_ms=result.sell_book_age_ms,
+        max_positive_edge_usdt=result.max_positive_edge_usdt,
+        tiers=tuple(updated_tiers),
+        blockers=result.blockers,
+        warnings=result.warnings,
+        top_open_pct=result.top_open_pct,
+    )
 
 
 DEFAULT_LADDER_NOTIONALS: tuple[float, ...] = (200.0, 500.0, 1000.0, 3000.0)
@@ -248,6 +298,7 @@ class OrderBookDepthValidator:
         notionals: Sequence[float] = DEFAULT_LADDER_NOTIONALS,
         leg_timeout_seconds: float = 2.0,
         force_refresh: bool = False,
+        funding_edge_override_pct: float | None = None,
     ) -> NotionalLadderResult:
         """单次并发抓回双腿 depth20，并在内存一次计算多档名义额的 VWAP、净收益与最大正边际容量。"""
         normalized_notionals = tuple(float(n) for n in notionals if float(n) > 0)
@@ -270,10 +321,10 @@ class OrderBookDepthValidator:
             cached = self._ladder_cache.get(cache_key)
             if cached is not None and now_mono - cached[0] < self.ladder_cache_ttl_seconds:
                 self._ladder_cache.move_to_end(cache_key)
-                return cached[1]
+                return _apply_funding_override(cached[1], funding_edge_override_pct)
             inflight = self._ladder_flights.get(cache_key)
             if inflight is not None and not inflight.done():
-                return await asyncio.shield(inflight)
+                return _apply_funding_override(await asyncio.shield(inflight), funding_edge_override_pct)
 
         async def _compute() -> NotionalLadderResult:
             fetched_at_ms = int(datetime.now(UTC).timestamp() * 1000)
@@ -329,11 +380,11 @@ class OrderBookDepthValidator:
                 sell_book = sell_res
 
             if not blockers:
-                if buy_book is None:
+                if buy_book is None or not buy_book.asks:
                     blockers.append(f"买入侧订单簿不可用：{buy_leg}")
-                if sell_book is None:
+                if sell_book is None or not sell_book.bids:
                     blockers.append(f"卖出侧订单簿不可用：{sell_leg}")
-            if blockers or buy_book is None or sell_book is None:
+            if blockers or buy_book is None or sell_book is None or not buy_book.asks or not sell_book.bids:
                 return NotionalLadderResult(
                     ok=False,
                     fetched_at_ms=fetched_at_ms,
@@ -347,6 +398,7 @@ class OrderBookDepthValidator:
                     tiers=(),
                     blockers=tuple(blockers),
                     warnings=tuple(warnings),
+                    top_open_pct=None,
                 )
 
             now_dt = datetime.now(UTC)
@@ -355,6 +407,14 @@ class OrderBookDepthValidator:
             sell_age_ms = max(0, int((now_dt - sell_book.timestamp).total_seconds() * 1000))
             cost = _cost_pct(opportunity)
             funding_edge = funding_edge_pct(opportunity)
+            # 同一次 depth20 顶档作为严格零滑点基准，彻底消除跨时间/跨分母公式导致的负滑点假象
+            top_buy_ask = buy_book.asks[0].price
+            top_sell_bid = sell_book.bids[0].price
+            top_open_pct = (
+                (top_sell_bid - top_buy_ask) / top_buy_ask * 100.0
+                if top_buy_ask > 0 and top_sell_bid > 0
+                else None
+            )
             tiers: list[NotionalTierEvaluation] = []
             buy_depth_usdt = 0.0
             sell_depth_usdt = 0.0
@@ -373,7 +433,7 @@ class OrderBookDepthValidator:
                 net_edge: float | None = None
                 if buy_fill.vwap is not None and sell_fill.vwap is not None and buy_fill.vwap > 0:
                     exec_open = (sell_fill.vwap - buy_fill.vwap) / buy_fill.vwap * 100.0
-                    slip_loss = opportunity.open_spread_pct - exec_open
+                    slip_loss = max(0.0, top_open_pct - exec_open) if top_open_pct is not None else 0.0
                     spread_net_edge = exec_open - cost
                     net_edge = spread_net_edge + funding_edge
                 tiers.append(
@@ -408,6 +468,7 @@ class OrderBookDepthValidator:
                 tiers=tuple(tiers),
                 blockers=(),
                 warnings=tuple(warnings),
+                top_open_pct=round(top_open_pct, 4) if top_open_pct is not None else None,
             )
             if self.ladder_cache_ttl_seconds > 0:
                 self._ladder_cache[cache_key] = (monotonic(), result)
@@ -417,13 +478,13 @@ class OrderBookDepthValidator:
             return result
 
         if force_refresh:
-            return await _compute()
+            return _apply_funding_override(await _compute(), funding_edge_override_pct)
 
         task = asyncio.create_task(_compute())
         task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         self._ladder_flights[cache_key] = task
         try:
-            return await asyncio.shield(task)
+            return _apply_funding_override(await asyncio.shield(task), funding_edge_override_pct)
         finally:
             if self._ladder_flights.get(cache_key) is task:
                 self._ladder_flights.pop(cache_key, None)

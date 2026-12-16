@@ -1417,6 +1417,36 @@ class AnnouncementRepository:
         rows = await cursor.fetchall()
         return [self._announcement_from_db(row) for row in rows]
 
+    async def list_recent_funding_rule_changes(
+        self,
+        *,
+        published_since: datetime,
+        limit: int = 150,
+    ) -> list[ExchangeAnnouncement]:
+        """查询近一段窗口内的非下架公告（用于资费周期/费率上限变更轻索引，30s 缓存防热路径查库）。"""
+        pub_dt = published_since.replace(tzinfo=UTC) if published_since.tzinfo is None else published_since.astimezone(UTC)
+        cursor = await self.db.execute(
+            """
+            SELECT * FROM exchange_announcements
+            WHERE kind = ?
+              AND julianday(published_at) >= julianday(?)
+              AND (
+                LOWER(title) LIKE '%funding%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%资金费%'
+                OR LOWER(COALESCE(title_zh, '')) LIKE '%资费%'
+              )
+            ORDER BY julianday(published_at) DESC, julianday(fetched_at) DESC
+            LIMIT ?
+            """,
+            (
+                AnnouncementKind.OTHER.value,
+                pub_dt.isoformat(),
+                max(1, min(int(limit), 300)),
+            ),
+        )
+        rows = await cursor.fetchall()
+        return [self._announcement_from_db(row) for row in rows]
+
     async def list_due_event_reminders(
         self,
         *,

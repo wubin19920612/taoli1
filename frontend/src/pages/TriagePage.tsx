@@ -718,7 +718,11 @@ export function TriagePage() {
       dataIndex: "slippage_loss_pct",
       key: "slip",
       align: "right",
-      render: (v: number | null) => <span className="triage-mono">{fmtSignedPct(v)}</span>
+      render: (v: number | null) => {
+        if (typeof v !== "number" || !Number.isFinite(v)) return <span className="triage-mono">—</span>;
+        const abs = Math.abs(v);
+        return <span className="triage-mono">{abs < 0.005 ? "0.00%" : `-${abs.toFixed(2)}%`}</span>;
+      }
     },
     {
       title: "费用 / 资费",
@@ -749,7 +753,11 @@ export function TriagePage() {
               {fmtSignedPct(spreadNet)}
             </Typography.Text>
             {typeof totalNet === "number" && (spreadNet === null || Math.abs(totalNet - spreadNet) >= 0.005) ? (
-              <Typography.Text type="secondary" style={{ fontSize: 11 }} className="triage-mono">
+              <Typography.Text
+                type={totalNet <= 0 ? "danger" : "secondary"}
+                style={{ fontSize: 11 }}
+                className="triage-mono"
+              >
                 含息 {fmtSignedPct(totalNet)}
               </Typography.Text>
             ) : null}
@@ -1329,7 +1337,9 @@ export function TriagePage() {
                 <div className="triage-verdict-kpis">
                   <span>名义开仓 <strong>{fmtSignedPct(dossier.route.open_spread_pct)}</strong></span>
                   <span>扣费开仓 <strong>{fmtSignedPct(dossier.route.fee_adjusted_open_pct)}</strong></span>
-                  <span>名义平仓 <strong>{fmtSignedPct(dossier.route.close_spread_pct)}</strong></span>
+                  <Tooltip title="平仓价差线：正值代表当前两所盘口仍拉开的价差，回落至 ≤0% 平仓才获利">
+                    <span>当前平仓线 <strong>{fmtSignedPct(dossier.route.close_spread_pct)}</strong></span>
+                  </Tooltip>
                   <span>
                     正边际容量 <strong>{fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}</strong>
                   </span>
@@ -1347,6 +1357,40 @@ export function TriagePage() {
                     </Tag>
                   ) : null}
                 </div>
+
+                {dossier.regime_analysis ? (
+                  <Alert
+                    type={
+                      dossier.regime_analysis.code === "PRICED_IN_FUNDING_TRAP"
+                        ? "error"
+                        : dossier.regime_analysis.code === "PREMIUM_COLLAPSE_LAG" || dossier.regime_analysis.code === "PURE_SPREAD_IMPULSE"
+                          ? "success"
+                          : dossier.regime_analysis.code === "PREMIUM_SURGE_LAG"
+                            ? "info"
+                            : "warning"
+                    }
+                    showIcon
+                    style={{ marginTop: 8 }}
+                    message={
+                      <Space size={6} wrap>
+                        <Tag
+                          color={
+                            dossier.regime_analysis.code === "PRICED_IN_FUNDING_TRAP"
+                              ? "red"
+                              : dossier.regime_analysis.code === "PREMIUM_COLLAPSE_LAG" || dossier.regime_analysis.code === "PURE_SPREAD_IMPULSE"
+                                ? "green"
+                                : dossier.regime_analysis.code === "PREMIUM_SURGE_LAG"
+                                  ? "blue"
+                                  : "orange"
+                          }
+                        >
+                          结构判定：{dossier.regime_analysis.label}
+                        </Tag>
+                        <span>{dossier.regime_analysis.headline}</span>
+                      </Space>
+                    }
+                  />
+                ) : null}
 
                 {(() => {
                   const delistAlert = [...dossier.verdict.hard_flags, ...dossier.verdict.soft_warnings].find(
@@ -1414,6 +1458,12 @@ export function TriagePage() {
                     />
                   ) : null}
                   <div className="triage-block-kpis">
+                    {typeof dossier.depth_ladder.top_open_pct === "number" ? (
+                      <span>实时顶档开仓 <strong>{fmtSignedPct(dossier.depth_ladder.top_open_pct)}</strong></span>
+                    ) : null}
+                    {dossier.depth_ladder.funding_label ? (
+                      <span>资费口径 <strong>{dossier.depth_ladder.funding_label}</strong></span>
+                    ) : null}
                     <span>买腿深度 <strong>{fmtUsd(dossier.depth_ladder.buy_depth_usdt)}</strong></span>
                     <span>卖腿深度 <strong>{fmtUsd(dossier.depth_ladder.sell_depth_usdt)}</strong></span>
                     <span>买/卖延迟 <strong>{fmtAgeMs(dossier.depth_ladder.buy_book_age_ms)} / {fmtAgeMs(dossier.depth_ladder.sell_book_age_ms)}</strong></span>
@@ -1490,13 +1540,15 @@ export function TriagePage() {
                   />
                 </Card>
 
-                {/* 区块 5：资金费率、近端结算与 Event-Intel 防雷 */}
+                {/* 区块 5：资金费率、溢价结构与人工决策因子面板 */}
                 <Card
                   className="triage-block-card"
                   size="small"
-                  title="资费结算校验与 Event-Intel 防雷"
+                  title="资费、溢价结构与人工决策因子"
                   extra={
-                    dossier.funding_and_events.immediate_settlement ? (
+                    dossier.regime_analysis?.interval_mismatch ? (
+                      <Tag color="red">周期错配 {dossier.regime_analysis.interval_mismatch}</Tag>
+                    ) : dossier.funding_and_events.immediate_settlement ? (
                       <Tag color={dossier.funding_and_events.immediate_settlement.ok ? "green" : "red"}>
                         {dossier.funding_and_events.immediate_settlement.ok
                           ? `近端结算净入 ${fmtSignedPct(dossier.funding_and_events.immediate_settlement.immediate_net_cashflow_pct, 3)}`
@@ -1520,10 +1572,103 @@ export function TriagePage() {
                         {dossier.funding_and_events.sell_interval_hours ?? "—"}h
                       </strong>
                     </span>
-                    <span>
-                      下期同周期边际 <strong>{fmtSignedPct(dossier.funding_and_events.next_cycle_edge_pct, 3)}</strong>
-                    </span>
+                    {dossier.regime_analysis ? (
+                      <>
+                        <span>
+                          溢价指数（买/卖）{" "}
+                          <strong>
+                            {fmtSignedPct(dossier.regime_analysis.buy_leg.premium_pct)} /{" "}
+                            {fmtSignedPct(dossier.regime_analysis.sell_leg.premium_pct)}
+                          </strong>
+                        </span>
+                        <span>
+                          每小时 / 4h / 8h 净资费{" "}
+                          <Typography.Text
+                            strong
+                            type={
+                              (dossier.regime_analysis.expected_4h_net_funding_pct ?? 0) <= -0.5
+                                ? "danger"
+                                : (dossier.regime_analysis.hourly_net_funding_pct ?? 0) > 0
+                                  ? "success"
+                                  : undefined
+                            }
+                          >
+                            {fmtSignedPct(dossier.regime_analysis.hourly_net_funding_pct)}/h ·{" "}
+                            {fmtSignedPct(dossier.regime_analysis.expected_4h_net_funding_pct)}/4h ·{" "}
+                            {fmtSignedPct(dossier.regime_analysis.expected_8h_net_funding_pct)}/8h
+                          </Typography.Text>
+                        </span>
+                        {typeof dossier.regime_analysis.spot_spread_pct === "number" ? (
+                          <span>
+                            同刻现货差 / 合约贴水{" "}
+                            <strong>
+                              {fmtSignedPct(dossier.regime_analysis.spot_spread_pct)} /{" "}
+                              {fmtSignedPct(dossier.regime_analysis.futures_minus_spot_basis_pct)}
+                            </strong>
+                          </span>
+                        ) : null}
+                      </>
+                    ) : (
+                      <span>
+                        下期同周期边际 <strong>{fmtSignedPct(dossier.funding_and_events.next_cycle_edge_pct, 3)}</strong>
+                      </span>
+                    )}
                   </div>
+
+                  {dossier.regime_analysis ? (
+                    <Space wrap size={4} style={{ marginBottom: 8 }}>
+                      <Tag>
+                        60m 溢价趋势：
+                        {({
+                          collapsing: "骤降收敛",
+                          surging: "初起放大",
+                          sustained_extreme: "持续极端",
+                          normal: "平稳",
+                          unknown: "样本不足"
+                        } as Record<string, string>)[dossier.regime_analysis.premium_trend] || dossier.regime_analysis.premium_trend}
+                      </Tag>
+                      {dossier.regime_analysis.buy_leg.is_capped ? (() => {
+                        const leg = dossier.regime_analysis.buy_leg;
+                        const bound = (leg.effective_funding_rate_pct ?? 0) < 0 ? leg.floor_pct : leg.cap_pct;
+                        return <Tag color="red">买腿触顶{typeof bound === "number" ? ` (${bound}%)` : ""}</Tag>;
+                      })() : null}
+                      {dossier.regime_analysis.sell_leg.is_capped ? (() => {
+                        const leg = dossier.regime_analysis.sell_leg;
+                        const bound = (leg.effective_funding_rate_pct ?? 0) < 0 ? leg.floor_pct : leg.cap_pct;
+                        return <Tag color="red">卖腿触顶{typeof bound === "number" ? ` (${bound}%)` : ""}</Tag>;
+                      })() : null}
+                      {dossier.regime_analysis.buy_leg.reset_suspected || dossier.regime_analysis.sell_leg.reset_suspected ? (
+                        <Tag color="orange">整点重置防抖生效</Tag>
+                      ) : null}
+                      {typeof dossier.regime_analysis.buy_leg.minutes_to_settlement === "number" || typeof dossier.regime_analysis.sell_leg.minutes_to_settlement === "number" ? (
+                        <Tag>
+                          距结算 买{dossier.regime_analysis.buy_leg.minutes_to_settlement !== null ? `${Math.max(0, Math.round(dossier.regime_analysis.buy_leg.minutes_to_settlement))}m` : "—"} / 卖{dossier.regime_analysis.sell_leg.minutes_to_settlement !== null ? `${Math.max(0, Math.round(dossier.regime_analysis.sell_leg.minutes_to_settlement))}m` : "—"}
+                        </Tag>
+                      ) : null}
+                    </Space>
+                  ) : null}
+
+                  {dossier.regime_analysis && dossier.regime_analysis.reasons.length > 0 ? (
+                    <ul className="triage-news-list" style={{ marginBottom: 8 }}>
+                      {dossier.regime_analysis.reasons.map((r, idx) => (
+                        <li key={`rg-${idx}`}>{r}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+
+                  {dossier.regime_analysis && dossier.regime_analysis.funding_rule_changes.length > 0 ? (
+                    <div style={{ marginBottom: 8 }}>
+                      <Typography.Text strong style={{ fontSize: 12 }}>72h 资费周期 / 限额变更公告</Typography.Text>
+                      <ul className="triage-news-list">
+                        {dossier.regime_analysis.funding_rule_changes.map((rc, idx) => (
+                          <li key={`rc-${idx}`}>
+                            <Tag color={rc.on_route_leg ? "orange" : "default"}>{rc.exchange}</Tag>
+                            {rc.title}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
 
                   {dossier.funding_and_events.immediate_settlement ? (
                     <Alert
