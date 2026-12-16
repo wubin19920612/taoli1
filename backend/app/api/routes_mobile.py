@@ -40,8 +40,13 @@ from app.api.routes_astro import (
     preview_paused_draft,
 )
 from app.api.routes_triage import (
+    TriageMuteRequest,
+    TriageUnmuteRequest,
     _triage_service,
+    list_triage_mutes,
     list_triage_signals,
+    mute_triage_route,
+    remove_triage_mute,
     resolve_dossier_spec,
 )
 from app.api.routes_instruments import _risk_settings
@@ -585,6 +590,24 @@ async def mobile_triage_dossier(
     return await _triage_service(request).build_dossier(
         request.app.state, spec, hours=hours, force_refresh=force_refresh
     )
+
+
+@router.get("/triage/mutes", dependencies=[Depends(require_session)])
+async def mobile_triage_mutes(request: Request):
+    """查询半自动研判静音与永久黑名单列表。"""
+    return await list_triage_mutes(request)
+
+
+@router.post("/triage/mute", dependencies=[Depends(require_session)])
+async def mobile_triage_mute(payload: TriageMuteRequest, request: Request):
+    """手机端一键静音（2h/24h）或永久拉黑，并同步撤旧活跃信号与 PingDeck 通知（无资金/改卡写权限）。"""
+    return await mute_triage_route(payload, request)
+
+
+@router.post("/triage/mutes/remove", dependencies=[Depends(require_session)])
+async def mobile_triage_unmute(payload: TriageUnmuteRequest, request: Request):
+    """手机端从黑名单或临时静音中移除指定条目。"""
+    return await remove_triage_mute(payload, request)
 
 
 @router.get("/session", status_code=204, dependencies=[Depends(require_session)])

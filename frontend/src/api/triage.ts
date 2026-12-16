@@ -340,11 +340,30 @@ export interface TriageDossierQuery {
   force_refresh?: boolean;
 }
 
+export interface TriageMuteItem {
+  symbol: string;
+  buy_exchange: string;
+  sell_exchange: string;
+  both_directions: boolean;
+  permanent: boolean;
+  scope: "symbol" | "route";
+  until: string | null;
+  note: string;
+  created_at: string;
+}
+
+export interface TriageMutesResponse {
+  items: TriageMuteItem[];
+  total: number;
+  permanent_count: number;
+}
+
 export interface TriageMuteRequest {
   symbol: string;
   buy_exchange?: string;
   sell_exchange?: string;
-  duration_hours: 2 | 24;
+  duration_hours?: 2 | 24 | null;
+  permanent?: boolean;
   both_directions?: boolean;
   reason?: string;
 }
@@ -354,8 +373,28 @@ export interface TriageMuteResponse {
   symbol: string;
   buy_exchange: string;
   sell_exchange: string;
-  expires_at: string;
+  both_directions?: boolean;
+  permanent?: boolean;
+  scope?: "symbol" | "route";
+  expires_at: string | null;
   dismissed_signals: number;
+  pruned_watch?: number;
+  items?: TriageMuteItem[];
+}
+
+export interface TriageUnmuteRequest {
+  symbol: string;
+  buy_exchange?: string;
+  sell_exchange?: string;
+}
+
+export interface TriageUnmuteResponse {
+  ok: boolean;
+  removed: boolean;
+  symbol: string;
+  buy_exchange: string;
+  sell_exchange: string;
+  items: TriageMuteItem[];
 }
 
 export interface AstroDraftDiffItem {
@@ -589,8 +628,19 @@ export function getTriageDossier(
   });
 }
 
+export function listTriageMutes(signal?: AbortSignal): Promise<TriageMutesResponse> {
+  return requestJson<TriageMutesResponse>("/triage/mutes", { signal });
+}
+
 export function muteTriageRoute(payload: TriageMuteRequest): Promise<TriageMuteResponse> {
   return requestJson<TriageMuteResponse>("/triage/mute", {
+    method: "POST",
+    body: payload
+  });
+}
+
+export function removeTriageMute(payload: TriageUnmuteRequest): Promise<TriageUnmuteResponse> {
+  return requestJson<TriageUnmuteResponse>("/triage/mutes/remove", {
     method: "POST",
     body: payload
   });

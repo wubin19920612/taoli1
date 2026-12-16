@@ -812,3 +812,210 @@ async def test_backfill_sql_filters_double_null_volume_and_excluded_exchanges_be
         assert baseline.stats(null_key, now_s=now_s).sample_count == 0
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_mobile_triage_permanent_blacklist_add_list_remove_and_permissions() -> None:
+    """验证永久黑名单（整币/路线）增查删、双向立即撤旧活跃与 WATCH 队列，以及 mobile_readonly 权限边界。"""
+    import time
+    from app.api import routes_mobile, routes_triage
+    from app.core.security import COOKIE_NAME, SessionScopeMiddleware
+    from app.db.auth import AuthStore, session_hash
+    from app.db.repositories import SettingsRepository
+
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    auth_store = await AuthStore.open(":memory:")
+    try:
+        settings_repo = SettingsRepository(db)
+        semi_repo = SemiSignalRepository(db)
+        baseline = RollingSpreadBaseline()
+        engine = SemiSignalEngine(baseline=baseline, event_intel=EventIntelContextReader(""), repo=semi_repo)
+
+        now_dt = datetime.now(UTC)
+        now_ms = int(now_dt.timestamp() * 1000)
+
+        # 预置正向 + 反向两条活跃信号，以及 1 条内存 WATCH 信号
+        sig_fwd = SemiAutoSignalCandidate(
+            signal_id="sig-fwd",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "GIGADEVUSDT", "binance", "future", "hyperliquid", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="GIGADEVUSDT",
+            pair_type="FF",
+            route={"symbol": "GIGADEVUSDT", "pair_type": "FF", "buy_exchange": "binance", "buy_market_type": "future", "sell_exchange": "hyperliquid", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 3.5, "net_edge_pct": 3.2},
+            red_flags=(),
+            score=90.0,
+            expires_at_ms=now_ms + 300_000,
+            created_at_ms=now_ms,
+        )
+        sig_rev = SemiAutoSignalCandidate(
+            signal_id="sig-rev",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "GIGADEVUSDT", "hyperliquid", "future", "binance", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="GIGADEVUSDT",
+            pair_type="FF",
+            route={"symbol": "GIGADEVUSDT", "pair_type": "FF", "buy_exchange": "hyperliquid", "buy_market_type": "future", "sell_exchange": "binance", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 2.5, "net_edge_pct": 2.1},
+            red_flags=(),
+            score=80.0,
+            expires_at_ms=now_ms + 300_000,
+            created_at_ms=now_ms,
+        )
+        watch_item = SemiAutoSignalCandidate(
+            signal_id="sig-watch",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "GIGADEVUSDT", "okx", "future", "bybit", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="WATCH",
+            symbol="GIGADEVUSDT",
+            pair_type="FF",
+            route={"symbol": "GIGADEVUSDT", "pair_type": "FF", "buy_exchange": "okx", "buy_market_type": "future", "sell_exchange": "bybit", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 1.2, "net_edge_pct": 0.9},
+            red_flags=(),
+            score=50.0,
+            expires_at_ms=now_ms + 300_000,
+            created_at_ms=now_ms,
+        )
+        await semi_repo.upsert_actionable(sig_fwd, now_ms=now_ms)
+        await semi_repo.upsert_actionable(sig_rev, now_ms=now_ms)
+        engine._watch_queue = [watch_item]
+
+        app = FastAPI()
+        app.add_middleware(SessionScopeMiddleware)
+        app.include_router(routes_triage.router, prefix="/api", dependencies=[Depends(require_dashboard_password)])
+        app.include_router(routes_mobile.router, prefix="/api")
+        app.state.settings = Settings(
+            environment="test",
+            dashboard_password="secret-password",
+            dashboard_totp_secret=base64.b32encode(b"12345678901234567890").decode(),
+        )
+        app.state.auth_store = auth_store
+        app.state.settings_repo = settings_repo
+        app.state.semi_signal_repo = semi_repo
+        app.state.semi_signal_engine = engine
+
+        # 签发真实 mobile_readonly Cookie
+        raw_tok = "b2" * 32
+        tok_hash = session_hash(raw_tok)
+        now_s = time.time()
+        await auth_store.db.execute(
+            """
+            INSERT INTO auth_sessions (id_hash, created_at, expires_at, last_seen_at, ip, user_agent, scope)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tok_hash, now_s, now_s + 3600, now_s, "127.0.0.1", "astro-mobile", "mobile_readonly"),
+        )
+        await auth_store.db.commit()
+
+        unauth_client = TestClient(app)
+        assert unauth_client.get("/api/mobile/triage/mutes").status_code == 401
+        assert unauth_client.post("/api/mobile/triage/mute", json={"symbol": "GIGADEVUSDT"}).status_code == 401
+
+        client = TestClient(app)
+        client.cookies.set(COOKIE_NAME, raw_tok)
+
+        # 1) mobile_readonly 不能调管理端 /api/triage/mute（403）
+        assert client.post("/api/triage/mute", json={"symbol": "GIGADEVUSDT"}).status_code == 403
+
+        # 2) 手机端添加路线级永久黑名单（双向），应同时撤旧正反两条活跃信号
+        r1 = client.post(
+            "/api/mobile/triage/mute",
+            json={
+                "symbol": "GIGADEVUSDT",
+                "buy_exchange": "binance",
+                "sell_exchange": "hyperliquid",
+                "permanent": True,
+                "both_directions": True,
+                "reason": "手机研判永久拉黑",
+            },
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["permanent"] is True
+        assert d1["expires_at"] is None
+        assert d1["scope"] == "route"
+        assert d1["dismissed_signals"] == 2
+        assert d1["pruned_watch"] == 0  # okx->bybit 未被 binance<->hyperliquid 匹配
+
+        # 3) 手机端添加整币永久黑名单，应立刻清空 okx->bybit WATCH 信号
+        r2 = client.post(
+            "/api/mobile/triage/mute",
+            json={
+                "symbol": "GIGADEVUSDT",
+                "buy_exchange": "*",
+                "sell_exchange": "*",
+                "permanent": True,
+                "reason": "整币拉黑",
+            },
+        )
+        assert r2.status_code == 200, r2.text
+        d2 = r2.json()
+        assert d2["permanent"] is True and d2["scope"] == "symbol" and d2["pruned_watch"] == 1
+        assert engine.watch_queue == []
+
+        # 4) 再添加一条 2h 临时静音，验证 GET /mutes 永久黑名单排在临时静音之前
+        r3 = client.post(
+            "/api/mobile/triage/mute",
+            json={"symbol": "SOLUSDT", "buy_exchange": "bitget", "sell_exchange": "binance", "duration_hours": 2},
+        )
+        assert r3.status_code == 200
+        listed = client.get("/api/mobile/triage/mutes")
+        assert listed.status_code == 200
+        mutes_data = listed.json()
+        assert mutes_data["total"] == 3
+        assert mutes_data["permanent_count"] == 2
+        assert mutes_data["items"][0]["permanent"] is True
+        assert mutes_data["items"][1]["permanent"] is True
+        assert mutes_data["items"][2]["permanent"] is False and mutes_data["items"][2]["symbol"] == "SOLUSDT"
+
+        # 5) 从黑名单移除整币条目，剩余 2 条
+        rem = client.post(
+            "/api/mobile/triage/mutes/remove",
+            json={"symbol": "GIGADEVUSDT", "buy_exchange": "*", "sell_exchange": "*"},
+        )
+        assert rem.status_code == 200
+        rem_data = rem.json()
+        assert rem_data["removed"] is True
+        assert len(rem_data["items"]) == 2
+        assert all(not (x["symbol"] == "GIGADEVUSDT" and x["scope"] == "symbol") for x in rem_data["items"])
+
+        # 6) 反向双向永久拉黑同一路线（hyperliquid<->binance）应原子合并旧的 binance<->hyperliquid，不留重复项
+        r_rev = client.post(
+            "/api/mobile/triage/mute",
+            json={
+                "symbol": "GIGADEVUSDT",
+                "buy_exchange": "hyperliquid",
+                "sell_exchange": "binance",
+                "permanent": True,
+                "both_directions": True,
+            },
+        )
+        assert r_rev.status_code == 200
+        giga_items = [x for x in r_rev.json()["items"] if x["symbol"] == "GIGADEVUSDT"]
+        assert len(giga_items) == 1
+        assert engine._matches_runtime_mutes(sig_fwd, datetime.now(UTC)) is True
+
+        # 从任一方向移除双向黑名单均可原子清空，并同步清理引擎运行时黑名单
+        rem_giga = client.post(
+            "/api/mobile/triage/mutes/remove",
+            json={"symbol": "GIGADEVUSDT", "buy_exchange": "binance", "sell_exchange": "hyperliquid"},
+        )
+        assert rem_giga.status_code == 200 and rem_giga.json()["removed"] is True
+        assert all(x["symbol"] != "GIGADEVUSDT" for x in rem_giga.json()["items"])
+        assert engine._matches_runtime_mutes(sig_fwd, datetime.now(UTC)) is False
+
+        # 7) 再次移除已不存在条目返回 removed=False 且幂等 200
+        rem2 = client.post(
+            "/api/mobile/triage/mutes/remove",
+            json={"symbol": "GIGADEVUSDT", "buy_exchange": "*", "sell_exchange": "*"},
+        )
+        assert rem2.status_code == 200 and rem2.json()["removed"] is False
+
+        # 8) 非法标的不允许通配符 *
+        bad = client.post("/api/mobile/triage/mute", json={"symbol": "*", "permanent": True})
+        assert bad.status_code == 422
+    finally:
+        await auth_store.close()
+        await db.close()

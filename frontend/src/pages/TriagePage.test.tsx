@@ -6,9 +6,11 @@ import {
   getAstroDraft,
   getTriageDossier,
   listAstroDrafts,
+  listTriageMutes,
   listTriageSignals,
   muteTriageRoute,
   previewWebAstroDraft,
+  removeTriageMute,
   type AstroDraftRecord,
   type TriageDossierResponse,
   type TriageSignalsResponse
@@ -22,8 +24,10 @@ vi.mock("../api/triage", async () => {
   return {
     ...actual,
     listTriageSignals: vi.fn(),
+    listTriageMutes: vi.fn(),
     getTriageDossier: vi.fn(),
     muteTriageRoute: vi.fn(),
+    removeTriageMute: vi.fn(),
     listAstroDrafts: vi.fn(),
     getAstroDraft: vi.fn(),
     previewWebAstroDraft: vi.fn(),
@@ -378,9 +382,11 @@ function makePreviewDraft(overrides: Partial<AstroDraftRecord> = {}): AstroDraft
 describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
   beforeEach(() => {
     vi.mocked(listTriageSignals).mockReset().mockResolvedValue(makeSignalsResp());
+    vi.mocked(listTriageMutes).mockReset().mockResolvedValue({ items: [], total: 0, permanent_count: 0 });
     vi.mocked(listAstroDrafts).mockReset().mockResolvedValue([]);
     vi.mocked(getTriageDossier).mockReset().mockResolvedValue(makeDossier());
     vi.mocked(muteTriageRoute).mockReset();
+    vi.mocked(removeTriageMute).mockReset();
     vi.mocked(getAstroDraft).mockReset();
     vi.mocked(previewWebAstroDraft).mockReset();
     vi.mocked(confirmWebAstroDraft).mockReset();
@@ -865,5 +871,69 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(screen.getByText("FR（比率合约）分区 · 暂停态")).toBeTruthy();
     expect(screen.getByText("GRoy9NFovQ")).toBeTruthy();
     expect(screen.getByRole("button", { name: /复制 ID/ })).toBeTruthy();
+  });
+
+  it("supports permanent route/symbol blacklist and removing entries from blacklist drawer", async () => {
+    const permItem = {
+      symbol: "SOLUSDT",
+      buy_exchange: "*",
+      sell_exchange: "*",
+      both_directions: true,
+      permanent: true,
+      scope: "symbol" as const,
+      until: null,
+      note: "研判台整币永久黑名单",
+      created_at: new Date(NOW_MS).toISOString()
+    };
+    vi.mocked(muteTriageRoute).mockResolvedValueOnce({
+      ok: true,
+      symbol: "SOLUSDT",
+      buy_exchange: "*",
+      sell_exchange: "*",
+      permanent: true,
+      scope: "symbol",
+      expires_at: null,
+      dismissed_signals: 1,
+      items: [permItem]
+    });
+    vi.mocked(removeTriageMute).mockResolvedValueOnce({
+      ok: true,
+      removed: true,
+      symbol: "SOLUSDT",
+      buy_exchange: "*",
+      sell_exchange: "*",
+      items: []
+    });
+
+    render(<TriagePage />);
+    fireEvent.click(await screen.findByRole("button", { name: /拉黑整币/ }));
+
+    await waitFor(() => {
+      expect(muteTriageRoute).toHaveBeenCalledWith(
+        expect.objectContaining({
+          symbol: "SOLUSDT",
+          buy_exchange: "*",
+          sell_exchange: "*",
+          permanent: true,
+          duration_hours: null
+        })
+      );
+    });
+
+    // 顶栏按钮更新计数并打开黑名单管理抽屉 -> 移除
+    fireEvent.click(await screen.findByRole("button", { name: /黑名单\/屏蔽 \(1\)/ }));
+    const drawer = await screen.findByRole("dialog");
+    expect(within(drawer).getByText("永久黑名单")).toBeTruthy();
+    expect(within(drawer).getByText("整币全部路线")).toBeTruthy();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: /移\s*除/ }));
+    await waitFor(() => {
+      expect(removeTriageMute).toHaveBeenCalledWith({
+        symbol: "SOLUSDT",
+        buy_exchange: "*",
+        sell_exchange: "*"
+      });
+    });
+    expect(await within(drawer).findByText(/暂无永久黑名单或临时静音项/)).toBeTruthy();
   });
 });

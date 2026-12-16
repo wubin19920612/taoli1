@@ -6,10 +6,10 @@ import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.models.market import MarketType
-from app.models.settings import BigSpreadMute, normalize_mute_symbol
+from app.models.settings import BigSpreadMute, BigSpreadMuteRoute, normalize_mute_symbol
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.semi_signal_engine import RollingSpreadBaseline, SemiSignalEngine, SemiSignalRepository
 from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
@@ -126,9 +126,38 @@ class TriageMuteRequest(BaseModel):
     symbol: str = Field(..., min_length=1, max_length=40)
     buy_exchange: str = Field(default="*", max_length=32)
     sell_exchange: str = Field(default="*", max_length=32)
-    duration_hours: Literal[2, 24] = 2
+    duration_hours: Literal[2, 24] | None = 2
+    permanent: bool = False
     both_directions: bool = True
-    reason: str = Field(default="研判台一键静音", max_length=120)
+    reason: str = Field(default="研判台一键屏蔽", max_length=120)
+
+
+class TriageUnmuteRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=40)
+    buy_exchange: str = Field(default="*", max_length=32)
+    sell_exchange: str = Field(default="*", max_length=32)
+
+
+def _serialize_triage_mute(item: BigSpreadMute) -> dict:
+    is_perm = item.until is None
+    scope = "symbol" if (item.buy_exchange == "*" and item.sell_exchange == "*") else "route"
+    return {
+        "symbol": item.symbol,
+        "buy_exchange": item.buy_exchange,
+        "sell_exchange": item.sell_exchange,
+        "both_directions": bool(item.both_directions),
+        "permanent": is_perm,
+        "scope": scope,
+        "until": item.until.isoformat() if item.until is not None else None,
+        "note": item.note,
+        "created_at": item.created_at.isoformat(),
+    }
+
+
+def _serialize_active_triage_mutes(mutes: list[BigSpreadMute], now: datetime) -> list[dict]:
+    active = [m for m in mutes if m.is_active(now)]
+    active.sort(key=lambda m: (0 if m.until is None else 1, -m.created_at.timestamp()))
+    return [_serialize_triage_mute(m) for m in active]
 
 
 @router.get("/signals")
@@ -193,54 +222,129 @@ async def get_triage_dossier(
     )
 
 
+@router.get("/mutes")
+async def list_triage_mutes(request: Request) -> dict:
+    """列出当前生效的研判屏蔽项（含永久黑名单与临时静音，永久项优先）。"""
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    if settings_repo is None:
+        raise HTTPException(status_code=503, detail="Settings repository is not ready")
+    now = datetime.now(UTC)
+    risk = await settings_repo.get_risk_settings()
+    items = _serialize_active_triage_mutes(risk.big_spread_alert_mutes, now)
+    return {
+        "items": items,
+        "total": len(items),
+        "permanent_count": sum(1 for item in items if item["permanent"]),
+    }
+
+
 @router.post("/mute")
 async def mute_triage_route(payload: TriageMuteRequest, request: Request) -> dict:
-    """复用既有 RiskSettings.big_spread_alert_mutes 执行一键 2h/24h 静音，并同步撤旧匹配活跃信号。"""
+    """复用既有 RiskSettings.big_spread_alert_mutes 执行 2h/24h 静音或永久黑名单（until=None），并同步撤旧活跃与 WATCH 信号。"""
     settings_repo = getattr(request.app.state, "settings_repo", None)
     if settings_repo is None:
         raise HTTPException(status_code=503, detail="Settings repository is not ready")
 
     now = datetime.now(UTC)
     now_ms = int(now.timestamp() * 1000)
-    expires_at = now + timedelta(hours=int(payload.duration_hours))
+    is_permanent = bool(payload.permanent or payload.duration_hours is None)
+    expires_at = None if is_permanent else (now + timedelta(hours=int(payload.duration_hours)))
     sym = normalize_mute_symbol(payload.symbol)
     buy_ex = payload.buy_exchange.strip().lower() or "*"
     sell_ex = payload.sell_exchange.strip().lower() or "*"
+    reason_text = payload.reason.strip() or ("研判台永久黑名单" if is_permanent else "研判台一键静音")
 
-    risk = await settings_repo.get_risk_settings()
-    active_mutes = [m for m in risk.big_spread_alert_mutes if m.is_active(now)]
-    active_mutes = [
-        m
-        for m in active_mutes
-        if not (m.symbol == sym and m.buy_exchange == buy_ex and m.sell_exchange == sell_ex)
-    ]
-    new_mute = BigSpreadMute(
-        symbol=sym,
-        buy_exchange=buy_ex,
-        sell_exchange=sell_ex,
-        both_directions=payload.both_directions,
-        until=expires_at,
-        note=payload.reason,
-        created_at=now,
-    )
-    updated_risk = risk.model_copy(update={"big_spread_alert_mutes": [*active_mutes, new_mute]})
-    await settings_repo.set_risk_settings(updated_risk)
+    try:
+        new_mute = BigSpreadMute(
+            symbol=sym,
+            buy_exchange=buy_ex,
+            sell_exchange=sell_ex,
+            both_directions=payload.both_directions,
+            until=expires_at,
+            note=reason_text,
+            created_at=now,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="屏蔽标的或交易所格式无效（标的不可为通配符 *）") from exc
 
+    try:
+        saved_mutes, _ = await settings_repo.mutate_big_spread_mutes_atomic(
+            new_mute,
+            mute=new_mute,
+            dedupe_reverse_bidirectional=bool(new_mute.both_directions),
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="屏蔽与黑名单列表最多 500 条") from exc
+
+    dismiss_label = f"{reason_text}（永久黑名单）" if is_permanent else f"{reason_text}（{payload.duration_hours}h）"
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        engine.sync_runtime_mutes(saved_mutes)
     dismissed = 0
     repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
     if repo is not None:
         dismissed = await repo.mark_dismiss_matching_symbol(
-            sym,
-            buy_exchange=buy_ex,
-            sell_exchange=sell_ex,
-            reason=f"{payload.reason}（{payload.duration_hours}h）",
+            new_mute.symbol,
+            buy_exchange=new_mute.buy_exchange,
+            sell_exchange=new_mute.sell_exchange,
+            both_directions=new_mute.both_directions,
+            reason=dismiss_label,
             now_ms=now_ms,
         )
+    pruned_watch = 0
+    if engine is not None:
+        pruned_watch = engine.prune_watch_matching(
+            new_mute.symbol,
+            buy_exchange=new_mute.buy_exchange,
+            sell_exchange=new_mute.sell_exchange,
+            both_directions=new_mute.both_directions,
+        )
+    items = _serialize_active_triage_mutes(saved_mutes, now)
     return {
         "ok": True,
-        "symbol": sym,
-        "buy_exchange": buy_ex,
-        "sell_exchange": sell_ex,
-        "expires_at": expires_at.isoformat(),
+        "symbol": new_mute.symbol,
+        "buy_exchange": new_mute.buy_exchange,
+        "sell_exchange": new_mute.sell_exchange,
+        "both_directions": new_mute.both_directions,
+        "permanent": is_permanent,
+        "scope": "symbol" if (new_mute.buy_exchange == "*" and new_mute.sell_exchange == "*") else "route",
+        "expires_at": expires_at.isoformat() if expires_at is not None else None,
         "dismissed_signals": dismissed,
+        "pruned_watch": pruned_watch,
+        "items": items,
+    }
+
+
+@router.post("/mutes/remove")
+async def remove_triage_mute(payload: TriageUnmuteRequest, request: Request) -> dict:
+    """从黑名单或临时静音列表中移除指定条目。"""
+    settings_repo = getattr(request.app.state, "settings_repo", None)
+    if settings_repo is None:
+        raise HTTPException(status_code=503, detail="Settings repository is not ready")
+
+    now = datetime.now(UTC)
+    sym = normalize_mute_symbol(payload.symbol)
+    buy_ex = payload.buy_exchange.strip().lower() or "*"
+    sell_ex = payload.sell_exchange.strip().lower() or "*"
+    try:
+        route = BigSpreadMuteRoute(symbol=sym, buy_exchange=buy_ex, sell_exchange=sell_ex)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="移除黑名单参数格式无效") from exc
+
+    saved_mutes, existed = await settings_repo.mutate_big_spread_mutes_atomic(
+        route,
+        mute=None,
+        dedupe_reverse_bidirectional=True,
+    )
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        engine.sync_runtime_mutes(saved_mutes)
+    items = _serialize_active_triage_mutes(saved_mutes, now)
+    return {
+        "ok": True,
+        "removed": existed,
+        "symbol": route.symbol,
+        "buy_exchange": route.buy_exchange,
+        "sell_exchange": route.sell_exchange,
+        "items": items,
     }

@@ -1727,16 +1727,46 @@ class SettingsRepository:
     async def mutate_big_spread_mutes(
         self, route: BigSpreadMuteRoute, *, mute: BigSpreadMute | None = None,
     ) -> list[BigSpreadMute]:
+        mutes, _ = await self.mutate_big_spread_mutes_atomic(route, mute=mute)
+        return mutes
+
+    async def mutate_big_spread_mutes_atomic(
+        self,
+        route: BigSpreadMuteRoute,
+        *,
+        mute: BigSpreadMute | None = None,
+        dedupe_reverse_bidirectional: bool = False,
+    ) -> tuple[list[BigSpreadMute], bool]:
+        """持锁原子增删屏蔽/黑名单条目，返回 (最新生效列表, 是否移除了既有匹配项)。"""
         async with self._risk_settings_lock:
             settings = await self._get_risk_settings_unlocked()
-            mutes = [item for item in settings.big_spread_alert_mutes if item.route_key != route.route_key]
+            rev_key = (
+                (route.symbol, route.sell_exchange, route.buy_exchange)
+                if (
+                    dedupe_reverse_bidirectional
+                    and route.buy_exchange != "*"
+                    and route.sell_exchange != "*"
+                    and route.buy_exchange != route.sell_exchange
+                )
+                else None
+            )
+            mutes: list[BigSpreadMute] = []
+            removed = False
+            for item in settings.big_spread_alert_mutes:
+                if item.route_key == route.route_key:
+                    removed = True
+                    continue
+                if rev_key is not None and item.both_directions and item.route_key == rev_key:
+                    removed = True
+                    continue
+                mutes.append(item)
             if mute is not None:
                 mutes.append(mute)
             payload = settings.model_dump()
             payload["big_spread_alert_mutes"] = mutes
             updated = RiskSettings.model_validate(payload)
             saved = await self._save_risk_settings_unlocked(updated)
-            return saved.big_spread_alert_mutes
+            return saved.big_spread_alert_mutes, removed
 
     async def get_alert_message_template(self) -> AlertMessageTemplateSettings:
         cursor = await self.db.execute(

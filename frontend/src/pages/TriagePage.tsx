@@ -15,6 +15,7 @@ import {
   Badge,
   Button,
   Card,
+  Drawer,
   Empty,
   Input,
   Segmented,
@@ -33,8 +34,10 @@ import {
   getAstroDraft,
   getTriageDossier,
   listAstroDrafts,
+  listTriageMutes,
   listTriageSignals,
   muteTriageRoute,
+  removeTriageMute,
   type AstroDraftConfirmResponse,
   type AstroDraftRecord,
   type AstroExistingCardBrief,
@@ -43,6 +46,7 @@ import {
   type TriageDepthTier,
   type TriageDossierQuery,
   type TriageDossierResponse,
+  type TriageMuteItem,
   type TriageSignalItem,
   type VenueAnchorEntry
 } from "../api/triage";
@@ -220,7 +224,10 @@ export function TriagePage() {
   const [selectedDraft, setSelectedDraft] = useState<AstroDraftRecord | null>(null);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [muteLoading, setMuteLoading] = useState<2 | 24 | null>(null);
+  const [mutes, setMutes] = useState<TriageMuteItem[]>([]);
+  const [mutesDrawerOpen, setMutesDrawerOpen] = useState(false);
+  const [removingMuteKey, setRemovingMuteKey] = useState<string | null>(null);
+  const [muteLoading, setMuteLoading] = useState<"2h" | "24h" | "perm_route" | "perm_symbol" | null>(null);
   const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
 
@@ -231,23 +238,28 @@ export function TriagePage() {
   const lastQueryIdRef = useRef<string>("");
   const activeQueryRef = useRef<TriageDossierQuery | null>(activeQuery);
   activeQueryRef.current = activeQuery;
+  const muteOpBusyRef = useRef(false);
 
-  const loadSignals = useCallback(async (opts: { silent?: boolean } = {}) => {
+  const loadSignals = useCallback(async (opts: { silent?: boolean; skipMutes?: boolean } = {}) => {
     const seq = ++signalsSeqRef.current;
     signalsAbortRef.current?.abort();
     const controller = new AbortController();
     signalsAbortRef.current = controller;
     if (!opts.silent) setSignalsLoading(true);
     try {
-      const [sigResp, draftsResp] = await Promise.all([
+      const [sigResp, draftsResp, mutesResp] = await Promise.all([
         listTriageSignals({ active_only: true, include_watch: true, limit: 60 }, controller.signal),
-        listAstroDrafts(25, controller.signal).catch(() => [] as AstroDraftRecord[])
+        listAstroDrafts(25, controller.signal).catch(() => [] as AstroDraftRecord[]),
+        opts.skipMutes ? Promise.resolve(null) : listTriageMutes(controller.signal).catch(() => null)
       ]);
       if (seq !== signalsSeqRef.current) return;
       setIntelHealth(sigResp.event_intel_health);
       setActionable(sigResp.actionable);
       setWatchQueue(sigResp.watch);
       setRecentDrafts(draftsResp);
+      if (mutesResp && Array.isArray(mutesResp.items)) {
+        setMutes(mutesResp.items);
+      }
       setQueueNowMs(Date.now());
       setSignalsError(null);
 
@@ -411,27 +423,95 @@ export function TriagePage() {
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   };
 
-  const handleMute = async (durationHours: 2 | 24) => {
-    if (!dossier) return;
-    setMuteLoading(durationHours);
+  const handleMute = async (mode: "2h" | "24h" | "perm_route" | "perm_symbol") => {
+    if (!dossier || muteOpBusyRef.current) return;
+    muteOpBusyRef.current = true;
+    setMuteLoading(mode);
+    const snapshotRoute = dossier.route;
+    const snapshotStrategy = dossier.verdict.strategy_type;
+    const startQuery = activeQueryRef.current;
+    const startQueryJson = JSON.stringify(startQuery ?? null);
+    const isPerm = mode === "perm_route" || mode === "perm_symbol";
+    const wholeSymbol = mode === "perm_symbol";
+    const durationHours: 2 | 24 | null = mode === "2h" ? 2 : mode === "24h" ? 24 : null;
     try {
       const res = await muteTriageRoute({
-        symbol: dossier.route.symbol,
-        buy_exchange: dossier.route.buy_exchange,
-        sell_exchange: dossier.route.sell_exchange,
+        symbol: snapshotRoute.symbol,
+        buy_exchange: wholeSymbol ? "*" : snapshotRoute.buy_exchange,
+        sell_exchange: wholeSymbol ? "*" : snapshotRoute.sell_exchange,
         duration_hours: durationHours,
+        permanent: isPerm,
         both_directions: true,
-        reason: `研判台一键静音 ${durationHours}h`
+        reason: wholeSymbol
+          ? "研判台整币永久黑名单"
+          : isPerm
+            ? "研判台路线永久黑名单"
+            : `研判台一键静音 ${durationHours}h`
       });
-      message.success(
-        `已静音 ${res.symbol}（${durationHours}h），同步撤旧 ${res.dismissed_signals} 条活跃信号`
-      );
-      void loadSignals({ silent: true });
-      void loadDossier(activeQuery, { forceRefresh: true });
+      if (Array.isArray(res.items)) {
+        setMutes(res.items);
+      }
+      const label = wholeSymbol
+        ? `已永久拉黑整币 ${res.symbol}`
+        : isPerm
+          ? `已永久拉黑 ${res.symbol}（${res.buy_exchange}↔${res.sell_exchange}）`
+          : `已静音 ${res.symbol}（${durationHours}h）`;
+      message.success(`${label}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
+      void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
+      // 仅当用户未在等待期间切换标的时刷新当前研判单；并回退用完整路线参数避免 WATCH 信号被立即剔除后按旧 signal_id 查出 404
+      if (JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
+        const routeQuery: TriageDossierQuery = startQuery?.signal_id
+          ? {
+              symbol: snapshotRoute.symbol,
+              pair_type: snapshotRoute.pair_type,
+              buy_exchange: snapshotRoute.buy_exchange,
+              buy_market_type: snapshotRoute.buy_market_type,
+              sell_exchange: snapshotRoute.sell_exchange,
+              sell_market_type: snapshotRoute.sell_market_type,
+              buy_raw_symbol: snapshotRoute.buy_raw_symbol ?? undefined,
+              sell_raw_symbol: snapshotRoute.sell_raw_symbol ?? undefined,
+              buy_hl_dex: snapshotRoute.buy_hl_dex ?? undefined,
+              sell_hl_dex: snapshotRoute.sell_hl_dex ?? undefined,
+              strategy_type: snapshotStrategy
+            }
+          : (activeQueryRef.current ?? {});
+        if (startQuery?.signal_id) {
+          setActiveQuery(routeQuery);
+        } else {
+          void loadDossier(routeQuery, { forceRefresh: true });
+        }
+      }
     } catch (err) {
       message.error(err instanceof Error ? err.message : String(err));
     } finally {
+      muteOpBusyRef.current = false;
       setMuteLoading(null);
+    }
+  };
+
+  const handleRemoveMute = async (item: TriageMuteItem) => {
+    if (muteOpBusyRef.current) return;
+    muteOpBusyRef.current = true;
+    const key = `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
+    setRemovingMuteKey(key);
+    try {
+      const res = await removeTriageMute({
+        symbol: item.symbol,
+        buy_exchange: item.buy_exchange,
+        sell_exchange: item.sell_exchange
+      });
+      setMutes(res.items);
+      message.success(`已移出屏蔽/黑名单：${item.symbol}`);
+      void loadSignals({ silent: true, skipMutes: true });
+      const latestQuery = activeQueryRef.current;
+      if (latestQuery) {
+        void loadDossier(latestQuery, { forceRefresh: true });
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      muteOpBusyRef.current = false;
+      setRemovingMuteKey(null);
     }
   };
 
@@ -640,6 +720,12 @@ export function TriagePage() {
           <Tag color="blue">执行端：Astro 安全暂停卡（不自动开仓）</Tag>
         </div>
         <div className="triage-topbar-right">
+          <Button
+            icon={<StopOutlined />}
+            onClick={() => setMutesDrawerOpen(true)}
+          >
+            黑名单/屏蔽{mutes.length > 0 ? ` (${mutes.length})` : ""}
+          </Button>
           <Button
             icon={<ReloadOutlined />}
             loading={signalsLoading}
@@ -935,18 +1021,35 @@ export function TriagePage() {
                     </Button>
                     <Button
                       icon={<AudioMutedOutlined />}
-                      loading={muteLoading === 2}
-                      disabled={dossierLoading}
-                      onClick={() => void handleMute(2)}
+                      loading={muteLoading === "2h"}
+                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                      onClick={() => void handleMute("2h")}
                     >
                       静音 2h
                     </Button>
                     <Button
-                      loading={muteLoading === 24}
-                      disabled={dossierLoading}
-                      onClick={() => void handleMute(24)}
+                      loading={muteLoading === "24h"}
+                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                      onClick={() => void handleMute("24h")}
                     >
                       静音 24h
+                    </Button>
+                    <Button
+                      danger
+                      icon={<StopOutlined />}
+                      loading={muteLoading === "perm_route"}
+                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                      onClick={() => void handleMute("perm_route")}
+                    >
+                      永久拉黑路线
+                    </Button>
+                    <Button
+                      danger
+                      loading={muteLoading === "perm_symbol"}
+                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                      onClick={() => void handleMute("perm_symbol")}
+                    >
+                      拉黑整币
                     </Button>
                     <Button
                       icon={<LineChartOutlined />}
@@ -1229,6 +1332,59 @@ export function TriagePage() {
           )}
         </main>
       </div>
+
+      <Drawer
+        title={`屏蔽与黑名单管理（共 ${mutes.length} 项）`}
+        open={mutesDrawerOpen}
+        width={460}
+        onClose={() => setMutesDrawerOpen(false)}
+      >
+        {mutes.length === 0 ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="暂无永久黑名单或临时静音项。在研判页点击「静音」或「永久拉黑」后会归集到这里，支持随时移除。"
+          />
+        ) : (
+          <Space direction="vertical" size={10} style={{ width: "100%" }}>
+            {mutes.map((item) => {
+              const key = `${item.symbol}|${item.buy_exchange}|${item.sell_exchange}`;
+              const scopeLabel = item.scope === "symbol"
+                ? "整币全部路线"
+                : `${item.buy_exchange} ${item.both_directions ? "↔" : "→"} ${item.sell_exchange}`;
+              return (
+                <Card key={key} size="small">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <Space direction="vertical" size={2}>
+                      <Space size={6} wrap>
+                        <strong>{item.symbol}</strong>
+                        <Tag color={item.permanent ? "red" : "orange"}>
+                          {item.permanent ? "永久黑名单" : "临时静音"}
+                        </Tag>
+                        <Tag>{scopeLabel}</Tag>
+                      </Space>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {item.permanent
+                          ? "长期屏蔽（不自动过期）"
+                          : `到期：${item.until ? new Date(item.until).toLocaleString() : "-"}`}
+                        {item.note ? ` · ${item.note}` : ""}
+                      </Typography.Text>
+                    </Space>
+                    <Button
+                      size="small"
+                      danger
+                      loading={removingMuteKey === key}
+                      disabled={removingMuteKey !== null || muteLoading !== null}
+                      onClick={() => void handleRemoveMute(item)}
+                    >
+                      移除
+                    </Button>
+                  </div>
+                </Card>
+              );
+            })}
+          </Space>
+        )}
+      </Drawer>
 
       <AstroDraftDrawer
         open={drawerOpen}

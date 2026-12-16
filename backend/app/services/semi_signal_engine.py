@@ -30,7 +30,7 @@ import httpx
 from app.models.funding_arbitrage import FundingArbitrageCandidate, FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
-from app.models.settings import RiskSettings, normalize_mute_symbol
+from app.models.settings import BigSpreadMute, RiskSettings, normalize_mute_symbol
 from app.services.big_spread_alert import big_spread_is_muted
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.event_intel_context import EventIntelContextReader, EventIntelRedFlag
@@ -978,20 +978,25 @@ class SemiSignalRepository:
         *,
         buy_exchange: str = "*",
         sell_exchange: str = "*",
+        both_directions: bool = True,
         reason: str = "用户一键静音",
         now_ms: int | None = None,
     ) -> int:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
-        sym_upper = symbol.upper()
-        active = await self.list_recent(active_only=True, limit=200, now_ms=ts)
+        sym_norm = normalize_mute_symbol(symbol)
+        buy_pat = buy_exchange.strip().lower() or "*"
+        sell_pat = sell_exchange.strip().lower() or "*"
+        active = await self.list_status_active(limit=500)
         count = 0
         for sig in active:
-            if sig["symbol"].upper() != sym_upper:
+            if normalize_mute_symbol(str(sig["symbol"])) != sym_norm:
                 continue
             route = sig["route"]
             b = str(route.get("buy_exchange", "")).lower()
             s = str(route.get("sell_exchange", "")).lower()
-            if (buy_exchange in {"*", b}) and (sell_exchange in {"*", s}):
+            direct = (buy_pat in {"*", b}) and (sell_pat in {"*", s})
+            reverse = both_directions and (buy_pat in {"*", s}) and (sell_pat in {"*", b})
+            if direct or reverse:
                 if await self.mark_pending_dismiss(
                     sig["signal_id"], status="DISMISSED", reason=reason, now_ms=ts
                 ):
@@ -1397,10 +1402,60 @@ class SemiSignalEngine:
         # 有界追踪突发偏离首次出现时间（区分 3m 脉冲与 >15m 持续结构性脱锚）
         self._breakout_started_s: OrderedDict[str, int] = OrderedDict()
         self._watch_queue: list[SemiAutoSignalCandidate] = []
+        # 实时运行时静音/黑名单快照（防 evaluate 在途挂起恢复后用旧 risk_settings 复活刚屏蔽信号）
+        self._runtime_mutes: dict[tuple[str, str, str], BigSpreadMute] = {}
+
+    def sync_runtime_mutes(self, mutes: list[BigSpreadMute]) -> None:
+        """由 /triage/mute 与 /triage/mutes/remove 原子同步最新屏蔽快照，阻断在途评估复活。"""
+        now = datetime.now(UTC)
+        self._runtime_mutes = {m.route_key: m for m in mutes if m.is_active(now)}
+
+    def _matches_runtime_mutes(self, cand: SemiAutoSignalCandidate, now: datetime) -> bool:
+        if not self._runtime_mutes:
+            return False
+        sym_norm = normalize_mute_symbol(cand.symbol)
+        b = str(cand.route.get("buy_exchange", "")).lower()
+        s = str(cand.route.get("sell_exchange", "")).lower()
+        for m in self._runtime_mutes.values():
+            if not m.is_active(now) or normalize_mute_symbol(m.symbol) != sym_norm:
+                continue
+            direct = (m.buy_exchange in {"*", b}) and (m.sell_exchange in {"*", s})
+            reverse = m.both_directions and (m.buy_exchange in {"*", s}) and (m.sell_exchange in {"*", b})
+            if direct or reverse:
+                return True
+        return False
 
     @property
     def watch_queue(self) -> list[dict[str, Any]]:
         return [item.to_dict() for item in self._watch_queue]
+
+    def prune_watch_matching(
+        self,
+        symbol: str,
+        *,
+        buy_exchange: str = "*",
+        sell_exchange: str = "*",
+        both_directions: bool = True,
+    ) -> int:
+        """静音或加入黑名单后立即从内存 WATCH 队列剔除匹配项，避免等待下一轮 5s 刷新。"""
+        sym_norm = normalize_mute_symbol(symbol)
+        buy_pat = buy_exchange.strip().lower() or "*"
+        sell_pat = sell_exchange.strip().lower() or "*"
+        kept: list[SemiAutoSignalCandidate] = []
+        removed = 0
+        for item in self._watch_queue:
+            if normalize_mute_symbol(item.symbol) == sym_norm:
+                b = str(item.route.get("buy_exchange", "")).lower()
+                s = str(item.route.get("sell_exchange", "")).lower()
+                direct = (buy_pat in {"*", b}) and (sell_pat in {"*", s})
+                reverse = both_directions and (buy_pat in {"*", s}) and (sell_pat in {"*", b})
+                if direct or reverse:
+                    removed += 1
+                    continue
+            kept.append(item)
+        if removed:
+            self._watch_queue = kept
+        return removed
 
     def _track_breakout(self, route_k: str, is_breaking_out: bool, now_s: int) -> float:
         if not is_breaking_out:
@@ -1838,6 +1893,12 @@ class SemiSignalEngine:
                 )
             )
 
+        # 落库与覆盖 WATCH 前按最新运行时黑名单二次过滤，防止 await 期间用户刚屏蔽的信号被复活
+        if self._runtime_mutes:
+            filter_now = datetime.now(UTC)
+            raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
+            watch_items = [c for c in watch_items if not self._matches_runtime_mutes(c, filter_now)]
+
         actionable = await self._dedupe_and_persist_group_winners(
             "SPREAD_REVERSION",
             raw_actionable,
@@ -1912,6 +1973,20 @@ class SemiSignalEngine:
             if symbol_is_excluded(cand.symbol, risk_settings):
                 continue
             if {cand.long_exchange.lower(), cand.short_exchange.lower()} & effective_excluded:
+                continue
+            # 无条件检查静音/永久黑名单，避免缺失 MarketSnapshot 时绕过屏蔽
+            cand_norm_sym = normalize_mute_symbol(cand.symbol)
+            cand_buy_ex = cand.long_exchange.lower()
+            cand_sell_ex = cand.short_exchange.lower()
+            if any(
+                m.is_active(current)
+                and normalize_mute_symbol(m.symbol) == cand_norm_sym
+                and (
+                    (m.buy_exchange in {"*", cand_buy_ex} and m.sell_exchange in {"*", cand_sell_ex})
+                    or (m.both_directions and m.buy_exchange in {"*", cand_sell_ex} and m.sell_exchange in {"*", cand_buy_ex})
+                )
+                for m in risk_settings.big_spread_alert_mutes
+            ):
                 continue
             # 默认拦截反向 SF（FS 卖现货）
             if cand.long_market_type == "future" and cand.short_market_type == "spot":
@@ -2032,6 +2107,10 @@ class SemiSignalEngine:
                 created_at_ms=now_ms,
             )
             raw_actionable.append(signal_cand)
+
+        if self._runtime_mutes:
+            filter_now = datetime.now(UTC)
+            raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
 
         return await self._dedupe_and_persist_group_winners(
             "FUNDING_CARRY",

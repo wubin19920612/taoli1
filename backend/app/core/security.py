@@ -101,6 +101,8 @@ def _mobile_route(request: Request) -> bool:
         ("POST", "/api/mobile/cards/control"),
         ("POST", "/api/mobile/cards/params"),
         ("POST", "/api/mobile/astro/drafts/preview"),
+        ("POST", "/api/mobile/triage/mute"),
+        ("POST", "/api/mobile/triage/mutes/remove"),
         ("POST", "/api/mobile/inbox"),
     }
 
