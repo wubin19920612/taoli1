@@ -78,27 +78,34 @@ class ShadowSentinelTee:
         with self._lock:
             if (gate.gen, gate.ts) < (self._gate.gen, self._gate.ts):
                 return
-            if gate.gen != self._gate.gen or not gate.allowed or gate.allowed != self._gate.allowed:
+            if gate.gen != self._gate.gen or gate.allowed != self._gate.allowed:
                 self._control_revision += 1
-                changed = True
-            elif gate != self._gate:
                 changed = True
             self._gate = gate
         if changed:
             self._send_hotparams()
 
     def configure_polling(self, *, interval_s=None, paused=None, prewarm_enabled=None) -> None:
+        changed = False
         with self._lock:
             if interval_s is not None and math.isfinite(interval_s) and interval_s > 0:
-                self._interval_s = float(interval_s)
+                new_interval = float(interval_s)
+                if new_interval != self._interval_s:
+                    self._interval_s = new_interval
+                    changed = True
             if paused is not None:
                 new_paused = bool(paused)
                 if new_paused != self._paused:
                     self._control_revision += 1
-                self._paused = new_paused
+                    self._paused = new_paused
+                    changed = True
             if prewarm_enabled is not None:
-                self._prewarm_enabled = bool(prewarm_enabled)
-        self._send_hotparams()
+                new_prewarm = bool(prewarm_enabled)
+                if new_prewarm != self._prewarm_enabled:
+                    self._prewarm_enabled = new_prewarm
+                    changed = True
+        if changed:
+            self._send_hotparams()
 
     def record_reject(self, buy_key: str, sell_key: str, now_mono: float) -> None:
         if not self._link.connected:

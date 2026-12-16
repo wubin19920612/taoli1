@@ -593,6 +593,61 @@ class MdLinkAndProxyUnitTests(unittest.TestCase):
         self.assertEqual(link._force_disconnect_reason, 'p0_out_overflow')
         self.assertEqual(link.snapshot_metrics()['p0_out_overflow'], 1)
 
+    def test_open_gate_ts_refresh_and_noop_configure_do_not_spam_hotparams(self):
+        """回归验证：主循环高频仅刷新 gate.ts 或重复同参 configure_polling 严禁重发 SENTINEL_HOTPARAMS。"""
+        buy, sell = contract('binance', 'BTC'), contract('bybit', 'BTC')
+        plan = make_plan([buy, sell])
+
+        for cls_name, factory in (
+            ('proxy', lambda lk: SidecarSentinelProxy(lk, plan=plan, open_gate=GATE_OPEN, mono_clock=lambda: 100.0)),
+            ('shadow', lambda lk: ShadowSentinelTee(lk, tee_enabled=True)),
+        ):
+            link = MdLink(verify_clock_proof=False)
+            link._connected = True
+            obj = factory(link)
+            if cls_name == 'shadow':
+                obj.publish_plan(plan)
+                obj.publish_open_gate(GATE_OPEN)
+                obj.configure_polling(interval_s=1.0, paused=False, prewarm_enabled=True)
+            link._p0_out.clear()
+            rev0 = obj._control_revision
+
+            # 1) allowed=True 态以 8Hz 仅刷新 ts 100 次 -> 0 帧入队、control_revision 不变
+            for i in range(1, 101):
+                obj.publish_open_gate(OpenGateSnapshot(True, GATE_OPEN.gen, WALL + i * 0.125))
+            self.assertEqual(len(link._p0_out), 0, f'{cls_name} spammed HOTPARAMS on allowed=True ts refresh')
+            self.assertEqual(obj._control_revision, rev0)
+
+            # 2) 重复同参 configure_polling -> 0 帧入队、control_revision 不变
+            obj.configure_polling(interval_s=1.0, paused=False, prewarm_enabled=True)
+            self.assertEqual(len(link._p0_out), 0, f'{cls_name} spammed HOTPARAMS on no-op configure_polling')
+            self.assertEqual(obj._control_revision, rev0)
+
+            # 3) allowed True -> False 真实切换：精确发 1 帧并递增 control_revision
+            obj.publish_open_gate(OpenGateSnapshot(False, GATE_OPEN.gen, WALL + 20.0))
+            self.assertEqual(len(link._p0_out), 1, f'{cls_name} failed to emit HOTPARAMS on allowed flip')
+            self.assertEqual(obj._control_revision, rev0 + 1)
+            link._p0_out.clear()
+
+            # 4) 持续 allowed=False 态仅刷新 ts 50 次 -> 0 帧入队、control_revision 不再无谓递增
+            for i in range(1, 51):
+                obj.publish_open_gate(OpenGateSnapshot(False, GATE_OPEN.gen, WALL + 20.0 + i * 0.125))
+            self.assertEqual(len(link._p0_out), 0, f'{cls_name} spammed HOTPARAMS on allowed=False ts refresh')
+            self.assertEqual(obj._control_revision, rev0 + 1)
+
+            # 5) gate.gen 递增或 interval_s 真实修改 -> 各精确发 1 帧
+            obj.publish_open_gate(OpenGateSnapshot(True, GATE_OPEN.gen + 1, WALL + 40.0))
+            self.assertEqual(len(link._p0_out), 1)
+            self.assertEqual(obj._control_revision, rev0 + 2)
+            link._p0_out.clear()
+
+            obj.configure_polling(interval_s=3.0)
+            self.assertEqual(len(link._p0_out), 1)
+            if cls_name == 'proxy':
+                obj.stop()
+            else:
+                obj.close()
+
 
 @unittest.skipUnless(_crossex_md_binary() is not None, 'Requires compiled Linux crossex-md binary (WSL/Linux)')
 class LiveRustDaemonParityTests(unittest.TestCase):
@@ -857,6 +912,68 @@ class LiveRustDaemonParityTests(unittest.TestCase):
         time.sleep(0.15)
         self.assertTrue(link2.connected)
         self.assertEqual(link2.snapshot_metrics().get('disconnects', 0), 0)
+
+    def test_live_daemon_sentinel_cadence_survives_50hz_hotparams_flood(self):
+        """实进程对抗回归：50Hz 持续下发合法 SENTINEL_HOTPARAMS 绝不得打断 Rust interval_s 节拍。"""
+        connected = threading.Event()
+        link = MdLink(
+            self.sock_path,
+            mode='sentinel',
+            verify_clock_proof=True,
+            clock_proof_max_rtt_ns=50_000_000,
+            on_connect=lambda g, w: connected.set(),
+        )
+        # 全部 5 家 CEX 放入 excluded_exchanges，确保 100% 离线零公网请求，纯测轮询器节拍守卫
+        all_cex = frozenset({'binance', 'bybit', 'okx', 'gate', 'bitget'})
+        buy, sell = contract('binance', 'BTC'), contract('bybit', 'BTC')
+        plan = make_plan([buy, sell], plan_gen=1, excluded_exchanges=all_cex)
+        proxy = SidecarSentinelProxy(link, plan=plan, open_gate=GATE_OPEN, interval_s=0.25)
+        proxy.start()
+        self.addCleanup(lambda: (proxy.stop(), link.stop(release=True, timeout=2.0)))
+        self.assertTrue(connected.wait(3.0))
+
+        # 等首轮 SENTINEL_ROUND 确认 poller 已进入活跃态
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if proxy.snapshot_metrics().get('scan_rounds', 0) >= 1:
+                break
+            time.sleep(0.02)
+        base_rounds = proxy.snapshot_metrics().get('scan_rounds', 0)
+        self.assertGreaterEqual(base_rounds, 1)
+
+        # 在约 0.60s 内以 ~50Hz 狂发 30 帧合法 SENTINEL_HOTPARAMS（动态变动 cooldown_keys）
+        t0 = time.monotonic()
+        for i in range(30):
+            hot = build_sentinel_hotparams(
+                plan,
+                gate=OpenGateSnapshot(True, GATE_OPEN.gen, WALL + i * 0.02),
+                paused=False,
+                interval_s=0.25,
+                prewarm_enabled=True,
+                trigger_rpm=60.0,
+                tee_mode=False,
+                control_revision=proxy._control_revision,
+            )
+            hot['cooldown_keys'] = [f'dummy:{i}']
+            self.assertTrue(link.send_json(L.MSG_SENTINEL_HOTPARAMS, hot, urgent=True))
+            time.sleep(0.02)
+        elapsed = time.monotonic() - t0
+        end_rounds = proxy.snapshot_metrics().get('scan_rounds', 0)
+        delta_rounds = end_rounds - base_rounds
+        # 0.60s @ 0.25s 间隔，理论最多 2~3 轮，放宽 1 轮调度抖动上限 <= 4（未修复前会狂飙 ~25~30 轮）
+        self.assertGreaterEqual(delta_rounds, 1, f'poller stalled under hotparams: delta={delta_rounds}')
+        self.assertLessEqual(
+            delta_rounds,
+            max(4, int(elapsed / 0.25) + 2),
+            f'HOTPARAMS flood broke 0.25s cadence: delta={delta_rounds} in {elapsed:.2f}s',
+        )
+
+        # 切 paused=True 应立即唤醒并停扫，后续 0.45s 不再新增轮次
+        proxy.configure_polling(paused=True)
+        time.sleep(0.08)
+        paused_rounds = proxy.snapshot_metrics().get('scan_rounds', 0)
+        time.sleep(0.45)
+        self.assertEqual(proxy.snapshot_metrics().get('scan_rounds', 0), paused_rounds)
 
 
 if __name__ == '__main__':

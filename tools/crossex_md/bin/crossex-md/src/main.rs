@@ -313,14 +313,73 @@ mod daemon {
         }
     }
 
+    const MIN_POLL_GAP_NS: u64 = 10_000_000;
+
+    /// 绝对节拍守卫：确保两轮 Sentinel 轮询起点间距 >= interval_s，且连续轮询至少保留 10ms 喘息，
+    /// 彻底杜绝任何控制面热参刷新（poll_wake）打断休眠制造超频轮询风暴。
+    fn sentinel_poll_wait_ns(
+        last_started_ns: Option<u64>,
+        last_finished_ns: Option<u64>,
+        now_ns: u64,
+        interval_s: f64,
+    ) -> Option<u64> {
+        let last_start = last_started_ns?;
+        let interval_ns = if interval_s.is_finite() && interval_s > 0.0 {
+            clock::secs_to_ns(interval_s).max(MIN_POLL_GAP_NS)
+        } else {
+            1_000_000_000
+        };
+        let mut earliest_ns = last_start.saturating_add(interval_ns);
+        if let Some(last_finish) = last_finished_ns {
+            earliest_ns = earliest_ns.max(last_finish.saturating_add(MIN_POLL_GAP_NS));
+        }
+        if now_ns < earliest_ns {
+            Some(earliest_ns - now_ns)
+        } else {
+            None
+        }
+    }
+
     async fn run_sentinel_poller(shared: Arc<SharedState>, poller: Arc<TickerPoller>) {
+        let mut last_poll_started_ns: Option<u64> = None;
+        let mut last_poll_finished_ns: Option<u64> = None;
         loop {
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
+            // 先零分配读取轻量标量，若空闲或尚未到节拍截止点则直接休眠，避免无效克隆全市场符号表。
+            let cadence_state = {
+                if !shared.session_active.load(Ordering::Acquire) {
+                    None
+                } else if let Ok(eng) = shared.engine.lock() {
+                    if eng.can_scan() && !eng.hot.tee_mode {
+                        Some(eng.hot.interval_s)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            let Some(interval_s) = cadence_state else {
+                shared.poll_wake.notified().await;
+                continue;
+            };
+
+            let now_ns = clock::mono_ns();
+            if let Some(wait_ns) =
+                sentinel_poll_wait_ns(last_poll_started_ns, last_poll_finished_ns, now_ns, interval_s)
+            {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_nanos(wait_ns)) => {}
+                    _ = shared.poll_wake.notified() => {}
+                }
+                continue;
+            }
+
             let snapshot = {
-                let has_session = shared.session_active.load(Ordering::Acquire);
-                if !has_session {
+                if !shared.session_active.load(Ordering::Acquire) {
                     None
                 } else if let Ok(eng) = shared.engine.lock() {
                     if eng.can_scan() && !eng.hot.tee_mode {
@@ -329,7 +388,6 @@ mod daemon {
                             eng.hot.open_gate_gen,
                             eng.hot.control_revision,
                             eng.local_gate_epoch,
-                            eng.hot.interval_s,
                             eng.hot.excluded_exchanges.clone(),
                             eng.raw_symbol_map_by_venue(),
                         ))
@@ -341,12 +399,12 @@ mod daemon {
                 }
             };
 
-            let Some((plan_gen, gate_gen, ctrl_rev, gate_epoch, interval_s, excluded, sym_maps)) = snapshot else {
-                shared.poll_wake.notified().await;
+            let Some((plan_gen, gate_gen, ctrl_rev, gate_epoch, excluded, sym_maps)) = snapshot else {
                 continue;
             };
 
             let started_ns = clock::mono_ns();
+            last_poll_started_ns = Some(started_ns);
             let round = poller.poll_round(&shared.limiter, &sym_maps, &excluded).await;
 
             // 先立刻发送所有 429/418 P0 联锁通知
@@ -403,12 +461,7 @@ mod daemon {
                 }
             }
 
-            let elapsed_s = clock::ns_to_secs(clock::mono_ns().saturating_sub(started_ns));
-            let wait_s = (interval_s - elapsed_s).max(0.01);
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs_f64(wait_s)) => {}
-                _ = shared.poll_wake.notified() => {}
-            }
+            last_poll_finished_ns = Some(clock::mono_ns());
         }
     }
 
@@ -599,10 +652,19 @@ mod daemon {
                         MSG_SENTINEL_HOTPARAMS => {
                             match serde_json::from_slice::<SentinelHotParamsMsg>(&frame.payload) {
                                 Ok(msg) => {
-                                    if let Ok(mut eng) = shared.engine.lock() {
+                                    let should_wake = if let Ok(mut eng) = shared.engine.lock() {
+                                        let was_active = eng.can_scan() && !eng.hot.tee_mode;
+                                        let old_interval = eng.hot.interval_s;
                                         eng.apply_hotparams(msg);
+                                        let now_active = eng.can_scan() && !eng.hot.tee_mode;
+                                        now_active != was_active
+                                            || (now_active && eng.hot.interval_s < old_interval)
+                                    } else {
+                                        false
+                                    };
+                                    if should_wake {
+                                        shared.poll_wake.notify_one();
                                     }
-                                    shared.poll_wake.notify_one();
                                 }
                                 Err(e) => {
                                     warn!(error = %e, "bad SENTINEL_HOTPARAMS payload");
@@ -831,6 +893,62 @@ mod daemon {
         poll_task.abort();
         let _ = std::fs::remove_file(&cfg.socket_path);
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sentinel_poll_wait_enforces_interval_and_min_gap() {
+            // 首次轮询无历史记录 -> 零等待立即启动
+            assert_eq!(sentinel_poll_wait_ns(None, None, 10_000_000_000, 1.0), None);
+
+            // 上轮起点 10.0s、结束 10.08s，10.12s 被热参唤醒 -> 必须继续睡满剩余 0.88s
+            let start = 10_000_000_000u64;
+            let finish = 10_080_000_000u64;
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(finish), 10_120_000_000, 1.0),
+                Some(880_000_000)
+            );
+
+            // 满 1.0s 后放行
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(finish), 11_000_000_000, 1.0),
+                None
+            );
+
+            // interval_s 从 3.0s 缩短到 1.0s，当前 11.2s -> 立即放行
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(finish), 11_200_000_000, 3.0),
+                Some(1_800_000_000)
+            );
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(finish), 11_200_000_000, 1.0),
+                None
+            );
+
+            // 慢轮询（耗时 1.2s 超过 interval_s=1.0s）仍强制保留 10ms 喘息间隙
+            let slow_finish = 11_200_000_000u64;
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(slow_finish), 11_202_000_000, 1.0),
+                Some(8_000_000)
+            );
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(slow_finish), 11_210_000_000, 1.0),
+                None
+            );
+
+            // 非法/非正 interval_s 安全回退至 1.0s
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(finish), 10_500_000_000, 0.0),
+                Some(500_000_000)
+            );
+            assert_eq!(
+                sentinel_poll_wait_ns(Some(start), Some(finish), 10_500_000_000, f64::NAN),
+                Some(500_000_000)
+            );
+        }
     }
 }
 

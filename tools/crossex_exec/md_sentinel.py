@@ -255,14 +255,12 @@ class SidecarSentinelProxy:
         with self._lock:
             if (gate.gen, gate.ts) < (self._gate.gen, self._gate.ts):
                 return
-            if gate.gen != self._gate.gen or not gate.allowed:
+            gen_changed = gate.gen != self._gate.gen
+            allowed_changed = gate.allowed != self._gate.allowed
+            if gen_changed or not gate.allowed:
                 self._queue.clear()
+            if gen_changed or allowed_changed:
                 self._control_revision += 1
-                changed = True
-            elif gate.allowed != self._gate.allowed:
-                self._control_revision += 1
-                changed = True
-            elif gate != self._gate:
                 changed = True
             self._gate = gate
         if changed:
@@ -271,19 +269,28 @@ class SidecarSentinelProxy:
     def configure_polling(self, *, interval_s=None, paused=None, prewarm_enabled=None) -> None:
         if interval_s is not None and not (math.isfinite(interval_s) and interval_s > 0):
             raise ValueError('invalid_sentinel_interval')
+        changed = False
         with self._lock:
             if interval_s is not None:
-                self._interval_s = float(interval_s)
+                new_interval = float(interval_s)
+                if new_interval != self._interval_s:
+                    self._interval_s = new_interval
+                    changed = True
             if paused is not None:
                 new_paused = bool(paused)
                 if new_paused != self._paused:
                     self._control_revision += 1
-                self._paused = new_paused
+                    self._paused = new_paused
+                    changed = True
                 if self._paused:
                     self._queue.clear()
             if prewarm_enabled is not None:
-                self._prewarm_enabled = bool(prewarm_enabled)
-        self._send_hotparams()
+                new_prewarm = bool(prewarm_enabled)
+                if new_prewarm != self._prewarm_enabled:
+                    self._prewarm_enabled = new_prewarm
+                    changed = True
+        if changed:
+            self._send_hotparams()
 
     def record_reject(self, buy_key: str, sell_key: str, now_mono: float) -> None:
         edge = (buy_key, sell_key)
