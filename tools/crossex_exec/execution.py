@@ -24,6 +24,9 @@ def _safe_order_reason(error, default='unknown'):
     return default
 
 
+CANCEL_UNKNOWN_THROTTLE_SECONDS = 300.0
+
+
 class Executor:
     def __init__(self, store, adapters, *, live=False, poll_interval=.2, confirm_timeout=10, can_open=lambda: True, check_order=None, check_pair=None, check_release=None, alert=None, clock=time.time):
         self.store,self.adapters,self.live=store,adapters,live
@@ -43,6 +46,7 @@ class Executor:
         self.pending_writes={}
         self.owned={}
         self.last_pair_timing = None
+        self._cancel_unknown_state = {}
 
     def order(self,cid):
         with self.lock:
@@ -86,6 +90,8 @@ class Executor:
             except Exception:
                 return False
             self.pending_writes.pop(order['cid'],None)
+            if order.get('state') not in NONTERMINAL:
+                self._cancel_unknown_state.pop(order['cid'], None)
             return True
 
     def flush(self):
@@ -471,13 +477,50 @@ class Executor:
         self.save(i,'FILLS' if not i['accounting_pending'] else 'FILLS_PENDING')
         return i
 
+    def clear_cancel_unknown(self, cid):
+        with self.lock:
+            self._cancel_unknown_state.pop(cid, None)
+
+    def record_cancel_unknown(self, cid, error=None, *, throttle_seconds=CANCEL_UNKNOWN_THROTTLE_SECONDS):
+        """按 (cid, kind, api_code, http_status) 节流去重 CANCEL_UNKNOWN 事件，避免 RECOVERY 死循环刷爆 SQLite。"""
+        kind = error.kind if isinstance(error, APIError) else 'unknown'
+        api_code = error.api_code if isinstance(error, APIError) else None
+        http_status = error.http_status if isinstance(error, APIError) else None
+        sig = (kind, api_code, http_status)
+        with self.lock:
+            now = self.clock()
+            prev = self._cancel_unknown_state.get(cid)
+            should_emit = (
+                prev is None
+                or throttle_seconds <= 0
+                or prev['sig'] != sig
+                or now < prev['last_logged_at']
+                or now - prev['last_logged_at'] >= throttle_seconds
+            )
+            if not should_emit:
+                prev['suppressed'] += 1
+                return False
+            suppressed = prev['suppressed'] if prev is not None else 0
+            payload = dict(kind=kind)
+            if api_code is not None:
+                payload['api_code'] = api_code
+            if http_status is not None:
+                payload['http_status'] = http_status
+            if suppressed:
+                payload['suppressed'] = suppressed
+            self.store.event('CANCEL_UNKNOWN', payload, cid=cid)
+            if cid not in self._cancel_unknown_state and len(self._cancel_unknown_state) >= 256:
+                self._cancel_unknown_state.pop(next(iter(self._cancel_unknown_state)), None)
+            self._cancel_unknown_state[cid] = dict(sig=sig, last_logged_at=now, suppressed=0)
+            return True
+
     def cancel(self,i,*,defer_account=False):
         if not self.live:
             return
         try:
             self.adapter(i).cancel(i)
-        except Exception:
-            self.store.event('CANCEL_UNKNOWN',cid=i['cid'])
+        except Exception as error:
+            self.record_cancel_unknown(i['cid'], error)
         # Cancellation ACK is not a terminal fill confirmation.
         return self.confirm(i,defer_account=defer_account)
 

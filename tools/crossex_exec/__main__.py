@@ -358,6 +358,8 @@ def run_maintenance(config,args):
         if not acquired:
             if args.command in ('external-register','external-unregister'):
                 result=running_external(config,args)
+            elif args.command=='retire-unknown-order':
+                raise ValueError('retire_requires_stopped_service')
             elif args.command!='rebaseline':
                 raise ValueError('release_requires_stopped_service')
             else:
@@ -382,6 +384,11 @@ def run_maintenance(config,args):
                         market.close()
                     result=ExternalAdmin(store,Accounts(cross,bitget)).apply(**external_body(args),
                         registered=args.command=='external-register',source='cli')
+                elif args.command=='retire-unknown-order':
+                    from .unknown_order_admin import UnknownOrderAdmin
+                    result=UnknownOrderAdmin(
+                        store,Accounts(cross,bitget),scope=config.get('CROSSEX_RISK_SCOPE','program'),
+                    ).retire(cid=args.cid,confirm=args.confirm,reason=args.reason,source='cli')
                 else:
                     result=EquityAdmin(store,Accounts(cross,bitget)).apply(confirm=args.confirm,reason=args.reason,
                                 source='cli',release_halt=args.command=='release-halt')
@@ -2915,6 +2922,11 @@ def main(argv=None):
             admin.add_argument('--confirm',required=True,help='Exact current halt reason')
         else:
             admin.add_argument('--confirm',required=True,action='store_true')
+    retire_unknown=sub.add_parser('retire-unknown-order')
+    retire_unknown.add_argument('--env-file',default=DEFAULT_ENV)
+    retire_unknown.add_argument('--cid',required=True,help='Exact UNKNOWN client order ID (oid must be null)')
+    retire_unknown.add_argument('--confirm',required=True,help='Exact client order ID confirmation')
+    retire_unknown.add_argument('--reason',required=True,help='Audited operator reason')
     for command in ('external-register','external-unregister'):
         admin=sub.add_parser(command)
         admin.add_argument('--env-file',default=DEFAULT_ENV)
@@ -2940,7 +2952,7 @@ def main(argv=None):
     # A local development machine cannot satisfy POSIX ownership/mode guarantees.
     config=load_env(args.env_file)
     _apply_optw_env_overrides(config)
-    if args.command in ('release-halt','rebaseline','external-register','external-unregister'):
+    if args.command in ('release-halt','rebaseline','external-register','external-unregister','retire-unknown-order'):
         try:
             return run_maintenance(config,args)
         except ValueError as error:
@@ -2948,7 +2960,8 @@ def main(argv=None):
             # exchange response, file content, credential or arbitrary exception.
             from .equity import ADMIN_REFUSALS
             from .external import REFUSALS
-            reason=str(error) if str(error) in ADMIN_REFUSALS|REFUSALS|{'external_conflict'} else 'maintenance_failed_closed'
+            from .unknown_order_admin import RETIRE_REFUSALS
+            reason=str(error) if str(error) in ADMIN_REFUSALS|REFUSALS|RETIRE_REFUSALS|{'external_conflict'} else 'maintenance_failed_closed'
             emit('maintenance_refused',action=args.command,reason=reason)
             return 1
     if config.get('CROSSEX_LIVE_ENABLED','0') not in ('0','1'):

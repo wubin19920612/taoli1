@@ -16,9 +16,11 @@ WINDOW_MS = 30*86400000
 # Observed on the production UTA account for empty/terminal pages:
 # - financial-records & history-position (2026-11-13)
 # - trade/fills terminal page after non-empty cursor (2026-12-14)
+# - trade/history-orders shares the same UTA cursor pagination schema
 NULL_TERMINAL_ENDPOINTS = frozenset(('/api/v3/account/financial-records',
                                     '/api/v3/position/history-position',
-                                    '/api/v3/trade/fills'))
+                                    '/api/v3/trade/fills',
+                                    '/api/v3/trade/history-orders'))
 ALLOWED_FILTER_KINDS = frozenset((
     'FUNDING_FEE',
     'CONTRACT_MAIN_SETTLE_FEE_USER_IN',

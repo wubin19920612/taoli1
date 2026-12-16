@@ -154,7 +154,12 @@ class APIError(Exception):
         self.http_status=http_status if type(http_status) is int and 100<=http_status<=599 else None
         # Only published status codes, never arbitrary exchange messages.
         self.api_code=api_code if isinstance(api_code,str) and api_code in {
-            '25004','25104','40309',
+            '25000','25001','25003','25004',
+            '25100','25101','25102','25104','25105','25106','25108',
+            '25200','25201','25202','25203','25204','25205','25206','25207','25208',
+            '25209','25210','25211','25212',
+            '25225','25226','25227','25230','25231','25232','25233','25234','25235','25236','25237',
+            '40309','43001','45034','45057',
             '40009','40012','40014','40018','40036','40037','40040','40041','40042','40043',
             '40017','40762','40757','429','429000','TOO_MANY_REQUESTS',
             'INVALID_KEY','INVALID_SIGNATURE','IP_FORBIDDEN','FORBIDDEN','READ_ONLY',
@@ -681,12 +686,22 @@ class Transport:
             raise APIError('unknown', http_status=status, api_code=code)
         if status >= 400 or (self.venue=='bitget' and code!='00000') or (self.venue=='gate' and code):
             kind = 'unknown'
-            if code in ('TRADE_ORDER_NOT_FOUND_ERROR','ORDER_NOT_FOUND','43001','45057'):
+            if code in ('TRADE_ORDER_NOT_FOUND_ERROR','ORDER_NOT_FOUND','43001','45057') or (
+                    self.venue == 'bitget' and code == '25204'):
                 kind = 'not_found'
-            elif code in ('TRADE_ORDER_DUPLICATE_ERROR','45034'):
+            elif code in ('TRADE_ORDER_DUPLICATE_ERROR','45034') or (
+                    self.venue == 'bitget' and code == '25212'):
                 kind = 'duplicate'
             elif code in ('TRADE_INVALID_ORDER_QTY','TRADE_INVALID_LIMIT_PRICE','TRADE_INSUFFICIENT_AVAILABLE_ERROR',
                           '40017','40762','40757','25104','40309'):
+                kind = 'rejected'
+            elif (self.venue == 'bitget' and (status == 200 or 400 <= status < 500)
+                  and method == 'POST' and path == '/api/v3/trade/place-order'
+                  and code in (
+                      '25100','25101','25102','25105','25106','25108',
+                      '25200','25201','25202','25203','25205','25206','25207','25208','25211',
+                      '25225','25226','25227','25230','25231','25232','25233','25234','25235','25236','25237',
+                  )):
                 kind = 'rejected'
             elif (self.venue == 'gate' and 400 <= status < 500 and method == 'POST'
                   and ((path == '/api/v4/crossex/position'
