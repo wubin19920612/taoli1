@@ -257,6 +257,7 @@ class Sentinel:
         venue_budget_s: float = _DEFAULT_VENUE_BUDGET_S,
         wall_clock: Callable[[], float] = time.time, mono_clock: Callable[[], float] = time.monotonic,
         prewarm_fn: Callable[[list[str]], None] | None = None,
+        round_observer=None,
     ):
         if not (math.isfinite(trigger_rpm) and trigger_rpm > 0):
             raise ValueError('invalid_sentinel_trigger_rpm')
@@ -270,6 +271,7 @@ class Sentinel:
         self._wall_clock = wall_clock
         self._mono_clock = mono_clock
         self._prewarm_fn = prewarm_fn
+        self._round_observer = round_observer
         self._plan = plan
         self._gate = open_gate if open_gate is not None else OpenGateSnapshot(False, -1, 0.0)
         self._interval_s = interval_s
@@ -670,6 +672,12 @@ class Sentinel:
                 if (hint.buy_key, hint.sell_key) == edge:
                     self._queue.remove(hint)
             self._metrics['rejections'] += 1
+        observer = self._round_observer
+        if observer is not None and callable(getattr(observer, 'record_reject', None)):
+            try:
+                observer.record_reject(buy_key, sell_key, now_mono)
+            except Exception:
+                pass
 
     def pop_ready(self, now_mono, *, max_inflight=2, current_inflight=0) -> SentinelHint | None:
         """Pop one highest-score live hint when the supplied review count permits."""
@@ -712,6 +720,8 @@ class Sentinel:
             if ex in _FIELDS and ex not in plan.excluded_exchanges and inst.market.market_type == 'future':
                 names[ex][inst.market.raw_symbol] = key
         quotes = {}
+        observer = self._round_observer
+        tee_records = [] if observer is not None else None
         started = self._mono_clock()
         deadline = started + self._poll_budget_s
         next_start = started
@@ -737,17 +747,31 @@ class Sentinel:
                 if raw is None:
                     with self._lock:
                         self._metrics['ticker_unavailable'] += 1
+                    if tee_records is not None:
+                        tee_records.append((ex, None, self._wall_clock(), self._mono_clock()))
                     continue
+                recv_wall = self._wall_clock()
+                recv_mono = self._mono_clock()
+                if tee_records is not None:
+                    tee_records.append((ex, raw, recv_wall, recv_mono))
                 try:
-                    parsed = parse_sentinel_tickers(ex, raw, recv_wall=self._wall_clock(),
-                                                    recv_mono=self._mono_clock(), allowed_raw_symbols=names[ex].keys())
+                    parsed = parse_sentinel_tickers(ex, raw, recv_wall=recv_wall,
+                                                    recv_mono=recv_mono, allowed_raw_symbols=names[ex].keys())
                 finally:
                     del raw
                 quotes.update((names[ex][symbol], quote) for symbol, quote in parsed.items())
             except Exception:
                 with self._lock:
                     self._metrics['ticker_errors'] += 1
-        return self._scan(plan, quotes, self._wall_clock(), self._mono_clock(), poll_revision=revision)
+        scan_wall = self._wall_clock()
+        scan_mono = self._mono_clock()
+        hints, prewarm = self._scan(plan, quotes, scan_wall, scan_mono, poll_revision=revision)
+        if observer is not None and callable(getattr(observer, 'on_poll_round', None)):
+            try:
+                observer.on_poll_round(plan, tee_records, scan_wall, scan_mono, hints, prewarm)
+            except Exception:
+                pass
+        return hints, prewarm
 
     def start(self) -> None:
         with self._lock:

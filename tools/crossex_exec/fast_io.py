@@ -26,6 +26,10 @@ _MAX_OI_ENTRIES = 512
 
 # Weight per second, with at most one second of burst credit.
 _RATES = dict(binance=1800 / 60, okx=6, bybit=6, gate=6, bitget=6)
+# 阶段 2 Sidecar 静态令牌桶切分：Rust 负责 Sentinel tickers，Python 负责 depth20/cold；
+# 双端总和严格等于 _RATES（binance: 24 + 6 = 30/s；其余四所: 4.5 + 1.5 = 6/s）。
+PYTHON_SPLIT_RATES = dict(binance=24.0, okx=4.5, bybit=4.5, gate=4.5, bitget=4.5)
+RUST_SPLIT_RATES = dict(binance=6.0, okx=1.5, bybit=1.5, gate=1.5, bitget=1.5)
 _HOSTS = {ex: urlsplit(BATCH_URLS[ex]).netloc for ex in _RATES}
 _DEPTH = {
     'binance': '/fapi/v1/depth?symbol={}&limit=20',
@@ -172,13 +176,25 @@ class LiteTransport:
     """opener/transport_fn(url, timeout=seconds) returns bytes or (status, headers, bytes)."""
 
     def __init__(self, opener=None, *, transport_fn=None, mono=time.monotonic, clock=time.time,
-                 max_workers=6, max_pending=8):
+                 max_workers=6, max_pending=8, enable_ticker_pool=True, rate_overrides=None,
+                 on_rate_limit=None):
         if (type(max_workers) is not int or type(max_pending) is not int
                 or max_workers < 1 or max_pending < 1):
             raise ValueError('invalid_pool_limits')
         self._open = transport_fn or opener
         self._mono, self._clock = mono, clock
-        self._slots = {ex: _Slot(_Budget(rate)) for ex, rate in _RATES.items()}
+        self._on_rate_limit = on_rate_limit
+        rates = {}
+        for ex, base_rate in _RATES.items():
+            if rate_overrides is not None and ex in rate_overrides:
+                ov = float(rate_overrides[ex])
+                if not math.isfinite(ov) or ov <= 0 or ov > base_rate:
+                    raise ValueError('invalid_rate_override')
+                rates[ex] = ov
+            else:
+                rates[ex] = base_rate
+        self._rates = rates
+        self._slots = {ex: _Slot(_Budget(rate)) for ex, rate in rates.items()}
         # 共享单所令牌桶与 429 退避，隔离各泳道 HTTPS 连接与瞬态传输故障退避。
         self._maint_slots = {ex: _Slot(slot.budget) for ex, slot in self._slots.items()}
         self._cold_slots = {ex: _Slot(slot.budget) for ex, slot in self._slots.items()}
@@ -190,14 +206,54 @@ class LiteTransport:
         self._lock = threading.Lock()
         self._metrics = dict(requests=0, errors=0, rate_limited=0, circuit_open=0, bytes_read=0,
                              payload_too_large=0, queue_full=0)
+        self._external_rate_limits = 0
         self._pending_sem = threading.BoundedSemaphore(max_pending)
         self._closed = False
+        self._ticker_pool_enabled = bool(enable_ticker_pool)
         # 与 FastIO 共享热路径工作线程，同时用独立多 worker ticker 池隔离大包轮询并防止单所队头阻塞。
+        # 当 Sentinel 迁至 Rust sidecar 时通过 enable_ticker_pool=False 彻底免建 exec-ticker 线程。
         self._local = threading.local()
         self.pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='exec-fast',
                                        initializer=self._enter_worker, initargs=('hot',))
-        self._ticker_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix='exec-ticker',
-                                               initializer=self._enter_worker, initargs=('ticker',))
+        self._ticker_pool = (
+            ThreadPoolExecutor(max_workers=3, thread_name_prefix='exec-ticker',
+                               initializer=self._enter_worker, initargs=('ticker',))
+            if self._ticker_pool_enabled else None
+        )
+
+    def set_rate_limit_hook(self, callback):
+        """注册本地 429/418 通知回调，用于毫秒级双向联锁 Rust crossex-md。"""
+        self._on_rate_limit = callback
+
+    def apply_external_rate_limit(self, ex, retry_after_s, *, until_mono=None):
+        """接收对端（Rust）传来的 429/418 联锁通知：仅收紧本地退避且绝不回传，杜绝乒乓回路。"""
+        slot = self._slots.get(ex)
+        if slot is None:
+            return False
+        now = self._mono()
+        eff = 0.0
+        if retry_after_s is not None and not isinstance(retry_after_s, bool):
+            try:
+                r = float(retry_after_s)
+                if math.isfinite(r) and r > 0:
+                    eff = max(eff, min(60.0, r))
+            except (TypeError, ValueError):
+                pass
+        if until_mono is not None and not isinstance(until_mono, bool):
+            try:
+                u = float(until_mono)
+                if math.isfinite(u) and u > now:
+                    eff = max(eff, min(60.0, u - now))
+            except (TypeError, ValueError):
+                pass
+        if eff <= 0:
+            return False
+        target = now + eff
+        with slot.budget.lock:
+            slot.budget.rate_limited_until = max(slot.budget.rate_limited_until, target)
+        with self._lock:
+            self._external_rate_limits += 1
+        return True
 
     def _enter_worker(self, lane='hot'):
         self._local.worker = True
@@ -317,6 +373,8 @@ class LiteTransport:
             return self._get(ex, path, params, weight, deadline_mono,
                              slots=self._cold_slots, pool=self.pool, permits=self._pending_sem, worker_lane='hot')
         if lane == 'ticker':
+            if self._ticker_pool is None:
+                return None
             return self._get(ex, path, params, weight, deadline_mono,
                              slots=self._ticker_slots, pool=self._ticker_pool, permits=self._ticker_sem,
                              worker_lane='ticker')
@@ -372,7 +430,7 @@ class LiteTransport:
                     self._metrics['errors'] += 1
                     failed = True
 
-        args = (slots[ex], url, weight, deadline_mono, fail, cancelled)
+        args = (ex, slots[ex], url, weight, deadline_mono, fail, cancelled)
         try:
             self._remaining(deadline_mono)
             if direct or getattr(self._local, 'lane', None) == worker_lane:
@@ -396,7 +454,7 @@ class LiteTransport:
             fail()
             return None
 
-    def _request(self, slot, url, weight, deadline, fail, cancelled=None):
+    def _request(self, ex, slot, url, weight, deadline, fail, cancelled=None):
         left = deadline - self._mono()
         if left <= 0 or not slot.lock.acquire(timeout=left):
             fail()
@@ -433,13 +491,21 @@ class LiteTransport:
                     if attempt or not reused or self._closed or (cancelled and cancelled()) or self._mono() >= deadline:
                         raise
             self._count(bytes_read=len(body))
-            if status == 429:
+            if status in (429, 418):
                 self._count(rate_limited=1)
                 headers = headers or {}
                 retry = _parse_retry_after_seconds(
                     {'Retry-After': headers.get('Retry-After', headers.get('retry-after'))}, self._clock())
+                default_wait = 60. if status == 418 else 5.
+                wait_s = min(60., retry or default_wait)
                 with budget.lock:
-                    budget.rate_limited_until = max(budget.rate_limited_until, self._mono() + min(60., retry or 5.))
+                    budget.rate_limited_until = max(budget.rate_limited_until, self._mono() + wait_s)
+                cb = self._on_rate_limit
+                if callable(cb):
+                    try:
+                        cb(ex, wait_s, status)
+                    except Exception:
+                        pass
                 raise OSError('rate_limited')
             if len(body) > _MAX_RAW_BYTES:
                 self._count(payload_too_large=1)
@@ -478,7 +544,8 @@ class LiteTransport:
         with self._lock:
             self._closed = True
         self.pool.shutdown(wait=False, cancel_futures=True)
-        self._ticker_pool.shutdown(wait=False, cancel_futures=True)
+        if self._ticker_pool is not None:
+            self._ticker_pool.shutdown(wait=False, cancel_futures=True)
 
     def _disconnect_all_slots(self):
         for slot in (*self._slots.values(), *self._maint_slots.values(),
@@ -494,7 +561,8 @@ class LiteTransport:
         self.begin_close()
         deadline = None if timeout is None else time.monotonic() + max(0., timeout)
         stopped = _join_pool_threads(self.pool, deadline)
-        stopped = _join_pool_threads(self._ticker_pool, deadline) and stopped
+        if self._ticker_pool is not None:
+            stopped = _join_pool_threads(self._ticker_pool, deadline) and stopped
         self._disconnect_all_slots()
         return stopped
 
@@ -538,12 +606,16 @@ class FastBundle:
 
 class FastIO:
     def __init__(self, market, transport=None, *, opener=None, transport_fn=None,
-                 max_workers=6, max_pending=8, mono=None):
+                 max_workers=6, max_pending=8, mono=None, enable_ticker_pool=True,
+                 rate_overrides=None, on_rate_limit=None):
         self.market = market
         self.transport = transport or LiteTransport(
             opener, transport_fn=transport_fn,
             mono=time.monotonic if mono is None else mono,
             max_workers=max_workers, max_pending=max_pending,
+            enable_ticker_pool=enable_ticker_pool,
+            rate_overrides=rate_overrides,
+            on_rate_limit=on_rate_limit,
         )
         self._pool = (self.transport.pool if isinstance(self.transport, LiteTransport)
                       else ThreadPoolExecutor(max_workers=2, thread_name_prefix='exec-fast'))
@@ -1327,6 +1399,15 @@ class FastIO:
                           leg_instruments=legs, mapping_at=mapping_at, mapping_rev=mapping_rev, peer_tokens=MappingProxyType(tokens),
                           peer_instruments=MappingProxyType(peer_instruments))
 
+    def set_rate_limit_hook(self, callback):
+        if isinstance(self.transport, LiteTransport):
+            self.transport.set_rate_limit_hook(callback)
+
+    def apply_external_rate_limit(self, ex, retry_after_s, *, until_mono=None):
+        if isinstance(self.transport, LiteTransport):
+            return self.transport.apply_external_rate_limit(ex, retry_after_s, until_mono=until_mono)
+        return False
+
     def snapshot_metrics(self):
         with self._lock:
             return dict(self.transport.snapshot_metrics(), **self._fee_metrics, **self._io_metrics)
@@ -1358,7 +1439,8 @@ class FastIO:
         stopped = _join_pool_threads(self._warm_pool, deadline) and stopped
         if isinstance(self.transport, LiteTransport):
             stopped = _join_pool_threads(self.transport.pool, deadline) and stopped
-            stopped = _join_pool_threads(self.transport._ticker_pool, deadline) and stopped
+            if self.transport._ticker_pool is not None:
+                stopped = _join_pool_threads(self.transport._ticker_pool, deadline) and stopped
             self.transport._disconnect_all_slots()
         else:
             stopped = _join_pool_threads(self._pool, deadline) and stopped

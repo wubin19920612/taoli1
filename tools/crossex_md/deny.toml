@@ -1,0 +1,43 @@
+# 强制零 OpenSSL 动态库与系统 TLS 依赖（全链纯 rustls + ring + webpki-roots）
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+no-default-features = false
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { crate = "openssl", reason = "严格禁止 OpenSSL 依赖，必须使用纯 rustls" },
+    { crate = "openssl-sys", reason = "严格禁止 openssl-sys，杜绝 glibc/libssl 版本漂移" },
+    { crate = "native-tls", reason = "严格禁止 native-tls，统一纯 rustls-tls-webpki-roots" },
+    { crate = "openssl-probe", reason = "严格禁止系统 OpenSSL 证书探测，统一 webpki-roots" },
+    { crate = "openssl-src", reason = "严格禁止 vendored OpenSSL" },
+]
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

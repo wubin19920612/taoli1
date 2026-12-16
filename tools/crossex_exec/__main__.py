@@ -33,7 +33,10 @@ from .adapters import CrossEx, Bitget
 from .accounts import Accounts
 from .market import LIVE_FUNDING_TTL, MarketData
 from .emergency_lease import BOUND, PINNED, READY, WARMING, LeaseTable
-from .fast_io import FastIO
+from .fast_io import FastIO, PYTHON_SPLIT_RATES
+from .md_link import MdLink
+from .md_sentinel import SidecarSentinelProxy
+from .md_shadow import ShadowSentinelTee
 from .sentinel import Sentinel, SentinelPlan
 from .baseline import (
     INSTRUMENT_COOLDOWN_MISSING,
@@ -57,7 +60,7 @@ from .management import phase3_runtime
 from .policy import Instrument
 from .prewarm import Prewarmer, PublicBudget
 from .quote_pricing import require_trading_fx, trading_fx_band
-from .settings import read_w7_env_snapshot, volume_floor, wave7_settings
+from .settings import md_sidecar_settings, read_w7_env_snapshot, volume_floor, wave7_settings
 from .trigger_bus import CandidateBus, WakeHub
 from .ws_books import ALL_URLS, LEASE_EXCHANGES, URLS, WsBooks
 from . import maker
@@ -716,6 +719,12 @@ class Phase3Coordinator:
         self.mem_reader = mem_reader
         self.mem_mb, self.mem_gate = 0., 'normal'
         self.sentinel = self.fast_io = self.lease_table = None
+        self._md_cfg = md_sidecar_settings(config)
+        self._md_link = None
+        self._md_shadow = None
+        self._md_ws_pending_alerted = False
+        if not self._md_cfg['valid']:
+            self._safe_alert('md_sidecar_config_invalid', errors=list(self._md_cfg['errors']))
         self._w7_session = None
         self._w7_pool = self._w7_plan = None
         self._w7_plan_gen = 0
@@ -813,6 +822,8 @@ class Phase3Coordinator:
             self.fast_io.prune_oi(valid_keys=set() if self._w7['sentinel_mode'] == 'off' else None)
         if self.sentinel is not None:
             self.sentinel.configure_polling(paused=True, prewarm_enabled=False)
+        if self._md_shadow is not None:
+            self._md_shadow.configure_polling(paused=True, prewarm_enabled=False)
         self._w7_polling = None
 
     def _read_w7_settings(self):
@@ -871,6 +882,9 @@ class Phase3Coordinator:
         if self.sentinel is not None and old['trigger_rpm'] != w7['trigger_rpm']:
             self.sentinel.stop(timeout=0)
             self.sentinel = None
+            if self._md_shadow is not None:
+                self._md_shadow.close()
+                self._md_shadow = None
         self._w7 = w7
         self._w7_applied_sig = sig
         self._w7_capacity_changed |= self.capacity_total != w7['capacity_total']
@@ -902,8 +916,11 @@ class Phase3Coordinator:
         # configure_polling wakes the producer. Repeating it every beat would
         # bypass the 1s/3s polling interval.
         if self.sentinel is not None and polling != self._w7_polling:
-            self.sentinel.configure_polling(interval_s=3. if self.mem_gate == 'soft' else 1.,
-                                            paused=paused, prewarm_enabled=self.mem_gate == 'normal' and not paused)
+            interval = 3. if self.mem_gate == 'soft' else 1.
+            prewarm_on = self.mem_gate == 'normal' and not paused
+            self.sentinel.configure_polling(interval_s=interval, paused=paused, prewarm_enabled=prewarm_on)
+            if self._md_shadow is not None:
+                self._md_shadow.configure_polling(interval_s=interval, paused=paused, prewarm_enabled=prewarm_on)
             self._w7_polling = polling
         if paused or self.mem_gate != 'normal':
             self._w7_warm.clear()
@@ -1136,6 +1153,46 @@ class Phase3Coordinator:
             self._publish_w7_plan(bump_topology=False)
         return True
 
+    def _md_uses_sidecar_sentinel(self):
+        return self._md_cfg['mode'] in ('sentinel', 'full')
+
+    def _md_uses_split_rates(self):
+        mode = self._md_cfg['mode']
+        return mode in ('sentinel', 'full') or (mode == 'shadow' and not self._md_cfg['sentinel_tee'])
+
+    def _on_md_venue_rate_limit(self, msg):
+        fio = self.fast_io
+        if fio is None or not isinstance(msg, dict):
+            return
+        venue = msg.get('venue')
+        retry_s = msg.get('retry_after_s')
+        until_ns = msg.get('until_mono_ns')
+        until_mono = (until_ns * 1e-9) if type(until_ns) is int and until_ns > 0 else None
+        apply_fn = getattr(fio, 'apply_external_rate_limit', None)
+        if callable(apply_fn) and isinstance(venue, str):
+            apply_fn(venue, retry_s, until_mono=until_mono)
+
+    def _on_py_venue_rate_limit(self, venue, retry_after_s, http_status):
+        link = self._md_link
+        if link is not None and link.connected:
+            link.send_venue_rate_limit(venue, retry_after_s, http_status)
+
+    def _ensure_md_link(self):
+        mode = self._md_cfg['mode']
+        if mode == 'off':
+            return None
+        if mode == 'full' and self._md_cfg['ws_venues'] and not self._md_ws_pending_alerted:
+            self._md_ws_pending_alerted = True
+            self._safe_alert('md_ws_mvp2_pending', ws_venues=sorted(self._md_cfg['ws_venues']))
+        if self._md_link is None:
+            self._md_link = MdLink(
+                self._md_cfg['socket_path'],
+                mode=mode,
+                on_venue_rate_limit=self._on_md_venue_rate_limit,
+            )
+            self._md_link.start()
+        return self._md_link
+
     def _publish_w7_plan(self, *, bump_topology=True):
         if self._w7_plan is None or self._w7['sentinel_mode'] == 'off':
             return
@@ -1150,12 +1207,35 @@ class Phase3Coordinator:
                                 ws_covered_keys=covered, ws_covered_edges=edges, **extra)
         self._ensure_w7_io()
         if self.sentinel is None:
-            self.sentinel = Sentinel(self.fast_io.tickers, trigger_rpm=self._w7['trigger_rpm'],
-                                     wall_clock=self.engine.clock, prewarm_fn=self._w7_warm.append)
+            md_mode = self._md_cfg['mode']
+            if md_mode in ('sentinel', 'full'):
+                link = self._ensure_md_link()
+                self.sentinel = SidecarSentinelProxy(
+                    link, trigger_rpm=self._w7['trigger_rpm'],
+                    wall_clock=self.engine.clock, prewarm_fn=self._w7_warm.append,
+                )
+            elif md_mode == 'shadow':
+                link = self._ensure_md_link()
+                self._md_shadow = ShadowSentinelTee(
+                    link, trigger_rpm=self._w7['trigger_rpm'],
+                    tee_enabled=self._md_cfg['sentinel_tee'],
+                )
+                self.sentinel = Sentinel(
+                    self.fast_io.tickers, trigger_rpm=self._w7['trigger_rpm'],
+                    wall_clock=self.engine.clock, prewarm_fn=self._w7_warm.append,
+                    round_observer=self._md_shadow,
+                )
+            else:
+                self.sentinel = Sentinel(self.fast_io.tickers, trigger_rpm=self._w7['trigger_rpm'],
+                                         wall_clock=self.engine.clock, prewarm_fn=self._w7_warm.append)
             self.sentinel.configure_polling(paused=True)
+            if self._md_shadow is not None:
+                self._md_shadow.configure_polling(paused=True)
             self._w7_polling = None
             self.sentinel.start()
         self.sentinel.publish_plan(self._w7_plan)
+        if self._md_shadow is not None:
+            self._md_shadow.publish_plan(self._w7_plan)
 
     def _tick_w7_leases(self, w7):
         table = self.lease_table
@@ -1193,9 +1273,19 @@ class Phase3Coordinator:
     _W7_PREPARE_COLD_BUDGET_S = 1.20
 
     def _new_w7_fast_io(self):
-        return FastIO(self.engine.market,
-                      max_workers=self._W7_FAST_IO_WORKERS,
-                      max_pending=self._W7_FAST_IO_PENDING)
+        if self._md_cfg['mode'] == 'off':
+            return FastIO(self.engine.market,
+                          max_workers=self._W7_FAST_IO_WORKERS,
+                          max_pending=self._W7_FAST_IO_PENDING)
+        self._ensure_md_link()
+        return FastIO(
+            self.engine.market,
+            max_workers=self._W7_FAST_IO_WORKERS,
+            max_pending=self._W7_FAST_IO_PENDING,
+            enable_ticker_pool=not self._md_uses_sidecar_sentinel(),
+            rate_overrides=PYTHON_SPLIT_RATES if self._md_uses_split_rates() else None,
+            on_rate_limit=self._on_py_venue_rate_limit,
+        )
 
     def _ensure_w7_io(self):
         if self.fast_io is None:
@@ -1387,6 +1477,8 @@ class Phase3Coordinator:
             return
         gate = self.engine.publish_open_gate()
         self.sentinel.publish_open_gate(gate)
+        if self._md_shadow is not None:
+            self._md_shadow.publish_open_gate(gate)
         if maker_busy or self._last_freeze_evictions or self._inst_cooldown_degraded:
             return
         pending_topo_map = getattr(self, '_w7_pending_topo', None)
@@ -1454,7 +1546,7 @@ class Phase3Coordinator:
         self._warm_w7(gate.allowed)
 
     def close(self, timeout=1.):
-        if (self.sentinel is None and self.fast_io is None
+        if (self.sentinel is None and self.fast_io is None and self._md_link is None
                 and self._w7_pool is None and self._w7_maintenance_pool is None):
             return True
         deadline = _MONOTONIC() + max(0., timeout)
@@ -1473,6 +1565,14 @@ class Phase3Coordinator:
         sentinel_stopped = self.sentinel is None or self.sentinel.stop(timeout=max(0., deadline - _MONOTONIC()))
         if sentinel_stopped:
             self.sentinel = None
+            if self._md_shadow is not None:
+                self._md_shadow.close()
+                self._md_shadow = None
+        md_stopped = True
+        if self._md_link is not None:
+            md_stopped = self._md_link.stop(release=True, timeout=max(0., deadline - _MONOTONIC()))
+            if md_stopped:
+                self._md_link = None
         fast_stopped = True
         if self.fast_io is not None:
             close_opts = _supported_options(self.fast_io.close, timeout=max(0., deadline - _MONOTONIC()))
@@ -1492,7 +1592,7 @@ class Phase3Coordinator:
                 self._w7_maintenance_pool = None
         self._w7_pending.clear()
         self._w7_done_stamps.clear()
-        return sentinel_stopped and fast_stopped and w7_pool_stopped and maint_pool_stopped
+        return sentinel_stopped and md_stopped and fast_stopped and w7_pool_stopped and maint_pool_stopped
 
     def _has_active_maker(self):
         active_maker_fn = getattr(self.engine, 'active_maker_pair', None)
@@ -2834,6 +2934,19 @@ class Phase3Coordinator:
             prefetch = self._cold_prefetch.metrics()
             if prefetch is not None:
                 result['shadow_prefetch'] = prefetch
+        if hasattr(self, '_md_cfg') and (self._md_cfg['mode'] != 'off' or not self._md_cfg['valid']):
+            md_stat = dict(
+                mode=self._md_cfg['mode'],
+                valid=self._md_cfg['valid'],
+                ws_venues=sorted(self._md_cfg['ws_venues']),
+                ws_shadow_venues=sorted(self._md_cfg['ws_shadow_venues']),
+                sentinel_tee=self._md_cfg['sentinel_tee'],
+            )
+            if self._md_link is not None:
+                md_stat['link'] = self._md_link.snapshot_metrics()
+            if self._md_shadow is not None:
+                md_stat['shadow_sentinel'] = self._md_shadow.snapshot_metrics()
+            result['md_sidecar'] = md_stat
         if callable(getattr(self.engine, 'ws_diag_metrics', None)):
             wdiag = self.engine.ws_diag_metrics()
             if isinstance(wdiag, dict):
@@ -2850,6 +2963,10 @@ class Phase3Coordinator:
                       reconciles=self._reconcile_count, retires=self._retire_count)
         if hasattr(self.ws, 'occupancy'):
             result['occupancy'] = self.ws.occupancy()
+        if callable(getattr(self.ws, 'stage_timing_metrics', None)):
+            stage_timing = self.ws.stage_timing_metrics()
+            if isinstance(stage_timing, dict) and stage_timing.get('batches', 0) > 0:
+                result['ws_stage_timing'] = stage_timing
         if (_p4b_enabled() and hasattr(self, '_next_floor_refresh')
                 and hasattr(getattr(self.ws, 'bus', None), 'floor_metrics')):
             result['bus_floors'] = self.ws.bus.floor_metrics(now)

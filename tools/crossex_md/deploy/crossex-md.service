@@ -1,0 +1,41 @@
+# 安装路径: /etc/systemd/system/crossex-md.service
+# 注意: 严禁配置 PartOf= 或 BindsTo=crossex-exec.service，确保 md 重启绝不拉崩交易主进程。
+[Unit]
+Description=CrossEx Market Data & Sentinel Sidecar (Rust, zero-OpenSSL)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+WatchdogSec=5
+User=crossex-md
+Group=crossex-ipc
+ExecStart=/opt/crossex-md/bin/current --socket /run/crossex-md/md.sock --peer-user crossex-exec --linger-secs 15
+Restart=always
+RestartSec=1
+RestartSteps=5
+RestartMaxDelaySec=10
+RuntimeDirectory=crossex-md
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0007
+Nice=-2
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=0
+CPUQuota=50%
+TasksMax=128
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service ~@privileged
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StandardOutput=journal
+StandardError=journal
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

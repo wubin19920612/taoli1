@@ -476,3 +476,108 @@ def wave7_settings(config=None) -> dict:
         valid=True,
         errors=(),
     )
+
+
+_MD_SIDECAR_MODES = frozenset(('off', 'shadow', 'sentinel', 'full'))
+_MD_WS_ALL_VENUES = frozenset((
+    'binance', 'bybit', 'okx', 'gate', 'bitget', 'aster', 'hyperliquid', 'lighter',
+))
+DEFAULT_MD_SOCKET = '/run/crossex-md/md.sock'
+
+
+def _parse_md_venue_list(env, key, errors) -> frozenset[str]:
+    raw = env.get(key)
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        errors.append(f'{key}:type')
+        return frozenset()
+    tok = raw.strip().lower()
+    if not tok or tok == 'none':
+        return frozenset()
+    if tok == 'all':
+        return _MD_WS_ALL_VENUES
+    venues = set()
+    for part in tok.split(','):
+        name = part.strip()
+        if not name or name not in _MD_WS_ALL_VENUES:
+            errors.append(f'{key}:invalid_venue')
+            return frozenset()
+        venues.add(name)
+    return frozenset(venues)
+
+
+def md_sidecar_settings(config=None) -> dict:
+    """解析阶段 2 Rust crossex-md Sidecar 正交开关（D4）；任意非法或互斥冲突一律 fail-closed 退回 off。"""
+    env = os.environ if config is None else config
+    errors = []
+    raw_mode = env.get('CROSSEX_MD_SIDECAR_MODE')
+    if raw_mode is None:
+        mode = 'off'
+    elif isinstance(raw_mode, bool) or not isinstance(raw_mode, str):
+        errors.append('CROSSEX_MD_SIDECAR_MODE:type')
+        mode = 'off'
+    else:
+        tok = raw_mode.strip().lower()
+        if not tok:
+            mode = 'off'
+        elif tok not in _MD_SIDECAR_MODES:
+            errors.append('CROSSEX_MD_SIDECAR_MODE:invalid')
+            mode = 'off'
+        else:
+            mode = tok
+
+    ws_venues = _parse_md_venue_list(env, 'CROSSEX_MD_WS_VENUES', errors)
+    ws_shadow_venues = _parse_md_venue_list(env, 'CROSSEX_MD_WS_SHADOW_VENUES', errors)
+
+    raw_tee = env.get('CROSSEX_MD_SENTINEL_TEE')
+    if raw_tee is None:
+        sentinel_tee = True
+    elif isinstance(raw_tee, bool) or not isinstance(raw_tee, str):
+        errors.append('CROSSEX_MD_SENTINEL_TEE:type')
+        sentinel_tee = True
+    else:
+        tok = raw_tee.strip()
+        if not tok or tok == '1':
+            sentinel_tee = True
+        elif tok == '0':
+            sentinel_tee = False
+        else:
+            errors.append('CROSSEX_MD_SENTINEL_TEE:invalid')
+            sentinel_tee = True
+
+    raw_sock = env.get('CROSSEX_MD_SOCKET')
+    if raw_sock is None:
+        socket_path = DEFAULT_MD_SOCKET
+    elif isinstance(raw_sock, bool) or not isinstance(raw_sock, str):
+        errors.append('CROSSEX_MD_SOCKET:type')
+        socket_path = DEFAULT_MD_SOCKET
+    else:
+        tok = raw_sock.strip()
+        socket_path = tok if tok else DEFAULT_MD_SOCKET
+
+    # 仅在非 off 模式下检查 WS_VENUES 与 WS_SHADOW_VENUES 互斥，保证 .env 单改 MODE=off 可无阻冷回退。
+    effective_ws = ws_venues if mode == 'full' else frozenset()
+    effective_shadow_ws = ws_shadow_venues if mode in ('shadow', 'sentinel', 'full') else frozenset()
+    if effective_ws & effective_shadow_ws:
+        errors.append('CROSSEX_MD_WS_VENUES:overlap_shadow')
+
+    if errors:
+        return dict(
+            mode='off',
+            ws_venues=frozenset(),
+            ws_shadow_venues=frozenset(),
+            sentinel_tee=False,
+            socket_path=DEFAULT_MD_SOCKET,
+            valid=False,
+            errors=tuple(errors),
+        )
+    return dict(
+        mode=mode,
+        ws_venues=effective_ws,
+        ws_shadow_venues=effective_shadow_ws,
+        sentinel_tee=(sentinel_tee if mode == 'shadow' else False),
+        socket_path=socket_path,
+        valid=True,
+        errors=(),
+    )

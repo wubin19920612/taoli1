@@ -1103,6 +1103,11 @@ class _Feed:
         self.more = False
         self.pong_backlog = False
         batch_updates = {}
+        engine = self.engine
+        perf_ns = time.perf_counter_ns
+        t_parse_start = perf_ns()
+        check_top_before = engine._stage_check_top_ns
+        frames_handled = 0
         for _ in range(FRAME_BUDGET):
             frame = wire.next_frame()
             if frame is None and (can_read or wire.buffered_read_ready()):
@@ -1111,6 +1116,7 @@ class _Feed:
                 frame = wire.next_frame()
             if frame is None:
                 break
+            frames_handled += 1
             self.handle(frame, batch_updates=batch_updates)
         else:
             self.more = True
@@ -1120,9 +1126,19 @@ class _Feed:
             # FIFO: 严格按单调时钟判定尚未解析的队列中是否仍有按时收到的 Pong。
             self.pong_backlog = (bool(wire.buffer) and self.ping_due is not None
                                  and wire.last_rx_at is not None and wire.last_rx_at <= self.ping_due)
+        t_parse_end = perf_ns()
+        check_top_delta = max(0, engine._stage_check_top_ns - check_top_before)
+        parse_ns = max(0, (t_parse_end - t_parse_start) - check_top_delta)
+        cand_ns = check_top_delta
+        cand_updates = 0
         if batch_updates:
+            t_cand_start = perf_ns()
             for key, (view, changed, depth_changed, published_at) in batch_updates.items():
-                self.engine._update_candidates(key, view, published_at, depth_changed=depth_changed, changed=changed)
+                cand_updates += 1
+                engine._update_candidates(key, view, published_at, depth_changed=depth_changed, changed=changed)
+            cand_ns += max(0, perf_ns() - t_cand_start)
+        if frames_handled or cand_updates:
+            engine._record_stage_timing(parse_ns, cand_ns, frames_handled, cand_updates)
         if wire.last_rx_at is not None:
             self.last_rx = max(self.last_rx, wire.last_rx_at)
         if wire.buffered_read_ready():
@@ -1172,6 +1188,15 @@ class WsBooks:
         self._eval_state = {}
         self._eval_gen = 0
         self._hedge_ts_fault_gaps = 0
+        # D1 校准两段耗时埋点：Stage 1 帧解包/JSON/建簿（迁 Rust）vs Stage 2 check_top+候选评估（留 Python）。
+        self._stage_parse_ns = 0
+        self._stage_cand_ns = 0
+        self._stage_check_top_ns = 0
+        self._stage_frames = 0
+        self._stage_batches = 0
+        self._stage_cand_updates = 0
+        self._stage_parse_ms = deque(maxlen=256)
+        self._stage_cand_ms = deque(maxlen=256)
         self._lighter_market_ids = self._validate_lighter_market_ids(lighter_market_ids)
         self._stop = threading.Event()
         self._thread = None
@@ -2029,6 +2054,46 @@ class WsBooks:
             self._spec_refresh_hidden.remove(key)
             self._topology_ver += 1
 
+    def _record_stage_timing(self, parse_ns: int, cand_ns: int, frames: int, cand_updates: int):
+        self._stage_parse_ns += parse_ns
+        self._stage_cand_ns += cand_ns
+        self._stage_frames += frames
+        self._stage_batches += 1
+        self._stage_cand_updates += cand_updates
+        self._stage_parse_ms.append(parse_ns / 1_000_000.0)
+        self._stage_cand_ms.append(cand_ns / 1_000_000.0)
+
+    def stage_timing_metrics(self) -> dict:
+        """返回 exec-ws-books 两段耗时占比与分位统计（D1 口径校准）。"""
+        def _summary(samples):
+            vals = sorted(samples)
+            if not vals:
+                return dict(count=0, p50=0.0, p95=0.0, max=0.0)
+            n = len(vals)
+            return dict(
+                count=n,
+                p50=round(vals[(n - 1) // 2], 4),
+                p95=round(vals[(95 * n - 1) // 100], 4),
+                max=round(vals[-1], 4),
+            )
+
+        parse_ns = self._stage_parse_ns
+        cand_ns = self._stage_cand_ns
+        check_top_ns = self._stage_check_top_ns
+        total_ns = parse_ns + cand_ns
+        return dict(
+            parse_book_total_ms=round(parse_ns / 1_000_000.0, 3),
+            candidate_eval_total_ms=round(cand_ns / 1_000_000.0, 3),
+            check_top_total_ms=round(check_top_ns / 1_000_000.0, 3),
+            parse_book_share=round(parse_ns / total_ns, 4) if total_ns > 0 else 0.0,
+            candidate_eval_share=round(cand_ns / total_ns, 4) if total_ns > 0 else 0.0,
+            frames_handled=self._stage_frames,
+            batches=self._stage_batches,
+            candidate_updates=self._stage_cand_updates,
+            parse_book_ms=_summary(list(self._stage_parse_ms)),
+            candidate_eval_ms=_summary(list(self._stage_cand_ms)),
+        )
+
     def _publish(self, feed, raw, state, view, *, batch_updates=None):
         if self.bus.drain_floor_changes is not None:
             self.bus.drain_floor_changes(blocking=False)
@@ -2081,7 +2146,9 @@ class WsBooks:
             self.bus.invalidate((key,))
             return
         shard.failures = 0
+        ct0 = time.perf_counter_ns()
         self.bus.check_top(key, old, view, now)
+        self._stage_check_top_ns += max(0, time.perf_counter_ns() - ct0)
         if skip_clean:
             return
         if skip_top:
