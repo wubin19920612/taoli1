@@ -25,7 +25,7 @@ from tools.crossex_exec import _md_layout as L
 from tools.crossex_exec.emergency_lease import LeaseTable
 from tools.crossex_exec.engine import Engine
 from tools.crossex_exec.md_books import HybridWsRouter, MdBooks, _LazyBookView
-from tools.crossex_exec.md_link import MdLink, encode_json_frame
+from tools.crossex_exec.md_link import MdLink, decode_frame_header, encode_json_frame
 from tools.crossex_exec.md_sentinel import secs_to_ns
 from tools.crossex_exec.md_shadow import WsShadowComparator
 from tools.crossex_exec.policy import Instrument
@@ -576,6 +576,13 @@ class MdBooksApiAndInvariantsTests(unittest.TestCase):
         self.assertEqual(sm['paired'], 1, sm)
         self.assertEqual(sm['exact_matches'], 1, sm)
         self.assertEqual(sm.get('top5_mismatches', 0), 0, sm)
+
+        # 影子回调异常隔离：shadow_comparator 抛异常绝不能砸穿实盘 Python WsBooks 发布/gap 热路径
+        with patch.object(router.shadow_comparator, 'on_py_book', side_effect=RuntimeError('shadow_boom')), \
+             patch.object(router.shadow_comparator, 'on_py_gap', side_effect=RuntimeError('shadow_gap_boom')):
+            router._on_py_publish(okx.market.key, books[1], wall_now[0])
+            router._on_py_gap(okx.market.key)
+        self.assertEqual(router.md_metrics().get('shadow_callback_errors'), 2)
 
     def test_d4_coordinator_ws_factory_routing_and_mode_off_degradation(self):
         store = Store(':memory:')
@@ -1229,6 +1236,121 @@ class LiveRustWsEightVenuesParityTests(unittest.TestCase):
             )
             # 确认确实复用了原 WS 连接（连接数仍为 1）
             self.assertEqual(srv.connections, 1)
+
+    def test_live_rust_large_chunked_frames_survive_2ms_p1_ticks_without_desync(self):
+        """P0 对抗回归：分片慢速发送 >=600KB 大帧跨越多次 2ms p1_tick 与活跃 WS 刷出，验证零字节丢失/零断连。"""
+        bn = _make_inst('binance', 'BTC')
+
+        def bn_handler(cli: socket.socket, _conn_id: int, stop_ev: threading.Event):
+            op, raw_cmd = _read_client_ws_frame(cli)
+            if op != 1:
+                return
+            cmd = json.loads(raw_cmd.decode())
+            cli.sendall(_ws_server_frame(1, json.dumps({'result': None, 'id': cmd['id']}).encode()))
+            u = 1
+            while not stop_ev.is_set():
+                u += 1
+                stamp = int(time.time() * 1000)
+                frame = {
+                    'stream': 'btcusdt@depth5@100ms',
+                    'data': {
+                        's': 'BTCUSDT', 'T': stamp, 'u': u,
+                        'b': [[f'{100 + (u % 5) * 0.1:.1f}', '3.0']],
+                        'a': [[f'{100.5 + (u % 5) * 0.1:.1f}', '4.0']],
+                    },
+                }
+                try:
+                    cli.sendall(_ws_server_frame(1, json.dumps(frame).encode()))
+                except OSError:
+                    return
+                time.sleep(0.005)
+
+        srv = _LoopbackWsServer(bn_handler)
+        self.addCleanup(srv.close)
+
+        with tempfile.TemporaryDirectory(prefix='crossex-md-bigframe-') as tmp:
+            sock_path = os.path.join(tmp, 'md.sock')
+            proc = self._spawn_daemon(
+                sock_path,
+                ['--ws-url', f'binance={srv.url}', '--ws-feed-state-ms', '50'],
+            )
+            self.addCleanup(lambda: self._stop_proc(proc))
+
+            # 直接走原生 AF_UNIX 套接字建立会话，启动活跃 WS 盘口刷出，同时以 8KB 分片+4ms 间隔发送 >600KB SENTINEL_BASELINE 帧
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(5.0)
+            s.connect(sock_path)
+            self.addCleanup(s.close)
+
+            def _recv_exact(n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = s.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError('unexpected_eof_on_large_frame_test')
+                    buf.extend(ch)
+                return bytes(buf)
+
+            t0 = time.monotonic_ns()
+            hello = encode_json_frame(L.MSG_HELLO, {
+                'client_id': 'bigframe-test', 'session_gen': 1,
+                'layout_fingerprint': L.LAYOUT_FINGERPRINT,
+                't0_mono_ns': t0, 't0_wall_ns': time.time_ns(), 'mode': 'full',
+            }, flags=L.FLAG_URGENT, seq_or_req_id=1)
+            s.sendall(hello)
+            plen, mtype, _, _ = decode_frame_header(_recv_exact(L.FRAME_HEADER_SIZE))
+            self.assertEqual(mtype, L.MSG_WELCOME)
+            _ = _recv_exact(plen)
+
+            # 订阅 binance 触发高频 2ms p1_tick + outbox wake_notified 并发刷出
+            s.sendall(encode_json_frame(L.MSG_CATALOG_UPSERT, {
+                'reset': True,
+                'entries': [{'idx': 1, 'key': bn.market.key, 'exchange': 'binance', 'raw_symbol': 'BTCUSDT'}],
+            }, flags=L.FLAG_URGENT, seq_or_req_id=2))
+            s.sendall(encode_json_frame(L.MSG_SUBSCRIBE, {'idx': 1, 'slot_epoch': 0}, flags=L.FLAG_URGENT, seq_or_req_id=3))
+
+            # 构造 >600KB 的合法 SENTINEL_BASELINE 大帧并刻意按 8KB 分片、每片间隔 4ms 慢速写入（跨越数十次 2ms p1_tick）
+            big_states = {
+                f'binance|future|SYM{i:05d}USDT::okx|future|SYM{i:05d}USDT': None
+                for i in range(11000)
+            }
+            big_frame = encode_json_frame(L.MSG_SENTINEL_BASELINE, {
+                'sync_id': 1,
+                'plan_gen': 1,
+                'chunk_index': 0,
+                'is_final': True,
+                'reset': True,
+                'states': big_states,
+            }, flags=L.FLAG_URGENT, seq_or_req_id=4)
+            self.assertGreater(len(big_frame), 600_000)
+
+            chunk_sz = 8192
+            for off in range(0, len(big_frame), chunk_sz):
+                s.sendall(big_frame[off:off + chunk_sz])
+                time.sleep(0.004)
+
+            # 紧接着发 PING，验证 Rust 端完整解析了 >600KB 大帧且帧边界零错位，能正常回复 PONG
+            ping_t0 = time.monotonic_ns()
+            s.sendall(encode_json_frame(
+                L.MSG_PING, {'t0_mono_ns': ping_t0, 't0_wall_ns': time.time_ns()},
+                flags=L.FLAG_URGENT, seq_or_req_id=99,
+            ))
+
+            got_pong = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                plen, mtype, _, req_id = decode_frame_header(_recv_exact(L.FRAME_HEADER_SIZE))
+                body = _recv_exact(plen) if plen else b''
+                if mtype == L.MSG_PONG and req_id == 99:
+                    pong = json.loads(body.decode('utf-8'))
+                    self.assertEqual(pong['t0_mono_ns'], ping_t0)
+                    got_pong = True
+                    break
+            self.assertTrue(got_pong, 'did not receive PONG after chunked >600KB frame (possible select! cancel desync)')
+            s.sendall(encode_json_frame(
+                L.MSG_GOODBYE, {'release': True, 'reason': 'test_done'},
+                flags=L.FLAG_URGENT, seq_or_req_id=100,
+            ))
 
 
 if __name__ == '__main__':

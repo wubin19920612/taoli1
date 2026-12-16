@@ -643,7 +643,7 @@ class MdLink:
                     end_gen = self._session_gen
                     disconnect_cbs = tuple(self._on_disconnect_cbs)
                 if sock is not None:
-                    if self._stop.is_set() and was_connected:
+                    if self._stop.is_set() and was_connected and reason != 'stopped_goodbye_sent':
                         self._send_goodbye_best_effort(sock)
                     try:
                         sock.close()
@@ -658,7 +658,7 @@ class MdLink:
             backoff_idx = min(backoff_idx + 1, len(RECONNECT_BACKOFF_S) - 1)
             self._stop.wait(delay)
 
-    def _send_goodbye_best_effort(self, sock: socket.socket) -> None:
+    def _send_goodbye_best_effort(self, sock: socket.socket, pending_tx: bytearray | None = None) -> None:
         try:
             sock.setblocking(True)
             sock.settimeout(0.2)
@@ -668,7 +668,12 @@ class MdLink:
                 flags=L.FLAG_URGENT,
                 seq_or_req_id=self.next_req_id(),
             )
-            sock.sendall(frame)
+            if pending_tx:
+                pending_tx.extend(frame)
+                sock.sendall(pending_tx)
+                pending_tx.clear()
+            else:
+                sock.sendall(frame)
         except OSError:
             pass
 
@@ -809,6 +814,10 @@ class MdLink:
                             self._emit_lifecycle(drift_cbs, drift_ns / 1_000_000.0)
                     else:
                         self._dispatch_frame(mtype, payload)
+            # 正常 stop 退出：将 GOODBYE 追加到残留 tx_buf 末尾一并刷出，严防半帧拼接破坏 UDS 帧边界。
+            if self._stop.is_set():
+                self._send_goodbye_best_effort(sock, tx_buf)
+                return 'stopped_goodbye_sent'
         finally:
             sel.close()
         return 'stopped'

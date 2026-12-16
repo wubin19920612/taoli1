@@ -193,10 +193,14 @@ impl SessionOutbox {
 
 enum SupervisorCmd {
     AttachSession {
+        session_seq: u64,
         outbox: Arc<SessionOutbox>,
     },
-    DetachSession,
+    DetachSession {
+        session_seq: u64,
+    },
     ClearAll {
+        expected_idle_seq: Option<u64>,
         reason: &'static str,
     },
     CatalogUpsert(CatalogUpsertMsg),
@@ -244,16 +248,32 @@ impl WsSupervisorHandle {
         Self { cmd_tx }
     }
 
-    pub fn attach_session(&self, outbox: Arc<SessionOutbox>) {
-        let _ = self.cmd_tx.send(SupervisorCmd::AttachSession { outbox });
+    pub fn attach_session(&self, session_seq: u64, outbox: Arc<SessionOutbox>) {
+        let _ = self.cmd_tx.send(SupervisorCmd::AttachSession {
+            session_seq,
+            outbox,
+        });
     }
 
-    pub fn detach_session(&self) {
-        let _ = self.cmd_tx.send(SupervisorCmd::DetachSession);
+    pub fn detach_session(&self, session_seq: u64) {
+        let _ = self
+            .cmd_tx
+            .send(SupervisorCmd::DetachSession { session_seq });
     }
 
     pub fn clear_all(&self, reason: &'static str) {
-        let _ = self.cmd_tx.send(SupervisorCmd::ClearAll { reason });
+        let _ = self.cmd_tx.send(SupervisorCmd::ClearAll {
+            expected_idle_seq: None,
+            reason,
+        });
+    }
+
+    /// 仅当当前无活跃会话且会话代际匹配 `expected_idle_seq` 时清理（消除 linger reaper TOCTOU）。
+    pub fn clear_all_if_idle(&self, expected_idle_seq: u64, reason: &'static str) {
+        let _ = self.cmd_tx.send(SupervisorCmd::ClearAll {
+            expected_idle_seq: Some(expected_idle_seq),
+            reason,
+        });
     }
 
     pub fn catalog_upsert(&self, msg: CatalogUpsertMsg) {
@@ -299,6 +319,7 @@ fn build_rustls_connector() -> Connector {
 
 async fn run_supervisor(cfg: WsSupervisorConfig, mut rx: mpsc::UnboundedReceiver<SupervisorCmd>) {
     let mut current_session: Option<Arc<SessionOutbox>> = None;
+    let mut current_session_seq: u64 = 0;
     let connector = build_rustls_connector();
     let mut catalog: HashMap<u32, CatalogEntry> = HashMap::new();
     let mut shards: HashMap<u32, ShardHandle> = HashMap::new();
@@ -309,7 +330,11 @@ async fn run_supervisor(cfg: WsSupervisorConfig, mut rx: mpsc::UnboundedReceiver
 
     while let Some(cmd) = rx.recv().await {
         match cmd {
-            SupervisorCmd::AttachSession { outbox } => {
+            SupervisorCmd::AttachSession {
+                session_seq,
+                outbox,
+            } => {
+                current_session_seq = session_seq;
                 current_session = Some(Arc::clone(&outbox));
                 // 串行向各分片下发 AttachSession：分片先解绑旧会话全部合约与 gap 屏障，再挂载新 outbox，
                 // 杜绝新目录/SUBSCRIBE 到达前旧会话合约以旧 idx 泄漏进新会话造成跨合约串槽污染。
@@ -317,13 +342,31 @@ async fn run_supervisor(cfg: WsSupervisorConfig, mut rx: mpsc::UnboundedReceiver
                     let _ = sh.cmd_tx.send(ShardCmd::AttachSession(Arc::clone(&outbox)));
                 }
             }
-            SupervisorCmd::DetachSession => {
+            SupervisorCmd::DetachSession { session_seq } => {
+                if current_session_seq != session_seq {
+                    continue;
+                }
                 current_session = None;
                 for sh in shards.values() {
                     let _ = sh.cmd_tx.send(ShardCmd::DetachSession);
                 }
             }
-            SupervisorCmd::ClearAll { reason } => {
+            SupervisorCmd::ClearAll {
+                expected_idle_seq,
+                reason,
+            } => {
+                if let Some(exp_seq) = expected_idle_seq {
+                    if current_session.is_some() || current_session_seq != exp_seq {
+                        debug!(
+                            reason = reason,
+                            expected_idle_seq = exp_seq,
+                            current_session_seq = current_session_seq,
+                            active = current_session.is_some(),
+                            "ignoring stale linger ClearAll after new session attached"
+                        );
+                        continue;
+                    }
+                }
                 current_session = None;
                 for (_, sh) in shards.drain() {
                     let _ = sh.cmd_tx.send(ShardCmd::Shutdown);

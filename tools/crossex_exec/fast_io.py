@@ -184,6 +184,9 @@ class LiteTransport:
         self._open = transport_fn or opener
         self._mono, self._clock = mono, clock
         self._on_rate_limit = on_rate_limit
+        # 仅在阶段 2 Sidecar 启用（注入切分速率或 429/418 联锁回调）时将 HTTP 418 归入 60s 退避，
+        # 确保 CROSSEX_MD_SIDECAR_MODE=off 100% 保持 4b329d3 基线语义零漂移。
+        self._handle_418_as_rate_limit = bool(rate_overrides is not None or on_rate_limit is not None)
         rates = {}
         for ex, base_rate in _RATES.items():
             if rate_overrides is not None and ex in rate_overrides:
@@ -224,6 +227,8 @@ class LiteTransport:
     def set_rate_limit_hook(self, callback):
         """注册本地 429/418 通知回调，用于毫秒级双向联锁 Rust crossex-md。"""
         self._on_rate_limit = callback
+        if callback is not None:
+            self._handle_418_as_rate_limit = True
 
     def apply_external_rate_limit(self, ex, retry_after_s, *, until_mono=None):
         """接收对端（Rust）传来的 429/418 联锁通知：仅收紧本地退避且绝不回传，杜绝乒乓回路。"""
@@ -491,7 +496,7 @@ class LiteTransport:
                     if attempt or not reused or self._closed or (cancelled and cancelled()) or self._mono() >= deadline:
                         raise
             self._count(bytes_read=len(body))
-            if status in (429, 418):
+            if status == 429 or (status == 418 and self._handle_418_as_rate_limit):
                 self._count(rate_limited=1)
                 headers = headers or {}
                 retry = _parse_retry_after_seconds(

@@ -741,7 +741,7 @@ mod tests {
         cfg.url_overrides.insert(Venue::Bitget, "ws://127.0.0.1:1".into());
         let sup = WsSupervisorHandle::spawn(cfg);
         let ob = SessionOutbox::new();
-        sup.attach_session(std::sync::Arc::clone(&ob));
+        sup.attach_session(1, std::sync::Arc::clone(&ob));
 
         // Bitget 分片上限 48，下发 50 个合约强制拆成 2 个分片（shard 0: 48 个, shard 1: 2 个）。
         let entries: Vec<CatalogEntryWire> = (1u32..=50)
@@ -771,6 +771,44 @@ mod tests {
         assert!(
             frames.iter().any(|f| f.header.msg_type == MSG_UNSUB_ACK),
             "expected UnsubAck for 2nd-shard symbol after reset"
+        );
+        sup.clear_all("test_done");
+    }
+
+    #[tokio::test]
+    async fn supervisor_ignores_stale_linger_clear_after_new_session_attached() {
+        use crate::supervisor::{SessionOutbox, WsSupervisorConfig, WsSupervisorHandle};
+        use md_proto::{CatalogEntryWire, CatalogUpsertMsg, SubscribeMsg, UnsubscribeMsg, MSG_UNSUB_ACK};
+
+        let mut cfg = WsSupervisorConfig::default();
+        cfg.url_overrides.insert(Venue::Binance, "ws://127.0.0.1:1".into());
+        let sup = WsSupervisorHandle::spawn(cfg);
+
+        // 会话 1 连接并断开进入 linger
+        let ob1 = SessionOutbox::new();
+        sup.attach_session(1, std::sync::Arc::clone(&ob1));
+        sup.detach_session(1);
+
+        // 会话 2 抢先建连并订阅合约，同时会话 1 的过期 linger ClearAll 迟到
+        let ob2 = SessionOutbox::new();
+        sup.attach_session(2, std::sync::Arc::clone(&ob2));
+        sup.clear_all_if_idle(1, "stale_linger_expired");
+        sup.catalog_upsert(CatalogUpsertMsg {
+            reset: true,
+            entries: vec![CatalogEntryWire {
+                idx: 1,
+                key: "binance|future|BTCUSDT".into(),
+                exchange: "binance".into(),
+                raw_symbol: "BTCUSDT".into(),
+            }],
+        });
+        sup.subscribe(SubscribeMsg { idx: 1, slot_epoch: 0 });
+        sup.unsubscribe(UnsubscribeMsg { idx: 1, slot_epoch: 1 });
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let frames = ob2.drain_frames(1).expect("drain");
+        assert!(
+            frames.iter().any(|f| f.header.msg_type == MSG_UNSUB_ACK),
+            "stale linger clear must not wipe active session 2"
         );
         sup.clear_all("test_done");
     }

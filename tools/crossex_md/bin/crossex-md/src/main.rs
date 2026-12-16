@@ -142,16 +142,22 @@ mod daemon {
         })
     }
 
+    struct SessionLifecycle {
+        active: bool,
+        session_seq: u64,
+        linger_deadline_ns: Option<u64>,
+    }
+
     struct SharedState {
         engine: Mutex<SentinelEngine>,
         limiter: Mutex<VenueRateLimiter>,
         ws: WsSupervisorHandle,
         session_outbox: Mutex<Option<Arc<SessionOutbox>>>,
+        lifecycle: Mutex<SessionLifecycle>,
         session_active: AtomicBool,
         shutdown: AtomicBool,
         poll_wake: Notify,
         linger_reset: Notify,
-        linger_deadline_ns: Mutex<Option<u64>>,
     }
 
     impl SharedState {
@@ -161,15 +167,19 @@ mod daemon {
                 limiter: Mutex::new(VenueRateLimiter::new()),
                 ws,
                 session_outbox: Mutex::new(None),
+                lifecycle: Mutex::new(SessionLifecycle {
+                    active: false,
+                    session_seq: 0,
+                    linger_deadline_ns: None,
+                }),
                 session_active: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 poll_wake: Notify::new(),
                 linger_reset: Notify::new(),
-                linger_deadline_ns: Mutex::new(None),
             }
         }
 
-        /// P0 紧急出站：直写会话共享 `SessionOutbox`；满 256 绝不静默丢帧，立即触发 fail-closed 断连。
+        /// P0 紧急出站：直写会话共享 `SessionOutbox`；满 4096 绝不静默丢帧，立即触发 fail-closed 断连。
         fn send_p0_if_connected(&self, frame: Frame) {
             let ob_opt = self.session_outbox.lock().ok().and_then(|g| g.clone());
             if let Some(ob) = ob_opt {
@@ -177,7 +187,7 @@ mod daemon {
             }
         }
 
-        fn clear_plan_and_state(&self, reason: &'static str) {
+        fn clear_engine_locked(&self) {
             if let Ok(mut eng) = self.engine.lock() {
                 eng.has_plan = false;
                 eng.hot.paused = true;
@@ -185,12 +195,90 @@ mod daemon {
                 eng.instruments_by_key.clear();
                 eng.baseline_states.clear();
             }
-            if let Ok(mut dl) = self.linger_deadline_ns.lock() {
-                *dl = None;
-            }
-            self.ws.clear_all(reason);
+        }
+
+        fn begin_session(&self, outbox: Arc<SessionOutbox>) -> u64 {
+            let seq = {
+                let mut lc = self
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                lc.session_seq = lc.session_seq.wrapping_add(1).max(1);
+                lc.active = true;
+                lc.linger_deadline_ns = None;
+                let seq = lc.session_seq;
+                if let Ok(mut eng) = self.engine.lock() {
+                    // 新会话开启时重置同步代际，允许重连后的客户端从新 control_revision/plan_gen 全量重放。
+                    eng.reset_sync_epoch();
+                }
+                if let Ok(mut guard) = self.session_outbox.lock() {
+                    *guard = Some(Arc::clone(&outbox));
+                }
+                self.session_active.store(true, Ordering::Release);
+                self.ws.attach_session(seq, outbox);
+                seq
+            };
+            self.linger_reset.notify_one();
             self.poll_wake.notify_one();
-            info!(reason = reason, "cleared sentinel and WS runtime state (idle/no-network)");
+            seq
+        }
+
+        fn end_session(&self, session_seq: u64, released_explicitly: bool, linger_secs: u64) {
+            let entered_linger = {
+                let mut lc = self
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if lc.session_seq != session_seq {
+                    return;
+                }
+                lc.active = false;
+                self.session_active.store(false, Ordering::Release);
+                if let Ok(mut guard) = self.session_outbox.lock() {
+                    *guard = None;
+                }
+                self.ws.detach_session(session_seq);
+                if released_explicitly || linger_secs == 0 {
+                    lc.linger_deadline_ns = None;
+                    self.clear_engine_locked();
+                    self.ws.clear_all("goodbye_release");
+                    info!(reason = "goodbye_release", "cleared sentinel and WS runtime state (idle/no-network)");
+                    false
+                } else {
+                    let dl_ns =
+                        clock::mono_ns().saturating_add(linger_secs.saturating_mul(1_000_000_000));
+                    lc.linger_deadline_ns = Some(dl_ns);
+                    true
+                }
+            };
+            self.poll_wake.notify_one();
+            if entered_linger {
+                self.linger_reset.notify_one();
+                info!(linger_secs = linger_secs, "session ended; entered linger window");
+            }
+        }
+
+        fn expire_linger_if_due(&self, now_ns: u64) -> Option<u64> {
+            let mut lc = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dl_ns = lc.linger_deadline_ns?;
+            if lc.active {
+                lc.linger_deadline_ns = None;
+                return None;
+            }
+            if now_ns < dl_ns {
+                return Some(dl_ns - now_ns);
+            }
+            lc.linger_deadline_ns = None;
+            let seq = lc.session_seq;
+            self.clear_engine_locked();
+            self.ws.clear_all_if_idle(seq, "linger_expired");
+            drop(lc);
+            self.poll_wake.notify_one();
+            info!(reason = "linger_expired", session_seq = seq, "cleared sentinel and WS runtime state (idle/no-network)");
+            None
         }
     }
 
@@ -210,25 +298,15 @@ mod daemon {
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let deadline_opt = shared.linger_deadline_ns.lock().ok().and_then(|g| *g);
-            match deadline_opt {
+            match shared.expire_linger_if_due(clock::mono_ns()) {
                 None => {
                     shared.linger_reset.notified().await;
                 }
-                Some(dl_ns) => {
-                    let now_ns = clock::mono_ns();
-                    if now_ns >= dl_ns {
-                        if !shared.session_active.load(Ordering::Acquire) {
-                            shared.clear_plan_and_state("linger_expired");
-                        } else if let Ok(mut dl) = shared.linger_deadline_ns.lock() {
-                            *dl = None;
-                        }
-                    } else {
-                        let wait = Duration::from_nanos(dl_ns - now_ns);
-                        tokio::select! {
-                            _ = tokio::time::sleep(wait) => {}
-                            _ = shared.linger_reset.notified() => {}
-                        }
+                Some(rem_ns) => {
+                    let wait = Duration::from_nanos(rem_ns);
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = shared.linger_reset.notified() => {}
                     }
                 }
             }
@@ -404,22 +482,21 @@ mod daemon {
 
         let (mut reader, mut writer) = stream.into_split();
         let outbox = SessionOutbox::new();
-        {
-            if let Ok(mut eng) = shared.engine.lock() {
-                // 新会话开启时重置同步代际，允许重连后的客户端从新 control_revision/plan_gen 全量重放。
-                eng.reset_sync_epoch();
+        let session_seq = shared.begin_session(Arc::clone(&outbox));
+
+        // 独立常驻读任务：避免在 tokio::select! 中反复创建/取消非 cancellation-safe 的
+        // read_frame(&mut reader)（内部含两次 read_exact），杜绝 2ms p1_tick / wake_notified
+        // 抢占时丢失半帧字节造成 UDS 帧边界错位与大帧断连死循环。
+        let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Result<Frame, LinkError>>(64);
+        let reader_task = tokio::spawn(async move {
+            loop {
+                let res = read_frame(&mut reader).await;
+                let is_err = res.is_err();
+                if in_tx.send(res).await.is_err() || is_err {
+                    break;
+                }
             }
-            if let Ok(mut dl) = shared.linger_deadline_ns.lock() {
-                *dl = None;
-            }
-            if let Ok(mut guard) = shared.session_outbox.lock() {
-                *guard = Some(Arc::clone(&outbox));
-            }
-            shared.ws.attach_session(Arc::clone(&outbox));
-            shared.session_active.store(true, Ordering::Release);
-            shared.linger_reset.notify_one();
-            shared.poll_wake.notify_one();
-        }
+        });
 
         let mut tee_buf = TeeRoundBuffer::default();
         let mut p1_tick = tokio::time::interval(Duration::from_millis(P1_FLUSH_INTERVAL_MS));
@@ -448,7 +525,11 @@ mod daemon {
                         break;
                     }
                 }
-                read_res = read_frame(&mut reader) => {
+                maybe_read = in_rx.recv() => {
+                    let Some(read_res) = maybe_read else {
+                        info!("UDS reader task closed");
+                        break;
+                    };
                     let frame = match read_res {
                         Ok(f) => f,
                         Err(LinkError::Eof) => {
@@ -660,24 +741,9 @@ mod daemon {
             }
         }
 
-        // 清理活跃会话引用
-        shared.session_active.store(false, Ordering::Release);
-        shared.ws.detach_session();
-        if let Ok(mut guard) = shared.session_outbox.lock() {
-            *guard = None;
-        }
-        shared.poll_wake.notify_one();
-
-        if released_explicitly || linger_secs == 0 {
-            shared.clear_plan_and_state("goodbye_release");
-        } else {
-            let dl_ns = clock::mono_ns().saturating_add(linger_secs.saturating_mul(1_000_000_000));
-            if let Ok(mut dl) = shared.linger_deadline_ns.lock() {
-                *dl = Some(dl_ns);
-            }
-            shared.linger_reset.notify_one();
-            info!(linger_secs = linger_secs, "session ended; entered linger window");
-        }
+        // 停止独立读任务并原子清理活跃会话引用（消除 linger reaper TOCTOU）。
+        reader_task.abort();
+        shared.end_session(session_seq, released_explicitly, linger_secs);
 
         released_explicitly
     }

@@ -4,7 +4,8 @@ use bytes::BytesMut;
 use md_proto::{
     BatchHeader, FeedState, Frame, ProtoError, SlotEvent, TopRecord, TouchRecord,
     BOOK_FLAG_COALESCED, FLAG_BATCH_CONT, FLAG_URGENT, MAX_DATA_PAYLOAD_LEN, MSG_BOOK_BATCH,
-    MSG_FEED_STATE, MSG_SLOT_EVENT, SLOT_EVENT_GAP,
+    MSG_FEED_STATE, MSG_SLOT_EVENT, SLOT_EVENT_DISABLED, SLOT_EVENT_GAP, SLOT_EVENT_RESUB,
+    SLOT_EVENT_SHARD_DOWN,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
@@ -109,8 +110,63 @@ impl CoalescingOutbox {
     }
 
     pub fn set_watch(&mut self, indices: impl IntoIterator<Item = u32>) {
-        self.watch_set.clear();
-        self.watch_set.extend(indices);
+        let new_watch: HashSet<u32> = indices.into_iter().collect();
+
+        // 退出 watch 的键：将尚未刷出的 FIFO 残留按顺序合并回 P1 槽，避免丢帧或新旧乱序。
+        let leaving: Vec<u32> = self
+            .watch_set
+            .iter()
+            .copied()
+            .filter(|k| !new_watch.contains(k))
+            .collect();
+        for idx in leaving {
+            if let Some(mut q) = self.watch_fifos.remove(&idx) {
+                let mut merged: Option<BookUpdate> = None;
+                while let Some(rec) = q.pop_front() {
+                    merged = Some(match merged {
+                        None => rec,
+                        Some(prev) => merge_latest_wins(prev, rec),
+                    });
+                }
+                if let Some(upd) = merged {
+                    let slot_i = idx as usize;
+                    if slot_i >= self.p1_slots.len() {
+                        let new_len = slot_i + 1;
+                        self.p1_slots.resize(new_len, None);
+                        self.p1_dirty_mark.resize(new_len, false);
+                    }
+                    let combined = match self.p1_slots[slot_i].take() {
+                        None => upd,
+                        Some(prev) => merge_latest_wins(prev, upd),
+                    };
+                    self.p1_slots[slot_i] = Some(combined);
+                    if !self.p1_dirty_mark[slot_i] {
+                        self.p1_dirty_mark[slot_i] = true;
+                        self.p1_dirty.push(idx);
+                    }
+                }
+            }
+        }
+
+        // 新进入 watch 的键：若 P1 槽已有早先待发更新，立即移至其 watch FIFO 队首，
+        // 严防 drain_frames 先刷 watch 新帧再刷 P1 旧帧导致对冲腿触发 recv_mono 倒退失明。
+        for &idx in &new_watch {
+            let slot_i = idx as usize;
+            if slot_i < self.p1_slots.len() {
+                if let Some(prev) = self.p1_slots[slot_i].take() {
+                    self.p1_dirty_mark[slot_i] = false;
+                    let q = self
+                        .watch_fifos
+                        .entry(idx)
+                        .or_insert_with(|| VecDeque::with_capacity(WATCH_FIFO_CAP));
+                    if q.len() < WATCH_FIFO_CAP {
+                        q.push_front(prev);
+                    }
+                }
+            }
+        }
+
+        self.watch_set = new_watch;
         self.watch_fifos.retain(|k, _| self.watch_set.contains(k));
     }
 
@@ -158,7 +214,7 @@ impl CoalescingOutbox {
         Ok(())
     }
 
-    /// 入队 P0 槽异常事件（如 gap/ts_anomaly/shard_down）。
+    /// 入队 P0 槽异常事件（如 gap/ts_anomaly/shard_down），同时清除该槽残留的旧盘口避免无效转发。
     pub fn push_slot_event(&mut self, ev: SlotEvent) -> Result<(), OutboxError> {
         let mut buf = BytesMut::with_capacity(md_proto::SLOT_EVENT_SIZE);
         ev.encode(&mut buf);
@@ -166,6 +222,17 @@ impl CoalescingOutbox {
         let frame = Frame::from_binary(MSG_SLOT_EVENT, FLAG_URGENT, seq, buf.freeze())?;
         if self.p0.len() >= P0_RING_CAP {
             return Err(OutboxError::P0Overflow);
+        }
+        if matches!(
+            ev.kind,
+            SLOT_EVENT_GAP | SLOT_EVENT_RESUB | SLOT_EVENT_SHARD_DOWN | SLOT_EVENT_DISABLED
+        ) {
+            self.watch_fifos.remove(&ev.idx);
+            let slot_i = ev.idx as usize;
+            if slot_i < self.p1_slots.len() {
+                self.p1_slots[slot_i] = None;
+                self.p1_dirty_mark[slot_i] = false;
+            }
         }
         self.p0.push_back(frame);
         Ok(())
@@ -447,5 +514,47 @@ mod tests {
         }
         let extra = Frame::from_binary(MSG_FEED_STATE, 0, 999, Bytes::from(vec![0u8; 32])).unwrap();
         assert!(matches!(ob.push_p0_frame(extra), Err(OutboxError::P0Overflow)));
+    }
+
+    #[test]
+    fn set_watch_promotes_pending_p1_preserving_monotonic_order() {
+        let mut ob = CoalescingOutbox::new();
+        // 先作为普通 P1 槽入队 rev=1 (mono=1000)
+        ob.push_book_update(sample_top(9, 1, BOOK_FLAG_CHANGED), 1000)
+            .unwrap();
+        // 随后该合约进入 watch 集合，再收到 rev=2 (mono=2000)
+        ob.set_watch([9]);
+        ob.push_book_update(sample_top(9, 2, BOOK_FLAG_TOP_PX_CHANGED), 2000)
+            .unwrap();
+        let frames = ob.drain_frames(3000).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].header.msg_type, MSG_BOOK_BATCH);
+        let bh = BatchHeader::decode(&frames[0].payload).unwrap();
+        assert_eq!(bh.record_count, 2);
+        let (r1, used1) = TopRecord::decode(&frames[0].payload[md_proto::BATCH_HEADER_SIZE..]).unwrap();
+        let (r2, _) = TopRecord::decode(&frames[0].payload[md_proto::BATCH_HEADER_SIZE + used1..]).unwrap();
+        assert_eq!(r1.revision, 1);
+        assert_eq!(r2.revision, 2);
+        assert!(r1.recv_mono_ns < r2.recv_mono_ns);
+    }
+
+    #[test]
+    fn shard_down_clears_stale_pending_p1_and_watch_updates() {
+        let mut ob = CoalescingOutbox::new();
+        ob.push_book_update(sample_top(4, 1, BOOK_FLAG_CHANGED), 1000)
+            .unwrap();
+        ob.push_slot_event(SlotEvent {
+            idx: 4,
+            slot_epoch: 1,
+            rust_shard_epoch: 1,
+            kind: SLOT_EVENT_SHARD_DOWN,
+            flags: 0,
+            exch_stamp_ms: 0,
+            event_mono_ns: 2000,
+        })
+        .unwrap();
+        let frames = ob.drain_frames(3000).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].header.msg_type, MSG_SLOT_EVENT);
     }
 }

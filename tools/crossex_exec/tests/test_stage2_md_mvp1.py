@@ -246,6 +246,50 @@ class FastIoSplitAndInterlockTests(unittest.TestCase):
         now[0] += 60.5
         self.assertEqual(t.get('bybit', '/v5/market/orderbook', deadline_mono=now[0] + 1), b'ok')
 
+    def test_off_mode_preserves_baseline_418_semantics_and_goodbye_flushes_pending_tx(self):
+        """回归验证：1) 默认（MODE=off）不改变 418 基线行为；2) stop() 先排空残留 tx_buf 再发 GOODBYE 防半帧错位。"""
+        now = [100.0]
+        t_off = LiteTransport(
+            transport_fn=Mock(side_effect=[(418, {}, b''), b'ok']),
+            mono=lambda: now[0],
+            clock=lambda: WALL,
+        )
+        self.addCleanup(t_off.close)
+        # MODE=off 下 418 走基线 http_error（普通短错误退避，不触发 60s rate_limited 熔断）
+        self.assertIsNone(t_off.get('okx', '/api/v5/market/books', deadline_mono=now[0] + 1))
+        self.assertEqual(t_off.snapshot_metrics()['rate_limited'], 0)
+        now[0] += 5.0
+        self.assertEqual(t_off.get('okx', '/api/v5/market/books', deadline_mono=now[0] + 1), b'ok')
+
+        # 验证 _send_goodbye_best_effort 完整合并 pending_tx（模拟残留半帧）后再追加 GOODBYE
+        c_sock, s_sock = socket.socketpair()
+        self.addCleanup(c_sock.close)
+        self.addCleanup(s_sock.close)
+        link = MdLink(verify_clock_proof=False)
+        first_frame = encode_json_frame(L.MSG_PING, {'t0_mono_ns': 1, 't0_wall_ns': 2}, flags=L.FLAG_URGENT, seq_or_req_id=1)
+        # 先发前半帧，后半帧留在 pending_tx
+        split = len(first_frame) // 2
+        c_sock.sendall(first_frame[:split])
+        pending = bytearray(first_frame[split:])
+        link._send_goodbye_best_effort(c_sock, pending)
+        c_sock.shutdown(socket.SHUT_WR)
+        raw = bytearray()
+        while True:
+            chunk = s_sock.recv(4096)
+            if not chunk:
+                break
+            raw.extend(chunk)
+        # 对端必须能严丝合缝解出完整 PING + 完整 GOODBYE(release=True)，零帧边界错位
+        plen1, mt1, _, _ = decode_frame_header(raw)
+        end1 = L.FRAME_HEADER_SIZE + plen1
+        self.assertEqual(mt1, L.MSG_PING)
+        plen2, mt2, _, _ = decode_frame_header(raw[end1:])
+        end2 = end1 + L.FRAME_HEADER_SIZE + plen2
+        self.assertEqual(mt2, L.MSG_GOODBYE)
+        gb = json.loads(raw[end1 + L.FRAME_HEADER_SIZE:end2].decode('utf-8'))
+        self.assertTrue(gb['release'])
+        self.assertEqual(end2, len(raw))
+
 
 class WsBooksTwoStageTimingTests(unittest.TestCase):
     def test_stage_timing_metrics_records_parse_and_candidate_stages(self):

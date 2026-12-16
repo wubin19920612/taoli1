@@ -1855,6 +1855,7 @@ class HybridWsRouter:
         self._composite_leases: dict[int, tuple[int | None, int | None]] = {}
         self._started = False
         self._last_axis2_mono = 0.0
+        self._shadow_callback_errors = 0
 
         all_insts = list(instruments)
         md_insts = [i for i in all_insts if i.market.exchange in self._ws_venues]
@@ -2028,12 +2029,20 @@ class HybridWsRouter:
                 self.bus.set_allowed_edges(visible)
 
     def _on_py_publish(self, key: str, view, _now: float) -> None:
-        if self.shadow_comparator is not None:
-            self.shadow_comparator.on_py_book(key, view)
+        comp = self.shadow_comparator
+        if comp is not None:
+            try:
+                comp.on_py_book(key, view)
+            except Exception:
+                self._shadow_callback_errors += 1
 
     def _on_py_gap(self, key: str) -> None:
-        if self.shadow_comparator is not None:
-            self.shadow_comparator.on_py_gap(key)
+        comp = self.shadow_comparator
+        if comp is not None:
+            try:
+                comp.on_py_gap(key)
+            except Exception:
+                self._shadow_callback_errors += 1
 
     def _update_candidates(self, key: str, view, now: float, **changes):
         if not fresh_book(view, now, 1.0):
@@ -2574,6 +2583,8 @@ class HybridWsRouter:
             out['shadow_md'] = self.shadow_md.md_metrics()
         if self.shadow_comparator is not None:
             out['shadow_ws'] = self.shadow_comparator.snapshot_metrics()
+            if self._shadow_callback_errors:
+                out['shadow_callback_errors'] = self._shadow_callback_errors
         return out
 
     # =========================================================================
@@ -2635,10 +2646,13 @@ class HybridWsRouter:
                     ]
                 if connected:
                     for key, inst in acked_insts:
-                        py_st = self.live_py.hedge_stale_status(inst, now)[0]
-                        ru_st = self.shadow_md.hedge_stale_status(inst, now)[0]
-                        if py_st != 'unknown_market':
-                            self.shadow_comparator.record_hedge_status_compare(key, py_st, ru_st)
+                        try:
+                            py_st = self.live_py.hedge_stale_status(inst, now)[0]
+                            ru_st = self.shadow_md.hedge_stale_status(inst, now)[0]
+                            if py_st != 'unknown_market':
+                                self.shadow_comparator.record_hedge_status_compare(key, py_st, ru_st)
+                        except Exception:
+                            self._shadow_callback_errors += 1
 
     def _on_book_batch(self, batch_mono_ns: int, batch_flags: int, records: list[dict]) -> None:
         if self.live_md is not None and self.shadow_md is None:
