@@ -136,9 +136,42 @@
 .triage-signal-metrics {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.triage-signal-card-wrap {
+  display: grid;
+  gap: 4px;
+}
+
+.triage-alt-routes-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-left: 4px;
+}
+
+.triage-preset-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--triage-drawer-subtle, #f8fafc);
+  border: 1px solid var(--triage-drawer-border, #e2e8f0);
+  border-radius: 6px;
+}
+
+.triage-receipt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 12px;
 }
 
 .triage-dossier-col {

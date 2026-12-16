@@ -35,9 +35,11 @@ import {
   listAstroDrafts,
   listTriageSignals,
   muteTriageRoute,
+  type AstroDraftConfirmResponse,
   type AstroDraftRecord,
   type AstroExistingCardBrief,
   type EventIntelHealth,
+  type TriageAltRoute,
   type TriageDepthTier,
   type TriageDossierQuery,
   type TriageDossierResponse,
@@ -80,8 +82,23 @@ function fmtSignedPct(v: number | null | undefined, digits = 2): string {
 
 function fmtUsd(v: number | null | undefined): string {
   if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M U`;
   if (v >= 1000) return `${(v / 1000).toFixed(1)}k U`;
   return `${v.toFixed(0)} U`;
+}
+
+function readNumMetric(metrics: Record<string, unknown>, key: string): number | null {
+  const v = metrics[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+function readAltRoutes(metrics: Record<string, unknown>): TriageAltRoute[] {
+  const raw = metrics.alt_routes;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is TriageAltRoute =>
+      Boolean(item && typeof item === "object" && "buy_exchange" in item && "sell_exchange" in item)
+  );
 }
 
 function fmtAgeMs(ms: number | null | undefined): string {
@@ -204,6 +221,8 @@ export function TriagePage() {
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [muteLoading, setMuteLoading] = useState<2 | 24 | null>(null);
+  const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
+  const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
 
   const signalsSeqRef = useRef(0);
   const signalsAbortRef = useRef<AbortController | null>(null);
@@ -229,6 +248,7 @@ export function TriagePage() {
       setActionable(sigResp.actionable);
       setWatchQueue(sigResp.watch);
       setRecentDrafts(draftsResp);
+      setQueueNowMs(Date.now());
       setSignalsError(null);
 
       // 首次打开且 URL 未指定标的时，自动选中队列首条高分信号避免空屏
@@ -349,6 +369,38 @@ export function TriagePage() {
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   };
 
+  const selectAltRoute = (sig: TriageSignalItem, alt: TriageAltRoute) => {
+    const next: TriageDossierQuery = {
+      symbol: alt.symbol || sig.symbol,
+      pair_type: alt.pair_type || sig.pair_type,
+      buy_exchange: alt.buy_exchange,
+      buy_market_type: String(alt.buy_market_type || "future"),
+      sell_exchange: alt.sell_exchange,
+      sell_market_type: String(alt.sell_market_type || "future"),
+      buy_raw_symbol: alt.buy_raw_symbol ?? null,
+      sell_raw_symbol: alt.sell_raw_symbol ?? null,
+      buy_hl_dex: alt.buy_hl_dex ?? null,
+      sell_hl_dex: alt.sell_hl_dex ?? null,
+      strategy_type: alt.strategy_type || sig.strategy_type
+    };
+    setActiveQuery(next);
+    setSelectedDraft(null);
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("page", "triage");
+    url.searchParams.set("symbol", next.symbol || sig.symbol);
+    url.searchParams.set("pair_type", next.pair_type || sig.pair_type);
+    url.searchParams.set("buy_exchange", next.buy_exchange || alt.buy_exchange);
+    url.searchParams.set("buy_market_type", next.buy_market_type || "future");
+    url.searchParams.set("sell_exchange", next.sell_exchange || alt.sell_exchange);
+    url.searchParams.set("sell_market_type", next.sell_market_type || "future");
+    if (next.buy_raw_symbol) url.searchParams.set("buy_raw_symbol", next.buy_raw_symbol);
+    if (next.sell_raw_symbol) url.searchParams.set("sell_raw_symbol", next.sell_raw_symbol);
+    if (next.buy_hl_dex) url.searchParams.set("buy_hl_dex", next.buy_hl_dex);
+    if (next.sell_hl_dex) url.searchParams.set("sell_hl_dex", next.sell_hl_dex);
+    if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
+    window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+  };
+
   const selectDraft = (draft: AstroDraftRecord) => {
     const next: TriageDossierQuery = { draft_id: draft.draft_id };
     setActiveQuery(next);
@@ -438,15 +490,31 @@ export function TriagePage() {
       )
     },
     {
-      title: "净边际",
-      dataIndex: "net_edge_pct",
+      title: "价差净边际 / 含资费",
       key: "net",
       align: "right",
-      render: (v: number | null) => (
-        <Typography.Text strong type={typeof v === "number" && v > 0 ? "success" : "danger"} className="triage-mono">
-          {fmtSignedPct(v)}
-        </Typography.Text>
-      )
+      render: (_, r) => {
+        const spreadNet = typeof r.spread_net_edge_pct === "number"
+          ? r.spread_net_edge_pct
+          : (typeof r.executable_open_pct === "number" ? r.executable_open_pct - r.cost_pct : null);
+        const totalNet = r.net_edge_pct;
+        return (
+          <Space direction="vertical" size={0} align="end">
+            <Typography.Text
+              strong
+              type={typeof spreadNet === "number" && spreadNet > 0 ? "success" : "danger"}
+              className="triage-mono"
+            >
+              {fmtSignedPct(spreadNet)}
+            </Typography.Text>
+            {typeof totalNet === "number" && (spreadNet === null || Math.abs(totalNet - spreadNet) >= 0.005) ? (
+              <Typography.Text type="secondary" style={{ fontSize: 11 }} className="triage-mono">
+                含息 {fmtSignedPct(totalNet)}
+              </Typography.Text>
+            ) : null}
+          </Space>
+        );
+      }
     }
   ];
 
@@ -501,9 +569,12 @@ export function TriagePage() {
       title: "卡片 / 类型",
       key: "name",
       render: (_, c) => (
-        <Space size={4}>
+        <Space size={4} wrap>
           <strong>{c.name || "—"}</strong>
           <Tag>{c.type || "—"}</Tag>
+          {c.id && lastConfirmedCardId && c.id === lastConfirmedCardId ? (
+            <Tag color="green">刚建好 · {c.id}</Tag>
+          ) : null}
         </Space>
       )
     },
@@ -703,38 +774,79 @@ export function TriagePage() {
             ) : (
               filteredSignals.map((sig) => {
                 const selected = activeQuery?.signal_id === sig.signal_id;
-                const execOpen = typeof sig.metrics.executable_open_pct === "number"
-                  ? sig.metrics.executable_open_pct
-                  : (typeof sig.metrics.open_spread_pct === "number" ? sig.metrics.open_spread_pct : null);
-                const netEdge = typeof sig.metrics.net_edge_pct === "number" ? sig.metrics.net_edge_pct : null;
+                const execOpen = readNumMetric(sig.metrics, "executable_open_pct") ?? readNumMetric(sig.metrics, "open_spread_pct");
+                const netEdge = readNumMetric(sig.metrics, "conservative_net_edge_pct") ?? readNumMetric(sig.metrics, "net_edge_pct");
+                const capUsdt = readNumMetric(sig.metrics, "max_positive_edge_usdt") ?? readNumMetric(sig.metrics, "depth_usdt");
+                const volUsdt = readNumMetric(sig.metrics, "volume_24h_usdt");
+                const altRoutes = readAltRoutes(sig.metrics);
+                const remainSec = sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
                 return (
-                  <button
-                    key={sig.signal_id}
-                    type="button"
-                    className={`triage-signal-item${selected ? " is-selected" : ""}`}
-                    onClick={() => selectSignal(sig)}
-                  >
-                    <div className="triage-signal-head">
-                      <Space size={4}>
-                        <strong>{sig.symbol}</strong>
-                        <Tag color={STRATEGY_COLOR[sig.strategy_type] || "default"}>
-                          {STRATEGY_LABEL[sig.strategy_type] || sig.strategy_type}
-                        </Tag>
-                      </Space>
-                      <Tag>{sig.score.toFixed(0)}分</Tag>
-                    </div>
-                    <div className="triage-signal-route">
-                      买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
-                    </div>
-                    <div className="triage-signal-metrics">
-                      <span>开 <strong>{fmtSignedPct(execOpen)}</strong></span>
-                      <span>
-                        净 <strong style={{ color: (netEdge ?? 0) > 0 ? "#10b981" : "#ef4444" }}>{fmtSignedPct(netEdge)}</strong>
-                      </span>
-                      {hasHard ? <Tag color="red">红灯</Tag> : null}
-                    </div>
-                  </button>
+                  <div key={sig.signal_id} className="triage-signal-card-wrap">
+                    <button
+                      type="button"
+                      className={`triage-signal-item${selected ? " is-selected" : ""}`}
+                      onClick={() => selectSignal(sig)}
+                    >
+                      <div className="triage-signal-head">
+                        <Space size={4}>
+                          <strong>{sig.symbol}</strong>
+                          <Tag color={STRATEGY_COLOR[sig.strategy_type] || "default"}>
+                            {STRATEGY_LABEL[sig.strategy_type] || sig.strategy_type}
+                          </Tag>
+                        </Space>
+                        <Space size={4}>
+                          {remainSec !== null ? (
+                            <Typography.Text
+                              type={remainSec <= 30 ? "danger" : "secondary"}
+                              style={{ fontSize: 11 }}
+                              className="triage-mono"
+                            >
+                              {remainSec > 0 ? `${remainSec}s` : "到期"}
+                            </Typography.Text>
+                          ) : null}
+                          <Tag>{sig.score.toFixed(0)}分</Tag>
+                        </Space>
+                      </div>
+                      <div className="triage-signal-route">
+                        买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
+                      </div>
+                      <div className="triage-signal-metrics">
+                        <span>开 <strong>{fmtSignedPct(execOpen)}</strong></span>
+                        <span>
+                          净 <strong style={{ color: (netEdge ?? 0) > 0 ? "#10b981" : "#ef4444" }}>{fmtSignedPct(netEdge)}</strong>
+                        </span>
+                        {capUsdt !== null ? <span>容 <strong>{fmtUsd(capUsdt)}</strong></span> : null}
+                        {hasHard ? <Tag color="red">红灯</Tag> : null}
+                      </div>
+                      {(volUsdt !== null || altRoutes.length > 0) ? (
+                        <div className="triage-signal-foot">
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }} className="triage-mono">
+                            {volUsdt !== null ? `24h ${fmtUsd(volUsdt)}` : ""}
+                          </Typography.Text>
+                          {altRoutes.length > 0 ? (
+                            <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                              +{altRoutes.length} 备选路线
+                            </Tag>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </button>
+                    {altRoutes.length > 0 ? (
+                      <div className="triage-alt-routes-row">
+                        {altRoutes.map((alt, idx) => (
+                          <Button
+                            key={`${sig.signal_id}-alt-${idx}`}
+                            size="small"
+                            type="dashed"
+                            onClick={() => selectAltRoute(sig, alt)}
+                          >
+                            切至 {alt.buy_exchange}→{alt.sell_exchange} ({fmtSignedPct(alt.net_edge_pct)})
+                          </Button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                 );
               })
             )}
@@ -1097,7 +1209,7 @@ export function TriagePage() {
                     <span>路线变体 <strong>{recommended.card_variant}</strong></span>
                     <span>开/清仓 <strong>{fmtSignedPct(recommended.open_spread_pct)} / {fmtSignedPct(recommended.close_spread_pct)}</strong></span>
                     <span>禁清仓 <strong>{recommended.disable_close ? "是" : "否"}</strong></span>
-                    <span>单次/范围 <strong>{recommended.max_trade_usdt}U · [{recommended.min_notional}~{recommended.max_notional}U] · {recommended.leverage}x</strong></span>
+                    <span>总仓位 / 单笔 <strong>{recommended.max_trade_usdt}U · 单笔[{recommended.min_notional}~{recommended.max_notional}U] · {recommended.leverage}x</strong></span>
                     {recommended.regression_value !== "1" ? (
                       <Tag color="purple">倍率基准 {recommended.regression_value}</Tag>
                     ) : null}
@@ -1124,7 +1236,9 @@ export function TriagePage() {
         initialDraft={hasPreloadedDraft ? selectedDraft : null}
         deadlineMs={activeQuery?.deadline_ms ?? null}
         onClose={() => setDrawerOpen(false)}
-        onConfirmed={() => {
+        onConfirmed={(result: AstroDraftConfirmResponse) => {
+          const cid = result.card_id ?? result.draft.expected_card_id ?? null;
+          if (cid) setLastConfirmedCardId(cid);
           void loadSignals({ silent: true });
           void loadDossier(activeQuery, { forceRefresh: true });
         }}

@@ -41,6 +41,7 @@ from app.services.orderbook_validator import (
 from app.services.semi_param_recommender import recommend_astro_params
 from app.services.semi_signal_engine import (
     DEFAULT_EXCLUDED_REF_EXCHANGES,
+    DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
     RollingSpreadBaseline,
     baseline_route_key,
     build_venue_anchor,
@@ -110,9 +111,13 @@ class TriageDossierService:
         max_concurrency: int = 2,
         cache_ttl_seconds: float = _DOSSIER_CACHE_TTL_SECONDS,
         total_budget_seconds: float = _DOSSIER_TOTAL_BUDGET_SECONDS,
+        excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
+        self.excluded_signal_exchanges = frozenset(
+            ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
+        )
         self._sem = asyncio.Semaphore(max(1, max_concurrency))
         self._cache_ttl = cache_ttl_seconds
         self._total_budget = total_budget_seconds
@@ -293,6 +298,9 @@ class TriageDossierService:
 
         opp = self._resolve_live_opportunity(spec, markets, opportunities, fee_settings)
         ignored = ignored_exchange_set(risk_settings)
+        fake_scorer: FakeOpportunityScorer | None = getattr(app_state, "fake_opportunity_scorer", None)
+        frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
+        anchor_max_age = max(30.0, float(risk_settings.stale_after_seconds))
 
         # 同步轻量区块：跨所锚定价带 + Event-Intel 红灯 + 24h 内存基线
         anchor = build_venue_anchor(
@@ -304,7 +312,9 @@ class TriageDossierService:
             sell_market_type=spec.sell_market_type,
             now=now,
             ignored_exchanges=ignored,
-            excluded_ref_exchanges=DEFAULT_EXCLUDED_REF_EXCHANGES,
+            excluded_ref_exchanges=DEFAULT_EXCLUDED_REF_EXCHANGES | self.excluded_signal_exchanges,
+            max_age_seconds=anchor_max_age,
+            frozen_market_keys=frozen_keys,
         )
         intel_ctx = self.event_intel.get_symbol_context(
             spec.symbol,
@@ -557,8 +567,12 @@ class TriageDossierService:
             "news_error": news_err,
         }
         if opp is not None:
+            schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
+            trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
             f_preview = build_funding_arbitrage_preview(
-                [m for m in markets if m.symbol.upper() == spec.symbol.upper()], now=now
+                [m for m in markets if m.symbol.upper() == spec.symbol.upper()],
+                now=now,
+                trading_schedule=trading_schedule,
             )
             matched_fc = next(
                 (
@@ -652,7 +666,14 @@ class TriageDossierService:
         # 区块 1：结论与红绿灯（汇总所有硬红灯与软提醒）
         hard_flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity == "hard"]
         soft_warnings: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity != "hard"]
-        fake_scorer: FakeOpportunityScorer | None = getattr(app_state, "fake_opportunity_scorer", None)
+        hit_excluded = sorted({spec.buy_exchange.lower(), spec.sell_exchange.lower()} & self.excluded_signal_exchanges)
+        if hit_excluded:
+            soft_warnings.append({
+                "code": "EXCLUDED_SIGNAL_EXCHANGE",
+                "severity": "warning",
+                "title": f"含默认排除所 ({', '.join(hit_excluded)})",
+                "detail": "该交易所已被半自动主动信号流默认排除，请额外核实滑点、深度与脱锚风险",
+            })
         if opp is not None:
             if not is_opportunity_tradable(opp, now):
                 hard_flags.append({"code": "MARKET_CLOSED", "severity": "hard", "title": "标的当前休市", "detail": "不可开仓"})
@@ -702,6 +723,11 @@ class TriageDossierService:
                     "slippage_loss_pct": round(t.slippage_loss_pct, 4) if t.slippage_loss_pct is not None else None,
                     "cost_pct": round(t.cost_pct, 4),
                     "funding_edge_pct": round(t.funding_edge_pct, 4),
+                    "spread_net_edge_pct": (
+                        round(t.spread_net_edge_pct, 4)
+                        if t.spread_net_edge_pct is not None
+                        else (round(t.executable_open_pct - t.cost_pct, 4) if t.executable_open_pct is not None else None)
+                    ),
                     "net_edge_pct": round(t.net_edge_pct, 4) if t.net_edge_pct is not None else None,
                 }
                 for t in (ladder.tiers if ladder else ())

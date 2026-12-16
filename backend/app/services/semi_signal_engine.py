@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import json
 import logging
-from math import isfinite
+from math import isfinite, log10
 import re
 import time
 from typing import Any
@@ -30,11 +30,11 @@ import httpx
 from app.models.funding_arbitrage import FundingArbitrageCandidate, FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
-from app.models.settings import RiskSettings
+from app.models.settings import RiskSettings, normalize_mute_symbol
 from app.services.big_spread_alert import big_spread_is_muted
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.event_intel_context import EventIntelContextReader, EventIntelRedFlag
-from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
+from app.services.fake_opportunity import FakeOpportunityScorer, market_key, opportunity_keys
 from app.services.funding_arbitrage import (
     OFFHOURS_HALF_PREMIUM_TAG,
     POOR_REWARD_RISK_LABEL,
@@ -47,17 +47,19 @@ from app.services.orderbook_validator import (
     OrderBookDepthValidator,
 )
 from app.services.risk_labels import known_volume_24h_usdt
-from app.services.spread_engine import _has_executable_book, _market_observed_at
+from app.services.spread_engine import _has_executable_book, _market_observed_at, build_directional_opportunity
 
 logger = logging.getLogger(__name__)
 
 PERCENT_SCALE = 10_000.0
-MAX_BASELINE_ROUTES = 3_000
-BASELINE_BUCKETS = 96  # 24h / 15m = 96 槽位，3000 路由仅占 ~1.2 MiB 内存
+MAX_BASELINE_ROUTES = 8_000
+BASELINE_BUCKETS = 96  # 24h / 15m = 96 槽位，保留精确桶号防跨周末同余幽灵样本，8000 路由满载约 ~11 MiB
 BASELINE_BUCKET_SECONDS = 900
+BASELINE_MIN_VOLUME_USDT = 50_000.0
 MAX_STORED_SEMI_SIGNALS = 1_000
 MAX_WATCH_IN_MEMORY = 120
 DEFAULT_EXCLUDED_REF_EXCHANGES = frozenset({"aster"})
+DEFAULT_EXCLUDED_SIGNAL_EXCHANGES = frozenset({"aster"})
 SEMI_OPP_CHANNEL_SLUG = "semi-opp"
 
 _SECRET_PATTERNS = (
@@ -194,9 +196,20 @@ class _RouteRing:
             del self.values[0]
             self.count -= 1
 
-    def active_values(self, now_s: int) -> list[float]:
+    def active_entries(self, now_s: int) -> tuple[list[float], int | None]:
         min_bucket = (now_s // BASELINE_BUCKET_SECONDS) - BASELINE_BUCKETS
-        return [float(v) for b, v in zip(self.buckets, self.values) if b >= min_bucket]
+        vals: list[float] = []
+        earliest_b: int | None = None
+        for b, v in zip(self.buckets, self.values):
+            if b >= min_bucket:
+                vals.append(float(v))
+                if earliest_b is None or b < earliest_b:
+                    earliest_b = int(b)
+        return vals, earliest_b
+
+    def active_values(self, now_s: int) -> list[float]:
+        vals, _ = self.active_entries(now_s)
+        return vals
 
 
 class RollingSpreadBaseline:
@@ -227,19 +240,30 @@ class RollingSpreadBaseline:
         lookback_hours: int = 24,
         max_rows: int = 120_000,
         chunk_size: int = 5_000,
+        min_volume_24h_usdt: float = BASELINE_MIN_VOLUME_USDT,
+        excluded_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
     ) -> int:
-        """启动时按键集分片流式回填最近 24h opportunity_history，避免单次拉全表造成首尔小机内存尖峰。"""
+        """启动时按键集分片流式回填最近 24h opportunity_history，SQL 层过滤低量/禁所并控扫描上限。"""
         current = now or datetime.now(UTC)
         cutoff = (current - timedelta(hours=lookback_hours)).isoformat()
         loaded = 0
+        scanned = 0
         last_obs = ""
         last_id = 0
         batch_limit = max(200, min(int(chunk_size), max_rows))
-        while loaded < max_rows:
-            remaining = min(batch_limit, max_rows - loaded)
-            try:
-                async with db.execute(
-                    """
+        min_vol = max(0.0, float(min_volume_24h_usdt))
+        excluded = frozenset(ex.strip().lower() for ex in excluded_exchanges if ex and ex.strip())
+        excluded_sorted = sorted(excluded)
+        excl_sql = ""
+        excl_params: list[Any] = []
+        if excluded_sorted:
+            placeholders = ",".join("?" for _ in excluded_sorted)
+            excl_sql = (
+                f"AND LOWER(COALESCE(h.buy_exchange, '')) NOT IN ({placeholders})\n"
+                f"                      AND LOWER(COALESCE(h.sell_exchange, '')) NOT IN ({placeholders})"
+            )
+            excl_params = [*excluded_sorted, *excluded_sorted]
+        sql = f"""
                     SELECT h.id, h.observed_at, h.type, h.symbol,
                            h.buy_exchange, h.buy_market_type,
                            h.sell_exchange, h.sell_market_type,
@@ -248,6 +272,10 @@ class RollingSpreadBaseline:
                     WHERE h.observed_at >= ?
                       AND (h.observed_at > ? OR (h.observed_at = ? AND h.id > ?))
                       AND h.open_spread_scaled IS NOT NULL
+                      AND COALESCE(h.buy_volume_24h_usdt, h.sell_volume_24h_usdt) IS NOT NULL
+                      AND (h.buy_volume_24h_usdt IS NULL OR h.buy_volume_24h_usdt >= ?)
+                      AND (h.sell_volume_24h_usdt IS NULL OR h.sell_volume_24h_usdt >= ?)
+                      {excl_sql}
                       AND NOT EXISTS (
                         SELECT 1 FROM market_invalid_opportunities inv
                         WHERE inv.opportunity_id = h.opportunity_id
@@ -255,8 +283,13 @@ class RollingSpreadBaseline:
                       )
                     ORDER BY h.observed_at ASC, h.id ASC
                     LIMIT ?
-                    """,
-                    (cutoff, last_obs, last_obs, last_id, remaining),
+                    """
+        while scanned < max_rows:
+            remaining = min(batch_limit, max_rows - scanned)
+            try:
+                async with db.execute(
+                    sql,
+                    (cutoff, last_obs, last_obs, last_id, min_vol, min_vol, *excl_params, remaining),
                 ) as cursor:
                     rows = await cursor.fetchall()
             except Exception as exc:  # noqa: BLE001 - 历史表缺失/只读异常不得阻断启动
@@ -265,6 +298,7 @@ class RollingSpreadBaseline:
 
             if not rows:
                 break
+            scanned += len(rows)
             for row in rows:
                 last_obs = str(row["observed_at"])
                 last_id = int(row["id"])
@@ -312,7 +346,7 @@ class RollingSpreadBaseline:
                 delta_from_p50_pct=None,
                 new_listing_no_baseline=True,
             )
-        vals = ring.active_values(ts)
+        vals, earliest_b = ring.active_entries(ts)
         if not vals:
             return BaselineStats(
                 sample_count=0,
@@ -327,7 +361,13 @@ class RollingSpreadBaseline:
                 new_listing_no_baseline=True,
             )
         vals.sort()
-        span_min = max(0.0, (ring.last_ts - ring.first_ts) / 60.0)
+        # 断流 >24h 恢复首拍时，用存活窗口内最早桶锚定 effective_first_ts，避免陈旧 first_ts 虚抬 span_minutes
+        effective_first_ts = (
+            max(ring.first_ts, earliest_b * BASELINE_BUCKET_SECONDS)
+            if earliest_b is not None
+            else ring.first_ts
+        )
+        span_min = max(0.0, (min(ts, ring.last_ts) - effective_first_ts) / 60.0)
         p10 = _percentile(vals, 0.10)
         p50 = _percentile(vals, 0.50)
         p90 = _percentile(vals, 0.90)
@@ -382,13 +422,16 @@ def build_venue_anchor(
     now: datetime,
     ignored_exchanges: set[str] = frozenset(),
     excluded_ref_exchanges: frozenset[str] = DEFAULT_EXCLUDED_REF_EXCHANGES,
-    max_age_seconds: float = 15.0,
+    max_age_seconds: float = 30.0,
+    frozen_market_keys: frozenset[Any] = frozenset(),
 ) -> VenueAnchorReport:
-    """构建同标的跨所实时锚定价带，剔除长期脱锚排除源后识别单边偏离腿。"""
+    """构建同标的跨所实时锚定价带，剔除长期脱锚/冻结源后识别单边偏离腿。"""
     sym_upper = symbol.upper()
     ts = now.timestamp()
     buy_ex = buy_exchange.lower()
     sell_ex = sell_exchange.lower()
+    local_limit_s = max(15.0, float(max_age_seconds))
+    source_limit_s = max(90.0, local_limit_s * 3.0)
 
     entries: list[dict[str, Any]] = []
     ref_mids: list[float] = []
@@ -402,10 +445,14 @@ def build_venue_anchor(
             continue
         if not _has_executable_book(m):
             continue
-        obs = _market_observed_at(m).timestamp()
-        age_s = max(0.0, ts - obs)
-        if age_s > max_age_seconds:
+        if frozen_market_keys and market_key(m) in frozen_market_keys:
             continue
+        local_dt = m.timestamp if m.timestamp.tzinfo is not None else m.timestamp.replace(tzinfo=UTC)
+        local_age_s = max(0.0, ts - local_dt.timestamp())
+        source_age_s = max(0.0, ts - _market_observed_at(m).timestamp())
+        if local_age_s > local_limit_s or source_age_s > source_limit_s:
+            continue
+        age_s = local_age_s
         ex = m.exchange.lower()
         if ex in ignored_exchanges:
             continue
@@ -707,12 +754,15 @@ class SemiSignalRepository:
                 )
                 old_raw_metrics = json.loads(existing["metrics_json"]) if existing["metrics_json"] else {}
                 old_pushed_net = old_raw_metrics.get(
-                    "_last_pushed_net_edge_pct", old_raw_metrics.get("net_edge_pct")
+                    "_last_pushed_net_edge_pct",
+                    old_raw_metrics.get("conservative_net_edge_pct", old_raw_metrics.get("net_edge_pct")),
                 )
                 last_escalated_ms = int(
                     old_raw_metrics.get("_last_escalated_at_ms") or existing["created_at_ms"]
                 )
-                new_net = candidate.metrics.get("net_edge_pct")
+                new_net = candidate.metrics.get(
+                    "conservative_net_edge_pct", candidate.metrics.get("net_edge_pct")
+                )
 
                 should_escalate = (
                     is_live_active
@@ -722,7 +772,7 @@ class SemiSignalRepository:
                     and (ts - last_escalated_ms) >= escalation_cooldown_ms
                 )
                 if is_live_active and not should_escalate:
-                    # 活跃未过期且无显著边际扩张：仅静默刷新指标，绝不重置 pending_push、不递增 source_version、不无限顺延 TTL
+                    # 活跃未过期且无显著边际扩张：仅静默刷新指标与备选路线，绝不重置 pending_push、不递增 source_version、不无限顺延 TTL
                     silent_metrics = dict(candidate.metrics)
                     if old_pushed_net is not None:
                         silent_metrics["_last_pushed_net_edge_pct"] = old_pushed_net
@@ -746,13 +796,15 @@ class SemiSignalRepository:
                     pushed_metrics["_last_pushed_net_edge_pct"] = new_net
                     pushed_metrics["_last_escalated_at_ms"] = ts
                     next_ver = int(existing["source_version"]) + 1
+                    # 过期/失效路线重新激活时重置 created_at_ms，避免历史 created_at_ms 造成 TTL 显示失真；同脉冲升级则保留原 created_at_ms
+                    next_created_at_ms = int(existing["created_at_ms"]) if is_live_active else ts
                     await self.db.execute(
                         """
                         UPDATE semi_signals
                         SET strategy_type=?, symbol=?, pair_type=?, route_json=?, metrics_json=?,
                             red_flags_json=?, score=?, status='ACTIVE', delivery_state='pending_push',
                             source_version=?, expires_at_ms=?, dismiss_reason='', retry_after_ms=0,
-                            retry_count=0, updated_at_ms=?
+                            retry_count=0, created_at_ms=?, updated_at_ms=?
                         WHERE signal_key=?
                         """,
                         (
@@ -765,6 +817,7 @@ class SemiSignalRepository:
                             candidate.score,
                             next_ver,
                             candidate.expires_at_ms,
+                            next_created_at_ms,
                             ts,
                             candidate.signal_key,
                         ),
@@ -772,7 +825,9 @@ class SemiSignalRepository:
             else:
                 sig_id = candidate.signal_id
                 init_metrics = dict(candidate.metrics)
-                init_metrics["_last_pushed_net_edge_pct"] = candidate.metrics.get("net_edge_pct")
+                init_metrics["_last_pushed_net_edge_pct"] = candidate.metrics.get(
+                    "conservative_net_edge_pct", candidate.metrics.get("net_edge_pct")
+                )
                 init_metrics["_last_escalated_at_ms"] = ts
                 await self.db.execute(
                     """
@@ -855,13 +910,28 @@ class SemiSignalRepository:
             rows = await cur.fetchall()
         return [self._row_to_dict(r) for r in rows]
 
+    async def list_status_active(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        """专供巡检器使用：严格按 status='ACTIVE' 查询，绝不被历史高分过期记录挤出 LIMIT。"""
+        capped = max(1, min(int(limit), MAX_STORED_SEMI_SIGNALS))
+        async with self._lock, self.db.execute(
+            """
+            SELECT * FROM semi_signals
+            WHERE status = 'ACTIVE'
+            ORDER BY updated_at_ms ASC
+            LIMIT ?
+            """,
+            (capped,),
+        ) as cur:
+            rows = await cur.fetchall()
+        return [self._row_to_dict(r) for r in rows]
+
     async def list_pending_deliveries(self, *, now_ms: int, limit: int = 20) -> list[dict[str, Any]]:
         async with self._lock, self.db.execute(
             """
             SELECT * FROM semi_signals
             WHERE delivery_state IN ('pending_push', 'pending_dismiss')
               AND retry_after_ms <= ?
-            ORDER BY updated_at_ms ASC
+            ORDER BY CASE WHEN delivery_state = 'pending_dismiss' THEN 0 ELSE 1 END, updated_at_ms ASC
             LIMIT ?
             """,
             (now_ms, limit),
@@ -1022,8 +1092,12 @@ def render_semi_signal_pingdeck_payload(
     open_pct = metrics.get("executable_open_pct")
     if open_pct is None:
         open_pct = metrics.get("open_spread_pct")
-    net_pct = metrics.get("net_edge_pct")
+    net_pct = metrics.get("conservative_net_edge_pct")
+    if net_pct is None:
+        net_pct = metrics.get("net_edge_pct")
     cap_usdt = metrics.get("max_positive_edge_usdt")
+    alt_routes = metrics.get("alt_routes")
+    alt_count = len(alt_routes) if isinstance(alt_routes, list) else 0
     buy_label = f"{route.get('buy_exchange')} {route.get('buy_market_type')}"
     sell_label = f"{route.get('sell_exchange')} {route.get('sell_market_type')}"
 
@@ -1032,9 +1106,11 @@ def render_semi_signal_pingdeck_payload(
     if open_pct is not None:
         body_parts.append(f"可执行开仓 {float(open_pct):+.2f}%")
     if net_pct is not None:
-        body_parts.append(f"净边际 {float(net_pct):+.2f}%")
+        body_parts.append(f"保守净边际 {float(net_pct):+.2f}%")
     if cap_usdt is not None:
         body_parts.append(f"可吃容量 {float(cap_usdt):.0f}U")
+    if alt_count > 0:
+        body_parts.append(f"+{alt_count}条备选路线")
     body = " | ".join(body_parts) or "发现高信噪比半自动套利机会"
 
     card_metrics: list[dict[str, Any]] = []
@@ -1200,20 +1276,103 @@ class SemiSignalThresholds:
     min_spread_pct: float = 0.60
     min_delta_from_baseline_pct: float = 0.30
     new_listing_min_spread_pct: float = 1.00
-    min_volume_24h_usdt: float = 100_000.0
+    min_volume_24h_usdt: float = 500_000.0
+    new_listing_min_volume_24h_usdt: float = 1_000_000.0
+    baseline_min_volume_24h_usdt: float = BASELINE_MIN_VOLUME_USDT
     reference_notional_usdt: float = 500.0
-    min_net_edge_pct: float = 0.15
-    min_positive_edge_capacity_usdt: float = 300.0
+    min_net_edge_pct: float = 0.20
+    min_positive_edge_capacity_usdt: float = 500.0
+    new_listing_min_positive_edge_capacity_usdt: float = 1_000.0
     impulse_max_duration_seconds: float = 180.0
     persistent_depeg_seconds: float = 900.0
-    spread_signal_ttl_seconds: int = 120
+    spread_signal_ttl_seconds: int = 180
     funding_min_conservative_pnl_pct: float = 0.15
-    max_depth_checks_per_round: int = 3
+    max_depth_checks_per_round: int = 5
+    max_depth_checks_per_symbol: int = 2
+    route_switch_score_margin: float = 5.0
     invalidation_spread_ratio: float = 0.60
 
 
+def _alt_route_summary(cand: SemiAutoSignalCandidate) -> dict[str, Any]:
+    """生成同币被折叠备选路线摘要（完整保留 raw_symbol 与 hl_dex，供双端一键切换研判）。"""
+    r = cand.route
+    m = cand.metrics
+    return {
+        "signal_key": cand.signal_key,
+        "symbol": cand.symbol,
+        "pair_type": cand.pair_type,
+        "strategy_type": cand.strategy_type,
+        "buy_exchange": r.get("buy_exchange"),
+        "buy_market_type": r.get("buy_market_type"),
+        "buy_raw_symbol": r.get("buy_raw_symbol"),
+        "buy_hl_dex": r.get("buy_hl_dex"),
+        "sell_exchange": r.get("sell_exchange"),
+        "sell_market_type": r.get("sell_market_type"),
+        "sell_raw_symbol": r.get("sell_raw_symbol"),
+        "sell_hl_dex": r.get("sell_hl_dex"),
+        "executable_open_pct": m.get("executable_open_pct", m.get("open_spread_pct")),
+        "net_edge_pct": m.get("conservative_net_edge_pct", m.get("net_edge_pct")),
+        "max_positive_edge_usdt": m.get("max_positive_edge_usdt"),
+        "score": round(cand.score, 2),
+    }
+
+
+def _with_alt_routes(
+    cand: SemiAutoSignalCandidate,
+    alts: list[SemiAutoSignalCandidate],
+    *,
+    max_alts: int = 3,
+) -> SemiAutoSignalCandidate:
+    if not alts:
+        return cand
+    merged_metrics = dict(cand.metrics)
+    merged_metrics["alt_routes"] = [_alt_route_summary(a) for a in alts[:max_alts]]
+    return SemiAutoSignalCandidate(
+        signal_id=cand.signal_id,
+        signal_key=cand.signal_key,
+        strategy_type=cand.strategy_type,
+        tier=cand.tier,
+        symbol=cand.symbol,
+        pair_type=cand.pair_type,
+        route=cand.route,
+        metrics=merged_metrics,
+        red_flags=cand.red_flags,
+        score=cand.score,
+        expires_at_ms=cand.expires_at_ms,
+        created_at_ms=cand.created_at_ms,
+    )
+
+
+def _score_spread_post_depth(
+    *,
+    conservative_net_edge_pct: float,
+    max_positive_edge_usdt: float,
+    volume_24h_usdt: float,
+    is_fresh_impulse: bool,
+    delta_from_p50_pct: float | None,
+) -> float:
+    """基于实测 depth20 净边际、正边际容量与流动性重算最终排序分（0–100），杜绝浅盘反超深盘。"""
+    edge_score = max(0.0, min(40.0, conservative_net_edge_pct * 25.0))
+    if max_positive_edge_usdt >= 500.0:
+        # 500U→~5, 1500U→~14, 5000U+→25
+        cap_score = max(5.0, min(25.0, 5.0 + 20.0 * log10(max_positive_edge_usdt / 500.0)))
+    elif max_positive_edge_usdt > 0:
+        cap_score = max(0.0, 5.0 * (max_positive_edge_usdt / 500.0))
+    else:
+        cap_score = 0.0
+    if volume_24h_usdt >= 500_000.0:
+        vol_score = max(3.0, min(15.0, 3.0 + 9.2 * log10(volume_24h_usdt / 500_000.0)))
+    else:
+        vol_score = max(0.0, 3.0 * (max(0.0, volume_24h_usdt) / 500_000.0))
+    impulse_score = 15.0 if is_fresh_impulse else 4.0
+    breakout_score = 5.0 if (delta_from_p50_pct is not None and delta_from_p50_pct >= 0.5) else (
+        2.5 if (delta_from_p50_pct is not None and delta_from_p50_pct >= 0.3) else 0.0
+    )
+    return round(min(100.0, max(0.0, edge_score + cap_score + vol_score + impulse_score + breakout_score)), 2)
+
+
 class SemiSignalEngine:
-    """三策略高信噪比筛选引擎：价差脉冲 + 防错配资费流 + Event-Intel 红灯互锁 + 活跃信号自动撤旧。"""
+    """三策略高信噪比筛选引擎：价差脉冲 + 防错配资费流 + Event-Intel 红灯互锁 + 同币去重折叠 + 活跃信号自动撤旧。"""
 
     def __init__(
         self,
@@ -1224,13 +1383,17 @@ class SemiSignalEngine:
         repo: SemiSignalRepository | None = None,
         thresholds: SemiSignalThresholds | None = None,
         excluded_ref_exchanges: frozenset[str] = DEFAULT_EXCLUDED_REF_EXCHANGES,
+        excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
         self.orderbook_validator = orderbook_validator
         self.repo = repo
         self.thresholds = thresholds or SemiSignalThresholds()
-        self.excluded_ref_exchanges = excluded_ref_exchanges
+        self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
+        self.excluded_signal_exchanges = frozenset(
+            ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
+        )
         # 有界追踪突发偏离首次出现时间（区分 3m 脉冲与 >15m 持续结构性脱锚）
         self._breakout_started_s: OrderedDict[str, int] = OrderedDict()
         self._watch_queue: list[SemiAutoSignalCandidate] = []
@@ -1263,18 +1426,22 @@ class SemiSignalEngine:
         *,
         now: datetime | None = None,
     ) -> None:
-        """在仅观察/未开启推送时持续用有效快照刷新 24h 基线，保证研判台基线常热。"""
+        """在仅观察/未开启推送时持续用有效快照刷新 24h 基线（前置禁所与成交额过滤防 LRU 抖动）。"""
         current = now or datetime.now(UTC)
         now_s = int(current.timestamp())
-        ignored = ignored_exchange_set(risk_settings)
+        effective_excluded = ignored_exchange_set(risk_settings) | self.excluded_signal_exchanges
+        baseline_min_vol = min(self.thresholds.min_volume_24h_usdt, self.thresholds.baseline_min_volume_24h_usdt)
         for opp in opportunities:
             if opp.type == OpportunityType.SS or self._is_reverse_sf(opp):
                 continue
             if symbol_is_excluded(opp.symbol, risk_settings):
                 continue
-            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & ignored:
+            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
                 continue
             if not is_opportunity_tradable(opp, current):
+                continue
+            vol = known_volume_24h_usdt(opp)
+            if vol is None or not isfinite(vol) or vol < baseline_min_vol:
                 continue
             route_k = baseline_route_key(
                 opp.type.value,
@@ -1294,6 +1461,68 @@ class SemiSignalEngine:
         buy_key, sell_key = opportunity_keys(opp)
         return buy_key in fake_scorer.frozen or sell_key in fake_scorer.frozen
 
+    async def _dedupe_and_persist_group_winners(
+        self,
+        strategy_type: str,
+        candidates: list[SemiAutoSignalCandidate],
+        active_by_group: dict[tuple[str, str], list[dict[str, Any]]],
+        *,
+        now_ms: int,
+    ) -> list[SemiAutoSignalCandidate]:
+        """同币同策略最优去重折叠：每组仅保留 1 条主推路线，其余折入 alt_routes，并带防抖切换撤旧。"""
+        by_symbol: dict[str, list[SemiAutoSignalCandidate]] = {}
+        for cand in candidates:
+            by_symbol.setdefault(cand.symbol.upper(), []).append(cand)
+
+        winners: list[SemiAutoSignalCandidate] = []
+        switch_margin = max(0.0, float(self.thresholds.route_switch_score_margin))
+
+        for sym, group in by_symbol.items():
+            # 按同路线去重（保留最高分）后降序排列
+            best_by_key: dict[str, SemiAutoSignalCandidate] = {}
+            for item in group:
+                prev = best_by_key.get(item.signal_key)
+                if prev is None or item.score > prev.score:
+                    best_by_key[item.signal_key] = item
+            ranked = sorted(best_by_key.values(), key=lambda c: c.score, reverse=True)
+            if not ranked:
+                continue
+
+            existing_actives = active_by_group.get((sym, strategy_type), [])
+            existing_primary = existing_actives[0] if existing_actives else None
+            best = ranked[0]
+            chosen = best
+
+            if existing_primary is not None:
+                incumbent_key = str(existing_primary["signal_key"])
+                incumbent = next((c for c in ranked if c.signal_key == incumbent_key), None)
+                if incumbent is not None and best.signal_key != incumbent.signal_key:
+                    if (best.score - incumbent.score) < switch_margin:
+                        # 新挑战路线分差未过防抖阈值：保留原活跃路线，并将挑战路线刷入 alt_routes
+                        chosen = incumbent
+
+            alts = [c for c in ranked if c.signal_key != chosen.signal_key]
+            winner = _with_alt_routes(chosen, alts)
+            winners.append(winner)
+
+            if self.repo is not None:
+                # 先撤旧除胜出路线外的同币旧活跃信号，保证 PingDeck 队列先撤旧再推新
+                for old_sig in existing_actives:
+                    if str(old_sig["signal_key"]) != winner.signal_key:
+                        await self.repo.mark_pending_dismiss(
+                            str(old_sig["signal_id"]),
+                            status="INVALIDATED",
+                            reason=(
+                                f"已切换至更优同币路线（{winner.route.get('buy_exchange')}→"
+                                f"{winner.route.get('sell_exchange')}，{winner.score:.0f}分）"
+                            ),
+                            now_ms=now_ms,
+                        )
+                await self.repo.upsert_actionable(winner, now_ms=now_ms)
+
+        winners.sort(key=lambda item: item.score, reverse=True)
+        return winners
+
     async def evaluate_spread_opportunities(
         self,
         opportunities: list[Opportunity],
@@ -1307,10 +1536,26 @@ class SemiSignalEngine:
         now_s = int(current.timestamp())
         now_ms = int(current.timestamp() * 1000)
         ignored = ignored_exchange_set(risk_settings)
+        effective_excluded = ignored | self.excluded_signal_exchanges
+        anchor_max_age = max(30.0, float(risk_settings.stale_after_seconds))
+        frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
         th = self.thresholds
+        baseline_min_vol = min(th.min_volume_24h_usdt, th.baseline_min_volume_24h_usdt)
 
-        # 第一步：用全部有效机会更新 24h 基线，并粗筛出候选列表
-        pre_candidates: list[tuple[float, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], float, bool]] = []
+        active_by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        active_keys_by_symbol: dict[str, set[str]] = {}
+        if self.repo is not None:
+            for sig in await self.repo.list_recent(active_only=True, limit=200, now_ms=now_ms):
+                sym_u = str(sig["symbol"]).upper()
+                st = str(sig["strategy_type"])
+                active_by_group.setdefault((sym_u, st), []).append(sig)
+                if st == "SPREAD_REVERSION":
+                    active_keys_by_symbol.setdefault(sym_u, set()).add(str(sig["signal_key"]))
+
+        # 第一步：前置禁所与低成交额过滤后再写 24h 基线（彻底根治 LRU 抖动），并粗筛候选
+        pre_candidates: list[
+            tuple[float, str, Opportunity, BaselineStats, VenueAnchorReport, list[dict[str, Any]], float, bool, float]
+        ] = []
         watch_items: list[SemiAutoSignalCandidate] = []
 
         for opp in opportunities:
@@ -1323,7 +1568,7 @@ class SemiSignalEngine:
                 continue
             if big_spread_is_muted(opp, risk_settings, current):
                 continue
-            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & ignored:
+            if {opp.buy_exchange.lower(), opp.sell_exchange.lower()} & effective_excluded:
                 continue
             if not is_opportunity_tradable(opp, current):
                 continue
@@ -1334,6 +1579,7 @@ class SemiSignalEngine:
             ):
                 continue
 
+            vol = known_volume_24h_usdt(opp)
             route_k = baseline_route_key(
                 opp.type.value,
                 opp.symbol,
@@ -1342,11 +1588,15 @@ class SemiSignalEngine:
                 opp.sell_exchange,
                 opp.sell_market_type.value,
             )
+            if vol is None or not isfinite(vol) or vol < baseline_min_vol:
+                self._track_breakout(route_k, False, now_s)
+                continue
+
             stats_before = self.baseline.stats(route_k, current_spread_pct=opp.open_spread_pct, now_s=now_s)
             self.baseline.observe(route_k, opp.open_spread_pct, now_s)
 
-            vol = known_volume_24h_usdt(opp)
-            if vol is None or not isfinite(vol) or vol < th.min_volume_24h_usdt:
+            req_vol = th.new_listing_min_volume_24h_usdt if stats_before.new_listing_no_baseline else th.min_volume_24h_usdt
+            if vol < req_vol:
                 self._track_breakout(route_k, False, now_s)
                 continue
 
@@ -1383,7 +1633,9 @@ class SemiSignalEngine:
                 sell_market_type=opp.sell_market_type,
                 now=current,
                 ignored_exchanges=ignored,
-                excluded_ref_exchanges=self.excluded_ref_exchanges,
+                excluded_ref_exchanges=self.excluded_ref_exchanges | self.excluded_signal_exchanges,
+                max_age_seconds=anchor_max_age,
+                frozen_market_keys=frozen_keys,
             )
             intel_ctx = self.event_intel.get_symbol_context(
                 opp.symbol,
@@ -1402,7 +1654,7 @@ class SemiSignalEngine:
                         code="NEW_LISTING_NO_BASELINE",
                         severity="warning",
                         title="新币/缺基线",
-                        detail="24h 历史样本不足 30m，已启用更严门槛",
+                        detail="24h 历史样本不足 30m，已启用更严流动性与深度门槛",
                     ).to_dict()
                 )
 
@@ -1430,11 +1682,11 @@ class SemiSignalEngine:
                 and anchor.outlier_leg in {"buy", "sell"}
                 and not hard_blocked
             )
-            priority_score = (
-                min(60.0, opp.open_spread_pct * 20.0)
+            coarse_score = (
+                min(55.0, opp.open_spread_pct * 20.0)
                 + (20.0 if is_fresh_impulse else 5.0)
                 + (10.0 if (delta_p50 or 0.0) >= 0.5 else 0.0)
-                + (10.0 if vol >= 1_000_000 else 0.0)
+                + (15.0 if vol >= 2_000_000 else (8.0 if vol >= 1_000_000 else 3.0))
             )
             if hard_blocked or intel_ctx.downgrade_to_watch:
                 watch_items.append(
@@ -1445,41 +1697,112 @@ class SemiSignalEngine:
                         anchor=anchor,
                         ladder=None,
                         red_flags=flags,
-                        score=max(10.0, priority_score - 40.0),
+                        score=max(10.0, coarse_score - 40.0),
                         breakout_duration_s=duration_s,
                         is_fresh_impulse=is_fresh_impulse,
                         now_ms=now_ms,
                     )
                 )
                 continue
+            sig_key = signal_key_for_route(
+                "SPREAD_REVERSION",
+                opp.type.value,
+                opp.symbol,
+                opp.buy_exchange,
+                opp.buy_market_type.value,
+                opp.sell_exchange,
+                opp.sell_market_type.value,
+                buy_hl_dex=opp.buy_dex,
+                sell_hl_dex=opp.sell_dex,
+            )
             pre_candidates.append(
-                (priority_score, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse)
+                (coarse_score, sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, vol)
             )
 
-        # 第二步：仅对 Top-K 候选做推送前并发 depth20 预检（严控首尔小机开销）
-        pre_candidates.sort(key=lambda item: item[0], reverse=True)
-        actionable: list[SemiAutoSignalCandidate] = []
+        # 第二步：按同币筛选最多 max_depth_checks_per_symbol 路（强制保送现存 ACTIVE 路线防配额饥饿误杀），再跨币取 Top-K 做 depth20 预检
+        by_sym_pre: dict[str, list[Any]] = {}
+        for item in pre_candidates:
+            by_sym_pre.setdefault(item[2].symbol.upper(), []).append(item)
+
+        depth_candidates: list[Any] = []
+        overflow_pre: list[Any] = []
+        per_sym_cap = max(1, int(th.max_depth_checks_per_symbol))
+        sym_max_coarse: dict[str, float] = {}
+        for sym, items in by_sym_pre.items():
+            items.sort(key=lambda x: x[0], reverse=True)
+            sym_max_coarse[sym] = float(items[0][0])
+            active_keys = active_keys_by_symbol.get(sym, set())
+            selected: list[Any] = []
+            incumbent_item = next((x for x in items if x[1] in active_keys), None)
+            if incumbent_item is not None:
+                selected.append(incumbent_item)
+            for x in items:
+                if len(selected) >= per_sym_cap:
+                    break
+                if incumbent_item is not None and x[1] == incumbent_item[1]:
+                    continue
+                selected.append(x)
+            selected_keys = {x[1] for x in selected}
+            depth_candidates.extend(selected)
+            overflow_pre.extend(x for x in items if x[1] not in selected_keys)
+
+        # 按 (同币最高粗排分, 是否现存 ACTIVE 路线, 单路线粗排分) 降序排列：
+        # 确保同币现存活跃路线必先于挑战路线拿到 depth20 配额，防止旧路线落出跨币 Top-K 而绕过防抖被误撤。
+        depth_candidates.sort(
+            key=lambda item: (
+                sym_max_coarse.get(item[2].symbol.upper(), float(item[0])),
+                1 if item[1] in active_keys_by_symbol.get(item[2].symbol.upper(), set()) else 0,
+                float(item[0]),
+            ),
+            reverse=True,
+        )
+        raw_actionable: list[SemiAutoSignalCandidate] = []
         depth_checks = 0
-        for score, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse in pre_candidates:
+        for coarse_score, _sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, vol in depth_candidates:
             ladder: NotionalLadderResult | None = None
             tier = "ACTIONABLE"
+            final_score = coarse_score
             if self.orderbook_validator is not None and depth_checks < th.max_depth_checks_per_round:
                 depth_checks += 1
                 ladder = await self.orderbook_validator.evaluate_notional_ladder(
                     opp, risk_settings, notionals=DEFAULT_LADDER_NOTIONALS, leg_timeout_seconds=2.0
                 )
                 ref_tier = self._pick_reference_tier(ladder, th.reference_notional_usdt)
+                req_cap = (
+                    th.new_listing_min_positive_edge_capacity_usdt
+                    if stats_before.new_listing_no_baseline
+                    else th.min_positive_edge_capacity_usdt
+                )
+                spread_net = None
+                conservative_net = None
+                if ref_tier is not None and ref_tier.executable_open_pct is not None:
+                    spread_net = (
+                        ref_tier.spread_net_edge_pct
+                        if ref_tier.spread_net_edge_pct is not None
+                        else (ref_tier.executable_open_pct - ref_tier.cost_pct)
+                    )
+                    # 价差回归保守净边际：逆风资费必扣，顺风资费绝不虚增价差脉冲门槛
+                    conservative_net = spread_net + min(0.0, float(ref_tier.funding_edge_pct))
+
                 if (
                     not ladder.ok
                     or ref_tier is None
                     or not ref_tier.fully_filled
-                    or ref_tier.net_edge_pct is None
-                    or ref_tier.net_edge_pct < th.min_net_edge_pct
-                    or ladder.max_positive_edge_usdt < th.min_positive_edge_capacity_usdt
+                    or conservative_net is None
+                    or conservative_net < th.min_net_edge_pct
+                    or ladder.max_positive_edge_usdt < req_cap
                 ):
                     tier = "WATCH"
+                else:
+                    final_score = _score_spread_post_depth(
+                        conservative_net_edge_pct=conservative_net,
+                        max_positive_edge_usdt=ladder.max_positive_edge_usdt,
+                        volume_24h_usdt=vol,
+                        is_fresh_impulse=is_fresh_impulse,
+                        delta_from_p50_pct=stats_before.delta_from_p50_pct,
+                    )
             elif self.orderbook_validator is not None:
-                # 超过本轮 Top-K 盘口检查配额的候选暂放 WATCH，不盲推
+                # 超过本轮 Top-K 盘口检查配额的候选暂放 WATCH，不盲推，也绝不误撤活跃旧卡
                 tier = "WATCH"
 
             cand = self._build_spread_candidate(
@@ -1489,17 +1812,38 @@ class SemiSignalEngine:
                 anchor=anchor,
                 ladder=ladder,
                 red_flags=flags,
-                score=score,
+                score=final_score,
                 breakout_duration_s=duration_s,
                 is_fresh_impulse=is_fresh_impulse,
                 now_ms=now_ms,
             )
             if tier == "ACTIONABLE":
-                actionable.append(cand)
-                if self.repo is not None:
-                    await self.repo.upsert_actionable(cand, now_ms=now_ms)
+                raw_actionable.append(cand)
             else:
                 watch_items.append(cand)
+
+        for coarse_score, _sig_key, opp, stats_before, anchor, flags, duration_s, is_fresh_impulse, _vol in overflow_pre:
+            watch_items.append(
+                self._build_spread_candidate(
+                    opp,
+                    tier="WATCH",
+                    stats=stats_before,
+                    anchor=anchor,
+                    ladder=None,
+                    red_flags=flags,
+                    score=coarse_score,
+                    breakout_duration_s=duration_s,
+                    is_fresh_impulse=is_fresh_impulse,
+                    now_ms=now_ms,
+                )
+            )
+
+        actionable = await self._dedupe_and_persist_group_winners(
+            "SPREAD_REVERSION",
+            raw_actionable,
+            active_by_group,
+            now_ms=now_ms,
+        )
 
         watch_items.sort(key=lambda item: item.score, reverse=True)
         self._watch_queue = watch_items[:MAX_WATCH_IN_MEMORY]
@@ -1511,17 +1855,54 @@ class SemiSignalEngine:
         risk_settings: RiskSettings,
         *,
         funding_settings: FundingArbitrageSettings | None = None,
+        trading_schedule: Any = None,
         now: datetime | None = None,
     ) -> list[SemiAutoSignalCandidate]:
-        """复用既有 funding_arbitrage 引擎生成主动高信噪比资费机会流（强校验近端净入账 > 0）。"""
+        """复用既有 funding_arbitrage 引擎生成主动高信噪比资费机会流（主线程无损预筛 + 线程化卸载防卡循环 + 同币最优去重）。"""
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
         ignored = ignored_exchange_set(risk_settings)
-        preview = build_funding_arbitrage_preview(markets, settings=funding_settings, now=current)
+        effective_excluded = ignored | self.excluded_signal_exchanges
+        resolved_f_settings = funding_settings or FundingArbitrageSettings()
+        min_f_vol = max(0.0, float(getattr(resolved_f_settings, "min_volume_24h_usdt", 0.0) or 0.0))
+
+        # 主线程无损预筛（禁所/黑名单/成交额不足/无合约或单所标的），大幅削减 O(N^2) 配对输入
+        by_sym: dict[str, list[MarketSnapshot]] = {}
+        for m in markets:
+            if m.exchange.lower() in effective_excluded:
+                continue
+            if symbol_is_excluded(m.symbol, risk_settings):
+                continue
+            if min_f_vol > 0 and (
+                m.volume_24h_usdt is None or not isfinite(m.volume_24h_usdt) or m.volume_24h_usdt < min_f_vol
+            ):
+                continue
+            by_sym.setdefault(m.symbol.upper(), []).append(m)
+
+        filtered_markets: list[MarketSnapshot] = []
+        for sym_mkts in by_sym.values():
+            if len(sym_mkts) >= 2 and any(m.market_type == MarketType.FUTURE for m in sym_mkts):
+                filtered_markets.extend(sym_mkts)
+
+        if not filtered_markets:
+            return []
+
+        preview = await asyncio.to_thread(
+            build_funding_arbitrage_preview,
+            filtered_markets,
+            settings=resolved_f_settings,
+            now=current,
+            trading_schedule=trading_schedule,
+        )
         market_by_key = {
-            (m.exchange.lower(), m.market_type.value, m.raw_symbol): m for m in markets
+            (m.exchange.lower(), m.market_type.value, m.raw_symbol): m for m in filtered_markets
         }
-        actionable: list[SemiAutoSignalCandidate] = []
+        active_by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        if self.repo is not None:
+            for sig in await self.repo.list_recent(active_only=True, limit=200, now_ms=now_ms):
+                active_by_group.setdefault((str(sig["symbol"]).upper(), str(sig["strategy_type"])), []).append(sig)
+
+        raw_actionable: list[SemiAutoSignalCandidate] = []
 
         for cand in preview.candidates:
             if cand.decision != "ENTER":
@@ -1530,7 +1911,7 @@ class SemiSignalEngine:
                 continue
             if symbol_is_excluded(cand.symbol, risk_settings):
                 continue
-            if {cand.long_exchange.lower(), cand.short_exchange.lower()} & ignored:
+            if {cand.long_exchange.lower(), cand.short_exchange.lower()} & effective_excluded:
                 continue
             # 默认拦截反向 SF（FS 卖现货）
             if cand.long_market_type == "future" and cand.short_market_type == "spot":
@@ -1539,27 +1920,15 @@ class SemiSignalEngine:
             long_mkt = market_by_key.get((cand.long_exchange.lower(), cand.long_market_type, cand.long_raw_symbol))
             short_mkt = market_by_key.get((cand.short_exchange.lower(), cand.short_market_type, cand.short_raw_symbol))
             if long_mkt is not None and short_mkt is not None:
-                probe_opp = Opportunity(
-                    id=cand.id,
-                    type=OpportunityType.SF if cand.type == "SF" else OpportunityType.FF,
-                    symbol=cand.symbol,
-                    buy_exchange=cand.long_exchange,
-                    buy_market_type=MarketType(cand.long_market_type),
-                    buy_raw_symbol=cand.long_raw_symbol,
-                    buy_dex=long_mkt.dex,
-                    sell_exchange=cand.short_exchange,
-                    sell_market_type=MarketType(cand.short_market_type),
-                    sell_raw_symbol=cand.short_raw_symbol,
-                    sell_dex=short_mkt.dex,
-                    open_spread_pct=cand.entry_basis_pct,
-                    close_spread_pct=cand.exit_basis_pct,
-                    fee_adjusted_open_pct=cand.entry_basis_pct,
-                    spread_width_pct=cand.basis_width_pct,
-                    buy_bid=long_mkt.bid,
-                    buy_ask=long_mkt.ask,
-                    sell_bid=short_mkt.bid,
-                    sell_ask=short_mkt.ask,
-                    last_seen_at=current,
+                mode = "SF" if cand.type == "SF" else "FF"
+                probe_opp = build_directional_opportunity(
+                    long_mkt,
+                    short_mkt,
+                    mode=mode,  # type: ignore[arg-type]
+                    buy_fee_pct=0.0,
+                    sell_fee_pct=0.0,
+                    safety_slippage_pct=0.0,
+                    validate_identity=False,
                 )
                 if not is_opportunity_tradable(probe_opp, current):
                     continue
@@ -1623,7 +1992,8 @@ class SemiSignalEngine:
             if expires_ms <= now_ms:
                 continue
 
-            score = min(100.0, 50.0 + float(settle_chk.conservative_expected_pnl_pct) * 80.0)
+            vol_bonus = 5.0 if (cand.volume_24h_usdt is not None and cand.volume_24h_usdt >= 2_000_000) else 0.0
+            score = min(100.0, 45.0 + float(settle_chk.conservative_expected_pnl_pct) * 80.0 + vol_bonus)
             signal_cand = SemiAutoSignalCandidate(
                 signal_id=uuid4().hex[:16],
                 signal_key=sig_key,
@@ -1647,6 +2017,7 @@ class SemiSignalEngine:
                     "open_spread_pct": round(cand.entry_basis_pct, 4),
                     "close_spread_pct": round(cand.exit_basis_pct, 4),
                     "net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
+                    "conservative_net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
                     "immediate_settlement_net_cashflow_pct": settle_chk.immediate_net_cashflow_pct,
                     "minutes_to_settlement": settle_chk.minutes_to_settlement,
                     "next_funding_edge_pct": cand.next_funding_edge_pct,
@@ -1656,27 +2027,37 @@ class SemiSignalEngine:
                     "depth_usdt": cand.depth_usdt,
                 },
                 red_flags=tuple(flags),
-                score=score,
+                score=round(score, 2),
                 expires_at_ms=expires_ms,
                 created_at_ms=now_ms,
             )
-            actionable.append(signal_cand)
-            if self.repo is not None:
-                await self.repo.upsert_actionable(signal_cand, now_ms=now_ms)
-        return actionable
+            raw_actionable.append(signal_cand)
+
+        return await self._dedupe_and_persist_group_winners(
+            "FUNDING_CARRY",
+            raw_actionable,
+            active_by_group,
+            now_ms=now_ms,
+        )
 
     async def reconcile_active_signals(
         self,
         opportunities: list[Opportunity],
         *,
+        risk_settings: RiskSettings | None = None,
         now: datetime | None = None,
     ) -> int:
-        """每 5s 巡检活跃信号：到期、价差回落失效或命中硬红灯立即标 pending_dismiss 撤旧。"""
+        """每 5s 巡检全部 ACTIVE 信号（按 status='ACTIVE' 索引查询防漏检）：到期、禁所/静音、价差回落或硬红灯立即标 pending_dismiss。"""
         if self.repo is None:
             return 0
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
-        active = await self.repo.list_recent(active_only=False, limit=100, now_ms=now_ms)
+        active = await self.repo.list_status_active(limit=500)
+        effective_excluded = (
+            (ignored_exchange_set(risk_settings) | self.excluded_signal_exchanges)
+            if risk_settings is not None
+            else self.excluded_signal_exchanges
+        )
         opp_by_route: dict[str, Opportunity] = {}
         for opp in opportunities:
             rk = baseline_route_key(
@@ -1701,9 +2082,40 @@ class SemiSignalEngine:
                 continue
 
             route = sig["route"]
+            buy_ex = str(route.get("buy_exchange", "")).lower()
+            sell_ex = str(route.get("sell_exchange", "")).lower()
+            if {buy_ex, sell_ex} & effective_excluded:
+                await self.repo.mark_pending_dismiss(
+                    sig["signal_id"], status="INVALIDATED", reason="交易所已被排除/忽略", now_ms=now_ms
+                )
+                dismissed += 1
+                continue
+            if risk_settings is not None:
+                if symbol_is_excluded(sig["symbol"], risk_settings):
+                    await self.repo.mark_pending_dismiss(
+                        sig["signal_id"], status="INVALIDATED", reason="标的已加入排除黑名单", now_ms=now_ms
+                    )
+                    dismissed += 1
+                    continue
+                sig_norm_sym = normalize_mute_symbol(str(sig["symbol"]))
+                if any(
+                    m.is_active(current)
+                    and normalize_mute_symbol(m.symbol) == sig_norm_sym
+                    and (
+                        (m.buy_exchange in {"*", buy_ex} and m.sell_exchange in {"*", sell_ex})
+                        or (m.both_directions and m.buy_exchange in {"*", sell_ex} and m.sell_exchange in {"*", buy_ex})
+                    )
+                    for m in risk_settings.big_spread_alert_mutes
+                ):
+                    await self.repo.mark_pending_dismiss(
+                        sig["signal_id"], status="DISMISSED", reason="路线已处于静音名单", now_ms=now_ms
+                    )
+                    dismissed += 1
+                    continue
+
             intel_ctx = self.event_intel.get_symbol_context(
                 sig["symbol"],
-                exchanges=(str(route.get("buy_exchange", "")), str(route.get("sell_exchange", ""))),
+                exchanges=(buy_ex, sell_ex),
                 buy_raw_symbol=route.get("buy_raw_symbol"),
                 sell_raw_symbol=route.get("sell_raw_symbol"),
                 buy_hl_dex=route.get("buy_hl_dex"),
@@ -1722,9 +2134,9 @@ class SemiSignalEngine:
                 rk = baseline_route_key(
                     sig["pair_type"],
                     sig["symbol"],
-                    route.get("buy_exchange", ""),
+                    buy_ex,
                     route.get("buy_market_type", "future"),
-                    route.get("sell_exchange", ""),
+                    sell_ex,
                     route.get("sell_market_type", "future"),
                 )
                 latest = opp_by_route.get(rk)
@@ -1776,11 +2188,23 @@ class SemiSignalEngine:
             sell_hl_dex=opp.sell_dex,
         )
         ref_tier = self._pick_reference_tier(ladder, self.thresholds.reference_notional_usdt) if ladder else None
+        spread_net: float | None = None
+        conservative_net: float | None = None
+        if ref_tier is not None and ref_tier.executable_open_pct is not None:
+            spread_net = (
+                ref_tier.spread_net_edge_pct
+                if ref_tier.spread_net_edge_pct is not None
+                else (ref_tier.executable_open_pct - ref_tier.cost_pct)
+            )
+            conservative_net = spread_net + min(0.0, float(ref_tier.funding_edge_pct))
         metrics: dict[str, Any] = {
             "open_spread_pct": round(opp.open_spread_pct, 4),
             "close_spread_pct": round(opp.close_spread_pct, 4),
             "fee_adjusted_open_pct": round(opp.fee_adjusted_open_pct, 4),
             "executable_open_pct": round(ref_tier.executable_open_pct, 4) if (ref_tier and ref_tier.executable_open_pct is not None) else None,
+            "spread_net_edge_pct": round(spread_net, 4) if spread_net is not None else None,
+            "funding_edge_pct": round(ref_tier.funding_edge_pct, 4) if ref_tier is not None else None,
+            "conservative_net_edge_pct": round(conservative_net, 4) if conservative_net is not None else None,
             "net_edge_pct": round(ref_tier.net_edge_pct, 4) if (ref_tier and ref_tier.net_edge_pct is not None) else None,
             "max_positive_edge_usdt": ladder.max_positive_edge_usdt if ladder else None,
             "baseline_p50_pct": stats.p50,

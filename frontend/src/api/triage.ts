@@ -42,6 +42,25 @@ export interface TriageSignalRoute {
   sell_hl_dex?: string | null;
 }
 
+export interface TriageAltRoute {
+  signal_key?: string;
+  symbol?: string;
+  pair_type?: string;
+  strategy_type?: string;
+  buy_exchange: string;
+  buy_market_type: MarketType | string;
+  buy_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_exchange: string;
+  sell_market_type: MarketType | string;
+  sell_raw_symbol?: string | null;
+  sell_hl_dex?: string | null;
+  executable_open_pct?: number | null;
+  net_edge_pct?: number | null;
+  max_positive_edge_usdt?: number | null;
+  score?: number | null;
+}
+
 export interface TriageSignalItem {
   signal_id: string;
   signal_key: string;
@@ -50,7 +69,7 @@ export interface TriageSignalItem {
   symbol: string;
   pair_type: string;
   route: TriageSignalRoute;
-  metrics: Record<string, number | string | boolean | null | undefined>;
+  metrics: Record<string, unknown>;
   red_flags: TriageRedFlag[];
   score: number;
   status?: string;
@@ -80,6 +99,7 @@ export interface TriageDepthTier {
   slippage_loss_pct: number | null;
   cost_pct: number;
   funding_edge_pct: number;
+  spread_net_edge_pct?: number | null;
   net_edge_pct: number | null;
 }
 
@@ -201,6 +221,15 @@ export interface TriageFundingAndEventsBlock {
   news_error: string;
 }
 
+export interface RecommendedGlobalDefaults {
+  max_trade_usdt: number;
+  min_notional: number;
+  max_notional: number;
+  leverage: number;
+  card_variant: TriageCardVariant;
+  normalized?: boolean;
+}
+
 export interface RecommendedAstroParams {
   strategy_type: string;
   strategy_intent: TriageStrategyIntent;
@@ -219,6 +248,7 @@ export interface RecommendedAstroParams {
   can_create_paused: boolean;
   rationale: string[];
   warnings: string[];
+  global_defaults?: RecommendedGlobalDefaults;
 }
 
 export interface AstroExistingCardBrief {
@@ -408,6 +438,11 @@ export interface AstroDraftConfirmResponse {
   dry_run?: boolean;
   action?: "CREATE_PAUSED" | "UPDATE_PAUSED_EMPTY" | string;
   card_id?: string | null;
+  pair_type?: string | null;
+  pair_name?: string | null;
+  buy_ex?: string | null;
+  sell_ex?: string | null;
+  astro_section_hint?: string | null;
   message: string;
   authoritative_pair?: Record<string, unknown>;
   draft: AstroDraftRecord;

@@ -307,14 +307,21 @@ function makeDossier(overrides: Partial<TriageDossierResponse> = {}): TriageDoss
         open_spread_pct: 1.18,
         close_spread_pct: 0.23,
         disable_close: false,
-        max_trade_usdt: 20,
-        min_notional: 10,
-        max_notional: 100,
+        max_trade_usdt: 500,
+        min_notional: 20,
+        max_notional: 30,
         leverage: 2,
         regression_value: "1",
         can_create_paused: true,
         rationale: ["开仓线按 500U 实时 VWAP(+1.23%) 留 0.05% 吃单余量设为 +1.18%"],
-        warnings: []
+        warnings: [],
+        global_defaults: {
+          max_trade_usdt: 3000,
+          min_notional: 20,
+          max_notional: 30,
+          leverage: 5,
+          card_variant: "gc"
+        }
       }
     },
     ...overrides
@@ -344,9 +351,9 @@ function makePreviewDraft(overrides: Partial<AstroDraftRecord> = {}): AstroDraft
       disableClose: false,
       openPosition: "0.988269",
       closePosition: "0.997703",
-      maxTradeUSDT: "20",
-      minNotional: "10",
-      maxNotional: "100",
+      maxTradeUSDT: "500",
+      minNotional: "20",
+      maxNotional: "30",
       leverage: "2",
       regressionValue: "1",
       rateMultiply: "1"
@@ -465,6 +472,11 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
         dry_run: false,
         action: "UPDATE_PAUSED_EMPTY",
         card_id: "card-paused-1",
+        pair_type: "FR",
+        pair_name: "SOL-SOL",
+        buy_ex: "binance",
+        sell_ex: "bybit",
+        astro_section_hint: "位于 Astro 后台「FR（比率合约）」分区 · 暂停态",
         message: "已原地更新空仓暂停卡 SOL-SOL（id=card-paused-1，未触发重载）",
         draft: { ...draft, status: "confirmed", result_message: "已原地更新" }
       });
@@ -756,5 +768,102 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     fireEvent.click(ethBtn);
     expect(await screen.findByText(/加载研判单失败/)).toBeTruthy();
     expect(screen.queryByRole("heading", { name: "SOLUSDT" })).toBeNull();
+  });
+
+  it("opt-v1: validates max_notional <= max_trade_usdt, supports global preset switch, alt_routes switching, and highlights card_id + FR section in receipt", async () => {
+    const sigWithAlts = makeSignalsResp();
+    sigWithAlts.actionable[0].metrics = {
+      ...sigWithAlts.actionable[0].metrics,
+      conservative_net_edge_pct: 0.92,
+      max_positive_edge_usdt: 4200,
+      volume_24h_usdt: 5_400_000,
+      alt_routes: [
+        {
+          symbol: "SOLUSDT",
+          pair_type: "FF",
+          strategy_type: "SPREAD_REVERSION",
+          buy_exchange: "okx",
+          buy_market_type: "future",
+          buy_raw_symbol: "SOL-USDT-SWAP",
+          buy_hl_dex: null,
+          sell_exchange: "hyperliquid",
+          sell_market_type: "future",
+          sell_raw_symbol: "xyz:SOL",
+          sell_hl_dex: "xyz",
+          executable_open_pct: 1.05,
+          net_edge_pct: 0.78,
+          max_positive_edge_usdt: 2100,
+          score: 72
+        }
+      ]
+    };
+    vi.mocked(listTriageSignals).mockResolvedValue(sigWithAlts);
+    const createdDraft = makePreviewDraft({
+      draft_id: "draft-created-99",
+      expected_action: "CREATE_PAUSED",
+      expected_card_id: null,
+      diff: []
+    });
+    vi.mocked(previewWebAstroDraft).mockResolvedValue(createdDraft);
+    vi.mocked(confirmWebAstroDraft).mockResolvedValue({
+      ok: true,
+      dry_run: false,
+      action: "CREATE_PAUSED",
+      card_id: "GRoy9NFovQ",
+      pair_type: "FR",
+      pair_name: "SOL-SOL",
+      buy_ex: "binance",
+      sell_ex: "gc-bybit",
+      astro_section_hint: "位于 Astro 后台「FR（比率合约）」分区 · 暂停态（status=false, disableOpen=true）",
+      message: "已安全创建暂停态 Astro 卡 SOL-SOL（分区 FR · binance → gc-bybit · ID: GRoy9NFovQ）",
+      draft: { ...createdDraft, status: "confirmed", expected_card_id: "GRoy9NFovQ" }
+    });
+
+    render(<TriagePage />);
+    expect(await screen.findByText("+1 备选路线")).toBeTruthy();
+
+    // 1) 点击备选路线按钮应透传 raw_symbol 与 hl_dex 请求对应研判单
+    fireEvent.click(screen.getByRole("button", { name: /切至 okx→hyperliquid/ }));
+    await waitFor(() => {
+      expect(getTriageDossier).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          symbol: "SOLUSDT",
+          buy_exchange: "okx",
+          buy_raw_symbol: "SOL-USDT-SWAP",
+          sell_exchange: "hyperliquid",
+          sell_raw_symbol: "xyz:SOL",
+          sell_hl_dex: "xyz"
+        }),
+        expect.any(AbortSignal)
+      );
+    });
+
+    // 2) 打开抽屉 -> 验证 单笔最大额 > 总仓位上限 被拦 -> 套用全局配置(3000U / 5x) -> 确认建卡展示 ID 与 FR 分区提示
+    fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
+    const maxTradeInput = await screen.findByLabelText("总仓位上限");
+    const maxNotionalInput = screen.getByLabelText("单笔最大额");
+    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+
+    fireEvent.change(maxNotionalInput, { target: { value: "800" } });
+    expect(await screen.findByText("单笔最大额不能大于总仓位上限")).toBeTruthy();
+    expect(previewBtn.disabled).toBe(true);
+
+    // 点一键「套用全局」应自动填为合法的 3000U / 20~30U / 5x
+    fireEvent.click(screen.getByRole("button", { name: /套用全局/ }));
+    await waitFor(() => {
+      expect((maxTradeInput as HTMLInputElement).value).toBe("3000");
+      expect((maxNotionalInput as HTMLInputElement).value).toBe("30");
+    });
+    expect(previewBtn.disabled).toBe(false);
+
+    fireEvent.click(previewBtn);
+    await screen.findByText(/第二步：核对权威草案并二次确认/);
+    fireEvent.click(screen.getByRole("button", { name: /填入 SOL-SOL/ }));
+    fireEvent.click(screen.getByRole("button", { name: /确认创建暂停态 Astro 卡/ }));
+
+    expect(await screen.findByText("暂停态 Astro 卡已创建")).toBeTruthy();
+    expect(screen.getByText("FR（比率合约）分区 · 暂停态")).toBeTruthy();
+    expect(screen.getByText("GRoy9NFovQ")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /复制 ID/ })).toBeTruthy();
   });
 });

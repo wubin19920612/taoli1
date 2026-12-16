@@ -1369,6 +1369,66 @@ async def preview_paused_draft(
     return out
 
 
+def _astro_section_hint(pair_type: str) -> str:
+    pt = str(pair_type or "").strip().upper()
+    label_map = {
+        "FR": "FR（比率合约）",
+        "FF": "FF（价差合约）",
+        "SF": "SF（现货-合约）",
+    }
+    section = label_map.get(pt, pt or "FR")
+    return f"位于 Astro 后台「{section}」分区 · 暂停态（status=false, disableOpen=true），请切至该分区并关闭“仅运行”筛选后核对开启"
+
+
+def _extract_astro_card_id(resp: Any) -> str | None:
+    if not isinstance(resp, dict):
+        return None
+    candidates = [
+        resp.get("id"),
+        resp.get("card_id"),
+        resp.get("pairId"),
+    ]
+    for container_key in ("data", "pair", "result"):
+        sub = resp.get(container_key)
+        if isinstance(sub, dict):
+            candidates.extend([sub.get("id"), sub.get("card_id"), sub.get("pairId")])
+    for val in candidates:
+        if val is None or isinstance(val, bool):
+            continue
+        text = str(val).strip()
+        if text:
+            return text
+    return None
+
+
+def _build_draft_confirm_payload(
+    rec: AstroDraftRecord,
+    *,
+    already_confirmed: bool,
+    now_ms: int,
+    card_id: str | None = None,
+) -> dict[str, Any]:
+    pair = rec.authoritative_pair
+    ptype = str(pair.get("type") or "").strip().upper()
+    pname = str(pair.get("name") or "").strip()
+    buy_ex = str(pair.get("buyEx") or "").strip()
+    sell_ex = str(pair.get("sellEx") or "").strip()
+    resolved_id = (str(card_id).strip() if card_id else "") or (str(rec.expected_card_id).strip() if rec.expected_card_id else "") or None
+    return {
+        "ok": True,
+        "already_confirmed": already_confirmed,
+        "action": rec.expected_action,
+        "card_id": resolved_id,
+        "pair_type": ptype,
+        "pair_name": pname,
+        "buy_ex": buy_ex,
+        "sell_ex": sell_ex,
+        "astro_section_hint": _astro_section_hint(ptype),
+        "message": rec.result_message,
+        "draft": rec.to_public_dict(now_ms=now_ms),
+    }
+
+
 async def execute_confirm_paused_draft(
     request: Request,
     draft_id: str,
@@ -1400,12 +1460,7 @@ async def execute_confirm_paused_draft(
         ):
             now_ms = int(time.time() * 1000)
             if rec.status == "confirmed":
-                return {
-                    "ok": True,
-                    "already_confirmed": True,
-                    "message": rec.result_message,
-                    "draft": rec.to_public_dict(now_ms=now_ms),
-                }
+                return _build_draft_confirm_payload(rec, already_confirmed=True, now_ms=now_ms)
             if rec.status in ("submitting", "unknown"):
                 raise HTTPException(
                     status_code=409,
@@ -1534,16 +1589,16 @@ async def execute_confirm_paused_draft(
 
                 rec.status = "confirmed"
                 rec.confirmed_at_ms = int(time.time() * 1000)
-                rec.result_message = f"已原地更新空仓暂停卡 {expected_name}（id={rec.expected_card_id}，未触发重载）"
+                ptype_u = str(authoritative_pair.get("type") or "").upper()
+                route_txt = f"{authoritative_pair.get('buyEx', '')} → {authoritative_pair.get('sellEx', '')}"
+                rec.result_message = (
+                    f"已原地更新空仓暂停卡 {expected_name}（分区 {ptype_u} · {route_txt} · "
+                    f"ID: {rec.expected_card_id}，未触发重载）"
+                )
                 await store.persist(rec, now_ms=rec.confirmed_at_ms)
-                return {
-                    "ok": True,
-                    "already_confirmed": False,
-                    "action": "UPDATE_PAUSED_EMPTY",
-                    "card_id": rec.expected_card_id,
-                    "message": rec.result_message,
-                    "draft": rec.to_public_dict(now_ms=rec.confirmed_at_ms),
-                }
+                return _build_draft_confirm_payload(
+                    rec, already_confirmed=False, now_ms=rec.confirmed_at_ms, card_id=rec.expected_card_id
+                )
 
             # 分支 B：新建暂停态 Astro 卡（严格校验死线禁窗、逻辑路线查重与统一 attempts SQLite 账本）
             effective_deadline = body.deadline_ms if body.deadline_ms is not None else rec.plan.get("deadline_ms")
@@ -1597,8 +1652,9 @@ async def execute_confirm_paused_draft(
             await store.persist(rec, now_ms=now_after_list)
             await attempts.mark_pending(authoritative_pair, source="manual", open_enabled=False)
 
+            add_resp: Any = None
             try:
-                await client.add_pair(authoritative_pair)
+                add_resp = await client.add_pair(authoritative_pair)
             except BaseException as add_exc:
                 if not isinstance(add_exc, Exception):
                     rec.status = "unknown"
@@ -1643,19 +1699,29 @@ async def execute_confirm_paused_draft(
                     None,
                 )
                 if recheck_match is not None and _card_matches_exact_params(recheck_match, authoritative_pair):
+                    matched_id = _extract_astro_card_id(recheck_match)
                     rec.status = "confirmed"
                     rec.confirmed_at_ms = int(time.time() * 1000)
-                    rec.result_message = f"add_pair 超时({add_exc})但回查确认暂停卡已按精确参数落库（阻止重复重试）"
-                    await store.persist(rec, now_ms=rec.confirmed_at_ms)
-                    await attempts.mark(primary_attempt_key, "created", rec.result_message)
-                    return {
-                        "ok": True,
-                        "already_confirmed": False,
-                        "action": "CREATE_PAUSED",
-                        "card_id": recheck_match.get("id"),
-                        "message": rec.result_message,
-                        "draft": rec.to_public_dict(now_ms=rec.confirmed_at_ms),
-                    }
+                    if matched_id:
+                        rec.expected_card_id = matched_id
+                    ptype_u = str(authoritative_pair.get("type") or "").upper()
+                    route_txt = f"{authoritative_pair.get('buyEx', '')} → {authoritative_pair.get('sellEx', '')}"
+                    id_seg = f" · ID: {matched_id}" if matched_id else ""
+                    rec.result_message = (
+                        f"add_pair 超时({add_exc})但回查确认暂停卡 {expected_name}（分区 {ptype_u} · {route_txt}{id_seg}）"
+                        f"已按精确参数落库（阻止重复重试）"
+                    )
+                    await _shielded_persist(
+                        store.persist(rec, now_ms=rec.confirmed_at_ms),
+                        "astro_drafts:recheck_confirmed",
+                    )
+                    await _shielded_persist(
+                        attempts.mark(primary_attempt_key, "created", rec.result_message),
+                        "astro_card_attempts:recheck_confirmed",
+                    )
+                    return _build_draft_confirm_payload(
+                        rec, already_confirmed=False, now_ms=rec.confirmed_at_ms, card_id=matched_id
+                    )
 
                 rec.status = "unknown"
                 rec.result_message = f"add_pair 异常({add_exc})且回查未见精确匹配卡，已标记 unknown 严禁自动重试"
@@ -1669,18 +1735,48 @@ async def execute_confirm_paused_draft(
                 )
                 raise HTTPException(status_code=409, detail=rec.result_message) from add_exc
 
+            # add_pair 已成功落库远端：先置 confirmed 并通过 finally+_shielded_persist 保证绝不因后续回查中断残留 submitting
             rec.status = "confirmed"
             rec.confirmed_at_ms = int(time.time() * 1000)
-            rec.result_message = f"已安全创建暂停态 Astro 卡 {expected_name}（status=False, disableOpen=True）"
-            await store.persist(rec, now_ms=rec.confirmed_at_ms)
-            await attempts.mark(primary_attempt_key, "created", rec.result_message)
-            return {
-                "ok": True,
-                "already_confirmed": False,
-                "action": "CREATE_PAUSED",
-                "message": rec.result_message,
-                "draft": rec.to_public_dict(now_ms=rec.confirmed_at_ms),
-            }
+            created_card_id = _extract_astro_card_id(add_resp)
+            ptype_u = str(authoritative_pair.get("type") or "").upper()
+            route_txt = f"{authoritative_pair.get('buyEx', '')} → {authoritative_pair.get('sellEx', '')}"
+            try:
+                if created_card_id is None:
+                    try:
+                        post_cards = await asyncio.wait_for(client.list_pairs(), timeout=2.0)
+                        created_match = next(
+                            (
+                                c
+                                for c in post_cards
+                                if _same_route(c, authoritative_pair)
+                                and _card_matches_exact_params(c, authoritative_pair)
+                            ),
+                            None,
+                        )
+                        if created_match is not None:
+                            created_card_id = _extract_astro_card_id(created_match)
+                    except Exception as post_list_exc:  # noqa: BLE001 - 卡片已建成功，回查 ID 失败不得报错
+                        logger.warning("Post-create list_pairs for card_id lookup failed: %s", post_list_exc)
+            finally:
+                if created_card_id:
+                    rec.expected_card_id = created_card_id
+                id_seg = f" · ID: {created_card_id}" if created_card_id else ""
+                rec.result_message = (
+                    f"已安全创建暂停态 Astro 卡 {expected_name}（分区 {ptype_u} · {route_txt}{id_seg} · "
+                    f"status=False, disableOpen=True）"
+                )
+                await _shielded_persist(
+                    store.persist(rec, now_ms=rec.confirmed_at_ms),
+                    "astro_drafts:create_confirmed",
+                )
+                await _shielded_persist(
+                    attempts.mark(primary_attempt_key, "created", rec.result_message),
+                    "astro_card_attempts:create_confirmed",
+                )
+            return _build_draft_confirm_payload(
+                rec, already_confirmed=False, now_ms=rec.confirmed_at_ms, card_id=created_card_id
+            )
     finally:
         rec.in_flight_refs = max(0, rec.in_flight_refs - 1)
 

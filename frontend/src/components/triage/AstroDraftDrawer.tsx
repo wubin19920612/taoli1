@@ -1,5 +1,6 @@
 import {
   CheckCircleOutlined,
+  CopyOutlined,
   ExclamationCircleOutlined,
   ExperimentOutlined,
   LockOutlined,
@@ -22,6 +23,7 @@ import {
   Table,
   Tag,
   Typography,
+  message,
   theme
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
@@ -105,13 +107,21 @@ function buildInitialForm(dossier: TriageDossierResponse | null): FormState {
     open_spread_pct: dossier?.route.open_spread_pct ?? 0.8,
     close_spread_pct: 0.1,
     disable_close: false,
-    max_trade_usdt: 10,
+    max_trade_usdt: 100,
     min_notional: 10,
-    max_notional: 50,
+    max_notional: 25,
     leverage: 1,
     regression_value: "1",
     rate_multiply: "1"
   };
+}
+
+function astroSectionLabel(pairType: string | null | undefined): string {
+  const pt = (pairType ?? "").toUpperCase();
+  if (pt === "FR") return "FR（比率合约）分区";
+  if (pt === "FF") return "FF（价差合约）分区";
+  if (pt === "SF") return "SF（现货-合约）分区";
+  return pt ? `${pt} 分区` : "Astro 卡片列表";
 }
 
 function fmtDiffVal(val: string | boolean): string {
@@ -318,6 +328,11 @@ export function AstroDraftDrawer({
     && isPositiveFinite(form.max_notional)
     && form.min_notional > form.max_notional;
 
+  const notionalExceedsMaxTrade =
+    isPositiveFinite(form.max_notional)
+    && isPositiveFinite(form.max_trade_usdt)
+    && form.max_notional > form.max_trade_usdt;
+
   const canBuildPreview = Boolean(
     dossier
     && recommended?.can_create_paused === true
@@ -331,8 +346,42 @@ export function AstroDraftDrawer({
     && isPositiveFinite(form.min_notional)
     && isPositiveFinite(form.max_notional)
     && form.min_notional <= form.max_notional
+    && form.max_notional <= form.max_trade_usdt
     && isPositiveFinite(form.leverage)
   );
+
+  const applySizingPreset = (preset: "conservative" | "global") => {
+    if (!recommended || isDraftUnknown) return;
+    const target = preset === "global" && recommended.global_defaults ? recommended.global_defaults : recommended;
+    const nextVariant = availableVariants.includes(target.card_variant) ? target.card_variant : form.card_variant;
+    setForm((prev) => ({
+      ...prev,
+      max_trade_usdt: target.max_trade_usdt,
+      min_notional: target.min_notional,
+      max_notional: target.max_notional,
+      leverage: target.leverage,
+      card_variant: nextVariant
+    }));
+    if (!isStaticHmacDraft) {
+      cancelPendingPreview();
+      setPreviewDraft(null);
+      setPreviewError(null);
+      setConflictDetail(null);
+      setConfirmPairInput("");
+      setForceReloadAck(false);
+      setConfirmError(null);
+      setConfirmResult(null);
+    }
+  };
+
+  const handleCopyCardId = async (cardId: string) => {
+    try {
+      await navigator.clipboard.writeText(cardId);
+      message.success(`已复制卡片 ID：${cardId}`);
+    } catch {
+      message.info(`卡片 ID：${cardId}`);
+    }
+  };
 
   const effectiveDeadlineMs = typeof deadlineMs === "number" && deadlineMs > 0 ? deadlineMs : null;
 
@@ -587,6 +636,34 @@ export function AstroDraftDrawer({
               />
             ) : null}
 
+            {recommended?.global_defaults && (
+              recommended.global_defaults.max_trade_usdt !== recommended.max_trade_usdt
+              || recommended.global_defaults.leverage !== recommended.leverage
+              || recommended.global_defaults.max_notional !== recommended.max_notional
+            ) ? (
+              <div className="triage-preset-bar">
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  额度预设：
+                </Typography.Text>
+                <Space size={6} wrap>
+                  <Button
+                    size="small"
+                    disabled={isDraftUnknown}
+                    onClick={() => applySizingPreset("conservative")}
+                  >
+                    保守推荐 ({recommended.max_trade_usdt}U / {recommended.leverage}x)
+                  </Button>
+                  <Button
+                    size="small"
+                    disabled={isDraftUnknown}
+                    onClick={() => applySizingPreset("global")}
+                  >
+                    套用全局 ({recommended.global_defaults.max_trade_usdt}U · {recommended.global_defaults.min_notional}~{recommended.global_defaults.max_notional}U · {recommended.global_defaults.leverage}x)
+                  </Button>
+                </Space>
+              </div>
+            ) : null}
+
             <div className="triage-form-grid">
               <label className="triage-field">
                 <span>卡片类型</span>
@@ -679,13 +756,13 @@ export function AstroDraftDrawer({
               </label>
 
               <label className="triage-field">
-                <span>单次下单 (USDT)</span>
+                <span>总仓位上限 (USDT)</span>
                 <InputNumber
                   style={{ width: "100%" }}
                   min={1}
                   step={10}
                   disabled={isDraftUnknown}
-                  aria-label="单次下单"
+                  aria-label="总仓位上限"
                   value={form.max_trade_usdt}
                   onChange={(v) => updateField("max_trade_usdt", typeof v === "number" && Number.isFinite(v) ? v : null)}
                 />
@@ -706,26 +783,26 @@ export function AstroDraftDrawer({
               </label>
 
               <label className="triage-field">
-                <span>最小持仓 (USDT)</span>
+                <span>单笔最小额 (USDT)</span>
                 <InputNumber
                   style={{ width: "100%" }}
                   min={1}
-                  step={10}
+                  step={5}
                   disabled={isDraftUnknown}
-                  aria-label="最小持仓"
+                  aria-label="单笔最小额"
                   value={form.min_notional}
                   onChange={(v) => updateField("min_notional", typeof v === "number" && Number.isFinite(v) ? v : null)}
                 />
               </label>
 
               <label className="triage-field">
-                <span>最大持仓 (USDT)</span>
+                <span>单笔最大额 (USDT)</span>
                 <InputNumber
                   style={{ width: "100%" }}
                   min={1}
-                  step={10}
+                  step={5}
                   disabled={isDraftUnknown}
-                  aria-label="最大持仓"
+                  aria-label="单笔最大额"
                   value={form.max_notional}
                   onChange={(v) => updateField("max_notional", typeof v === "number" && Number.isFinite(v) ? v : null)}
                 />
@@ -753,7 +830,10 @@ export function AstroDraftDrawer({
               <Alert type="error" showIcon message="开仓价差必须严格大于清仓价差" />
             ) : null}
             {notionalOrderInvalid ? (
-              <Alert type="error" showIcon message="最小持仓不能大于最大持仓" />
+              <Alert type="error" showIcon message="单笔最小额不能大于单笔最大额" />
+            ) : null}
+            {notionalExceedsMaxTrade ? (
+              <Alert type="error" showIcon message="单笔最大额不能大于总仓位上限" />
             ) : null}
 
             <Space>
@@ -850,8 +930,8 @@ export function AstroDraftDrawer({
                     disableClose={String(Boolean(previewDraft.authoritative_pair.disableClose))}
                   </Tag>
                 </Descriptions.Item>
-                <Descriptions.Item label="金额 / 杠杆">
-                  单次 {String(previewDraft.authoritative_pair.maxTradeUSDT ?? "—")}U ·{" "}
+                <Descriptions.Item label="总仓位 / 单笔 / 杠杆">
+                  总仓位 {String(previewDraft.authoritative_pair.maxTradeUSDT ?? "—")}U · 单笔{" "}
                   [{String(previewDraft.authoritative_pair.minNotional ?? "—")} ~ {String(previewDraft.authoritative_pair.maxNotional ?? "—")}U] ·{" "}
                   {String(previewDraft.authoritative_pair.leverage ?? "1")}x
                 </Descriptions.Item>
@@ -957,12 +1037,68 @@ export function AstroDraftDrawer({
               ) : null}
 
               {confirmResult ? (
-                <Alert
-                  type="success"
-                  showIcon
-                  message={confirmResult.dry_run ? "演练校验通过（未写入 Astro）" : "操作已生效"}
-                  description={confirmResult.message}
-                />
+                confirmResult.dry_run ? (
+                  <Alert
+                    type="success"
+                    showIcon
+                    message="演练校验通过（未写入 Astro）"
+                    description={confirmResult.message}
+                  />
+                ) : (
+                  <Alert
+                    type="success"
+                    showIcon
+                    message={
+                      <Space wrap size={6}>
+                        <span>
+                          {confirmResult.action === "UPDATE_PAUSED_EMPTY"
+                            ? "已原地更新暂停卡（免重载）"
+                            : "暂停态 Astro 卡已创建"}
+                        </span>
+                        <Tag color="blue">
+                          {astroSectionLabel(confirmResult.pair_type ?? confirmResult.draft.pair_type)} · 暂停态
+                        </Tag>
+                      </Space>
+                    }
+                    description={
+                      <Space direction="vertical" size={6} style={{ width: "100%" }}>
+                        <div>{confirmResult.message}</div>
+                        <div className="triage-receipt-meta">
+                          <span>
+                            卡片：<strong>{confirmResult.pair_name ?? confirmResult.draft.pair_name}</strong>
+                          </span>
+                          <span>
+                            路线：
+                            <strong>
+                              {confirmResult.buy_ex ?? String(confirmResult.draft.authoritative_pair.buyEx ?? "—")} →{" "}
+                              {confirmResult.sell_ex ?? String(confirmResult.draft.authoritative_pair.sellEx ?? "—")}
+                            </strong>
+                          </span>
+                          {(confirmResult.card_id ?? confirmResult.draft.expected_card_id) ? (
+                            <Space size={4}>
+                              <span>
+                                ID：<strong className="triage-mono">{confirmResult.card_id ?? confirmResult.draft.expected_card_id}</strong>
+                              </span>
+                              <Button
+                                size="small"
+                                type="link"
+                                icon={<CopyOutlined />}
+                                style={{ padding: 0, height: "auto" }}
+                                onClick={() => void handleCopyCardId(String(confirmResult.card_id ?? confirmResult.draft.expected_card_id))}
+                              >
+                                复制 ID
+                              </Button>
+                            </Space>
+                          ) : null}
+                        </div>
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          定位指引：{confirmResult.astro_section_hint
+                            || `请前往 Astro 后台切换至「${astroSectionLabel(confirmResult.pair_type ?? confirmResult.draft.pair_type)}」并关闭“仅运行”筛选，核对无误后再手动开启。`}
+                        </Typography.Text>
+                      </Space>
+                    }
+                  />
+                )
               ) : null}
             </section>
           </>

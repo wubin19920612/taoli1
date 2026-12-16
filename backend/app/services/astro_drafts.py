@@ -140,9 +140,9 @@ def compute_pair_diff(existing: dict[str, Any], planned: dict[str, Any]) -> list
         ("openPosition", "开仓阈值"),
         ("closePosition", "清仓阈值"),
         ("disableClose", "禁止清仓"),
-        ("maxTradeUSDT", "单次金额(U)"),
-        ("minNotional", "最小持仓(U)"),
-        ("maxNotional", "最大持仓(U)"),
+        ("maxTradeUSDT", "总仓位上限(U)"),
+        ("minNotional", "单笔最小额(U)"),
+        ("maxNotional", "单笔最大额(U)"),
         ("leverage", "杠杆"),
     )
     diffs: list[dict[str, Any]] = []
@@ -451,9 +451,12 @@ def build_authoritative_paused_pair(
     mn = parse_positive_decimal(min_notional)
     mx = parse_positive_decimal(max_notional)
     if mt is None or mn is None or mx is None:
-        errors.append("单次金额、最小持仓、最大持仓必须为正有限数")
-    elif mn > mx:
-        errors.append("最小持仓不能大于最大持仓")
+        errors.append("总仓位上限、单笔最小额、单笔最大额必须为正有限数")
+    else:
+        if mn > mx:
+            errors.append("单笔最小额不能大于单笔最大额")
+        if mx > mt:
+            errors.append("单笔最大额不能大于总仓位上限")
 
     ref_dec = Decimal("1") if regression_value in (None, "") else parse_positive_decimal(regression_value)
     mult_dec = parse_rate_multiply(rate_multiply)
@@ -708,6 +711,7 @@ class AstroDraftStore:
                       confirmed_at_ms, updated_at_ms
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(draft_id) DO UPDATE SET
+                      expected_card_id=COALESCE(excluded.expected_card_id, astro_drafts.expected_card_id),
                       status=excluded.status,
                       result_message=excluded.result_message,
                       confirmed_at_ms=excluded.confirmed_at_ms,

@@ -131,6 +131,7 @@ class Settings:
     pingdeck_base_url: str = ""
     pingdeck_semi_opp_token: str = field(default="", repr=False)
     semi_triage_web_base_url: str = ""
+    semi_signal_excluded_exchanges: str = "aster"
     shadow_enabled: bool = False
     shadow_min_open_pct: float = 0.2
     shadow_child_max_rss_mb: float = 250
@@ -291,6 +292,14 @@ class Settings:
             max_rt_slippage_bps=self.bn_offhours_funding_max_rt_slippage_bps,
             min_volume_24h_usdt=self.bn_offhours_funding_min_volume_24h_usdt,
             confirm_hits=self.bn_offhours_funding_confirm_hits,
+        )
+
+    @property
+    def semi_signal_excluded_exchange_set(self) -> frozenset[str]:
+        return frozenset(
+            item.strip().lower()
+            for item in self.semi_signal_excluded_exchanges.split(",")
+            if item.strip()
         )
 
     @property
@@ -524,6 +533,7 @@ def get_settings() -> Settings:
         pingdeck_base_url=os.getenv("PINGDECK_BASE_URL", "").strip(),
         pingdeck_semi_opp_token=os.getenv("PINGDECK_SEMI_OPP_TOKEN", "").strip(),
         semi_triage_web_base_url=os.getenv("SEMI_TRIAGE_WEB_BASE_URL", "").strip(),
+        semi_signal_excluded_exchanges=os.getenv("SEMI_SIGNAL_EXCLUDED_EXCHANGES", "aster").strip(),
         shadow_enabled=bool_env("SHADOW_ENABLED", False),
         shadow_min_open_pct=float(os.getenv("SHADOW_MIN_OPEN_PCT", "0.2")),
         shadow_max_open=int(os.getenv("SHADOW_MAX_OPEN", "1500")),

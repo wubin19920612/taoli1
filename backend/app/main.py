@@ -1346,9 +1346,10 @@ def create_app(
             app_settings.event_intel_export_dir,
             stale_seconds=app_settings.event_intel_stale_seconds,
         )
+        excluded_semi = app_settings.semi_signal_excluded_exchange_set
         app.state.fake_opportunity_scorer = FakeOpportunityScorer(max_markets=8_000, max_series=1_000)
         app.state.semi_spread_baseline = RollingSpreadBaseline()
-        await app.state.semi_spread_baseline.backfill_from_history(db)
+        await app.state.semi_spread_baseline.backfill_from_history(db, excluded_exchanges=excluded_semi)
         semi_db = (
             db if db_path == ":memory:" else await connect_database(db_path, cache_size_kib=1024)
         )
@@ -1362,12 +1363,14 @@ def create_app(
         app.state.triage_dossier_service = TriageDossierService(
             baseline=app.state.semi_spread_baseline,
             event_intel=app.state.event_intel_context,
+            excluded_signal_exchanges=excluded_semi,
         )
         app.state.semi_signal_engine = SemiSignalEngine(
             baseline=app.state.semi_spread_baseline,
             event_intel=app.state.event_intel_context,
             orderbook_validator=None,
             repo=app.state.semi_signal_repo,
+            excluded_signal_exchanges=excluded_semi,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1794,22 +1797,50 @@ def create_app(
                             opps = store.get_opportunities()
                             app.state.fake_opportunity_scorer.score(markets, opps, now)
                             if app_settings.semi_auto_push_enabled:
-                                await app.state.semi_signal_engine.evaluate_spread_opportunities(
-                                    opps,
-                                    markets,
-                                    risk,
-                                    fake_scorer=app.state.fake_opportunity_scorer,
-                                    now=now,
-                                )
+                                try:
+                                    await app.state.semi_signal_engine.evaluate_spread_opportunities(
+                                        opps,
+                                        markets,
+                                        risk,
+                                        fake_scorer=app.state.fake_opportunity_scorer,
+                                        now=now,
+                                    )
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    logger.exception("semi-signal-loop spread evaluation failed")
                                 now_m = monotonic()
                                 if now_m - last_funding_scan >= 30.0:
                                     last_funding_scan = now_m
-                                    f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
-                                    await app.state.semi_signal_engine.evaluate_funding_opportunities(
-                                        markets, risk, funding_settings=f_settings, now=now
+                                    try:
+                                        f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
+                                        sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
+                                        trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
+                                        await app.state.semi_signal_engine.evaluate_funding_opportunities(
+                                            markets,
+                                            risk,
+                                            funding_settings=f_settings,
+                                            trading_schedule=trading_schedule,
+                                            now=now,
+                                        )
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        logger.exception("semi-signal-loop funding evaluation failed")
+                                try:
+                                    await app.state.semi_signal_engine.reconcile_active_signals(
+                                        opps, risk_settings=risk, now=now
                                     )
-                                await app.state.semi_signal_engine.reconcile_active_signals(opps, now=now)
-                                await app.state.semi_signal_dispatcher.flush_pending()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    logger.exception("semi-signal-loop reconcile failed")
+                                try:
+                                    await app.state.semi_signal_dispatcher.flush_pending()
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    logger.exception("semi-signal-loop dispatch flush failed")
                             else:
                                 app.state.semi_signal_engine.observe_baseline(opps, risk, now=now)
                         except asyncio.CancelledError:

@@ -1,0 +1,814 @@
+"""半自动套利首轮实盘优化（L2）专项回归测试：
+覆盖 P0 资费崩溃与线程化、24h 基线防 LRU 抖动、30s 跨所锚定、禁所与同币最优去重折叠、
+reconcile 索引防漏巡检、Astro 金额语义与负基差自适应推荐、以及取消安全的 card_id 持久化与回执。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from app.api import routes_astro
+from app.core.config import Settings
+from app.core.security import require_dashboard_password
+from app.db.database import connect_database
+from app.db.schema import initialize_schema
+from app.models.funding_arbitrage import FundingArbitrageSettings
+from app.models.market import MarketSnapshot, MarketType
+from app.models.opportunity import Opportunity, OpportunityType
+from app.models.orderbook import OrderBookLevel, OrderBookSnapshot
+from app.models.settings import AstroCardSettings, BigSpreadMute, RiskSettings
+from app.services.astro_alerts import AstroAlertService
+from app.services.astro_card_attempts import AstroCardAttemptRepository
+from app.services.astro_drafts import AstroDraftStore, build_authoritative_paused_pair
+from app.services.event_intel_context import EventIntelContextReader
+from app.services.fake_opportunity import market_key
+from app.services.orderbook_validator import (
+    NotionalLadderResult,
+    NotionalTierEvaluation,
+    OrderBookDepthValidator,
+)
+from app.services.semi_param_recommender import recommend_astro_params
+from app.services.semi_signal_engine import (
+    RollingSpreadBaseline,
+    SemiAutoSignalCandidate,
+    SemiSignalEngine,
+    SemiSignalRepository,
+    SemiSignalThresholds,
+    baseline_route_key,
+    build_venue_anchor,
+    signal_key_for_route,
+)
+
+
+def _mk_market(
+    exchange: str,
+    symbol: str,
+    *,
+    bid: float,
+    ask: float,
+    now: datetime,
+    market_type: MarketType = MarketType.FUTURE,
+    volume_24h_usdt: float = 2_000_000.0,
+    funding_rate_pct: float | None = 0.01,
+    funding_next_rate_pct: float | None = 0.01,
+    funding_interval_hours: int | None = 8,
+    funding_next_time: datetime | None = None,
+    upstream_timestamp: datetime | None = None,
+    raw_symbol: str | None = None,
+    dex: str | None = None,
+) -> MarketSnapshot:
+    return MarketSnapshot(
+        exchange=exchange,
+        symbol=symbol,
+        base=symbol.removesuffix("USDT").removesuffix("USDC").removesuffix("USD") or symbol,
+        market_type=market_type,
+        raw_symbol=raw_symbol or symbol,
+        dex=dex,
+        bid=bid,
+        ask=ask,
+        volume_24h_usdt=volume_24h_usdt,
+        funding_rate_pct=funding_rate_pct,
+        funding_next_rate_pct=funding_next_rate_pct,
+        funding_interval_hours=funding_interval_hours,
+        funding_next_time=funding_next_time,
+        timestamp=now,
+        upstream_timestamp=upstream_timestamp or now,
+        quote_kind="book",
+    )
+
+
+def _mk_opp(
+    symbol: str,
+    buy_ex: str,
+    sell_ex: str,
+    *,
+    open_pct: float,
+    now: datetime,
+    vol: float = 2_000_000.0,
+    funding_buy: float = 0.0,
+    funding_sell: float = 0.0,
+    buy_raw: str | None = None,
+    sell_raw: str | None = None,
+    buy_dex: str | None = None,
+    sell_dex: str | None = None,
+) -> Opportunity:
+    buy_ask = 100.0
+    sell_bid = 100.0 * (1.0 + open_pct / 100.0)
+    return Opportunity(
+        id=f"opp-{symbol}-{buy_ex}-{sell_ex}",
+        type=OpportunityType.FF,
+        symbol=symbol,
+        buy_exchange=buy_ex,
+        buy_market_type=MarketType.FUTURE,
+        buy_raw_symbol=buy_raw or symbol,
+        buy_dex=buy_dex,
+        sell_exchange=sell_ex,
+        sell_market_type=MarketType.FUTURE,
+        sell_raw_symbol=sell_raw or symbol,
+        sell_dex=sell_dex,
+        open_spread_pct=open_pct,
+        close_spread_pct=0.05,
+        fee_adjusted_open_pct=open_pct - 0.15,
+        spread_width_pct=open_pct - 0.05,
+        buy_bid=buy_ask - 0.01,
+        buy_ask=buy_ask,
+        sell_bid=sell_bid,
+        sell_ask=sell_bid + 0.01,
+        buy_volume_24h_usdt=vol,
+        sell_volume_24h_usdt=vol,
+        funding_rate_buy_pct=funding_buy,
+        funding_rate_sell_pct=funding_sell,
+        funding_next_rate_buy_pct=funding_buy,
+        funding_next_rate_sell_pct=funding_sell,
+        buy_funding_interval_hours=8,
+        sell_funding_interval_hours=8,
+        risk_labels=[],
+        last_seen_at=now,
+    )
+
+
+class _StubBookAdapter:
+    def __init__(self, name: str, books: dict[str, OrderBookSnapshot]) -> None:
+        self.name = name
+        self._books = books
+
+    async def fetch_order_book(self, symbol: str, market_type: MarketType, raw_symbol: str, limit: int = 20):
+        return self._books.get(raw_symbol) or self._books.get(symbol)
+
+
+@pytest.mark.asyncio
+async def test_funding_evaluation_no_validation_error_excludes_aster_and_dedupes() -> None:
+    """P0 修复验证：evaluate_funding_opportunities 不再因缺必填字段崩溃，过滤 aster 并做同币最优去重折叠。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        engine = SemiSignalEngine(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            repo=repo,
+        )
+        now = datetime(2026, 12, 16, 7, 15, tzinfo=UTC)
+        next_settle = now + timedelta(minutes=45)
+        markets = [
+            # 买多负费率（收息），卖空正费率（收息），两条合法路线 + 一条 aster 排除路线
+            _mk_market(
+                "binance", "SOLUSDT", bid=100.0, ask=100.01, now=now,
+                volume_24h_usdt=10_000_000, funding_rate_pct=-0.30, funding_next_rate_pct=-0.30,
+                funding_next_time=next_settle,
+            ),
+            _mk_market(
+                "bybit", "SOLUSDT", bid=100.30, ask=100.32, now=now,
+                volume_24h_usdt=8_000_000, funding_rate_pct=0.25, funding_next_rate_pct=0.25,
+                funding_next_time=next_settle,
+            ),
+            _mk_market(
+                "okx", "SOLUSDT", bid=100.15, ask=100.16, now=now,
+                volume_24h_usdt=6_000_000, funding_rate_pct=0.15, funding_next_rate_pct=0.15,
+                funding_next_time=next_settle,
+            ),
+            _mk_market(
+                "aster", "SOLUSDT", bid=101.0, ask=101.02, now=now,
+                volume_24h_usdt=6_000_000, funding_rate_pct=1.20, funding_next_rate_pct=1.20,
+                funding_next_time=next_settle,
+            ),
+        ]
+        f_settings = FundingArbitrageSettings(min_volume_24h_usdt=100_000)
+        res = await engine.evaluate_funding_opportunities(
+            markets, RiskSettings(), funding_settings=f_settings, now=now
+        )
+        assert len(res) == 1
+        win = res[0]
+        assert win.symbol == "SOLUSDT"
+        assert "aster" not in {win.route["buy_exchange"], win.route["sell_exchange"]}
+        assert win.route["buy_exchange"] == "binance" and win.route["sell_exchange"] == "bybit"
+        assert len(win.metrics.get("alt_routes", [])) >= 1
+        alt0 = win.metrics["alt_routes"][0]
+        assert "buy_raw_symbol" in alt0 and "sell_raw_symbol" in alt0
+        assert "buy_hl_dex" in alt0 and "sell_hl_dex" in alt0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_baseline_prevents_lru_thrashing_and_fixes_stale_span() -> None:
+    """P0 修复验证：前置 vol 过滤杜绝低量路由挤爆基线，且 48h 断流恢复不虚抬 span_minutes。"""
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+    now_s = int(now.timestamp())
+    rb = RollingSpreadBaseline(max_routes=64)
+    core_k = baseline_route_key("FF", "EVAAUSDT", "bitget", "future", "binance", "future")
+    # 预先写入 24h 基线（span > 30m）
+    for i in range(6):
+        rb.observe(core_k, 0.85, now_s - (6 - i) * 900)
+
+    engine = SemiSignalEngine(baseline=rb, event_intel=EventIntelContextReader(""))
+    # 灌入 200 条低于 50k 的低量路由与 aster 路由
+    noisy_opps = [
+        _mk_opp(f"JUNK{i}USDT", "binance", "bybit", open_pct=0.2, now=now, vol=5_000.0)
+        for i in range(150)
+    ] + [
+        _mk_opp(f"AST{i}USDT", "bitget", "aster", open_pct=1.2, now=now, vol=2_000_000.0)
+        for i in range(50)
+    ]
+    engine.observe_baseline(noisy_opps, RiskSettings(), now=now)
+    # 核心路由绝不能被挤出缓存
+    st = rb.stats(core_k, current_spread_pct=1.0, now_s=now_s)
+    assert st.new_listing_no_baseline is False
+    assert st.sample_count == 6
+    assert st.p50 == pytest.approx(0.85, abs=0.02)
+
+    # 断流 48h 后恢复首拍：必须重置为 new_listing_no_baseline=True（不可沿用旧 first_ts 虚抬 span_minutes）
+    gap_k = baseline_route_key("FF", "GAPUSDT", "binance", "future", "bybit", "future")
+    rb.observe(gap_k, 0.5, now_s - 48 * 3600)
+    rb.observe(gap_k, 0.6, now_s)
+    gap_st = rb.stats(gap_k, current_spread_pct=0.6, now_s=now_s)
+    assert gap_st.sample_count == 1
+    assert gap_st.new_listing_no_baseline is True
+    assert gap_st.span_minutes < 30.0
+
+
+def test_venue_anchor_30s_local_freshness_and_frozen_exclusion() -> None:
+    """P1 修复验证：18s 上游时间戳但本地新鲜的报价仍有效，超过 90s 或冻结腿被排除。"""
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+    m_bn = _mk_market("binance", "EVAAUSDT", bid=100.0, ask=100.1, now=now, upstream_timestamp=now - timedelta(seconds=18))
+    m_bg = _mk_market("bitget", "EVAAUSDT", bid=98.8, ask=98.9, now=now, upstream_timestamp=now - timedelta(seconds=17))
+    m_ok = _mk_market("okx", "EVAAUSDT", bid=100.0, ask=100.1, now=now, upstream_timestamp=now - timedelta(seconds=20))
+    m_stale_src = _mk_market("bybit", "EVAAUSDT", bid=120.0, ask=120.1, now=now, upstream_timestamp=now - timedelta(seconds=120))
+    m_frozen = _mk_market("gate", "EVAAUSDT", bid=80.0, ask=80.1, now=now)
+
+    rep = build_venue_anchor(
+        [m_bn, m_bg, m_ok, m_stale_src, m_frozen],
+        symbol="EVAAUSDT",
+        buy_exchange="bitget",
+        buy_market_type=MarketType.FUTURE,
+        sell_exchange="binance",
+        sell_market_type=MarketType.FUTURE,
+        now=now,
+        max_age_seconds=30.0,
+        frozen_market_keys=frozenset({market_key(m_frozen)}),
+    )
+    assert rep.healthy_venue_count == 3
+    assert rep.outlier_leg == "buy"
+    exchanges = {row["exchange"] for row in rep.ladder}
+    assert exchanges == {"binance", "bitget", "okx"}
+
+
+@pytest.mark.asyncio
+async def test_spread_dedupe_conservative_net_edge_hysteresis_and_dismiss_order() -> None:
+    """验证禁所、保守净边际防顺风资费虚增、同币深盘胜出折叠 alt_routes、防抖与先撤旧再推新顺序。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        now = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+        # 构造 3 个所深度：bitget->binance (深盘 6000U), bitget->bybit (浅盘 1000U), bitget->okx (价差仅 0.05% 靠顺风资费 +2% 企图虚增)
+        books_bg = {"SOLUSDT": OrderBookSnapshot(exchange="bitget", symbol="SOLUSDT", raw_symbol="SOLUSDT", market_type=MarketType.FUTURE, bids=[OrderBookLevel(price=99.9, size=100)], asks=[OrderBookLevel(price=100.0, size=100)], timestamp=now)}
+        books_bn = {"SOLUSDT": OrderBookSnapshot(exchange="binance", symbol="SOLUSDT", raw_symbol="SOLUSDT", market_type=MarketType.FUTURE, bids=[OrderBookLevel(price=101.2, size=80)], asks=[OrderBookLevel(price=101.3, size=80)], timestamp=now)}
+        books_bb = {"SOLUSDT": OrderBookSnapshot(exchange="bybit", symbol="SOLUSDT", raw_symbol="SOLUSDT", market_type=MarketType.FUTURE, bids=[OrderBookLevel(price=101.1, size=12)], asks=[OrderBookLevel(price=101.2, size=12)], timestamp=now)}
+        books_ok = {"SOLUSDT": OrderBookSnapshot(exchange="okx", symbol="SOLUSDT", raw_symbol="SOLUSDT", market_type=MarketType.FUTURE, bids=[OrderBookLevel(price=100.2, size=50)], asks=[OrderBookLevel(price=100.3, size=50)], timestamp=now)}
+        validator = OrderBookDepthValidator([
+            _StubBookAdapter("bitget", books_bg),
+            _StubBookAdapter("binance", books_bn),
+            _StubBookAdapter("bybit", books_bb),
+            _StubBookAdapter("okx", books_ok),
+        ])
+        engine = SemiSignalEngine(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            orderbook_validator=validator,
+            repo=repo,
+            thresholds=SemiSignalThresholds(
+                min_volume_24h_usdt=500_000,
+                new_listing_min_volume_24h_usdt=1_000_000,
+                max_depth_checks_per_symbol=3,
+            ),
+        )
+        markets = [
+            _mk_market("bitget", "SOLUSDT", bid=99.9, ask=100.0, now=now),
+            _mk_market("binance", "SOLUSDT", bid=101.2, ask=101.3, now=now),
+            _mk_market("bybit", "SOLUSDT", bid=101.1, ask=101.2, now=now),
+            _mk_market("okx", "SOLUSDT", bid=100.2, ask=100.3, now=now),
+            _mk_market("aster", "SOLUSDT", bid=103.0, ask=103.1, now=now),
+        ]
+        # 1) bitget->aster 被默认排除；bitget->okx 靠顺风资费被保守净边际拦下；binance 胜过 bybit 且 bybit 折入 alt_routes
+        opps = [
+            _mk_opp("SOLUSDT", "bitget", "aster", open_pct=3.0, now=now, vol=5_000_000),
+            _mk_opp("SOLUSDT", "bitget", "okx", open_pct=1.05, now=now, vol=5_000_000, funding_sell=2.5),
+            _mk_opp("SOLUSDT", "bitget", "bybit", open_pct=1.1, now=now, vol=1_200_000),
+            _mk_opp("SOLUSDT", "bitget", "binance", open_pct=1.2, now=now, vol=6_000_000),
+        ]
+        winners = await engine.evaluate_spread_opportunities(opps, markets, RiskSettings(), now=now)
+        assert len(winners) == 1
+        win = winners[0]
+        assert win.route["sell_exchange"] == "binance"
+        assert win.metrics["conservative_net_edge_pct"] == pytest.approx(win.metrics["spread_net_edge_pct"], abs=1e-4)
+        assert len(win.metrics.get("alt_routes", [])) == 1
+        assert win.metrics["alt_routes"][0]["sell_exchange"] == "bybit"
+        # okx 虽带 +2.5% 顺风资费，但纯价差 0.05% < 0.20%，应降级至 WATCH 而非 ACTIONABLE
+        assert any(w["route"]["sell_exchange"] == "okx" for w in engine.watch_queue)
+
+        # 2) 验证 < 5 分防抖：bybit 略微反超 binance (<5分)，仍保留现存活跃路线 binance 并将 bybit 刷新进 alt_routes
+        await repo.record_delivery_outcome(win.signal_id, expected_state="pending_push", ok=True, retryable=False, now_ms=int(now.timestamp() * 1000))
+        books_bb["SOLUSDT"] = OrderBookSnapshot(exchange="bybit", symbol="SOLUSDT", raw_symbol="SOLUSDT", market_type=MarketType.FUTURE, bids=[OrderBookLevel(price=101.28, size=80)], asks=[OrderBookLevel(price=101.35, size=80)], timestamp=now + timedelta(seconds=5))
+        validator._ladder_cache.clear()
+        opps_slight = [
+            _mk_opp("SOLUSDT", "bitget", "bybit", open_pct=1.28, now=now + timedelta(seconds=5), vol=6_000_000),
+            _mk_opp("SOLUSDT", "bitget", "binance", open_pct=1.2, now=now + timedelta(seconds=5), vol=6_000_000),
+        ]
+        w2 = await engine.evaluate_spread_opportunities(opps_slight, markets, RiskSettings(), now=now + timedelta(seconds=5))
+        assert len(w2) == 1 and w2[0].route["sell_exchange"] == "binance"
+        assert w2[0].metrics["alt_routes"][0]["sell_exchange"] == "bybit"
+
+        # 3) 验证 >= 5 分切换撤旧 + list_pending_deliveries 永远把 pending_dismiss 排在 pending_push 之前
+        books_bb["SOLUSDT"] = OrderBookSnapshot(exchange="bybit", symbol="SOLUSDT", raw_symbol="SOLUSDT", market_type=MarketType.FUTURE, bids=[OrderBookLevel(price=102.2, size=80)], asks=[OrderBookLevel(price=102.3, size=80)], timestamp=now + timedelta(seconds=10))
+        validator._ladder_cache.clear()
+        opps_big = [
+            _mk_opp("SOLUSDT", "bitget", "bybit", open_pct=2.2, now=now + timedelta(seconds=10), vol=6_000_000),
+            _mk_opp("SOLUSDT", "bitget", "binance", open_pct=1.2, now=now + timedelta(seconds=10), vol=6_000_000),
+        ]
+        w3 = await engine.evaluate_spread_opportunities(opps_big, markets, RiskSettings(), now=now + timedelta(seconds=10))
+        assert len(w3) == 1 and w3[0].route["sell_exchange"] == "bybit"
+        pending = await repo.list_pending_deliveries(now_ms=int((now + timedelta(seconds=12)).timestamp() * 1000), limit=10)
+        assert [p["delivery_state"] for p in pending[:2]] == ["pending_dismiss", "pending_push"]
+        assert pending[0]["route"]["sell_exchange"] == "binance"
+        assert pending[1]["route"]["sell_exchange"] == "bybit"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_status_active_not_starved_and_reactivate_resets_created_at() -> None:
+    """P1 修复验证：120 条高分过期历史记录绝不挤掉低分 ACTIVE 信号巡检，且重激活重置 created_at_ms。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        now_dt = datetime.now(UTC)
+        base_ms = int((now_dt - timedelta(seconds=70)).timestamp() * 1000)
+        # 写入 120 条 95 分的已过期历史信号
+        for i in range(120):
+            c = SemiAutoSignalCandidate(
+                signal_id=f"hist-{i}",
+                signal_key=f"semi:spread_reversion:OLD{i}USDT:FF:binance:future:main:bybit:future:main",
+                strategy_type="SPREAD_REVERSION",
+                tier="ACTIONABLE",
+                symbol=f"OLD{i}USDT",
+                pair_type="FF",
+                route={"symbol": f"OLD{i}USDT", "pair_type": "FF", "buy_exchange": "binance", "buy_market_type": "future", "sell_exchange": "bybit", "sell_market_type": "future"},
+                metrics={"open_spread_pct": 2.0, "net_edge_pct": 1.5},
+                red_flags=(),
+                score=95.0,
+                expires_at_ms=base_ms + 60_000,
+                created_at_ms=base_ms,
+            )
+            await repo.upsert_actionable(c, now_ms=base_ms)
+            await repo.mark_pending_dismiss(c.signal_id, status="EXPIRED", reason="历史过期", now_ms=base_ms + 61_000)
+
+        # 写入 1 条 40 分的活跃信号（处于静音路线）
+        low_cand = SemiAutoSignalCandidate(
+            signal_id="active-low",
+            signal_key="semi:spread_reversion:SOLUSDT:FF:bitget:future:main:binance:future:main",
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="SOLUSDT",
+            pair_type="FF",
+            route={"symbol": "SOLUSDT", "pair_type": "FF", "buy_exchange": "bitget", "buy_market_type": "future", "sell_exchange": "binance", "sell_market_type": "future"},
+            metrics={"open_spread_pct": 1.0, "net_edge_pct": 0.5},
+            red_flags=(),
+            score=40.0,
+            expires_at_ms=base_ms + 300_000,
+            created_at_ms=base_ms + 10_000,
+        )
+        await repo.upsert_actionable(low_cand, now_ms=base_ms + 10_000)
+
+        engine = SemiSignalEngine(baseline=RollingSpreadBaseline(), event_intel=EventIntelContextReader(""), repo=repo)
+        risk = RiskSettings(
+            big_spread_alert_mutes=[
+                BigSpreadMute(symbol="SOLUSDT", buy_exchange="bitget", sell_exchange="binance", until=now_dt + timedelta(hours=2))
+            ]
+        )
+        live_sol_opp = _mk_opp("SOLUSDT", "bitget", "binance", open_pct=1.0, now=now_dt)
+        dismissed = await engine.reconcile_active_signals([live_sol_opp], risk_settings=risk, now=now_dt)
+        assert dismissed == 1
+        row = await repo.get("active-low")
+        assert row is not None and row["status"] == "DISMISSED"
+
+        # 20 分钟后重激活同一 signal_key，created_at_ms 必须刷新为新时刻
+        reactivate_ms = base_ms + 1_200_000
+        re_cand = SemiAutoSignalCandidate(
+            signal_id="ignored-id",
+            signal_key=low_cand.signal_key,
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="SOLUSDT",
+            pair_type="FF",
+            route=low_cand.route,
+            metrics={"open_spread_pct": 1.2, "net_edge_pct": 0.7},
+            red_flags=(),
+            score=65.0,
+            expires_at_ms=reactivate_ms + 180_000,
+            created_at_ms=reactivate_ms,
+        )
+        updated = await repo.upsert_actionable(re_cand, now_ms=reactivate_ms)
+        assert updated["created_at_ms"] == reactivate_ms
+        assert updated["expires_at_ms"] - updated["created_at_ms"] == 180_000
+    finally:
+        await db.close()
+
+
+def test_param_recommender_semantics_adaptive_caps_and_negative_basis_funding() -> None:
+    """验证金额语义纠偏、保守自适应封顶、变体跟随全局、归一化 global_defaults 与负基差深度锚。"""
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=UTC)
+    opp = _mk_opp("SOLUSDT", "bitget", "binance", open_pct=1.2, now=now)
+    # 模拟首尔现网全局配置：3000U / 20~30U / 5x / gc
+    prod_settings = AstroCardSettings(
+        max_trade_usdt=3000.0,
+        min_notional=20.0,
+        max_notional=30.0,
+        leverage=5,
+        card_variant="gc",
+    )
+    deep_ladder = NotionalLadderResult(
+        ok=True,
+        fetched_at_ms=int(now.timestamp() * 1000),
+        price_band_pct=0.2,
+        buy_depth_usdt=4000.0,
+        sell_depth_usdt=3500.0,
+        min_depth_usdt=3500.0,
+        buy_book_age_ms=100,
+        sell_book_age_ms=100,
+        max_positive_edge_usdt=650.0,
+        tiers=(
+            NotionalTierEvaluation(500.0, 500.0, 500.0, True, 100.0, 101.1, 1.1, 0.1, 0.15, 0.0, 0.95, 0.95),
+        ),
+    )
+    rec = recommend_astro_params(opp, card_settings=prod_settings, ladder=deep_ladder)
+    assert rec.card_variant == "gc"  # 跟随全局 gc 偏好
+    assert rec.leverage == 3  # 从 5x 保守收紧至 3x
+    assert rec.max_trade_usdt == 650.0  # 受盘口容量 650U 与 1000U 软顶约束
+    assert rec.min_notional == 20.0 and rec.max_notional == 30.0
+    assert rec.min_notional <= rec.max_notional <= rec.max_trade_usdt
+    assert rec.global_defaults["max_trade_usdt"] == 3000.0
+    assert rec.global_defaults["leverage"] == 5
+    assert rec.global_defaults["card_variant"] == "gc"
+
+    # 负基差 FUNDING_CARRY 下 max_positive_edge_usdt == 0 但 min_depth_usdt=4000，不得误报盘口未就绪
+    neg_opp = _mk_opp("SOLUSDT", "bitget", "binance", open_pct=-0.25, now=now)
+    neg_ladder = NotionalLadderResult(
+        ok=True,
+        fetched_at_ms=int(now.timestamp() * 1000),
+        price_band_pct=0.2,
+        buy_depth_usdt=5000.0,
+        sell_depth_usdt=4000.0,
+        min_depth_usdt=4000.0,
+        buy_book_age_ms=100,
+        sell_book_age_ms=100,
+        max_positive_edge_usdt=0.0,
+        tiers=(
+            NotionalTierEvaluation(500.0, 500.0, 500.0, True, 100.0, 99.75, -0.25, 0.0, 0.15, 0.60, 0.20, -0.40),
+        ),
+    )
+    rec_carry = recommend_astro_params(
+        neg_opp, strategy_type="FUNDING_CARRY", card_settings=prod_settings, ladder=neg_ladder
+    )
+    assert rec_carry.disable_close is True
+    assert rec_carry.max_trade_usdt == 1000.0  # min(3000, 1000, floor(4000*0.5))
+    assert not any("未就绪" in w for w in rec_carry.warnings)
+
+    # 脏全局配置（both + min_notional=0 + max_trade < max_notional）必须自动归一化防 422
+    dirty_settings = AstroCardSettings(
+        max_trade_usdt=10.0, min_notional=0.0, max_notional=50.0, leverage=1, card_variant="both"
+    )
+    rec_dirty = recommend_astro_params(opp, card_settings=dirty_settings, ladder=deep_ladder)
+    assert rec_dirty.min_notional > 0
+    assert rec_dirty.min_notional <= rec_dirty.max_notional <= rec_dirty.max_trade_usdt
+    assert rec_dirty.global_defaults["card_variant"] in ("non_gc", "gc")
+    assert rec_dirty.global_defaults["min_notional"] > 0
+    assert rec_dirty.global_defaults["max_notional"] <= rec_dirty.global_defaults["max_trade_usdt"]
+
+    # build_authoritative_paused_pair 硬拦截 单笔最大额 > 总仓位上限
+    pair_bad, errs = build_authoritative_paused_pair(
+        pair_type="FR", pair_name="SOL-SOL", buy_exchange="bitget", sell_exchange="binance",
+        card_variant="gc", open_spread_pct=1.0, close_spread_pct=0.1,
+        max_trade_usdt=20, min_notional=10, max_notional=50, leverage=2,
+    )
+    assert pair_bad is None
+    assert any("单笔最大额不能大于总仓位上限" in e for e in errs)
+
+
+@pytest.mark.asyncio
+async def test_create_paused_persists_card_id_and_is_cancel_safe() -> None:
+    """P0-1 / P1-1 验证：CREATE_PAUSED 提取并持久化 card_id，幂等重入带分区提示，且后查中断不污染 confirmed 状态。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        token = "c" * 64
+        totp = base64.b32encode(b"12345678901234567890").decode()
+        app = FastAPI()
+        app.state.db = db
+        app.state.settings = Settings(
+            environment="test",
+            dashboard_password="pw",
+            dashboard_totp_secret=totp,
+            dashboard_api_token=token,
+            astro_draft_hmac_secret="hmac-k",
+            astro_dry_run_only=False,
+            astro_manual_card_create=True,
+        )
+
+        class _ClientWithPostLookup:
+            def __init__(self, cancel_post_list: bool = False) -> None:
+                self.cards: list[dict[str, Any]] = []
+                self.cancel_post_list = cancel_post_list
+                self.list_calls = 0
+
+            async def list_pairs(self):
+                self.list_calls += 1
+                if self.cancel_post_list and self.list_calls >= 3:
+                    raise asyncio.CancelledError("client disconnected during post-lookup")
+                return [dict(c) for c in self.cards]
+
+            async def add_pair(self, pair: dict[str, Any]):
+                created = dict(pair)
+                created["id"] = "GRoy9NFovQ"
+                self.cards.append(created)
+                return None  # 模拟 SDK add_pair 不直接返回 id，靠后查提取
+
+        # 场景 A：正常创建 -> 回查拿到 GRoy9NFovQ -> 写入 SQLite expected_card_id -> 内存淘汰后幂等重入仍返回完整 card_id 与分区提示
+        fake = _ClientWithPostLookup()
+        app.state.astro_client = fake
+        app.state.astro_alert_service = AstroAlertService(fake, app.state.settings)  # type: ignore[arg-type]
+        app.state.astro_alert_service.attempts = AstroCardAttemptRepository(db)
+        app.state.astro_draft_store = AstroDraftStore(db=db)
+        app.include_router(routes_astro.router, prefix="/api", dependencies=[Depends(require_dashboard_password)])
+
+        client = TestClient(app)
+        hdr = {"x-api-token": token}
+        prev = client.post(
+            "/api/astro/drafts/preview",
+            headers=hdr,
+            json={
+                "symbol": "SOLUSDT", "pair_type": "FR", "pair_name": "SOL-SOL",
+                "buy_exchange": "bitget", "sell_exchange": "binance", "card_variant": "gc",
+                "open_spread_pct": 1.2, "close_spread_pct": 0.2,
+                "max_trade_usdt": 500, "min_notional": 20, "max_notional": 30, "leverage": 3,
+            },
+        )
+        assert prev.status_code == 200, prev.text
+        draft_id = prev.json()["draft_id"]
+
+        cfm = client.post(
+            f"/api/astro/drafts/{draft_id}/confirm",
+            headers=hdr,
+            json={"confirm_pair_name": "SOL-SOL", "expected_action": "CREATE_PAUSED", "dry_run": False},
+        )
+        assert cfm.status_code == 200, cfm.text
+        body = cfm.json()
+        assert body["card_id"] == "GRoy9NFovQ"
+        assert body["pair_type"] == "FR"
+        assert body["buy_ex"] == "bitget" and body["sell_ex"] == "gc-binance"
+        assert "FR" in body["astro_section_hint"]
+        assert "GRoy9NFovQ" in body["message"]
+
+        # 清空内存缓存，模拟重启从 SQLite 回读 -> 幂等重入仍保留 expected_card_id
+        app.state.astro_draft_store._items.clear()
+        cfm2 = client.post(
+            f"/api/astro/drafts/{draft_id}/confirm",
+            headers=hdr,
+            json={"confirm_pair_name": "SOL-SOL", "expected_action": "CREATE_PAUSED", "dry_run": False},
+        )
+        assert cfm2.status_code == 200
+        body2 = cfm2.json()
+        assert body2["already_confirmed"] is True
+        assert body2["card_id"] == "GRoy9NFovQ"
+        assert body2["pair_type"] == "FR"
+
+        # 场景 B：add_pair 成功后在后查 list_pairs 中被 CancelledError 中断 -> 双表必须已落盘 confirmed + created，绝不残留 submitting/unknown
+        fake_cancel = _ClientWithPostLookup(cancel_post_list=True)
+        app.state.astro_client = fake_cancel
+        app.state.astro_alert_service = AstroAlertService(fake_cancel, app.state.settings)  # type: ignore[arg-type]
+        app.state.astro_alert_service.attempts = AstroCardAttemptRepository(db)
+        prev_b = client.post(
+            "/api/astro/drafts/preview",
+            headers=hdr,
+            json={
+                "symbol": "ETHUSDT", "pair_type": "FR", "pair_name": "ETH-ETH",
+                "buy_exchange": "bitget", "sell_exchange": "bybit", "card_variant": "non_gc",
+                "open_spread_pct": 1.1, "close_spread_pct": 0.2,
+                "max_trade_usdt": 300, "min_notional": 20, "max_notional": 30, "leverage": 2,
+            },
+        )
+        assert prev_b.status_code == 200
+        draft_b_id = prev_b.json()["draft_id"]
+
+        from starlette.requests import Request
+        from app.api.routes_astro import AstroDraftConfirmRequest, execute_confirm_paused_draft
+
+        fake_req = Request({"type": "http", "app": app, "headers": []})
+        with pytest.raises(asyncio.CancelledError):
+            await execute_confirm_paused_draft(
+                fake_req,
+                draft_b_id,
+                AstroDraftConfirmRequest(confirm_pair_name="ETH-ETH", expected_action="CREATE_PAUSED", dry_run=False),
+                allowed_sources=frozenset({"web_session"}),
+            )
+        app.state.astro_draft_store._items.clear()
+        reloaded = await app.state.astro_draft_store.get_async(draft_b_id)
+        assert reloaded is not None and reloaded.status == "confirmed"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_depth_candidate_incumbent_priority_prevents_quota_false_dismiss() -> None:
+    """跨币 depth20 配额卡边界时，同币现存 ACTIVE 路线必须优先于同币挑战路线送检，防止绕过 <5 分防抖被误撤。"""
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        now = datetime(2026, 12, 16, 10, 30, tzinfo=UTC)
+        now_s = int(now.timestamp())
+        now_ms = now_s * 1000
+
+        baseline = RollingSpreadBaseline()
+        for sym, buy_ex, sell_ex in [
+            ("ETHUSDT", "binance", "bybit"),
+            ("SOLUSDT", "bitget", "binance"),
+            ("SOLUSDT", "bitget", "okx"),
+        ]:
+            rk = baseline_route_key("FF", sym, buy_ex, "future", sell_ex, "future")
+            for idx in range(25):
+                baseline.observe(rk, 0.05 + (idx % 3) * 0.02, now_s - 3600 + idx * 120)
+
+        # 预先落库一条 SOLUSDT 现存 ACTIVE 路线（bitget→binance）
+        incumbent_key = signal_key_for_route(
+            "SPREAD_REVERSION", "FF", "SOLUSDT", "bitget", "future", "binance", "future"
+        )
+        incumbent_cand = SemiAutoSignalCandidate(
+            signal_id="sol-incumbent",
+            signal_key=incumbent_key,
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="SOLUSDT",
+            pair_type="FF",
+            route={
+                "symbol": "SOLUSDT",
+                "pair_type": "FF",
+                "buy_exchange": "bitget",
+                "buy_market_type": "future",
+                "sell_exchange": "binance",
+                "sell_market_type": "future",
+            },
+            metrics={"open_spread_pct": 1.10, "net_edge_pct": 0.90},
+            red_flags=(),
+            score=78.0,
+            expires_at_ms=now_ms + 300_000,
+            created_at_ms=now_ms - 60_000,
+        )
+        await repo.upsert_actionable(incumbent_cand, now_ms=now_ms - 60_000)
+
+        checked_order: list[tuple[str, str, str]] = []
+
+        class _OrderValidator:
+            async def evaluate_notional_ladder(self, opp, risk_settings, notionals=(500.0,), leg_timeout_seconds=2.0):
+                checked_order.append((opp.symbol, opp.buy_exchange, opp.sell_exchange))
+                net = 0.85 if opp.sell_exchange == "binance" else 0.90
+                return NotionalLadderResult(
+                    ok=True,
+                    fetched_at_ms=now_ms,
+                    price_band_pct=0.2,
+                    buy_depth_usdt=4000.0,
+                    sell_depth_usdt=4000.0,
+                    min_depth_usdt=4000.0,
+                    buy_book_age_ms=80,
+                    sell_book_age_ms=80,
+                    max_positive_edge_usdt=3000.0,
+                    tiers=(
+                        NotionalTierEvaluation(
+                            500.0, 500.0, 500.0, True, 100.0, 101.0, 1.0, 0.1, 0.1, 0.0, net, net
+                        ),
+                    ),
+                )
+
+        # ETHUSDT 粗排最高占掉第 1 个配额；SOLUSDT 挑战路线粗排高于现存路线，但 max_depth_checks_per_round=2
+        opps = [
+            _mk_opp("ETHUSDT", "binance", "bybit", open_pct=2.20, now=now),
+            _mk_opp("SOLUSDT", "bitget", "okx", open_pct=1.45, now=now),
+            _mk_opp("SOLUSDT", "bitget", "binance", open_pct=1.15, now=now),
+        ]
+        markets = [
+            _mk_market("binance", "ETHUSDT", bid=3000.0, ask=3000.5, now=now),
+            _mk_market("bybit", "ETHUSDT", bid=3066.0, ask=3066.5, now=now),
+            _mk_market("okx", "ETHUSDT", bid=3000.0, ask=3000.5, now=now),
+            _mk_market("bitget", "SOLUSDT", bid=100.0, ask=100.05, now=now),
+            _mk_market("binance", "SOLUSDT", bid=101.15, ask=101.20, now=now),
+            _mk_market("okx", "SOLUSDT", bid=101.45, ask=101.50, now=now),
+            _mk_market("bybit", "SOLUSDT", bid=100.0, ask=100.05, now=now),
+        ]
+        engine = SemiSignalEngine(
+            baseline=baseline,
+            event_intel=EventIntelContextReader(""),
+            orderbook_validator=_OrderValidator(),  # type: ignore[arg-type]
+            repo=repo,
+            thresholds=SemiSignalThresholds(
+                max_depth_checks_per_round=2,
+                max_depth_checks_per_symbol=2,
+                route_switch_score_margin=5.0,
+            ),
+        )
+        winners = await engine.evaluate_spread_opportunities(opps, markets, RiskSettings(), now=now)
+        # 第 2 个配额必须给 SOLUSDT 现存 ACTIVE 路线（bitget→binance），绝不能让挑战路线抢占配额误撤旧卡
+        assert checked_order == [
+            ("ETHUSDT", "binance", "bybit"),
+            ("SOLUSDT", "bitget", "binance"),
+        ]
+        sol_winner = next(w for w in winners if w.symbol == "SOLUSDT")
+        assert sol_winner.signal_key == incumbent_key
+        inc_row = await repo.get("sol-incumbent")
+        assert inc_row is not None and inc_row["status"] == "ACTIVE"
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_backfill_sql_filters_double_null_volume_and_excluded_exchanges_before_row_limit() -> None:
+    """backfill_from_history 必须在 SQL 层过滤双 NULL 成交额与 excluded_exchanges，避免耗尽 max_rows 配额截断有效基线。"""
+    db = await connect_database(":memory:")
+    try:
+        await db.execute(
+            """
+            CREATE TABLE opportunity_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                opportunity_id TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                type TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                buy_exchange TEXT NOT NULL,
+                buy_market_type TEXT NOT NULL,
+                sell_exchange TEXT NOT NULL,
+                sell_market_type TEXT NOT NULL,
+                open_spread_scaled INTEGER,
+                buy_volume_24h_usdt REAL,
+                sell_volume_24h_usdt REAL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE market_invalid_opportunities (
+                opportunity_id TEXT NOT NULL,
+                observed_at TEXT NOT NULL
+            )
+            """
+        )
+        now = datetime.now(UTC)
+        rows = [
+            # 5 条更早的 aster 排除所记录
+            *[
+                ("o-aster", (now - timedelta(minutes=60 - i)).isoformat(), "FF", "EVAAUSDT", "bitget", "future", "aster", "future", 15000, 900_000.0, 900_000.0)
+                for i in range(5)
+            ],
+            # 3 条双腿成交额同时为 NULL 的记录
+            *[
+                ("o-null", (now - timedelta(minutes=50 - i)).isoformat(), "FF", "NULLUSDT", "binance", "future", "bybit", "future", 12000, None, None)
+                for i in range(3)
+            ],
+            # 2 条较近的有效记录（含 1 条单腿 NULL + 单腿达标，1 条双腿达标，跨不同采样桶）
+            ("o-ok1", (now - timedelta(minutes=20)).isoformat(), "FF", "SOLUSDT", "binance", "future", "bybit", "future", 8000, 600_000.0, None),
+            ("o-ok2", (now - timedelta(minutes=5)).isoformat(), "FF", "SOLUSDT", "binance", "future", "bybit", "future", 9000, 800_000.0, 900_000.0),
+        ]
+        await db.executemany(
+            """
+            INSERT INTO opportunity_history (
+                opportunity_id, observed_at, type, symbol,
+                buy_exchange, buy_market_type, sell_exchange, sell_market_type,
+                open_spread_scaled, buy_volume_24h_usdt, sell_volume_24h_usdt
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        await db.commit()
+
+        baseline = RollingSpreadBaseline()
+        loaded = await baseline.backfill_from_history(
+            db,
+            min_volume_24h_usdt=50_000.0,
+            excluded_exchanges=frozenset({"aster"}),
+            max_rows=2,
+        )
+        assert loaded == 2
+        ok_key = baseline_route_key("FF", "SOLUSDT", "binance", "future", "bybit", "future")
+        aster_key = baseline_route_key("FF", "EVAAUSDT", "bitget", "future", "aster", "future")
+        null_key = baseline_route_key("FF", "NULLUSDT", "binance", "future", "bybit", "future")
+        now_s = int(now.timestamp())
+        assert baseline.stats(ok_key, now_s=now_s).sample_count == 2
+        assert baseline.stats(aster_key, now_s=now_s).sample_count == 0
+        assert baseline.stats(null_key, now_s=now_s).sample_count == 0
+    finally:
+        await db.close()

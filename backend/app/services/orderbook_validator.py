@@ -49,6 +49,7 @@ class NotionalTierEvaluation:
     cost_pct: float
     funding_edge_pct: float
     net_edge_pct: float | None
+    spread_net_edge_pct: float | None = None
 
 
 @dataclass(frozen=True)
@@ -368,11 +369,13 @@ class OrderBookDepthValidator:
                 )
                 exec_open: float | None = None
                 slip_loss: float | None = None
+                spread_net_edge: float | None = None
                 net_edge: float | None = None
                 if buy_fill.vwap is not None and sell_fill.vwap is not None and buy_fill.vwap > 0:
                     exec_open = (sell_fill.vwap - buy_fill.vwap) / buy_fill.vwap * 100.0
                     slip_loss = opportunity.open_spread_pct - exec_open
-                    net_edge = exec_open - cost + funding_edge
+                    spread_net_edge = exec_open - cost
+                    net_edge = spread_net_edge + funding_edge
                 tiers.append(
                     NotionalTierEvaluation(
                         notional_usdt=notional,
@@ -386,6 +389,7 @@ class OrderBookDepthValidator:
                         cost_pct=cost,
                         funding_edge_pct=funding_edge,
                         net_edge_pct=net_edge,
+                        spread_net_edge_pct=spread_net_edge,
                     )
                 )
             max_pos_usdt = _max_positive_edge_notional(

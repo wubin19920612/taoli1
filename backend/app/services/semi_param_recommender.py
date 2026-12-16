@@ -1,8 +1,8 @@
 """半自动研判台策略自适应 Astro 参数推荐引擎（防追低成本线下单、负基差强保 open > close、禁 both 双建）。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from math import isfinite
+from dataclasses import dataclass, field
+from math import floor, isfinite
 from typing import Any
 
 from app.models.astro import AstroFuturesCardType
@@ -41,6 +41,7 @@ class RecommendedAstroParams:
     warnings: tuple[str, ...]
     regression_value: str = "1"
     can_create_paused: bool = True
+    global_defaults: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +62,7 @@ class RecommendedAstroParams:
             "can_create_paused": self.can_create_paused,
             "rationale": list(self.rationale),
             "warnings": list(self.warnings),
+            "global_defaults": dict(self.global_defaults),
         }
 
 
@@ -216,18 +218,82 @@ def recommend_astro_params(
             strategy_intent = "REVERSE_FUNDING_CAPTURE"
             warnings.append("开仓条件为负值，已自动锁定 disableClose=True")
 
-    # 5) 金额与杠杆安全边界及深度容量提示
-    leverage = max(1, min(int(settings.leverage), max(1, int(max_leverage_limit))))
-    max_trade_usdt = float(settings.max_trade_usdt)
-    min_notional = float(settings.min_notional)
-    max_notional = max(min_notional, float(settings.max_notional))
+    # 5) Astro 真实语义金额与杠杆保守自适应（maxTradeUSDT=总仓位上限，min/maxNotional=单笔拆单额）
+    # 严格自顶向下单调钳位，100% 保证 0 < min_notional <= max_notional <= max_trade_usdt
+    semi_max_trade_cap = 1000.0
+    semi_conservative_lev_cap = 3
+    lev_ceiling = max(1, int(max_leverage_limit))
+    global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
+    leverage = max(1, min(global_leverage, semi_conservative_lev_cap))
+    if global_leverage > leverage:
+        rationale.append(f"半自动默认杠杆已从全局 {global_leverage}x 保守收紧至 {leverage}x（可按需手动调高）")
 
-    if ladder is not None and ladder.ok and ladder.max_positive_edge_usdt > 0:
-        safe_cap = ladder.max_positive_edge_usdt * 0.30
-        if max_trade_usdt > safe_cap:
-            warnings.append(
-                f"当前单次下单 {max_trade_usdt:.0f}U 高于盘口正边际容量({ladder.max_positive_edge_usdt:.0f}U) 的 30%（建议 ≤ {max(10.0, safe_cap):.0f}U）"
-            )
+    raw_g_mt = float(settings.max_trade_usdt) if isfinite(settings.max_trade_usdt) else 100.0
+    raw_g_mx = float(settings.max_notional) if isfinite(settings.max_notional) else 20.0
+    raw_g_mn = float(settings.min_notional) if isfinite(settings.min_notional) else 10.0
+    # 归一化全局快照：避免历史旧标签填反或 min_notional=0 导致一键套用全局配置触发 422
+    g_mt = max(10.0, raw_g_mt)
+    g_mx = min(g_mt, max(10.0, raw_g_mx))
+    g_mn = min(g_mx, max(5.0, raw_g_mn if raw_g_mn > 0 else 10.0))
+
+    base_cap = min(g_mt, semi_max_trade_cap)
+    is_carry_mode = strategy_type == "FUNDING_CARRY" or strategy_intent == "REVERSE_FUNDING_CAPTURE" or open_pct < 0
+    has_depth = False
+    cap_anchor = 0.0
+    if ladder is not None and ladder.ok:
+        if is_carry_mode:
+            # 负基差/吃息模式下 max_positive_edge_usdt 可为 0，改用双腿深度一半作容量锚，避免误判盘口未就绪
+            min_depth = float(ladder.min_depth_usdt or 0.0)
+            cap_anchor = max(float(ladder.max_positive_edge_usdt or 0.0), min_depth * 0.5)
+            has_depth = cap_anchor > 0
+            if has_depth:
+                depth_cap = max(10.0, floor(cap_anchor / 10.0) * 10.0)
+            else:
+                depth_cap = min(base_cap, 100.0)
+                warnings.append("当前盘口深度不足，已将总仓位上限收缩至保守观察额度")
+        else:
+            pos_cap = float(ladder.max_positive_edge_usdt or 0.0)
+            if pos_cap > 0:
+                cap_anchor = pos_cap
+                has_depth = True
+                depth_cap = max(10.0, floor(pos_cap / 10.0) * 10.0)
+            else:
+                depth_cap = min(base_cap, 100.0)
+                warnings.append("当前盘口扣费后正边际容量为 0，已收缩至最小观察仓位")
+    else:
+        depth_cap = min(base_cap, 200.0)
+        warnings.append("实时盘口深度未就绪，总仓位上限已保守收缩至 ≤ 200U")
+
+    max_trade_usdt = max(10.0, min(base_cap, depth_cap))
+    if has_depth:
+        slice_cap = max(10.0, floor((cap_anchor * 0.30) / 5.0) * 5.0)
+    else:
+        slice_cap = max_trade_usdt
+    max_notional = min(g_mx, max_trade_usdt, slice_cap)
+    min_notional = min(g_mn, max_notional)
+
+    if max_trade_usdt < g_mt:
+        rationale.append(
+            f"总仓位上限按盘口容量与半自动 1000U 软顶自适应收缩：{g_mt:.0f}U → {max_trade_usdt:.0f}U"
+        )
+    if has_depth and max_notional < g_mx:
+        rationale.append(
+            f"单笔最大拆单额受盘口容量 30%({slice_cap:.0f}U) 约束调整为 {max_notional:.0f}U"
+        )
+
+    global_defaults = {
+        "max_trade_usdt": round(g_mt, 2),
+        "min_notional": round(g_mn, 2),
+        "max_notional": round(g_mx, 2),
+        "leverage": global_leverage,
+        "card_variant": chosen_variant,
+        "normalized": (
+            raw_g_mt != g_mt
+            or raw_g_mx != g_mx
+            or raw_g_mn != g_mn
+            or settings.card_variant not in ("non_gc", "gc")
+        ),
+    }
 
     return RecommendedAstroParams(
         strategy_type=strategy_type,
@@ -239,12 +305,13 @@ def recommend_astro_params(
         open_spread_pct=open_pct,
         close_spread_pct=close_pct,
         disable_close=disable_close,
-        max_trade_usdt=max_trade_usdt,
-        min_notional=min_notional,
-        max_notional=max_notional,
+        max_trade_usdt=round(max_trade_usdt, 2),
+        min_notional=round(min_notional, 2),
+        max_notional=round(max_notional, 2),
         leverage=leverage,
         rationale=tuple(rationale),
         warnings=tuple(dict.fromkeys(warnings)),
         regression_value=regression_value,
         can_create_paused=can_create_paused,
+        global_defaults=global_defaults,
     )
