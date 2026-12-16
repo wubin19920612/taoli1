@@ -817,7 +817,14 @@ export function AstroDraftDrawer({
               </label>
 
               <label className="triage-field">
-                <span>清仓价差 (%)</span>
+                <span>
+                  清仓价差 (%)
+                  {form.disable_close || (isFiniteNum(form.open_spread_pct) && form.open_spread_pct < 0) ? (
+                    <Tag color="orange" style={{ marginLeft: 6 }}>
+                      已禁清（占位值，不触发自动平仓）
+                    </Tag>
+                  ) : null}
+                </span>
                 <InputNumber
                   style={{ width: "100%" }}
                   step={0.05}
@@ -1019,6 +1026,11 @@ export function AstroDraftDrawer({
                 <Descriptions.Item label="清仓阈值 (closePosition)">
                   <strong>{String(previewDraft.authoritative_pair.closePosition ?? "—")}</strong>
                   <Typography.Text type="secondary"> ({previewDraft.close_spread_pct}%)</Typography.Text>
+                  {previewDraft.authoritative_pair.disableClose ? (
+                    <Tag color="orange" style={{ marginLeft: 6 }}>
+                      已禁清（占位值，不触发自动平仓）
+                    </Tag>
+                  ) : null}
                 </Descriptions.Item>
                 <Descriptions.Item label="安全状态锁">
                   <Tag color="blue">status=false</Tag>

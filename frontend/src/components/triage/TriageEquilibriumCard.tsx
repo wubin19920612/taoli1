@@ -388,7 +388,14 @@ export function TriageEquilibriumCard({
                 </div>
                 <div className="triage-eq-preset-nums triage-mono">
                   <span>开 <strong>{fmtPct(preset.open_spread_pct)}</strong></span>
-                  <span>清 <strong>{fmtPct(preset.close_spread_pct)}</strong></span>
+                  <span>
+                    清 <strong>{fmtPct(preset.close_spread_pct)}</strong>
+                    {preset.disable_close ? (
+                      <Tag color="orange" style={{ marginLeft: 4 }}>
+                        已禁清（占位值）
+                      </Tag>
+                    ) : null}
+                  </span>
                   <span>BE {fmtPct(preset.breakeven_open_pct)}</span>
                   <span>跨结BE {fmtPct(preset.cross_settlement_breakeven_pct)}</span>
                 </div>

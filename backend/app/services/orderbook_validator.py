@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import math
 from time import monotonic
 from typing import Protocol, Sequence
 
@@ -13,6 +14,87 @@ from app.services.alert_metrics import funding_edge_pct
 from app.services.market_labels import market_leg_label
 
 EPSILON = 1e-9
+# 仅合约深度接口以「张数」返回的交易所才允许在适配器未换算时按 opportunity 合约面值兜底换算；
+# Bitget sizeMultiplier 为下单步长而非合约面值，绝不可乘算。
+CONTRACT_UNIT_FUTURE_EXCHANGES: frozenset[str] = frozenset({"gate", "okx", "htx"})
+
+
+def _normalize_orderbook_units(
+    book: OrderBookSnapshot | None,
+    *,
+    exchange: str,
+    market_type: MarketType,
+    contract_size_multiplier: float | None,
+    price_multiplier: float = 1.0,
+) -> OrderBookSnapshot | None:
+    """统一将订单簿规整到「单币报价 + 标的数量」量纲（张数转币数 + 跨倍率/别名价格倍率归一），防双乘。"""
+    if book is None:
+        return None
+    bids = book.bids
+    asks = book.asks
+    contract_applied = book.contract_size_applied
+    price_applied = book.price_multiplier_applied
+    changed = False
+
+    if (
+        not contract_applied
+        and market_type == MarketType.FUTURE
+        and exchange.lower() in CONTRACT_UNIT_FUTURE_EXCHANGES
+        and contract_size_multiplier is not None
+        and math.isfinite(contract_size_multiplier)
+        and contract_size_multiplier > 0
+    ):
+        if abs(contract_size_multiplier - 1.0) > EPSILON:
+            bids = [
+                OrderBookLevel(price=level.price, size=level.size * contract_size_multiplier)
+                for level in bids
+                if math.isfinite(level.size * contract_size_multiplier)
+                and level.size * contract_size_multiplier > 0
+            ]
+            asks = [
+                OrderBookLevel(price=level.price, size=level.size * contract_size_multiplier)
+                for level in asks
+                if math.isfinite(level.size * contract_size_multiplier)
+                and level.size * contract_size_multiplier > 0
+            ]
+        contract_applied = True
+        changed = True
+
+    if (
+        not price_applied
+        and math.isfinite(price_multiplier)
+        and price_multiplier > 0
+    ):
+        if abs(price_multiplier - 1.0) > EPSILON:
+            bids = [
+                OrderBookLevel(price=level.price * price_multiplier, size=level.size / price_multiplier)
+                for level in bids
+                if math.isfinite(level.price * price_multiplier)
+                and level.price * price_multiplier > 0
+                and math.isfinite(level.size / price_multiplier)
+                and level.size / price_multiplier > 0
+            ]
+            asks = [
+                OrderBookLevel(price=level.price * price_multiplier, size=level.size / price_multiplier)
+                for level in asks
+                if math.isfinite(level.price * price_multiplier)
+                and level.price * price_multiplier > 0
+                and math.isfinite(level.size / price_multiplier)
+                and level.size / price_multiplier > 0
+            ]
+            price_applied = True
+            changed = True
+
+    if not changed:
+        return book
+    return book.model_copy(
+        update={
+            "bids": bids,
+            "asks": asks,
+            "contract_size_applied": contract_applied,
+            "price_multiplier_applied": price_applied,
+        }
+    )
 
 
 class OrderBookAdapter(Protocol):
@@ -73,6 +155,11 @@ class NotionalLadderResult:
     reverse_fully_filled: bool = False
     reverse_min_depth_usdt: float | None = None
     top_open_pct: float | None = None
+    # 同一次 depth20 快照的顶档买卖价（供平衡点引擎用同快照中点分母精确计算滑点，杜绝跨快照行情波动污染）
+    top_buy_ask: float | None = None
+    top_sell_bid: float | None = None
+    reverse_top_buy_ask: float | None = None
+    reverse_top_sell_bid: float | None = None
 
 
 def _apply_funding_override(
@@ -126,6 +213,10 @@ def _apply_funding_override(
         reverse_fully_filled=result.reverse_fully_filled,
         reverse_min_depth_usdt=result.reverse_min_depth_usdt,
         top_open_pct=result.top_open_pct,
+        top_buy_ask=result.top_buy_ask,
+        top_sell_bid=result.top_sell_bid,
+        reverse_top_buy_ask=result.reverse_top_buy_ask,
+        reverse_top_sell_bid=result.reverse_top_sell_bid,
     )
 
 
@@ -321,9 +412,13 @@ class OrderBookDepthValidator:
             opportunity.buy_exchange.lower(),
             opportunity.buy_market_type.value,
             opportunity.buy_raw_symbol or opportunity.symbol,
+            opportunity.buy_contract_size_multiplier,
+            opportunity.buy_price_multiplier,
             opportunity.sell_exchange.lower(),
             opportunity.sell_market_type.value,
             opportunity.sell_raw_symbol or opportunity.symbol,
+            opportunity.sell_contract_size_multiplier,
+            opportunity.sell_price_multiplier,
             round(band_pct, 6),
             normalized_notionals,
         )
@@ -381,14 +476,26 @@ class OrderBookDepthValidator:
                 blockers.append(f"买入侧订单簿请求失败：{buy_leg}，{_exception_message(buy_res)}")
                 buy_book = None
             else:
-                buy_book = buy_res
+                buy_book = _normalize_orderbook_units(
+                    buy_res,
+                    exchange=opportunity.buy_exchange,
+                    market_type=opportunity.buy_market_type,
+                    contract_size_multiplier=opportunity.buy_contract_size_multiplier,
+                    price_multiplier=opportunity.buy_price_multiplier,
+                )
             if isinstance(sell_res, BaseException):
                 if not isinstance(sell_res, Exception):
                     raise sell_res
                 blockers.append(f"卖出侧订单簿请求失败：{sell_leg}，{_exception_message(sell_res)}")
                 sell_book = None
             else:
-                sell_book = sell_res
+                sell_book = _normalize_orderbook_units(
+                    sell_res,
+                    exchange=opportunity.sell_exchange,
+                    market_type=opportunity.sell_market_type,
+                    contract_size_multiplier=opportunity.sell_contract_size_multiplier,
+                    price_multiplier=opportunity.sell_price_multiplier,
+                )
 
             if not blockers:
                 if buy_book is None or not buy_book.asks:
@@ -479,6 +586,8 @@ class OrderBookDepthValidator:
                 and rev_sell_fill.vwap > 0
             )
             rev_min_depth = min(rev_buy_fill.depth_usdt, rev_sell_fill.depth_usdt)
+            rev_top_buy_ask = sell_book.asks[0].price if (sell_book.asks and sell_book.asks[0].price > 0) else None
+            rev_top_sell_bid = buy_book.bids[0].price if (buy_book.bids and buy_book.bids[0].price > 0) else None
             result = NotionalLadderResult(
                 ok=True,
                 fetched_at_ms=fetched_at_ms,
@@ -498,6 +607,10 @@ class OrderBookDepthValidator:
                 reverse_fully_filled=rev_fully_filled,
                 reverse_min_depth_usdt=rev_min_depth,
                 top_open_pct=round(top_open_pct, 4) if top_open_pct is not None else None,
+                top_buy_ask=top_buy_ask if top_buy_ask > 0 else None,
+                top_sell_bid=top_sell_bid if top_sell_bid > 0 else None,
+                reverse_top_buy_ask=rev_top_buy_ask,
+                reverse_top_sell_bid=rev_top_sell_bid,
             )
             if self.ladder_cache_ttl_seconds > 0:
                 self._ladder_cache[cache_key] = (monotonic(), result)
@@ -573,7 +686,13 @@ class OrderBookDepthValidator:
                 f"{buy_leg}，{_exception_message(buy_res)}"
             )
         else:
-            buy_book = buy_res
+            buy_book = _normalize_orderbook_units(
+                buy_res,
+                exchange=opportunity.buy_exchange,
+                market_type=opportunity.buy_market_type,
+                contract_size_multiplier=opportunity.buy_contract_size_multiplier,
+                price_multiplier=opportunity.buy_price_multiplier,
+            )
         if isinstance(sell_res, BaseException):
             if not isinstance(sell_res, Exception):
                 raise sell_res
@@ -582,7 +701,13 @@ class OrderBookDepthValidator:
                 f"{sell_leg}，{_exception_message(sell_res)}"
             )
         else:
-            sell_book = sell_res
+            sell_book = _normalize_orderbook_units(
+                sell_res,
+                exchange=opportunity.sell_exchange,
+                market_type=opportunity.sell_market_type,
+                contract_size_multiplier=opportunity.sell_contract_size_multiplier,
+                price_multiplier=opportunity.sell_price_multiplier,
+            )
         if blockers:
             return self._result(
                 opportunity,

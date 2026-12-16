@@ -1,4 +1,7 @@
+import asyncio
 from datetime import datetime
+import math
+from urllib.parse import quote
 
 from app.exchanges.base import (
     ExchangeAdapter,
@@ -41,6 +44,24 @@ class OKXAdapter(ExchangeAdapter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._last_known_intervals: dict[str, int] = {}
+        self._contract_multipliers: dict[str, float] = {}
+
+    def _cache_contract_multiplier(self, inst_id: str, value: float | None) -> float | None:
+        if value is None or not math.isfinite(value) or value <= 0:
+            return None
+        cache = getattr(self, "_contract_multipliers", None)
+        if isinstance(cache, dict):
+            cache[inst_id.upper()] = value
+        return value
+
+    def _get_cached_contract_multiplier(self, inst_id: str) -> float | None:
+        cache = getattr(self, "_contract_multipliers", None)
+        if not isinstance(cache, dict):
+            return None
+        value = cache.get(inst_id.upper())
+        if value is not None and math.isfinite(value) and value > 0:
+            return value
+        return None
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload = await self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT")
@@ -97,8 +118,9 @@ class OKXAdapter(ExchangeAdapter):
                         "premium_index_pct": premium * 100 if premium is not None else None,
                         "funding_formula_type": formula_type,
                         "funding_method": method,
-                        "contract_size_multiplier": contract_multipliers.get(
-                            row.raw_symbol
+                        "contract_size_multiplier": (
+                            contract_multipliers.get(row.raw_symbol)
+                            or self._get_cached_contract_multiplier(row.raw_symbol)
                         ),
                     }
                 )
@@ -117,16 +139,35 @@ class OKXAdapter(ExchangeAdapter):
         for item in rows if isinstance(rows, list) else []:
             if not isinstance(item, dict) or not item.get("instId"):
                 continue
-            contract_value = parse_float(item.get("ctVal"))
-            contract_multiple = parse_float(item.get("ctMult"))
-            multiplier = (
-                contract_value * contract_multiple
-                if contract_value is not None and contract_multiple is not None
-                else contract_value
-            )
-            if multiplier is not None and multiplier > 0:
-                multipliers[str(item["instId"])] = multiplier
+            multiplier = _parse_okx_contract_multiplier(item)
+            if multiplier is not None:
+                inst_id = str(item["instId"])
+                multipliers[inst_id] = multiplier
+                self._cache_contract_multiplier(inst_id, multiplier)
         return multipliers
+
+    async def _fetch_single_contract_multiplier(self, inst_id: str) -> float | None:
+        try:
+            payload = await asyncio.wait_for(
+                self.get_json(
+                    f"https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId={quote(inst_id, safe='')}"
+                ),
+                timeout=1.2,
+            )
+        except Exception:  # noqa: BLE001 - metadata failure must not hide a usable book.
+            return None
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        target = inst_id.upper()
+        for item in rows if isinstance(rows, list) else []:
+            if not isinstance(item, dict):
+                continue
+            row_id = str(item.get("instId", "")).upper()
+            if row_id and row_id != target:
+                continue
+            multiplier = _parse_okx_contract_multiplier(item)
+            if multiplier is not None:
+                return self._cache_contract_multiplier(inst_id, multiplier)
+        return None
 
     async def fetch_order_book(
         self,
@@ -136,9 +177,21 @@ class OKXAdapter(ExchangeAdapter):
         limit: int = 20,
     ) -> OrderBookSnapshot | None:
         inst_id = _inst_id(symbol, raw_symbol, market_type)
-        payload = await self.get_json(
-            f"https://www.okx.com/api/v5/market/books?instId={inst_id}&sz={limit}"
-        )
+        book_url = f"https://www.okx.com/api/v5/market/books?instId={inst_id}&sz={limit}"
+        if market_type == MarketType.SPOT:
+            payload = await self.get_json(book_url)
+            multiplier: float | None = 1.0
+            applied = True
+        else:
+            multiplier = self._get_cached_contract_multiplier(inst_id)
+            if multiplier is None:
+                payload, multiplier = await asyncio.gather(
+                    self.get_json(book_url),
+                    self._fetch_single_contract_multiplier(inst_id),
+                )
+            else:
+                payload = await self.get_json(book_url)
+            applied = multiplier is not None
         rows = payload.get("data", []) if isinstance(payload, dict) else []
         if not rows:
             return None
@@ -152,6 +205,8 @@ class OKXAdapter(ExchangeAdapter):
             bids=row.get("bids", []) if isinstance(row, dict) else [],
             asks=row.get("asks", []) if isinstance(row, dict) else [],
             timestamp=timestamp,
+            size_multiplier=multiplier if multiplier is not None else 1.0,
+            contract_size_applied=applied,
         )
 
     async def _fetch_funding_by_symbol(
@@ -207,6 +262,20 @@ class OKXAdapter(ExchangeAdapter):
                 )
             )
         return rows
+
+
+def _parse_okx_contract_multiplier(item: dict) -> float | None:
+    contract_value = parse_float(item.get("ctVal"))
+    contract_multiple = parse_float(item.get("ctMult"))
+    if contract_value is None or not math.isfinite(contract_value) or contract_value <= 0:
+        return None
+    if contract_multiple is not None:
+        if not math.isfinite(contract_multiple) or contract_multiple <= 0:
+            return None
+        multiplier = contract_value * contract_multiple
+    else:
+        multiplier = contract_value
+    return multiplier if (math.isfinite(multiplier) and multiplier > 0) else None
 
 
 def _funding_interval_hours(funding_time: datetime | None, next_funding_time: datetime | None) -> int | None:

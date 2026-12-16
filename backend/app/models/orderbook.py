@@ -19,6 +19,8 @@ class OrderBookSnapshot(BaseModel):
     asks: list[OrderBookLevel]
     timestamp: datetime
     timestamp_source: str = "received"
+    contract_size_applied: bool = False
+    price_multiplier_applied: bool = False
 
 
 class DepthValidationResult(BaseModel):

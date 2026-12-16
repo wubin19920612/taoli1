@@ -1,5 +1,7 @@
+import asyncio
 import math
 from datetime import UTC, datetime
+from urllib.parse import quote
 
 from app.exchanges.base import (
     ExchangeAdapter,
@@ -22,6 +24,24 @@ class GateAdapter(ExchangeAdapter):
         super().__init__(client)
         self.bbo_runtime = bbo_runtime
         self.batch_quotes_executable = batch_quotes_executable
+        self._contract_multipliers: dict[str, float] = {}
+
+    def _cache_contract_multiplier(self, contract: str, value: float | None) -> float | None:
+        if value is None or not math.isfinite(value) or value <= 0:
+            return None
+        cache = getattr(self, "_contract_multipliers", None)
+        if isinstance(cache, dict):
+            cache[contract.upper()] = value
+        return value
+
+    def _get_cached_contract_multiplier(self, contract: str) -> float | None:
+        cache = getattr(self, "_contract_multipliers", None)
+        if not isinstance(cache, dict):
+            return None
+        value = cache.get(contract.upper())
+        if value is not None and math.isfinite(value) and value > 0:
+            return value
+        return None
 
     def _merge_bbo(self, row: MarketSnapshot) -> MarketSnapshot:
         # Compatibility for callers with an existing snapshot. Collection uses
@@ -135,6 +155,11 @@ class GateAdapter(ExchangeAdapter):
                 now,
                 interval_hours,
             )
+            raw_multiplier = parse_float(contract_metadata.get("quanto_multiplier"))
+            contract_multiplier = (
+                self._cache_contract_multiplier(contract, raw_multiplier)
+                or self._get_cached_contract_multiplier(contract)
+            )
             fields = {
                 "symbol": symbol,
                 "base": base,
@@ -154,9 +179,7 @@ class GateAdapter(ExchangeAdapter):
                 "index_price": parse_float(item.get("index_price")),
                 "timestamp": now,
                 "raw_symbol": contract,
-                "contract_size_multiplier": parse_float(
-                    contract_metadata.get("quanto_multiplier")
-                ),
+                "contract_size_multiplier": contract_multiplier,
                 "data_source": "Gate public futures tickers + contracts",
                 "upstream_timestamp": parse_datetime_seconds(
                     item.get("time") or item.get("update_time")
@@ -178,9 +201,26 @@ class GateAdapter(ExchangeAdapter):
         raw = separated_usdt_symbol(symbol, "_", raw_symbol)
         if market_type == MarketType.SPOT:
             url = f"https://api.gateio.ws/api/v4/spot/order_book?currency_pair={raw}&limit={limit}"
+            payload = await self.get_json(url)
+            return order_book_snapshot(
+                exchange=self.name,
+                market_type=market_type,
+                symbol=symbol,
+                raw_symbol=raw,
+                bids=payload.get("bids", []) if isinstance(payload, dict) else [],
+                asks=payload.get("asks", []) if isinstance(payload, dict) else [],
+                size_multiplier=1.0,
+                contract_size_applied=True,
+            )
+        url = f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={raw}&limit={limit}"
+        multiplier = self._get_cached_contract_multiplier(raw)
+        if multiplier is None:
+            payload, multiplier = await asyncio.gather(
+                self.get_json(url),
+                self._fetch_single_contract_multiplier(raw),
+            )
         else:
-            url = f"https://api.gateio.ws/api/v4/futures/usdt/order_book?contract={raw}&limit={limit}"
-        payload = await self.get_json(url)
+            payload = await self.get_json(url)
         return order_book_snapshot(
             exchange=self.name,
             market_type=market_type,
@@ -188,7 +228,23 @@ class GateAdapter(ExchangeAdapter):
             raw_symbol=raw,
             bids=payload.get("bids", []) if isinstance(payload, dict) else [],
             asks=payload.get("asks", []) if isinstance(payload, dict) else [],
+            size_multiplier=multiplier if multiplier is not None else 1.0,
+            contract_size_applied=multiplier is not None,
         )
+
+    async def _fetch_single_contract_multiplier(self, contract: str) -> float | None:
+        try:
+            row = await asyncio.wait_for(
+                self.get_json(
+                    f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{quote(contract, safe='')}"
+                ),
+                timeout=1.2,
+            )
+        except Exception:  # noqa: BLE001 - metadata failure must not hide a usable book.
+            return None
+        if not isinstance(row, dict):
+            return None
+        return self._cache_contract_multiplier(contract, parse_float(row.get("quanto_multiplier")))
 
     async def _fetch_contract_info(self) -> dict[str, dict]:
         try:
@@ -197,4 +253,13 @@ class GateAdapter(ExchangeAdapter):
             return {}
         if not isinstance(data, list):
             return {}
-        return {item.get("name", ""): item for item in data if item.get("name")}
+        info: dict[str, dict] = {}
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not name:
+                continue
+            info[name] = item
+            self._cache_contract_multiplier(str(name), parse_float(item.get("quanto_multiplier")))
+        return info

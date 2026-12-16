@@ -1652,4 +1652,31 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("explicitly labels close spread as non-triggering placeholder when disable_close is true", async () => {
+    const base = makeDossier();
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        astro_context: {
+          ...base.astro_context,
+          recommended_params: {
+            ...base.astro_context.recommended_params!,
+            strategy_type: "FUNDING_CARRY",
+            strategy_intent: "REVERSE_FUNDING_CAPTURE",
+            open_spread_pct: 0.27,
+            close_spread_pct: 0.08,
+            disable_close: true
+          }
+        }
+      })
+    );
+
+    render(<TriagePage />);
+    expect(await screen.findByText(/已禁清（占位值，不触发自动平仓）/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /预览原地更新暂停卡|准备创建安全暂停卡/ }));
+    await waitFor(() => {
+      expect(screen.getAllByText(/已禁清（占位值，不触发自动平仓）/).length).toBeGreaterThanOrEqual(2);
+    });
+  });
 });

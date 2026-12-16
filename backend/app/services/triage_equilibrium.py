@@ -1169,7 +1169,8 @@ def _build_safe_preset(
     if safe_open < 0:
         disable_close = True
         intent = "REVERSE_FUNDING_CAPTURE"
-        safe_close = round(min(safe_close, safe_open - 0.50), 4)
+        if safe_close >= safe_open:
+            safe_close = round(safe_open - 0.05, 4)
         requires_manual_close_ack = True
         if not is_funding_carry:
             allow_one_click = False
@@ -1212,6 +1213,71 @@ def _build_safe_preset(
         manual_close_deadline_text=manual_close_deadline_text,
         note=note,
     )
+
+
+def _same_snapshot_open_slippage(
+    ladder: NotionalLadderResult,
+    ref_tier: Any,
+    *,
+    fallback_slip_pct: float,
+) -> float:
+    """严格基于同一次 depth20 快照计算开仓滑点（杜绝把跨快照行情波动误算为滑点，且未填满浅盘不低于保底滑点）。"""
+    floor_slip = max(0.0, float(fallback_slip_pct))
+    computed: float | None = None
+    if (
+        ladder.top_buy_ask is not None
+        and ladder.top_sell_bid is not None
+        and ref_tier.buy_vwap is not None
+        and ref_tier.sell_vwap is not None
+    ):
+        top_mid = _midpoint_spread_from_prices(float(ladder.top_buy_ask), float(ladder.top_sell_bid))
+        exec_mid = _midpoint_spread_from_prices(float(ref_tier.buy_vwap), float(ref_tier.sell_vwap))
+        if top_mid is not None and exec_mid is not None:
+            computed = max(0.0, top_mid - exec_mid)
+    if computed is None and ref_tier.slippage_loss_pct is not None and isfinite(float(ref_tier.slippage_loss_pct)):
+        computed = max(0.0, float(ref_tier.slippage_loss_pct))
+    if (
+        computed is None
+        and ladder.top_open_pct is not None
+        and isfinite(float(ladder.top_open_pct))
+        and ref_tier.executable_open_pct is not None
+        and isfinite(float(ref_tier.executable_open_pct))
+    ):
+        computed = max(0.0, float(ladder.top_open_pct) - float(ref_tier.executable_open_pct))
+    if computed is None:
+        return floor_slip
+    if not ref_tier.fully_filled:
+        return max(computed, floor_slip)
+    return computed
+
+
+def _same_snapshot_reverse_slippage(
+    ladder: NotionalLadderResult,
+    *,
+    fallback_slip_pct: float,
+) -> float:
+    """严格基于同一次 depth20 快照的反向顶档计算反手开仓滑点，不混用旧 ticker 价差；反向未吃满时不低于保底滑点。"""
+    floor_slip = max(0.0, float(fallback_slip_pct))
+    computed: float | None = None
+    if (
+        ladder.reverse_top_buy_ask is not None
+        and ladder.reverse_top_sell_bid is not None
+        and ladder.reverse_buy_vwap is not None
+        and ladder.reverse_sell_vwap is not None
+    ):
+        rev_top_mid = _midpoint_spread_from_prices(
+            float(ladder.reverse_top_buy_ask), float(ladder.reverse_top_sell_bid)
+        )
+        rev_exec_mid = _midpoint_spread_from_prices(
+            float(ladder.reverse_buy_vwap), float(ladder.reverse_sell_vwap)
+        )
+        if rev_top_mid is not None and rev_exec_mid is not None:
+            computed = max(0.0, rev_top_mid - rev_exec_mid)
+    if computed is None:
+        return floor_slip
+    if not ladder.reverse_fully_filled:
+        return max(computed, floor_slip)
+    return computed
 
 
 def _evaluate_reverse_direction(
@@ -1268,9 +1334,10 @@ def _evaluate_reverse_direction(
     w_now = max(0.0, float(opp.close_spread_pct) - float(opp.open_spread_pct))
 
     rev_round_trip_fee = 2.0 * (rev_opp.buy_fee_pct + rev_opp.sell_fee_pct)
-    if has_rev_book:
-        rev_exec_mid = _midpoint_spread_from_prices(float(ladder.reverse_buy_vwap), float(ladder.reverse_sell_vwap))  # type: ignore[arg-type]
-        rev_open_slip = max(0.0, rev_live_open_bbo - rev_exec_mid) if rev_exec_mid is not None else fee_settings.safety_slippage_pct
+    if has_rev_book and ladder is not None:
+        rev_open_slip = _same_snapshot_reverse_slippage(
+            ladder, fallback_slip_pct=fee_settings.safety_slippage_pct
+        )
         rev_close_slip = max(rev_open_slip, fee_settings.safety_slippage_pct)
     else:
         rev_open_slip = fee_settings.safety_slippage_pct
@@ -1689,17 +1756,16 @@ def analyze_route_equilibrium(
     )
     t_exp, t_worst = _select_hold_windows(hist, timeline, min_interval_hours=min_iv)
 
-    # 3) 统一 BBO 往返交易成本（P0-3：中点分母同口径算滑点，绝不双扣或负滑点）
+    # 3) 统一 BBO 往返交易成本（同一次 depth20 快照中点分母算滑点，绝不把跨快照行情波动误算为滑点或负滑点）
     round_trip_fee = 2.0 * (float(opp.buy_fee_pct) + float(opp.sell_fee_pct))
     ladder_500_filled = False
     open_slip = float(fees.safety_slippage_pct)
     if ladder is not None and ladder.ok and ladder.tiers:
         ref_tier = min(ladder.tiers, key=lambda t: abs(t.notional_usdt - 500.0))
         ladder_500_filled = bool(ref_tier.fully_filled)
-        if ref_tier.buy_vwap is not None and ref_tier.sell_vwap is not None:
-            exec_mid = _midpoint_spread_from_prices(ref_tier.buy_vwap, ref_tier.sell_vwap)
-            if exec_mid is not None:
-                open_slip = max(0.0, live_open_bbo - exec_mid)
+        open_slip = _same_snapshot_open_slippage(
+            ladder, ref_tier, fallback_slip_pct=fees.safety_slippage_pct
+        )
     close_slip = max(open_slip, float(fees.safety_slippage_pct))
     total_trade_cost = round_trip_fee + open_slip + close_slip
 

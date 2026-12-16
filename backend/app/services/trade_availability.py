@@ -288,19 +288,20 @@ def _book_metrics(
     ask_ceiling_01 = best_ask * 1.001 if best_ask is not None else None
     bid_floor_1 = best_bid * 0.99 if best_bid is not None else None
     ask_ceiling_1 = best_ask * 1.01 if best_ask is not None else None
+    size_scale = 1.0 if book.contract_size_applied else contract_size_multiplier
     bid_depth_01 = (
-        sum(row.price * row.size * contract_size_multiplier for row in bids if row.price >= bid_floor_01)
+        sum(row.price * row.size * size_scale for row in bids if row.price >= bid_floor_01)
         if bid_floor_01 is not None
         else None
     )
     ask_depth_01 = (
-        sum(row.price * row.size * contract_size_multiplier for row in asks if row.price <= ask_ceiling_01)
+        sum(row.price * row.size * size_scale for row in asks if row.price <= ask_ceiling_01)
         if ask_ceiling_01 is not None
         else None
     )
     bid_depth_1 = (
         sum(
-            row.price * row.size * contract_size_multiplier
+            row.price * row.size * size_scale
             for row in bids
             if row.price >= bid_floor_1
         )
@@ -308,7 +309,7 @@ def _book_metrics(
         else None
     )
     ask_depth_1 = (
-        sum(row.price * row.size * contract_size_multiplier for row in asks if row.price <= ask_ceiling_1)
+        sum(row.price * row.size * size_scale for row in asks if row.price <= ask_ceiling_1)
         if ask_ceiling_1 is not None
         else None
     )

@@ -102,6 +102,71 @@ def _select_single_variant(
     return chosen, tuple(variants)
 
 
+def _select_reference_vwap_open(
+    ladder: NotionalLadderResult | None,
+    *,
+    live_spread: float,
+    target_notional_usdt: float,
+) -> tuple[float, float | None, str]:
+    """从 depth20 阶梯中仅选用已填满（fully_filled）且匹配实际仓位档位的 VWAP；全部未填满时回退同快照顶档。"""
+    if ladder is None or not ladder.ok or not ladder.tiers:
+        return live_spread, None, "live_spread"
+    filled_tiers = [
+        t
+        for t in ladder.tiers
+        if t.fully_filled and t.executable_open_pct is not None and isfinite(t.executable_open_pct)
+    ]
+    if filled_tiers:
+        desired = min(500.0, max(10.0, float(target_notional_usdt)))
+        under_cap = [t for t in filled_tiers if t.notional_usdt <= 500.0 + 1e-6]
+        pool = under_cap if under_cap else filled_tiers
+        ref = min(pool, key=lambda t: (abs(t.notional_usdt - desired), t.notional_usdt))
+        return float(ref.executable_open_pct), float(ref.notional_usdt), "filled_tier"
+    if ladder.top_open_pct is not None and isfinite(ladder.top_open_pct):
+        return float(ladder.top_open_pct), None, "top_of_book"
+    return live_spread, None, "live_spread"
+
+
+def _anchor_carry_close_spread(
+    *,
+    open_pct: float,
+    equilibrium: EquilibriumAnalysis | None,
+    baseline: BaselineStats | None,
+    close_floor_pct: float,
+) -> tuple[float, str]:
+    """为禁清仓的吃息模式推导不误导的清仓线占位值：open<0 用最小步长，open>=0 优先锚定历史回归位。"""
+    min_step = 0.05
+    if open_pct < 0:
+        return round(open_pct - min_step, 4), f"最小步长 {min_step:.2f}% 占位"
+
+    eq_valid = equilibrium is not None and equilibrium.status in {"ok", "degraded"}
+    candidates: list[tuple[float | None, str]] = [
+        (
+            equilibrium.expected_exit_pct if eq_valid and equilibrium is not None else None,
+            "平衡点历史回归位",
+        ),
+        (
+            equilibrium.reversion_anchor_open_pct if eq_valid and equilibrium is not None else None,
+            "平衡点历史回归锚",
+        ),
+        (
+            baseline.p50 if baseline is not None else None,
+            "24h 中位数 P50",
+        ),
+        (
+            max(0.0, float(close_floor_pct)) if isfinite(close_floor_pct) else 0.0,
+            "归零回归参考位",
+        ),
+    ]
+    for candidate, label in candidates:
+        if candidate is None or not isfinite(candidate):
+            continue
+        rounded = round(float(candidate), 4)
+        if rounded < open_pct - 1e-6:
+            return rounded, label
+    return round(open_pct - min_step, 4), f"最小步长 {min_step:.2f}% 占位"
+
+
 def recommend_astro_params(
     opportunity: Opportunity,
     *,
@@ -164,14 +229,44 @@ def recommend_astro_params(
         can_create_paused = False
         warnings.append("当前交易所组合在 Astro 中暂无可用映射路线")
 
-    # 3) 提取双边手续费、实时可执行价差与逆风资费补偿
+    # 3) 先预估全局配置与盘口容量上限，再按实际仓位档位提取双边手续费、实时可执行价差与逆风资费补偿
+    semi_max_trade_cap = 1000.0
+    raw_g_mt = float(settings.max_trade_usdt) if isfinite(settings.max_trade_usdt) else 100.0
+    raw_g_mx = float(settings.max_notional) if isfinite(settings.max_notional) else 20.0
+    raw_g_mn = float(settings.min_notional) if isfinite(settings.min_notional) else 10.0
+    # 归一化全局快照：避免历史旧标签填反或 min_notional=0 导致一键套用全局配置触发 422
+    g_mt = max(10.0, raw_g_mt)
+    g_mx = min(g_mt, max(10.0, raw_g_mx))
+    g_mn = min(g_mx, max(5.0, raw_g_mn if raw_g_mn > 0 else 10.0))
+    base_cap = min(g_mt, semi_max_trade_cap)
+
+    if ladder is not None and ladder.ok:
+        if strategy_type == "FUNDING_CARRY":
+            est_anchor = max(float(ladder.max_positive_edge_usdt or 0.0), float(ladder.min_depth_usdt or 0.0) * 0.5)
+            est_depth_cap = max(10.0, floor(est_anchor / 10.0) * 10.0) if est_anchor > 0 else min(base_cap, 100.0)
+        else:
+            est_pos = float(ladder.max_positive_edge_usdt or 0.0)
+            est_depth_cap = max(10.0, floor(est_pos / 10.0) * 10.0) if est_pos > 0 else min(base_cap, 100.0)
+        est_trade_usdt = max(10.0, min(base_cap, est_depth_cap))
+    else:
+        est_trade_usdt = max(10.0, min(base_cap, 200.0))
+
     fees_pct = max(0.0, opportunity.open_spread_pct - opportunity.fee_adjusted_open_pct)
     live_spread = opportunity.open_spread_pct if isfinite(opportunity.open_spread_pct) else 0.0
-    vwap_open = live_spread
+    vwap_open, ref_tier_notional, vwap_source = _select_reference_vwap_open(
+        ladder,
+        live_spread=live_spread,
+        target_notional_usdt=est_trade_usdt,
+    )
     if ladder is not None and ladder.ok and ladder.tiers:
-        ref = min(ladder.tiers, key=lambda t: abs(t.notional_usdt - 500.0))
-        if ref.executable_open_pct is not None and isfinite(ref.executable_open_pct):
-            vwap_open = ref.executable_open_pct
+        tier_500 = min(ladder.tiers, key=lambda t: abs(t.notional_usdt - 500.0))
+        if vwap_source == "top_of_book":
+            rationale.append(f"盘口未填满最小深度档，开仓参考已回退实时顶档价差（{vwap_open:+.2f}%）")
+            warnings.append("当前盘口较浅（未填满最小深度档），请结合单笔拆单额留意实盘吃单滑点")
+        elif vwap_source == "filled_tier" and ref_tier_notional is not None and not tier_500.fully_filled:
+            rationale.append(
+                f"500U 档深度未填满，已改按已填满 {ref_tier_notional:.0f}U 档 VWAP（{vwap_open:+.2f}%）推导开仓线"
+            )
 
     funding_cycle = next_cycle_funding_edge_pct(opportunity)
     if funding_cycle is None:
@@ -193,17 +288,27 @@ def recommend_astro_params(
 
     if strategy_type == "FUNDING_CARRY":
         strategy_intent = "REVERSE_FUNDING_CAPTURE"
-        open_pct = round(vwap_open - 0.03, 4)
+        # 顶档/适配档为正价差时，留 0.03% 吃单余量但不把正价差压成倒挂负值；仅真实倒挂负基差保留负开仓线
+        open_pct = round(max(0.0, vwap_open - 0.03), 4) if vwap_open >= 0 else round(vwap_open - 0.03, 4)
         disable_close = True
+        close_pct, close_source = _anchor_carry_close_spread(
+            open_pct=open_pct,
+            equilibrium=equilibrium,
+            baseline=baseline,
+            close_floor_pct=settings.close_position_floor_pct,
+        )
+        if close_pct >= open_pct:
+            close_pct = round(open_pct - 0.05, 4)
+            close_source = "最小步长 0.05% 占位"
         if open_pct < 0:
-            close_pct = round(open_pct - 0.50, 4)
-            rationale.append("负基差吃息模式：强锁禁止自动清仓，平仓线设为开仓线下方 0.50% 以满足 Astro open > close 契约")
+            rationale.append(
+                f"负基差吃息模式：已强锁禁止自动清仓（disableClose=True）；清仓线 {close_pct:+.2f}% 仅作占位值（{close_source}，满足 Astro open > close 契约，不触发自动平仓）"
+            )
             warnings.append("开仓条件为负值：手动开启后价差倒挂也可能立即开仓，且已锁定禁止自动清仓")
         else:
-            close_pct = round(min(open_pct - 0.25, max(0.0, open_pct - 0.50)), 4)
-            if close_pct >= open_pct:
-                close_pct = round(open_pct - 0.50, 4)
-            rationale.append("资费套利模式：默认锁定禁止自动清仓，待吃满目标资费周期后再手动设清仓线退出")
+            rationale.append(
+                f"资费套利模式：默认锁定禁止自动清仓（disableClose=True）；清仓线 {close_pct:+.2f}% 为占位参考（{close_source}，不触发自动平仓），待吃满目标资费周期后再手动设清仓线退出"
+            )
         if equilibrium is not None and equilibrium.status in {"ok", "degraded"}:
             if (equilibrium.current_rr is None or equilibrium.current_rr < 1.0) or equilibrium.current_reward_pct <= 0:
                 warnings.append(
@@ -273,7 +378,12 @@ def recommend_astro_params(
                 warnings.append("行情已回落至成本底线下方，建卡并开启后将挂单等待二次脉冲")
         else:
             open_pct = round(candidate_open, 4)
-            rationale.append(f"开仓线按 500U 实时 VWAP({vwap_open:.2f}%) 留 0.05% 吃单余量设为 {open_pct:.2f}%")
+            vwap_label = (
+                f"{ref_tier_notional:.0f}U 实时 VWAP"
+                if ref_tier_notional is not None
+                else ("实时顶档价差" if vwap_source == "top_of_book" else "实时价差")
+            )
+            rationale.append(f"开仓线按 {vwap_label}({vwap_open:.2f}%) 留 0.05% 吃单余量设为 {open_pct:.2f}%")
             if open_pct <= live_spread:
                 warnings.append("按当前实时价差，后续一旦手动开启该卡将立即满足开仓条件")
 
@@ -286,7 +396,6 @@ def recommend_astro_params(
 
     # 5) Astro 真实语义金额与杠杆保守自适应（maxTradeUSDT=总仓位上限，min/maxNotional=单笔拆单额）
     # 严格自顶向下单调钳位，100% 保证 0 < min_notional <= max_notional <= max_trade_usdt
-    semi_max_trade_cap = 1000.0
     semi_conservative_lev_cap = 3
     lev_ceiling = max(1, int(max_leverage_limit))
     global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
@@ -294,15 +403,6 @@ def recommend_astro_params(
     if global_leverage > leverage:
         rationale.append(f"半自动默认杠杆已从全局 {global_leverage}x 保守收紧至 {leverage}x（可按需手动调高）")
 
-    raw_g_mt = float(settings.max_trade_usdt) if isfinite(settings.max_trade_usdt) else 100.0
-    raw_g_mx = float(settings.max_notional) if isfinite(settings.max_notional) else 20.0
-    raw_g_mn = float(settings.min_notional) if isfinite(settings.min_notional) else 10.0
-    # 归一化全局快照：避免历史旧标签填反或 min_notional=0 导致一键套用全局配置触发 422
-    g_mt = max(10.0, raw_g_mt)
-    g_mx = min(g_mt, max(10.0, raw_g_mx))
-    g_mn = min(g_mx, max(5.0, raw_g_mn if raw_g_mn > 0 else 10.0))
-
-    base_cap = min(g_mt, semi_max_trade_cap)
     is_carry_mode = strategy_type == "FUNDING_CARRY" or strategy_intent == "REVERSE_FUNDING_CAPTURE" or open_pct < 0
     has_depth = False
     cap_anchor = 0.0

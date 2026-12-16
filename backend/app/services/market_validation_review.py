@@ -612,6 +612,7 @@ class MarketValidationService:
                     )
                     for x in asks
                 ],
+                "price_multiplier_applied": True,
             }
         )
         # Reviews consume full depth; subsequent cached quotes need only the best levels.

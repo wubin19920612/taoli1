@@ -1887,8 +1887,18 @@ export function TriagePage() {
                   <div className="triage-block-kpis">
                     <span>推荐卡型 <strong>{recommended.pair_type} ({recommended.pair_name})</strong></span>
                     <span>路线变体 <strong>{recommended.card_variant}</strong></span>
-                    <span>开/清仓 <strong>{fmtSignedPct(recommended.open_spread_pct)} / {fmtSignedPct(recommended.close_spread_pct)}</strong></span>
-                    <span>禁清仓 <strong>{recommended.disable_close ? "是" : "否"}</strong></span>
+                    <span>
+                      开/清仓{" "}
+                      <strong>
+                        {fmtSignedPct(recommended.open_spread_pct)} / {fmtSignedPct(recommended.close_spread_pct)}
+                      </strong>
+                      {recommended.disable_close ? (
+                        <Tag color="orange" style={{ marginLeft: 6 }}>
+                          已禁清（占位值，不触发自动平仓）
+                        </Tag>
+                      ) : null}
+                    </span>
+                    <span>禁清仓 <strong>{recommended.disable_close ? "是（仅占位，不触发自动平仓）" : "否"}</strong></span>
                     <span>总仓位 / 单笔 <strong>{recommended.max_trade_usdt}U · 单笔[{recommended.min_notional}~{recommended.max_notional}U] · {recommended.leverage}x</strong></span>
                     {recommended.regression_value !== "1" ? (
                       <Tag color="purple">倍率基准 {recommended.regression_value}</Tag>

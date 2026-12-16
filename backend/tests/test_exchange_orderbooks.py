@@ -58,6 +58,8 @@ async def test_okx_fetches_swap_order_book(monkeypatch) -> None:
 
     async def fake_get_json(self, url: str):
         urls.append(url)
+        if "public/instruments" in url:
+            return {"data": [{"instId": "BTC-USDT-SWAP", "ctVal": "0.01", "ctMult": "1"}]}
         return {
             "data": [
                 {
@@ -70,14 +72,116 @@ async def test_okx_fetches_swap_order_book(monkeypatch) -> None:
 
     monkeypatch.setattr(OKXAdapter, "get_json", fake_get_json)
 
-    book = await OKXAdapter().fetch_order_book("BTCUSDT", MarketType.FUTURE, "BTCUSDT", limit=20)
+    adapter = OKXAdapter()
+    book = await adapter.fetch_order_book("BTCUSDT", MarketType.FUTURE, "BTCUSDT", limit=20)
 
-    assert urls == ["https://www.okx.com/api/v5/market/books?instId=BTC-USDT-SWAP&sz=20"]
+    assert urls == [
+        "https://www.okx.com/api/v5/market/books?instId=BTC-USDT-SWAP&sz=20",
+        "https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=BTC-USDT-SWAP",
+    ]
     assert book is not None
     assert book.raw_symbol == "BTC-USDT-SWAP"
     assert book.timestamp.tzinfo == UTC
+    assert book.contract_size_applied is True
     assert book.bids[0].price == 101
-    assert book.asks[0].size == 3
+    assert book.bids[0].size == pytest.approx(0.02)
+    assert book.asks[0].size == pytest.approx(0.03)
+
+    # 二次拉取命中面值缓存，仅发起 1 次盘口请求
+    urls.clear()
+    book2 = await adapter.fetch_order_book("BTCUSDT", MarketType.FUTURE, "BTCUSDT", limit=20)
+    assert urls == ["https://www.okx.com/api/v5/market/books?instId=BTC-USDT-SWAP&sz=20"]
+    assert book2 is not None and book2.contract_size_applied is True
+    assert book2.asks[0].size == pytest.approx(0.03)
+
+
+@pytest.mark.asyncio
+async def test_gate_okx_htx_future_order_books_scale_contract_multipliers_and_degrade_safely(
+    monkeypatch,
+) -> None:
+    # 1) Gate: POWER_USDT quanto_multiplier=10（1张=10币），冷查后缓存命中不重复拉合约接口
+    gate_urls: list[str] = []
+
+    async def gate_get_json(self, url: str):
+        gate_urls.append(url)
+        if "/futures/usdt/contracts/POWER_USDT" in url:
+            return {"name": "POWER_USDT", "quanto_multiplier": "10"}
+        return {"bids": [{"p": "0.10", "s": "20"}], "asks": [{"p": "0.101", "s": "30"}]}
+
+    monkeypatch.setattr(GateAdapter, "get_json", gate_get_json)
+    gate = GateAdapter()
+    gate_book = await gate.fetch_order_book("POWERUSDT", MarketType.FUTURE, "POWER_USDT", limit=20)
+    assert gate_book is not None
+    assert gate_book.raw_symbol == "POWER_USDT"
+    assert gate_book.contract_size_applied is True
+    assert gate_book.bids[0].size == pytest.approx(200.0)
+    assert gate_book.asks[0].size == pytest.approx(300.0)
+    assert gate_urls == [
+        "https://api.gateio.ws/api/v4/futures/usdt/order_book?contract=POWER_USDT&limit=20",
+        "https://api.gateio.ws/api/v4/futures/usdt/contracts/POWER_USDT",
+    ]
+    gate_urls.clear()
+    gate_book_warm = await gate.fetch_order_book("POWERUSDT", MarketType.FUTURE, "POWER_USDT", limit=20)
+    assert gate_book_warm is not None and gate_book_warm.bids[0].size == pytest.approx(200.0)
+    assert gate_urls == [
+        "https://api.gateio.ws/api/v4/futures/usdt/order_book?contract=POWER_USDT&limit=20",
+    ]
+
+    # Gate 现货不查合约接口，直接返回币数并标记 contract_size_applied=True
+    gate_urls.clear()
+    gate_spot = await gate.fetch_order_book("POWERUSDT", MarketType.SPOT, "POWER_USDT", limit=20)
+    assert gate_spot is not None and gate_spot.contract_size_applied is True
+    assert gate_spot.bids[0].size == pytest.approx(20.0)
+    assert gate_urls == [
+        "https://api.gateio.ws/api/v4/spot/order_book?currency_pair=POWER_USDT&limit=20",
+    ]
+
+    # 2) HTX: 合约张数按 contract_size 换算，且 fetch_future_tickers 同步回填 contract_size_multiplier
+    htx_urls: list[str] = []
+
+    async def htx_get_json(self, url: str):
+        htx_urls.append(url)
+        if "batch_merged" in url:
+            return {
+                "ticks": [
+                    {
+                        "contract_code": "BTC-USDT",
+                        "bid": [101.0, 2],
+                        "ask": [102.0, 3],
+                        "amount": 500000,
+                    }
+                ]
+            }
+        if "swap_contract_info" in url:
+            return {"data": [{"contract_code": "BTC-USDT", "contract_size": 0.001, "settlement_period": 8}]}
+        return {"tick": {"bids": [[101, 20]], "asks": [[100, 30]], "ts": 1779192000000}}
+
+    monkeypatch.setattr(HTXAdapter, "get_json", htx_get_json)
+    htx = HTXAdapter()
+    htx_tickers = await htx.fetch_future_tickers()
+    assert len(htx_tickers) == 1
+    assert htx_tickers[0].contract_size_multiplier == pytest.approx(0.001)
+    htx_urls.clear()
+    # 热缓存命中，不二次请求 swap_contract_info
+    htx_book = await htx.fetch_order_book("BTCUSDT", MarketType.FUTURE, "BTC-USDT", limit=20)
+    assert htx_urls == [
+        "https://api.hbdm.com/linear-swap-ex/market/depth?contract_code=BTC-USDT&type=step0&depth=20",
+    ]
+    assert htx_book is not None and htx_book.contract_size_applied is True
+    assert htx_book.bids[0].size == pytest.approx(0.02)
+    assert htx_book.asks[0].size == pytest.approx(0.03)
+
+    # 3) 元数据拉取失败时安全降级返回原盘口且 contract_size_applied=False（不抛穿主流程）
+    async def gate_meta_fail(self, url: str):
+        if "/futures/usdt/contracts/" in url:
+            raise RuntimeError("metadata down")
+        return {"bids": [{"p": "0.10", "s": "20"}], "asks": [{"p": "0.101", "s": "30"}]}
+
+    monkeypatch.setattr(GateAdapter, "get_json", gate_meta_fail)
+    gate_degraded = await GateAdapter().fetch_order_book("POWERUSDT", MarketType.FUTURE, "POWER_USDT", limit=20)
+    assert gate_degraded is not None
+    assert gate_degraded.contract_size_applied is False
+    assert gate_degraded.bids[0].size == pytest.approx(20.0)
 
 
 @pytest.mark.asyncio
@@ -92,25 +196,11 @@ async def test_okx_fetches_swap_order_book(monkeypatch) -> None:
             "BTCUSDT",
         ),
         (
-            GateAdapter,
-            MarketType.FUTURE,
-            "https://api.gateio.ws/api/v4/futures/usdt/order_book?contract=BTC_USDT&limit=20",
-            {"bids": [{"p": "101", "s": "2"}], "asks": [{"p": "100", "s": "3"}]},
-            "BTC_USDT",
-        ),
-        (
             BitgetAdapter,
             MarketType.FUTURE,
             "https://api.bitget.com/api/v2/mix/market/orderbook?symbol=BTCUSDT&productType=USDT-FUTURES&limit=20",
             {"data": {"bids": [["101", "2"]], "asks": [["100", "3"]]}},
             "BTCUSDT",
-        ),
-        (
-            HTXAdapter,
-            MarketType.FUTURE,
-            "https://api.hbdm.com/linear-swap-ex/market/depth?contract_code=BTC-USDT&type=step0&depth=20",
-            {"tick": {"bids": [[101, 2]], "asks": [[100, 3]], "ts": 1779192000000}},
-            "BTC-USDT",
         ),
         (
             AsterAdapter,

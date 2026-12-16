@@ -230,7 +230,11 @@ def normalize_book(
     # OKX reports contracts. Bitget sizeMultiplier is a lot step, never a contract value.
     if leg.exchange.lower() not in {"binance", "bybit", "hyperliquid", "okx", "bitget"}:
         raise RejectedBook("unsupported_contract_unit")
-    size_factor = leg.contract_size_multiplier if leg.exchange.lower() == "okx" else 1.0
+    size_factor = (
+        1.0
+        if snapshot.contract_size_applied
+        else (leg.contract_size_multiplier if leg.exchange.lower() == "okx" else 1.0)
+    )
     if not _finite(size_factor) or size_factor <= 0:
         raise RejectedBook("okx_missing_contract_multiplier")
     m = leg.symbol_alias_price_multiplier

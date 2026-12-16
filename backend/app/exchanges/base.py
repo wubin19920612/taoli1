@@ -2,6 +2,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+import math
 from typing import Any
 
 import httpx
@@ -73,9 +74,10 @@ def _first_float(item: dict[str, Any], keys: tuple[str, ...]) -> float | None:
     return None
 
 
-def parse_order_book_levels(levels: Any) -> list[OrderBookLevel]:
+def parse_order_book_levels(levels: Any, *, size_multiplier: float = 1.0) -> list[OrderBookLevel]:
     parsed: list[OrderBookLevel] = []
     rows = levels if isinstance(levels, list) else []
+    scale = size_multiplier if (math.isfinite(size_multiplier) and size_multiplier > 0) else 1.0
     for item in rows:
         price: float | None = None
         size: float | None = None
@@ -87,7 +89,10 @@ def parse_order_book_levels(levels: Any) -> list[OrderBookLevel]:
             size = _first_float(item, ("size", "s", "sz", "amount", "qty"))
         if price is None or size is None or price <= 0 or size <= 0:
             continue
-        parsed.append(OrderBookLevel(price=price, size=size))
+        scaled_size = size * scale
+        if not math.isfinite(price) or not math.isfinite(scaled_size) or scaled_size <= 0:
+            continue
+        parsed.append(OrderBookLevel(price=price, size=scaled_size))
     return parsed
 
 
@@ -113,16 +118,19 @@ def order_book_snapshot(
     bids: Any,
     asks: Any,
     timestamp: datetime | None = None,
+    size_multiplier: float = 1.0,
+    contract_size_applied: bool = False,
 ) -> OrderBookSnapshot:
     return OrderBookSnapshot(
         exchange=exchange,
         market_type=market_type,
         symbol=compact_usdt_symbol(symbol),
         raw_symbol=raw_symbol,
-        bids=parse_order_book_levels(bids),
-        asks=parse_order_book_levels(asks),
+        bids=parse_order_book_levels(bids, size_multiplier=size_multiplier),
+        asks=parse_order_book_levels(asks, size_multiplier=size_multiplier),
         timestamp=timestamp or utc_now(),
         timestamp_source="upstream" if timestamp is not None else "received",
+        contract_size_applied=contract_size_applied,
     )
 
 
