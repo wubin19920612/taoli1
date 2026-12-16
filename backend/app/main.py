@@ -1424,8 +1424,6 @@ def create_app(
         app.state.mobile_push_repo = MobilePushRepository(
             mobile_db, app.state.auth_store.db if db_path == ":memory:" else None,
         )
-        # 在启动阶段预完成 mobile_push_devices 建表迁移，避免后台首轮扫描在 :memory: 共享连接上与首个 HTTP 写事务撞锁
-        await app.state.mobile_push_repo._ensure_schema()
         app.state.fcm = FcmClient(app_settings.fcm_service_account_json_b64)
 
         async def load_push_summary():
@@ -1691,6 +1689,8 @@ def create_app(
             _start_background_task(supervisor, daily_alert_retention, name="mobile-alert-retention")
             eqn_news = EqnNewsMonitor(app.state.settings_repo, app.state.feishu_notifier)
             _start_background_task(supervisor, lambda: eqn_news.run(stop_event), name="eqn-news")
+            # 仅在启用后台 worker 时预完成 mobile_push_devices 建表迁移，避免与首个 HTTP 写事务撞锁，同时保留关闭后台时的懒迁移语义
+            await app.state.mobile_push_repo._ensure_schema()
             _start_background_task(supervisor, lambda: app.state.mobile_push.run(stop_event), name="mobile-push")
             _start_background_task(
                 supervisor, lambda: app.state.mobile_price_watch.run(stop_event), name="mobile-price-watch",
