@@ -13,7 +13,7 @@ from array import array
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -72,6 +72,11 @@ MAX_WATCH_IN_MEMORY = 120
 DEFAULT_EXCLUDED_REF_EXCHANGES = frozenset({"aster"})
 DEFAULT_EXCLUDED_SIGNAL_EXCHANGES = frozenset({"aster"})
 SEMI_OPP_CHANNEL_SLUG = "semi-opp"
+BEIJING_TZ = timezone(timedelta(hours=8))
+_FUNDING_NEUTRAL_HOURLY_PCT = 0.002
+_FUNDING_NEUTRAL_WINDOW_PCT = 0.01
+_FUNDING_DANGER_HOURLY_PCT = 0.08
+_FUNDING_DANGER_WINDOW_PCT = 0.25
 
 _SECRET_PATTERNS = (
     re.compile(r"(https://open\.feishu\.cn/open-apis/bot/v2/hook/)[A-Za-z0-9_-]+"),
@@ -1094,6 +1099,641 @@ class SemiSignalRepository:
             await self.db.commit()
 
 
+def _finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if isfinite(num) else None
+
+
+def _positive_hours(value: Any) -> float | None:
+    num = _finite_float(value)
+    if num is None or num < 0.05 or num > 720.0:
+        return None
+    return num
+
+
+def _parse_utc_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        if isinstance(value, datetime):
+            return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            dt = datetime.fromisoformat(text)
+            return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+    return None
+
+
+def _advance_future_settlement(
+    next_time: datetime | None,
+    interval_hours: float | None,
+    now: datetime,
+) -> datetime | None:
+    """将略微过期的结算时间按周期推进至严格晚于 now 的下一次结算点，避免推送延迟显示负倒计时。"""
+    if next_time is None:
+        return None
+    try:
+        t = next_time.replace(tzinfo=UTC) if next_time.tzinfo is None else next_time.astimezone(UTC)
+        if t <= now and interval_hours is not None and 0.05 <= interval_hours <= 720.0:
+            step_s = float(interval_hours) * 3600.0
+            missed = int((now - t).total_seconds() // step_s) + 1
+            t = t + timedelta(seconds=step_s * missed)
+        return t
+    except (OverflowError, ValueError, ZeroDivisionError):
+        return None
+
+
+def _count_settlements_in_horizon(
+    next_time: datetime | None,
+    interval_hours: float | None,
+    now: datetime,
+    horizon_hours: int = 4,
+) -> int:
+    if next_time is None or interval_hours is None or not (0.05 <= interval_hours <= 720.0):
+        return 0
+    t = _advance_future_settlement(next_time, interval_hours, now)
+    if t is None or t <= now:
+        return 0
+    try:
+        step = timedelta(seconds=float(interval_hours) * 3600.0)
+        end = now + timedelta(hours=horizon_hours)
+    except (OverflowError, ValueError):
+        return 0
+    cnt = 0
+    while t <= end and cnt < 120:
+        cnt += 1
+        try:
+            t = t + step
+        except OverflowError:
+            break
+    return cnt
+
+
+def _compute_immediate_settlement_snapshot(
+    *,
+    buy_is_spot: bool,
+    sell_is_spot: bool,
+    buy_rate_pct: float | None,
+    sell_rate_pct: float | None,
+    buy_next_time: datetime | None,
+    sell_next_time: datetime | None,
+    buy_interval_hours: float | None,
+    sell_interval_hours: float | None,
+    now: datetime,
+    alignment_tolerance_seconds: float = 60.0,
+) -> tuple[datetime | None, float | None, float | None, bool, bool]:
+    """计算双腿最近一次结算时间、剩余分钟与近端净现金流（买正费率付息，卖正费率收息）。"""
+    b_t = None if buy_is_spot else _advance_future_settlement(buy_next_time, buy_interval_hours, now)
+    s_t = None if sell_is_spot else _advance_future_settlement(sell_next_time, sell_interval_hours, now)
+
+    future_times = [t for t in (b_t, s_t) if t is not None]
+    if not future_times:
+        return None, None, None, False, False
+
+    t_next = min(future_times)
+    mins = max(0.0, (t_next - now).total_seconds() / 60.0)
+    # 若存在合约腿缺失结算时间，无法确认另一腿是否同步结算，保守不估算近端净现金流
+    if (not buy_is_spot and b_t is None) or (not sell_is_spot and s_t is None):
+        return t_next, mins, None, False, False
+
+    buy_settles = (
+        not buy_is_spot
+        and b_t is not None
+        and abs((b_t - t_next).total_seconds()) <= alignment_tolerance_seconds
+    )
+    sell_settles = (
+        not sell_is_spot
+        and s_t is not None
+        and abs((s_t - t_next).total_seconds()) <= alignment_tolerance_seconds
+    )
+    if (buy_settles and buy_rate_pct is None) or (sell_settles and sell_rate_pct is None):
+        return t_next, mins, None, buy_settles, sell_settles
+
+    imm_net = (float(sell_rate_pct) if sell_settles and sell_rate_pct is not None else 0.0) - (
+        float(buy_rate_pct) if buy_settles and buy_rate_pct is not None else 0.0
+    )
+    return t_next, mins, imm_net, buy_settles, sell_settles
+
+
+def _format_funding_rate_pct(value: float) -> str:
+    if abs(value) < 0.0005:
+        return "0.00%"
+    if abs(value) < 0.01:
+        return f"{value:+.3f}%"
+    return f"{value:+.2f}%"
+
+
+def _format_hourly_funding_pct(value: float) -> str:
+    if abs(value) < 0.0005:
+        return "0.000%/h"
+    return f"{value:+.3f}%/h"
+
+
+def _format_interval_hours(hours: float | None) -> str:
+    if hours is None or not isfinite(hours) or hours <= 0:
+        return ""
+    if abs(hours - round(hours)) < 1e-6:
+        return f"{int(round(hours))}h"
+    return f"{hours:g}h"
+
+
+def _format_countdown_minutes(minutes: float | None) -> str:
+    if minutes is None or not isfinite(minutes):
+        return ""
+    if minutes < 1.0:
+        return "<1m"
+    total_m = int(round(minutes))
+    if total_m < 60:
+        return f"{total_m}m"
+    hrs, rem_m = divmod(total_m, 60)
+    return f"{hrs}h{rem_m:02d}m" if rem_m > 0 else f"{hrs}h"
+
+
+def _format_settlement_clock(dt: datetime | None, minutes: float | None) -> str:
+    cd = _format_countdown_minutes(minutes)
+    if dt is not None:
+        try:
+            hhmm = dt.astimezone(BEIJING_TZ).strftime("%H:%M")
+        except (OverflowError, ValueError):
+            return f"剩{cd}" if cd else ""
+        return f"{hhmm} 剩{cd}" if cd else hhmm
+    return f"剩{cd}" if cd else ""
+
+
+def _build_pingdeck_funding_summary(
+    sig: dict[str, Any],
+    *,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """从 sig['metrics'] 与 sig['route'] 抽取双腿资费与方向净资费，生成 PingDeck 浮窗与卡片字段。"""
+    raw_route = sig.get("route")
+    raw_metrics = sig.get("metrics")
+    if not isinstance(raw_metrics, dict):
+        return None
+    route = raw_route if isinstance(raw_route, dict) else {}
+    metrics = raw_metrics
+    strategy = str(sig.get("strategy_type") or "")
+
+    buy_ex = str(route.get("buy_exchange") or "买腿")
+    sell_ex = str(route.get("sell_exchange") or "卖腿")
+    buy_mt = str(route.get("buy_market_type") or "future").lower()
+    sell_mt = str(route.get("sell_market_type") or "future").lower()
+    buy_is_spot = buy_mt == "spot"
+    sell_is_spot = sell_mt == "spot"
+    if buy_is_spot and sell_is_spot:
+        return None
+    both_future = (not buy_is_spot) and (not sell_is_spot)
+
+    def _pick_float(*keys: str) -> float | None:
+        for key in keys:
+            val = _finite_float(metrics.get(key))
+            if val is not None:
+                return val
+        return None
+
+    def _pick_hours(*keys: str) -> float | None:
+        for key in keys:
+            val = _positive_hours(metrics.get(key))
+            if val is not None:
+                return val
+        return None
+
+    def _pick_dt(*keys: str) -> datetime | None:
+        for key in keys:
+            dt = _parse_utc_datetime(metrics.get(key))
+            if dt is not None:
+                return dt
+        return None
+
+    buy_rate = (
+        0.0
+        if buy_is_spot
+        else _pick_float(
+            "buy_funding_rate_pct",
+            "long_next_funding_pct",
+            "long_current_funding_pct",
+            "funding_next_rate_buy_pct",
+            "funding_rate_buy_pct",
+        )
+    )
+    sell_rate = (
+        0.0
+        if sell_is_spot
+        else _pick_float(
+            "sell_funding_rate_pct",
+            "short_next_funding_pct",
+            "short_current_funding_pct",
+            "funding_next_rate_sell_pct",
+            "funding_rate_sell_pct",
+        )
+    )
+    buy_iv = None if buy_is_spot else _pick_hours("buy_funding_interval_hours", "long_funding_interval_hours")
+    sell_iv = None if sell_is_spot else _pick_hours("sell_funding_interval_hours", "short_funding_interval_hours")
+    buy_reset = bool(metrics.get("buy_funding_reset_suspected"))
+    sell_reset = bool(metrics.get("sell_funding_reset_suspected"))
+
+    raw_buy_t = None if buy_is_spot else _pick_dt("buy_next_settlement_time", "long_next_settlement_time", "funding_next_time_buy")
+    raw_sell_t = None if sell_is_spot else _pick_dt("sell_next_settlement_time", "short_next_settlement_time", "funding_next_time_sell")
+    buy_next_t = None if buy_is_spot else _advance_future_settlement(raw_buy_t, buy_iv, now)
+    sell_next_t = None if sell_is_spot else _advance_future_settlement(raw_sell_t, sell_iv, now)
+    raw_nearest_t = _pick_dt("next_settlement_time")
+
+    any_leg_advanced = (
+        (raw_buy_t is not None and raw_buy_t <= now)
+        or (raw_sell_t is not None and raw_sell_t <= now)
+    )
+    nearest_expired = raw_nearest_t is not None and raw_nearest_t <= now
+
+    buy_mins = (
+        max(0.0, (buy_next_t - now).total_seconds() / 60.0)
+        if buy_next_t is not None
+        else (None if buy_is_spot else _pick_float("buy_minutes_to_settlement"))
+    )
+    sell_mins = (
+        max(0.0, (sell_next_t - now).total_seconds() / 60.0)
+        if sell_next_t is not None
+        else (None if sell_is_spot else _pick_float("sell_minutes_to_settlement"))
+    )
+
+    mismatch_text = str(metrics.get("funding_interval_mismatch") or "").strip() or None
+    if (
+        mismatch_text is None
+        and both_future
+        and buy_iv is not None
+        and sell_iv is not None
+        and abs(buy_iv - sell_iv) > 1e-6
+    ):
+        mismatch_text = f"{_format_interval_hours(buy_iv)} vs {_format_interval_hours(sell_iv)}"
+
+    same_interval_confirmed = (
+        (not both_future)
+        or (
+            mismatch_text is None
+            and buy_iv is not None
+            and sell_iv is not None
+            and abs(buy_iv - sell_iv) <= 1e-6
+        )
+    )
+
+    hourly_net = _pick_float("hourly_net_funding_pct", "net_funding_next_hourly_pct", "net_funding_hourly_pct")
+    if hourly_net is None:
+        buy_hr = 0.0 if buy_is_spot else ((buy_rate / buy_iv) if (buy_rate is not None and buy_iv) else None)
+        sell_hr = 0.0 if sell_is_spot else ((sell_rate / sell_iv) if (sell_rate is not None and sell_iv) else None)
+        if buy_hr is not None and sell_hr is not None:
+            hourly_net = sell_hr - buy_hr
+
+    exp_4h = _pick_float("expected_4h_net_funding_pct")
+    if any_leg_advanced or nearest_expired:
+        # 推送延迟跨过旧结算点时，优先基于当前 now 重算 [now, now+4h] 净资费；缺参数则废弃旧窗口值
+        can_recompute_4h = (
+            (buy_is_spot or (buy_rate is not None and buy_iv is not None and buy_next_t is not None))
+            and (sell_is_spot or (sell_rate is not None and sell_iv is not None and sell_next_t is not None))
+        )
+        if can_recompute_4h:
+            b_cnt = 0 if buy_is_spot else _count_settlements_in_horizon(buy_next_t, buy_iv, now, 4)
+            s_cnt = 0 if sell_is_spot else _count_settlements_in_horizon(sell_next_t, sell_iv, now, 4)
+            b_cf = 0.0 if buy_is_spot else (-float(buy_rate or 0.0) * b_cnt)
+            s_cf = 0.0 if sell_is_spot else (float(sell_rate or 0.0) * s_cnt)
+            exp_4h = b_cf + s_cf
+        else:
+            exp_4h = None
+
+    stored_imm_net = _pick_float("immediate_settlement_net_cashflow_pct")
+    calc_next_t, calc_next_mins, calc_imm_net, buy_settles_next, sell_settles_next = (
+        _compute_immediate_settlement_snapshot(
+            buy_is_spot=buy_is_spot,
+            sell_is_spot=sell_is_spot,
+            buy_rate_pct=buy_rate,
+            sell_rate_pct=sell_rate,
+            buy_next_time=buy_next_t,
+            sell_next_time=sell_next_t,
+            buy_interval_hours=buy_iv,
+            sell_interval_hours=sell_iv,
+            now=now,
+        )
+    )
+    if calc_imm_net is not None:
+        imm_net: float | None = calc_imm_net
+    elif any_leg_advanced or nearest_expired:
+        imm_net = None
+    else:
+        imm_net = stored_imm_net
+
+    nearest_t = calc_next_t
+    nearest_mins = calc_next_mins
+    if nearest_t is None and raw_nearest_t is not None:
+        min_iv = min((x for x in (buy_iv, sell_iv) if x is not None), default=None)
+        nearest_t = _advance_future_settlement(raw_nearest_t, min_iv, now)
+        if nearest_t is not None:
+            nearest_mins = max(0.0, (nearest_t - now).total_seconds() / 60.0)
+    if nearest_mins is None:
+        leg_mins = [m for m in (buy_mins, sell_mins) if m is not None and m >= 0.0]
+        if leg_mins:
+            nearest_mins = min(leg_mins)
+        elif not any_leg_advanced and not nearest_expired:
+            fallback_mins = _pick_float("minutes_to_settlement")
+            if fallback_mins is not None and fallback_mins >= 0.0:
+                nearest_mins = fallback_mins
+
+    single_diff: float | None = None
+    if same_interval_confirmed:
+        single_diff = _pick_float("next_funding_edge_pct", "net_funding_next_pct", "net_funding_pct")
+        if single_diff is None and buy_rate is not None and sell_rate is not None:
+            single_diff = sell_rate - buy_rate
+    fallback_edge = _pick_float("funding_edge_pct")
+
+    # 仅在至少一条合约腿存在非空费率时才展示双腿明细，避免旧 FUNDING_CARRY（仅有周期无费率）生造「缺失/4h」
+    has_any_future_rate = (
+        (not buy_is_spot and buy_rate is not None)
+        or (not sell_is_spot and sell_rate is not None)
+    )
+    missing_future_rate = (
+        (not buy_is_spot and buy_rate is None)
+        or (not sell_is_spot and sell_rate is None)
+    )
+    partial_future_rate_missing = has_any_future_rate and missing_future_rate
+    # 严禁在存在单腿缺费率或仅有默认 0.0 占位时放行 funding_edge_pct 兜底（防止单腿缺费率被误标资费中性）
+    effective_fallback_edge = (
+        fallback_edge
+        if (
+            fallback_edge is not None
+            and not has_any_future_rate
+            and abs(fallback_edge) >= _FUNDING_NEUTRAL_WINDOW_PCT
+        )
+        else None
+    )
+    if partial_future_rate_missing:
+        # 单腿缺费率时不信任外部聚合单次差，保留有效近端/已明确窗口（若缺失则进入资费待补）
+        single_diff = None
+    has_net_metric = any(v is not None for v in (hourly_net, exp_4h, imm_net, single_diff, effective_fallback_edge))
+    if not has_any_future_rate and not has_net_metric:
+        return None
+
+    # 判定资费方向（严格防假顺风：任何核心窗口显著为负都不得标成顺吃）
+    hourly_neg = hourly_net is not None and hourly_net <= -_FUNDING_NEUTRAL_HOURLY_PCT
+    exp4h_neg = exp_4h is not None and exp_4h <= -_FUNDING_NEUTRAL_WINDOW_PCT
+    imm_neg = imm_net is not None and imm_net <= -_FUNDING_NEUTRAL_WINDOW_PCT
+    edge_ref = single_diff if single_diff is not None else effective_fallback_edge
+    edge_only_neg = (
+        hourly_net is None
+        and exp_4h is None
+        and imm_net is None
+        and edge_ref is not None
+        and edge_ref <= -_FUNDING_NEUTRAL_WINDOW_PCT
+    )
+
+    hourly_pos = hourly_net is not None and hourly_net >= _FUNDING_NEUTRAL_HOURLY_PCT
+    exp4h_pos = exp_4h is not None and exp_4h >= _FUNDING_NEUTRAL_WINDOW_PCT
+    imm_pos = imm_net is not None and imm_net >= _FUNDING_NEUTRAL_WINDOW_PCT
+    edge_only_pos = (
+        hourly_net is None
+        and exp_4h is None
+        and imm_net is None
+        and edge_ref is not None
+        and edge_ref >= _FUNDING_NEUTRAL_WINDOW_PCT
+    )
+
+    if not has_net_metric:
+        status = "UNKNOWN"
+        label = "资费待补"
+        tone = "muted"
+        tag = None
+    elif imm_neg and not hourly_neg and not exp4h_neg and (hourly_pos or exp4h_pos):
+        status = "NEAR_ADVERSE"
+        label = "近端贴费"
+        tone = "warning"
+        tag = {"text": "近端贴费", "color": "orange"}
+    elif hourly_neg or exp4h_neg or imm_neg or edge_only_neg:
+        status = "ADVERSE"
+        label = "反手贴费"
+        severe = (
+            (hourly_net is not None and hourly_net <= -_FUNDING_DANGER_HOURLY_PCT)
+            or (exp_4h is not None and exp_4h <= -_FUNDING_DANGER_WINDOW_PCT)
+            or (imm_net is not None and imm_net <= -_FUNDING_DANGER_WINDOW_PCT)
+            or (
+                hourly_net is None
+                and exp_4h is None
+                and imm_net is None
+                and edge_ref is not None
+                and edge_ref <= -_FUNDING_DANGER_WINDOW_PCT
+            )
+        )
+        tone = "danger" if severe else "warning"
+        tag = {"text": "反手贴费", "color": "red" if severe else "orange"}
+    elif (not partial_future_rate_missing) and (hourly_pos or exp4h_pos or imm_pos or edge_only_pos):
+        status = "FAVORABLE"
+        label = "顺吃资费"
+        tone = "success"
+        tag = {"text": "顺吃资费", "color": "green"}
+    elif partial_future_rate_missing:
+        status = "UNKNOWN"
+        label = "资费待补"
+        tone = "muted"
+        tag = None
+    else:
+        status = "NEUTRAL"
+        label = "资费中性"
+        tone = "muted"
+        tag = None
+
+    same_settle_time = (
+        both_future
+        and buy_next_t is not None
+        and sell_next_t is not None
+        and abs((buy_next_t - sell_next_t).total_seconds()) <= 60.0
+    )
+
+    # 1) 组装「资费方向」field 文案
+    dir_parts: list[str] = [f"{label} ({mismatch_text})" if mismatch_text else label]
+    if same_interval_confirmed and single_diff is not None:
+        dir_parts.append(f"单次 {_format_funding_rate_pct(single_diff)}")
+    if hourly_net is not None:
+        dir_parts.append(_format_hourly_funding_pct(hourly_net))
+    if exp_4h is not None:
+        dir_parts.append(f"4h {_format_funding_rate_pct(exp_4h)}")
+    if imm_net is not None and (
+        mismatch_text is not None
+        or single_diff is None
+        or abs(imm_net - single_diff) >= 0.005
+        or strategy == "FUNDING_CARRY"
+    ):
+        dir_parts.append(f"近端 {_format_funding_rate_pct(imm_net)}")
+    elif hourly_net is None and exp_4h is None and single_diff is None and effective_fallback_edge is not None:
+        dir_parts.append(f"资费边际 {_format_funding_rate_pct(effective_fallback_edge)}")
+    if nearest_t is not None or nearest_mins is not None:
+        clock = _format_settlement_clock(nearest_t, nearest_mins)
+        if clock:
+            if both_future and not same_settle_time and (buy_settles_next ^ sell_settles_next):
+                who = "买腿先结" if buy_settles_next else "卖腿先结"
+                dir_parts.append(f"{who} {clock}")
+            else:
+                dir_parts.append(f"下次 {clock}")
+
+    direction_field: dict[str, Any] = {
+        "label": "资费方向",
+        "value": " · ".join(dir_parts)[:160],
+        "short": False,
+        "tone": tone,
+    }
+
+    # 2) 组装「双腿资费」field 文案
+    def _fmt_leg_field(
+        *,
+        side: str,
+        exchange: str,
+        is_spot: bool,
+        rate: float | None,
+        iv: float | None,
+        reset: bool,
+        next_t: datetime | None,
+        mins: float | None,
+        include_time: bool,
+    ) -> str:
+        prefix = "买" if side == "buy" else "卖"
+        if is_spot:
+            return f"{prefix} {exchange} 现货(免息)"
+        iv_txt = _format_interval_hours(iv)
+        rate_part = _format_funding_rate_pct(rate) if rate is not None else "缺失"
+        if iv_txt:
+            rate_part = f"{rate_part}/{iv_txt}"
+        notes: list[str] = []
+        if rate is not None and abs(rate) >= 0.001:
+            # 买(多)正费率付、负费率收；卖(空)正费率收、负费率付
+            is_receive = (rate < 0.0) if side == "buy" else (rate > 0.0)
+            notes.append("收" if is_receive else "付")
+        if reset:
+            notes.append("防抖")
+        tag_str = "·".join(notes)
+        time_str = _format_settlement_clock(next_t, mins) if include_time else ""
+        if tag_str and time_str:
+            return f"{prefix} {exchange} {rate_part}({tag_str}, {time_str})"
+        if tag_str:
+            return f"{prefix} {exchange} {rate_part}({tag_str})"
+        if time_str:
+            return f"{prefix} {exchange} {rate_part}({time_str})"
+        return f"{prefix} {exchange} {rate_part}"
+
+    legs_field: dict[str, Any] | None = None
+    if has_any_future_rate:
+        buy_leg_txt = _fmt_leg_field(
+            side="buy",
+            exchange=buy_ex,
+            is_spot=buy_is_spot,
+            rate=buy_rate,
+            iv=buy_iv,
+            reset=buy_reset,
+            next_t=buy_next_t,
+            mins=buy_mins,
+            include_time=not same_settle_time,
+        )
+        sell_leg_txt = _fmt_leg_field(
+            side="sell",
+            exchange=sell_ex,
+            is_spot=sell_is_spot,
+            rate=sell_rate,
+            iv=sell_iv,
+            reset=sell_reset,
+            next_t=sell_next_t,
+            mins=sell_mins,
+            include_time=not same_settle_time,
+        )
+        leg_parts = [buy_leg_txt, sell_leg_txt]
+        if same_settle_time:
+            shared_clock = _format_settlement_clock(buy_next_t, buy_mins)
+            if shared_clock:
+                leg_parts.append(f"同结 {shared_clock}")
+        elif buy_next_t is None and sell_next_t is None and nearest_mins is not None:
+            cd_txt = _format_countdown_minutes(nearest_mins)
+            if cd_txt:
+                leg_parts.append(f"距结算 {cd_txt}")
+        legs_field = {
+            "label": "双腿资费",
+            "value": " · ".join(leg_parts)[:180],
+            "short": False,
+        }
+
+    # 3) 组装浮窗 body 一行精简摘要
+    body_head = label
+    if status == "NEAR_ADVERSE" and imm_net is not None:
+        sub: list[str] = []
+        if exp_4h is not None:
+            sub.append(f"4h{_format_funding_rate_pct(exp_4h)}")
+        if hourly_net is not None:
+            sub.append(_format_hourly_funding_pct(hourly_net))
+        body_head = f"{label} 近端{_format_funding_rate_pct(imm_net)}" + (f"({' · '.join(sub)})" if sub else "")
+    elif mismatch_text is not None:
+        if exp_4h is not None and hourly_net is not None:
+            body_head = f"{label} {_format_funding_rate_pct(exp_4h)}/4h({_format_hourly_funding_pct(hourly_net)})"
+        elif hourly_net is not None:
+            body_head = f"{label} {_format_hourly_funding_pct(hourly_net)}"
+        elif exp_4h is not None:
+            body_head = f"{label} {_format_funding_rate_pct(exp_4h)}/4h"
+        elif imm_net is not None:
+            body_head = f"{label} 近端{_format_funding_rate_pct(imm_net)}"
+    elif strategy == "FUNDING_CARRY" and imm_net is not None:
+        body_head = f"{label} 近端{_format_funding_rate_pct(imm_net)}" + (
+            f"({_format_hourly_funding_pct(hourly_net)})" if hourly_net is not None else ""
+        )
+    else:
+        primary_single = single_diff if single_diff is not None else imm_net
+        if primary_single is not None and hourly_net is not None:
+            body_head = f"{label} {_format_funding_rate_pct(primary_single)}({_format_hourly_funding_pct(hourly_net)})"
+        elif exp_4h is not None and hourly_net is not None:
+            body_head = f"{label} {_format_funding_rate_pct(exp_4h)}/4h({_format_hourly_funding_pct(hourly_net)})"
+        elif hourly_net is not None:
+            body_head = f"{label} {_format_hourly_funding_pct(hourly_net)}"
+        elif primary_single is not None:
+            body_head = f"{label} {_format_funding_rate_pct(primary_single)}"
+        elif exp_4h is not None:
+            body_head = f"{label} {_format_funding_rate_pct(exp_4h)}/4h"
+        elif effective_fallback_edge is not None:
+            body_head = f"{label} {_format_funding_rate_pct(effective_fallback_edge)}"
+
+    def _fmt_leg_compact(side: str, is_spot: bool, rate: float | None, iv: float | None) -> str:
+        prefix = "买" if side == "buy" else "卖"
+        if is_spot:
+            return f"{prefix}现货"
+        iv_txt = _format_interval_hours(iv)
+        r_txt = _format_funding_rate_pct(rate) if rate is not None else "-"
+        return f"{prefix}{r_txt}/{iv_txt}" if iv_txt else f"{prefix}{r_txt}"
+
+    bracket_parts: list[str] = []
+    if has_any_future_rate:
+        bracket_parts.append(
+            f"{_fmt_leg_compact('buy', buy_is_spot, buy_rate, buy_iv)} "
+            f"{_fmt_leg_compact('sell', sell_is_spot, sell_rate, sell_iv)}"
+        )
+    cd = _format_countdown_minutes(nearest_mins)
+    if cd:
+        if both_future and not same_settle_time and (buy_settles_next ^ sell_settles_next):
+            who_short = "买" if buy_settles_next else "卖"
+            bracket_parts.append(f"{who_short}{cd}后结")
+        else:
+            bracket_parts.append(f"{cd}后结")
+    body_segment = f"{body_head} [{' · '.join(bracket_parts)}]" if bracket_parts else body_head
+
+    return {
+        "status": status,
+        "label": label,
+        "tone": tone,
+        "tag": tag,
+        "body_segment": body_segment,
+        "direction_field": direction_field,
+        "legs_field": legs_field,
+    }
+
+
 def render_semi_signal_pingdeck_payload(
     sig: dict[str, Any],
     *,
@@ -1103,8 +1743,11 @@ def render_semi_signal_pingdeck_payload(
 ) -> dict[str, Any]:
     """构建 PingDeck v0.5 原生 Hook 载荷（含秒级 expires_at、dismiss 与 Web/App 直达元数据）。"""
     ts = now_ms if now_ms is not None else int(time.time() * 1000)
-    route = sig["route"]
-    metrics = sig["metrics"]
+    now_dt = datetime.fromtimestamp(ts / 1000.0, tz=UTC)
+    raw_route = sig.get("route")
+    route = raw_route if isinstance(raw_route, dict) else {}
+    raw_metrics = sig.get("metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
     sig_id = sig["signal_id"]
     ver = int(sig["source_version"])
     exp_s = int(int(sig["expires_at_ms"]) // 1000)
@@ -1143,17 +1786,22 @@ def render_semi_signal_pingdeck_payload(
         }
         return _redact_obj(payload)
 
-    open_pct = metrics.get("executable_open_pct")
+    open_pct = _finite_float(metrics.get("executable_open_pct"))
     if open_pct is None:
-        open_pct = metrics.get("open_spread_pct")
-    net_pct = metrics.get("conservative_net_edge_pct")
+        open_pct = _finite_float(metrics.get("open_spread_pct"))
+    net_pct = _finite_float(metrics.get("conservative_net_edge_pct"))
     if net_pct is None:
-        net_pct = metrics.get("net_edge_pct")
-    cap_usdt = metrics.get("max_positive_edge_usdt")
+        net_pct = _finite_float(metrics.get("net_edge_pct"))
+    cap_usdt = _finite_float(metrics.get("max_positive_edge_usdt"))
     alt_routes = metrics.get("alt_routes")
     alt_count = len(alt_routes) if isinstance(alt_routes, list) else 0
     buy_label = f"{route.get('buy_exchange')} {route.get('buy_market_type')}"
     sell_label = f"{route.get('sell_exchange')} {route.get('sell_market_type')}"
+    try:
+        funding_summary = _build_pingdeck_funding_summary(sig, now=now_dt)
+    except Exception as exc:  # noqa: BLE001 - 资费摘要降级绝不阻断 PingDeck 推送主链路
+        logger.warning("PingDeck funding summary skipped: signal_id=%s err=%s", sig_id, type(exc).__name__)
+        funding_summary = None
 
     raw_flags = sig.get("red_flags") or []
     delist_flag = next(
@@ -1171,6 +1819,8 @@ def render_semi_signal_pingdeck_payload(
         body_parts.append(f"保守净边际 {float(net_pct):+.2f}%")
     if cap_usdt is not None:
         body_parts.append(f"可吃容量 {float(cap_usdt):.0f}U")
+    if funding_summary is not None:
+        body_parts.append(funding_summary["body_segment"])
     if alt_count > 0:
         body_parts.append(f"+{alt_count}条备选路线")
     body = " | ".join(body_parts) or "发现高信噪比半自动套利机会"
@@ -1191,9 +1841,14 @@ def render_semi_signal_pingdeck_payload(
     if delist_flag:
         delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
         fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
+    fields.append({"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False})
+    if funding_summary is not None:
+        fields.append(funding_summary["direction_field"])
+        if funding_summary["legs_field"] is not None:
+            fields.append(funding_summary["legs_field"])
+    score_val = _finite_float(sig.get("score"))
     fields.extend([
-        {"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False},
-        {"label": "综合评分", "value": f"{float(sig['score']):.0f}/100", "short": True},
+        {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
         {"label": "策略类型", "value": strategy_zh, "short": True},
     ])
     other_flags = [f for f in raw_flags if not (isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE)]
@@ -1229,6 +1884,8 @@ def render_semi_signal_pingdeck_payload(
         {"text": strategy_zh, "color": "orange" if strategy == "SPREAD_REVERSION" else "blue"},
         {"text": sig["pair_type"], "color": "gray"},
     ])
+    if funding_summary is not None and funding_summary["tag"] is not None:
+        tags.append(funding_summary["tag"])
     card: dict[str, Any] = {
         "theme": "red" if delist_flag else ("orange" if strategy == "SPREAD_REVERSION" else "blue"),
         "tags": tags,
@@ -2357,6 +3014,110 @@ class SemiSignalEngine:
 
             vol_bonus = 5.0 if (cand.volume_24h_usdt is not None and cand.volume_24h_usdt >= 2_000_000) else 0.0
             score = min(100.0, 45.0 + float(settle_chk.conservative_expected_pnl_pct) * 80.0 + vol_bonus)
+            fc_buy_is_spot = cand.long_market_type == "spot"
+            fc_sell_is_spot = cand.short_market_type == "spot"
+            fc_buy_rate = (
+                0.0
+                if fc_buy_is_spot
+                else (
+                    cand.long_next_funding_pct
+                    if cand.long_next_funding_pct is not None
+                    else (
+                        cand.long_current_funding_pct
+                        if cand.long_current_funding_pct is not None
+                        else fc_regime.buy_leg.effective_funding_rate_pct
+                    )
+                )
+            )
+            fc_sell_rate = (
+                0.0
+                if fc_sell_is_spot
+                else (
+                    cand.short_next_funding_pct
+                    if cand.short_next_funding_pct is not None
+                    else (
+                        cand.short_current_funding_pct
+                        if cand.short_current_funding_pct is not None
+                        else fc_regime.sell_leg.effective_funding_rate_pct
+                    )
+                )
+            )
+            fc_buy_iv = None if fc_buy_is_spot else (
+                _positive_hours(cand.long_funding_interval_hours)
+                or _positive_hours(fc_regime.buy_leg.interval_hours if fc_regime.buy_leg.raw_funding_rate_pct is not None else None)
+            )
+            fc_sell_iv = None if fc_sell_is_spot else (
+                _positive_hours(cand.short_funding_interval_hours)
+                or _positive_hours(fc_regime.sell_leg.interval_hours if fc_regime.sell_leg.raw_funding_rate_pct is not None else None)
+            )
+            fc_buy_next_t = None if fc_buy_is_spot else _advance_future_settlement(
+                fc_regime.buy_leg.next_settlement_time or _parse_utc_datetime(cand.long_next_settlement_time),
+                fc_buy_iv,
+                current,
+            )
+            fc_sell_next_t = None if fc_sell_is_spot else _advance_future_settlement(
+                fc_regime.sell_leg.next_settlement_time or _parse_utc_datetime(cand.short_next_settlement_time),
+                fc_sell_iv,
+                current,
+            )
+            fc_hourly = fc_regime.hourly_net_funding_pct
+            if fc_hourly is None:
+                b_hr = 0.0 if fc_buy_is_spot else ((fc_buy_rate / fc_buy_iv) if (fc_buy_rate is not None and fc_buy_iv) else None)
+                s_hr = 0.0 if fc_sell_is_spot else ((fc_sell_rate / fc_sell_iv) if (fc_sell_rate is not None and fc_sell_iv) else None)
+                if b_hr is not None and s_hr is not None:
+                    fc_hourly = s_hr - b_hr
+            fc_next_t = _parse_utc_datetime(settle_chk.next_settlement_time)
+            fc_metrics: dict[str, Any] = {
+                "open_spread_pct": round(cand.entry_basis_pct, 4),
+                "close_spread_pct": round(cand.exit_basis_pct, 4),
+                "net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
+                "conservative_net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
+                "immediate_settlement_net_cashflow_pct": settle_chk.immediate_net_cashflow_pct,
+                "minutes_to_settlement": settle_chk.minutes_to_settlement,
+                "next_settlement_time": fc_next_t.isoformat() if fc_next_t is not None else None,
+                "next_funding_edge_pct": cand.next_funding_edge_pct,
+                "long_funding_interval_hours": cand.long_funding_interval_hours,
+                "short_funding_interval_hours": cand.short_funding_interval_hours,
+                "buy_funding_rate_pct": round(float(fc_buy_rate), 4) if _finite_float(fc_buy_rate) is not None else None,
+                "sell_funding_rate_pct": round(float(fc_sell_rate), 4) if _finite_float(fc_sell_rate) is not None else None,
+                "buy_funding_interval_hours": (
+                    (int(round(fc_buy_iv)) if abs(fc_buy_iv - round(fc_buy_iv)) < 1e-6 else fc_buy_iv)
+                    if fc_buy_iv is not None
+                    else None
+                ),
+                "sell_funding_interval_hours": (
+                    (int(round(fc_sell_iv)) if abs(fc_sell_iv - round(fc_sell_iv)) < 1e-6 else fc_sell_iv)
+                    if fc_sell_iv is not None
+                    else None
+                ),
+                "buy_next_settlement_time": fc_buy_next_t.isoformat() if fc_buy_next_t is not None else None,
+                "sell_next_settlement_time": fc_sell_next_t.isoformat() if fc_sell_next_t is not None else None,
+                "buy_minutes_to_settlement": (
+                    round(max(0.0, (fc_buy_next_t - current).total_seconds() / 60.0), 1)
+                    if fc_buy_next_t is not None
+                    else None
+                ),
+                "sell_minutes_to_settlement": (
+                    round(max(0.0, (fc_sell_next_t - current).total_seconds() / 60.0), 1)
+                    if fc_sell_next_t is not None
+                    else None
+                ),
+                "funding_interval_mismatch": fc_regime.interval_mismatch,
+                "volume_24h_usdt": cand.volume_24h_usdt,
+                "depth_usdt": cand.depth_usdt,
+                "regime_code": fc_regime.code,
+                "regime_label": fc_regime.label,
+                "direction_advice": fc_regime.direction_advice,
+                "rule_change_active": fc_regime.rule_change_active,
+            }
+            if fc_hourly is not None and isfinite(fc_hourly):
+                fc_metrics["hourly_net_funding_pct"] = round(float(fc_hourly), 4)
+            if fc_regime.expected_4h_net_funding_pct is not None and isfinite(fc_regime.expected_4h_net_funding_pct):
+                fc_metrics["expected_4h_net_funding_pct"] = round(float(fc_regime.expected_4h_net_funding_pct), 4)
+            if fc_regime.buy_leg.reset_suspected:
+                fc_metrics["buy_funding_reset_suspected"] = True
+            if fc_regime.sell_leg.reset_suspected:
+                fc_metrics["sell_funding_reset_suspected"] = True
             signal_cand = SemiAutoSignalCandidate(
                 signal_id=uuid4().hex[:16],
                 signal_key=sig_key,
@@ -2376,23 +3137,7 @@ class SemiSignalEngine:
                     "sell_raw_symbol": cand.short_raw_symbol,
                     "sell_hl_dex": sell_dex,
                 },
-                metrics={
-                    "open_spread_pct": round(cand.entry_basis_pct, 4),
-                    "close_spread_pct": round(cand.exit_basis_pct, 4),
-                    "net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
-                    "conservative_net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
-                    "immediate_settlement_net_cashflow_pct": settle_chk.immediate_net_cashflow_pct,
-                    "minutes_to_settlement": settle_chk.minutes_to_settlement,
-                    "next_funding_edge_pct": cand.next_funding_edge_pct,
-                    "long_funding_interval_hours": cand.long_funding_interval_hours,
-                    "short_funding_interval_hours": cand.short_funding_interval_hours,
-                    "volume_24h_usdt": cand.volume_24h_usdt,
-                    "depth_usdt": cand.depth_usdt,
-                    "regime_code": fc_regime.code,
-                    "regime_label": fc_regime.label,
-                    "direction_advice": fc_regime.direction_advice,
-                    "rule_change_active": fc_regime.rule_change_active,
-                },
+                metrics=fc_metrics,
                 red_flags=tuple(flags),
                 score=round(score, 2),
                 expires_at_ms=expires_ms,
@@ -2635,6 +3380,129 @@ class SemiSignalEngine:
             if regime is not None and regime.conservative_funding_drag_pct is not None:
                 funding_drag = min(funding_drag, float(regime.conservative_funding_drag_pct))
             conservative_net = spread_net + funding_drag
+        now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC)
+        buy_is_spot = opp.buy_market_type == MarketType.SPOT
+        sell_is_spot = opp.sell_market_type == MarketType.SPOT
+        buy_rate_val = (
+            0.0
+            if buy_is_spot
+            else (
+                regime.buy_leg.effective_funding_rate_pct
+                if (regime is not None and _finite_float(regime.buy_leg.effective_funding_rate_pct) is not None)
+                else (
+                    opp.funding_next_rate_buy_pct
+                    if _finite_float(opp.funding_next_rate_buy_pct) is not None
+                    else opp.funding_rate_buy_pct
+                )
+            )
+        )
+        sell_rate_val = (
+            0.0
+            if sell_is_spot
+            else (
+                regime.sell_leg.effective_funding_rate_pct
+                if (regime is not None and _finite_float(regime.sell_leg.effective_funding_rate_pct) is not None)
+                else (
+                    opp.funding_next_rate_sell_pct
+                    if _finite_float(opp.funding_next_rate_sell_pct) is not None
+                    else opp.funding_rate_sell_pct
+                )
+            )
+        )
+        buy_rate = _finite_float(buy_rate_val)
+        sell_rate = _finite_float(sell_rate_val)
+        buy_iv = None if buy_is_spot else (
+            _positive_hours(opp.buy_funding_interval_hours)
+            or (
+                _positive_hours(regime.buy_leg.interval_hours)
+                if (
+                    regime is not None
+                    and (
+                        _finite_float(regime.buy_leg.raw_funding_rate_pct) is not None
+                        or regime.buy_leg.next_settlement_time is not None
+                    )
+                )
+                else None
+            )
+        )
+        sell_iv = None if sell_is_spot else (
+            _positive_hours(opp.sell_funding_interval_hours)
+            or (
+                _positive_hours(regime.sell_leg.interval_hours)
+                if (
+                    regime is not None
+                    and (
+                        _finite_float(regime.sell_leg.raw_funding_rate_pct) is not None
+                        or regime.sell_leg.next_settlement_time is not None
+                    )
+                )
+                else None
+            )
+        )
+        buy_next_t = None if buy_is_spot else _advance_future_settlement(
+            (regime.buy_leg.next_settlement_time if regime is not None else None)
+            or _parse_utc_datetime(opp.funding_next_time_buy),
+            buy_iv,
+            now_dt,
+        )
+        sell_next_t = None if sell_is_spot else _advance_future_settlement(
+            (regime.sell_leg.next_settlement_time if regime is not None else None)
+            or _parse_utc_datetime(opp.funding_next_time_sell),
+            sell_iv,
+            now_dt,
+        )
+        next_t, next_mins, imm_net, _b_settles, _s_settles = _compute_immediate_settlement_snapshot(
+            buy_is_spot=buy_is_spot,
+            sell_is_spot=sell_is_spot,
+            buy_rate_pct=buy_rate,
+            sell_rate_pct=sell_rate,
+            buy_next_time=buy_next_t,
+            sell_next_time=sell_next_t,
+            buy_interval_hours=buy_iv,
+            sell_interval_hours=sell_iv,
+            now=now_dt,
+        )
+        interval_mismatch: str | None = None
+        if regime is not None and regime.interval_mismatch and buy_iv is not None and sell_iv is not None:
+            interval_mismatch = regime.interval_mismatch
+        elif (
+            not buy_is_spot
+            and not sell_is_spot
+            and buy_iv is not None
+            and sell_iv is not None
+            and abs(buy_iv - sell_iv) > 1e-6
+        ):
+            interval_mismatch = f"{_format_interval_hours(buy_iv)} vs {_format_interval_hours(sell_iv)}"
+
+        hourly_net: float | None = (
+            regime.hourly_net_funding_pct
+            if (regime is not None and _finite_float(regime.hourly_net_funding_pct) is not None)
+            else (
+                _finite_float(opp.net_funding_next_hourly_pct)
+                if _finite_float(opp.net_funding_next_hourly_pct) is not None
+                else _finite_float(opp.net_funding_hourly_pct)
+            )
+        )
+        if hourly_net is None:
+            b_hr = 0.0 if buy_is_spot else ((buy_rate / buy_iv) if (buy_rate is not None and buy_iv) else None)
+            s_hr = 0.0 if sell_is_spot else ((sell_rate / sell_iv) if (sell_rate is not None and sell_iv) else None)
+            if b_hr is not None and s_hr is not None:
+                hourly_net = s_hr - b_hr
+
+        same_interval_confirmed = (
+            buy_is_spot
+            or sell_is_spot
+            or (
+                interval_mismatch is None
+                and buy_iv is not None
+                and sell_iv is not None
+                and abs(buy_iv - sell_iv) <= 1e-6
+            )
+        )
+        same_interval_single_diff: float | None = None
+        if same_interval_confirmed and buy_rate is not None and sell_rate is not None:
+            same_interval_single_diff = sell_rate - buy_rate
+
         metrics: dict[str, Any] = {
             "open_spread_pct": round(opp.open_spread_pct, 4),
             "close_spread_pct": round(opp.close_spread_pct, 4),
@@ -2655,15 +3523,43 @@ class SemiSignalEngine:
             "volume_24h_usdt": known_volume_24h_usdt(opp),
             "opportunity_id": opp.id,
         }
+        if buy_rate is not None:
+            metrics["buy_funding_rate_pct"] = round(buy_rate, 4)
+        if sell_rate is not None:
+            metrics["sell_funding_rate_pct"] = round(sell_rate, 4)
+        if buy_iv is not None:
+            metrics["buy_funding_interval_hours"] = int(round(buy_iv)) if abs(buy_iv - round(buy_iv)) < 1e-6 else buy_iv
+        if sell_iv is not None:
+            metrics["sell_funding_interval_hours"] = int(round(sell_iv)) if abs(sell_iv - round(sell_iv)) < 1e-6 else sell_iv
+        if buy_next_t is not None:
+            metrics["buy_next_settlement_time"] = buy_next_t.isoformat()
+            metrics["buy_minutes_to_settlement"] = round(max(0.0, (buy_next_t - now_dt).total_seconds() / 60.0), 1)
+        if sell_next_t is not None:
+            metrics["sell_next_settlement_time"] = sell_next_t.isoformat()
+            metrics["sell_minutes_to_settlement"] = round(max(0.0, (sell_next_t - now_dt).total_seconds() / 60.0), 1)
+        if next_t is not None:
+            metrics["next_settlement_time"] = next_t.isoformat()
+        if next_mins is not None:
+            metrics["minutes_to_settlement"] = round(next_mins, 1)
+        if imm_net is not None:
+            metrics["immediate_settlement_net_cashflow_pct"] = round(imm_net, 5)
+        if same_interval_single_diff is not None:
+            metrics["next_funding_edge_pct"] = round(same_interval_single_diff, 4)
+        if interval_mismatch is not None:
+            metrics["funding_interval_mismatch"] = interval_mismatch
+        if hourly_net is not None:
+            metrics["hourly_net_funding_pct"] = round(hourly_net, 4)
         if regime is not None:
             metrics["regime_code"] = regime.code
             metrics["regime_label"] = regime.label
             metrics["direction_advice"] = regime.direction_advice
             metrics["rule_change_active"] = regime.rule_change_active
-            if regime.hourly_net_funding_pct is not None:
-                metrics["hourly_net_funding_pct"] = round(regime.hourly_net_funding_pct, 4)
-            if regime.expected_4h_net_funding_pct is not None:
+            if regime.expected_4h_net_funding_pct is not None and isfinite(regime.expected_4h_net_funding_pct):
                 metrics["expected_4h_net_funding_pct"] = round(regime.expected_4h_net_funding_pct, 4)
+            if regime.buy_leg.reset_suspected:
+                metrics["buy_funding_reset_suspected"] = True
+            if regime.sell_leg.reset_suspected:
+                metrics["sell_funding_reset_suspected"] = True
         return SemiAutoSignalCandidate(
             signal_id=uuid4().hex[:16],
             signal_key=sig_key,
