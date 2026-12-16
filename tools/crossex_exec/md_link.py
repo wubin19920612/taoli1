@@ -11,7 +11,7 @@ import threading
 import time
 
 from . import _md_layout as L
-from ._parse import stage3_perf_fast_path_enabled
+from ._parse import stage3_perf_fast_path_enabled, stage3c_perf_fast_path_enabled
 
 
 _DATA_MSG_TYPES = frozenset((L.MSG_BOOK_BATCH, L.MSG_SLOT_EVENT, L.MSG_FEED_STATE))
@@ -70,10 +70,10 @@ def encode_json_frame(msg_type: int, body: dict, *, flags: int = 0, seq_or_req_i
     return encode_frame(msg_type, raw, flags=flags, seq_or_req_id=seq_or_req_id)
 
 
-def decode_frame_header(buf: bytes | bytearray | memoryview) -> tuple[int, int, int, int]:
-    if len(buf) < L.FRAME_HEADER_SIZE:
+def decode_frame_header(buf: bytes | bytearray | memoryview, offset: int = 0) -> tuple[int, int, int, int]:
+    if len(buf) - offset < L.FRAME_HEADER_SIZE:
         raise ProtocolError('truncated_frame_header')
-    payload_len, magic, version, msg_type, flags, seq_or_req_id = L.FRAME_HEADER_STRUCT.unpack_from(buf, 0)
+    payload_len, magic, version, msg_type, flags, seq_or_req_id = L.FRAME_HEADER_STRUCT.unpack_from(buf, offset)
     if magic != L.FRAME_MAGIC:
         raise ProtocolError(f'invalid_magic:0x{magic:02x}')
     if version != L.PROTOCOL_VERSION:
@@ -210,9 +210,8 @@ def decode_book_batch(payload: bytes | memoryview) -> tuple[int, int, list[dict]
     return batch_mono_ns, batch_flags, records
 
 
-def decode_book_batch_fast(payload: bytes | memoryview) -> tuple[int, int, list[tuple]]:
-    """阶段 3A WP-3 紧凑解包：保留完整 fail-closed 协议校验，仅切顶档 2 价 + raw_levels_blob，零 dict / 列表分配。"""
-    mv = memoryview(payload)
+def _decode_book_batch_fast_mv(mv: memoryview) -> tuple[int, int, list[tuple]]:
+    """在已托管的 memoryview 上直接索引解包，严禁创建额外未释放 memoryview 包装（P0-3）。"""
     total = len(mv)
     if total < L.BATCH_HEADER_SIZE:
         raise ProtocolError('truncated_batch_header')
@@ -304,6 +303,14 @@ def decode_book_batch_fast(payload: bytes | memoryview) -> tuple[int, int, list[
     return batch_mono_ns, batch_flags, records
 
 
+def decode_book_batch_fast(payload: bytes | memoryview) -> tuple[int, int, list[tuple]]:
+    """阶段 3A WP-3 / 3C WP-6 紧凑解包：保留完整 fail-closed 协议校验，仅切顶档 2 价 + raw_levels_blob，零 dict/未释放视图泄漏。"""
+    if isinstance(payload, memoryview):
+        return _decode_book_batch_fast_mv(payload)
+    with memoryview(payload) as mv:
+        return _decode_book_batch_fast_mv(mv)
+
+
 class MdLink:
     """单条全双工 UDS 异步客户端线程（exec-md-ipc），负责握手、保活、断连 fail-closed 与背压分发。"""
 
@@ -368,6 +375,7 @@ class MdLink:
         self._on_tick_cbs: list[Callable[[], None]] = []
         if on_tick is not None:
             self._on_tick_cbs.append(on_tick)
+        self._handlers_ver = 0
 
         self._p0_out: deque[bytes] = deque()
         self._p1_out: deque[bytes] = deque()
@@ -403,6 +411,7 @@ class MdLink:
                 self._on_clock_drift_cbs.append(on_clock_drift)
             if on_tick is not None and on_tick not in self._on_tick_cbs:
                 self._on_tick_cbs.append(on_tick)
+            self._handlers_ver += 1
 
     def unregister_lifecycle(
         self,
@@ -421,6 +430,7 @@ class MdLink:
                 self._on_clock_drift_cbs.remove(on_clock_drift)
             if on_tick is not None and on_tick in self._on_tick_cbs:
                 self._on_tick_cbs.remove(on_tick)
+            self._handlers_ver += 1
 
     def set_handlers(
         self,
@@ -454,6 +464,7 @@ class MdLink:
                 self._on_unsub_ack = on_unsub_ack
             if on_sub_fail is not None:
                 self._on_sub_fail = on_sub_fail
+            self._handlers_ver += 1
 
     def clear_ws_handlers(self) -> None:
         with self._lock:
@@ -463,6 +474,7 @@ class MdLink:
             self._on_sub_ack = None
             self._on_unsub_ack = None
             self._on_sub_fail = None
+            self._handlers_ver += 1
 
     def next_slot_idx(self) -> int:
         with self._lock:
@@ -781,15 +793,37 @@ class MdLink:
         sock_events = selectors.EVENT_READ
 
         rx_buf = bytearray()
+        rx_pos = 0
         tx_buf = bytearray()
         expected_data_seq = 1
         last_ping_mono_ns = base_mono_ns
         ping_inflight_t0_ns: int | None = None
         last_clock_mono_ns = base_mono_ns
         last_clock_wall_ns = base_wall_ns
+        cached_hver = -1
+        cached_tick_cbs = ()
+        cached_handlers = (None,) * 9
+
+        def _refresh_handlers():
+            nonlocal cached_hver, cached_tick_cbs, cached_handlers
+            with self._lock:
+                cached_hver = self._handlers_ver
+                cached_tick_cbs = tuple(self._on_tick_cbs)
+                cached_handlers = (
+                    self._on_venue_rate_limit,
+                    self._on_sentinel_round,
+                    self._on_sentinel_tee_result,
+                    self._on_book_batch,
+                    self._on_slot_event,
+                    self._on_feed_state,
+                    self._on_sub_ack,
+                    self._on_unsub_ack,
+                    self._on_sub_fail,
+                )
 
         try:
             while not self._stop.is_set():
+                s3c_fast = stage3c_perf_fast_path_enabled()
                 with self._lock:
                     forced = self._force_disconnect_reason
                 if forced is not None:
@@ -826,8 +860,13 @@ class MdLink:
                     sock_events = want
 
                 ready = sel.select(0.05)
-                with self._lock:
-                    tick_cbs = tuple(self._on_tick_cbs)
+                if s3c_fast:
+                    if self._handlers_ver != cached_hver:
+                        _refresh_handlers()
+                    tick_cbs = cached_tick_cbs
+                else:
+                    with self._lock:
+                        tick_cbs = tuple(self._on_tick_cbs)
                 if tick_cbs:
                     self._emit_lifecycle(tick_cbs)
                 for key, mask in ready:
@@ -864,51 +903,131 @@ class MdLink:
                                 self._metrics['rx_bytes'] += len(chunk)
 
                 # 解析全部完整帧
-                while len(rx_buf) >= L.FRAME_HEADER_SIZE:
-                    plen, mtype, _flags, seq_or_req = decode_frame_header(rx_buf)
-                    total_len = L.FRAME_HEADER_SIZE + plen
-                    if len(rx_buf) < total_len:
-                        break
-                    payload = bytes(rx_buf[L.FRAME_HEADER_SIZE:total_len])
-                    del rx_buf[:total_len]
-                    with self._lock:
-                        self._metrics['rx_frames'] += 1
+                if s3c_fast:
+                    frames_parsed = 0
+                    hdr_size = L.FRAME_HEADER_SIZE
+                    msg_book_batch = L.MSG_BOOK_BATCH
+                    msg_pong = L.MSG_PONG
+                    try:
+                        while len(rx_buf) - rx_pos >= hdr_size:
+                            plen, mtype, _flags, seq_or_req = decode_frame_header(rx_buf, rx_pos)
+                            frame_end = rx_pos + hdr_size + plen
+                            if len(rx_buf) < frame_end:
+                                break
+                            payload_start = rx_pos + hdr_size
+                            rx_pos = frame_end
+                            frames_parsed += 1
 
-                    if is_data_msg(mtype):
-                        if seq_or_req != expected_data_seq:
-                            with self._lock:
-                                self._metrics['seq_errors'] += 1
-                            return f'data_seq_gap:expected={expected_data_seq},got={seq_or_req}'
-                        expected_data_seq += 1
+                            if is_data_msg(mtype):
+                                if seq_or_req != expected_data_seq:
+                                    with self._lock:
+                                        self._metrics['seq_errors'] += 1
+                                    return f'data_seq_gap:expected={expected_data_seq},got={seq_or_req}'
+                                expected_data_seq += 1
 
-                    if mtype == L.MSG_PONG:
-                        t2_mono = self._mono_ns()
-                        t2_wall = self._wall_ns()
-                        pong = json.loads(payload.decode('utf-8'))
-                        t0_m = pong.get('t0_mono_ns')
-                        t1_m = pong.get('t1_mono_ns')
-                        if (type(t0_m) is not int or type(t1_m) is not int
-                                or (self._verify_clock_proof and not (t0_m <= t1_m <= t2_mono))):
+                            if mtype == msg_pong:
+                                payload = bytes(rx_buf[payload_start:frame_end])
+                                t2_mono = self._mono_ns()
+                                t2_wall = self._wall_ns()
+                                pong = json.loads(payload.decode('utf-8'))
+                                t0_m = pong.get('t0_mono_ns')
+                                t1_m = pong.get('t1_mono_ns')
+                                if (type(t0_m) is not int or type(t1_m) is not int
+                                        or (self._verify_clock_proof and not (t0_m <= t1_m <= t2_mono))):
+                                    with self._lock:
+                                        self._metrics['clock_violations'] += 1
+                                    return 'pong_clock_violation'
+                                if ping_inflight_t0_ns == t0_m:
+                                    ping_inflight_t0_ns = None
+                                rtt_ns = max(0, t2_mono - t0_m)
+                                d_mono = t2_mono - last_clock_mono_ns
+                                d_wall = t2_wall - last_clock_wall_ns
+                                last_clock_mono_ns, last_clock_wall_ns = t2_mono, t2_wall
+                                drift_ns = abs(d_wall - d_mono)
+                                with self._lock:
+                                    self._metrics['pongs'] += 1
+                                    self._rtt_us_last = rtt_ns / 1000.0
+                                    drift_cbs = tuple(self._on_clock_drift_cbs) if drift_ns > WALL_MONO_DRIFT_WARN_NS else ()
+                                    if drift_ns > WALL_MONO_DRIFT_WARN_NS:
+                                        self._metrics['wall_mono_drift_alerts'] += 1
+                                if drift_cbs:
+                                    self._emit_lifecycle(drift_cbs, drift_ns / 1_000_000.0)
+                            else:
+                                if self._handlers_ver != cached_hver:
+                                    _refresh_handlers()
+                                cb_bb = cached_handlers[3]
+                                if (mtype == msg_book_batch
+                                        and stage3_perf_fast_path_enabled()
+                                        and cb_bb is not None
+                                        and getattr(cb_bb, '_accepts_fast_records', False)):
+                                    # P0-3：仅在显式 with 上下文内切片并解码，释放全部 memoryview 后再调回调。
+                                    with memoryview(rx_buf) as root_mv:
+                                        with root_mv[payload_start:frame_end] as sub_mv:
+                                            batch_mono_ns, batch_flags, records = decode_book_batch_fast(sub_mv)
+                                    cb_bb(batch_mono_ns, batch_flags, records)
+                                else:
+                                    payload = bytes(rx_buf[payload_start:frame_end])
+                                    self._dispatch_frame_with_handlers(mtype, payload, cached_handlers)
+                    finally:
+                        if frames_parsed:
                             with self._lock:
-                                self._metrics['clock_violations'] += 1
-                            return 'pong_clock_violation'
-                        if ping_inflight_t0_ns == t0_m:
-                            ping_inflight_t0_ns = None
-                        rtt_ns = max(0, t2_mono - t0_m)
-                        d_mono = t2_mono - last_clock_mono_ns
-                        d_wall = t2_wall - last_clock_wall_ns
-                        last_clock_mono_ns, last_clock_wall_ns = t2_mono, t2_wall
-                        drift_ns = abs(d_wall - d_mono)
+                                self._metrics['rx_frames'] += frames_parsed
+                        if rx_pos:
+                            if rx_pos >= len(rx_buf):
+                                rx_buf.clear()
+                                rx_pos = 0
+                            elif rx_pos >= 65536 or rx_pos * 2 >= len(rx_buf):
+                                del rx_buf[:rx_pos]
+                                rx_pos = 0
+                else:
+                    if rx_pos:
+                        del rx_buf[:rx_pos]
+                        rx_pos = 0
+                    while len(rx_buf) >= L.FRAME_HEADER_SIZE:
+                        plen, mtype, _flags, seq_or_req = decode_frame_header(rx_buf)
+                        total_len = L.FRAME_HEADER_SIZE + plen
+                        if len(rx_buf) < total_len:
+                            break
+                        payload = bytes(rx_buf[L.FRAME_HEADER_SIZE:total_len])
+                        del rx_buf[:total_len]
                         with self._lock:
-                            self._metrics['pongs'] += 1
-                            self._rtt_us_last = rtt_ns / 1000.0
-                            drift_cbs = tuple(self._on_clock_drift_cbs) if drift_ns > WALL_MONO_DRIFT_WARN_NS else ()
-                            if drift_ns > WALL_MONO_DRIFT_WARN_NS:
-                                self._metrics['wall_mono_drift_alerts'] += 1
-                        if drift_cbs:
-                            self._emit_lifecycle(drift_cbs, drift_ns / 1_000_000.0)
-                    else:
-                        self._dispatch_frame(mtype, payload)
+                            self._metrics['rx_frames'] += 1
+
+                        if is_data_msg(mtype):
+                            if seq_or_req != expected_data_seq:
+                                with self._lock:
+                                    self._metrics['seq_errors'] += 1
+                                return f'data_seq_gap:expected={expected_data_seq},got={seq_or_req}'
+                            expected_data_seq += 1
+
+                        if mtype == L.MSG_PONG:
+                            t2_mono = self._mono_ns()
+                            t2_wall = self._wall_ns()
+                            pong = json.loads(payload.decode('utf-8'))
+                            t0_m = pong.get('t0_mono_ns')
+                            t1_m = pong.get('t1_mono_ns')
+                            if (type(t0_m) is not int or type(t1_m) is not int
+                                    or (self._verify_clock_proof and not (t0_m <= t1_m <= t2_mono))):
+                                with self._lock:
+                                    self._metrics['clock_violations'] += 1
+                                return 'pong_clock_violation'
+                            if ping_inflight_t0_ns == t0_m:
+                                ping_inflight_t0_ns = None
+                            rtt_ns = max(0, t2_mono - t0_m)
+                            d_mono = t2_mono - last_clock_mono_ns
+                            d_wall = t2_wall - last_clock_wall_ns
+                            last_clock_mono_ns, last_clock_wall_ns = t2_mono, t2_wall
+                            drift_ns = abs(d_wall - d_mono)
+                            with self._lock:
+                                self._metrics['pongs'] += 1
+                                self._rtt_us_last = rtt_ns / 1000.0
+                                drift_cbs = tuple(self._on_clock_drift_cbs) if drift_ns > WALL_MONO_DRIFT_WARN_NS else ()
+                                if drift_ns > WALL_MONO_DRIFT_WARN_NS:
+                                    self._metrics['wall_mono_drift_alerts'] += 1
+                            if drift_cbs:
+                                self._emit_lifecycle(drift_cbs, drift_ns / 1_000_000.0)
+                        else:
+                            self._dispatch_frame(mtype, payload)
             # 正常 stop 退出：将 GOODBYE 追加到残留 tx_buf 末尾一并刷出，严防半帧拼接破坏 UDS 帧边界。
             if self._stop.is_set():
                 self._send_goodbye_best_effort(sock, tx_buf)
@@ -919,15 +1038,22 @@ class MdLink:
 
     def _dispatch_frame(self, mtype: int, payload: bytes) -> None:
         with self._lock:
-            cb_rl = self._on_venue_rate_limit
-            cb_sr = self._on_sentinel_round
-            cb_tee = self._on_sentinel_tee_result
-            cb_bb = self._on_book_batch
-            cb_se = self._on_slot_event
-            cb_fs = self._on_feed_state
-            cb_sa = self._on_sub_ack
-            cb_ua = self._on_unsub_ack
-            cb_sf = self._on_sub_fail
+            handlers = (
+                self._on_venue_rate_limit,
+                self._on_sentinel_round,
+                self._on_sentinel_tee_result,
+                self._on_book_batch,
+                self._on_slot_event,
+                self._on_feed_state,
+                self._on_sub_ack,
+                self._on_unsub_ack,
+                self._on_sub_fail,
+            )
+        self._dispatch_frame_with_handlers(mtype, payload, handlers)
+
+    @staticmethod
+    def _dispatch_frame_with_handlers(mtype: int, payload: bytes, handlers: tuple) -> None:
+        cb_rl, cb_sr, cb_tee, cb_bb, cb_se, cb_fs, cb_sa, cb_ua, cb_sf = handlers
 
         if mtype == L.MSG_VENUE_RATE_LIMIT:
             msg = json.loads(payload.decode('utf-8'))

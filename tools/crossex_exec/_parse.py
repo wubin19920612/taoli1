@@ -24,6 +24,11 @@ def stage3_perf_fast_path_enabled():
     return os.environ.get('CROSSEX_STAGE3_PERF_FAST_PATH', '1') != '0'
 
 
+def stage3c_perf_fast_path_enabled():
+    """阶段 3C 纯 Python 瘦身总开关（默认开启，受阶段 3A 总开关门控；设 '0' 100% 退回 0bc337d 语义）。"""
+    return stage3_perf_fast_path_enabled() and os.environ.get('CROSSEX_STAGE3C_PERF_FAST_PATH', '1') != '0'
+
+
 class _MissingSentinel:
     """不可被 copy/deepcopy 复制成新实例的缺键哨兵，用于在 Store 与 FakeDatabase 上精确区分键不存在与 JSON null/false/[]。"""
     __slots__ = ()
@@ -52,6 +57,26 @@ class FrozenDict(dict):
 
     def __deepcopy__(self, memo):
         return {k: copy.deepcopy(v, memo) for k, v in self.items()}
+
+
+class PlannerBaselineRow(FrozenDict):
+    """阶段 3C P0-6 不可变基线规划行（FrozenDict 子类，100% 兼容 dict 并预解析有限浮点）。"""
+    __slots__ = ('_ready_is_bool', '_ready', '_blocked_is_false', '_base_f', '_mad_f', '_mad_raw_ok')
+
+    def __init__(self, ready, blocked, baseline_bps, mad_bps):
+        super().__init__({
+            'ready': ready,
+            'blocked': blocked,
+            'baseline_bps': baseline_bps,
+            'mad_bps': mad_bps,
+        })
+        self._ready_is_bool = type(ready) is bool
+        self._ready = ready if self._ready_is_bool else False
+        self._blocked_is_false = (blocked is False)
+        mad_f = coerce_nonneg_float(mad_bps)
+        self._mad_raw_ok = (mad_bps is None or mad_f is not None)
+        self._mad_f = mad_f
+        self._base_f = coerce_finite_float(baseline_bps) if self._ready else None
 
 
 class FrozenList(list):

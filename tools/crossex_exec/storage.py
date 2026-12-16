@@ -21,12 +21,16 @@ from ._parse import (
     FrozenDict,
     FrozenList,
     NONTERMINAL,
+    PlannerBaselineRow,
+    coerce_nonneg_float,
+    coerce_pos_float,
     freeze_json_strict,
     method_unhooked,
     safe_json_loads as _safe_json_loads,
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
+    stage3c_perf_fast_path_enabled,
     strict_json_loads as _strict_json_loads,
 )
 from .baseline import (
@@ -43,7 +47,7 @@ from .baseline import (
     derive_instrument_cooldowns,
     instrument_cooldown_active,
 )
-from .public_store import PublicStore, PUBLIC_KEYS
+from .public_store import PublicStore, PUBLIC_KEYS, ticker_row
 from .policy import Instrument
 
 
@@ -815,9 +819,37 @@ def _baseline_edit_clean(revision, previous):
             or (revision[2] is not None and revision[2] < previous.since))
 
 
-_WINDOW_PROOF_LIMIT = 16384
+_WINDOW_PROOF_LIMIT = 32768
 _WINDOW_PROOF_PER_KEY_LIMIT = 8
 _WINDOW_PROOF_LOCK = threading.Lock()
+_NO_TICKER_UPDATE = object()
+
+
+def _effective_window_proof_limit():
+    lim = _WINDOW_PROOF_LIMIT
+    if lim == 32768 and not stage3c_perf_fast_path_enabled():
+        return 16384
+    return lim
+
+
+def _build_market_tickers_cache(rows_iter):
+    cache = {}
+    mids = {}
+    vols = {}
+    raw_mids = {}
+    for r in rows_iter:
+        k = r[0]
+        row_d = FrozenDict(ticker_row(r))
+        cache[k] = row_d
+        vols[k] = coerce_nonneg_float(r[2])
+        if isinstance(k, str) and k.startswith('lighter|'):
+            mids[k] = 0.0
+        else:
+            raw_m = r[1]
+            mids[k] = coerce_pos_float(raw_m)
+            if raw_m is not None:
+                raw_mids[k] = raw_m
+    return cache, (mids, vols, raw_mids)
 
 
 class _ProofMap(OrderedDict):
@@ -941,7 +973,8 @@ def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_
                 if diag is not None:
                     diag['zero_empty_skipped'] = diag.get('zero_empty_skipped', 0) + 1
                 return
-            while len(proofs) >= _WINDOW_PROOF_LIMIT:
+            eff_limit = _effective_window_proof_limit()
+            while len(proofs) >= eff_limit:
                 if isinstance(proofs, OrderedDict):
                     proofs.popitem(last=False)
                 else:
@@ -1102,7 +1135,18 @@ class Store(PublicStore):
         self._ro_frozen_cache = {}
         self._baseline_planner_cache = None
         self._baseline_planner_cache_ver = None
+        self._baseline_planner_cache_epoch = 0
         self._txn_baseline_planner_ops = None
+        self._market_tickers_cache = None
+        self._market_tickers_parsed = None
+        self._market_tickers_cache_ver = None
+        self._market_tickers_cache_epoch = 0
+        self._txn_market_tickers_next = _NO_TICKER_UPDATE
+        self._active_pairs_cache = None
+        self._universe_decisions_hint_seq = 0
+        self._hint_rollback_seq = 0
+        self._baseline_meta_hint_seq = 0
+        self._hint_seen_data_version = None
         self._no_future_after = _ProofMap()
         self._review_cache_depth = 0
         self._review_cache_epoch = None
@@ -1327,6 +1371,7 @@ class Store(PublicStore):
                     self.set_meta('manual_open_active', self._has_active_manual_request())
             self.initialize_public()
             self._last_data_version = self.db.execute("PRAGMA data_version").fetchone()[0]
+            self._hint_seen_data_version = (self.db, self._last_data_version)
             self._accounted_total_changes = self.db.total_changes
             init_meta = self._read_orders_meta_and_pragmas_locked()
             if init_meta is not None:
@@ -1346,9 +1391,9 @@ class Store(PublicStore):
             self.initialize_state_revision()
             self._state_revision_ready = True
 
-    def register_floor_invalidator(self, callback, mark_stale=None):
+    def register_floor_invalidator(self, callback, mark_stale=None, hot_keys_fn=None):
         with self.lock:
-            self._floor_callbacks.append((callback, mark_stale))
+            self._floor_callbacks.append((callback, mark_stale, hot_keys_fn))
             self._floor_state.listeners += 1
 
     def baseline_floor_key_epoch(self, key: str | None) -> tuple[int, int]:
@@ -1369,25 +1414,47 @@ class Store(PublicStore):
     def _queue_floor_changes_locked(self, keys):
         if not keys:
             return
+        s3c_fast = stage3c_perf_fast_path_enabled()
         fs = self._floor_state
         fs.epoch += 1
-        if None in keys:
+        has_global = None in keys
+        if has_global:
             fs.global_clear_epoch += 1
         else:
+            # P0-5：无论冷热，全量 batch 无条件递增 fs.key_epochs[k] 保证基线版本记账精确不漏。
             key_epochs = fs.key_epochs
             for k in keys:
                 key_epochs[k] = key_epochs.get(k, 0) + 1
-            if len(key_epochs) > 8192:
+            epoch_limit = 32768 if s3c_fast else 8192
+            if len(key_epochs) > epoch_limit:
                 fs.global_clear_epoch += 1
                 fs.key_epochs = {}
         if not fs.listeners:
             return
-        affected = None if None in keys else frozenset(keys)
+        affected = None if has_global else frozenset(keys)
         for store in fs.stores:
-            for callback, mark_stale in store._floor_callbacks:
+            for item in store._floor_callbacks:
+                if len(item) == 3:
+                    callback, mark_stale, hot_keys_fn = item
+                else:
+                    callback, mark_stale = item
+                    hot_keys_fn = None
+                listener_keys = keys
+                listener_affected = affected
+                if not has_global and s3c_fast and hot_keys_fn is not None:
+                    try:
+                        hot_set = hot_keys_fn()
+                    except Exception:
+                        hot_set = None
+                    if hot_set is not None:
+                        filtered = keys & hot_set
+                        if not filtered:
+                            continue
+                        listener_keys = filtered
+                        listener_affected = frozenset(filtered)
                 if mark_stale:
-                    mark_stale(affected)
-                fs.pending.setdefault(callback, set()).update(keys)
+                    mark_stale(listener_affected)
+                fs.pending.setdefault(callback, set()).update(listener_keys)
 
     def _drain_floor_changes(self, blocking=True):
         state = self._floor_state
@@ -1470,7 +1537,18 @@ class Store(PublicStore):
         self._ro_frozen_cache.clear()
         self._baseline_planner_cache = None
         self._baseline_planner_cache_ver = None
+        self._baseline_planner_cache_epoch = 0
         self._txn_baseline_planner_ops = None
+        self._market_tickers_cache = None
+        self._market_tickers_parsed = None
+        self._market_tickers_cache_ver = None
+        self._market_tickers_cache_epoch = 0
+        self._txn_market_tickers_next = _NO_TICKER_UPDATE
+        self._active_pairs_cache = None
+        self._universe_decisions_hint_seq = 0
+        self._hint_rollback_seq = 0
+        self._baseline_meta_hint_seq = 0
+        self._hint_seen_data_version = None
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
         self._non_excluded_orders_cache = None
@@ -1620,6 +1698,15 @@ class Store(PublicStore):
         self._review_reads_epoch = None
         self._review_cache_epoch = None
 
+    def _observe_hint_data_version_locked(self, dv: int):
+        """推进独立 _hint_seen_data_version 水位：仅首次观测到新外连 dv 时清 active_pairs 缓存并推进一次计数。"""
+        key = (self.db, dv)
+        if self._hint_seen_data_version != key:
+            self._hint_seen_data_version = key
+            self._active_pairs_cache = None
+            self._universe_decisions_hint_seq += 1
+            self._baseline_meta_hint_seq += 1
+
     def _review_epoch_locked(self):
         dv = self.db.execute('PRAGMA data_version').fetchone()[0]
         if dv != self._last_data_version:
@@ -1627,11 +1714,114 @@ class Store(PublicStore):
                 self._queue_floor_changes_locked({None})
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
+            self._observe_hint_data_version_locked(dv)
             self._non_excluded_orders_cache = None
             _clear_window_proofs(self._no_future_after, cause='dv_clear')
             self._review_reads.clear()
             self._last_data_version = dv
         return dv, self.db.total_changes, self._local_write_seq
+
+    def quick_change_token(self):
+        """阶段 3C WP-8A 零写入快速变更令牌：仅查 data_version + total_changes + _local_write_seq。"""
+        with self.lock:
+            if self.closed or self.db.in_transaction or self._rollback_poisoned:
+                return None
+            try:
+                row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    return None
+                raise
+            if not row or type(row[0]) is not int:
+                return None
+            dv = row[0]
+            self._observe_hint_data_version_locked(dv)
+            return (self.db, dv, self.db.total_changes, self._local_write_seq)
+
+    def quick_unchanged_since(self, token) -> bool:
+        """阶段 3C WP-8A 零写入快速变更探针：任何本连接或跨连接写库立即返回 False。"""
+        if token is None:
+            return False
+        with self.lock:
+            if self.closed or self.db.in_transaction or self._rollback_poisoned:
+                return False
+            if (self.db is not token[0] or self.db.total_changes != token[2]
+                    or self._local_write_seq != token[3]):
+                return False
+            try:
+                row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    return False
+                raise
+            if not row or type(row[0]) is not int:
+                return False
+            dv = row[0]
+            self._observe_hint_data_version_locked(dv)
+            return dv == token[1]
+
+    def unaccounted_changes(self) -> int:
+        """返回本连接绕过 Store 写入接口的未归账变更差值（0 SQL）。"""
+        if self.closed:
+            return -1
+        return self.db.total_changes - self._accounted_total_changes
+
+    def universe_decisions_rev_hint(self) -> int:
+        """阶段 3C WP-8B 零锁只读 universe_decisions 变更提示计数（供 exec-md-ipc 无锁校验）。"""
+        return self._universe_decisions_hint_seq
+
+    def universe_resolve_version(self):
+        """阶段 3C WP-8C 轻量 universe.resolve 版本令牌：写事务返回 None，审查缓存内 0 SQL，否则 1 次 data_version。"""
+        with self.lock:
+            if self.closed or self._rollback_poisoned:
+                return None
+            in_ro_snap = self._in_clean_read_snapshot()
+            in_clean_prewrite = self._in_clean_prewrite_txn()
+            if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+                return None
+            if self._review_cache_valid_locked():
+                ep = self._review_cache_epoch
+                return (self.db, ep[0], ep[1], ep[2], self._hint_rollback_seq)
+            try:
+                row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    return None
+                raise
+            if not row or type(row[0]) is not int:
+                return None
+            dv = row[0]
+            self._observe_hint_data_version_locked(dv)
+            if in_ro_snap and dv != self._last_data_version:
+                return None
+            return (self.db, dv, self.db.total_changes, self._local_write_seq, self._hint_rollback_seq)
+
+    def baseline_hint_version_locked(self, key: str, *, expected=None):
+        """阶段 3C WP-8C（P1-5）在已持有 self.lock 且非事务下返回单键基线提示版本，捕捉外连/裸SQL/回滚/meta/单键变更。"""
+        if self.closed or self.db.in_transaction or self._rollback_poisoned:
+            return None
+        unacc = self.db.total_changes - self._accounted_total_changes
+        rb_seq = self._hint_rollback_seq
+        meta_seq = self._baseline_meta_hint_seq
+        bkey_ep = self.baseline_floor_key_epoch(key)
+        if expected is not None:
+            if (self.db is not expected[0] or unacc != expected[2]
+                    or rb_seq != expected[3] or meta_seq != expected[4] or bkey_ep != expected[5]):
+                return None
+        if self._review_cache_valid_locked():
+            dv = self._review_cache_epoch[0]
+        else:
+            try:
+                row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    return None
+                raise
+            if not row or type(row[0]) is not int:
+                return None
+            dv = row[0]
+            self._observe_hint_data_version_locked(dv)
+        return (self.db, dv, unacc, rb_seq, self._baseline_meta_hint_seq, bkey_ep)
 
     @contextmanager
     def review_read_cache(self):
@@ -1899,6 +2089,7 @@ class Store(PublicStore):
             self._txn_post_exit_events = []
             self._txn_floor_keys = set()
             self._txn_baseline_planner_ops = []
+            self._txn_market_tickers_next = _NO_TICKER_UPDATE
             self.db.execute('BEGIN IMMEDIATE')
             self._in_store_txn = True
             committed = False
@@ -1912,7 +2103,13 @@ class Store(PublicStore):
                 self._ro_frozen_cache.clear()
                 self._baseline_planner_cache = None
                 self._baseline_planner_cache_ver = None
+                self._baseline_planner_cache_epoch += 1
                 self._txn_baseline_planner_ops = None
+                self._market_tickers_cache = None
+                self._market_tickers_parsed = None
+                self._market_tickers_cache_ver = None
+                self._market_tickers_cache_epoch += 1
+                self._txn_market_tickers_next = _NO_TICKER_UPDATE
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
                 self._non_excluded_orders_cache = None
@@ -1987,9 +2184,17 @@ class Store(PublicStore):
                         raise hook_base_exc
                 raise
             finally:
+                txn_meta_dirty = self._txn_meta_dirty
                 self._in_store_txn = False
                 self._txn_baseline_dirty = False
                 self._txn_meta_dirty = set()
+                if not committed:
+                    self._active_pairs_cache = None
+                    self._hint_rollback_seq += 1
+                    if 'universe_decisions' in txn_meta_dirty:
+                        self._universe_decisions_hint_seq += 1
+                    if 'pair_cooldowns' in txn_meta_dirty or 'baseline_samples_pruned_before' in txn_meta_dirty:
+                        self._baseline_meta_hint_seq += 1
                 self._txn_proof_obj = None
                 self._txn_proof_seq = None
                 standalone_op = self._txn_standalone_order_op
@@ -2009,6 +2214,8 @@ class Store(PublicStore):
                 floor_keys, self._txn_floor_keys = self._txn_floor_keys, set()
                 planner_ops = self._txn_baseline_planner_ops
                 self._txn_baseline_planner_ops = None
+                txn_tickers_next = self._txn_market_tickers_next
+                self._txn_market_tickers_next = _NO_TICKER_UPDATE
                 if committed and not self._rollback_poisoned:
                     actual_delta = self.db.total_changes - txn_start_changes
                     delta_ok = (self._trusted_write_depth == 0 and actual_delta == trusted_delta)
@@ -2016,9 +2223,28 @@ class Store(PublicStore):
                         self._accounted_total_changes += trusted_delta
                         if planner_ops and self._baseline_planner_cache is not None:
                             self._apply_planner_cache_ops_locked(planner_ops)
+                        if txn_tickers_next is not _NO_TICKER_UPDATE:
+                            if txn_tickers_next is None:
+                                self._market_tickers_cache = None
+                                self._market_tickers_parsed = None
+                                self._market_tickers_cache_ver = None
+                                self._market_tickers_cache_epoch += 1
+                            else:
+                                self._market_tickers_cache, self._market_tickers_parsed = txn_tickers_next
+                                self._market_tickers_cache_ver = self._public_db_version_locked()
+                                self._market_tickers_cache_epoch += 1
                     else:
                         self._baseline_planner_cache = None
                         self._baseline_planner_cache_ver = None
+                        self._baseline_planner_cache_epoch += 1
+                        self._market_tickers_cache = None
+                        self._market_tickers_parsed = None
+                        self._market_tickers_cache_ver = None
+                        self._market_tickers_cache_epoch += 1
+                        self._active_pairs_cache = None
+                        self._universe_decisions_hint_seq += 1
+                        self._baseline_meta_hint_seq += 1
+                        self._hint_rollback_seq += 1
                         floor_keys.add(None)
                     if standalone_op is not None and not orders_tainted and delta_ok:
                         self._apply_standalone_order_cache_locked(standalone_op, fp_inc)
@@ -2729,6 +2955,10 @@ class Store(PublicStore):
         self._invalidate_review_on_write_locked()
         with self._trusted_write_locked():
             self.db.execute('INSERT INTO main.meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
+        if key == 'universe_decisions':
+            self._universe_decisions_hint_seq += 1
+        if key in ('pair_cooldowns', 'baseline_samples_pruned_before'):
+            self._baseline_meta_hint_seq += 1
         if key == 'runtime_config' or (key == 'baseline_samples_pruned_before' and not outside_window):
             self._record_floor_changes_locked({None})
         for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
@@ -2737,28 +2967,34 @@ class Store(PublicStore):
     @staticmethod
     def _planner_entry_from_row(row):
         r1, r2 = row[6], row[7]
-        return {
-            'ready': bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1,
-            'blocked': bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2,
-            'baseline_bps': row[1],
-            'mad_bps': row[2],
-        }
+        ready = bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1
+        blocked = bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2
+        return PlannerBaselineRow(ready, blocked, row[1], row[2])
 
     def _apply_planner_cache_ops_locked(self, ops):
         cache = self._baseline_planner_cache
         if cache is None:
             return
+        changed = False
         for op in ops:
             kind = op[0]
             if kind == 'clear':
                 self._baseline_planner_cache = None
                 self._baseline_planner_cache_ver = None
+                self._baseline_planner_cache_epoch += 1
                 return
             if kind == 'put':
-                cache[op[1]] = op[2]
+                k, val = op[1], op[2]
+                prev = cache.get(k)
+                if prev != val:
+                    cache[k] = val
+                    changed = True
             elif kind == 'del_many':
                 for k in op[1]:
-                    cache.pop(k, None)
+                    if cache.pop(k, None) is not None:
+                        changed = True
+        if changed:
+            self._baseline_planner_cache_epoch += 1
 
     def _record_planner_cache_ops_locked(self, ops):
         if not ops:
@@ -2770,11 +3006,12 @@ class Store(PublicStore):
             if self.db.in_transaction:
                 self._baseline_planner_cache = None
                 self._baseline_planner_cache_ver = None
+                self._baseline_planner_cache_epoch += 1
             else:
                 self._apply_planner_cache_ops_locked(ops)
 
-    def _planner_cache_get_locked(self):
-        """WP-4B 增量基线规划视图缓存：校验 PRAGMA data_version + schema_version + 零未归账写入后零 SQL 返回。"""
+    def _public_db_version_locked(self):
+        """校验 main 与任意 ATTACH 库（如 public）的 data_version/schema_version 及零未归账写入。"""
         if self.closed or self._rollback_poisoned:
             return None
         in_ro_snap = self._in_clean_read_snapshot()
@@ -2787,15 +3024,23 @@ class Store(PublicStore):
             self._data_version_auth_denied_until = 0.0
         schema_key = self._meta_cache_schema_locked()
         if schema_key is None:
-            self._baseline_planner_cache = None
-            self._baseline_planner_cache_ver = None
             return None
         if self.db.total_changes != self._accounted_total_changes:
-            self._baseline_planner_cache = None
-            self._baseline_planner_cache_ver = None
             return None
         try:
-            dv_row = self.db.execute('PRAGMA data_version').fetchone()
+            dv_row = self.db.execute('PRAGMA main.data_version').fetchone()
+            db_list = self.db.execute('PRAGMA database_list').fetchall()
+            attached = []
+            for db_entry in db_list:
+                name = db_entry[1]
+                if name not in ('main', 'temp'):
+                    qname = name.replace('"', '""')
+                    adv = self.db.execute(f'PRAGMA "{qname}".data_version').fetchone()
+                    asv = self.db.execute(f'PRAGMA "{qname}".schema_version').fetchone()
+                    if (adv is None or len(adv) != 1 or type(adv[0]) is not int
+                            or asv is None or len(asv) != 1 or type(asv[0]) is not int):
+                        return None
+                    attached.append((name, adv[0], asv[0]))
         except sqlite3.DatabaseError as err:
             if self._is_auth_denied_error(err):
                 self._data_version_auth_denied_until = time.monotonic() + 1.0
@@ -2805,7 +3050,18 @@ class Store(PublicStore):
         data_ver = dv_row[0]
         if in_ro_snap and data_ver != self._last_data_version:
             return None
-        ver_tuple = (data_ver, schema_key[0], schema_key[1])
+        return (data_ver, schema_key[0], schema_key[1], tuple(attached))
+
+    def _planner_cache_get_locked(self):
+        """WP-4B / 3C P0-6 增量基线规划视图缓存：校验 main+ATTACH data_version + schema_version + 零未归账写入。"""
+        in_ro_snap = self._in_clean_read_snapshot()
+        ver_tuple = self._public_db_version_locked()
+        if ver_tuple is None:
+            if self._baseline_planner_cache is not None:
+                self._baseline_planner_cache = None
+                self._baseline_planner_cache_ver = None
+                self._baseline_planner_cache_epoch += 1
+            return None
         if self._baseline_planner_cache is not None and self._baseline_planner_cache_ver == ver_tuple:
             return self._baseline_planner_cache
         if in_ro_snap:
@@ -2813,17 +3069,17 @@ class Store(PublicStore):
         cache = {}
         for r in self.db.execute('SELECT key, ready, blocked, baseline_bps, mad_bps FROM baseline_state'):
             r1, r2 = r[1], r[2]
-            cache[r[0]] = {
-                'ready': bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1,
-                'blocked': bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2,
-                'baseline_bps': r[3],
-                'mad_bps': r[4],
-            }
+            ready = bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1
+            blocked = bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2
+            cache[r[0]] = PlannerBaselineRow(ready, blocked, r[3], r[4])
         self._baseline_planner_cache = cache
         self._baseline_planner_cache_ver = ver_tuple
+        self._baseline_planner_cache_epoch += 1
         return cache
 
-    def baseline_states_for_planner(self, keys):
+    def baseline_states_for_planner(self, keys, *, _ro_epoch=_NO_TICKER_UPDATE):
+        if _ro_epoch is not _NO_TICKER_UPDATE:
+            return self.baseline_states_for_planner_ro(known_epoch=_ro_epoch)
         if (stage3_perf_fast_path_enabled()
                 and method_unhooked(self, '_planner_rows', PublicStore._planner_rows)):
             if not keys:
@@ -2832,8 +3088,99 @@ class Store(PublicStore):
                 self._ensure_not_poisoned()
                 cache = self._planner_cache_get_locked()
                 if cache is not None:
-                    return {k: cache[k].copy() for k in dict.fromkeys(keys) if k in cache}
+                    return {k: dict(cache[k]) for k in dict.fromkeys(keys) if k in cache}
         return super().baseline_states_for_planner(keys)
+
+    def baseline_states_for_planner_ro(self, known_epoch=None):
+        """阶段 3C P0-6：持锁校验版本后返回 (epoch, dict(cache))；epoch 未变时返回 (epoch, None) 供调用方零拷贝复用。"""
+        if (not stage3c_perf_fast_path_enabled()
+                or not method_unhooked(self, '_planner_rows', PublicStore._planner_rows)):
+            return None, None
+        with self.lock:
+            self._ensure_not_poisoned()
+            cache = self._planner_cache_get_locked()
+            if cache is None:
+                return None, None
+            ep = self._baseline_planner_cache_epoch
+            if known_epoch is not None and ep == known_epoch:
+                return ep, None
+            return ep, dict(cache)
+
+    def _market_tickers_cache_get_locked(self):
+        """阶段 3C P1-5：market_tickers 内存只读缓存（校验 main+ATTACH data_version + schema_version + 零未归账写入）。"""
+        in_ro_snap = self._in_clean_read_snapshot()
+        ver_tuple = self._public_db_version_locked()
+        if ver_tuple is None:
+            if self._market_tickers_cache is not None:
+                self._market_tickers_cache = None
+                self._market_tickers_parsed = None
+                self._market_tickers_cache_ver = None
+                self._market_tickers_cache_epoch += 1
+            return None, None, 0
+        if self._market_tickers_cache is not None and self._market_tickers_cache_ver == ver_tuple:
+            return self._market_tickers_cache, self._market_tickers_parsed, self._market_tickers_cache_epoch
+        if in_ro_snap:
+            return None, None, 0
+        cache, parsed = _build_market_tickers_cache(self.db.execute('SELECT * FROM market_tickers'))
+        self._market_tickers_cache = cache
+        self._market_tickers_parsed = parsed
+        self._market_tickers_cache_ver = ver_tuple
+        self._market_tickers_cache_epoch += 1
+        return cache, parsed, self._market_tickers_cache_epoch
+
+    def market_tickers(self, keys):
+        if (stage3c_perf_fast_path_enabled()
+                and method_unhooked(self, '_planner_rows', PublicStore._planner_rows)
+                and method_unhooked(self, 'replace_public_rows', _ORIG_STORE_REPLACE_PUBLIC_ROWS)):
+            if not keys:
+                return {}
+            with self.lock:
+                self._ensure_not_poisoned()
+                cache, _, _ = self._market_tickers_cache_get_locked()
+                if cache is not None:
+                    return {k: dict(cache[k]) for k in dict.fromkeys(keys) if k in cache}
+        return super().market_tickers(keys)
+
+    def market_tickers_ro(self, keys):
+        """阶段 3C P1-5：返回 (epoch, quotes_ro, parsed_tuple) 零拷贝只读视图，跳过逐行 dict 拷贝与字符串浮点重解析。"""
+        if (not stage3c_perf_fast_path_enabled()
+                or not method_unhooked(self, 'market_tickers', _ORIG_STORE_MARKET_TICKERS)
+                or not method_unhooked(self, '_planner_rows', PublicStore._planner_rows)
+                or not method_unhooked(self, 'replace_public_rows', _ORIG_STORE_REPLACE_PUBLIC_ROWS)):
+            return None, self.market_tickers(keys), None
+        if not keys:
+            return 0, {}, None
+        with self.lock:
+            self._ensure_not_poisoned()
+            cache, parsed, ep = self._market_tickers_cache_get_locked()
+            if cache is None:
+                return None, super().market_tickers(keys), None
+            filtered = {k: cache[k] for k in keys if k in cache}
+            if len(filtered) == len(cache):
+                return ep, filtered, parsed
+            pm, pv, prm = parsed
+            sub_m = {k: pm[k] for k in filtered if k in pm}
+            sub_v = {k: pv[k] for k in filtered if k in pv}
+            sub_rm = {k: prm[k] for k in filtered if k in prm}
+            return ep, filtered, (sub_m, sub_v, sub_rm)
+
+    def delete_stale_v2_baseline_states(self, stale_keys):
+        """阶段 3C WP-7A：收口过期冷 v2 baseline_state 删除，走 _trusted_write_locked + 增量规划缓存更新。"""
+        stale = [(k,) for k in stale_keys]
+        if not stale:
+            return 0
+        with self._floor_delivery(), self.lock:
+            self._ensure_not_poisoned()
+            if self._read_snapshot_depth > 0:
+                raise RuntimeError('write_inside_read_snapshot')
+            self._invalidate_review_on_write_locked()
+            with self._trusted_write_locked():
+                cur = self.db.executemany('DELETE FROM baseline_state WHERE key=?', stale)
+            if self._baseline_planner_cache is not None:
+                self._record_planner_cache_ops_locked((('del_many', list(stale_keys)),))
+            if cur.rowcount:
+                self._record_floor_changes_locked(set(stale_keys))
+            return cur.rowcount
 
     def write_public(self, key, value):
         with self._floor_delivery(), self.lock:
@@ -2853,8 +3200,32 @@ class Store(PublicStore):
         with self._floor_delivery(), self.lock:
             self._ensure_not_poisoned()
             self._invalidate_review_on_write_locked()
+            is_tickers = (table == 'market_tickers')
+            rows_arg = list(rows) if is_tickers else rows
             with self._trusted_write_locked():
-                return super().replace_public_rows(table, columns, key_count, rows)
+                res = super().replace_public_rows(table, columns, key_count, rows_arg)
+            if is_tickers:
+                if tuple(columns) == ('market_key', 'mid', 'volume', 'at', 'received_at', 'volume_basis'):
+                    next_cache = _build_market_tickers_cache(rows_arg)
+                else:
+                    next_cache = None
+                if self._in_store_txn:
+                    self._txn_market_tickers_next = next_cache
+                elif self.db.in_transaction:
+                    self._market_tickers_cache = None
+                    self._market_tickers_parsed = None
+                    self._market_tickers_cache_ver = None
+                    self._market_tickers_cache_epoch += 1
+                elif next_cache is None:
+                    self._market_tickers_cache = None
+                    self._market_tickers_parsed = None
+                    self._market_tickers_cache_ver = None
+                    self._market_tickers_cache_epoch += 1
+                else:
+                    self._market_tickers_cache, self._market_tickers_parsed = next_cache
+                    self._market_tickers_cache_ver = self._public_db_version_locked()
+                    self._market_tickers_cache_epoch += 1
+            return res
 
     def save_baseline_state(self, state):
         with self._floor_delivery(), self.lock:
@@ -4240,12 +4611,72 @@ class Store(PublicStore):
         where = "coalesce(json_extract(value,'$.state'),'') NOT IN ("+','.join('?' for _ in excluded)+')' if excluded else '1'
         yield from self._pages('pairs', where, excluded, page_size)
 
+    def _active_pairs_cached_locked(self):
+        """阶段 3C WP-8C 轻量 active_pairs 缓存（单次 PRAGMA main.data_version + total_changes + _local_write_seq 校验）。"""
+        if self.closed:
+            return None
+        in_ro_snap = self._in_clean_read_snapshot()
+        in_clean_prewrite = self._in_clean_prewrite_txn()
+        if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+            return None
+        review_valid = self._review_cache_valid_locked()
+        if review_valid:
+            epoch = self._review_cache_epoch
+            ver_key = (epoch[0], epoch[1], epoch[2])
+        else:
+            try:
+                dv_row = self.db.execute('PRAGMA data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    return None
+                raise
+            if not dv_row or type(dv_row[0]) is not int:
+                return None
+            dv = dv_row[0]
+            self._observe_hint_data_version_locked(dv)
+            if in_ro_snap and dv != self._last_data_version:
+                return None
+            ver_key = (dv, self.db.total_changes, self._local_write_seq)
+        cached = self._active_pairs_cache
+        if cached is not None and cached[0] == ver_key:
+            return cached[1]
+        rows = self.db.execute(
+            "SELECT value FROM main.pairs INDEXED BY pairs_open WHERE "
+            "coalesce(json_extract(value,'$.state'),'') NOT IN ('CLOSED','SHADOW','SKIPPED') "
+            "ORDER BY rowid")
+        items = tuple(_safe_json_loads(r[0]) for r in rows)
+        if not in_ro_snap:
+            frozen_items = tuple(MappingProxyType(item) if isinstance(item, dict) else item for item in items)
+            self._active_pairs_cache = (ver_key, (items, frozen_items))
+            return items, frozen_items
+        frozen_items = tuple(MappingProxyType(item) if isinstance(item, dict) else item for item in items)
+        return items, frozen_items
+
+    def active_pairs_ro(self):
+        """阶段 3C WP-8C 只读零拷贝 active_pairs 视图（返回只读 MappingProxyType 元组；事务写/回滚/外连更新/hook 自动安全退化）。"""
+        self._ensure_not_poisoned()
+        if (stage3c_perf_fast_path_enabled()
+                and method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
+                and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+                and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
+            with self.lock:
+                res = self._active_pairs_cached_locked()
+                if res is not None:
+                    return res[1]
+        return tuple(self.pairs(active=True))
+
     def pairs(self, active=False):
         self._ensure_not_poisoned()
         if (active
                 and method_unhooked(self, 'pairs', _ORIG_STORE_PAIRS)
                 and method_unhooked(self, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
                 and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)):
+            if stage3c_perf_fast_path_enabled():
+                with self.lock:
+                    res = self._active_pairs_cached_locked()
+                    if res is not None:
+                        items = res[0]
+                        return deepcopy(list(items)) if items else []
             s15_fast = stage15_perf_fast_path_enabled()
             with self.lock:
                 in_ro_snap = s15_fast and self._in_clean_read_snapshot()
@@ -4692,6 +5123,7 @@ class Store(PublicStore):
 
 
 _ORIG_STORE_META = Store.meta
+_ORIG_STORE_SET_META = Store.set_meta
 _ORIG_STORE_MUTATION_TOKEN = Store.mutation_token
 _ORIG_STORE_META_IF_CHANGED = Store.meta_if_changed
 _ORIG_STORE_META_READONLY = Store.meta_readonly
@@ -4711,6 +5143,10 @@ _ORIG_STORE_EXPOSURE_ROWS = Store.exposure_rows
 _ORIG_STORE_BASELINE_SAMPLES = Store.baseline_samples
 _ORIG_STORE_ORDER = Store.order
 _ORIG_STORE_ORDERS_VERSION = Store.orders_version
+_ORIG_STORE_ORDERS_FULL_VERSION = Store.orders_full_version
+_ORIG_STORE_TABLE_CACHE_VERSION_LOCKED = Store._table_cache_version_locked
+_ORIG_STORE_REPLACE_PUBLIC_ROWS = Store.replace_public_rows
+_ORIG_STORE_MARKET_TICKERS = Store.market_tickers
 _ORIG_STORE_SAVE_ORDER = Store.save_order
 _ORIG_STORE_EVENT = Store.event
 _ORIG_STORE_JOURNAL_FP_VERSION = Store.journal_fp_version
@@ -4884,7 +5320,7 @@ class BaselineReader:
                     zero_empty.update(key for key in zero_keys if key not in nonempty)
             # Probe future bounds in bulk; publish only after validating the returned rows.
             if zero_verified is not None:
-                proof_cap = _WINDOW_PROOF_LIMIT - 2048
+                proof_cap = _effective_window_proof_limit() - 2048
                 for key in zero_empty:
                     _remember_window_proof(self._no_future_after, key, revisions[key], since, until,
                                            max_keys_for_insert=proof_cap)
@@ -4926,3 +5362,6 @@ class BaselineReader:
 
 
 _ORIG_STORE_CHECKPOINT_WAL = Store.checkpoint_wal
+_ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
+_ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
+_ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot

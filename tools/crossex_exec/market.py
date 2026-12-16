@@ -5,10 +5,12 @@ from email.utils import parsedate_to_datetime
 import http.client
 import json
 import math
+import ssl
 import time
 import threading
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
+from ._parse import stage3c_perf_fast_path_enabled
 from tools.fill_sim.core import Market, dec
 from tools.fill_sim.exchanges import endpoint, parse_spec, parse_book, exact, check_response
 from tools.fill_sim.funding import funding_urls, parse_funding
@@ -38,6 +40,20 @@ REST_FUNDING_TTL = 180
 OI_DATA_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError)
 DEX_EXCHANGES = frozenset(('hyperliquid', 'lighter'))
 _DEX_MAX_BODY = 8 * 1024 * 1024
+_DEX_SSL_CONTEXT = None
+_DEX_SSL_LOCK = threading.Lock()
+
+
+def _dex_ssl_context():
+    global _DEX_SSL_CONTEXT
+    ctx = _DEX_SSL_CONTEXT
+    if ctx is None:
+        with _DEX_SSL_LOCK:
+            ctx = _DEX_SSL_CONTEXT
+            if ctx is None:
+                ctx = ssl.create_default_context()
+                _DEX_SSL_CONTEXT = ctx
+    return ctx
 
 
 def lighter_funding_history_url(market_id: int, now: float) -> str:
@@ -94,7 +110,14 @@ def _dex_http_json(method: str, url: str, *, payload=None, timeout: float = 10.0
     if payload is not None:
         body = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode('utf-8')
         headers['Content-Type'] = 'application/json'
-    conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=remaining_timeout(deadline, timeout_s, clock))
+    if stage3c_perf_fast_path_enabled():
+        conn = http.client.HTTPSConnection(
+            parsed.hostname, port,
+            timeout=remaining_timeout(deadline, timeout_s, clock),
+            context=_dex_ssl_context(),
+        )
+    else:
+        conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=remaining_timeout(deadline, timeout_s, clock))
     conn._create_connection = lambda address, *args: connect_addresses(
         addresses, address[1], deadline, timeout_s, clock
     )

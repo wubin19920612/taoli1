@@ -7,6 +7,7 @@ import time
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.funding import parse_funding
+from ._parse import stage3c_perf_fast_path_enabled
 from .hl_public import (hl_current_funding_snapshot, hl_funding_history_payload,
                         hl_meta_and_ctxs_payload, hl_open_interest_record,
                         parse_hl_funding_history, parse_hl_meta_and_ctxs)
@@ -38,6 +39,145 @@ def _oi_timestamp(parsed, at):
     if mark_at is not None:
         stamp = min(stamp, float(mark_at))
     return stamp
+
+
+_OI_TTL_SECONDS = 300.0
+
+
+def _funding_snap_semantic(snap):
+    """提取资金费当前快照的语义值元组（忽略 captured_at 抖动）；异常返回唯一对象强制视为变更。"""
+    if snap is None:
+        return None
+    try:
+        rate = dec(snap['rate'])
+        nxt = dec(snap['next'])
+        raw_iv = snap.get('interval')
+        iv = dec(raw_iv) if raw_iv is not None and not isinstance(raw_iv, bool) else raw_iv
+        if not rate.is_finite() or not nxt.is_finite():
+            return object()
+        if isinstance(iv, type(rate)) and not iv.is_finite():
+            return object()
+        return (rate, nxt, iv, snap.get('market_id'))
+    except Exception:
+        return object()
+
+
+def _funding_snap_valid_until(snap):
+    if snap is None:
+        return None
+    try:
+        cap = float(snap['captured_at'])
+        nxt = float(snap['next'])
+        if not (math.isfinite(cap) and math.isfinite(nxt)):
+            return None
+        return min(cap + LIVE_FUNDING_TTL, nxt - 5.0)
+    except Exception:
+        return None
+
+
+def _safe_oi_dec(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        d = dec(val)
+    except Exception:
+        return None
+    return d if d.is_finite() else None
+
+
+def _oi_semantic(raw, inst=None):
+    """提取 OI 缓存条目的语义数值与可解析性元组（覆盖实际 OI 数值、mark_price、market_id）；解析异常返回唯一哨兵 object() 强制递增。"""
+    if not raw:
+        return None
+    if inst is None or not isinstance(raw, (list, tuple)):
+        return object()
+    try:
+        ex = inst.market.exchange
+        raw_sym = inst.market.raw_symbol
+        if ex == 'hyperliquid':
+            if len(raw) == 1 and isinstance(raw[0], dict):
+                rec = raw[0]
+                usd = _safe_oi_dec(rec.get('usd'))
+                if (rec.get('unit_verified') is True and rec.get('market_key') == inst.market.key
+                        and rec.get('quote') == 'USDC' and usd is not None and usd >= 0):
+                    return ('hl', rec['market_key'], usd)
+            return object()
+        if ex == 'lighter':
+            if len(raw) == 1 and isinstance(raw[0], dict):
+                rec = raw[0]
+                mid = rec.get('market_id')
+                usd = _safe_oi_dec(rec.get('oi_usd'))
+                if (rec.get('quote') == 'USDC' and type(mid) is int and mid >= 0
+                        and rec.get('market_key') == inst.market.key and rec.get('symbol') == raw_sym
+                        and usd is not None and usd > 0):
+                    return ('lt', mid, usd)
+            return object()
+        if ex == 'binance':
+            if len(raw) == 2 and isinstance(raw[0], dict) and isinstance(raw[1], dict):
+                live, mark = raw
+                qty = _safe_oi_dec(live.get('openInterest'))
+                mp = _safe_oi_dec(mark.get('markPrice'))
+                if (live.get('symbol') == raw_sym and mark.get('symbol') == raw_sym
+                        and qty is not None and mp is not None and qty > 0 and mp > 0):
+                    return ('bn', raw_sym, qty, mp)
+            return object()
+        if ex == 'bitget':
+            if len(raw) == 1 and isinstance(raw[0], dict):
+                data = raw[0]
+                if str(data.get('code')) == '00000' and isinstance(data.get('data'), dict):
+                    rows = [r for r in (data['data'].get('openInterestList') or ())
+                            if isinstance(r, dict) and r.get('symbol') == raw_sym]
+                    if len(rows) == 1:
+                        size = _safe_oi_dec(rows[0].get('size'))
+                        if size is not None and size >= 0:
+                            return ('bg', raw_sym, size)
+            return object()
+        if ex == 'bybit':
+            if len(raw) == 1:
+                item = raw[0]
+                is_tup = isinstance(item, tuple) and len(item) == 2
+                data = item[0] if is_tup else item
+                if (isinstance(data, dict) and str(data.get('retCode')) == '0'
+                        and isinstance(data.get('result'), dict)
+                        and data['result'].get('category') == 'linear'):
+                    res_list = data['result'].get('list')
+                    if isinstance(res_list, list):
+                        if is_tup:
+                            rows = [r for r in res_list if isinstance(r, dict) and r.get('symbol') == raw_sym and 'timestamp' not in r]
+                            if len(rows) == 1:
+                                qty = _safe_oi_dec(rows[0].get('openInterest'))
+                                if qty is not None and qty >= 0:
+                                    return ('bb', raw_sym, qty, True)
+                        elif data['result'].get('symbol') == raw_sym and len(res_list) == 1 and isinstance(res_list[0], dict) and 'timestamp' in res_list[0]:
+                            qty = _safe_oi_dec(res_list[0].get('openInterest'))
+                            if qty is not None and qty >= 0:
+                                return ('bb', raw_sym, qty, False)
+            return object()
+        if ex == 'okx':
+            if len(raw) == 1 and isinstance(raw[0], dict):
+                data = raw[0]
+                if str(data.get('code')) == '0' and isinstance(data.get('data'), list):
+                    rows = [r for r in data['data'] if isinstance(r, dict) and r.get('instId') == raw_sym]
+                    if len(rows) == 1:
+                        usd = _safe_oi_dec(rows[0].get('oiUsd'))
+                        if usd is not None and usd >= 0:
+                            return ('okx', raw_sym, usd)
+            return object()
+        if ex == 'gate':
+            if len(raw) == 1 and isinstance(raw[0], tuple) and len(raw[0]) == 2:
+                tickers = raw[0][0]
+                if (isinstance(tickers, list) and len(tickers) == 1 and isinstance(tickers[0], dict)
+                        and tickers[0].get('contract') == raw_sym):
+                    row = tickers[0]
+                    ts = _safe_oi_dec(row.get('total_size'))
+                    qm = _safe_oi_dec(row.get('quanto_multiplier'))
+                    mp = _safe_oi_dec(row.get('mark_price'))
+                    if ts is not None and qm is not None and mp is not None and ts >= 0 and qm > 0 and mp > 0:
+                        return ('gate', raw_sym, ts, qm, mp)
+            return object()
+    except Exception:
+        return object()
+    return object()
 
 
 # 跨交易所全局预热间隔：默认保持 0.80s 兼容既有契约；支持经环境变量在 [0.15, 2.0] 内分级灰度（单所 4/3s 限速不变）。
@@ -86,6 +226,44 @@ class PublicBudget:
             self.in_flight = False
 
 
+class _TrackedVersionDict(defaultdict):
+    """兼容 defaultdict(int) 的版本表，写操作自动刷新宿主原子只读快照（批更新内可延迟合并刷新）。"""
+    __slots__ = ('_owner',)
+
+    def __init__(self, owner):
+        super().__init__(int)
+        self._owner = owner
+
+    def _notify(self):
+        owner = self._owner
+        if owner._snap_defer == 0:
+            owner._publish_preflight_ver_snap_locked()
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._notify()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._notify()
+
+    def pop(self, key, *args):
+        existed = key in self
+        res = super().pop(key, *args)
+        if existed:
+            self._notify()
+        return res
+
+    def clear(self):
+        if self:
+            super().clear()
+            self._notify()
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._notify()
+
+
 class Prewarmer:
     def __init__(self, market, accounts, instruments, *, budget=None):
         self.market, self.accounts = market, accounts
@@ -96,8 +274,11 @@ class Prewarmer:
         self.budget = budget or PublicBudget()
         self.lock = threading.Lock()
         self.current, self.history, self.oi, self.oi_at, self.marks = {}, {}, {}, {}, {}
-        self.funding_versions = defaultdict(int)
-        self.oi_versions = defaultdict(int)
+        self._funding_valid_until = {}
+        self._oi_valid_until = {}
+        self._snap_defer = 1
+        self.funding_versions = _TrackedVersionDict(self)
+        self.oi_versions = _TrackedVersionDict(self)
         self._version_epoch = 0
         self._update_callback = None
         self._residency_seq = defaultdict(int)
@@ -108,6 +289,8 @@ class Prewarmer:
             self._residency_seq[k] = 1
             self._active_gen[k] = 1
             self._active_insts[k] = inst
+        self._snap_defer = 0
+        self._preflight_ver_snap = (0, {}, {}, dict(self._active_gen))
         self.hot = {}
         self.due, self.errors = {}, {}
         self._private_gen = 0
@@ -115,6 +298,15 @@ class Prewarmer:
                               taker_missing=0, maker_missing=0, maker_retry_streak=0)
         self.stop_event = threading.Event()
         self.threads = []
+
+    def _publish_preflight_ver_snap_locked(self):
+        """在持有 self.lock 时原子替换 4 元组只读版本快照，供 exec-md-ipc 零锁/零撕裂读取。"""
+        self._preflight_ver_snap = (
+            self._version_epoch,
+            dict(self.funding_versions),
+            dict(self.oi_versions),
+            dict(self._active_gen),
+        )
 
     def set_update_callback(self, cb):
         with self.lock:
@@ -135,21 +327,127 @@ class Prewarmer:
             except Exception:
                 pass  # An advisory wake must never interrupt the public worker.
 
-    def _replace_current_locked(self, key, current):
-        self.funding_versions[key] += 1
-        if key in current:
-            self.current[key] = current[key]
-        else:
+    def _replace_current_locked(self, key, current, *, at=None):
+        if not stage3c_perf_fast_path_enabled():
+            self.funding_versions[key] += 1
+            if key in current:
+                self.current[key] = current[key]
+                self._funding_valid_until[key] = _funding_snap_valid_until(current[key])
+                return True
             self.current.pop(key, None)
+            self._funding_valid_until.pop(key, None)
+            return False
+        prev = self.current.get(key)
+        nxt = current.get(key)
+        if prev is None and nxt is None:
+            self._funding_valid_until.pop(key, None)
+            return False
+        if nxt is None:
+            self.current.pop(key, None)
+            self._funding_valid_until.pop(key, None)
+            self.funding_versions[key] += 1
+            return True
+        nxt_until = _funding_snap_valid_until(nxt)
+        if prev is None:
+            self.current[key] = nxt
+            self._funding_valid_until[key] = nxt_until
+            self.funding_versions[key] += 1
+            return True
+        prev_until = self._funding_valid_until.get(key)
+        if prev_until is None:
+            prev_until = _funding_snap_valid_until(prev)
+        try:
+            now_at = float(nxt['captured_at']) if at is None else float(at)
+            prev_cap = float(prev['captured_at'])
+            stale_transition = (prev_until is None or not math.isfinite(now_at)
+                                or now_at >= prev_until or now_at < prev_cap)
+        except Exception:
+            stale_transition = True
+        sem_changed = _funding_snap_semantic(prev) != _funding_snap_semantic(nxt)
+        self.current[key] = nxt
+        self._funding_valid_until[key] = nxt_until
+        if sem_changed or stale_transition:
+            self.funding_versions[key] += 1
+            return True
+        return False
 
-    def _replace_oi_locked(self, key, interests, stamps):
-        self.oi_versions[key] += 1
-        if key in interests:
-            self.oi[key] = interests[key]
-            self.oi_at[key] = stamps[key]
-        else:
+    def _replace_history_locked(self, key, new_hist, *, at, next_ts):
+        if not stage3c_perf_fast_path_enabled():
+            self.history[key] = new_hist
+            self.funding_versions[key] += 1
+            return True
+        prev = self.history.get(key)
+        self.history[key] = new_hist
+        if prev is None:
+            self.funding_versions[key] += 1
+            return True
+        try:
+            prev_until = min(float(prev[1]), float(next_ts) - 5.0)
+            prev_start = float(prev[0])
+            now_at = float(at)
+            stale_transition = (not math.isfinite(prev_until) or not math.isfinite(now_at)
+                                or now_at >= prev_until or now_at < prev_start)
+        except Exception:
+            stale_transition = True
+        prev_mid = prev[3] if len(prev) >= 4 else None
+        new_mid = new_hist[3] if len(new_hist) >= 4 else None
+        sem_changed = (prev_mid != new_mid or tuple(prev[2]) != tuple(new_hist[2]))
+        if sem_changed or stale_transition:
+            self.funding_versions[key] += 1
+            return True
+        return False
+
+    def _replace_oi_locked(self, key, interests, stamps, *, at=None):
+        if not stage3c_perf_fast_path_enabled():
+            self.oi_versions[key] += 1
+            if key in interests:
+                self.oi[key] = interests[key]
+                self.oi_at[key] = stamps[key]
+                self._oi_valid_until[key] = float(stamps[key]) + _OI_TTL_SECONDS
+                return True
             self.oi.pop(key, None)
             self.oi_at.pop(key, None)
+            self._oi_valid_until.pop(key, None)
+            return False
+        prev_raw = self.oi.get(key)
+        nxt_raw = interests.get(key)
+        if prev_raw is None and nxt_raw is None:
+            self._oi_valid_until.pop(key, None)
+            return False
+        if nxt_raw is None:
+            self.oi.pop(key, None)
+            self.oi_at.pop(key, None)
+            self._oi_valid_until.pop(key, None)
+            self.oi_versions[key] += 1
+            return True
+        nxt_stamp = stamps[key]
+        nxt_until = float(nxt_stamp) + _OI_TTL_SECONDS
+        if prev_raw is None:
+            self.oi[key] = nxt_raw
+            self.oi_at[key] = nxt_stamp
+            self._oi_valid_until[key] = nxt_until
+            self.oi_versions[key] += 1
+            return True
+        prev_stamp = self.oi_at.get(key)
+        prev_until = self._oi_valid_until.get(key)
+        if prev_until is None and prev_stamp is not None:
+            prev_until = float(prev_stamp) + _OI_TTL_SECONDS
+        try:
+            now_at = float(nxt_stamp) if at is None else float(at)
+            stale_transition = (prev_until is None or prev_stamp is None
+                                or not math.isfinite(now_at)
+                                or now_at >= prev_until or now_at < float(prev_stamp))
+        except Exception:
+            stale_transition = True
+        inst = self._active_insts.get(key)
+        sem_changed = _oi_semantic(prev_raw, inst) != _oi_semantic(nxt_raw, inst)
+        self.oi[key] = nxt_raw
+        self.oi_at[key] = nxt_stamp
+        self._oi_valid_until[key] = nxt_until
+        if sem_changed or stale_transition:
+            self.oi_versions[key] += 1
+            return True
+        return False
 
     def reconcile(self, instruments):
         """差量更新预热集合：保留未变规格市场缓存与驻留代号，新进/重进/规格变更均递增代号并清理旧缓存。"""
@@ -161,52 +459,59 @@ class Prewarmer:
             new_insts[inst.market.key] = inst
         allowed_keys = set(new_insts)
         with self.lock:
-            old_active = self._active_gen
-            old_insts = self._active_insts
-            new_active = {}
-            reset_keys = set()
-            evicted = old_active.keys() - allowed_keys
-            if evicted:
-                peak = self._version_epoch
-                for key in evicted:
-                    peak = max(peak, self.funding_versions.pop(key, 0), self.oi_versions.pop(key, 0),
-                               self._residency_seq.pop(key, 0))
-                self._version_epoch = peak + 1
-            for key, inst in new_insts.items():
-                if key in old_active and old_insts.get(key) == inst:
-                    new_active[key] = old_active[key]
-                else:
-                    self._residency_seq[key] = max(self._residency_seq.get(key, 0), self._version_epoch) + 1
-                    new_active[key] = self._residency_seq[key]
-                    reset_keys.add(key)
-            self._active_gen = new_active
-            self._active_insts = new_insts
-            self.instruments = new_instruments
-            self.groups = new_groups
-            if reset_keys:
-                self._private_gen += 1
-            for key in reset_keys:
-                self.funding_versions[key] = max(self.funding_versions.get(key, 0), self._version_epoch) + 1
-                self.oi_versions[key] = max(self.oi_versions.get(key, 0), self._version_epoch) + 1
-            for cache in (self.current, self.history, self.oi, self.oi_at, self.hot):
-                for key in list(cache):
-                    if key not in allowed_keys or key in reset_keys:
-                        del cache[key]
-            reset_binance_raws = {
-                inst.market.raw_symbol for key, inst in new_insts.items()
-                if key in reset_keys and inst.market.exchange == 'binance'
-            }
-            for raw in list(self.marks):
-                if raw not in new_groups.get('binance', {}) or raw in reset_binance_raws:
-                    del self.marks[raw]
-            for job in list(self.due):
-                ex, kind, sym = job
-                if ex not in new_groups:
-                    del self.due[job]
-                elif sym:
-                    cur_inst = new_groups[ex].get(sym)
-                    if cur_inst is None or cur_inst.market.key in reset_keys:
+            self._snap_defer += 1
+            try:
+                old_active = self._active_gen
+                old_insts = self._active_insts
+                new_active = {}
+                reset_keys = set()
+                evicted = old_active.keys() - allowed_keys
+                if evicted:
+                    peak = self._version_epoch
+                    for key in evicted:
+                        peak = max(peak, self.funding_versions.pop(key, 0), self.oi_versions.pop(key, 0),
+                                   self._residency_seq.pop(key, 0))
+                    self._version_epoch = peak + 1
+                for key, inst in new_insts.items():
+                    if key in old_active and old_insts.get(key) == inst:
+                        new_active[key] = old_active[key]
+                    else:
+                        self._residency_seq[key] = max(self._residency_seq.get(key, 0), self._version_epoch) + 1
+                        new_active[key] = self._residency_seq[key]
+                        reset_keys.add(key)
+                self._active_gen = new_active
+                self._active_insts = new_insts
+                self.instruments = new_instruments
+                self.groups = new_groups
+                if reset_keys:
+                    self._private_gen += 1
+                for key in reset_keys:
+                    self.funding_versions[key] = max(self.funding_versions.get(key, 0), self._version_epoch) + 1
+                    self.oi_versions[key] = max(self.oi_versions.get(key, 0), self._version_epoch) + 1
+                for cache in (self.current, self.history, self.oi, self.oi_at, self.hot,
+                              self._funding_valid_until, self._oi_valid_until):
+                    for key in list(cache):
+                        if key not in allowed_keys or key in reset_keys:
+                            del cache[key]
+                reset_binance_raws = {
+                    inst.market.raw_symbol for key, inst in new_insts.items()
+                    if key in reset_keys and inst.market.exchange == 'binance'
+                }
+                for raw in list(self.marks):
+                    if raw not in new_groups.get('binance', {}) or raw in reset_binance_raws:
+                        del self.marks[raw]
+                for job in list(self.due):
+                    ex, kind, sym = job
+                    if ex not in new_groups:
                         del self.due[job]
+                    elif sym:
+                        cur_inst = new_groups[ex].get(sym)
+                        if cur_inst is None or cur_inst.market.key in reset_keys:
+                            del self.due[job]
+            finally:
+                self._snap_defer -= 1
+                if self._snap_defer == 0:
+                    self._publish_preflight_ver_snap_locked()
 
     def prioritize(self, instruments):
         with self.lock:
@@ -340,9 +645,10 @@ class Prewarmer:
                 if cur is None or self._active_gen.get(inst.market.key) != expected_sym_gen:
                     return 5
                 ttl = max(0, min(1800, cur['next'] - at - 5))
-                self.history[inst.market.key] = (at, at + ttl, series)
-                self.funding_versions[inst.market.key] += 1
-            self._notify_updated({inst.market.key})
+                changed = self._replace_history_locked(
+                    inst.market.key, (at, at + ttl, series), at=at, next_ts=cur['next'])
+            if changed:
+                self._notify_updated({inst.market.key})
             return max(5, ttl)
         if symbol:
             with self.lock:
@@ -355,11 +661,11 @@ class Prewarmer:
             with self.lock:
                 if self._active_gen.get(inst.market.key) != expected_sym_gen:
                     return 5
-                self.oi[inst.market.key] = raw
-                self.oi_at[inst.market.key] = oi_stamp
-                self.oi_versions[inst.market.key] += 1
+                changed = self._replace_oi_locked(
+                    inst.market.key, {inst.market.key: raw}, {inst.market.key: oi_stamp}, at=at)
                 is_hot = at - self.hot.get(inst.market.key, -1e20) < 120
-            self._notify_updated({inst.market.key})
+            if changed:
+                self._notify_updated({inst.market.key})
             # OI 有效 TTL 为 300s，冷门合约拉长至 180s（热点 120s），为资金费历史腾出公有预算。
             return 120 if is_hot else 180
         field = {'gate': 'contract' if kind == 'oi' else 'name', 'okx':'instId'}.get(ex, 'symbol')
@@ -396,25 +702,35 @@ class Prewarmer:
                     interest_stamps[key] = _oi_timestamp(parsed, at)
                 except OI_DATA_ERRORS:
                     pass
+        changed_keys = set()
         with self.lock:
-            same_gen_keys = {
-                k for k, gen in expected_gens.items()
-                if gen is not None and self._active_gen.get(k) == gen
-            }
-            for raw, inst in active_members.items():
-                key = inst.market.key
-                if key not in same_gen_keys:
-                    continue
-                if kind == 'funding':
-                    self._replace_current_locked(key, current)
-                    if ex == 'binance':
-                        if raw in marks:
-                            self.marks[raw] = marks[raw]
-                        else:
-                            self.marks.pop(raw, None)
-                if kind == 'oi' or ex == 'bybit':
-                    self._replace_oi_locked(key, interests, interest_stamps)
-        self._notify_updated((current.keys() | interests.keys()) & same_gen_keys)
+            self._snap_defer += 1
+            try:
+                same_gen_keys = {
+                    k for k, gen in expected_gens.items()
+                    if gen is not None and self._active_gen.get(k) == gen
+                }
+                for raw, inst in active_members.items():
+                    key = inst.market.key
+                    if key not in same_gen_keys:
+                        continue
+                    if kind == 'funding':
+                        if self._replace_current_locked(key, current, at=at):
+                            changed_keys.add(key)
+                        if ex == 'binance':
+                            if raw in marks:
+                                self.marks[raw] = marks[raw]
+                            else:
+                                self.marks.pop(raw, None)
+                    if kind == 'oi' or ex == 'bybit':
+                        if self._replace_oi_locked(key, interests, interest_stamps, at=at):
+                            changed_keys.add(key)
+            finally:
+                self._snap_defer -= 1
+                if self._snap_defer == 0:
+                    self._publish_preflight_ver_snap_locked()
+        notify_keys = changed_keys if stage3c_perf_fast_path_enabled() else ((current.keys() | interests.keys()) & same_gen_keys)
+        self._notify_updated(notify_keys)
         return 30 if kind == 'funding' else 90
 
     def _fetch_hl(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
@@ -430,9 +746,10 @@ class Prewarmer:
                 if cur is None or self._active_gen.get(inst.market.key) != expected_sym_gen:
                     return 5
                 ttl = max(0, min(1800, cur['next'] - at - 5))
-                self.history[inst.market.key] = (at, at + ttl, series)
-                self.funding_versions[inst.market.key] += 1
-            self._notify_updated({inst.market.key})
+                changed = self._replace_history_locked(
+                    inst.market.key, (at, at + ttl, series), at=at, next_ts=cur['next'])
+            if changed:
+                self._notify_updated({inst.market.key})
             return max(5, ttl)
         if kind != 'funding':
             return 90
@@ -464,18 +781,28 @@ class Prewarmer:
                 interest_stamps[key] = _oi_timestamp(parsed_oi, at)
             except OI_DATA_ERRORS:
                 pass
+        changed_keys = set()
         with self.lock:
-            same_gen_keys = {
-                k for k, gen in expected_gens.items()
-                if gen is not None and self._active_gen.get(k) == gen
-            }
-            for member in active_members.values():
-                key = member.market.key
-                if key not in same_gen_keys:
-                    continue
-                self._replace_current_locked(key, current)
-                self._replace_oi_locked(key, interests, interest_stamps)
-        self._notify_updated((current.keys() | interests.keys()) & same_gen_keys)
+            self._snap_defer += 1
+            try:
+                same_gen_keys = {
+                    k for k, gen in expected_gens.items()
+                    if gen is not None and self._active_gen.get(k) == gen
+                }
+                for member in active_members.values():
+                    key = member.market.key
+                    if key not in same_gen_keys:
+                        continue
+                    if self._replace_current_locked(key, current, at=at):
+                        changed_keys.add(key)
+                    if self._replace_oi_locked(key, interests, interest_stamps, at=at):
+                        changed_keys.add(key)
+            finally:
+                self._snap_defer -= 1
+                if self._snap_defer == 0:
+                    self._publish_preflight_ver_snap_locked()
+        notify_keys = changed_keys if stage3c_perf_fast_path_enabled() else ((current.keys() | interests.keys()) & same_gen_keys)
+        self._notify_updated(notify_keys)
         return 30
 
     def _fetch_lighter(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
@@ -511,9 +838,10 @@ class Prewarmer:
                     self.funding_versions[inst.market.key] += 1
                     return 5
                 ttl = max(0, min(1800, cur['next'] - at - 5))
-                self.history[inst.market.key] = (at, at + ttl, series, mid)
-                self.funding_versions[inst.market.key] += 1
-            self._notify_updated({inst.market.key})
+                changed = self._replace_history_locked(
+                    inst.market.key, (at, at + ttl, series, mid), at=at, next_ts=cur['next'])
+            if changed:
+                self._notify_updated({inst.market.key})
             return max(5, ttl)
         url = LIGHTER_FUNDING_RATES_URL if kind == 'funding' else LIGHTER_ORDER_BOOK_DETAILS_URL
         data = self.market.fetch_lighter(url)
@@ -570,34 +898,46 @@ class Prewarmer:
                 except OI_DATA_ERRORS:
                     pass
         latest_routing = self.market.lighter_routing() if hasattr(self.market, 'lighter_routing') else {}
+        changed_keys = set()
         with self.lock:
-            same_gen_keys = {
-                k for k, gen in expected_gens.items()
-                if gen is not None and self._active_gen.get(k) == gen
-            }
-            for raw, member in active_members.items():
-                key = member.market.key
-                if key not in same_gen_keys:
-                    continue
-                cur_mid = latest_routing.get(raw)
-                if kind == 'funding':
-                    prev = self.current.get(key)
-                    nxt = current.get(key)
-                    if nxt is not None and nxt.get('market_id') != cur_mid:
-                        nxt = None
-                        current.pop(key, None)
-                    # market_id 变更或缺失时同步失效历史与 OI，严禁跨合约复用旧资金费历史。
-                    if nxt is None or (prev is not None and prev.get('market_id') != nxt.get('market_id')):
-                        self.history.pop(key, None)
-                        self.funding_versions[key] += 1
-                        self._replace_oi_locked(key, {}, {})
-                    self._replace_current_locked(key, current)
-                else:
-                    if key in interests and interests[key][0].get('market_id') != cur_mid:
-                        interests.pop(key, None)
-                        interest_stamps.pop(key, None)
-                    self._replace_oi_locked(key, interests, interest_stamps)
-        self._notify_updated((current.keys() | interests.keys()) & same_gen_keys)
+            self._snap_defer += 1
+            try:
+                same_gen_keys = {
+                    k for k, gen in expected_gens.items()
+                    if gen is not None and self._active_gen.get(k) == gen
+                }
+                for raw, member in active_members.items():
+                    key = member.market.key
+                    if key not in same_gen_keys:
+                        continue
+                    cur_mid = latest_routing.get(raw)
+                    if kind == 'funding':
+                        prev = self.current.get(key)
+                        nxt = current.get(key)
+                        if nxt is not None and nxt.get('market_id') != cur_mid:
+                            nxt = None
+                            current.pop(key, None)
+                        # market_id 变更或缺失时同步失效历史与 OI，严禁跨合约复用旧资金费历史。
+                        if nxt is None or (prev is not None and prev.get('market_id') != nxt.get('market_id')):
+                            if self.history.pop(key, None) is not None or not stage3c_perf_fast_path_enabled():
+                                self.funding_versions[key] += 1
+                                changed_keys.add(key)
+                            if self._replace_oi_locked(key, {}, {}, at=at):
+                                changed_keys.add(key)
+                        if self._replace_current_locked(key, current, at=at):
+                            changed_keys.add(key)
+                    else:
+                        if key in interests and interests[key][0].get('market_id') != cur_mid:
+                            interests.pop(key, None)
+                            interest_stamps.pop(key, None)
+                        if self._replace_oi_locked(key, interests, interest_stamps, at=at):
+                            changed_keys.add(key)
+            finally:
+                self._snap_defer -= 1
+                if self._snap_defer == 0:
+                    self._publish_preflight_ver_snap_locked()
+        notify_keys = changed_keys if stage3c_perf_fast_path_enabled() else ((current.keys() | interests.keys()) & same_gen_keys)
+        self._notify_updated(notify_keys)
         return 30 if kind == 'funding' else 90
 
     def _public_loop(self):

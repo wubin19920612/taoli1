@@ -360,3 +360,4 @@ class ExternalAdmin:
 _ORIG_EXT_RECORDS = ExternalRegistry.records
 _ORIG_EXT_NO_OWNER = ExternalRegistry.no_program_owner
 _ORIG_EXT_FORBIDDEN = ExternalRegistry.forbidden
+_ORIG_EXT_CHECK_ORDER = ExternalRegistry.check_order

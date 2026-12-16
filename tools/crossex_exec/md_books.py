@@ -17,7 +17,7 @@ import threading
 import time
 
 from tools.fill_sim.core import Book, dec
-from ._parse import risk_decimal_context, stage3_perf_fast_path_enabled
+from ._parse import risk_decimal_context, stage3_perf_fast_path_enabled, stage3c_perf_fast_path_enabled
 from . import _md_layout as L
 from .md_link import MdLink, encode_json_frame
 from .md_shadow import WsShadowComparator
@@ -1282,8 +1282,9 @@ class MdBooks:
         if not eval_state:
             return
         eval_state.pop(key, None)
-        for mk in self.bus.peer_keys(key):
-            eval_state.pop(mk, None)
+        if not stage3c_perf_fast_path_enabled():
+            for mk in self.bus.peer_keys(key):
+                eval_state.pop(mk, None)
 
     def _can_skip_eval_locked(self, key: str, view: _LazyBookView, now: float, *, top_only: bool = False) -> bool:
         if not fresh_book(view, now, 1.0) or not self._fresh_mono_receipt(view, 1.0):
@@ -1291,6 +1292,55 @@ class MdBooks:
         state = self._eval_state.get(key)
         if state is None:
             return False
+        if len(state) == 10:
+            # 阶段 3C P0-2：完整校验 fx_version/fx_expiry_seq、松弛代号、自身顶档与全量 peer 6 项，零连坐失效且零假阴性。
+            (graph_obj, saved_skew, saved_fx, my_epoch, my_top,
+             eval_now, min_fresh_until, had_active, peer_snaps, saved_relax) = state
+            if had_active or saved_relax is None:
+                return False
+            bus = self.bus
+            if (graph_obj is not bus._edges or saved_skew != bus.max_skew_ms
+                    or saved_fx != (bus._fx_version, bus._fx_expiry_seq)
+                    or saved_relax != (bus._global_relax_gen, bus._key_relax_gen.get(key, 0))
+                    or my_epoch != (view.shard_epoch, view.slot_epoch)):
+                return False
+            if (my_top[0] is None or my_top[1] is None
+                    or view.raw_top_bid_px != my_top[0] or view.raw_top_ask_px != my_top[1]):
+                return False
+            if not (eval_now <= now < min_fresh_until):
+                return False
+            ex_ms = view.exchange_ms or round(view.exchange_at * 1000)
+            slots = self._slots
+            hidden = self._spec_refresh_hidden
+            session_gen = self._session_gen
+            fresh_mono = self._fresh_mono_receipt
+            for mk, p_fresh, p_se, p_sle, p_bid, p_ask, p_skew in peer_snaps:
+                pslot = slots.get(mk)
+                pv = (
+                    pslot.view
+                    if (pslot is not None and pslot.enabled and pslot.ack and mk not in hidden)
+                    else None
+                )
+                cur_fresh = (
+                    pv is not None
+                    and pslot.rust_shard_epoch > 0
+                    and pv.shard_epoch == _composite_shard_epoch(session_gen, pslot.rust_shard_epoch)
+                    and pv.slot_epoch == pslot.epoch
+                    and fresh_book(pv, now, 1.0)
+                    and fresh_mono(pv, 1.0)
+                )
+                if cur_fresh != p_fresh:
+                    return False
+                if not cur_fresh:
+                    continue
+                if (pv.shard_epoch != p_se or pv.slot_epoch != p_sle
+                        or p_bid is None or p_ask is None
+                        or pv.raw_top_bid_px != p_bid or pv.raw_top_ask_px != p_ask):
+                    return False
+                p_ex_ms = pv.exchange_ms or round(pv.exchange_at * 1000)
+                if (abs(ex_ms - p_ex_ms) <= saved_skew) != p_skew:
+                    return False
+            return True
         graph_obj, saved_skew, my_epoch, eval_now, eval_ex_ms, min_fresh_until, half_margin, had_active = state
         if top_only and had_active:
             return False
@@ -1734,7 +1784,9 @@ class MdBooks:
             return
 
         # 锁外阶段 1：严格按原始到达顺序逐帧不折叠执行 check_top（P0-5），并汇总 batch_updates。
+        s3c_fast = stage3c_perf_fast_path_enabled()
         batch_updates: dict[str, tuple] = {}
+        skip_candidates: dict[str, tuple] = {}
         re_invalidate_keys: set[str] = set()
         bus = self.bus
         check_top_fn = bus.check_top
@@ -1744,26 +1796,56 @@ class MdBooks:
             key = ev[0]
             if key is None:
                 batch_updates.pop(ev[1], None)
+                skip_candidates.pop(ev[1], None)
                 continue
             _, old, view, changed, depth_changed, skip_clean, skip_top = ev
             ct0 = perf_ns()
             check_top_fn(key, old, view, now)
             self._stage_check_top_ns += max(0, perf_ns() - ct0)
 
-            if skip_clean and key not in batch_updates:
-                if not has_expired_floor_fn(key, now):
+            if s3c_fast:
+                if (skip_clean or skip_top) and key not in batch_updates:
+                    prev_sk = skip_candidates.get(key)
+                    if prev_sk is None:
+                        skip_candidates[key] = (view, changed, depth_changed, now, bool(skip_top))
+                    else:
+                        skip_candidates[key] = (
+                            view,
+                            prev_sk[1] or changed,
+                            prev_sk[2] or depth_changed,
+                            now,
+                            prev_sk[4] or bool(skip_top),
+                        )
                     continue
-                re_invalidate_keys.add(key)
-            if skip_top and key not in batch_updates:
-                if not has_active_fn(key) and not has_expired_floor_fn(key, now):
-                    continue
-                re_invalidate_keys.add(key)
+                prev_sk = skip_candidates.pop(key, None)
+                if prev_sk is not None:
+                    changed = prev_sk[1] or changed
+                    depth_changed = prev_sk[2] or depth_changed
+            else:
+                if skip_clean and key not in batch_updates:
+                    if not has_expired_floor_fn(key, now):
+                        continue
+                    re_invalidate_keys.add(key)
+                if skip_top and key not in batch_updates:
+                    if not has_active_fn(key) and not has_expired_floor_fn(key, now):
+                        continue
+                    re_invalidate_keys.add(key)
 
             prev = batch_updates.get(key)
             if prev is None:
                 batch_updates[key] = (view, changed, depth_changed, now)
             else:
                 batch_updates[key] = (view, prev[1] or changed, prev[2] or depth_changed, now)
+
+        if s3c_fast and skip_candidates:
+            must_eval = bus.filter_skippable_keys(
+                [(k, info[4]) for k, info in skip_candidates.items()],
+                now,
+            )
+            for k in must_eval:
+                re_invalidate_keys.add(k)
+                v, c, dc, pub_at, _ = skip_candidates[k]
+                batch_updates[k] = (v, c, dc, pub_at)
 
         if invalidated_keys:
             bus.invalidate(invalidated_keys)
@@ -1785,6 +1867,137 @@ class MdBooks:
                     cand_updates += 1
                     self._router._update_candidates(
                         key, view, published_at, depth_changed=depth_changed, changed=changed)
+            elif s3c_fast:
+                # 阶段 3C WP-6：单次 peer_snapshots + 单次 Lock 2 + 单次 bus.update_batch + 全量 6 项 peer _eval_state。
+                fresh_keys: list[str] = []
+                stale_keys: list[str] = []
+                for key, (view, changed, depth_changed, published_at) in batch_updates.items():
+                    if not fresh_book(view, published_at, 1.0) or not self._fresh_mono_receipt(view, 1.0):
+                        stale_keys.append(key)
+                        re_invalidate_keys.add(key)
+                    else:
+                        fresh_keys.append(key)
+                graph_obj = None
+                max_skew_ms = 0.0
+                peers_by_key: dict[str, frozenset] = {}
+                all_needed_peers: set[str] = set()
+                if fresh_keys:
+                    graph_obj, max_skew_ms, peers_by_key = bus.peer_snapshots(fresh_keys)
+                    for peers in peers_by_key.values():
+                        all_needed_peers.update(peers)
+
+                # Lock 2：单次批量 _invalidate_eval + 一次性采集全部 peer 共享快照。
+                shared_snap: dict[str, tuple] = {}
+                shared_future: set[str] = set()
+                gen = 0
+                if re_invalidate_keys or peers_by_key:
+                    with self._lock:
+                        for mk in re_invalidate_keys:
+                            self._invalidate_eval(mk)
+                        for key in peers_by_key:
+                            self._invalidate_eval(key)
+                        gen = self._eval_gen
+                        for mk in all_needed_peers:
+                            entry, fut = self._collect_snap_entry_locked(mk, now)
+                            if entry is not None:
+                                shared_snap[mk] = entry
+                            elif fut:
+                                shared_future.add(mk)
+
+                for key in stale_keys:
+                    bus.clear_key(key)
+                batch_items: list[tuple] = []
+                for key in peers_by_key:
+                    view, changed, depth_changed, published_at = batch_updates[key]
+                    cand_updates += 1
+                    if key not in shared_snap:
+                        bus.clear_key(key)
+                        continue
+                    batch_items.append((key, view.received_at, published_at, depth_changed, changed))
+
+                if batch_items:
+                    had_active_map, eval_fx_ver, eval_fx_exp_seq, missing_fx_keys, relax_map = bus.update_batch(
+                        batch_items,
+                        self.read_books,
+                        shared_snap,
+                        BookToken,
+                    )
+                    if had_active_map is not None:
+                        new_eval_states: dict[str, tuple] = {}
+                        _nextafter = math.nextafter
+                        _ninf = -math.inf
+                        skew_ok = math.isfinite(max_skew_ms) and max_skew_ms > 0
+                        saved_fx = (eval_fx_ver, eval_fx_exp_seq)
+                        for key, _recv_at, published_at, _dc, _chg in batch_items:
+                            if not skew_ok or key in missing_fx_keys:
+                                continue
+                            saved_relax = relax_map.get(key)
+                            if saved_relax is None:
+                                continue
+                            peers = peers_by_key[key]
+                            if any(mk != key and mk in shared_future for mk in peers):
+                                continue
+                            had_active = had_active_map.get(key, True)
+                            if had_active:
+                                continue
+                            view = batch_updates[key][0]
+                            if view.raw_top_bid_px is None or view.raw_top_ask_px is None:
+                                continue
+                            my_entry = shared_snap[key]
+                            my_ms = my_entry[4]
+                            min_fresh_until = _nextafter(
+                                (view.received_at if view.received_at <= view.exchange_at else view.exchange_at) + 1.0,
+                                _ninf,
+                            )
+                            peer_snaps = []
+                            peer_top_valid = True
+                            for mk in peers:
+                                if mk == key:
+                                    continue
+                                entry = shared_snap.get(mk)
+                                if entry is None:
+                                    peer_snaps.append((mk, False, 0, 0, None, None, False))
+                                else:
+                                    pv = entry[1]
+                                    if pv.raw_top_bid_px is None or pv.raw_top_ask_px is None:
+                                        peer_top_valid = False
+                                        break
+                                    peer_exp = _nextafter(
+                                        (pv.received_at if pv.received_at <= pv.exchange_at else pv.exchange_at) + 1.0,
+                                        _ninf,
+                                    )
+                                    if peer_exp < min_fresh_until:
+                                        min_fresh_until = peer_exp
+                                    within_skew = abs(my_ms - entry[4]) <= max_skew_ms
+                                    peer_snaps.append((
+                                        mk,
+                                        True,
+                                        pv.shard_epoch,
+                                        pv.slot_epoch,
+                                        pv.raw_top_bid_px,
+                                        pv.raw_top_ask_px,
+                                        within_skew,
+                                    ))
+                            if peer_top_valid and published_at < min_fresh_until:
+                                new_eval_states[key] = (
+                                    graph_obj,
+                                    max_skew_ms,
+                                    saved_fx,
+                                    (view.shard_epoch, view.slot_epoch),
+                                    (view.raw_top_bid_px, view.raw_top_ask_px),
+                                    published_at,
+                                    min_fresh_until,
+                                    False,
+                                    tuple(peer_snaps),
+                                    saved_relax,
+                                )
+                        if new_eval_states:
+                            with self._lock:
+                                if self._eval_gen == gen:
+                                    cur_edges = bus._edges
+                                    for key, st_tuple in new_eval_states.items():
+                                        if st_tuple[0] is cur_edges:
+                                            self._eval_state[key] = st_tuple
             else:
                 # 锁外收集 peer 并集，准备 Lock 2 单次批量采集。
                 peer_info: dict[str, tuple] = {}
