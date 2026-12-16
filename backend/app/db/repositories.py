@@ -1393,14 +1393,13 @@ class AnnouncementRepository:
         event_since: datetime,
         limit: int = 300,
     ) -> list[ExchangeAnnouncement]:
-        """查询近一段窗口内或仍临近/刚过下架时间的全部下架公告（用于推送前下架提醒索引）。"""
+        """查询近一段窗口内或仍临近/刚过下架时间的全部下架公告（含跨源 duplicate 官网行以补全完整标的与精确下架时间）。"""
         pub_dt = published_since.replace(tzinfo=UTC) if published_since.tzinfo is None else published_since.astimezone(UTC)
         evt_dt = event_since.replace(tzinfo=UTC) if event_since.tzinfo is None else event_since.astimezone(UTC)
         cursor = await self.db.execute(
             """
             SELECT * FROM exchange_announcements
             WHERE kind = ?
-              AND alert_status != 'duplicate'
               AND (
                 julianday(published_at) >= julianday(?)
                 OR (event_time IS NOT NULL AND julianday(event_time) >= julianday(?))

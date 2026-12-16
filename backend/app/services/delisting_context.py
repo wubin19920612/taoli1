@@ -90,11 +90,29 @@ _COIN_MARGINED_KEYWORDS = (
     "coin-m",
     "coin-margined",
     "coin margined",
+    "usd_cm",
     "币本位",
     "反向合约",
     "inverse perpetual",
     "inverse futures",
 )
+_LENDING_COLLATERAL_ONLY_TITLE_KEYWORDS = (
+    "disable lending",
+    "lending feature",
+    "collateral and lending",
+    "collateral support",
+    "end collateral",
+    "remove collateral",
+    "as collateral",
+    "crypto loans",
+    "质押借贷",
+    "抵押和可借",
+    "抵押支持",
+    "抵押品",
+    "借贷下架",
+)
+_USD_ONLY_FUTURES_EXCHANGES = frozenset({"binance", "bitget", "bybit", "okx", "gate"})
+_EQUITY_PERP_KEYWORDS = ("equity", "stock", "x-perp", "x-合约", "股票")
 _USD_MARGINED_KEYWORDS = (
     "usdⓈ-m",
     "usdt-m",
@@ -191,10 +209,14 @@ def _classify_market_scope(ann: ExchangeAnnouncement) -> str | None:
         return None
     if any(kw in title_combined for kw in _LEVERAGED_TOKEN_TITLE_KEYWORDS):
         return None
-    # 纯币本位/反向合约下架不影响 U 本位套利（仅当同篇未同时提及 U 本位/USDT 时跳过）
-    if any(kw in title_combined for kw in _COIN_MARGINED_KEYWORDS) and not any(
-        kw in title_combined for kw in _USD_MARGINED_KEYWORDS
+    # 明确仅关闭借贷/抵押功能的公告，即使抓取器给 market_type 填了泛化字符串也不得误判为下架交易对
+    if any(kw in title_combined for kw in _LENDING_COLLATERAL_ONLY_TITLE_KEYWORDS) and not any(
+        kw in title_combined for kw in ("perpetual", "永续", "现货交易对", "spot trading pair")
     ):
+        return None
+    # 纯币本位/反向合约下架（含 Bitget USD_CM 或全量裸 *USD 币本位合约）不影响 U 本位套利
+    has_usd_m_hint = any(kw in title_combined for kw in _USD_MARGINED_KEYWORDS)
+    if any(kw in title_combined for kw in _COIN_MARGINED_KEYWORDS) and not has_usd_m_hint:
         return None
 
     mt = (ann.market_type or "").strip().lower()
@@ -202,6 +224,21 @@ def _classify_market_scope(ann: ExchangeAnnouncement) -> str | None:
     # 注意："spot margin" 属于现货杠杆借贷，不能误当作现货交易对下架
     mt_without_spot_margin = mt.replace("spot margin", "")
     has_spot = ("spot" in mt_without_spot_margin) or any(kw in title_combined for kw in _SPOT_TITLE_KEYWORDS)
+
+    # CEX 合约下架公告若全部标的均以裸 USD 结尾（如 DOTUSD/BCHUSD/TRXUSD）且不含 USDT/USDC/美股词，属于币本位反向合约
+    if (
+        has_futures
+        and not has_spot
+        and not has_usd_m_hint
+        and (ann.exchange or "").strip().lower() in _USD_ONLY_FUTURES_EXCHANGES
+        and not any(kw in title_combined for kw in _EQUITY_PERP_KEYWORDS)
+    ):
+        raw_syms = [str(s).strip().upper() for s in (ann.symbols or ()) if str(s).strip()]
+        if raw_syms and all(
+            s.endswith("USD") and not s.endswith(("USDT", "USDC")) and "/" not in s
+            for s in raw_syms
+        ):
+            return None
 
     if has_futures and has_spot:
         return "all"

@@ -1333,6 +1333,8 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
                 event_time=datetime(2026, 12, 16, 8, 0, 0, tzinfo=UTC),
                 published_at=datetime(2026, 12, 15, 15, 37, 42, tzinfo=UTC),
                 fetched_at=now,
+                # 真实生产场景：eqn 快讯早到几秒导致官网完整行被标成 duplicate，索引必须仍能读取合并
+                alert_status="duplicate",
             ),
             # 镜像无 event_time 同源重复行：不得覆盖官网的精确 event_time
             ExchangeAnnouncement(
@@ -1488,6 +1490,49 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
                 published_at=now - timedelta(hours=5),
                 fetched_at=now,
             ),
+            ExchangeAnnouncement(
+                id="ann-bitget-usd-cm",
+                exchange="bitget",
+                announcement_id="bg-cm-1",
+                kind=AnnouncementKind.DELISTING,
+                title="[Important] Bitget to delist DOTUSD_CM,BCHUSD_CM,XLMUSD_CM futures",
+                title_zh="【重要】Bitget 关于 DOTUSD,BCHUSD,XLMUSD 下架合约及相关服务的公告",
+                url="https://www.bitget.com/bg-cm",
+                source="official",
+                symbols=["DOTUSD", "BCHUSD", "XLMUSD"],
+                market_type="futures",
+                event_time=datetime(2026, 12, 17, 7, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=8),
+                fetched_at=now,
+            ),
+            ExchangeAnnouncement(
+                id="ann-gate-disable-lending",
+                exchange="gate",
+                announcement_id="gate-lend-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate to Disable Lending Feature for Certain Tokens (December)",
+                url="https://www.gate.com/lend",
+                source="official",
+                symbols=["ACX", "GHST"],
+                market_type="spot margin/futures/convert",
+                event_time=None,
+                published_at=now - timedelta(days=3),
+                fetched_at=now,
+            ),
+            ExchangeAnnouncement(
+                id="ann-gate-end-collateral",
+                exchange="gate",
+                announcement_id="gate-col-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate to End Collateral Support for Selected Coins (December 2026)",
+                url="https://www.gate.com/col",
+                source="official",
+                symbols=["SNX", "SUSHI"],
+                market_type="futures",
+                event_time=None,
+                published_at=now - timedelta(days=2),
+                fetched_at=now,
+            ),
             # 镜像泛化行（无 market_type、无 event_time、晚发布几秒）：不得覆盖官网中文标题，也不得在同所重复展示 scope="all"
             ExchangeAnnouncement(
                 id="ann-gate-generic-mirror",
@@ -1565,10 +1610,10 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
         )
         assert flag_flex is not None and "12-18 15:00" in flag_flex["title"]
 
-        # 2) 全部噪声（杠杆代币/非USD交叉对/抵押借贷/暂缓下架/纯币本位/杠杆代币标题/过期下架）零误报
+        # 2) 全部噪声（杠杆代币/非USD交叉对/抵押借贷/暂缓下架/纯币本位含Bitget USD_CM/借贷抵押下线/杠杆代币标题/过期下架）零误报
         for clean_sym in (
             "BTCUSDT", "CELOUSDT", "OPENUSDT", "HNTUSDT", "KAVAUSDT",
-            "BCHUSDT", "LTCUSDT", "DOGEUSDT", "OLDCOINUSDT",
+            "BCHUSDT", "DOTUSDT", "LTCUSDT", "DOGEUSDT", "ACXUSDT", "SNXUSDT", "OLDCOINUSDT",
         ):
             assert delisting_idx.build_red_flag(clean_sym, buy_exchange="binance", sell_exchange="gate", now=now) is None
 
