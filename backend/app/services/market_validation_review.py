@@ -612,7 +612,6 @@ class MarketValidationService:
                     )
                     for x in asks
                 ],
-                "price_multiplier_applied": True,
             }
         )
         # Reviews consume full depth; subsequent cached quotes need only the best levels.
@@ -743,8 +742,12 @@ class MarketValidationService:
             # Reuse the existing depth fill implementation, with already-fetched
             # normalized books and no extra network requests or side effects.
             books = {
-                (a.exchange, str(a.market_type), a.raw_symbol): first,
-                (b.exchange, str(b.market_type), b.raw_symbol): second,
+                (a.exchange, str(a.market_type), a.raw_symbol): first.model_copy(
+                    update={"price_multiplier_applied": True}
+                ),
+                (b.exchange, str(b.market_type), b.raw_symbol): second.model_copy(
+                    update={"price_multiplier_applied": True}
+                ),
             }
             validator = OrderBookDepthValidator([_BookAdapter(a, books), _BookAdapter(b, books)])
             depth = await validator.validate(
