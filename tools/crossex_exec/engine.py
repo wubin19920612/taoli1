@@ -1029,6 +1029,7 @@ class Engine:
         self._tick_slots = [0., 0., 0., 0.]
         self._active_tick_slots = None
         self._recovery_backoff_logged = {}
+        self._maker_recovery_backoff = {}
         self._dispatching_close_pair_id = None
         self.aster_volume_buckets = Counter()
         self.ws_latency = {key: deque(maxlen=256) for key in (
@@ -10810,8 +10811,8 @@ class Engine:
             self._record_maker_dwell(pair, pair['cancel_started_at'])
         try:
             self.executor.adapter(row).cancel(row)
-        except Exception:
-            self.store.event('CANCEL_UNKNOWN', cid=row['cid'])
+        except Exception as error:
+            self.executor.record_cancel_unknown(row['cid'], error, throttle_seconds=0.0)
 
     @staticmethod
     def _stale_order_key(pair):
@@ -11700,6 +11701,8 @@ class Engine:
                     self._snapshot_hedge_faults(pair)
                 if pair['maker_phase'] not in ('RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'):
                     self._clear_stale_order_state(pair['id'])
+                if pair['maker_phase'] != 'RECOVERY':
+                    self._maker_recovery_backoff.pop(pair['id'], None)
                 if pair != previous:
                     self.store.pair(pair)
                     progressed = (
@@ -11751,13 +11754,17 @@ class Engine:
                 self.executor.account(row)
             return
         recovery = pair['maker_phase'] == 'RECOVERY'
+        before_recovery = (
+            {r['cid']: (r.get('state'), r.get('oid'), str(r.get('filled', '0'))) for r in rows}
+            if recovery else None
+        )
         for row in rows:
             if recovery and self.live and row['state'] in NONTERMINAL:
                 cancel = self.executor.adapter(row).cancel
                 try:
                     cancel(row, **_supported_options(cancel, deadline=time.monotonic() + .8))
-                except Exception:
-                    self.store.event('CANCEL_UNKNOWN', cid=row['cid'])
+                except Exception as error:
+                    self.executor.record_cancel_unknown(row['cid'], error)
             try:
                 self.executor.poll_order_once(row, deadline_seconds=.8)
             except Exception:
@@ -11769,9 +11776,40 @@ class Engine:
                 return
             if recovery:
                 orders = self.executor.orders(pair_id=current['id'])
-                if any(o['state'] in (*NONTERMINAL, 'INTENT') for o in orders):
+                unresolved = [o for o in orders if o['state'] in (*NONTERMINAL, 'INTENT')]
+                if unresolved:
+                    after_recovery = {
+                        o['cid']: (o.get('state'), o.get('oid'), str(o.get('filled', '0')))
+                        for o in unresolved
+                    }
+                    progressed = (
+                        before_recovery is not None
+                        and any(
+                            after_recovery.get(cid) != snap
+                            for cid, snap in before_recovery.items()
+                        )
+                    )
+                    if progressed:
+                        self._maker_recovery_backoff.pop(current['id'], None)
+                    else:
+                        cids = tuple(sorted(o['cid'] for o in unresolved if o['state'] in NONTERMINAL))
+                        if not cids:
+                            self._maker_recovery_backoff.pop(current['id'], None)
+                        else:
+                            prev_rec = self._maker_recovery_backoff.get(current['id'])
+                            attempts = (prev_rec['attempts'] + 1) if (prev_rec is not None and prev_rec['cids'] == cids) else 1
+                            delay = min(60.0, float(2 ** min(attempts - 1, 6)))
+                            now_rec = self.clock()
+                            if current['id'] not in self._maker_recovery_backoff and len(self._maker_recovery_backoff) >= 64:
+                                self._maker_recovery_backoff.pop(next(iter(self._maker_recovery_backoff)), None)
+                            self._maker_recovery_backoff[current['id']] = dict(
+                                cids=cids, attempts=attempts, last_at=now_rec, next_poll_at=now_rec + delay,
+                            )
                     self.alert('unknown_order')
                     return
+                self._maker_recovery_backoff.pop(current['id'], None)
+                for o in orders:
+                    self.executor.clear_cancel_unknown(o['cid'])
                 leg = current['maker_reservation']['maker_leg']
                 qty = sum(dec(o['filled']) for o in orders if not o['reduce_only'] and o['leg'] == leg)
                 current.update(M_final=str(qty * Instrument.load(current['instruments'][leg]).multiplier),
@@ -13148,7 +13186,18 @@ class Engine:
                     if row['cid'] not in self.executor.owned:
                         self.executor.save(dict(row, state='UNSENT', reason='orphan_before_send',
                                                 accounting_pending=False), 'UNSENT')
-            return self.executor.orders(pair_id=pair['id'], states=NONTERMINAL)
+            rows = self.executor.orders(pair_id=pair['id'], states=NONTERMINAL)
+            if not rows:
+                self._maker_recovery_backoff.pop(pair['id'], None)
+                return rows
+            cids = tuple(sorted(r['cid'] for r in rows))
+            rec = self._maker_recovery_backoff.get(pair['id'])
+            now_rec = self.clock()
+            if (rec is not None
+                    and rec['cids'] == cids
+                    and rec['last_at'] <= now_rec < rec['next_poll_at']):
+                return None
+            return rows
         if phase not in ('REDUCING','SETTLING'):
             raise ValueError('invalid_maker_phase')
         if phase == 'REDUCING' and pair.get('pending_reduce_cid'):

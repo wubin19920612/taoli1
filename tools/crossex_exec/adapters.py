@@ -376,6 +376,17 @@ class CrossEx:
             key=lambda r:(r['position_id'],r['update_time'],r['closed_type']),limit=1000,
             filters=dict(symbol=symbol) if symbol else None)
 
+    def history_orders(self,start_ms,end_ms,*,symbol=None):
+        return history(self.http,'crossex','/api/v4/crossex/history_orders',start_ms,end_ms,
+            key=lambda r:r['order_id'] if isinstance(r['order_id'],str) else (
+                str(r['order_id']) if type(r['order_id']) is int else None),
+            limit=100,filters=dict(symbol=symbol) if symbol else None)
+
+    def history_trades(self,start_ms,end_ms,*,symbol=None):
+        return history(self.http,'crossex','/api/v4/crossex/history_trades',start_ms,end_ms,
+            key=lambda r:r['transaction_id'],limit=1000,
+            filters=dict(symbol=symbol) if symbol else None)
+
     def open_orders(self, *, request_deadline=None):
         # Documented complete current list; no symbol/venue filter may hide debt
         # or foreign orders during an administrative flat-account verification.
@@ -441,7 +452,45 @@ class Bitget:
 
     def detail(self, i, deadline=None):
         params = {'orderId':i['oid']} if i.get('oid') else {'clientOid':i['cid']}
-        return checked_status(self.http.request('GET','/api/v3/trade/order-info',params,deadline=deadline),i,gate=False)
+        try:
+            data = self.http.request('GET','/api/v3/trade/order-info',params,deadline=deadline)
+        except APIError as err:
+            symbol = i.get('instrument', {}).get('symbol')
+            if err.kind != 'not_found' or not symbol or not i.get('cid'):
+                raise
+            path = '/api/v3/trade/history-orders'
+            hparams = dict(category='USDT-FUTURES', symbol=symbol, limit=100)
+            if i.get('created_at') is not None:
+                start_ms = max(0, int(i['created_at'] * 1000) - 1000)
+                end_ms = int(time.time() * 1000) + 1000
+                if end_ms < start_ms or end_ms - start_ms > 30 * 86400000:
+                    raise
+                hparams.update(startTime=str(start_ms), endTime=str(end_ms))
+            seen = set()
+            for _ in range(20):
+                page = self.http.request('GET', path, dict(hparams), deadline=deadline)
+                try:
+                    rows, cursor = page_rows(page, path, cursor=True, limit=100)
+                    matches = [
+                        r for r in rows
+                        if isinstance(r, dict)
+                        and r.get('clientOid') == i['cid']
+                        and (not i.get('oid') or str(r.get('orderId')) == i['oid'])
+                    ]
+                except (ValueError, AttributeError):
+                    raise APIError('invalid_response') from None
+                if len(matches) == 1:
+                    return checked_status(matches[0], i, gate=False)
+                if matches:
+                    raise APIError('invalid_response')
+                if not cursor:
+                    raise
+                if cursor in seen:
+                    raise APIError('invalid_response')
+                seen.add(cursor)
+                hparams['cursor'] = cursor
+            raise APIError('invalid_response')
+        return checked_status(data,i,gate=False)
 
     def cancel(self, i, *, deadline=None):
         body = dict(category='USDT-FUTURES')
@@ -469,6 +518,16 @@ class Bitget:
     def fills(self, i):
         rows=self.paged('/api/v3/trade/fills',dict(category='USDT-FUTURES',orderId=i['oid']))
         return summarize_fills(rows,i,False)
+
+    def history_orders(self,start_ms,end_ms,*,symbol=None):
+        return history(self.http,'bitget','/api/v3/trade/history-orders',start_ms,end_ms,
+                       key=lambda r:r['orderId'],limit=100,cursor=True,
+                       filters=dict(symbol=symbol) if symbol else None)
+
+    def symbol_fills(self,start_ms,end_ms,*,symbol):
+        return history(self.http,'bitget','/api/v3/trade/fills',start_ms,end_ms,
+                       key=lambda r:r['execId'],limit=100,cursor=True,
+                       filters=dict(symbol=symbol))
 
     def account(self):
         return self.http.request('GET','/api/v3/account/assets',group='account')

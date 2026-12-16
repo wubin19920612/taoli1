@@ -2783,10 +2783,16 @@ class Store(PublicStore):
             self._drain_pending_audit_events()
             return [dict(r) for r in self.db.execute('SELECT * FROM events ORDER BY id')]
 
-    def order_events(self, cid):
+    def order_events(self, cid, *, exclude_kinds=()):
         with self.lock:
             self._ensure_not_poisoned()
             self._drain_pending_audit_events()
+            if exclude_kinds:
+                excluded = tuple(str(k) for k in exclude_kinds)
+                placeholders = ','.join('?' for _ in excluded)
+                return [dict(r) for r in self.db.execute(
+                    f'SELECT * FROM events WHERE cid=? AND kind NOT IN ({placeholders}) ORDER BY id',
+                    (cid, *excluded))]
             return [dict(r) for r in self.db.execute('SELECT * FROM events WHERE cid=? ORDER BY id',(cid,))]
 
     def order(self, cid):
