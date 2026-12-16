@@ -23,6 +23,7 @@ def test_rollback_calls_stay_in_isolated_connection_modules():
         "db/market_identity_repository.py",
         "services/pair_spread_presets.py",
         "services/astro_card_attempts.py",
+        "services/astro_drafts.py",  # Dedicated drafts_db connection, never the shared business writer.
     }
     unexpected = []
     for path in sorted(app_root.rglob("*.py")):
@@ -132,6 +133,8 @@ async def test_sqlite_pragmas_and_bounded_auxiliary_page_caches(tmp_path):
             app.state.mobile_price_watch.repo.db,
             app.state.market_identity_repo.db,
             app.state.pair_spread_preset_repo.db,
+            app.state.astro_draft_store._db,
+            app.state.semi_signal_repo.db,
         ]
         for aux_db in aux_connections:
             assert aux_db is not app.state.db
