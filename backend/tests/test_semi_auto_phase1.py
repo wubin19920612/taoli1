@@ -354,9 +354,11 @@ async def test_baseline_backfill_impulse_vs_frozen_and_funding_immediate_cashflo
         chk = compute_immediate_settlement_check(bad_fc, now)
         assert chk.ok is False and chk.immediate_net_cashflow_pct == pytest.approx(-0.05)
 
-        # 5) 行情回落后 reconcile 自动标 pending_dismiss，且 PingDeck 429 后重试成功
+        # 5) 行情回落后 reconcile 经连续 3 拍防抖确认自动标 pending_dismiss，且 PingDeck 429 后重试成功
         collapsed = _mk_opp(open_pct=0.10, fee_adj_pct=-0.10, now=now + timedelta(seconds=10))
-        dismissed_n = await engine.reconcile_active_signals([collapsed], now=now + timedelta(seconds=10))
+        assert await engine.reconcile_active_signals([collapsed], now=now + timedelta(seconds=10)) == 0
+        assert await engine.reconcile_active_signals([collapsed], now=now + timedelta(seconds=15)) == 0
+        dismissed_n = await engine.reconcile_active_signals([collapsed], now=now + timedelta(seconds=20))
         assert dismissed_n == 1
 
         # 校验 PingDeck v0.5 载荷使用秒级 expires_at

@@ -73,6 +73,10 @@ DEFAULT_EXCLUDED_REF_EXCHANGES = frozenset({"aster"})
 DEFAULT_EXCLUDED_SIGNAL_EXCHANGES = frozenset({"aster"})
 SEMI_OPP_CHANNEL_SLUG = "semi-opp"
 BEIJING_TZ = timezone(timedelta(hours=8))
+DEFAULT_INVALIDATION_CONFIRM_TICKS = 3
+DEFAULT_WAVE_CONTINUITY_WINDOW_SECONDS = 1_800
+_MIN_VALID_EPOCH_MS = 1_000_000_000_000  # 2001-09-09 UTC，过滤秒级时间戳与 0/负值
+_MAX_VALID_EPOCH_MS = 4_102_444_800_000  # 2100-01-01 UTC，防 datetime 溢出
 _FUNDING_NEUTRAL_HOURLY_PCT = 0.002
 _FUNDING_NEUTRAL_WINDOW_PCT = 0.01
 _FUNDING_DANGER_HOURLY_PCT = 0.08
@@ -726,6 +730,12 @@ class SemiSignalRepository:
             if isinstance(raw_metrics, dict)
             else raw_metrics
         )
+        created_ms = int(row["created_at_ms"])
+        first_ms = (
+            _valid_epoch_ms(raw_metrics.get("first_triggered_at_ms"))
+            if isinstance(raw_metrics, dict)
+            else None
+        )
         return {
             "signal_id": row["signal_id"],
             "signal_key": row["signal_key"],
@@ -743,7 +753,8 @@ class SemiSignalRepository:
             "dismiss_reason": row["dismiss_reason"],
             "retry_after_ms": int(row["retry_after_ms"]),
             "retry_count": int(row["retry_count"]),
-            "created_at_ms": int(row["created_at_ms"]),
+            "created_at_ms": created_ms,
+            "first_triggered_at_ms": first_ms if first_ms is not None else created_ms,
             "updated_at_ms": int(row["updated_at_ms"]),
         }
 
@@ -754,8 +765,10 @@ class SemiSignalRepository:
         now_ms: int | None = None,
         escalation_edge_delta_pct: float = 0.30,
         escalation_cooldown_ms: int = 30_000,
+        wave_continuity_window_ms: int = DEFAULT_WAVE_CONTINUITY_WINDOW_SECONDS * 1000,
     ) -> dict[str, Any]:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        wave_window_ms = max(0, int(wave_continuity_window_ms))
         async with self._lock:
             async with self.db.execute(
                 "SELECT * FROM semi_signals WHERE signal_key = ?", (candidate.signal_key,)
@@ -769,12 +782,42 @@ class SemiSignalRepository:
                     and int(existing["expires_at_ms"]) > ts
                 )
                 old_raw_metrics = json.loads(existing["metrics_json"]) if existing["metrics_json"] else {}
+                if not isinstance(old_raw_metrics, dict):
+                    old_raw_metrics = {}
+                old_created_ms = int(existing["created_at_ms"])
+                valid_old_created = _valid_epoch_ms(old_created_ms)
+                old_first_ms = _valid_epoch_ms(old_raw_metrics.get("first_triggered_at_ms"))
+                if old_first_ms is None or old_first_ms > ts + 5_000:
+                    old_first_ms = (
+                        valid_old_created
+                        if (valid_old_created is not None and valid_old_created <= ts + 5_000)
+                        else ts
+                    )
+                old_wave_count = _valid_positive_int(old_raw_metrics.get("wave_trigger_count")) or 1
+                has_delivery_tracking = "_wave_pushed_count" in old_raw_metrics
+                if has_delivery_tracking:
+                    old_pushed_count = _valid_nonneg_int(old_raw_metrics.get("_wave_pushed_count")) or 0
+                    old_first_pushed_ms = _valid_epoch_ms(old_raw_metrics.get("_wave_first_pushed_at_ms"))
+                    if old_first_pushed_ms is not None and old_first_pushed_ms > ts + 5_000:
+                        old_first_pushed_ms = None
+                    old_active_on_pd = bool(old_raw_metrics.get("_active_on_pingdeck")) or (
+                        existing["delivery_state"] == "active_pushed"
+                    )
+                else:
+                    # 兼容升级前旧数据行（不含私有送达追踪键）
+                    old_active_on_pd = existing["delivery_state"] == "active_pushed"
+                    inferred_delivered = (
+                        existing["delivery_state"] != "push_failed"
+                        and str(existing["dismiss_reason"] or "") != "发送前已过期"
+                    )
+                    old_pushed_count = old_wave_count if inferred_delivered else 0
+                    old_first_pushed_ms = old_first_ms if old_pushed_count > 0 else None
                 old_pushed_net = old_raw_metrics.get(
                     "_last_pushed_net_edge_pct",
                     old_raw_metrics.get("conservative_net_edge_pct", old_raw_metrics.get("net_edge_pct")),
                 )
                 last_escalated_ms = int(
-                    old_raw_metrics.get("_last_escalated_at_ms") or existing["created_at_ms"]
+                    old_raw_metrics.get("_last_escalated_at_ms") or old_created_ms
                 )
                 new_net = candidate.metrics.get(
                     "conservative_net_edge_pct", candidate.metrics.get("net_edge_pct")
@@ -807,6 +850,12 @@ class SemiSignalRepository:
                     if old_pushed_net is not None:
                         silent_metrics["_last_pushed_net_edge_pct"] = old_pushed_net
                     silent_metrics["_last_escalated_at_ms"] = last_escalated_ms
+                    silent_metrics["first_triggered_at_ms"] = old_first_ms
+                    silent_metrics["wave_trigger_count"] = old_wave_count
+                    silent_metrics["_wave_pushed_count"] = old_pushed_count
+                    silent_metrics["_wave_first_pushed_at_ms"] = old_first_pushed_ms
+                    silent_metrics["_active_on_pingdeck"] = old_active_on_pd
+                    silent_metrics["_wave_last_seen_at_ms"] = ts
                     await self.db.execute(
                         """
                         UPDATE semi_signals
@@ -825,9 +874,55 @@ class SemiSignalRepository:
                     pushed_metrics = dict(candidate.metrics)
                     pushed_metrics["_last_pushed_net_edge_pct"] = new_net
                     pushed_metrics["_last_escalated_at_ms"] = ts
+                    if is_live_active:
+                        # 同脉冲在线升级：仅依据真实已送达计数递增报数，防止未发出合并更新导致跳号
+                        if old_pushed_count > 0:
+                            wave_first_ms = old_first_pushed_ms or old_first_ms
+                            wave_count = old_pushed_count + 1
+                            next_pushed_count = old_pushed_count
+                            next_first_pushed_ms = old_first_pushed_ms or wave_first_ms
+                        else:
+                            wave_first_ms = old_first_ms
+                            wave_count = 1
+                            next_pushed_count = 0
+                            next_first_pushed_ms = None
+                    else:
+                        # 过期/失效路线重激活：仅当本波曾真实送达且未手动静音、在连续窗口内（含 -5s 时钟微回拨容差）才延续首报
+                        stored_last_seen = _valid_epoch_ms(old_raw_metrics.get("_wave_last_seen_at_ms"))
+                        if existing["status"] == "EXPIRED" or (
+                            existing["status"] == "ACTIVE" and int(existing["expires_at_ms"]) <= ts
+                        ):
+                            last_active_ms = max(stored_last_seen or 0, int(existing["expires_at_ms"]))
+                        else:
+                            last_active_ms = max(
+                                stored_last_seen or 0,
+                                min(int(existing["expires_at_ms"]), int(existing["updated_at_ms"])),
+                            )
+                        can_continue_wave = (
+                            wave_window_ms > 0
+                            and existing["status"] != "DISMISSED"
+                            and old_pushed_count > 0
+                            and -5_000 <= (ts - last_active_ms) <= wave_window_ms
+                        )
+                        if can_continue_wave:
+                            wave_first_ms = old_first_pushed_ms or old_first_ms
+                            wave_count = old_pushed_count + 1
+                            next_pushed_count = old_pushed_count
+                            next_first_pushed_ms = old_first_pushed_ms or wave_first_ms
+                        else:
+                            wave_first_ms = ts
+                            wave_count = 1
+                            next_pushed_count = 0
+                            next_first_pushed_ms = None
+                    pushed_metrics["first_triggered_at_ms"] = wave_first_ms
+                    pushed_metrics["wave_trigger_count"] = wave_count
+                    pushed_metrics["_wave_pushed_count"] = next_pushed_count
+                    pushed_metrics["_wave_first_pushed_at_ms"] = next_first_pushed_ms
+                    pushed_metrics["_active_on_pingdeck"] = old_active_on_pd
+                    pushed_metrics["_wave_last_seen_at_ms"] = ts
                     next_ver = int(existing["source_version"]) + 1
                     # 过期/失效路线重新激活时重置 created_at_ms，避免历史 created_at_ms 造成 TTL 显示失真；同脉冲升级则保留原 created_at_ms
-                    next_created_at_ms = int(existing["created_at_ms"]) if is_live_active else ts
+                    next_created_at_ms = old_created_ms if is_live_active else ts
                     await self.db.execute(
                         """
                         UPDATE semi_signals
@@ -859,6 +954,12 @@ class SemiSignalRepository:
                     "conservative_net_edge_pct", candidate.metrics.get("net_edge_pct")
                 )
                 init_metrics["_last_escalated_at_ms"] = ts
+                init_metrics["first_triggered_at_ms"] = ts
+                init_metrics["wave_trigger_count"] = 1
+                init_metrics["_wave_pushed_count"] = 0
+                init_metrics["_wave_first_pushed_at_ms"] = None
+                init_metrics["_active_on_pingdeck"] = False
+                init_metrics["_wave_last_seen_at_ms"] = ts
                 await self.db.execute(
                     """
                     INSERT INTO semi_signals (
@@ -981,24 +1082,56 @@ class SemiSignalRepository:
         next_status = status if status in ("EXPIRED", "INVALIDATED", "DISMISSED") else "INVALIDATED"
         async with self._lock:
             async with self.db.execute(
-                "SELECT delivery_state, source_version FROM semi_signals WHERE signal_id = ?",
+                "SELECT delivery_state, source_version, metrics_json FROM semi_signals WHERE signal_id = ?",
                 (signal_id,),
             ) as cur:
                 row = await cur.fetchone()
             if row is None:
                 return False
-            # 未曾推送至 PingDeck 的信号直接标 dismissed，无需发无意义撤旧请求
-            new_delivery = "pending_dismiss" if row["delivery_state"] == "active_pushed" else "dismissed"
-            next_ver = int(row["source_version"]) + 1
-            await self.db.execute(
-                """
-                UPDATE semi_signals
-                SET status=?, delivery_state=?, source_version=?, dismiss_reason=?,
-                    retry_after_ms=0, retry_count=0, updated_at_ms=?
-                WHERE signal_id=?
-                """,
-                (next_status, new_delivery, next_ver, reason[:200], ts, signal_id),
+            raw_metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else {}
+            if not isinstance(raw_metrics, dict):
+                raw_metrics = {}
+            active_on_pd = (row["delivery_state"] == "active_pushed") or bool(
+                raw_metrics.get("_active_on_pingdeck")
             )
+            # 仅当卡片从未在 PingDeck 展出过时直接标 dismissed；若旧版仍在展（即便新版升级处于 pending_push），必须发远端 dismiss 防残留
+            new_delivery = "pending_dismiss" if active_on_pd else "dismissed"
+            next_ver = int(row["source_version"]) + 1
+            # 若升级版尚未送达就被撤旧，将展示报数回正为真实已送达次数，避免撤旧卡虚标未发出的报数
+            metrics_updated = False
+            if active_on_pd and row["delivery_state"] != "active_pushed" and "_wave_pushed_count" in raw_metrics:
+                delivered_cnt = _valid_positive_int(raw_metrics.get("_wave_pushed_count"))
+                if delivered_cnt is not None and raw_metrics.get("wave_trigger_count") != delivered_cnt:
+                    raw_metrics["wave_trigger_count"] = delivered_cnt
+                    metrics_updated = True
+            if metrics_updated:
+                await self.db.execute(
+                    """
+                    UPDATE semi_signals
+                    SET status=?, delivery_state=?, source_version=?, dismiss_reason=?,
+                        metrics_json=?, retry_after_ms=0, retry_count=0, updated_at_ms=?
+                    WHERE signal_id=?
+                    """,
+                    (
+                        next_status,
+                        new_delivery,
+                        next_ver,
+                        reason[:200],
+                        json.dumps(raw_metrics, ensure_ascii=False),
+                        ts,
+                        signal_id,
+                    ),
+                )
+            else:
+                await self.db.execute(
+                    """
+                    UPDATE semi_signals
+                    SET status=?, delivery_state=?, source_version=?, dismiss_reason=?,
+                        retry_after_ms=0, retry_count=0, updated_at_ms=?
+                    WHERE signal_id=?
+                    """,
+                    (next_status, new_delivery, next_ver, reason[:200], ts, signal_id),
+                )
             await self.db.commit()
             return True
 
@@ -1068,17 +1201,38 @@ class SemiSignalRepository:
     ) -> None:
         async with self._lock:
             async with self.db.execute(
-                "SELECT delivery_state, retry_count, expires_at_ms FROM semi_signals WHERE signal_id = ?",
+                "SELECT delivery_state, retry_count, expires_at_ms, created_at_ms, metrics_json FROM semi_signals WHERE signal_id = ?",
                 (signal_id,),
             ) as cur:
                 row = await cur.fetchone()
             if row is None or row["delivery_state"] != expected_state:
                 return
+            raw_metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else {}
+            if not isinstance(raw_metrics, dict):
+                raw_metrics = {}
             if ok:
                 new_state = "active_pushed" if expected_state == "pending_push" else "dismissed"
+                if expected_state == "pending_push":
+                    prev_pushed = _valid_nonneg_int(raw_metrics.get("_wave_pushed_count")) or 0
+                    next_pushed = prev_pushed + 1
+                    first_pushed = _valid_epoch_ms(raw_metrics.get("_wave_first_pushed_at_ms"))
+                    if prev_pushed == 0 or first_pushed is None:
+                        first_pushed = (
+                            _valid_epoch_ms(raw_metrics.get("first_triggered_at_ms"))
+                            or _valid_epoch_ms(row["created_at_ms"])
+                            or _valid_epoch_ms(now_ms)
+                            or int(now_ms)
+                        )
+                    raw_metrics["_wave_pushed_count"] = next_pushed
+                    raw_metrics["_wave_first_pushed_at_ms"] = first_pushed
+                    raw_metrics["_active_on_pingdeck"] = True
+                    raw_metrics["first_triggered_at_ms"] = first_pushed
+                    raw_metrics["wave_trigger_count"] = next_pushed
+                else:
+                    raw_metrics["_active_on_pingdeck"] = False
                 await self.db.execute(
-                    "UPDATE semi_signals SET delivery_state=?, retry_count=0, retry_after_ms=0, updated_at_ms=? WHERE signal_id=?",
-                    (new_state, now_ms, signal_id),
+                    "UPDATE semi_signals SET delivery_state=?, metrics_json=?, retry_count=0, retry_after_ms=0, updated_at_ms=? WHERE signal_id=?",
+                    (new_state, json.dumps(raw_metrics, ensure_ascii=False), now_ms, signal_id),
                 )
             else:
                 retries = int(row["retry_count"]) + 1
@@ -1086,10 +1240,17 @@ class SemiSignalRepository:
                 # 区分撤旧终止与推送永久失败，避免把 401/404/422 推送故障混记成正常 dismissed
                 if (not retryable) or retries >= 6 or (expected_state == "pending_dismiss" and now_ms > exp_ms + 300_000):
                     final_state = "dismissed" if expected_state == "pending_dismiss" else "push_failed"
-                    await self.db.execute(
-                        "UPDATE semi_signals SET delivery_state=?, retry_count=?, updated_at_ms=? WHERE signal_id=?",
-                        (final_state, retries, now_ms, signal_id),
-                    )
+                    if expected_state == "pending_dismiss":
+                        raw_metrics["_active_on_pingdeck"] = False
+                        await self.db.execute(
+                            "UPDATE semi_signals SET delivery_state=?, metrics_json=?, retry_count=?, updated_at_ms=? WHERE signal_id=?",
+                            (final_state, json.dumps(raw_metrics, ensure_ascii=False), retries, now_ms, signal_id),
+                        )
+                    else:
+                        await self.db.execute(
+                            "UPDATE semi_signals SET delivery_state=?, retry_count=?, updated_at_ms=? WHERE signal_id=?",
+                            (final_state, retries, now_ms, signal_id),
+                        )
                 else:
                     backoff_ms = min(60_000, 5_000 * (2 ** min(retries - 1, 4)))
                     await self.db.execute(
@@ -1107,6 +1268,93 @@ def _finite_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return num if isfinite(num) else None
+
+
+def _valid_epoch_ms(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            if not isfinite(value):
+                return None
+            num = int(value)
+        else:
+            num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (_MIN_VALID_EPOCH_MS <= num <= _MAX_VALID_EPOCH_MS):
+        return None
+    return num
+
+
+def _valid_positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            if not isfinite(value):
+                return None
+            num = int(value)
+        else:
+            num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if num >= 1 else None
+
+
+def _valid_nonneg_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            if not isfinite(value):
+                return None
+            num = int(value)
+        else:
+            num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if num >= 0 else None
+
+
+def _build_first_triggered_info(
+    sig: dict[str, Any],
+    metrics: dict[str, Any],
+    *,
+    now_ms: int,
+) -> dict[str, Any] | None:
+    """解析本波首报时间与波段推送次数，生成 PingDeck 卡片字段与浮窗短文案。"""
+    first_ms = (
+        _valid_epoch_ms(metrics.get("first_triggered_at_ms"))
+        or _valid_epoch_ms(sig.get("first_triggered_at_ms"))
+        or _valid_epoch_ms(sig.get("created_at_ms"))
+    )
+    if first_ms is None or first_ms > now_ms + 86_400_000:
+        return None
+    wave_count = _valid_positive_int(metrics.get("wave_trigger_count")) or 1
+    try:
+        first_bj = datetime.fromtimestamp(first_ms / 1000.0, tz=UTC).astimezone(BEIJING_TZ)
+        now_bj = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).astimezone(BEIJING_TZ)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+    clock = first_bj.strftime("%H:%M:%S") if first_bj.date() == now_bj.date() else first_bj.strftime("%m-%d %H:%M:%S")
+    elapsed_s = max(0.0, (now_ms - first_ms) / 1000.0)
+    dur_txt = _format_countdown_minutes(elapsed_s / 60.0) if elapsed_s >= 60.0 else ""
+    suffix_parts: list[str] = []
+    if dur_txt:
+        suffix_parts.append(f"持续{dur_txt}")
+    if wave_count > 1:
+        suffix_parts.append(f"第{wave_count}报")
+    field_value = f"{clock}（{' · '.join(suffix_parts)}）" if suffix_parts else clock
+    body_segment = f"首报 {clock}(第{wave_count}报)" if wave_count > 1 else f"首报 {clock}"
+    return {
+        "first_triggered_at_ms": first_ms,
+        "wave_trigger_count": wave_count,
+        "clock": clock,
+        "field_value": field_value,
+        "body_segment": body_segment,
+    }
 
 
 def _positive_hours(value: Any) -> float | None:
@@ -1757,11 +2005,25 @@ def render_semi_signal_pingdeck_payload(
         "FUNDING_CARRY": "资费套利",
         "EVENT_DRIVEN": "事件驱动",
     }.get(strategy, strategy)
+    first_info = _build_first_triggered_info(sig, metrics, now_ms=ts)
 
     if is_dismiss:
         reason = sig.get("dismiss_reason") or "价差回落或窗口已关闭"
         title = f"[已撤旧] {sig['symbol']} {strategy_zh}"
-        body = f"该半自动机会已失效（{reason}），通知已自动撤旧。"
+        dismiss_fields: list[dict[str, Any]] = [{"label": "撤旧原因", "value": reason[:140], "short": False}]
+        dismiss_meta: dict[str, Any] = {
+            "signal_id": sig_id,
+            "strategy_type": strategy,
+            "symbol": sig["symbol"],
+            "pair_type": sig["pair_type"],
+        }
+        if first_info is not None:
+            body = f"该半自动机会已失效（{reason}），首报 {first_info['clock']}，通知已自动撤旧。"
+            dismiss_fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
+            dismiss_meta["first_triggered_at_ms"] = first_info["first_triggered_at_ms"]
+            dismiss_meta["wave_trigger_count"] = first_info["wave_trigger_count"]
+        else:
+            body = f"该半自动机会已失效（{reason}），通知已自动撤旧。"
         payload: dict[str, Any] = {
             "schema_version": "1.1",
             "title": title,
@@ -1775,12 +2037,13 @@ def render_semi_signal_pingdeck_payload(
             "source_version": ver,
             "group_key": sig["symbol"],
             "expires_at": exp_s,
+            "metadata": dismiss_meta,
             "card": {
                 "theme": "gray",
                 "status": "failed",
                 "tags": [{"text": "已撤旧", "color": "gray"}],
                 "metrics": [],
-                "fields": [{"label": "撤旧原因", "value": reason[:140], "short": False}],
+                "fields": dismiss_fields,
                 "markdown": body,
             },
         }
@@ -1823,6 +2086,8 @@ def render_semi_signal_pingdeck_payload(
         body_parts.append(funding_summary["body_segment"])
     if alt_count > 0:
         body_parts.append(f"+{alt_count}条备选路线")
+    if first_info is not None:
+        body_parts.append(first_info["body_segment"])
     body = " | ".join(body_parts) or "发现高信噪比半自动套利机会"
 
     card_metrics: list[dict[str, Any]] = []
@@ -1851,6 +2116,8 @@ def render_semi_signal_pingdeck_payload(
         {"label": "综合评分", "value": f"{(score_val if score_val is not None else 0.0):.0f}/100", "short": True},
         {"label": "策略类型", "value": strategy_zh, "short": True},
     ])
+    if first_info is not None:
+        fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
     other_flags = [f for f in raw_flags if not (isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE)]
     regime_code = str(metrics.get("regime_code") or "")
     regime_label = str(metrics.get("regime_label") or "")
@@ -1897,6 +2164,16 @@ def render_semi_signal_pingdeck_payload(
     if triage_url:
         card["link"] = {"url": triage_url, "label": "打开一屏研判台"}
 
+    active_metadata: dict[str, Any] = {
+        "signal_id": sig_id,
+        "strategy_type": strategy,
+        "symbol": sig["symbol"],
+        "pair_type": sig["pair_type"],
+        "route": route,
+    }
+    if first_info is not None:
+        active_metadata["first_triggered_at_ms"] = first_info["first_triggered_at_ms"]
+        active_metadata["wave_trigger_count"] = first_info["wave_trigger_count"]
     payload_out: dict[str, Any] = {
         "schema_version": "1.1",
         "title": title,
@@ -1909,13 +2186,7 @@ def render_semi_signal_pingdeck_payload(
         "source_version": ver,
         "group_key": sig["symbol"],
         "expires_at": exp_s,
-        "metadata": {
-            "signal_id": sig_id,
-            "strategy_type": strategy,
-            "symbol": sig["symbol"],
-            "pair_type": sig["pair_type"],
-            "route": route,
-        },
+        "metadata": active_metadata,
         "card": card,
     }
     return _redact_obj(payload_out)
@@ -2028,6 +2299,8 @@ class SemiSignalThresholds:
     max_depth_checks_per_symbol: int = 2
     route_switch_score_margin: float = 5.0
     invalidation_spread_ratio: float = 0.60
+    invalidation_confirm_ticks: int = DEFAULT_INVALIDATION_CONFIRM_TICKS
+    wave_continuity_window_seconds: int = DEFAULT_WAVE_CONTINUITY_WINDOW_SECONDS
 
 
 def _alt_route_summary(cand: SemiAutoSignalCandidate) -> dict[str, Any]:
@@ -2143,6 +2416,8 @@ class SemiSignalEngine:
         # 实时运行时静音/黑名单快照（防 evaluate 在途挂起恢复后用旧 risk_settings 复活刚屏蔽信号）
         self._runtime_mutes: dict[tuple[str, str, str], BigSpreadMute] = {}
         self._runtime_muted_exchanges: frozenset[str] = frozenset()
+        # 价差回落撤旧防抖计数：signal_id -> (source_version, 连续回落拍数)，巡检末尾按活跃集合裁剪保持有界
+        self._spread_drop_streaks: dict[str, tuple[int, int]] = {}
 
     def sync_runtime_mutes(self, mutes: list[BigSpreadMute]) -> None:
         """由 /triage/mute 与 /triage/mutes/remove 原子同步最新屏蔽快照，阻断在途评估复活。"""
@@ -2358,7 +2633,11 @@ class SemiSignalEngine:
                             ),
                             now_ms=now_ms,
                         )
-                await self.repo.upsert_actionable(winner, now_ms=now_ms)
+                await self.repo.upsert_actionable(
+                    winner,
+                    now_ms=now_ms,
+                    wave_continuity_window_ms=max(0, int(self.thresholds.wave_continuity_window_seconds * 1000)),
+                )
 
         winners.sort(key=lambda item: item.score, reverse=True)
         return winners
@@ -3189,12 +3468,16 @@ class SemiSignalEngine:
             opp_by_route[rk] = opp
 
         dismissed = 0
+        seen_active_ids: set[str] = set()
+        confirm_ticks = max(1, int(self.thresholds.invalidation_confirm_ticks))
         for sig in active:
             if sig["status"] != "ACTIVE":
                 continue
+            sig_id = str(sig["signal_id"])
             if int(sig["expires_at_ms"]) <= now_ms:
+                self._spread_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
-                    sig["signal_id"], status="EXPIRED", reason="已超过有效时间窗口", now_ms=now_ms
+                    sig_id, status="EXPIRED", reason="已超过有效时间窗口", now_ms=now_ms
                 )
                 dismissed += 1
                 continue
@@ -3203,15 +3486,17 @@ class SemiSignalEngine:
             buy_ex = str(route.get("buy_exchange", "")).lower()
             sell_ex = str(route.get("sell_exchange", "")).lower()
             if {buy_ex, sell_ex} & effective_excluded:
+                self._spread_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
-                    sig["signal_id"], status="INVALIDATED", reason="交易所已被排除/忽略", now_ms=now_ms
+                    sig_id, status="INVALIDATED", reason="交易所已被排除/忽略", now_ms=now_ms
                 )
                 dismissed += 1
                 continue
             if risk_settings is not None:
                 if symbol_is_excluded(sig["symbol"], risk_settings):
+                    self._spread_drop_streaks.pop(sig_id, None)
                     await self.repo.mark_pending_dismiss(
-                        sig["signal_id"], status="INVALIDATED", reason="标的已加入排除黑名单", now_ms=now_ms
+                        sig_id, status="INVALIDATED", reason="标的已加入排除黑名单", now_ms=now_ms
                     )
                     dismissed += 1
                     continue
@@ -3225,8 +3510,9 @@ class SemiSignalEngine:
                     )
                     for m in risk_settings.big_spread_alert_mutes
                 ):
+                    self._spread_drop_streaks.pop(sig_id, None)
                     await self.repo.mark_pending_dismiss(
-                        sig["signal_id"], status="DISMISSED", reason="路线已处于静音名单", now_ms=now_ms
+                        sig_id, status="DISMISSED", reason="路线已处于静音名单", now_ms=now_ms
                     )
                     dismissed += 1
                     continue
@@ -3242,8 +3528,9 @@ class SemiSignalEngine:
             )
             if any(f.severity == "hard" for f in intel_ctx.red_flags):
                 titles = "、".join(f.title for f in intel_ctx.red_flags if f.severity == "hard")
+                self._spread_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
-                    sig["signal_id"], status="INVALIDATED", reason=f"触发防雷硬红灯：{titles}", now_ms=now_ms
+                    sig_id, status="INVALIDATED", reason=f"触发防雷硬红灯：{titles}", now_ms=now_ms
                 )
                 dismissed += 1
                 continue
@@ -3258,22 +3545,8 @@ class SemiSignalEngine:
                     route.get("sell_market_type", "future"),
                 )
                 latest = opp_by_route.get(rk)
-                trigger_spread = float(sig["metrics"].get("open_spread_pct") or 0.0)
-                invalidation_floor = max(
-                    self.thresholds.min_spread_pct * self.thresholds.invalidation_spread_ratio,
-                    trigger_spread * self.thresholds.invalidation_spread_ratio,
-                )
-                if latest is None or latest.open_spread_pct < invalidation_floor or latest.fee_adjusted_open_pct <= 0:
-                    cur_val = f"{latest.open_spread_pct:.2f}%" if latest else "行情消失"
-                    await self.repo.mark_pending_dismiss(
-                        sig["signal_id"],
-                        status="INVALIDATED",
-                        reason=f"价差已回落（当前 {cur_val} < 失效线 {invalidation_floor:.2f}%）",
-                        now_ms=now_ms,
-                    )
-                    dismissed += 1
-                    continue
-                if markets is not None:
+                # 硬陷阱判定（PRICED_IN_FUNDING_TRAP）不走防抖，优先于软价差回落立刻撤旧
+                if markets is not None and latest is not None:
                     base_st = self.baseline.stats(rk, current_spread_pct=latest.open_spread_pct, now_s=now_s)
                     live_regime = analyze_arb_regime(
                         symbol=latest.symbol,
@@ -3292,13 +3565,47 @@ class SemiSignalEngine:
                         now=current,
                     )
                     if live_regime.code == "PRICED_IN_FUNDING_TRAP":
+                        self._spread_drop_streaks.pop(sig_id, None)
                         await self.repo.mark_pending_dismiss(
-                            sig["signal_id"],
+                            sig_id,
                             status="INVALIDATED",
                             reason="转入高溢价资费错配僵局（正反皆不宜）",
                             now_ms=now_ms,
                         )
                         dismissed += 1
+                        continue
+
+                trigger_spread = _finite_float(sig["metrics"].get("open_spread_pct")) or 0.0
+                invalidation_floor = max(
+                    self.thresholds.min_spread_pct * self.thresholds.invalidation_spread_ratio,
+                    trigger_spread * self.thresholds.invalidation_spread_ratio,
+                )
+                spread_dropped = (
+                    latest is None
+                    or latest.open_spread_pct < invalidation_floor
+                    or latest.fee_adjusted_open_pct <= 0
+                )
+                if spread_dropped:
+                    sig_ver = int(sig.get("source_version") or 0)
+                    prev_ver, prev_cnt = self._spread_drop_streaks.get(sig_id, (-1, 0))
+                    streak = (prev_cnt + 1) if prev_ver == sig_ver else 1
+                    if streak < confirm_ticks:
+                        self._spread_drop_streaks[sig_id] = (sig_ver, streak)
+                        seen_active_ids.add(sig_id)
+                        continue
+                    self._spread_drop_streaks.pop(sig_id, None)
+                    cur_val = f"{latest.open_spread_pct:.2f}%" if latest else "行情消失"
+                    streak_note = f"，连续 {streak} 拍" if confirm_ticks > 1 else ""
+                    await self.repo.mark_pending_dismiss(
+                        sig_id,
+                        status="INVALIDATED",
+                        reason=f"价差已回落（当前 {cur_val} < 失效线 {invalidation_floor:.2f}%{streak_note}）",
+                        now_ms=now_ms,
+                    )
+                    dismissed += 1
+                    continue
+                self._spread_drop_streaks.pop(sig_id, None)
+                seen_active_ids.add(sig_id)
             elif sig["strategy_type"] == "FUNDING_CARRY" and markets is not None:
                 b_mt = MarketType(str(route.get("buy_market_type") or "future"))
                 s_mt = MarketType(str(route.get("sell_market_type") or "future"))
@@ -3327,12 +3634,15 @@ class SemiSignalEngine:
                 )
                 if live_fc_regime.code == "PRICED_IN_FUNDING_TRAP":
                     await self.repo.mark_pending_dismiss(
-                        sig["signal_id"],
+                        sig_id,
                         status="INVALIDATED",
                         reason="资费机会已转入高溢价错配僵局（正反皆不宜）",
                         now_ms=now_ms,
                     )
                     dismissed += 1
+        if self._spread_drop_streaks:
+            for stale_id in [sid for sid in self._spread_drop_streaks if sid not in seen_active_ids]:
+                self._spread_drop_streaks.pop(stale_id, None)
         return dismissed
 
     @staticmethod
