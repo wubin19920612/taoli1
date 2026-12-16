@@ -11,6 +11,7 @@ import threading
 import time
 
 from . import _md_layout as L
+from ._parse import stage3_perf_fast_path_enabled
 
 
 _DATA_MSG_TYPES = frozenset((L.MSG_BOOK_BATCH, L.MSG_SLOT_EVENT, L.MSG_FEED_STATE))
@@ -204,6 +205,100 @@ def decode_book_batch(payload: bytes | memoryview) -> tuple[int, int, list[dict]
             vals = L.TOUCH_RECORD_STRUCT.unpack_from(mv, offset)
             records.append(dict(zip(L.TOUCH_RECORD_FIELDS, vals)))
             offset += L.TOUCH_RECORD_SIZE
+        else:
+            raise ProtocolError(f'unknown_record_kind:{kind}')
+    return batch_mono_ns, batch_flags, records
+
+
+def decode_book_batch_fast(payload: bytes | memoryview) -> tuple[int, int, list[tuple]]:
+    """阶段 3A WP-3 紧凑解包：保留完整 fail-closed 协议校验，仅切顶档 2 价 + raw_levels_blob，零 dict / 列表分配。"""
+    mv = memoryview(payload)
+    total = len(mv)
+    if total < L.BATCH_HEADER_SIZE:
+        raise ProtocolError('truncated_batch_header')
+    batch_mono_ns, record_count, batch_flags = L.BATCH_HEADER_STRUCT.unpack_from(mv, 0)
+    offset = L.BATCH_HEADER_SIZE
+    records = []
+    top_kind = L.RECORD_KIND_TOP
+    touch_kind = L.RECORD_KIND_TOUCH
+    top_hdr_size = L.TOP_RECORD_HEADER_SIZE
+    top_hdr_unpack = L.TOP_RECORD_HEADER_STRUCT.unpack_from
+    touch_size = L.TOUCH_RECORD_SIZE
+    touch_unpack = L.TOUCH_RECORD_STRUCT.unpack_from
+    max_levels = L.TOP_LEVELS_N
+    for _ in range(record_count):
+        if offset + 16 > total:
+            raise ProtocolError('truncated_batch_record')
+        kind = mv[offset + 12] | (mv[offset + 13] << 8)
+        if kind == top_kind:
+            if offset + top_hdr_size > total:
+                raise ProtocolError('truncated_top_record')
+            (idx, slot_epoch, rust_shard_epoch, _rkind, record_flags, revision,
+             recv_mono_ns, recv_wall_ns, exch_ms, _exch_seq, bid_n, ask_n) = top_hdr_unpack(mv, offset)
+            if bid_n > max_levels or ask_n > max_levels:
+                raise ProtocolError('levels_exceed_top_levels_n')
+            start = offset
+            levels_start = offset + top_hdr_size
+            pos = levels_start
+            tb_s = tb_e = ta_s = ta_e = 0
+            for i in range(bid_n):
+                if pos >= total:
+                    raise ProtocolError('truncated_level')
+                px_len = mv[pos]
+                pos += 1
+                if pos + px_len >= total:
+                    raise ProtocolError('truncated_level')
+                if i == 0:
+                    tb_s = pos
+                    tb_e = pos + px_len
+                pos += px_len
+                qty_len = mv[pos]
+                pos += 1
+                if pos + qty_len > total:
+                    raise ProtocolError('truncated_level')
+                pos += qty_len
+            for i in range(ask_n):
+                if pos >= total:
+                    raise ProtocolError('truncated_level')
+                px_len = mv[pos]
+                pos += 1
+                if pos + px_len >= total:
+                    raise ProtocolError('truncated_level')
+                if i == 0:
+                    ta_s = pos
+                    ta_e = pos + px_len
+                pos += px_len
+                qty_len = mv[pos]
+                pos += 1
+                if pos + qty_len > total:
+                    raise ProtocolError('truncated_level')
+                pos += qty_len
+            levels_end = pos
+            rem = (pos - start) & 7
+            if rem:
+                pad = 8 - rem
+                if pos + pad > total:
+                    raise ProtocolError('truncated_top_padding')
+                pos += pad
+            offset = pos
+            raw_top_bid_px = bytes(mv[tb_s:tb_e]) if bid_n else b''
+            raw_top_ask_px = bytes(mv[ta_s:ta_e]) if ask_n else b''
+            raw_levels_blob = bytes(mv[levels_start:levels_end]) if (bid_n or ask_n) else b''
+            records.append((
+                top_kind, idx, slot_epoch, rust_shard_epoch, record_flags, revision,
+                recv_mono_ns, recv_wall_ns, exch_ms, bid_n, ask_n,
+                raw_top_bid_px, raw_top_ask_px, raw_levels_blob,
+            ))
+        elif kind == touch_kind:
+            if offset + touch_size > total:
+                raise ProtocolError('truncated_touch_record')
+            (idx, slot_epoch, rust_shard_epoch, _rkind, record_flags, revision,
+             recv_mono_ns, recv_wall_ns, exch_ms, _exch_seq) = touch_unpack(mv, offset)
+            offset += touch_size
+            records.append((
+                touch_kind, idx, slot_epoch, rust_shard_epoch, record_flags, revision,
+                recv_mono_ns, recv_wall_ns, exch_ms,
+            ))
         else:
             raise ProtocolError(f'unknown_record_kind:{kind}')
     return batch_mono_ns, batch_flags, records
@@ -847,7 +942,15 @@ class MdLink:
             if cb_tee is not None:
                 cb_tee(msg)
         elif mtype == L.MSG_BOOK_BATCH:
-            batch_mono_ns, batch_flags, records = decode_book_batch(payload)
+            use_fast = (
+                stage3_perf_fast_path_enabled()
+                and cb_bb is not None
+                and getattr(cb_bb, '_accepts_fast_records', False)
+            )
+            if use_fast:
+                batch_mono_ns, batch_flags, records = decode_book_batch_fast(payload)
+            else:
+                batch_mono_ns, batch_flags, records = decode_book_batch(payload)
             if cb_bb is not None:
                 cb_bb(batch_mono_ns, batch_flags, records)
         elif mtype == L.MSG_SLOT_EVENT:

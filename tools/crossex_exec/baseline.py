@@ -21,9 +21,11 @@ from zlib import crc32
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response
-from ._parse import method_unhooked, strict_nonneg_float as _finite_nonneg_float
-from .baseline_cache import (WindowCache, LazySortedValues, _cache_compress_enabled,
+from ._parse import method_unhooked, stage3_perf_fast_path_enabled, strict_nonneg_float as _finite_nonneg_float
+from .baseline_cache import (WindowCache, WindowMeta, LazySortedValues, _cache_compress_enabled,
                              advance_window, arithmetic_context)
+
+_ORIG_WINDOW_CACHE_GET = WindowCache.get
 
 
 BATCH_URLS = {
@@ -1224,7 +1226,8 @@ class Baseline:
     def _verified_revision(cls, source, key, entry):
         return cls._verified_current_revision(source, key, entry) is not None
 
-    def slide_cached_for_floors(self, key_reverse_map, now, *, budget_seconds=None, deadline=None, should_yield=None):
+    def slide_cached_for_floors(self, key_reverse_map, now, *, budget_seconds=None, deadline=None,
+                                should_yield=None, transient_out=None):
         """锁外基于已验证修订号做零 SQL 内存左端滑窗与反向统计补齐，支持全流程时间预算/首键前抢占、单键异常隔离与 CAS 防覆写。"""
         if (not key_reverse_map
                 or os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') == '0'
@@ -1232,17 +1235,84 @@ class Baseline:
                 or not hasattr(self.store, '_no_future_after')
                 or not hasattr(self.store, 'db')):
             return 0, False
-        if deadline is None and budget_seconds is not None:
-            deadline = time.monotonic() + budget_seconds
-        if ((should_yield is not None and should_yield())
-                or (deadline is not None and time.monotonic() >= deadline)):
+        s3_fast = stage3_perf_fast_path_enabled()
+        if not s3_fast:
+            if deadline is None and budget_seconds is not None:
+                deadline = time.monotonic() + budget_seconds
+            if ((should_yield is not None and should_yield())
+                    or (deadline is not None and time.monotonic() >= deadline)):
+                return 0, True
+            round_at = self._inflight_round_at()
+            if round_at is not None and now >= round_at:
+                return 0, False
+            from .storage import _ORIG_STORE_BASELINE_SAMPLES, _remember_window_proof
+            ctx = arithmetic_context()
+            since = now - WINDOW_SECONDS
+            work = []
+            with self.store.lock:
+                if (self.store.db.in_transaction
+                        or not method_unhooked(self.store, 'baseline_samples', _ORIG_STORE_BASELINE_SAMPLES)):
+                    return 0, False
+                revisions = self.store.baseline_revisions(list(key_reverse_map))
+                for key, need_rev in key_reverse_map.items():
+                    entry = self._cache.get(key)
+                    rev = revisions.get(key)
+                    if (entry is None or not getattr(entry, 'stamps_bytes', None)
+                            or not entry.no_future or entry.context != ctx
+                            or not _baseline_revision_clean(rev, entry)
+                            or not entry.since <= since <= now):
+                        continue
+                    latest = entry.stats.get('latest_at')
+                    if latest is not None and not (isinstance(latest, (int, float)) and latest <= now):
+                        continue
+                    first = entry.stats.get('first_at')
+                    left_expired = (isinstance(first, (int, float)) and math.isfinite(first)
+                                    and first + WINDOW_SECONDS <= now)
+                    missing_rev = bool(need_rev and entry.reversed_stats is None and entry.stats.get('count'))
+                    if not left_expired and not missing_rev:
+                        continue
+                    work.append((key, entry, rev, bool(need_rev)))
+            slid = 0
+            for key, entry, rev, need_rev in work:
+                if ((should_yield is not None and should_yield())
+                        or (deadline is not None and time.monotonic() >= deadline)):
+                    return slid, True
+                round_at = self._inflight_round_at()
+                if round_at is not None and now >= round_at:
+                    break
+                with self._cache.lock:
+                    cur_entry = self._cache.entries.get(key)
+                if cur_entry is None or cur_entry.token != entry.token:
+                    continue
+                if now >= entry.until:
+                    # 仅在确认未被预算/抢占中断且缓存条目 token 仍未变更时发布滑窗证明，避免预发布污染槽位。
+                    _remember_window_proof(self.store._no_future_after, key, rev, entry.since, now)
+                try:
+                    with localcontext() as slide_ctx:
+                        slide_ctx.clear_flags()
+                        self._calculate(
+                            key, now, reverse=need_rev, speculative_reverse=True, expected_entry=entry,
+                            context=ctx, prefetched=(entry, rev, True, ()), allow_cache_write=False)
+                except ArithmeticError:
+                    continue
+                slid += 1
+            return slid, False
+
+        # Stage 3A WP-1：store.lock 内零解压（仅 peek_meta），循环起点计时且至少推进 1 键（防 44ms 活锁），
+        # 在途 exec-baseline 期间允许纯只读内存临时滑窗写入 transient_out（零缓存污染）。
+        if should_yield is not None and should_yield():
             return 0, True
         round_at = self._inflight_round_at()
-        if round_at is not None and now >= round_at:
+        if round_at is not None and now >= round_at and transient_out is None:
             return 0, False
         from .storage import _ORIG_STORE_BASELINE_SAMPLES, _remember_window_proof
         ctx = arithmetic_context()
         since = now - WINDOW_SECONDS
+        use_peek = (
+            isinstance(self._cache, WindowCache)
+            and method_unhooked(self._cache, 'get', _ORIG_WINDOW_CACHE_GET)
+            and hasattr(self._cache, 'peek_meta')
+        )
         work = []
         with self.store.lock:
             if (self.store.db.in_transaction
@@ -1250,37 +1320,77 @@ class Baseline:
                 return 0, False
             revisions = self.store.baseline_revisions(list(key_reverse_map))
             for key, need_rev in key_reverse_map.items():
-                entry = self._cache.get(key)
+                meta = self._cache.peek_meta(key) if use_peek else self._cache.get(key)
                 rev = revisions.get(key)
-                if (entry is None or not getattr(entry, 'stamps_bytes', None)
-                        or not entry.no_future or entry.context != ctx
-                        or not _baseline_revision_clean(rev, entry)
-                        or not entry.since <= since <= now):
+                has_stamps = meta.has_stamps if (use_peek and meta is not None) else bool(getattr(meta, 'stamps_bytes', None))
+                if (meta is None or not has_stamps
+                        or not meta.no_future or meta.context != ctx
+                        or not _baseline_revision_clean(rev, meta)
+                        or not meta.since <= since <= now):
                     continue
-                latest = entry.stats.get('latest_at')
+                latest = meta.stats.get('latest_at')
                 if latest is not None and not (isinstance(latest, (int, float)) and latest <= now):
                     continue
-                first = entry.stats.get('first_at')
+                first = meta.stats.get('first_at')
                 left_expired = (isinstance(first, (int, float)) and math.isfinite(first)
                                 and first + WINDOW_SECONDS <= now)
-                missing_rev = bool(need_rev and entry.reversed_stats is None and entry.stats.get('count'))
+                missing_rev = bool(need_rev and meta.reversed_stats is None and meta.stats.get('count'))
                 if not left_expired and not missing_rev:
                     continue
-                work.append((key, entry, rev, bool(need_rev)))
+                work.append((key, meta.token, rev, bool(need_rev), None if use_peek else meta))
+        if not work:
+            return 0, False
+        if deadline is None and budget_seconds is not None:
+            deadline = time.monotonic() + budget_seconds
         slid = 0
-        for key, entry, rev, need_rev in work:
-            if ((should_yield is not None and should_yield())
-                    or (deadline is not None and time.monotonic() >= deadline)):
+        for key, expected_token, rev, need_rev, pre_entry in work:
+            if should_yield is not None and should_yield():
+                return slid, True
+            if slid > 0 and deadline is not None and time.monotonic() >= deadline:
                 return slid, True
             round_at = self._inflight_round_at()
-            if round_at is not None and now >= round_at:
+            inflight_now = round_at is not None and now >= round_at
+            if inflight_now and transient_out is None:
                 break
+            entry = self._cache.get(key) if pre_entry is None else pre_entry
+            if (entry is None or not getattr(entry, 'stamps_bytes', None)
+                    or not entry.no_future or entry.context != ctx
+                    or not _baseline_revision_clean(rev, entry)
+                    or not entry.since <= since <= now):
+                continue
+            if expected_token is not None and entry.token is not expected_token:
+                continue
+            if inflight_now:
+                # 在途 exec-baseline 窗口：纯只读内存临时滑窗，绝不写 WindowCache、绝不发 _remember_window_proof。
+                try:
+                    with localcontext() as slide_ctx:
+                        slide_ctx.clear_flags()
+                        stats, _, rev_stats = self._calculate(
+                            key, now, reverse=need_rev, speculative_reverse=True, expected_entry=entry,
+                            context=ctx, prefetched=(entry, rev, True, ()),
+                            allow_cache_write=False, no_cache_write=True)
+                except ArithmeticError:
+                    continue
+                transient_out[key] = WindowMeta(
+                    since=since,
+                    until=now,
+                    revision=rev,
+                    stats=dict(stats),
+                    reversed_stats=dict(rev_stats) if rev_stats is not None else None,
+                    context=ctx,
+                    count=stats.get('count', 0),
+                    no_future=True,
+                    has_stamps=True,
+                    compressed=False,
+                    token=entry.token,
+                )
+                slid += 1
+                continue
             with self._cache.lock:
                 cur_entry = self._cache.entries.get(key)
-            if cur_entry is None or cur_entry.token != entry.token:
+            if cur_entry is None or cur_entry.token is not entry.token:
                 continue
             if now >= entry.until:
-                # 仅在确认未被预算/抢占中断且缓存条目 token 仍未变更时发布滑窗证明，避免预发布污染槽位。
                 _remember_window_proof(self.store._no_future_after, key, rev, entry.since, now)
             try:
                 with localcontext() as slide_ctx:
@@ -1308,7 +1418,7 @@ class Baseline:
 
     def _calculate(self, key, now, reverse=False, active=lambda: True, reader=None, *, evict=False,
                    prefetched=None, allow_cache_write=False, context=None,
-                   speculative_reverse=False, expected_entry=None):
+                   speculative_reverse=False, expected_entry=None, no_cache_write=False):
         since = now-WINDOW_SECONDS
         source = reader or self.store
         if context is None:
@@ -1327,7 +1437,7 @@ class Baseline:
                     added = source.baseline_samples(key, since, now)
         in_txn = bool(getattr(getattr(source, 'db', None), 'in_transaction', False)) and not getattr(source, '_baseline_snapshot', False)
         round_at = None if allow_cache_write else self._inflight_round_at()
-        cacheable = revision is not None and not in_txn and (round_at is None or now < round_at)
+        cacheable = (not no_cache_write) and revision is not None and not in_txn and (round_at is None or now < round_at)
         diagnostics = os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0'
         if diagnostics and revision is not None and not in_txn and round_at is not None and now >= round_at:
             self._count_diag('inflight_skip_cache')

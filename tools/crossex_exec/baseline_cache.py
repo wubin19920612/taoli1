@@ -10,6 +10,8 @@ import sys
 import threading
 import zlib
 
+from ._parse import stage3_perf_fast_path_enabled
+
 
 CACHE_BYTES = 96*1024*1024
 CACHE_ENTRIES = 16384
@@ -333,6 +335,22 @@ class Window:
         return list(zip(stamps, values))
 
 
+@dataclass(frozen=True, slots=True)
+class WindowMeta:
+    """只读轻量元数据快照，零解压、零大字节复制。"""
+    since: float
+    until: float
+    revision: tuple
+    stats: dict
+    reversed_stats: dict | None
+    context: tuple
+    count: int
+    no_future: bool
+    has_stamps: bool
+    compressed: bool
+    token: object | None = None
+
+
 class WindowCache:
     def __init__(self, budget=None):
         self.budget = _default_cache_bytes() if budget is None else budget
@@ -361,6 +379,26 @@ class WindowCache:
         return (not self.admit_new and not evict and key not in self.entries
                 and key not in self._hot_keys)
 
+    def peek_meta(self, key):
+        """锁内仅读元数据与浅拷贝 stats/reversed_stats，零 zlib 解压、零大字节复制。"""
+        with self.lock:
+            value = self.entries.get(key)
+            if value is None:
+                return None
+            return WindowMeta(
+                since=value.since,
+                until=value.until,
+                revision=value.revision,
+                stats=dict(value.stats),
+                reversed_stats=dict(value.reversed_stats) if value.reversed_stats is not None else None,
+                context=value.context,
+                count=value.count,
+                no_future=value.no_future,
+                has_stamps=bool(value.stamps_bytes) or bool(value.compressed and value.count > 0),
+                compressed=bool(value.compressed),
+                token=value.token,
+            )
+
     def get(self, key):
         with self.lock:
             value = self.entries.get(key)
@@ -374,8 +412,54 @@ class WindowCache:
             comp = value.compressed
             count = value.count
             snap = value
+            promote = stage3_perf_fast_path_enabled() and key in self._hot_keys
         # 冷键解压放在锁外，零阻塞其他读写线程；返回与未压缩完全一致的 Window 视图并保留 token。
         vbytes, stamps_bytes, offsets_bytes, order_bytes = _unpack_cold_window(comp, count)
+        if promote:
+            data_bytes = len(vbytes) + len(stamps_bytes) + len(offsets_bytes) + len(order_bytes)
+            with self.lock:
+                cur = self.entries.get(key)
+                if (cur is not None and cur.compressed and key in self._hot_keys
+                        and cur.token is not None and cur.token is snap.token
+                        and cur.revision == snap.revision):
+                    # WP-4A 安全 CAS 晋升：严格保留 cur.token / since / until / no_future / reversed_stats。
+                    rev_extra = (sum(4 * len(v) for v in cur.reversed_stats.values())
+                                 if cur.reversed_stats is not None else 0)
+                    key_stats_overhead = (4 * len(key)
+                                          + sum(4 * len(v) for v in cur.stats.values() if isinstance(v, str)))
+                    new_charge = data_bytes + 4096 + key_stats_overhead + rev_extra
+                    delta = new_charge - cur.charge
+                    if new_charge <= self.budget:
+                        if self.bytes + delta > self.budget:
+                            cold_avail = sum(
+                                ev.charge for ek, ev in self.entries.items()
+                                if ek != key and ek not in self._hot_keys
+                            )
+                            if self.bytes + delta - cold_avail <= self.budget:
+                                while self.bytes + delta > self.budget:
+                                    victim = next(
+                                        (k for k in self.entries if k != key and k not in self._hot_keys),
+                                        None,
+                                    )
+                                    if victim is None:
+                                        break
+                                    self.bytes -= self.entries.pop(victim).charge
+                                    self._short_view_keys.discard(victim)
+                        if self.bytes + delta <= self.budget:
+                            promoted = replace(
+                                cur,
+                                payload=vbytes,
+                                stamps_bytes=stamps_bytes,
+                                offsets_bytes=offsets_bytes,
+                                order_bytes=order_bytes,
+                                base_off=0,
+                                base_seq=0,
+                                compressed=b'',
+                                charge=new_charge,
+                            )
+                            self.entries[key] = promoted
+                            self.entries.move_to_end(key)
+                            self.bytes += delta
         return replace(snap, payload=vbytes, stamps_bytes=stamps_bytes,
                        offsets_bytes=offsets_bytes, order_bytes=order_bytes,
                        base_off=0, base_seq=0, compressed=b'',

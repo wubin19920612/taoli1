@@ -26,6 +26,7 @@ from ._parse import (
     safe_json_loads as _safe_json_loads,
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
+    stage3_perf_fast_path_enabled,
     strict_json_loads as _strict_json_loads,
 )
 from .baseline import (
@@ -557,6 +558,8 @@ class _PathFloorState:
         self.pending = {}
         self.listeners = 0
         self.epoch = 0
+        self.global_clear_epoch = 0
+        self.key_epochs = {}
 
 
 class _MeasuredRLock:
@@ -1097,6 +1100,9 @@ class Store(PublicStore):
         self.lock, self._floor_state = _path_resources(path)
         self._ro_cache = {}
         self._ro_frozen_cache = {}
+        self._baseline_planner_cache = None
+        self._baseline_planner_cache_ver = None
+        self._txn_baseline_planner_ops = None
         self._no_future_after = _ProofMap()
         self._review_cache_depth = 0
         self._review_cache_epoch = None
@@ -1345,9 +1351,15 @@ class Store(PublicStore):
             self._floor_callbacks.append((callback, mark_stale))
             self._floor_state.listeners += 1
 
+    def baseline_floor_key_epoch(self, key: str | None) -> tuple[int, int]:
+        """无锁读取单键基线样本/状态及全量清理 epoch（供 WP-2 零 store.lock 并发校验）。"""
+        fs = self._floor_state
+        g_ep = fs.global_clear_epoch
+        if key is None:
+            return (g_ep, 0)
+        return (g_ep, fs.key_epochs.get(key, 0))
+
     def _record_floor_changes_locked(self, keys):
-        if not self._floor_state.listeners:
-            return
         if self.db.in_transaction:
             if self._in_store_txn:
                 self._txn_floor_keys.update(keys)
@@ -1357,13 +1369,25 @@ class Store(PublicStore):
     def _queue_floor_changes_locked(self, keys):
         if not keys:
             return
-        self._floor_state.epoch += 1
+        fs = self._floor_state
+        fs.epoch += 1
+        if None in keys:
+            fs.global_clear_epoch += 1
+        else:
+            key_epochs = fs.key_epochs
+            for k in keys:
+                key_epochs[k] = key_epochs.get(k, 0) + 1
+            if len(key_epochs) > 8192:
+                fs.global_clear_epoch += 1
+                fs.key_epochs = {}
+        if not fs.listeners:
+            return
         affected = None if None in keys else frozenset(keys)
-        for store in self._floor_state.stores:
+        for store in fs.stores:
             for callback, mark_stale in store._floor_callbacks:
                 if mark_stale:
                     mark_stale(affected)
-                self._floor_state.pending.setdefault(callback, set()).update(keys)
+                fs.pending.setdefault(callback, set()).update(keys)
 
     def _drain_floor_changes(self, blocking=True):
         state = self._floor_state
@@ -1415,6 +1439,9 @@ class Store(PublicStore):
                     raise sqlite3.OperationalError('pending_audit_events_unflushed')
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
+            self._baseline_planner_cache = None
+            self._baseline_planner_cache_ver = None
+            self._txn_baseline_planner_ops = None
             _clear_window_proofs(self._no_future_after)
             self._invalidate_review_on_write_locked()
             self._inst_cd_cache = None
@@ -1441,6 +1468,9 @@ class Store(PublicStore):
         self._rollback_poisoned = True
         self._ro_cache.clear()
         self._ro_frozen_cache.clear()
+        self._baseline_planner_cache = None
+        self._baseline_planner_cache_ver = None
+        self._txn_baseline_planner_ops = None
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
         self._non_excluded_orders_cache = None
@@ -1868,6 +1898,7 @@ class Store(PublicStore):
             self._txn_commit_hooks = []
             self._txn_post_exit_events = []
             self._txn_floor_keys = set()
+            self._txn_baseline_planner_ops = []
             self.db.execute('BEGIN IMMEDIATE')
             self._in_store_txn = True
             committed = False
@@ -1879,6 +1910,9 @@ class Store(PublicStore):
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
+                self._baseline_planner_cache = None
+                self._baseline_planner_cache_ver = None
+                self._txn_baseline_planner_ops = None
                 self._inst_cd_cache = None
                 self._inst_cd_active_cache = None
                 self._non_excluded_orders_cache = None
@@ -1973,11 +2007,19 @@ class Store(PublicStore):
                 post_events = list(self._txn_post_exit_events)
                 self._txn_post_exit_events = []
                 floor_keys, self._txn_floor_keys = self._txn_floor_keys, set()
+                planner_ops = self._txn_baseline_planner_ops
+                self._txn_baseline_planner_ops = None
                 if committed and not self._rollback_poisoned:
                     actual_delta = self.db.total_changes - txn_start_changes
                     delta_ok = (self._trusted_write_depth == 0 and actual_delta == trusted_delta)
                     if delta_ok:
                         self._accounted_total_changes += trusted_delta
+                        if planner_ops and self._baseline_planner_cache is not None:
+                            self._apply_planner_cache_ops_locked(planner_ops)
+                    else:
+                        self._baseline_planner_cache = None
+                        self._baseline_planner_cache_ver = None
+                        floor_keys.add(None)
                     if standalone_op is not None and not orders_tainted and delta_ok:
                         self._apply_standalone_order_cache_locked(standalone_op, fp_inc)
                     else:
@@ -2692,6 +2734,107 @@ class Store(PublicStore):
         for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
             del self._ro_cache[cache_key]
 
+    @staticmethod
+    def _planner_entry_from_row(row):
+        r1, r2 = row[6], row[7]
+        return {
+            'ready': bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1,
+            'blocked': bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2,
+            'baseline_bps': row[1],
+            'mad_bps': row[2],
+        }
+
+    def _apply_planner_cache_ops_locked(self, ops):
+        cache = self._baseline_planner_cache
+        if cache is None:
+            return
+        for op in ops:
+            kind = op[0]
+            if kind == 'clear':
+                self._baseline_planner_cache = None
+                self._baseline_planner_cache_ver = None
+                return
+            if kind == 'put':
+                cache[op[1]] = op[2]
+            elif kind == 'del_many':
+                for k in op[1]:
+                    cache.pop(k, None)
+
+    def _record_planner_cache_ops_locked(self, ops):
+        if not ops:
+            return
+        if self._in_store_txn:
+            if self._txn_baseline_planner_ops is not None:
+                self._txn_baseline_planner_ops.extend(ops)
+        elif self._baseline_planner_cache is not None:
+            if self.db.in_transaction:
+                self._baseline_planner_cache = None
+                self._baseline_planner_cache_ver = None
+            else:
+                self._apply_planner_cache_ops_locked(ops)
+
+    def _planner_cache_get_locked(self):
+        """WP-4B 增量基线规划视图缓存：校验 PRAGMA data_version + schema_version + 零未归账写入后零 SQL 返回。"""
+        if self.closed or self._rollback_poisoned:
+            return None
+        in_ro_snap = self._in_clean_read_snapshot()
+        in_clean_prewrite = self._in_clean_prewrite_txn()
+        if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
+            return None
+        if self._data_version_auth_denied_until:
+            if time.monotonic() < self._data_version_auth_denied_until:
+                return None
+            self._data_version_auth_denied_until = 0.0
+        schema_key = self._meta_cache_schema_locked()
+        if schema_key is None:
+            self._baseline_planner_cache = None
+            self._baseline_planner_cache_ver = None
+            return None
+        if self.db.total_changes != self._accounted_total_changes:
+            self._baseline_planner_cache = None
+            self._baseline_planner_cache_ver = None
+            return None
+        try:
+            dv_row = self.db.execute('PRAGMA data_version').fetchone()
+        except sqlite3.DatabaseError as err:
+            if self._is_auth_denied_error(err):
+                self._data_version_auth_denied_until = time.monotonic() + 1.0
+            return None
+        if dv_row is None or len(dv_row) != 1 or type(dv_row[0]) is not int:
+            return None
+        data_ver = dv_row[0]
+        if in_ro_snap and data_ver != self._last_data_version:
+            return None
+        ver_tuple = (data_ver, schema_key[0], schema_key[1])
+        if self._baseline_planner_cache is not None and self._baseline_planner_cache_ver == ver_tuple:
+            return self._baseline_planner_cache
+        if in_ro_snap:
+            return None
+        cache = {}
+        for r in self.db.execute('SELECT key, ready, blocked, baseline_bps, mad_bps FROM baseline_state'):
+            r1, r2 = r[1], r[2]
+            cache[r[0]] = {
+                'ready': bool(r1) if type(r1) is int and (r1 == 0 or r1 == 1) else r1,
+                'blocked': bool(r2) if type(r2) is int and (r2 == 0 or r2 == 1) else r2,
+                'baseline_bps': r[3],
+                'mad_bps': r[4],
+            }
+        self._baseline_planner_cache = cache
+        self._baseline_planner_cache_ver = ver_tuple
+        return cache
+
+    def baseline_states_for_planner(self, keys):
+        if (stage3_perf_fast_path_enabled()
+                and method_unhooked(self, '_planner_rows', PublicStore._planner_rows)):
+            if not keys:
+                return {}
+            with self.lock:
+                self._ensure_not_poisoned()
+                cache = self._planner_cache_get_locked()
+                if cache is not None:
+                    return {k: cache[k].copy() for k in dict.fromkeys(keys) if k in cache}
+        return super().baseline_states_for_planner(keys)
+
     def write_public(self, key, value):
         with self._floor_delivery(), self.lock:
             self._ensure_not_poisoned()
@@ -2700,6 +2843,7 @@ class Store(PublicStore):
                 with self.transaction():
                     with self._trusted_write_locked():
                         super().write_public(key, value)
+                    self._record_planner_cache_ops_locked((('clear',),))
                     self._record_floor_changes_locked({None})
             else:
                 with self._trusted_write_locked():
@@ -2718,6 +2862,9 @@ class Store(PublicStore):
             try:
                 with self._trusted_write_locked():
                     super().save_baseline_state(state)
+                if self._baseline_planner_cache is not None:
+                    row = self._baseline_state_row(state)
+                    self._record_planner_cache_ops_locked((('put', row[0], self._planner_entry_from_row(row)),))
             finally:
                 self._invalidate_review_on_write_locked()
 
@@ -2725,11 +2872,21 @@ class Store(PublicStore):
         with self._floor_delivery(), self.lock:
             self._ensure_not_poisoned()
             try:
+                rows = list(states) if _encoded else list(states)
                 with self._trusted_write_locked():
                     if _encoded:
-                        super().save_baseline_states(states, _encoded=True)
+                        super().save_baseline_states(rows, _encoded=True)
                     else:
-                        super().save_baseline_states(states)
+                        super().save_baseline_states(rows)
+                if self._baseline_planner_cache is not None and rows:
+                    if _encoded:
+                        ops = [('put', r[0], self._planner_entry_from_row(r)) for r in rows]
+                    else:
+                        ops = [
+                            ('put', r[0], self._planner_entry_from_row(r))
+                            for r in (self._baseline_state_row(s) for s in rows)
+                        ]
+                    self._record_planner_cache_ops_locked(ops)
             finally:
                 self._invalidate_review_on_write_locked()
 
@@ -2756,7 +2913,10 @@ class Store(PublicStore):
                         return
                     with self._trusted_write_locked():
                         self.db.executemany('DELETE FROM baseline_state WHERE key=?', stale)
-                    self._record_floor_changes_locked({row[0] for row in stale})
+                    stale_keys = [row[0] for row in stale]
+                    if self._baseline_planner_cache is not None:
+                        self._record_planner_cache_ops_locked((('del_many', stale_keys),))
+                    self._record_floor_changes_locked(set(stale_keys))
             if len(keys) < 512:
                 return
             after = keys[-1]
