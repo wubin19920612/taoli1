@@ -1424,6 +1424,8 @@ def create_app(
         app.state.mobile_push_repo = MobilePushRepository(
             mobile_db, app.state.auth_store.db if db_path == ":memory:" else None,
         )
+        # 在启动阶段预完成 mobile_push_devices 建表迁移，避免后台首轮扫描在 :memory: 共享连接上与首个 HTTP 写事务撞锁
+        await app.state.mobile_push_repo._ensure_schema()
         app.state.fcm = FcmClient(app_settings.fcm_service_account_json_b64)
 
         async def load_push_summary():
