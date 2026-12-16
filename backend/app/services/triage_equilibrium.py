@@ -1,0 +1,2139 @@
+"""一屏研判「高盈亏比平衡点与终值资费博弈」纯计算引擎（无网络/DB I/O，单次 < 2ms）。
+
+核心设计原则（L3 终审定稿）：
+1. 分所口径连续终值费率包络 + 物理小时非对称衰减（付息 1.0 / 收息向 0）+ 等币量名义本金加权；
+2. 统一中点分母 BBO 口径与往返 4 笔手续费，移除盘口宽 0.50% 硬截断，确保保本线与 Astro 清仓线 S_exit* 同源；
+3. 未抽稀时间桶统计 + 0.5% 左截断与覆盖度校验（<6h 或 <24 桶禁 ENTER_NOW 与一键预设）+ 双向制度切换；
+4. 动态防塌陷 Risk(S)（随 S 创新高单调不降）+ 显式 R_tail + 目标 R:R 单调二分唯一解；
+5. 原坐标统一反手独立闭式模型（需真实反向 500U 盘口）+ SF 反向禁推荐 + 快枪档强风控降级 + 不可收敛硬熔断；
+6. 同币多所横向 PK 严格准入门禁与正反向联合 baseline 无偏合成。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from math import ceil, floor, gcd, isfinite, log, sqrt
+from typing import Any, Callable, Sequence
+
+from app.exchanges.base import next_aligned_funding_time
+from app.models.market import MarketSnapshot, MarketType
+from app.models.opportunity import Opportunity, OpportunityType
+from app.models.settings import AstroCardSettings, FeeSettings, RiskSettings
+from app.services.big_spread_alert import matching_exchange_symbol_mutes, route_is_muted
+from app.services.binance_tradfi_schedule import (
+    BinanceTradingScheduleSnapshot,
+    resolve_binance_tradfi_regime,
+)
+from app.services.data_filters import ignored_exchange_set
+from app.services.funding_formula_families import exchange_funding_profile
+from app.services.market_sessions import is_market_snapshot_tradable
+from app.services.orderbook_validator import NotionalLadderResult
+from app.services.pair_validation import same_asset_eligible, validate_pair
+from app.services.semi_signal_engine import BaselineStats, RollingSpreadBaseline, baseline_route_key
+from app.services.spread_engine import _has_executable_book, build_directional_opportunity
+
+ALLOWED_TARGET_RR: tuple[float, ...] = (1.5, 2.0, 2.5, 3.0)
+DEFAULT_TARGET_RR: float = 2.0
+CONSERVATIVE_RR_CAP: float = 3.5
+MAX_SANITY_SPREAD_PCT: float = 30.0
+DYNAMIC_PRICE_RISK_RATIO: float = 0.20  # 相对走阔缓冲系数，渐近极限 R:R = 5.0 > 3.5
+MIN_HISTORY_BUCKETS_RELIABLE: int = 24
+MIN_HISTORY_COVERAGE_MINUTES: float = 360.0
+TIMELINE_HORIZON_HOURS: int = 8
+EVENT_MERGE_TOLERANCE_SECONDS: float = 60.0
+
+
+def _clamp(value: float, lower: float, upper: float) -> float:
+    if not isfinite(value):
+        return lower
+    if lower > upper:
+        return lower
+    return min(max(value, lower), upper)
+
+
+def _finite_or(value: float | None, default: float) -> float:
+    if value is None or not isfinite(value):
+        return default
+    return float(value)
+
+
+def normalize_target_rr(target_rr: float | None) -> float:
+    """将目标盈亏比归一化到白名单 {1.5, 2.0, 2.5, 3.0}（不进底层 evidence 缓存键）。"""
+    if target_rr is None or not isfinite(target_rr):
+        return DEFAULT_TARGET_RR
+    return min(ALLOWED_TARGET_RR, key=lambda v: (abs(v - float(target_rr)), v))
+
+
+def _percentile(sorted_vals: Sequence[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    idx = (len(sorted_vals) - 1) * _clamp(p, 0.0, 1.0)
+    lo = int(idx)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = idx - lo
+    return float(sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac)
+
+
+def _lcm(a: int, b: int) -> int:
+    if a <= 0 or b <= 0:
+        return 8
+    return abs(a * b) // gcd(a, b)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _leg_fee_pct(fee_settings: FeeSettings, exchange: str, market_type: MarketType) -> float:
+    fee_for = getattr(fee_settings, "fee_for", None)
+    if callable(fee_for):
+        return float(fee_for(exchange, market_type))
+    return float(fee_settings.spot_fee_pct if market_type == MarketType.SPOT else fee_settings.future_fee_pct)
+
+
+def _midpoint_spread_from_prices(buy_px: float, sell_px: float) -> float | None:
+    if not (isfinite(buy_px) and isfinite(sell_px) and buy_px > 0 and sell_px > 0):
+        return None
+    denom = buy_px + sell_px
+    if denom <= 0:
+        return None
+    return 2.0 * (sell_px - buy_px) / denom * 100.0
+
+
+@dataclass(frozen=True)
+class RawSpreadSample:
+    """未抽稀的原始价差样本点（时间戳 + open_spread + 可选 close_spread）。"""
+
+    ts_ms: int
+    open_spread_pct: float
+    close_spread_pct: float | None = None
+
+
+@dataclass(frozen=True)
+class LegFundingProjection:
+    """单腿资金费率终值推算与元信息。"""
+
+    exchange: str
+    market_type: str
+    side: str  # "long" | "short"
+    interval_hours: int | None
+    next_settlement_at: datetime | None
+    minutes_to_settlement: float | None
+    progress_ratio: float  # 本周期已流逝比例 alpha in [0, 1]
+    reported_rate_pct: float | None
+    projected_current_rate_pct: float
+    steady_rate_pct: float
+    premium_index_pct: float | None
+    premium_source: str  # exchange_premium | approx_mark_index | peer_index_fallback | reported_only | spot
+    cap_pct: float | None
+    floor_pct: float | None
+    cap_source: str  # exchange | protocol_default | assumed | spot
+    formula_family: str
+    current_locked: bool
+    twap_ramping_warning: bool
+    offhours_half_premium: bool
+    near_cap_squeeze: bool
+    interval_rebound_warning: bool
+    notional_weight: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "exchange": self.exchange,
+            "market_type": self.market_type,
+            "side": self.side,
+            "interval_hours": self.interval_hours,
+            "next_settlement_ms": int(self.next_settlement_at.timestamp() * 1000) if self.next_settlement_at else None,
+            "minutes_to_settlement": round(self.minutes_to_settlement, 1) if self.minutes_to_settlement is not None else None,
+            "progress_ratio": round(self.progress_ratio, 3),
+            "reported_rate_pct": round(self.reported_rate_pct, 4) if self.reported_rate_pct is not None else None,
+            "projected_current_rate_pct": round(self.projected_current_rate_pct, 4),
+            "steady_rate_pct": round(self.steady_rate_pct, 4),
+            "premium_index_pct": round(self.premium_index_pct, 4) if self.premium_index_pct is not None else None,
+            "premium_source": self.premium_source,
+            "cap_pct": round(self.cap_pct, 4) if self.cap_pct is not None else None,
+            "floor_pct": round(self.floor_pct, 4) if self.floor_pct is not None else None,
+            "cap_source": self.cap_source,
+            "formula_family": self.formula_family,
+            "current_locked": self.current_locked,
+            "twap_ramping_warning": self.twap_ramping_warning,
+            "offhours_half_premium": self.offhours_half_premium,
+            "near_cap_squeeze": self.near_cap_squeeze,
+            "interval_rebound_warning": self.interval_rebound_warning,
+            "notional_weight": round(self.notional_weight, 4),
+        }
+
+
+@dataclass(frozen=True)
+class SettlementEvent:
+    """时间轴上的单次离散结算节点。"""
+
+    offset_minutes: float
+    at_ms: int
+    buy_leg_settled: bool
+    sell_leg_settled: bool
+    buy_leg_rate_pct: float | None
+    sell_leg_rate_pct: float | None
+    buy_leg_cf_pct: float
+    sell_leg_cf_pct: float
+    net_cf_pct: float
+    cumulative_net_cf_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "offset_minutes": round(self.offset_minutes, 1),
+            "at_ms": self.at_ms,
+            "buy_leg_settled": self.buy_leg_settled,
+            "sell_leg_settled": self.sell_leg_settled,
+            "buy_leg_rate_pct": round(self.buy_leg_rate_pct, 4) if self.buy_leg_rate_pct is not None else None,
+            "sell_leg_rate_pct": round(self.sell_leg_rate_pct, 4) if self.sell_leg_rate_pct is not None else None,
+            "buy_leg_cf_pct": round(self.buy_leg_cf_pct, 4),
+            "sell_leg_cf_pct": round(self.sell_leg_cf_pct, 4),
+            "net_cf_pct": round(self.net_cf_pct, 4),
+            "cumulative_net_cf_pct": round(self.cumulative_net_cf_pct, 4),
+        }
+
+
+@dataclass(frozen=True)
+class EquilibriumPreset:
+    """可一键带入 Astro 暂停卡（或只读参考）的策略档位。"""
+
+    key: str  # PRE_SETTLEMENT_SCALP | BALANCED | CONSERVATIVE
+    label: str
+    target_rr: float | None
+    open_spread_pct: float
+    close_spread_pct: float
+    disable_close: bool
+    strategy_intent: str
+    breakeven_open_pct: float
+    cross_settlement_breakeven_pct: float
+    expected_reward_pct: float
+    risk_budget_pct: float
+    rr_ratio: float | None
+    allow_one_click: bool
+    disabled_reason: str = ""
+    requires_manual_close_ack: bool = False
+    manual_close_deadline_ms: int | None = None
+    manual_close_deadline_text: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "label": self.label,
+            "target_rr": round(self.target_rr, 2) if self.target_rr is not None else None,
+            "open_spread_pct": round(self.open_spread_pct, 4),
+            "close_spread_pct": round(self.close_spread_pct, 4),
+            "disable_close": self.disable_close,
+            "strategy_intent": self.strategy_intent,
+            "breakeven_open_pct": round(self.breakeven_open_pct, 4),
+            "cross_settlement_breakeven_pct": round(self.cross_settlement_breakeven_pct, 4),
+            "expected_reward_pct": round(self.expected_reward_pct, 4),
+            "risk_budget_pct": round(self.risk_budget_pct, 4),
+            "rr_ratio": round(self.rr_ratio, 2) if self.rr_ratio is not None else None,
+            "allow_one_click": self.allow_one_click,
+            "disabled_reason": self.disabled_reason,
+            "requires_manual_close_ack": self.requires_manual_close_ack,
+            "manual_close_deadline_ms": self.manual_close_deadline_ms,
+            "manual_close_deadline_text": self.manual_close_deadline_text,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
+class EquilibriumAnalysis:
+    """供推荐器、API 与双端 UI 消费的完整平衡点分析结果。"""
+
+    status: str  # ok | degraded | unavailable
+    target_rr: float
+    action_zone: str  # ENTER_NOW | WAIT_FOR_EQUILIBRIUM | UNATTRACTIVE
+    direction_verdict: str  # CURRENT_BETTER | REVERSE_BETTER | BOTH_VIABLE | NEITHER_ATTRACTIVE
+    live_open_spread_pct: float
+    live_close_spread_pct: float
+    expected_exit_pct: float
+    reversion_anchor_open_pct: float
+    exit_book_width_pct: float
+    breakeven_open_pct: float
+    recommended_open_pct: float
+    current_reward_pct: float
+    current_risk_pct: float
+    current_rr: float | None
+    recommended_reward_pct: float
+    recommended_risk_pct: float
+    recommended_rr: float | None
+    block_card_creation: bool
+    history_reliable: bool
+    history_confidence: str  # high | low | censored | unavailable
+    coverage_span_minutes: float
+    bucket_count: int
+    censored_below_pct: float | None
+    historical_exceed_ratio_pct: float | None
+    regime_shift: str  # NONE | REGIME_SHIFT_ELEVATED_BASIS | REGIME_SHIFT_NORMALIZING
+    expected_hold_minutes: float
+    worst_hold_minutes: float
+    round_trip_fee_pct: float
+    open_slippage_pct: float
+    close_slippage_pct: float
+    total_trade_cost_pct: float
+    expected_funding_cost_pct: float
+    overrun_funding_risk_pct: float
+    tail_risk_pct: float
+    buy_leg_funding: LegFundingProjection
+    sell_leg_funding: LegFundingProjection
+    funding_timeline: tuple[SettlementEvent, ...]
+    horizon_summaries: tuple[dict[str, Any], ...]
+    presets: tuple[EquilibriumPreset, ...]
+    reverse_evaluation: dict[str, Any]
+    peer_comparison: tuple[dict[str, Any], ...]
+    warnings: tuple[str, ...]
+    rationale: tuple[str, ...]
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "target_rr": round(self.target_rr, 2),
+            "allowed_target_rr": list(ALLOWED_TARGET_RR),
+            "action_zone": self.action_zone,
+            "direction_verdict": self.direction_verdict,
+            "live_open_spread_pct": round(self.live_open_spread_pct, 4),
+            "live_close_spread_pct": round(self.live_close_spread_pct, 4),
+            "expected_exit_pct": round(self.expected_exit_pct, 4),
+            "reversion_anchor_open_pct": round(self.reversion_anchor_open_pct, 4),
+            "exit_book_width_pct": round(self.exit_book_width_pct, 4),
+            "breakeven_open_pct": round(self.breakeven_open_pct, 4),
+            "recommended_open_pct": round(self.recommended_open_pct, 4),
+            "current_reward_pct": round(self.current_reward_pct, 4),
+            "current_risk_pct": round(self.current_risk_pct, 4),
+            "current_rr": round(self.current_rr, 2) if self.current_rr is not None else None,
+            "recommended_reward_pct": round(self.recommended_reward_pct, 4),
+            "recommended_risk_pct": round(self.recommended_risk_pct, 4),
+            "recommended_rr": round(self.recommended_rr, 2) if self.recommended_rr is not None else None,
+            "block_card_creation": self.block_card_creation,
+            "history_reliable": self.history_reliable,
+            "history_confidence": self.history_confidence,
+            "coverage_span_minutes": round(self.coverage_span_minutes, 1),
+            "bucket_count": self.bucket_count,
+            "censored_below_pct": self.censored_below_pct,
+            "historical_exceed_ratio_pct": (
+                round(self.historical_exceed_ratio_pct, 1)
+                if self.historical_exceed_ratio_pct is not None
+                else None
+            ),
+            "regime_shift": self.regime_shift,
+            "expected_hold_minutes": round(self.expected_hold_minutes, 1),
+            "worst_hold_minutes": round(self.worst_hold_minutes, 1),
+            "cost_breakdown": {
+                "round_trip_fee_pct": round(self.round_trip_fee_pct, 4),
+                "open_slippage_pct": round(self.open_slippage_pct, 4),
+                "close_slippage_pct": round(self.close_slippage_pct, 4),
+                "total_trade_cost_pct": round(self.total_trade_cost_pct, 4),
+                "expected_funding_cost_pct": round(self.expected_funding_cost_pct, 4),
+                "overrun_funding_risk_pct": round(self.overrun_funding_risk_pct, 4),
+                "tail_risk_pct": round(self.tail_risk_pct, 4),
+            },
+            "buy_leg_funding": self.buy_leg_funding.to_dict(),
+            "sell_leg_funding": self.sell_leg_funding.to_dict(),
+            "funding_timeline": [ev.to_dict() for ev in self.funding_timeline],
+            "horizon_summaries": list(self.horizon_summaries),
+            "presets": [p.to_dict() for p in self.presets],
+            "reverse_evaluation": dict(self.reverse_evaluation),
+            "peer_comparison": list(self.peer_comparison),
+            "warnings": list(self.warnings),
+            "rationale": list(self.rationale),
+            "error": self.error,
+        }
+
+
+def _normalized_leg_price(leg: MarketSnapshot) -> float | None:
+    """读取腿的同单位参考中间价（MarketSnapshot 在 symbol_aliases 阶段已完成价格倍率归一，严禁二次缩放）。"""
+    mid = 0.5 * (leg.bid + leg.ask)
+    if not isfinite(mid) or mid <= 0:
+        return None
+    return mid
+
+
+def _notional_weights(buy_leg: MarketSnapshot, sell_leg: MarketSnapshot) -> tuple[float, float]:
+    """等币量对冲时按两腿归一参考价计算名义本金权重（P1-4，FR 跨倍率已除 multiplier 归一）。"""
+    pb = _normalized_leg_price(buy_leg)
+    ps = _normalized_leg_price(sell_leg)
+    if pb is None or ps is None or (pb + ps) <= 0:
+        return 1.0, 1.0
+    pm = 0.5 * (pb + ps)
+    return _clamp(pb / pm, 0.5, 1.5), _clamp(ps / pm, 0.5, 1.5)
+
+
+def _peer_index_median(
+    peer_markets: Sequence[MarketSnapshot],
+    *,
+    target_leg: MarketSnapshot,
+) -> float | None:
+    """提取同币合法合约所的归一 index_price 中位数作为溢价参考兜底。"""
+    vals: list[float] = []
+    for m in peer_markets:
+        if m.market_type != MarketType.FUTURE:
+            continue
+        if m.index_price is None or not isfinite(m.index_price) or m.index_price <= 0:
+            continue
+        if m.exchange.lower() == target_leg.exchange.lower() and m.raw_symbol == target_leg.raw_symbol:
+            continue
+        vals.append(float(m.index_price))
+    if not vals:
+        return None
+    vals.sort()
+    return _percentile(vals, 0.50)
+
+
+def _resolve_next_settlement(
+    leg: MarketSnapshot,
+    *,
+    now: datetime,
+    interval_hours: int,
+) -> tuple[datetime, bool]:
+    """归一化最近一次即将发生的结算时刻，并识别 OKX next_period 当期已锁死状态。"""
+    now_u = _as_utc(now)
+    interval_s = max(1, interval_hours) * 3600.0
+    ex = leg.exchange.strip().lower()
+    is_okx_next_period = (
+        ex == "okx"
+        and (leg.funding_method or "").strip().lower() == "next_period"
+        and leg.funding_rate_pct is not None
+    )
+    t_next = leg.funding_next_time
+    if t_next is None:
+        return next_aligned_funding_time(now_u, interval_hours), False
+    t_u = _as_utc(t_next)
+    diff_s = (t_u - now_u).total_seconds()
+    # OKX next_period 下 okx.py 会将 funding_next_time 存为下下期，需减一周期还原当期结算点
+    if is_okx_next_period and diff_s > interval_s + 60.0:
+        while diff_s > interval_s + 60.0:
+            t_u = t_u - timedelta(seconds=interval_s)
+            diff_s = (t_u - now_u).total_seconds()
+        if diff_s <= 0:
+            t_u = t_u + timedelta(seconds=interval_s)
+        return t_u, True
+    while diff_s <= 0:
+        t_u = t_u + timedelta(seconds=interval_s)
+        diff_s = (t_u - now_u).total_seconds()
+    while diff_s > interval_s + 60.0:
+        t_u = t_u - timedelta(seconds=interval_s)
+        diff_s = (t_u - now_u).total_seconds()
+    if diff_s <= 0:
+        t_u = t_u + timedelta(seconds=interval_s)
+    return t_u, is_okx_next_period
+
+
+def _formula_steady_rate_pct(
+    exchange: str,
+    *,
+    premium_pct: float,
+    interval_hours: int,
+    floor_pct: float,
+    cap_pct: float,
+    formula_type: str | None = None,
+) -> float:
+    """按各交易所真实资金费率公式推算稳态费率（P0-1 + P1-1 定稿）。"""
+    ex = exchange.strip().lower()
+    if ex == "okx":
+        if (formula_type or "").strip().lower() == "norate":
+            # OKX noRate 不除以 8/N，直接钳位
+            return _clamp(premium_pct, floor_pct, cap_pct)
+        # OKX withRate：括号内固定 8h 利率基准 0.01%，算完后整体除以 (8/N)
+        period_adj = 8.0 / max(1, interval_hours)
+        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
+        return _clamp(inner / period_adj, floor_pct, cap_pct)
+    if ex == "hyperliquid":
+        # HL premium 与 0.01% 利率均为 8h 口径，按小时支付必须 /8
+        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
+        return _clamp(inner / 8.0, floor_pct, cap_pct)
+    # Binance / Bybit / Bitget / Gate / 其他标准 CEX：仅利率项按周期缩放，溢价不缩放
+    interest = 0.01 * (max(1, interval_hours) / 8.0)
+    raw = premium_pct + _clamp(interest - premium_pct, -0.05, 0.05)
+    return _clamp(raw, floor_pct, cap_pct)
+
+
+def _cashflow_for_side(rate_pct: float, side: str) -> float:
+    """单腿现金流符号：做多负费率收钱（-rate），做空正费率收钱（+rate）。"""
+    return -rate_pct if side == "long" else rate_pct
+
+
+def project_leg_funding(
+    leg: MarketSnapshot,
+    *,
+    side: str,
+    now: datetime,
+    notional_weight: float = 1.0,
+    peer_index_median: float | None = None,
+    trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+) -> LegFundingProjection:
+    """推算单腿本周期终值费率（分所口径 + 平滑连续包络 + 非对称保守上下限）。"""
+    ex = leg.exchange.strip().lower()
+    profile = exchange_funding_profile(ex)
+    if leg.market_type == MarketType.SPOT:
+        return LegFundingProjection(
+            exchange=ex,
+            market_type=leg.market_type.value,
+            side=side,
+            interval_hours=None,
+            next_settlement_at=None,
+            minutes_to_settlement=None,
+            progress_ratio=0.0,
+            reported_rate_pct=0.0,
+            projected_current_rate_pct=0.0,
+            steady_rate_pct=0.0,
+            premium_index_pct=0.0,
+            premium_source="spot",
+            cap_pct=0.0,
+            floor_pct=0.0,
+            cap_source="spot",
+            formula_family="spot",
+            current_locked=True,
+            twap_ramping_warning=False,
+            offhours_half_premium=False,
+            near_cap_squeeze=False,
+            interval_rebound_warning=False,
+            notional_weight=notional_weight,
+        )
+
+    interval_hours = int(leg.funding_interval_hours) if (leg.funding_interval_hours and leg.funding_interval_hours > 0) else 8
+    next_at, current_locked = _resolve_next_settlement(leg, now=now, interval_hours=interval_hours)
+    rem_seconds = max(0.0, (next_at - _as_utc(now)).total_seconds())
+    rem_minutes = rem_seconds / 60.0
+    interval_seconds = interval_hours * 3600.0
+    alpha = _clamp(1.0 - rem_seconds / interval_seconds, 0.0, 1.0)
+    elapsed_weight = _clamp(alpha ** profile.progress_weight_power, 0.0, 1.0)
+
+    # 按所口径读取当前即将结算期的已报费率（Gate/OKX 绝不误用 next_rate 盖当期）
+    if profile.prefer_next_rate_for_current and leg.funding_next_rate_pct is not None and isfinite(leg.funding_next_rate_pct):
+        reported = float(leg.funding_next_rate_pct)
+    elif leg.funding_rate_pct is not None and isfinite(leg.funding_rate_pct):
+        reported = float(leg.funding_rate_pct)
+    elif leg.funding_next_rate_pct is not None and isfinite(leg.funding_next_rate_pct):
+        reported = float(leg.funding_next_rate_pct)
+    else:
+        reported = None
+
+    # 溢价指数与诚实来源标注（P1-8）
+    premium_pct: float | None = None
+    premium_source = "reported_only"
+    if leg.premium_index_pct is not None and isfinite(leg.premium_index_pct):
+        premium_pct = float(leg.premium_index_pct)
+        premium_source = "exchange_premium"
+    elif (
+        leg.mark_price is not None
+        and leg.index_price is not None
+        and isfinite(leg.mark_price)
+        and isfinite(leg.index_price)
+        and leg.index_price > 0
+    ):
+        premium_pct = (leg.mark_price - leg.index_price) / leg.index_price * 100.0
+        premium_source = "approx_mark_index"
+    elif peer_index_median is not None and isfinite(peer_index_median) and peer_index_median > 0:
+        norm_mid = _normalized_leg_price(leg)
+        if norm_mid is not None:
+            premium_pct = (norm_mid - peer_index_median) / peer_index_median * 100.0
+            premium_source = "peer_index_fallback"
+
+    # Binance TradFi 休市半溢价修正（P0-1）
+    offhours_half = False
+    if trading_schedule is not None and ex == "binance":
+        regime = resolve_binance_tradfi_regime(leg, trading_schedule, _as_utc(now))
+        if regime.is_offhours_half_premium:
+            offhours_half = True
+            if premium_pct is not None:
+                premium_pct *= 0.5
+
+    # 非对称保守上下限兜底（P1-3：付息腿取宽 cap 防低估流血，收息腿取窄 cap 防高估收息）
+    ref_sign_signal = premium_pct if (premium_pct is not None and abs(premium_pct) >= 0.10) else (reported or 0.0)
+    is_paying_side = _cashflow_for_side(ref_sign_signal, side) < 0
+    if leg.funding_cap_pct is not None and isfinite(leg.funding_cap_pct) and leg.funding_cap_pct > 0:
+        cap_pct = float(leg.funding_cap_pct)
+        floor_pct = (
+            float(leg.funding_floor_pct)
+            if (leg.funding_floor_pct is not None and isfinite(leg.funding_floor_pct))
+            else -cap_pct
+        )
+        cap_source = "protocol_default" if ex == "hyperliquid" else "exchange"
+    elif ex == "hyperliquid":
+        cap_pct, floor_pct, cap_source = 4.0, -4.0, "protocol_default"
+    else:
+        abs_rep = abs(reported or 0.0)
+        if is_paying_side:
+            bound = max(2.0, abs_rep * 1.25)
+        else:
+            bound = max(0.75, abs_rep)
+        cap_pct, floor_pct, cap_source = bound, -bound, "assumed"
+
+    # 稳态隐含费率
+    if premium_pct is not None:
+        steady_rate = _formula_steady_rate_pct(
+            ex,
+            premium_pct=premium_pct,
+            interval_hours=interval_hours,
+            floor_pct=floor_pct,
+            cap_pct=cap_pct,
+            formula_type=leg.funding_formula_type,
+        )
+    else:
+        steady_rate = _clamp(reported or 0.0, floor_pct, cap_pct)
+
+    # 本期终值连续包络（彻底消除 alpha=0.40 断崖跳变，P0-2 + P1-2）
+    if current_locked and reported is not None:
+        projected_current = reported
+    elif reported is None:
+        projected_current = steady_rate
+    else:
+        f_blend = _clamp(elapsed_weight * reported + (1.0 - elapsed_weight) * steady_rate, floor_pct, cap_pct)
+        same_dir_or_near_zero = (reported * steady_rate >= 0) or (abs(reported) < 0.05)
+        if (
+            profile.reported_rate_semantics == "PROGRESS_OR_TWAP"
+            and premium_pct is not None
+            and abs(premium_pct) >= 0.50
+            and same_dir_or_near_zero
+        ):
+            f_progress = _clamp(reported + (1.0 - elapsed_weight) * steady_rate, floor_pct, cap_pct)
+        else:
+            f_progress = f_blend
+        # 非对称安全边际：始终选取对本腿当前方向现金流更不利（更小）的一端，平滑连续无跳变
+        cf_blend = _cashflow_for_side(f_blend, side)
+        cf_prog = _cashflow_for_side(f_progress, side)
+        projected_current = f_progress if cf_prog < cf_blend else f_blend
+
+    projected_cf = _cashflow_for_side(projected_current, side)
+    reported_cf = _cashflow_for_side(reported, side) if reported is not None else projected_cf
+    # 当表面费率让人低估了至少 0.30% 逆风流血，触发周期初进度条预警
+    twap_ramping_warning = (
+        not current_locked
+        and reported is not None
+        and (reported_cf - projected_cf) >= 0.30
+        and projected_cf < 0
+    )
+    cap_mag = max(abs(cap_pct), abs(floor_pct), 0.1)
+    near_cap_squeeze = abs(projected_current) >= 0.80 * cap_mag and abs(projected_current) >= 0.50
+    interval_rebound_warning = (
+        interval_hours == 1
+        and projected_cf > 0
+        and abs(projected_current) >= 0.50
+        and ex in {"binance", "bybit", "bitget"}
+    )
+
+    return LegFundingProjection(
+        exchange=ex,
+        market_type=leg.market_type.value,
+        side=side,
+        interval_hours=interval_hours,
+        next_settlement_at=next_at,
+        minutes_to_settlement=rem_minutes,
+        progress_ratio=alpha,
+        reported_rate_pct=reported,
+        projected_current_rate_pct=projected_current,
+        steady_rate_pct=steady_rate,
+        premium_index_pct=premium_pct,
+        premium_source=premium_source,
+        cap_pct=cap_pct,
+        floor_pct=floor_pct,
+        cap_source=cap_source,
+        formula_family=profile.family,
+        current_locked=current_locked,
+        twap_ramping_warning=twap_ramping_warning,
+        offhours_half_premium=offhours_half,
+        near_cap_squeeze=near_cap_squeeze,
+        interval_rebound_warning=interval_rebound_warning,
+        notional_weight=notional_weight,
+    )
+
+
+def _future_leg_rate_at_hours(
+    proj: LegFundingProjection,
+    leg: MarketSnapshot,
+    *,
+    delta_hours: float,
+    settlement_index: int,
+) -> float:
+    """计算第 settlement_index 次（0=最近一期，>=1=后续周期）结算时的预测费率。
+
+    采用非对称物理小时衰减（P1-3 + P2-1）：
+    - 付息流血事件：gamma_pay = 1.0（不侥幸贴水提前消失）；
+    - 收息顺风事件：gamma_recv(dh) = max(0.25, 1.0 - 0.18 * max(0, dh - 1.0))，1h 易回弹所再降 15%。
+    """
+    if proj.market_type == MarketType.SPOT.value or proj.interval_hours is None:
+        return 0.0
+    if settlement_index == 0:
+        return proj.projected_current_rate_pct
+
+    # OKX next_period 第 2 刀（index=1）若已有 nextFundingRate 可优先参考并与稳态保守融合
+    floor_pct = proj.floor_pct if proj.floor_pct is not None else -2.0
+    cap_pct = proj.cap_pct if proj.cap_pct is not None else 2.0
+    base_steady = proj.steady_rate_pct
+    if (
+        settlement_index == 1
+        and proj.current_locked
+        and leg.funding_next_rate_pct is not None
+        and isfinite(leg.funding_next_rate_pct)
+    ):
+        next_rep = float(leg.funding_next_rate_pct)
+        cf_next = _cashflow_for_side(next_rep, proj.side)
+        cf_steady = _cashflow_for_side(base_steady, proj.side)
+        base_steady = next_rep if cf_next < cf_steady else base_steady
+
+    is_receiving = _cashflow_for_side(base_steady, proj.side) > 0
+    if not is_receiving:
+        # 付息腿按 1.0 保守计提
+        return _clamp(base_steady, floor_pct, cap_pct)
+
+    gamma = max(0.25, 1.0 - 0.18 * max(0.0, delta_hours - 1.0))
+    if proj.interval_rebound_warning and delta_hours >= 2.0:
+        gamma *= 0.85
+    if proj.premium_index_pct is not None:
+        decayed = _formula_steady_rate_pct(
+            proj.exchange,
+            premium_pct=proj.premium_index_pct * gamma,
+            interval_hours=proj.interval_hours,
+            floor_pct=floor_pct,
+            cap_pct=cap_pct,
+            formula_type=leg.funding_formula_type,
+        )
+        return _clamp(decayed, floor_pct, cap_pct)
+    return _clamp(base_steady * gamma, floor_pct, cap_pct)
+
+
+def simulate_funding_timeline(
+    buy_proj: LegFundingProjection,
+    sell_proj: LegFundingProjection,
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    *,
+    now: datetime,
+    horizon_hours: int = TIMELINE_HORIZON_HOURS,
+) -> tuple[SettlementEvent, ...]:
+    """生成未来 [now, now + horizon_hours] 内所有离散双腿结算事件（精确时间戳合并 + 名义加权）。"""
+    now_u = _as_utc(now)
+    end_u = now_u + timedelta(hours=horizon_hours)
+    raw_events: list[tuple[datetime, str, float, float]] = []  # (at, leg_side, rate_pct, weighted_cf)
+
+    for leg_side, proj, leg in (("buy", buy_proj, buy_leg), ("sell", sell_proj, sell_leg)):
+        if proj.market_type == MarketType.SPOT.value or proj.next_settlement_at is None or not proj.interval_hours:
+            continue
+        t = proj.next_settlement_at
+        idx = 0
+        while t <= end_u + timedelta(seconds=1):
+            dh = max(0.0, (t - now_u).total_seconds() / 3600.0)
+            rate = _future_leg_rate_at_hours(proj, leg, delta_hours=dh, settlement_index=idx)
+            cf = _cashflow_for_side(rate, proj.side) * proj.notional_weight
+            raw_events.append((t, leg_side, rate, cf))
+            t = t + timedelta(hours=proj.interval_hours)
+            idx += 1
+
+    raw_events.sort(key=lambda item: item[0])
+    merged: list[SettlementEvent] = []
+    cum = 0.0
+    i = 0
+    while i < len(raw_events):
+        anchor_t = raw_events[i][0]
+        b_set = False
+        s_set = False
+        b_rate: float | None = None
+        s_rate: float | None = None
+        b_cf = 0.0
+        s_cf = 0.0
+        j = i
+        while j < len(raw_events) and (raw_events[j][0] - anchor_t).total_seconds() <= EVENT_MERGE_TOLERANCE_SECONDS:
+            _, leg_side, rate, cf = raw_events[j]
+            if leg_side == "buy":
+                b_set = True
+                b_rate = rate
+                b_cf += cf
+            else:
+                s_set = True
+                s_rate = rate
+                s_cf += cf
+            j += 1
+        net = b_cf + s_cf
+        cum += net
+        merged.append(
+            SettlementEvent(
+                offset_minutes=max(0.0, (anchor_t - now_u).total_seconds() / 60.0),
+                at_ms=int(anchor_t.timestamp() * 1000),
+                buy_leg_settled=b_set,
+                sell_leg_settled=s_set,
+                buy_leg_rate_pct=b_rate,
+                sell_leg_rate_pct=s_rate,
+                buy_leg_cf_pct=b_cf,
+                sell_leg_cf_pct=s_cf,
+                net_cf_pct=net,
+                cumulative_net_cf_pct=cum,
+            )
+        )
+        i = j
+    return tuple(merged)
+
+
+def _timeline_cumulative_cf(events: Sequence[SettlementEvent], hold_minutes: float) -> float:
+    total = 0.0
+    for ev in events:
+        if ev.offset_minutes <= hold_minutes + 1e-6:
+            total = ev.cumulative_net_cf_pct
+        else:
+            break
+    return total
+
+
+def _unknown_entry_funding_cf(
+    buy_proj: LegFundingProjection,
+    sell_proj: LegFundingProjection,
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    hold_minutes: float,
+) -> float:
+    """WAIT_FOR_EQUILIBRIUM 未知入场时刻的保守资费计数（P1-5：逆风腿 ceil、顺风腿 floor）。"""
+    hold_hours = max(0.0, hold_minutes / 60.0)
+    total_cf = 0.0
+    for proj, leg in ((buy_proj, buy_leg), (sell_proj, sell_leg)):
+        if proj.market_type == MarketType.SPOT.value or not proj.interval_hours:
+            continue
+        iv = float(proj.interval_hours)
+        first_cf = _cashflow_for_side(proj.projected_current_rate_pct, proj.side) * proj.notional_weight
+        if first_cf < 0:
+            hits = max(1, int(ceil(hold_hours / iv))) if hold_hours > 0 else 0
+        else:
+            hits = int(floor(hold_hours / iv))
+        for k in range(hits):
+            dh = max(0.5, (k + 0.5) * iv)
+            rate = _future_leg_rate_at_hours(proj, leg, delta_hours=dh, settlement_index=k)
+            total_cf += _cashflow_for_side(rate, proj.side) * proj.notional_weight
+    return total_cf
+
+
+def _funding_cost_from_cf(net_cf_pct: float) -> float:
+    """将净资费现金流转为成本项（正=成本/流血，负=净收益；顺风按 0.7x 折算留安全垫）。"""
+    if net_cf_pct < 0:
+        return abs(net_cf_pct)
+    return -0.70 * net_cf_pct
+
+
+@dataclass(frozen=True)
+class _HistoryProfile:
+    bucket_minutes: int
+    bucket_count: int
+    coverage_span_minutes: float
+    reliable: bool
+    confidence: str  # high | low | censored | unavailable
+    censored_below_pct: float | None
+    p10: float | None
+    p25: float | None
+    p50: float | None
+    p75: float | None
+    p90: float | None
+    p95: float | None
+    hist_min: float | None
+    hist_max: float | None
+    iqr: float
+    sigma_robust: float
+    recent_p25: float | None
+    recent_p50: float | None
+    recent_p75: float | None
+    max_4h_jump: float
+    regime_shift: str
+    reversion_anchor_open: float
+    exit_book_width_pct: float
+    half_life_minutes: float | None
+    sorted_bucket_values: tuple[float, ...]
+
+
+def _build_history_profile(
+    raw_history: Sequence[RawSpreadSample],
+    *,
+    now_ms: int,
+    history_source: str,
+    censored_below_pct: float | None,
+    baseline_fwd: BaselineStats | None,
+    baseline_rev: BaselineStats | None,
+    live_open_pct: float,
+    live_book_width_pct: float,
+    close_floor_pct: float,
+    min_interval_hours: int,
+) -> _HistoryProfile:
+    """在未抽稀原始点列上按固定时间桶汇总统计、检测截断与双向制度切换并估计连续桶 AR(1) 半衰期。"""
+    valid = [s for s in raw_history if isfinite(s.open_spread_pct) and s.ts_ms > 0]
+    if valid:
+        min_ts = min(s.ts_ms for s in valid)
+        max_ts = max(s.ts_ms for s in valid)
+        span_min = max(0.0, (max_ts - min_ts) / 60_000.0)
+    else:
+        span_min = 0.0
+
+    # 桶粒度：<= 36h 用 5m 桶，否则 15m 桶
+    bucket_minutes = 15 if span_min > 36 * 60 else 5
+    bucket_ms = bucket_minutes * 60_000
+    buckets: dict[int, list[float]] = {}
+    width_samples: list[float] = []
+    for s in valid:
+        b = s.ts_ms // bucket_ms
+        buckets.setdefault(b, []).append(float(s.open_spread_pct))
+        if s.close_spread_pct is not None and isfinite(s.close_spread_pct):
+            w = s.close_spread_pct - s.open_spread_pct
+            if isfinite(w) and w >= 0:
+                width_samples.append(w)
+
+    ordered_buckets = sorted((b, sum(vs) / len(vs)) for b, vs in buckets.items())
+    bucket_count = len(ordered_buckets)
+    sorted_vals = sorted(v for _, v in ordered_buckets)
+
+    # 检测 0.5% 左截断（Opus P0-1）
+    is_censored = (
+        censored_below_pct is not None
+        and history_source == "local_opportunity_history"
+        and bool(sorted_vals)
+        and sorted_vals[0] >= (censored_below_pct - 0.02)
+    )
+    reliable = (
+        bucket_count >= MIN_HISTORY_BUCKETS_RELIABLE
+        and span_min >= MIN_HISTORY_COVERAGE_MINUTES
+        and not is_censored
+    )
+    if reliable:
+        confidence = "high"
+    elif is_censored and bucket_count >= 8:
+        confidence = "censored"
+    elif bucket_count > 0 or (baseline_fwd is not None and baseline_fwd.sample_count > 0):
+        confidence = "low"
+    else:
+        confidence = "unavailable"
+
+    # 若无原始点列，尝试由正反向 baseline 联合估算参考分位（仅作低置信参考）
+    if not sorted_vals:
+        synth: list[float] = []
+        if baseline_fwd is not None:
+            for v in (baseline_fwd.min_val, baseline_fwd.p10, baseline_fwd.p50, baseline_fwd.p90, baseline_fwd.max_val):
+                if v is not None and isfinite(v):
+                    synth.append(float(v))
+        if baseline_rev is not None:
+            # 反向样本映射回原坐标：open_orig ≈ -(open_rev + W_now)
+            for v in (baseline_rev.min_val, baseline_rev.p10, baseline_rev.p50, baseline_rev.p90, baseline_rev.max_val):
+                if v is not None and isfinite(v):
+                    synth.append(-(float(v) + live_book_width_pct))
+        synth.sort()
+        sorted_vals = synth
+
+    if sorted_vals:
+        p10 = _percentile(sorted_vals, 0.10)
+        p25 = _percentile(sorted_vals, 0.25)
+        p50 = _percentile(sorted_vals, 0.50)
+        p75 = _percentile(sorted_vals, 0.75)
+        p90 = _percentile(sorted_vals, 0.90)
+        p95 = _percentile(sorted_vals, 0.95)
+        h_min = sorted_vals[0]
+        h_max = sorted_vals[-1]
+        iqr = max(0.0, p75 - p25)
+        abs_devs = sorted(abs(v - p50) for v in sorted_vals)
+        mad = _percentile(abs_devs, 0.50)
+        sigma_robust = max(iqr / 1.349, 1.4826 * mad, 0.15)
+    else:
+        p10 = p25 = p50 = p75 = p90 = p95 = h_min = h_max = None
+        iqr = 0.0
+        sigma_robust = max(0.50, 0.25 * abs(live_open_pct))
+
+    # 真实时间戳近 4h 局部窗口（P1-2）
+    cutoff_bucket = (now_ms - 4 * 3600 * 1000) // bucket_ms
+    recent_ordered = [(b, v) for b, v in ordered_buckets if b >= cutoff_bucket]
+    recent_sorted = sorted(v for _, v in recent_ordered)
+    recent_p25 = _percentile(recent_sorted, 0.25) if len(recent_sorted) >= 8 else None
+    recent_p50 = _percentile(recent_sorted, 0.50) if len(recent_sorted) >= 8 else None
+    recent_p75 = _percentile(recent_sorted, 0.75) if len(recent_sorted) >= 8 else None
+
+    # 近 4h 最大连续单桶跳变（显式 R_tail 依据，P0-2）
+    max_4h_jump = 0.0
+    for idx in range(1, len(recent_ordered)):
+        if recent_ordered[idx][0] - recent_ordered[idx - 1][0] == 1:
+            jump = abs(recent_ordered[idx][1] - recent_ordered[idx - 1][1])
+            if isfinite(jump) and jump > max_4h_jump:
+                max_4h_jump = jump
+
+    # 双向制度切换检测（P1-3）
+    regime_shift = "NONE"
+    if p50 is not None and recent_p25 is not None and recent_p50 is not None and recent_p75 is not None:
+        thresh = max(0.15, 0.5 * iqr)
+        if recent_p25 > p50 + thresh:
+            regime_shift = "REGIME_SHIFT_ELEVATED_BASIS"
+            anchor = 0.5 * p50 + 0.5 * recent_p25
+        elif recent_p75 < p50 - thresh:
+            regime_shift = "REGIME_SHIFT_NORMALIZING"
+            anchor = recent_p50
+        else:
+            anchor = p50
+    elif p50 is not None:
+        anchor = p50
+    else:
+        anchor = close_floor_pct
+
+    # 若样本被 0.5% 左截断，p50 仅为上界，不强抬高锚点，同时上层会禁一键预设
+    if is_censored and p10 is not None:
+        anchor = min(anchor, p10)
+
+    # 历史平仓盘口宽 W_exit（P0-5：优先用历史 close-open P60，无则用当前实时宽，不做 0.50% 硬截断）
+    if len(width_samples) >= 8:
+        width_samples.sort()
+        exit_width = max(0.0, _percentile(width_samples, 0.60))
+    else:
+        exit_width = max(0.0, live_book_width_pct)
+
+    # 连续时间桶 AR(1) 半衰期（P1-2 + P2-1：严格连续桶且 0.05 < phi < 0.98）
+    half_life_min: float | None = None
+    if len(ordered_buckets) >= 14:
+        mean_ref = recent_p50 if recent_p50 is not None else (p50 if p50 is not None else 0.0)
+        num = 0.0
+        den = 0.0
+        pair_count = 0
+        for idx in range(1, len(ordered_buckets)):
+            if ordered_buckets[idx][0] - ordered_buckets[idx - 1][0] != 1:
+                continue
+            x_prev = ordered_buckets[idx - 1][1] - mean_ref
+            x_curr = ordered_buckets[idx][1] - mean_ref
+            num += x_curr * x_prev
+            den += x_prev * x_prev
+            pair_count += 1
+        if pair_count >= 12 and den > 1e-9:
+            phi = num / den
+            if 0.05 < phi < 0.98:
+                raw_hl = (-log(2.0) / log(phi)) * bucket_minutes
+                if isfinite(raw_hl) and raw_hl > 0:
+                    half_life_min = _clamp(raw_hl, 30.0, 240.0)
+
+    return _HistoryProfile(
+        bucket_minutes=bucket_minutes,
+        bucket_count=bucket_count,
+        coverage_span_minutes=span_min,
+        reliable=reliable,
+        confidence=confidence,
+        censored_below_pct=censored_below_pct if is_censored else None,
+        p10=p10,
+        p25=p25,
+        p50=p50,
+        p75=p75,
+        p90=p90,
+        p95=p95,
+        hist_min=h_min,
+        hist_max=h_max,
+        iqr=iqr,
+        sigma_robust=sigma_robust,
+        recent_p25=recent_p25,
+        recent_p50=recent_p50,
+        recent_p75=recent_p75,
+        max_4h_jump=max_4h_jump,
+        regime_shift=regime_shift,
+        reversion_anchor_open=anchor,
+        exit_book_width_pct=exit_width,
+        half_life_minutes=half_life_min,
+        sorted_bucket_values=tuple(sorted_vals),
+    )
+
+
+def _select_hold_windows(
+    hist: _HistoryProfile,
+    events: Sequence[SettlementEvent],
+    *,
+    min_interval_hours: int,
+) -> tuple[float, float]:
+    """推导预期持有时长 T_exp 与超时风控窗口 T_worst（多扛 1~2 次逆风结算）。"""
+    default_exp = float(min(120, max(60, min_interval_hours * 60)))
+    t_exp = hist.half_life_minutes if hist.half_life_minutes is not None else default_exp
+    t_exp = _clamp(t_exp, 30.0, 240.0)
+
+    extra_adverse_target = 2 if min_interval_hours <= 2 else 1
+    max_worst = 360.0 if min_interval_hours <= 2 else 480.0
+    extra_hits = 0
+    t_worst = min(max_worst, t_exp + 60.0)
+    for ev in events:
+        if ev.offset_minutes > t_exp + 1e-6 and ev.net_cf_pct < -0.02:
+            extra_hits += 1
+            t_worst = min(max_worst, max(t_worst, ev.offset_minutes + 1.0))
+            if extra_hits >= extra_adverse_target:
+                break
+    return t_exp, t_worst
+
+
+def _compute_tail_risk(
+    hist: _HistoryProfile,
+    *,
+    t_worst_minutes: float,
+    buy_proj: LegFundingProjection,
+    sell_proj: LegFundingProjection,
+    live_book_width_pct: float,
+    ladder_500_fully_filled: bool,
+) -> float:
+    """显式尾部风险公式 R_tail（P0-2：近 4h 单桶跳变 × √T_worst 桶数 + 极端溢价 + 流动性缓冲）。"""
+    n_buckets = max(1.0, t_worst_minutes / max(1.0, float(hist.bucket_minutes)))
+    jump_tail = min(2.0, hist.max_4h_jump * sqrt(min(n_buckets, 16.0)) * 0.35)
+    max_abs_prem = max(
+        abs(buy_proj.premium_index_pct or 0.0),
+        abs(sell_proj.premium_index_pct or 0.0),
+    )
+    prem_tail = 0.25 if max_abs_prem >= 12.0 else (0.15 if max_abs_prem >= 8.0 else 0.0)
+    liq_tail = 0.0
+    if not ladder_500_fully_filled:
+        liq_tail += 0.20
+    if live_book_width_pct > 1.2:
+        liq_tail += min(0.50, 0.25 * (live_book_width_pct - 1.2))
+    return _clamp(jump_tail + prem_tail + liq_tail, 0.0, 3.0)
+
+
+def _positive_risk_at(
+    s_open: float,
+    *,
+    p95_static: float | None,
+    sigma_robust: float,
+    round_trip_fee_pct: float,
+    r_fixed: float,
+) -> float:
+    """动态防塌陷 Risk(S)（P0-2 + P2-6：S 创新高时分母单调不降，渐近极限 R:R = 5.0）。"""
+    eps_floor = max(0.50, 0.5 * round_trip_fee_pct)
+    dyn = max(eps_floor, 1.5 * sigma_robust, DYNAMIC_PRICE_RISK_RATIO * abs(s_open))
+    if p95_static is not None and isfinite(p95_static):
+        price_risk = max(p95_static - s_open, dyn)
+    else:
+        price_risk = dyn
+    return max(0.15, price_risk + r_fixed)
+
+
+def _solve_optimal_open_spread(
+    *,
+    target_rr: float,
+    breakeven_open_pct: float,
+    p95_static: float | None,
+    sigma_robust: float,
+    round_trip_fee_pct: float,
+    r_fixed: float,
+    min_net_edge_pct: float = 0.15,
+) -> float:
+    """在单调区用 60 步二分精确求满足 RR(S*) = target_rr 的唯一最小开仓价差 S*。"""
+    floor_s = breakeven_open_pct + max(0.15, min_net_edge_pct)
+    if not isfinite(floor_s):
+        return 99.0
+
+    def _rr(s: float) -> float:
+        risk = _positive_risk_at(
+            s,
+            p95_static=p95_static,
+            sigma_robust=sigma_robust,
+            round_trip_fee_pct=round_trip_fee_pct,
+            r_fixed=r_fixed,
+        )
+        return (s - breakeven_open_pct) / risk
+
+    if _rr(floor_s) >= target_rr:
+        return floor_s
+
+    lo = floor_s
+    hi = max(floor_s + 5.0, abs(floor_s) * 2.0 + 10.0)
+    # 扩容上限直到满足或触及理智上限（60%）
+    while _rr(hi) < target_rr and hi < 200.0:
+        hi *= 2.0
+    if _rr(hi) < target_rr:
+        return hi
+
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if _rr(mid) >= target_rr:
+            hi = mid
+        else:
+            lo = mid
+    return hi
+
+
+def _build_safe_preset(
+    *,
+    key: str,
+    label: str,
+    target_rr: float | None,
+    open_pct: float,
+    close_pct: float,
+    breakeven_open_pct: float,
+    cross_settlement_breakeven_pct: float,
+    reward_pct: float,
+    risk_pct: float,
+    allow_one_click: bool,
+    disabled_reason: str = "",
+    requires_manual_close_ack: bool = False,
+    manual_close_deadline_ms: int | None = None,
+    manual_close_deadline_text: str = "",
+    note: str = "",
+    strategy_type: str = "SPREAD_REVERSION",
+) -> EquilibriumPreset:
+    """统一执行 Astro 合法性护栏（P1-6：强制 open > close；负开仓锁定 disable_close=True 且非资费吃息路线禁一键带入）。"""
+    safe_open = round(_finite_or(open_pct, 1.0), 4)
+    safe_close = round(_finite_or(close_pct, 0.0), 4)
+    is_funding_carry = str(strategy_type or "").strip().upper() == "FUNDING_CARRY"
+    if safe_open < 0:
+        disable_close = True
+        intent = "REVERSE_FUNDING_CAPTURE"
+        safe_close = round(min(safe_close, safe_open - 0.50), 4)
+        requires_manual_close_ack = True
+        if not is_funding_carry:
+            allow_one_click = False
+            disabled_reason = (
+                disabled_reason
+                or "负开仓价差在 Astro 仅允许禁用自动清仓(disable_close=True)，与价差回归自动平仓口径冲突，已降级只读"
+            )
+            neg_note = "负开仓价差无法自动清仓（非资费吃息路线已禁一键带入）"
+        else:
+            neg_note = "负开仓将自动锁定 disable_close=True，请勾选确认人工平仓监控"
+        note = f"{note}；{neg_note}" if note else neg_note
+    else:
+        disable_close = False
+        intent = "SPREAD_REVERSION"
+        if safe_close >= safe_open:
+            safe_close = round(safe_open - 0.10, 4)
+
+    rr_val = (reward_pct / risk_pct) if (isfinite(reward_pct) and isfinite(risk_pct) and risk_pct > 0 and reward_pct > 0) else None
+    if abs(safe_open) > MAX_SANITY_SPREAD_PCT or not isfinite(breakeven_open_pct):
+        allow_one_click = False
+        disabled_reason = disabled_reason or "保本线或目标开仓价差超出合理范围(>30%)"
+
+    return EquilibriumPreset(
+        key=key,
+        label=label,
+        target_rr=target_rr,
+        open_spread_pct=safe_open,
+        close_spread_pct=safe_close,
+        disable_close=disable_close,
+        strategy_intent=intent,
+        breakeven_open_pct=round(_finite_or(breakeven_open_pct, 99.0), 4),
+        cross_settlement_breakeven_pct=round(_finite_or(cross_settlement_breakeven_pct, 99.0), 4),
+        expected_reward_pct=round(_finite_or(reward_pct, 0.0), 4),
+        risk_budget_pct=round(max(0.01, _finite_or(risk_pct, 1.0)), 4),
+        rr_ratio=rr_val,
+        allow_one_click=allow_one_click,
+        disabled_reason=disabled_reason,
+        requires_manual_close_ack=requires_manual_close_ack,
+        manual_close_deadline_ms=manual_close_deadline_ms,
+        manual_close_deadline_text=manual_close_deadline_text,
+        note=note,
+    )
+
+
+def _evaluate_reverse_direction(
+    *,
+    opp: Opportunity,
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    peer_markets: Sequence[MarketSnapshot],
+    hist: _HistoryProfile,
+    ladder: NotionalLadderResult | None,
+    fee_settings: FeeSettings,
+    now: datetime,
+    tail_risk_pct: float,
+    hard_blocked: bool,
+    non_convergent_reason: str,
+    trading_schedule: BinanceTradingScheduleSnapshot | None,
+) -> dict[str, Any]:
+    """反手综合博弈独立闭式评估（P0-3 原坐标统一 + P1-6 真实反向盘口 + SF 护栏）。"""
+    is_sf = opp.type == OpportunityType.SF or buy_leg.market_type == MarketType.SPOT or sell_leg.market_type == MarketType.SPOT
+    if is_sf:
+        return {
+            "status": "unsupported_sf",
+            "can_recommend": False,
+            "label": "SF 反手需现货底仓（不支持半自动建暂停卡）",
+            "live_reverse_open_pct": round(-opp.close_spread_pct, 4),
+            "hold_minutes": None,
+            "projected_funding_cf_pct": None,
+            "reward_pct": None,
+            "risk_pct": None,
+            "rr_ratio": None,
+            "reverse_target_query": None,
+            "warnings": ["反向 SF（买合约卖现货）需具备现货底仓或借币，暂不支持一键切换建暂停卡"],
+        }
+
+    # 检查真实反向 500U 盘口（P1-6：无反向盘口深度标 degraded 且禁 REVERSE_BETTER）
+    has_rev_book = (
+        ladder is not None
+        and ladder.ok
+        and ladder.reverse_buy_vwap is not None
+        and ladder.reverse_sell_vwap is not None
+        and ladder.reverse_buy_vwap > 0
+        and ladder.reverse_sell_vwap > 0
+    )
+    rev_opp = build_directional_opportunity(
+        sell_leg,
+        buy_leg,
+        mode="FF",
+        buy_fee_pct=_leg_fee_pct(fee_settings, sell_leg.exchange, sell_leg.market_type),
+        sell_fee_pct=_leg_fee_pct(fee_settings, buy_leg.exchange, buy_leg.market_type),
+        safety_slippage_pct=fee_settings.safety_slippage_pct,
+        validate_identity=False,
+    )
+    rev_live_open_bbo = float(rev_opp.open_spread_pct)
+    w_now = max(0.0, float(opp.close_spread_pct) - float(opp.open_spread_pct))
+
+    rev_round_trip_fee = 2.0 * (rev_opp.buy_fee_pct + rev_opp.sell_fee_pct)
+    if has_rev_book:
+        rev_exec_mid = _midpoint_spread_from_prices(float(ladder.reverse_buy_vwap), float(ladder.reverse_sell_vwap))  # type: ignore[arg-type]
+        rev_open_slip = max(0.0, rev_live_open_bbo - rev_exec_mid) if rev_exec_mid is not None else fee_settings.safety_slippage_pct
+        rev_close_slip = max(rev_open_slip, fee_settings.safety_slippage_pct)
+    else:
+        rev_open_slip = fee_settings.safety_slippage_pct
+        rev_close_slip = fee_settings.safety_slippage_pct
+    c_trade_rev = rev_round_trip_fee + rev_open_slip + rev_close_slip
+
+    # 反手方向（买原卖腿 sell_leg、卖原买腿 buy_leg）的终值资费时间轴
+    w_rev_buy, w_rev_sell = _notional_weights(sell_leg, buy_leg)
+    peer_med_sell = _peer_index_median(peer_markets, target_leg=sell_leg)
+    peer_med_buy = _peer_index_median(peer_markets, target_leg=buy_leg)
+    rev_buy_proj = project_leg_funding(
+        sell_leg,
+        side="long",
+        now=now,
+        notional_weight=w_rev_buy,
+        peer_index_median=peer_med_sell,
+        trading_schedule=trading_schedule,
+    )
+    rev_sell_proj = project_leg_funding(
+        buy_leg,
+        side="short",
+        now=now,
+        notional_weight=w_rev_sell,
+        peer_index_median=peer_med_buy,
+        trading_schedule=trading_schedule,
+    )
+    rev_events = simulate_funding_timeline(rev_buy_proj, rev_sell_proj, sell_leg, buy_leg, now=now)
+
+    i_buy = rev_buy_proj.interval_hours or 8
+    i_sell = rev_sell_proj.interval_hours or 8
+    align_hours = min(TIMELINE_HORIZON_HOURS, _lcm(i_buy, i_sell))
+    # 选取对齐周期作为反手吃资费持有评估窗（至少覆盖最近 1 次结算）
+    first_offset = rev_events[0].offset_minutes if rev_events else 60.0
+    hold_minutes = max(float(align_hours * 60), first_offset + 1.0)
+    hold_minutes = min(hold_minutes, float(TIMELINE_HORIZON_HOURS * 60))
+    cf_hold_rev = _timeline_cumulative_cf(rev_events, hold_minutes)
+    cf_1h_rev = _timeline_cumulative_cf(rev_events, max(60.0, first_offset + 1.0))
+
+    # 原坐标统一反手公式（Opus P0-3）：
+    # S = opp.open_spread_pct，A = hist.reversion_anchor_open，P_low = 低分位下沿
+    s_orig = float(opp.open_spread_pct)
+    a_orig = hist.reversion_anchor_open
+    p_low = min(a_orig, hist.p10, 0.0) if hist.p10 is not None else min(a_orig, 0.0)
+
+    funding_reward_term = (0.70 * cf_hold_rev) if cf_hold_rev > 0 else cf_hold_rev
+    reward_rev = funding_reward_term - c_trade_rev - w_now - max(0.0, s_orig - a_orig)
+
+    eps_floor = max(0.50, 0.5 * rev_round_trip_fee)
+    r_carry_decay = 0.30 * max(0.0, cf_hold_rev)
+    if rev_buy_proj.interval_rebound_warning or rev_sell_proj.interval_rebound_warning:
+        r_carry_decay += 0.25 * max(0.0, cf_1h_rev)
+    risk_rev = max(eps_floor, s_orig - p_low) + w_now + r_carry_decay + tail_risk_pct
+    rr_rev = (reward_rev / risk_rev) if (risk_rev > 0 and reward_rev > 0) else None
+
+    warnings: list[str] = []
+    status = "ok"
+    can_recommend = True
+    if not has_rev_book:
+        status = "degraded"
+        can_recommend = False
+        warnings.append("缺少反向 500U 真实盘口深度，反手评估降级为只读参考（禁止自动推荐反手）")
+    elif not ladder.reverse_fully_filled:  # type: ignore[union-attr]
+        warnings.append("反向盘口 500U 档未能完全吃满，滑点风险偏高")
+    if hard_blocked:
+        can_recommend = False
+        warnings.append(non_convergent_reason or "存在硬红灯/不可收敛告警，反手同样禁止盲开")
+    if rev_live_open_bbo < 0:
+        warnings.append("反手为负基差吃资费模式：建卡将锁定 disableClose=true，无自动止损，资费翻转需及时手动离场")
+
+    rev_strategy = "FUNDING_CARRY" if (cf_hold_rev > 0 and rev_live_open_bbo <= 0.25) else "SPREAD_REVERSION"
+    rev_query = {
+        "symbol": opp.symbol.upper(),
+        "pair_type": "FR" if opp.type == OpportunityType.FF else opp.type.value,
+        "buy_exchange": sell_leg.exchange.lower(),
+        "buy_market_type": sell_leg.market_type.value,
+        "buy_raw_symbol": sell_leg.raw_symbol,
+        "buy_hl_dex": sell_leg.dex,
+        "sell_exchange": buy_leg.exchange.lower(),
+        "sell_market_type": buy_leg.market_type.value,
+        "sell_raw_symbol": buy_leg.raw_symbol,
+        "sell_hl_dex": buy_leg.dex,
+        "strategy_type": rev_strategy,
+    }
+
+    return {
+        "status": status,
+        "can_recommend": can_recommend,
+        "label": f"反手：多 {sell_leg.exchange} / 空 {buy_leg.exchange}",
+        "live_reverse_open_pct": round(rev_live_open_bbo, 4),
+        "hold_minutes": round(hold_minutes, 1),
+        "projected_1h_cf_pct": round(cf_1h_rev, 4),
+        "projected_funding_cf_pct": round(cf_hold_rev, 4),
+        "trade_cost_pct": round(c_trade_rev, 4),
+        "reverse_open_slippage_pct": round(rev_open_slip, 4),
+        "reverse_min_depth_usdt": round(float(ladder.reverse_min_depth_usdt), 2) if (has_rev_book and ladder and ladder.reverse_min_depth_usdt is not None) else None,
+        "reward_pct": round(reward_rev, 4),
+        "risk_pct": round(risk_rev, 4),
+        "rr_ratio": round(rr_rev, 2) if rr_rev is not None else None,
+        "reverse_target_query": rev_query,
+        "warnings": warnings,
+    }
+
+
+def _is_eligible_peer_leg(
+    m: MarketSnapshot,
+    *,
+    now: datetime,
+    blocked_exchanges: frozenset[str],
+    frozen_keys: frozenset[tuple[str, str, str]],
+) -> bool:
+    """同币横向 PK 严格单腿准入门禁（P0-5：过滤估算参考价、休市、死盘口、黑名单所）。"""
+    ex = m.exchange.strip().lower()
+    if ex in blocked_exchanges:
+        return False
+    if m.market_type != MarketType.FUTURE:
+        return False
+    if not _has_executable_book(m):
+        return False
+    if not is_market_snapshot_tradable(m, _as_utc(now)):
+        return False
+    if (ex, m.market_type.value, m.raw_symbol) in frozen_keys:
+        return False
+    return True
+
+
+def _build_peer_comparison(
+    *,
+    opp: Opportunity,
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    peer_markets: Sequence[MarketSnapshot],
+    baseline: RollingSpreadBaseline | None,
+    fee_settings: FeeSettings,
+    card_settings: AstroCardSettings,
+    risk_settings: RiskSettings | None,
+    excluded_exchanges: frozenset[str],
+    frozen_keys: frozenset[tuple[str, str, str]],
+    now: datetime,
+    now_s: int,
+    target_rr: float,
+    current_row: dict[str, Any],
+    trading_schedule: BinanceTradingScheduleSnapshot | None,
+) -> tuple[dict[str, Any], ...]:
+    """零额外网络开销生成同币 Top-6 合法合约路线横向 PK（复现同币多所对比）。"""
+    if buy_leg.market_type != MarketType.FUTURE or sell_leg.market_type != MarketType.FUTURE:
+        return (current_row,)
+
+    blocked = set(excluded_exchanges)
+    if risk_settings is not None:
+        blocked |= ignored_exchange_set(risk_settings)
+        blocked |= {ex.strip().lower() for ex in risk_settings.triage_muted_exchanges if ex and ex.strip()}
+    blocked_frozen = frozenset(blocked)
+
+    eligible_legs = [
+        m
+        for m in peer_markets
+        if _is_eligible_peer_leg(m, now=now, blocked_exchanges=blocked_frozen, frozen_keys=frozen_keys)
+    ]
+
+    def _route_id(a: MarketSnapshot, b: MarketSnapshot) -> tuple[str, str, str, str]:
+        return (a.exchange.lower(), a.raw_symbol, b.exchange.lower(), b.raw_symbol)
+
+    seen_routes: set[tuple[str, str, str, str]] = {_route_id(buy_leg, sell_leg)}
+    candidate_pairs: list[tuple[MarketSnapshot, MarketSnapshot]] = []
+
+    # 1) 优先收集「同买腿配不同卖腿」（直接对应用户截图 BARD okx->bybit/bitget/binance）
+    for other in eligible_legs:
+        if other.exchange.lower() == buy_leg.exchange.lower():
+            continue
+        rid = _route_id(buy_leg, other)
+        if rid in seen_routes:
+            continue
+        if not same_asset_eligible(buy_leg, other):
+            continue
+        val = validate_pair(buy_leg, other, now=_as_utc(now))
+        if not val.capabilities.same_asset_opportunity:
+            continue
+        if risk_settings is not None:
+            if route_is_muted(opp.symbol, buy_leg.exchange, other.exchange, risk_settings, now):
+                continue
+            if matching_exchange_symbol_mutes(opp.symbol, buy_leg.exchange, other.exchange, risk_settings, now):
+                continue
+        seen_routes.add(rid)
+        candidate_pairs.append((buy_leg, other))
+
+    # 2) 补充同币其他热门合约腿组合（只取价差为正的前几个，防组合爆炸）
+    extra_pairs: list[tuple[float, MarketSnapshot, MarketSnapshot]] = []
+    for a in eligible_legs:
+        for b in eligible_legs:
+            if a.exchange.lower() == b.exchange.lower():
+                continue
+            rid = _route_id(a, b)
+            if rid in seen_routes:
+                continue
+            if not same_asset_eligible(a, b):
+                continue
+            val = validate_pair(a, b, now=_as_utc(now))
+            if not val.capabilities.same_asset_opportunity:
+                continue
+            if risk_settings is not None:
+                if route_is_muted(opp.symbol, a.exchange, b.exchange, risk_settings, now):
+                    continue
+                if matching_exchange_symbol_mutes(opp.symbol, a.exchange, b.exchange, risk_settings, now):
+                    continue
+            sp = _midpoint_spread_from_prices(a.ask, b.bid)
+            if sp is not None and sp > 0:
+                extra_pairs.append((sp, a, b))
+    extra_pairs.sort(key=lambda item: item[0], reverse=True)
+    for _, a, b in extra_pairs[:6]:
+        rid = _route_id(a, b)
+        if rid not in seen_routes:
+            seen_routes.add(rid)
+            candidate_pairs.append((a, b))
+
+    rows: list[dict[str, Any]] = [current_row]
+    for a, b in candidate_pairs[:10]:
+        p_opp = build_directional_opportunity(
+            a,
+            b,
+            mode="FF",
+            buy_fee_pct=_leg_fee_pct(fee_settings, a.exchange, a.market_type),
+            sell_fee_pct=_leg_fee_pct(fee_settings, b.exchange, b.market_type),
+            safety_slippage_pct=fee_settings.safety_slippage_pct,
+            validate_identity=False,
+        )
+        wb, ws = _notional_weights(a, b)
+        med_a = _peer_index_median(peer_markets, target_leg=a)
+        med_b = _peer_index_median(peer_markets, target_leg=b)
+        bp = project_leg_funding(a, side="long", now=now, notional_weight=wb, peer_index_median=med_a, trading_schedule=trading_schedule)
+        sp_leg = project_leg_funding(b, side="short", now=now, notional_weight=ws, peer_index_median=med_b, trading_schedule=trading_schedule)
+        evs = simulate_funding_timeline(bp, sp_leg, a, b, now=now)
+
+        i_min = min(bp.interval_hours or 8, sp_leg.interval_hours or 8)
+        align_h = min(TIMELINE_HORIZON_HOURS, _lcm(bp.interval_hours or 8, sp_leg.interval_hours or 8))
+        cf_1h = _timeline_cumulative_cf(evs, max(60.0, (evs[0].offset_minutes + 1.0) if evs else 60.0))
+        cf_align = _timeline_cumulative_cf(evs, float(align_h * 60))
+
+        # 联合正反向内存 baseline 消除 >0 左截断（P0-5），HL 多子 DEX 不混用无 dex 键
+        use_base = baseline is not None and not ((a.dex and a.dex != "main") or (b.dex and b.dex != "main"))
+        b_fwd = (
+            baseline.stats(baseline_route_key("FF", opp.symbol, a.exchange, a.market_type.value, b.exchange, b.market_type.value), current_spread_pct=p_opp.open_spread_pct, now_s=now_s)
+            if use_base and baseline is not None
+            else None
+        )
+        b_rev = (
+            baseline.stats(baseline_route_key("FF", opp.symbol, b.exchange, b.market_type.value, a.exchange, a.market_type.value), current_spread_pct=-p_opp.close_spread_pct, now_s=now_s)
+            if use_base and baseline is not None
+            else None
+        )
+        w_book = max(0.0, float(p_opp.close_spread_pct) - float(p_opp.open_spread_pct))
+        hist_p = _build_history_profile(
+            (),
+            now_ms=int(_as_utc(now).timestamp() * 1000),
+            history_source="none",
+            censored_below_pct=None,
+            baseline_fwd=b_fwd,
+            baseline_rev=b_rev,
+            live_open_pct=p_opp.open_spread_pct,
+            live_book_width_pct=w_book,
+            close_floor_pct=card_settings.close_position_floor_pct,
+            min_interval_hours=i_min,
+        )
+        t_exp, t_worst = _select_hold_windows(hist_p, evs, min_interval_hours=i_min)
+        cf_exp = _timeline_cumulative_cf(evs, t_exp)
+        cf_worst = _timeline_cumulative_cf(evs, t_worst)
+        f_exp = _funding_cost_from_cf(cf_exp)
+        r_over = max(0.0, (-cf_worst) - max(0.0, -cf_exp))
+        rt_fee = 2.0 * (p_opp.buy_fee_pct + p_opp.sell_fee_pct)
+        trade_cost = rt_fee + 2.0 * fee_settings.safety_slippage_pct
+        s_exit = hist_p.reversion_anchor_open + hist_p.exit_book_width_pct
+        s_be = s_exit + trade_cost + f_exp
+        r_tail = _compute_tail_risk(
+            hist_p,
+            t_worst_minutes=t_worst,
+            buy_proj=bp,
+            sell_proj=sp_leg,
+            live_book_width_pct=w_book,
+            ladder_500_fully_filled=True,
+        )
+        s_star = _solve_optimal_open_spread(
+            target_rr=target_rr,
+            breakeven_open_pct=s_be,
+            p95_static=hist_p.p95 if hist_p.reliable else None,
+            sigma_robust=hist_p.sigma_robust,
+            round_trip_fee_pct=rt_fee,
+            r_fixed=r_over + r_tail,
+        )
+        cur_reward = p_opp.open_spread_pct - s_be
+        cur_risk = _positive_risk_at(
+            p_opp.open_spread_pct,
+            p95_static=hist_p.p95 if hist_p.reliable else None,
+            sigma_robust=hist_p.sigma_robust,
+            round_trip_fee_pct=rt_fee,
+            r_fixed=r_over + r_tail,
+        )
+        cur_rr = (cur_reward / cur_risk) if (cur_reward > 0 and cur_risk > 0) else None
+        if s_be > MAX_SANITY_SPREAD_PCT or s_star > MAX_SANITY_SPREAD_PCT:
+            zone = "UNATTRACTIVE"
+        elif cur_rr is not None and cur_rr >= target_rr and p_opp.open_spread_pct >= s_star:
+            zone = "WAIT_FOR_EQUILIBRIUM"  # 轻量 PK 未拉 20 档深度与无偏 K 线，保守标等待核验
+        elif s_star <= max(p_opp.open_spread_pct, hist_p.p95 or p_opp.open_spread_pct) + 1.5:
+            zone = "WAIT_FOR_EQUILIBRIUM"
+        else:
+            zone = "UNATTRACTIVE"
+
+        rows.append({
+            "is_current": False,
+            "symbol": opp.symbol.upper(),
+            "buy_exchange": a.exchange.lower(),
+            "buy_market_type": a.market_type.value,
+            "buy_raw_symbol": a.raw_symbol,
+            "buy_hl_dex": a.dex,
+            "sell_exchange": b.exchange.lower(),
+            "sell_market_type": b.market_type.value,
+            "sell_raw_symbol": b.raw_symbol,
+            "sell_hl_dex": b.dex,
+            "live_open_pct": round(p_opp.open_spread_pct, 4),
+            "next_1h_funding_pct": round(cf_1h, 4),
+            "aligned_funding_pct": round(cf_align, 4),
+            "aligned_hours": align_h,
+            "breakeven_pct": round(s_be, 4),
+            "recommended_open_pct": round(s_star, 4),
+            "current_rr": round(cur_rr, 2) if cur_rr is not None else None,
+            "action_zone": zone,
+            "twap_ramping_warning": bool(bp.twap_ramping_warning or sp_leg.twap_ramping_warning),
+        })
+
+    # 排序：当前路线始终保留；按 (是否正向正 R:R, current_rr 降序, 距推荐点越近优先) 取 Top-6
+    others = [r for r in rows if not r["is_current"]]
+    others.sort(
+        key=lambda r: (
+            1 if (r["current_rr"] is not None and r["current_rr"] > 0) else 0,
+            r["current_rr"] if r["current_rr"] is not None else -1.0,
+            -(r["recommended_open_pct"] - r["live_open_pct"]),
+        ),
+        reverse=True,
+    )
+    return tuple([current_row, *others[:5]])
+
+
+def analyze_route_equilibrium(
+    *,
+    opp: Opportunity,
+    buy_leg: MarketSnapshot,
+    sell_leg: MarketSnapshot,
+    peer_markets: Sequence[MarketSnapshot] = (),
+    raw_history: Sequence[RawSpreadSample] = (),
+    history_source: str = "none",
+    censored_below_pct: float | None = None,
+    baseline: RollingSpreadBaseline | None = None,
+    baseline_fwd: BaselineStats | None = None,
+    baseline_rev: BaselineStats | None = None,
+    ladder: NotionalLadderResult | None = None,
+    fee_settings: FeeSettings | None = None,
+    card_settings: AstroCardSettings | None = None,
+    risk_settings: RiskSettings | None = None,
+    excluded_exchanges: frozenset[str] = frozenset(),
+    frozen_keys: frozenset[tuple[str, str, str]] = frozenset(),
+    now: datetime | None = None,
+    target_rr: float = DEFAULT_TARGET_RR,
+    hard_blocked: bool = False,
+    non_convergent_reason: str = "",
+    trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+    strategy_type: str = "SPREAD_REVERSION",
+) -> EquilibriumAnalysis:
+    """核心入口：计算单路线终值资费时间轴、保本线、最优平衡开仓点、三档预设、反手博弈与同币 PK。"""
+    current = _as_utc(now or datetime.now(UTC))
+    now_ms = int(current.timestamp() * 1000)
+    now_s = int(current.timestamp())
+    fees = fee_settings or FeeSettings()
+    cards = card_settings or AstroCardSettings()
+    rr_target = normalize_target_rr(target_rr)
+
+    live_open_bbo = _finite_or(opp.open_spread_pct, 0.0)
+    live_close_bbo = _finite_or(opp.close_spread_pct, live_open_bbo)
+    live_book_width = max(0.0, live_close_bbo - live_open_bbo)
+
+    # 1) 双腿终值资费推算与离散时间轴
+    w_buy, w_sell = _notional_weights(buy_leg, sell_leg)
+    peer_med_buy = _peer_index_median(peer_markets, target_leg=buy_leg)
+    peer_med_sell = _peer_index_median(peer_markets, target_leg=sell_leg)
+    buy_proj = project_leg_funding(
+        buy_leg,
+        side="long",
+        now=current,
+        notional_weight=w_buy,
+        peer_index_median=peer_med_buy,
+        trading_schedule=trading_schedule,
+    )
+    sell_proj = project_leg_funding(
+        sell_leg,
+        side="short",
+        now=current,
+        notional_weight=w_sell,
+        peer_index_median=peer_med_sell,
+        trading_schedule=trading_schedule,
+    )
+    timeline = simulate_funding_timeline(buy_proj, sell_proj, buy_leg, sell_leg, now=current)
+
+    intervals = [iv for iv in (buy_proj.interval_hours, sell_proj.interval_hours) if iv is not None and iv > 0]
+    min_iv = min(intervals) if intervals else 8
+    align_hours = min(TIMELINE_HORIZON_HOURS, _lcm(intervals[0], intervals[-1])) if intervals else 8
+
+    # 2) 未抽稀历史分桶统计、截断与双向制度切换
+    hist = _build_history_profile(
+        raw_history,
+        now_ms=now_ms,
+        history_source=history_source,
+        censored_below_pct=censored_below_pct,
+        baseline_fwd=baseline_fwd,
+        baseline_rev=baseline_rev,
+        live_open_pct=live_open_bbo,
+        live_book_width_pct=live_book_width,
+        close_floor_pct=cards.close_position_floor_pct,
+        min_interval_hours=min_iv,
+    )
+    t_exp, t_worst = _select_hold_windows(hist, timeline, min_interval_hours=min_iv)
+
+    # 3) 统一 BBO 往返交易成本（P0-3：中点分母同口径算滑点，绝不双扣或负滑点）
+    round_trip_fee = 2.0 * (float(opp.buy_fee_pct) + float(opp.sell_fee_pct))
+    ladder_500_filled = False
+    open_slip = float(fees.safety_slippage_pct)
+    if ladder is not None and ladder.ok and ladder.tiers:
+        ref_tier = min(ladder.tiers, key=lambda t: abs(t.notional_usdt - 500.0))
+        ladder_500_filled = bool(ref_tier.fully_filled)
+        if ref_tier.buy_vwap is not None and ref_tier.sell_vwap is not None:
+            exec_mid = _midpoint_spread_from_prices(ref_tier.buy_vwap, ref_tier.sell_vwap)
+            if exec_mid is not None:
+                open_slip = max(0.0, live_open_bbo - exec_mid)
+    close_slip = max(open_slip, float(fees.safety_slippage_pct))
+    total_trade_cost = round_trip_fee + open_slip + close_slip
+
+    # 4) 预期清仓线 S_exit*（P0-5：与推荐器 100% 同源）与持有期资费成本
+    expected_exit = hist.reversion_anchor_open + hist.exit_book_width_pct
+
+    # 实时进场 vs 挂单未知入场双视角保守取资费（P1-5）
+    cf_exp_now = _timeline_cumulative_cf(timeline, t_exp)
+    cf_worst_now = _timeline_cumulative_cf(timeline, t_worst)
+    cf_exp_unknown = _unknown_entry_funding_cf(buy_proj, sell_proj, buy_leg, sell_leg, t_exp)
+    cf_worst_unknown = _unknown_entry_funding_cf(buy_proj, sell_proj, buy_leg, sell_leg, t_worst)
+
+    f_exp_now = _funding_cost_from_cf(cf_exp_now)
+    f_exp_wait = _funding_cost_from_cf(min(cf_exp_now, cf_exp_unknown))
+    overrun_now = max(0.0, (-cf_worst_now) - max(0.0, -cf_exp_now))
+    overrun_wait = max(0.0, (-min(cf_worst_now, cf_worst_unknown)) - max(0.0, -min(cf_exp_now, cf_exp_unknown)))
+
+    tail_risk = _compute_tail_risk(
+        hist,
+        t_worst_minutes=t_worst,
+        buy_proj=buy_proj,
+        sell_proj=sell_proj,
+        live_book_width_pct=live_book_width,
+        ladder_500_fully_filled=ladder_500_filled,
+    )
+
+    s_be_now = expected_exit + total_trade_cost + f_exp_now
+    s_be_wait = expected_exit + total_trade_cost + f_exp_wait
+    p95_static = hist.p95 if hist.reliable else None
+
+    # 当前价差实时 R:R（基于现在立刻入场的精确时间轴）
+    current_reward = live_open_bbo - s_be_now
+    current_risk = _positive_risk_at(
+        live_open_bbo,
+        p95_static=p95_static,
+        sigma_robust=hist.sigma_robust,
+        round_trip_fee_pct=round_trip_fee,
+        r_fixed=overrun_now + tail_risk,
+    )
+    current_rr = (current_reward / current_risk) if (current_reward > 0 and current_risk > 0) else None
+
+    # 求解最优挂单开仓点 S*：若当前即满足 ENTER_NOW 条件，沿用实时时间轴；否则按未知入场保守时间轴求挂单点
+    s_star_now = _solve_optimal_open_spread(
+        target_rr=rr_target,
+        breakeven_open_pct=s_be_now,
+        p95_static=p95_static,
+        sigma_robust=hist.sigma_robust,
+        round_trip_fee_pct=round_trip_fee,
+        r_fixed=overrun_now + tail_risk,
+    )
+    s_star_wait = _solve_optimal_open_spread(
+        target_rr=rr_target,
+        breakeven_open_pct=s_be_wait,
+        p95_static=p95_static,
+        sigma_robust=hist.sigma_robust,
+        round_trip_fee_pct=round_trip_fee,
+        r_fixed=overrun_wait + tail_risk,
+    )
+
+    is_new_extreme = (hist.hist_max is not None and live_open_bbo > hist.hist_max)
+    is_elevated_regime = hist.regime_shift == "REGIME_SHIFT_ELEVATED_BASIS"
+
+    # 若当前实时即达标且历史可靠且非创新高/硬拦截，采用立即进场口径；否则采用挂单未知入场口径
+    immediately_qualifies = (
+        not hard_blocked
+        and hist.reliable
+        and not is_new_extreme
+        and not is_elevated_regime
+        and current_rr is not None
+        and current_rr >= rr_target
+        and live_open_bbo >= s_star_now
+        and s_be_now <= MAX_SANITY_SPREAD_PCT
+    )
+    if immediately_qualifies:
+        active_be = s_be_now
+        active_overrun = overrun_now
+        active_f_exp = f_exp_now
+        recommended_open = max(s_star_now, live_open_bbo - 0.05)
+    else:
+        active_be = s_be_wait
+        active_overrun = overrun_wait
+        active_f_exp = f_exp_wait
+        recommended_open = s_star_wait
+
+    rec_reward = recommended_open - active_be
+    rec_risk = _positive_risk_at(
+        recommended_open,
+        p95_static=p95_static,
+        sigma_robust=hist.sigma_robust,
+        round_trip_fee_pct=round_trip_fee,
+        r_fixed=active_overrun + tail_risk,
+    )
+    rec_rr = (rec_reward / rec_risk) if (rec_reward > 0 and rec_risk > 0) else None
+
+    # 历史触达占比（P2-4：诚实命名，有效样本 >= 24 才输出）
+    exceed_ratio: float | None = None
+    if hist.reliable and len(hist.sorted_bucket_values) >= MIN_HISTORY_BUCKETS_RELIABLE:
+        hits = sum(1 for v in hist.sorted_bucket_values if v >= recommended_open)
+        exceed_ratio = hits / len(hist.sorted_bucket_values) * 100.0
+
+    # 动作评级判定
+    block_card_creation = False
+    warnings: list[str] = []
+    rationale: list[str] = []
+
+    if not isfinite(active_be) or active_be > MAX_SANITY_SPREAD_PCT or recommended_open > MAX_SANITY_SPREAD_PCT:
+        action_zone = "UNATTRACTIVE"
+        block_card_creation = True
+        warnings.append(f"保本线({active_be:.2f}%)或达标开仓点({recommended_open:.2f}%)超过 {MAX_SANITY_SPREAD_PCT:.0f}% 合理上限，已阻断盲建暂停卡")
+    elif hard_blocked:
+        action_zone = "UNATTRACTIVE"
+        warnings.append(non_convergent_reason or "存在硬红灯/退市/不可收敛风险，均值回归假设失效，已熔断三档预设")
+    elif immediately_qualifies:
+        action_zone = "ENTER_NOW"
+        rationale.append(
+            f"当前实时价差 {live_open_bbo:.2f}% 已高于目标 {rr_target:.1f}x 平衡点 {s_star_now:.2f}%（实时 R:R {current_rr:.2f}x）"
+        )
+    else:
+        reachable_cap = max(
+            hist.p95 if hist.p95 is not None else live_open_bbo,
+            hist.hist_max if hist.hist_max is not None else live_open_bbo,
+            live_open_bbo,
+        ) + max(0.50, 1.0 * hist.iqr)
+        if recommended_open <= reachable_cap:
+            action_zone = "WAIT_FOR_EQUILIBRIUM"
+        else:
+            action_zone = "UNATTRACTIVE"
+
+    # 详细告警组装
+    if buy_proj.twap_ramping_warning or sell_proj.twap_ramping_warning:
+        warnings.append("谨防周期初表面费率误导：当前溢价指数偏深，按本周期终值推算净资费将显著恶化")
+    if not hist.reliable:
+        if hist.confidence == "censored":
+            warnings.append(
+                f"历史样本受本地 {hist.censored_below_pct:.1f}% 截断影响且缺少无偏 K 线，回归锚仅为上界；已降级只读并禁用一键预设"
+            )
+        else:
+            warnings.append(
+                f"历史覆盖不足（{hist.bucket_count} 桶 / {hist.coverage_span_minutes / 60.0:.1f}h，需 ≥24 桶且 ≥6h）；已禁止 ENTER_NOW 与一键预设"
+            )
+    if is_new_extreme:
+        warnings.append("当前价差创观测期新极值、缺乏上方历史支撑，动作已封顶为等待观察")
+    if is_elevated_regime:
+        warnings.append("近 4h 基差中枢显著抬升（REGIME_SHIFT_ELEVATED_BASIS），已将回归锚上移并禁止直接 ENTER_NOW")
+    elif hist.regime_shift == "REGIME_SHIFT_NORMALIZING":
+        rationale.append("近 4h 脉冲退潮（REGIME_SHIFT_NORMALIZING），回归锚已切向近 4h 中位数防清仓线高挂")
+    if live_book_width > 1.2:
+        warnings.append(f"当前双腿盘口总宽达 {live_book_width:.2f}%，流动性偏薄，平仓成本显著抬高")
+    if buy_proj.offhours_half_premium or sell_proj.offhours_half_premium:
+        rationale.append("已按 Binance TradFi 休市半溢价制度折算资费外推")
+    if max(abs(buy_proj.premium_index_pct or 0.0), abs(sell_proj.premium_index_pct or 0.0)) >= 8.0:
+        warnings.append("标的处于极端贴水/高溢价区，3x 杠杆下单腿强平距离约 30%，谨防插针强平退化为裸单（liquidation_proximity）")
+
+    rationale.append(
+        f"回归锚 {hist.reversion_anchor_open:.2f}% + 历史平仓宽 {hist.exit_book_width_pct:.2f}% = 统一预期清仓位 {expected_exit:.2f}%；往返滑费 {total_trade_cost:.2f}%，预计持仓 {t_exp:.0f}m 资费项 {active_f_exp:+.2f}%"
+    )
+
+    # 5) 4 档时间窗口现金流摘要
+    first_ev = timeline[0] if timeline else None
+    first_adverse_ev = next((ev for ev in timeline if ev.net_cf_pct < -0.02), None)
+    second_ev = timeline[1] if len(timeline) >= 2 else first_ev
+    horizon_summaries: list[dict[str, Any]] = []
+    if first_ev is not None and first_ev.offset_minutes >= 10.0:
+        horizon_summaries.append({
+            "key": "PRE_SETTLEMENT",
+            "label": f"结算前 ({first_ev.offset_minutes:.0f}m 内)",
+            "hold_minutes": round(max(1.0, first_ev.offset_minutes - 1.0), 1),
+            "net_funding_cf_pct": 0.0,
+            "breakeven_open_pct": round(expected_exit + total_trade_cost, 4),
+        })
+    if first_ev is not None:
+        cf1 = first_ev.cumulative_net_cf_pct
+        horizon_summaries.append({
+            "key": "ONE_HIT",
+            "label": f"过 1 次结算 ({first_ev.offset_minutes:.0f}m)",
+            "hold_minutes": round(first_ev.offset_minutes, 1),
+            "net_funding_cf_pct": round(cf1, 4),
+            "breakeven_open_pct": round(expected_exit + total_trade_cost + _funding_cost_from_cf(cf1), 4),
+        })
+    if second_ev is not None and second_ev is not first_ev:
+        cf2 = second_ev.cumulative_net_cf_pct
+        horizon_summaries.append({
+            "key": "TWO_HITS",
+            "label": f"过 2 次结算 ({second_ev.offset_minutes:.0f}m)",
+            "hold_minutes": round(second_ev.offset_minutes, 1),
+            "net_funding_cf_pct": round(cf2, 4),
+            "breakeven_open_pct": round(expected_exit + total_trade_cost + _funding_cost_from_cf(cf2), 4),
+        })
+    cf_align = _timeline_cumulative_cf(timeline, float(align_hours * 60))
+    horizon_summaries.append({
+        "key": "ALIGNED_CYCLE",
+        "label": f"对齐周期 ({align_hours}h)",
+        "hold_minutes": float(align_hours * 60),
+        "net_funding_cf_pct": round(cf_align, 4),
+        "breakeven_open_pct": round(expected_exit + total_trade_cost + _funding_cost_from_cf(cf_align), 4),
+    })
+
+    # 6) 三档策略预设（P0-4 快枪档严格降级 + P0-1 覆盖不足禁一键 + P1-9 不可收敛熔断）
+    base_one_click_ok = (not hard_blocked) and hist.reliable and (not block_card_creation)
+    base_disable_reason = (
+        non_convergent_reason or "存在硬红灯/不可收敛风险"
+        if hard_blocked
+        else ("历史样本覆盖不足或存在截断，仅只读参考" if not hist.reliable else ("保本线超合理上限" if block_card_creation else ""))
+    )
+
+    presets: list[EquilibriumPreset] = []
+    # 档 1：结算前快枪档（Opus P0-4 严控）
+    if first_ev is not None:
+        scalp_be_ideal = expected_exit + total_trade_cost
+        next_adverse_hit = abs(first_adverse_ev.net_cf_pct) if first_adverse_ev is not None else 0.0
+        cross_be = scalp_be_ideal + next_adverse_hit
+        expected_gross_rev = max(0.0, live_open_bbo - scalp_be_ideal)
+        scalp_open = max(scalp_be_ideal + 0.15, live_open_bbo - 0.05)
+        scalp_reward = scalp_open - scalp_be_ideal
+        scalp_risk = _positive_risk_at(
+            scalp_open,
+            p95_static=p95_static,
+            sigma_robust=hist.sigma_robust,
+            round_trip_fee_pct=round_trip_fee,
+            r_fixed=next_adverse_hit + tail_risk,
+        )
+        deadline_dt = datetime.fromtimestamp(first_ev.at_ms / 1000.0, tz=UTC) - timedelta(minutes=2)
+        deadline_ms = int(deadline_dt.timestamp() * 1000)
+        deadline_text = (deadline_dt + timedelta(hours=8)).strftime("%H:%M") + " CST"
+
+        scalp_ok = base_one_click_ok
+        scalp_reason = base_disable_reason
+        if scalp_ok and first_ev.offset_minutes < 20.0:
+            scalp_ok = False
+            scalp_reason = f"距结算仅 {first_ev.offset_minutes:.0f}m (<20m)，易遇结算前挤兑，禁一键快枪"
+        elif scalp_ok and (buy_proj.near_cap_squeeze or sell_proj.near_cap_squeeze):
+            scalp_ok = False
+            scalp_reason = "存在腿预测费率已达上限 80%+，临近结算易反向走阔挤兑，降级只读"
+        elif scalp_ok and next_adverse_hit > expected_gross_rev * 0.30 and next_adverse_hit > 0.05:
+            scalp_ok = False
+            scalp_reason = f"下次逆风单刀({next_adverse_hit:.2f}%)超过预期收益 30%，漏平后果过重，降级只读"
+
+        presets.append(
+            _build_safe_preset(
+                key="PRE_SETTLEMENT_SCALP",
+                label="结算前快枪",
+                target_rr=None,
+                open_pct=scalp_open,
+                close_pct=expected_exit,
+                breakeven_open_pct=scalp_be_ideal,
+                cross_settlement_breakeven_pct=cross_be,
+                reward_pct=scalp_reward,
+                risk_pct=scalp_risk,
+                allow_one_click=scalp_ok,
+                disabled_reason=scalp_reason,
+                requires_manual_close_ack=True,
+                manual_close_deadline_ms=deadline_ms,
+                manual_close_deadline_text=deadline_text,
+                note=f"必须在 {deadline_text} 前手动平仓（Astro 无定时强平）；万一跨整点保本线升至 {cross_be:.2f}%",
+                strategy_type=strategy_type,
+            )
+        )
+
+    # 档 2：平衡推荐档（用户所选 target_rr）
+    balanced_ok = base_one_click_ok and action_zone != "UNATTRACTIVE"
+    balanced_reason = base_disable_reason or ("当前盈亏比不划算或达标点不可触达" if action_zone == "UNATTRACTIVE" else "")
+    presets.append(
+        _build_safe_preset(
+            key="BALANCED",
+            label=f"平衡推荐 ({rr_target:.1f}x)",
+            target_rr=rr_target,
+            open_pct=recommended_open,
+            close_pct=expected_exit,
+            breakeven_open_pct=active_be,
+            cross_settlement_breakeven_pct=active_be + active_overrun,
+            reward_pct=rec_reward,
+            risk_pct=rec_risk,
+            allow_one_click=balanced_ok,
+            disabled_reason=balanced_reason,
+            note=f"已计入 {t_exp:.0f}m 终值资费与 {t_worst:.0f}m 超时风险预算，按目标 R:R={rr_target:.1f}x 求解",
+            strategy_type=strategy_type,
+        )
+    )
+
+    # 档 3：保守高盈亏比档（min(3.5, target_rr + 0.5 or 3.0)）
+    cons_rr = min(CONSERVATIVE_RR_CAP, max(3.0, rr_target + 0.5))
+    s_cons = _solve_optimal_open_spread(
+        target_rr=cons_rr,
+        breakeven_open_pct=s_be_wait,
+        p95_static=p95_static,
+        sigma_robust=hist.sigma_robust,
+        round_trip_fee_pct=round_trip_fee,
+        r_fixed=overrun_wait + tail_risk,
+    )
+    cons_reward = s_cons - s_be_wait
+    cons_risk = _positive_risk_at(
+        s_cons,
+        p95_static=p95_static,
+        sigma_robust=hist.sigma_robust,
+        round_trip_fee_pct=round_trip_fee,
+        r_fixed=overrun_wait + tail_risk,
+    )
+    cons_ok = base_one_click_ok and s_cons <= MAX_SANITY_SPREAD_PCT and action_zone != "UNATTRACTIVE"
+    cons_reason = base_disable_reason or ("当前路线不划算，保守档暂禁一键带入" if action_zone == "UNATTRACTIVE" else "")
+    presets.append(
+        _build_safe_preset(
+            key="CONSERVATIVE",
+            label=f"保守挂单 ({cons_rr:.1f}x)",
+            target_rr=cons_rr,
+            open_pct=s_cons,
+            close_pct=expected_exit,
+            breakeven_open_pct=s_be_wait,
+            cross_settlement_breakeven_pct=s_be_wait + overrun_wait,
+            reward_pct=cons_reward,
+            risk_pct=cons_risk,
+            allow_one_click=cons_ok,
+            disabled_reason=cons_reason,
+            note=f"挂高位等待脉冲尖刺，目标 R:R={cons_rr:.1f}x（按未知入场保守资费核算）",
+            strategy_type=strategy_type,
+        )
+    )
+
+    # 7) 反手独立闭式博弈与方向裁决
+    reverse_eval = _evaluate_reverse_direction(
+        opp=opp,
+        buy_leg=buy_leg,
+        sell_leg=sell_leg,
+        peer_markets=peer_markets,
+        hist=hist,
+        ladder=ladder,
+        fee_settings=fees,
+        now=current,
+        tail_risk_pct=tail_risk,
+        hard_blocked=hard_blocked,
+        non_convergent_reason=non_convergent_reason,
+        trading_schedule=trading_schedule,
+    )
+    rev_rr = reverse_eval.get("rr_ratio")
+    rev_reward = reverse_eval.get("reward_pct")
+    rev_can = bool(reverse_eval.get("can_recommend"))
+    cur_viable = (not hard_blocked) and action_zone != "UNATTRACTIVE" and (current_rr is not None and current_rr >= 1.2)
+    rev_viable = rev_can and (rev_rr is not None and rev_rr >= 1.2) and (rev_reward is not None and rev_reward > 0.15)
+
+    if hard_blocked:
+        direction_verdict = "NEITHER_ATTRACTIVE"
+    elif rev_viable and (not cur_viable or (current_rr is not None and rev_rr > current_rr + 0.35 and rev_rr >= current_rr * 1.15)):
+        direction_verdict = "REVERSE_BETTER"
+    elif cur_viable and rev_viable:
+        direction_verdict = "BOTH_VIABLE"
+    elif (not hard_blocked) and action_zone in {"ENTER_NOW", "WAIT_FOR_EQUILIBRIUM"}:
+        direction_verdict = "CURRENT_BETTER"
+    else:
+        direction_verdict = "NEITHER_ATTRACTIVE"
+
+    # 8) 同币多所横向 PK
+    cf_1h_cur = _timeline_cumulative_cf(timeline, max(60.0, (first_ev.offset_minutes + 1.0) if first_ev else 60.0))
+    current_pk_row = {
+        "is_current": True,
+        "symbol": opp.symbol.upper(),
+        "buy_exchange": buy_leg.exchange.lower(),
+        "buy_market_type": buy_leg.market_type.value,
+        "buy_raw_symbol": buy_leg.raw_symbol,
+        "buy_hl_dex": buy_leg.dex,
+        "sell_exchange": sell_leg.exchange.lower(),
+        "sell_market_type": sell_leg.market_type.value,
+        "sell_raw_symbol": sell_leg.raw_symbol,
+        "sell_hl_dex": sell_leg.dex,
+        "live_open_pct": round(live_open_bbo, 4),
+        "next_1h_funding_pct": round(cf_1h_cur, 4),
+        "aligned_funding_pct": round(cf_align, 4),
+        "aligned_hours": align_hours,
+        "breakeven_pct": round(active_be, 4),
+        "recommended_open_pct": round(recommended_open, 4),
+        "current_rr": round(current_rr, 2) if current_rr is not None else None,
+        "action_zone": action_zone,
+        "twap_ramping_warning": bool(buy_proj.twap_ramping_warning or sell_proj.twap_ramping_warning),
+    }
+    peer_rows = _build_peer_comparison(
+        opp=opp,
+        buy_leg=buy_leg,
+        sell_leg=sell_leg,
+        peer_markets=peer_markets,
+        baseline=baseline,
+        fee_settings=fees,
+        card_settings=cards,
+        risk_settings=risk_settings,
+        excluded_exchanges=excluded_exchanges,
+        frozen_keys=frozen_keys,
+        now=current,
+        now_s=now_s,
+        target_rr=rr_target,
+        current_row=current_pk_row,
+        trading_schedule=trading_schedule,
+    )
+
+    overall_status = "ok" if (hist.reliable and (ladder is not None and ladder.ok)) else "degraded"
+
+    return EquilibriumAnalysis(
+        status=overall_status,
+        target_rr=rr_target,
+        action_zone=action_zone,
+        direction_verdict=direction_verdict,
+        live_open_spread_pct=live_open_bbo,
+        live_close_spread_pct=live_close_bbo,
+        expected_exit_pct=expected_exit,
+        reversion_anchor_open_pct=hist.reversion_anchor_open,
+        exit_book_width_pct=hist.exit_book_width_pct,
+        breakeven_open_pct=active_be,
+        recommended_open_pct=recommended_open,
+        current_reward_pct=current_reward,
+        current_risk_pct=current_risk,
+        current_rr=current_rr,
+        recommended_reward_pct=rec_reward,
+        recommended_risk_pct=rec_risk,
+        recommended_rr=rec_rr,
+        block_card_creation=block_card_creation,
+        history_reliable=hist.reliable,
+        history_confidence=hist.confidence,
+        coverage_span_minutes=hist.coverage_span_minutes,
+        bucket_count=hist.bucket_count,
+        censored_below_pct=hist.censored_below_pct,
+        historical_exceed_ratio_pct=exceed_ratio,
+        regime_shift=hist.regime_shift,
+        expected_hold_minutes=t_exp,
+        worst_hold_minutes=t_worst,
+        round_trip_fee_pct=round_trip_fee,
+        open_slippage_pct=open_slip,
+        close_slippage_pct=close_slip,
+        total_trade_cost_pct=total_trade_cost,
+        expected_funding_cost_pct=active_f_exp,
+        overrun_funding_risk_pct=active_overrun,
+        tail_risk_pct=tail_risk,
+        buy_leg_funding=buy_proj,
+        sell_leg_funding=sell_proj,
+        funding_timeline=timeline,
+        horizon_summaries=tuple(horizon_summaries),
+        presets=tuple(presets),
+        reverse_evaluation=reverse_eval,
+        peer_comparison=peer_rows,
+        warnings=tuple(dict.fromkeys(warnings)),
+        rationale=tuple(dict.fromkeys(rationale)),
+    )

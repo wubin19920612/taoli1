@@ -48,11 +48,18 @@ import {
   type TriageDepthTier,
   type TriageDossierQuery,
   type TriageDossierResponse,
+  type TriageEquilibriumPreset,
+  type TriageEquilibriumReverseTarget,
   type TriageMuteItem,
   type TriageSignalItem,
   type VenueAnchorEntry
 } from "../api/triage";
-import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
+import {
+  AstroDraftDrawer,
+  buildDossierRouteIdentityKey,
+  type AstroDraftPresetOverride
+} from "../components/triage/AstroDraftDrawer";
+import { TriageEquilibriumCard } from "../components/triage/TriageEquilibriumCard";
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
 import { startAdaptivePoll } from "../utils/pageVisibility";
@@ -230,6 +237,9 @@ export function TriagePage() {
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilter>("ALL");
   const [searchKeyword, setSearchKeyword] = useState("");
   const [hours, setHours] = useState<number>(24);
+  const [targetRr, setTargetRr] = useState<number>(2.0);
+  const [presetOverride, setPresetOverride] = useState<AstroDraftPresetOverride | null>(null);
+  const presetNonceRef = useRef(0);
 
   const [signalsLoading, setSignalsLoading] = useState(false);
   const [signalsError, setSignalsError] = useState<string | null>(null);
@@ -329,13 +339,14 @@ export function TriagePage() {
         setDossier(null);
         setSelectedDraft(null);
         setDrawerOpen(false);
+        setPresetOverride(null);
       }
 
       try {
         const targetHours = opts.hoursOverride ?? hours;
         const [dosResp, draftResp] = await Promise.all([
           getTriageDossier(
-            { ...query, hours: targetHours, force_refresh: opts.forceRefresh },
+            { ...query, hours: targetHours, target_rr: targetRr, force_refresh: opts.forceRefresh },
             controller.signal
           ),
           query.draft_id
@@ -358,7 +369,7 @@ export function TriagePage() {
         if (seq === dossierSeqRef.current) setDossierLoading(false);
       }
     },
-    [hours]
+    [hours, targetRr]
   );
 
   // 监听 URL 变化（PingDeck 深链 / 机会表跳转 / 浏览器前进后退）
@@ -390,13 +401,49 @@ export function TriagePage() {
     };
   }, [loadSignals]);
 
-  // 选中路由或时间窗变化时加载研判单
+  // 选中路由、时间窗或目标 R:R 变化时加载/投影研判单
   useEffect(() => {
     void loadDossier(activeQuery, { hoursOverride: hours });
     return () => {
       dossierAbortRef.current?.abort();
     };
-  }, [activeQuery, hours, loadDossier]);
+  }, [activeQuery, hours, targetRr, loadDossier]);
+
+  // P1-4：切换反手或同币横向 PK 路线时必须构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
+  const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
+    const next: TriageDossierQuery = {
+      signal_id: null,
+      draft_id: null,
+      symbol: target.symbol,
+      pair_type: target.pair_type || "FR",
+      buy_exchange: target.buy_exchange,
+      buy_market_type: target.buy_market_type || "future",
+      sell_exchange: target.sell_exchange,
+      sell_market_type: target.sell_market_type || "future",
+      buy_raw_symbol: target.buy_raw_symbol ?? null,
+      sell_raw_symbol: target.sell_raw_symbol ?? null,
+      buy_hl_dex: target.buy_hl_dex ?? null,
+      sell_hl_dex: target.sell_hl_dex ?? null,
+      strategy_type: target.strategy_type || "SPREAD_REVERSION"
+    };
+    setActiveQuery(next);
+    setSelectedDraft(null);
+    setPresetOverride(null);
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("page", "triage");
+    url.searchParams.set("symbol", target.symbol);
+    url.searchParams.set("pair_type", next.pair_type || "FR");
+    url.searchParams.set("buy_exchange", target.buy_exchange);
+    url.searchParams.set("buy_market_type", next.buy_market_type || "future");
+    url.searchParams.set("sell_exchange", target.sell_exchange);
+    url.searchParams.set("sell_market_type", next.sell_market_type || "future");
+    if (target.buy_raw_symbol) url.searchParams.set("buy_raw_symbol", target.buy_raw_symbol);
+    if (target.sell_raw_symbol) url.searchParams.set("sell_raw_symbol", target.sell_raw_symbol);
+    if (target.buy_hl_dex) url.searchParams.set("buy_hl_dex", target.buy_hl_dex);
+    if (target.sell_hl_dex) url.searchParams.set("sell_hl_dex", target.sell_hl_dex);
+    if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
+    window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+  }, []);
 
   const selectSignal = (sig: TriageSignalItem) => {
     const next: TriageDossierQuery = { signal_id: sig.signal_id };
@@ -1193,7 +1240,10 @@ export function TriagePage() {
                       type="primary"
                       icon={<SafetyCertificateOutlined />}
                       disabled={primaryCtaDisabled}
-                      onClick={() => setDrawerOpen(true)}
+                      onClick={() => {
+                        setPresetOverride(null);
+                        setDrawerOpen(true);
+                      }}
                     >
                       {primaryCtaLabel}
                     </Button>
@@ -1394,6 +1444,42 @@ export function TriagePage() {
                 />
               ) : null}
 
+              {/* 平衡点与盈亏比（R:R）自动评价区块 */}
+              <TriageEquilibriumCard
+                analysis={dossier.equilibrium_analysis}
+                targetRr={targetRr}
+                loading={dossierLoading}
+                onChangeTargetRr={(rr) => {
+                  setPresetOverride(null);
+                  setTargetRr(rr);
+                }}
+                onApplyPreset={(preset: TriageEquilibriumPreset) => {
+                  if (!preset.allow_one_click) return;
+                  if (hasPreloadedDraft) {
+                    message.warning("当前已预载指定草案，为防重复建卡已禁止预设覆写，请先查看当前草案或切换普通路线");
+                    return;
+                  }
+                  const identity = buildDossierRouteIdentityKey(dossier, null);
+                  presetNonceRef.current += 1;
+                  setPresetOverride({
+                    nonce: presetNonceRef.current,
+                    routeIdentityKey: identity,
+                    presetKey: preset.key,
+                    label: preset.label,
+                    targetRr: preset.target_rr,
+                    evidenceTsMs: dossier.generated_at_ms,
+                    open_spread_pct: preset.open_spread_pct,
+                    close_spread_pct: preset.close_spread_pct,
+                    disable_close: preset.disable_close,
+                    strategy_intent: preset.strategy_intent,
+                    requires_manual_close_ack: preset.requires_manual_close_ack,
+                    manual_close_deadline_text: preset.manual_close_deadline_text
+                  });
+                  setDrawerOpen(true);
+                }}
+                onSwitchRoute={selectPureRoute}
+              />
+
               <div className="triage-grid-2">
                 {/* 区块 2：多档真实盘口深度阶梯 */}
                 <Card
@@ -1487,6 +1573,8 @@ export function TriagePage() {
                   <TriageSpreadChart
                     history={dossier.spread_history}
                     currentSpreadPct={dossier.route.open_spread_pct}
+                    breakevenPct={dossier.equilibrium_analysis?.breakeven_open_pct ?? null}
+                    recommendedOpenPct={dossier.equilibrium_analysis?.recommended_open_pct ?? null}
                   />
                 </Card>
 
@@ -1781,7 +1869,11 @@ export function TriagePage() {
         dossier={dossier}
         initialDraft={hasPreloadedDraft ? selectedDraft : null}
         deadlineMs={activeQuery?.deadline_ms ?? null}
-        onClose={() => setDrawerOpen(false)}
+        presetOverride={presetOverride}
+        onClose={() => {
+          setDrawerOpen(false);
+          setPresetOverride(null);
+        }}
         onConfirmed={(result: AstroDraftConfirmResponse) => {
           const cid = result.card_id ?? result.draft.expected_card_id ?? null;
           if (cid) setLastConfirmedCardId(cid);

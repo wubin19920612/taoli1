@@ -44,11 +44,27 @@ import {
 import type { AstroSdkStatus } from "../../api/types";
 import { startAdaptivePoll } from "../../utils/pageVisibility";
 
+export interface AstroDraftPresetOverride {
+  nonce: number;
+  routeIdentityKey: string;
+  presetKey: string;
+  label: string;
+  targetRr: number | null;
+  evidenceTsMs: number;
+  open_spread_pct: number;
+  close_spread_pct: number;
+  disable_close: boolean;
+  strategy_intent: TriageStrategyIntent;
+  requires_manual_close_ack: boolean;
+  manual_close_deadline_text: string;
+}
+
 interface AstroDraftDrawerProps {
   open: boolean;
   dossier: TriageDossierResponse | null;
   initialDraft?: AstroDraftRecord | null;
   deadlineMs?: number | null;
+  presetOverride?: AstroDraftPresetOverride | null;
   onClose: () => void;
   onConfirmed?: (result: AstroDraftConfirmResponse) => void;
 }
@@ -129,7 +145,7 @@ function fmtDiffVal(val: string | boolean): string {
   return val;
 }
 
-function buildRouteIdentityKey(
+export function buildDossierRouteIdentityKey(
   dossier: TriageDossierResponse | null,
   initialDraft: AstroDraftRecord | null
 ): string {
@@ -158,6 +174,7 @@ export function AstroDraftDrawer({
   dossier,
   initialDraft = null,
   deadlineMs = null,
+  presetOverride = null,
   onClose,
   onConfirmed
 }: AstroDraftDrawerProps) {
@@ -176,6 +193,10 @@ export function AstroDraftDrawer({
   const [confirmPairInput, setConfirmPairInput] = useState("");
   const [forceReloadAck, setForceReloadAck] = useState(false);
   const [noDeadlineConfirmed, setNoDeadlineConfirmed] = useState(false);
+  const [appliedPresetNotice, setAppliedPresetNotice] = useState<string | null>(null);
+  const [requiresManualCloseAck, setRequiresManualCloseAck] = useState(false);
+  const [manualCloseDeadlineText, setManualCloseDeadlineText] = useState("");
+  const [manualCloseAck, setManualCloseAck] = useState(false);
   const [confirmLoading, setConfirmLoading] = useState<"dry_run" | "live" | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   const [confirmResult, setConfirmResult] = useState<AstroDraftConfirmResponse | null>(null);
@@ -185,9 +206,10 @@ export function AstroDraftDrawer({
   const previewAbortRef = useRef<AbortController | null>(null);
   const prevOpenRef = useRef(false);
   const prevIdentityRef = useRef<string>("");
+  const lastPresetNonceRef = useRef<number>(0);
 
   const routeIdentityKey = useMemo(
-    () => buildRouteIdentityKey(dossier, initialDraft),
+    () => buildDossierRouteIdentityKey(dossier, initialDraft),
     [dossier, initialDraft]
   );
 
@@ -234,11 +256,63 @@ export function AstroDraftDrawer({
       setConfirmPairInput("");
       setForceReloadAck(false);
       setNoDeadlineConfirmed(false);
+      setAppliedPresetNotice(null);
+      setRequiresManualCloseAck(false);
+      setManualCloseDeadlineText("");
+      setManualCloseAck(false);
       setConfirmError(null);
       setConfirmResult(null);
       setNowMs(Date.now());
     }
   }, [open, routeIdentityKey, dossier, initialDraft]);
+
+  // P1-5 / P1-10 安全预设覆写：保持 routeIdentityKey 不可变，严格校验路线与证据时间戳一致、未预载旧草案/未锁定、无在途提交，并立即作废旧预览
+  useEffect(() => {
+    if (!open || !presetOverride) return;
+    if (presetOverride.nonce === lastPresetNonceRef.current) return;
+    if (presetOverride.routeIdentityKey !== routeIdentityKey) return;
+    if (dossier && presetOverride.evidenceTsMs !== dossier.generated_at_ms) return;
+    const hasPreloadedInitialDraft = Boolean(initialDraft);
+    const lockedUnknown = Boolean(
+      (previewDraft && (previewDraft.status === "unknown" || previewDraft.status === "submitting")) ||
+      (initialDraft && (initialDraft.status === "unknown" || initialDraft.status === "submitting"))
+    );
+    const alreadyConfirmed = Boolean(
+      (previewDraft && previewDraft.status === "confirmed") ||
+      (initialDraft && initialDraft.status === "confirmed")
+    );
+    if (
+      hasPreloadedInitialDraft ||
+      isStaticHmacDraft ||
+      lockedUnknown ||
+      alreadyConfirmed ||
+      confirmLoading !== null ||
+      confirmResult !== null
+    ) {
+      return;
+    }
+    lastPresetNonceRef.current = presetOverride.nonce;
+    cancelPendingPreview();
+    setForm((prev) => ({
+      ...prev,
+      open_spread_pct: presetOverride.open_spread_pct,
+      close_spread_pct: presetOverride.close_spread_pct,
+      disable_close: presetOverride.disable_close || presetOverride.open_spread_pct < 0,
+      strategy_intent: presetOverride.strategy_intent
+    }));
+    setPreviewDraft(null);
+    setPreviewError(null);
+    setConflictDetail(null);
+    setConfirmPairInput("");
+    setForceReloadAck(false);
+    setConfirmError(null);
+    setAppliedPresetNotice(
+      `已套用平衡点预设「${presetOverride.label}」：开 ${presetOverride.open_spread_pct.toFixed(2)}% / 清 ${presetOverride.close_spread_pct.toFixed(2)}%`
+    );
+    setRequiresManualCloseAck(presetOverride.requires_manual_close_ack);
+    setManualCloseDeadlineText(presetOverride.manual_close_deadline_text);
+    setManualCloseAck(false);
+  }, [open, presetOverride, routeIdentityKey, dossier, initialDraft, isStaticHmacDraft, previewDraft, confirmLoading, confirmResult]);
 
   // 卸载时中止在途预览请求
   useEffect(() => {
@@ -348,6 +422,7 @@ export function AstroDraftDrawer({
     && form.min_notional <= form.max_notional
     && form.max_notional <= form.max_trade_usdt
     && isPositiveFinite(form.leverage)
+    && (!requiresManualCloseAck || manualCloseAck)
   );
 
   const applySizingPreset = (preset: "conservative" | "global") => {
@@ -834,6 +909,28 @@ export function AstroDraftDrawer({
             ) : null}
             {notionalExceedsMaxTrade ? (
               <Alert type="error" showIcon message="单笔最大额不能大于总仓位上限" />
+            ) : null}
+
+            {appliedPresetNotice ? (
+              <Alert type="info" showIcon message={appliedPresetNotice} />
+            ) : null}
+            {requiresManualCloseAck ? (
+              <Alert
+                type="warning"
+                showIcon
+                message="快枪档手动强平确认（必填）"
+                description={
+                  <Checkbox
+                    checked={manualCloseAck}
+                    disabled={isDraftUnknown}
+                    onChange={(e) => setManualCloseAck(e.target.checked)}
+                  >
+                    我已知悉 Astro 无按时间自动平仓功能，必须在{" "}
+                    <strong>{manualCloseDeadlineText || "下次整点结算前"}</strong>{" "}
+                    手动平仓，否则将承担跨整点逆风资费。
+                  </Checkbox>
+                }
+              />
             ) : null}
 
             <Space>

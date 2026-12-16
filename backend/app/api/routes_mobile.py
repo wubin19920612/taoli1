@@ -568,6 +568,7 @@ async def mobile_triage_dossier(
     sell_hl_dex: str | None = Query(default=None),
     strategy_type: str = Query(default="SPREAD_REVERSION"),
     hours: int = Query(default=24, ge=6, le=72),
+    target_rr: float = Query(default=2.0, ge=1.0, le=5.0),
     force_refresh: bool = Query(default=False),
 ):
     """只读一屏研判单（丢机未解锁态仅可看只读证据与推荐参数，零写库、零写 Astro）。"""
@@ -588,7 +589,11 @@ async def mobile_triage_dossier(
         strategy_type=strategy_type,
     )
     return await _triage_service(request).build_dossier(
-        request.app.state, spec, hours=hours, force_refresh=force_refresh
+        request.app.state,
+        spec,
+        hours=hours,
+        target_rr=target_rr,
+        force_refresh=force_refresh,
     )
 
 

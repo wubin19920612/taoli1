@@ -123,6 +123,14 @@ class GateAdapter(ExchangeAdapter):
             if interval_seconds is None:
                 interval_seconds = parse_float(contract_metadata.get("funding_interval"))
             interval_hours = int(interval_seconds / 3600) if interval_seconds else 8
+            raw_limit = parse_float(contract_metadata.get("funding_rate_limit"))
+            if raw_limit is None:
+                cap_ratio = parse_float(contract_metadata.get("funding_cap_ratio"))
+                maint_rate = parse_float(contract_metadata.get("maintenance_rate"))
+                if cap_ratio is not None and maint_rate is not None and cap_ratio > 0 and maint_rate > 0:
+                    raw_limit = cap_ratio * maint_rate
+            cap_pct = abs(raw_limit) * 100 if raw_limit is not None and raw_limit > 0 else None
+            floor_pct = -cap_pct if cap_pct is not None else None
             next_time = parse_datetime_seconds(item.get("funding_next_apply")) or next_aligned_funding_time(
                 now,
                 interval_hours,
@@ -140,6 +148,8 @@ class GateAdapter(ExchangeAdapter):
                 "funding_next_rate_pct": indicative * 100 if indicative is not None else None,
                 "funding_interval_hours": interval_hours,
                 "funding_next_time": next_time,
+                "funding_cap_pct": cap_pct,
+                "funding_floor_pct": floor_pct,
                 "mark_price": parse_float(item.get("mark_price")),
                 "index_price": parse_float(item.get("index_price")),
                 "timestamp": now,

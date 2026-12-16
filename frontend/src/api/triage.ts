@@ -249,6 +249,186 @@ export interface RecommendedAstroParams {
   rationale: string[];
   warnings: string[];
   global_defaults?: RecommendedGlobalDefaults;
+  equilibrium_open_pct?: number | null;
+  equilibrium_close_pct?: number | null;
+}
+
+export type TriageEquilibriumActionZone = "ENTER_NOW" | "WAIT_FOR_EQUILIBRIUM" | "UNATTRACTIVE";
+export type TriageEquilibriumDirectionVerdict =
+  | "CURRENT_BETTER"
+  | "REVERSE_BETTER"
+  | "BOTH_VIABLE"
+  | "NEITHER_ATTRACTIVE";
+
+export interface TriageEquilibriumLegFunding {
+  exchange: string;
+  market_type: string;
+  side: "long" | "short" | string;
+  interval_hours: number | null;
+  next_settlement_ms: number | null;
+  minutes_to_settlement: number | null;
+  progress_ratio: number;
+  reported_rate_pct: number | null;
+  projected_current_rate_pct: number;
+  steady_rate_pct: number;
+  premium_index_pct: number | null;
+  premium_source: string;
+  cap_pct: number | null;
+  floor_pct: number | null;
+  cap_source: string;
+  formula_family: string;
+  current_locked: boolean;
+  twap_ramping_warning: boolean;
+  offhours_half_premium: boolean;
+  near_cap_squeeze: boolean;
+  interval_rebound_warning: boolean;
+  notional_weight: number;
+}
+
+export interface TriageEquilibriumTimelineEvent {
+  offset_minutes: number;
+  at_ms: number;
+  buy_leg_settled: boolean;
+  sell_leg_settled: boolean;
+  buy_leg_rate_pct: number | null;
+  sell_leg_rate_pct: number | null;
+  buy_leg_cf_pct: number;
+  sell_leg_cf_pct: number;
+  net_cf_pct: number;
+  cumulative_net_cf_pct: number;
+}
+
+export interface TriageEquilibriumHorizon {
+  key: string;
+  label: string;
+  hold_minutes: number;
+  net_funding_cf_pct: number;
+  breakeven_open_pct: number;
+}
+
+export interface TriageEquilibriumPreset {
+  key: "PRE_SETTLEMENT_SCALP" | "BALANCED" | "CONSERVATIVE" | string;
+  label: string;
+  target_rr: number | null;
+  open_spread_pct: number;
+  close_spread_pct: number;
+  disable_close: boolean;
+  strategy_intent: TriageStrategyIntent;
+  breakeven_open_pct: number;
+  cross_settlement_breakeven_pct: number;
+  expected_reward_pct: number;
+  risk_budget_pct: number;
+  rr_ratio: number | null;
+  allow_one_click: boolean;
+  disabled_reason: string;
+  requires_manual_close_ack: boolean;
+  manual_close_deadline_ms: number | null;
+  manual_close_deadline_text: string;
+  note: string;
+}
+
+export interface TriageEquilibriumReverseTarget {
+  symbol: string;
+  pair_type: string;
+  buy_exchange: string;
+  buy_market_type: string;
+  buy_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_exchange: string;
+  sell_market_type: string;
+  sell_raw_symbol?: string | null;
+  sell_hl_dex?: string | null;
+  strategy_type: string;
+}
+
+export interface TriageEquilibriumReverseEval {
+  status: string;
+  can_recommend: boolean;
+  label: string;
+  live_reverse_open_pct: number | null;
+  hold_minutes: number | null;
+  projected_1h_cf_pct?: number | null;
+  projected_funding_cf_pct: number | null;
+  trade_cost_pct?: number | null;
+  reverse_open_slippage_pct?: number | null;
+  reverse_min_depth_usdt?: number | null;
+  reward_pct: number | null;
+  risk_pct: number | null;
+  rr_ratio: number | null;
+  reverse_target_query: TriageEquilibriumReverseTarget | null;
+  warnings: string[];
+}
+
+export interface TriageEquilibriumPeerRow {
+  is_current: boolean;
+  symbol: string;
+  buy_exchange: string;
+  buy_market_type: string;
+  buy_raw_symbol?: string | null;
+  buy_hl_dex?: string | null;
+  sell_exchange: string;
+  sell_market_type: string;
+  sell_raw_symbol?: string | null;
+  sell_hl_dex?: string | null;
+  live_open_pct: number;
+  next_1h_funding_pct: number;
+  aligned_funding_pct: number;
+  aligned_hours: number;
+  breakeven_pct: number;
+  recommended_open_pct: number;
+  current_rr: number | null;
+  action_zone: TriageEquilibriumActionZone | string;
+  twap_ramping_warning: boolean;
+}
+
+export interface TriageEquilibriumAnalysis {
+  status: TriageSectionStatus;
+  target_rr: number;
+  allowed_target_rr?: number[];
+  action_zone?: TriageEquilibriumActionZone | string;
+  direction_verdict?: TriageEquilibriumDirectionVerdict | string;
+  live_open_spread_pct?: number | null;
+  live_close_spread_pct?: number | null;
+  expected_exit_pct?: number | null;
+  reversion_anchor_open_pct?: number | null;
+  exit_book_width_pct?: number | null;
+  breakeven_open_pct?: number | null;
+  recommended_open_pct?: number | null;
+  current_reward_pct?: number | null;
+  current_risk_pct?: number | null;
+  current_rr?: number | null;
+  recommended_reward_pct?: number | null;
+  recommended_risk_pct?: number | null;
+  recommended_rr?: number | null;
+  block_card_creation?: boolean;
+  history_reliable?: boolean;
+  history_confidence?: string;
+  coverage_span_minutes?: number;
+  bucket_count?: number;
+  censored_below_pct?: number | null;
+  historical_exceed_ratio_pct?: number | null;
+  regime_shift?: string;
+  expected_hold_minutes?: number;
+  worst_hold_minutes?: number;
+  cost_breakdown?: {
+    round_trip_fee_pct: number;
+    open_slippage_pct: number;
+    close_slippage_pct: number;
+    total_trade_cost_pct: number;
+    expected_funding_cost_pct: number;
+    overrun_funding_risk_pct: number;
+    tail_risk_pct: number;
+  };
+  buy_leg_funding?: TriageEquilibriumLegFunding;
+  sell_leg_funding?: TriageEquilibriumLegFunding;
+  funding_timeline?: TriageEquilibriumTimelineEvent[];
+  horizon_summaries?: TriageEquilibriumHorizon[];
+  presets?: TriageEquilibriumPreset[];
+  reverse_evaluation?: TriageEquilibriumReverseEval;
+  peer_comparison?: TriageEquilibriumPeerRow[];
+  warnings?: string[];
+  rationale?: string[];
+  error?: string;
 }
 
 export interface AstroExistingCardBrief {
@@ -314,6 +494,7 @@ export interface TriageDossierResponse {
     hard_flags: TriageRedFlag[];
     soft_warnings: TriageRedFlag[];
   };
+  equilibrium_analysis?: TriageEquilibriumAnalysis | null;
   depth_ladder: TriageDepthBlock;
   venue_anchor: TriageVenueAnchorBlock;
   spread_history: TriageSpreadHistoryBlock;
@@ -337,6 +518,7 @@ export interface TriageDossierQuery {
   strategy_type?: string | null;
   deadline_ms?: number | null;
   hours?: number;
+  target_rr?: number;
   force_refresh?: boolean;
 }
 
@@ -633,6 +815,7 @@ export function getTriageDossier(
       sell_hl_dex: query.sell_hl_dex,
       strategy_type: query.strategy_type,
       hours: query.hours,
+      target_rr: query.target_rr,
       force_refresh: query.force_refresh ? true : undefined
     },
     signal

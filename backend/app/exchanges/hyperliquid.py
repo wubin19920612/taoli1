@@ -400,6 +400,7 @@ class HyperliquidAdapter(ExchangeAdapter):
                 continue
             symbol, base, quote = normalize_usdt_symbol(f"{base_coin}USDT")
             funding = parse_float(item.get("funding"))
+            premium = parse_float(item.get("premium"))
             dex = raw_coin.split(":", 1)[0].strip().lower() if ":" in raw_coin else "main"
             rows.append(
                 MarketSnapshot(
@@ -415,6 +416,9 @@ class HyperliquidAdapter(ExchangeAdapter):
                     volume_24h_usdt=parse_float(item.get("dayNtlVlm")),
                     funding_rate_pct=funding * 100 if funding is not None else None,
                     funding_interval_hours=1,
+                    funding_cap_pct=4.0,
+                    funding_floor_pct=-4.0,
+                    premium_index_pct=premium * 100 if premium is not None else None,
                     mark_price=parse_float(item.get("markPx")),
                     index_price=parse_float(item.get("oraclePx")),
                     timestamp=now,

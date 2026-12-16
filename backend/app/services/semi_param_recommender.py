@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import floor, isfinite
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from app.services.triage_equilibrium import EquilibriumAnalysis
 
 from app.models.astro import AstroFuturesCardType
 from app.models.market import MarketType
@@ -42,6 +45,8 @@ class RecommendedAstroParams:
     regression_value: str = "1"
     can_create_paused: bool = True
     global_defaults: dict[str, Any] = field(default_factory=dict)
+    equilibrium_open_pct: float | None = None
+    equilibrium_close_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +68,8 @@ class RecommendedAstroParams:
             "rationale": list(self.rationale),
             "warnings": list(self.warnings),
             "global_defaults": dict(self.global_defaults),
+            "equilibrium_open_pct": round(self.equilibrium_open_pct, 4) if self.equilibrium_open_pct is not None else None,
+            "equilibrium_close_pct": round(self.equilibrium_close_pct, 4) if self.equilibrium_close_pct is not None else None,
         }
 
 
@@ -105,6 +112,7 @@ def recommend_astro_params(
     hl_gc_supported: bool = True,
     min_net_edge_pct: float = 0.15,
     max_leverage_limit: int = 10,
+    equilibrium: EquilibriumAnalysis | None = None,
 ) -> RecommendedAstroParams:
     """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
     settings = card_settings or AstroCardSettings()
@@ -172,6 +180,17 @@ def recommend_astro_params(
 
     # 4) 按策略推导开/清仓线与 disableClose
     strategy_intent = "SPREAD_REVERSION"
+    eq_open_out: float | None = None
+    eq_close_out: float | None = None
+    if equilibrium is not None and equilibrium.status in {"ok", "degraded"}:
+        if isfinite(equilibrium.recommended_open_pct):
+            eq_open_out = round(equilibrium.recommended_open_pct, 4)
+        if isfinite(equilibrium.expected_exit_pct):
+            eq_close_out = round(equilibrium.expected_exit_pct, 4)
+        if equilibrium.block_card_creation:
+            can_create_paused = False
+            warnings.append("平衡点引擎判定保本线或目标开仓价差超出合理上限（>30%），已阻断半自动建暂停卡")
+
     if strategy_type == "FUNDING_CARRY":
         strategy_intent = "REVERSE_FUNDING_CAPTURE"
         open_pct = round(vwap_open - 0.03, 4)
@@ -185,20 +204,67 @@ def recommend_astro_params(
             if close_pct >= open_pct:
                 close_pct = round(open_pct - 0.50, 4)
             rationale.append("资费套利模式：默认锁定禁止自动清仓，待吃满目标资费周期后再手动设清仓线退出")
+        if equilibrium is not None and equilibrium.status in {"ok", "degraded"}:
+            if (equilibrium.current_rr is None or equilibrium.current_rr < 1.0) or equilibrium.current_reward_pct <= 0:
+                warnings.append(
+                    "平衡点引擎警示：当前资费套利预期盈亏比 < 1.0 或呈负期望，且本模式无自动退出机制，一旦资费翻转将持续流血"
+                )
     else:
         # SPREAD_REVERSION / EVENT_DRIVEN 价差回归
-        base_close = settings.close_position_floor_pct + unfavorable_funding * settings.unfavorable_funding_weight
-        if baseline is not None and baseline.p50 is not None and isfinite(baseline.p50):
-            base_close = max(base_close, baseline.p50 + 0.05)
-            rationale.append(f"清仓线参考 24h 中位数 {baseline.p50:.2f}% + 0.05% 回归留余")
+        use_eq_exit = (
+            equilibrium is not None
+            and equilibrium.status in {"ok", "degraded"}
+            and isfinite(equilibrium.expected_exit_pct)
+            and isfinite(equilibrium.breakeven_open_pct)
+        )
+        if use_eq_exit and equilibrium is not None:
+            # P0-5 同源统一：推荐器清仓线严格等于平衡点引擎预期退出线 S_exit* = A + W_exit
+            close_pct = round(equilibrium.expected_exit_pct, 4)
+            rationale.append(
+                f"清仓线与平衡点引擎同源统一为 {close_pct:.2f}%（回归锚 {equilibrium.reversion_anchor_open_pct:.2f}% + 历史平仓宽 {equilibrium.exit_book_width_pct:.2f}%）"
+            )
         else:
-            rationale.append(f"清仓线按归零底线 + 逆风资费补偿设为 {base_close:.2f}%")
-        close_pct = round(base_close, 4)
+            base_close = settings.close_position_floor_pct + unfavorable_funding * settings.unfavorable_funding_weight
+            if baseline is not None and baseline.p50 is not None and isfinite(baseline.p50):
+                base_close = max(base_close, baseline.p50 + 0.05)
+                rationale.append(f"清仓线参考 24h 中位数 {baseline.p50:.2f}% + 0.05% 回归留余")
+            else:
+                rationale.append(f"清仓线按归零底线 + 逆风资费补偿设为 {base_close:.2f}%")
+            close_pct = round(base_close, 4)
 
         # 防追低烂价差：开仓线不得低于「清仓线 + 双边手续费 + 最小净利门槛」
         profitable_floor = close_pct + fees_pct + max(0.05, min_net_edge_pct)
+        if use_eq_exit and equilibrium is not None:
+            # P1-1 无条件保本底线护栏（即使 UNATTRACTIVE 也绝不放出低于终值资费保本线的自杀开仓线）
+            eq_floor = equilibrium.breakeven_open_pct + max(0.05, min_net_edge_pct)
+            if eq_floor > profitable_floor:
+                profitable_floor = eq_floor
+                rationale.append(
+                    f"开仓底线已计入预计持仓 {equilibrium.expected_hold_minutes:.0f}m 终值资费保本线（{equilibrium.breakeven_open_pct:.2f}%）"
+                )
+            if equilibrium.action_zone == "UNATTRACTIVE":
+                warnings.append(
+                    f"平衡点引擎判为不划算（UNATTRACTIVE，保本线 {equilibrium.breakeven_open_pct:.2f}%）；默认开仓线已强抬至保本底线之上防止逆风割肉"
+                )
+
         candidate_open = vwap_open - 0.05
-        if candidate_open < profitable_floor:
+        if (
+            use_eq_exit
+            and equilibrium is not None
+            and equilibrium.history_reliable
+            and equilibrium.action_zone in {"ENTER_NOW", "WAIT_FOR_EQUILIBRIUM"}
+            and isfinite(equilibrium.recommended_open_pct)
+        ):
+            target_open = max(profitable_floor, equilibrium.recommended_open_pct)
+            open_pct = round(target_open, 4)
+            rationale.append(
+                f"开仓线按目标 R:R={equilibrium.target_rr:.1f}x 平衡点设为 {open_pct:.2f}%（实时价差 {live_spread:.2f}%）"
+            )
+            if open_pct > live_spread:
+                warnings.append("推荐平衡开仓位高于当前实时价差，建卡并开启后将挂单等待价差走阔")
+            else:
+                warnings.append("按当前实时价差，后续一旦手动开启该卡将立即满足开仓条件")
+        elif candidate_open < profitable_floor:
             open_pct = round(profitable_floor, 4)
             rationale.append(
                 f"实时盘口已回落（{vwap_open:.2f}%），开仓线守住成本+净利底线 {open_pct:.2f}% 不追低"
@@ -314,4 +380,6 @@ def recommend_astro_params(
         regression_value=regression_value,
         can_create_paused=can_create_paused,
         global_defaults=global_defaults,
+        equilibrium_open_pct=eq_open_out,
+        equilibrium_close_pct=eq_close_out,
     )

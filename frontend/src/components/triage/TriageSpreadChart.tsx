@@ -5,6 +5,8 @@ import type { TriageSpreadHistoryBlock } from "../../api/triage";
 interface TriageSpreadChartProps {
   history: TriageSpreadHistoryBlock;
   currentSpreadPct: number | null;
+  breakevenPct?: number | null;
+  recommendedOpenPct?: number | null;
 }
 
 function fmtPct(v: number | null | undefined): string {
@@ -19,7 +21,12 @@ function fmtTimeShort(ms: number): string {
   return `${hh}:${mm}`;
 }
 
-export function TriageSpreadChart({ history, currentSpreadPct }: TriageSpreadChartProps) {
+export function TriageSpreadChart({
+  history,
+  currentSpreadPct,
+  breakevenPct = null,
+  recommendedOpenPct = null
+}: TriageSpreadChartProps) {
   const stats = history.stats ?? {};
   const baseline = history.baseline;
   const p10 = stats.p10 ?? baseline?.p10 ?? null;
@@ -64,6 +71,15 @@ export function TriageSpreadChart({ history, currentSpreadPct }: TriageSpreadCha
       .join(" ");
 
     const last = pts[pts.length - 1];
+    // P2-2 防挤压护栏：Y 轴 domain 绝不纳入 BE / S*，落在可视范围内画虚线，超出范围改用顶/底角标提示
+    const inRange = (v: number | null | undefined): v is number =>
+      typeof v === "number" && Number.isFinite(v) && v >= minY && v <= maxY;
+    const outOfRange = (v: number | null | undefined): "above" | "below" | null => {
+      if (typeof v !== "number" || !Number.isFinite(v)) return null;
+      if (v > maxY) return "above";
+      if (v < minY) return "below";
+      return null;
+    };
     return {
       width,
       height,
@@ -82,10 +98,14 @@ export function TriageSpreadChart({ history, currentSpreadPct }: TriageSpreadCha
       p50Y: typeof p50 === "number" ? mapY(p50) : null,
       p90Y: typeof p90 === "number" ? mapY(p90) : null,
       curY: typeof currentSpreadPct === "number" && Number.isFinite(currentSpreadPct) ? mapY(currentSpreadPct) : null,
+      beY: inRange(breakevenPct) ? mapY(breakevenPct) : null,
+      beOut: outOfRange(breakevenPct),
+      recY: inRange(recommendedOpenPct) ? mapY(recommendedOpenPct) : null,
+      recOut: outOfRange(recommendedOpenPct),
       lastX: mapX(last[0]),
       lastY: mapY(last[1])
     };
-  }, [history.points, currentSpreadPct, p10, p50, p90]);
+  }, [history.points, currentSpreadPct, p10, p50, p90, breakevenPct, recommendedOpenPct]);
 
   const sourceLabel =
     history.source === "local_opportunity_history" || history.source === "opportunity_history"
@@ -109,6 +129,16 @@ export function TriageSpreadChart({ history, currentSpreadPct }: TriageSpreadCha
         <span>样本 <strong>{sampleCount}</strong></span>
         <Tag>{sourceLabel}</Tag>
         {baseline?.new_listing_no_baseline ? <Tag color="orange">新币/基线不足 30m</Tag> : null}
+        {geometry?.beOut ? (
+          <Tag color="orange">
+            BE {fmtPct(breakevenPct)} {geometry.beOut === "above" ? "↑ 超出历史视窗" : "↓ 低于历史视窗"}
+          </Tag>
+        ) : null}
+        {geometry?.recOut ? (
+          <Tag color="red">
+            S* {fmtPct(recommendedOpenPct)} {geometry.recOut === "above" ? "↑ 超出历史视窗" : "↓ 低于历史视窗"}
+          </Tag>
+        ) : null}
       </div>
 
       {geometry ? (
@@ -143,6 +173,28 @@ export function TriageSpreadChart({ history, currentSpreadPct }: TriageSpreadCha
               y1={geometry.curY}
               y2={geometry.curY}
               className="triage-sparkline-current"
+            />
+          ) : null}
+          {geometry.beY !== null ? (
+            <line
+              x1={geometry.padL}
+              x2={geometry.width - geometry.padR}
+              y1={geometry.beY}
+              y2={geometry.beY}
+              stroke="#d97706"
+              strokeWidth={1.2}
+              strokeDasharray="4 3"
+            />
+          ) : null}
+          {geometry.recY !== null ? (
+            <line
+              x1={geometry.padL}
+              x2={geometry.width - geometry.padR}
+              y1={geometry.recY}
+              y2={geometry.recY}
+              stroke="#16a34a"
+              strokeWidth={1.4}
+              strokeDasharray="5 3"
             />
           ) : null}
           <path d={geometry.pathD} className="triage-sparkline-line" />

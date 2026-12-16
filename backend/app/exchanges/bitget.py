@@ -115,6 +115,14 @@ class BitgetAdapter(ExchangeAdapter):
             next_time = parse_datetime_ms(item.get("nextUpdate"))
             funding_rate = parse_float(item.get("fundingRate"))
             interval_hours = parse_float(item.get("fundingRateInterval"))
+            max_rate = parse_float(item.get("maxFundingRate"))
+            min_rate = parse_float(item.get("minFundingRate"))
+            cap_pct = max_rate * 100 if max_rate is not None else None
+            floor_pct = min_rate * 100 if min_rate is not None else None
+            if cap_pct is not None and floor_pct is None:
+                floor_pct = -abs(cap_pct)
+            elif floor_pct is not None and cap_pct is None:
+                cap_pct = abs(floor_pct)
             enriched.append(
                 row.model_copy(
                     update={
@@ -122,6 +130,8 @@ class BitgetAdapter(ExchangeAdapter):
                         "funding_next_rate_pct": None,
                         "funding_interval_hours": int(interval_hours) if interval_hours is not None else row.funding_interval_hours,
                         "funding_next_time": next_time,
+                        "funding_cap_pct": cap_pct,
+                        "funding_floor_pct": floor_pct,
                         "contract_size_multiplier": contract_multipliers.get(
                             row.raw_symbol
                         ),

@@ -66,6 +66,12 @@ class NotionalLadderResult:
     tiers: tuple[NotionalTierEvaluation, ...]
     blockers: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    # 零额外网络开销顺手计算的反向 500U 档真实盘口（买原卖腿 asks，卖原买腿 bids），供反手滑点与流动性评估使用
+    reverse_ref_notional_usdt: float | None = None
+    reverse_buy_vwap: float | None = None
+    reverse_sell_vwap: float | None = None
+    reverse_fully_filled: bool = False
+    reverse_min_depth_usdt: float | None = None
 
 
 DEFAULT_LADDER_NOTIONALS: tuple[float, ...] = (200.0, 500.0, 1000.0, 3000.0)
@@ -395,6 +401,19 @@ class OrderBookDepthValidator:
             max_pos_usdt = _max_positive_edge_notional(
                 buy_book.asks, sell_book.bids, band_pct=band_pct, cost_pct=cost
             )
+            # 复用同一次获取的双腿完整盘口，免费计算反向 500U 档（买原卖腿 asks / 卖原买腿 bids）
+            rev_ref_notional = min(normalized_notionals, key=lambda n: abs(n - 500.0)) if normalized_notionals else 500.0
+            rev_buy_fill = _fill_quote_notional(sell_book.asks, rev_ref_notional, side="ask", band_pct=band_pct)
+            rev_sell_fill = _fill_quote_notional(buy_book.bids, rev_ref_notional, side="bid", band_pct=band_pct)
+            rev_fully_filled = (
+                rev_buy_fill.filled_usdt + EPSILON >= rev_ref_notional
+                and rev_sell_fill.filled_usdt + EPSILON >= rev_ref_notional
+                and rev_buy_fill.vwap is not None
+                and rev_sell_fill.vwap is not None
+                and rev_buy_fill.vwap > 0
+                and rev_sell_fill.vwap > 0
+            )
+            rev_min_depth = min(rev_buy_fill.depth_usdt, rev_sell_fill.depth_usdt)
             result = NotionalLadderResult(
                 ok=True,
                 fetched_at_ms=fetched_at_ms,
@@ -408,6 +427,11 @@ class OrderBookDepthValidator:
                 tiers=tuple(tiers),
                 blockers=(),
                 warnings=tuple(warnings),
+                reverse_ref_notional_usdt=rev_ref_notional,
+                reverse_buy_vwap=rev_buy_fill.vwap,
+                reverse_sell_vwap=rev_sell_fill.vwap,
+                reverse_fully_filled=rev_fully_filled,
+                reverse_min_depth_usdt=rev_min_depth,
             )
             if self.ladder_cache_ttl_seconds > 0:
                 self._ladder_cache[cache_key] = (monotonic(), result)

@@ -2154,6 +2154,10 @@ class OpportunityHistoryRepository:
         symbol: str | None = None,
         opportunity_id: str | None = None,
         type: str | None = None,
+        buy_exchange: str | None = None,
+        sell_exchange: str | None = None,
+        buy_market_type: str | None = None,
+        sell_market_type: str | None = None,
         since=None,
         limit: int = 1000,
         include_invalid: bool = False,
@@ -2171,6 +2175,18 @@ class OpportunityHistoryRepository:
         if type:
             clauses.append("type = ?")
             params.append(type)
+        if buy_exchange:
+            clauses.append("LOWER(buy_exchange) = ?")
+            params.append(buy_exchange.strip().lower())
+        if sell_exchange:
+            clauses.append("LOWER(sell_exchange) = ?")
+            params.append(sell_exchange.strip().lower())
+        if buy_market_type:
+            clauses.append("LOWER(buy_market_type) = ?")
+            params.append(buy_market_type.strip().lower())
+        if sell_market_type:
+            clauses.append("LOWER(sell_market_type) = ?")
+            params.append(sell_market_type.strip().lower())
         if since:
             clauses.append("observed_at >= ?")
             params.append(since.isoformat())

@@ -38,6 +38,10 @@ def okx_ticker_volume_24h_usdt(item: dict, market_type: MarketType) -> float | N
 class OKXAdapter(ExchangeAdapter):
     name = "okx"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._last_known_intervals: dict[str, int] = {}
+
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload = await self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SPOT")
         return self._parse_tickers(payload.get("data", []), MarketType.SPOT)
@@ -52,9 +56,19 @@ class OKXAdapter(ExchangeAdapter):
             item = funding_by_symbol.get(row.raw_symbol, {})
             funding = parse_float(item.get("fundingRate"))
             next_funding = parse_float(item.get("nextFundingRate"))
+            max_funding = parse_float(item.get("maxFundingRate"))
+            min_funding = parse_float(item.get("minFundingRate"))
+            premium = parse_float(item.get("premium"))
+            formula_type_raw = item.get("formulaType")
+            formula_type = str(formula_type_raw).strip() if isinstance(formula_type_raw, str) and formula_type_raw.strip() else None
+            method_raw = item.get("method")
+            method = str(method_raw).strip() if isinstance(method_raw, str) and method_raw.strip() else None
             funding_time = parse_datetime_ms(item.get("fundingTime"))
             next_funding_time = parse_datetime_ms(item.get("nextFundingTime"))
-            interval_hours = _funding_interval_hours(funding_time, next_funding_time) or 8
+            inferred_interval = _funding_interval_hours(funding_time, next_funding_time)
+            if inferred_interval is not None:
+                self._last_known_intervals[row.raw_symbol] = inferred_interval
+            interval_hours = inferred_interval or self._last_known_intervals.get(row.raw_symbol) or 8
             if next_funding is not None:
                 resolved_next_time = next_funding_time or funding_time
             elif funding is not None:
@@ -65,6 +79,12 @@ class OKXAdapter(ExchangeAdapter):
                     or next_funding_time
                     or next_aligned_funding_time(utc_now(), interval_hours)
                 )
+            cap_pct = max_funding * 100 if max_funding is not None else None
+            floor_pct = min_funding * 100 if min_funding is not None else None
+            if cap_pct is not None and floor_pct is None:
+                floor_pct = -abs(cap_pct)
+            elif floor_pct is not None and cap_pct is None:
+                cap_pct = abs(floor_pct)
             enriched.append(
                 row.model_copy(
                     update={
@@ -72,6 +92,11 @@ class OKXAdapter(ExchangeAdapter):
                         "funding_next_rate_pct": next_funding * 100 if next_funding is not None else None,
                         "funding_interval_hours": interval_hours,
                         "funding_next_time": resolved_next_time,
+                        "funding_cap_pct": cap_pct,
+                        "funding_floor_pct": floor_pct,
+                        "premium_index_pct": premium * 100 if premium is not None else None,
+                        "funding_formula_type": formula_type,
+                        "funding_method": method,
                         "contract_size_multiplier": contract_multipliers.get(
                             row.raw_symbol
                         ),

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import inspect
 from math import isfinite
 from time import monotonic
 from typing import Any
@@ -44,6 +46,12 @@ from app.services.orderbook_validator import (
     OrderBookDepthValidator,
 )
 from app.services.semi_param_recommender import recommend_astro_params
+from app.services.triage_equilibrium import (
+    DEFAULT_TARGET_RR,
+    RawSpreadSample,
+    analyze_route_equilibrium,
+    normalize_target_rr,
+)
 from app.services.semi_signal_engine import (
     DEFAULT_EXCLUDED_REF_EXCHANGES,
     DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
@@ -105,8 +113,53 @@ class DossierRouteSpec:
     draft_id: str | None = None
 
 
+@dataclass(frozen=True)
+class _DossierBaseEvidence:
+    """不可变轻量证据快照（单槽仅保留同币过滤后行情与已算冲突摘要，零全量快照驻留、零共享可变 dict）。"""
+
+    spec: DossierRouteSpec
+    now: datetime
+    now_ms: int
+    now_s: int
+    hours: int
+    opp: Opportunity | None
+    buy_leg: MarketSnapshot | None
+    sell_leg: MarketSnapshot | None
+    peer_markets: tuple[MarketSnapshot, ...]
+    fee_settings: FeeSettings
+    card_settings: AstroCardSettings
+    risk_settings: RiskSettings
+    max_leverage_limit: int
+    hl_gc_supported: bool
+    frozen_keys: frozenset[tuple[str, str, str]]
+    trading_schedule: Any
+    anchor_dict: dict[str, Any]
+    anchor_has_ladder: bool
+    base_stats_fwd: Any
+    base_stats_rev: Any
+    raw_history: tuple[RawSpreadSample, ...]
+    history_source: str
+    censored_below_pct: float | None
+    hist_status: str
+    hist_data: dict[str, Any]
+    depth_status: str
+    ladder: NotionalLadderResult | None
+    depth_err: str
+    funding_block: dict[str, Any]
+    astro_status: str
+    astro_err: str
+    conflict_preview: dict[str, Any] | None
+    same_symbol_cards: tuple[dict[str, Any], ...]
+    hard_flags: tuple[dict[str, Any], ...]
+    soft_warnings: tuple[dict[str, Any], ...]
+    has_delisting_flag: bool
+    is_muted: bool
+    verdict_level: str
+    verdict_label: str
+
+
 class TriageDossierService:
-    """并发聚合 6 大研判区块（带信号量、3s 缓存、1s 强刷冷却与 2.5s 总硬超时降级）。"""
+    """并发聚合 6 大研判区块与高盈亏比平衡点（不可变缓存 + 同 key 并发合并 + 2.5s 总硬超时降级）。"""
 
     def __init__(
         self,
@@ -128,7 +181,8 @@ class TriageDossierService:
         self._sem = asyncio.Semaphore(max(1, max_concurrency))
         self._cache_ttl = cache_ttl_seconds
         self._total_budget = total_budget_seconds
-        self._cache: OrderedDict[tuple[object, ...], tuple[float, dict[str, Any]]] = OrderedDict()
+        self._cache: OrderedDict[tuple[object, ...], tuple[float, _DossierBaseEvidence]] = OrderedDict()
+        self._in_flight: dict[tuple[object, ...], asyncio.Task[_DossierBaseEvidence]] = {}
         self._last_force_refresh: OrderedDict[tuple[object, ...], float] = OrderedDict()
 
     @staticmethod
@@ -204,12 +258,22 @@ class TriageDossierService:
         if buy_m is None or sell_m is None:
             return None
         mode = "FF" if (spec.buy_market_type == MarketType.FUTURE and spec.sell_market_type == MarketType.FUTURE) else "SF"
+        buy_fee = (
+            float(fee_settings.fee_for(buy_ex, spec.buy_market_type))
+            if callable(getattr(fee_settings, "fee_for", None))
+            else float(fee_settings.spot_fee_pct if spec.buy_market_type == MarketType.SPOT else fee_settings.future_fee_pct)
+        )
+        sell_fee = (
+            float(fee_settings.fee_for(sell_ex, spec.sell_market_type))
+            if callable(getattr(fee_settings, "fee_for", None))
+            else float(fee_settings.spot_fee_pct if spec.sell_market_type == MarketType.SPOT else fee_settings.future_fee_pct)
+        )
         return build_directional_opportunity(
             buy_m,
             sell_m,
             mode=mode,  # type: ignore[arg-type]
-            buy_fee_pct=fee_settings.fee_for(buy_ex, spec.buy_market_type),
-            sell_fee_pct=fee_settings.fee_for(sell_ex, spec.sell_market_type),
+            buy_fee_pct=buy_fee,
+            sell_fee_pct=sell_fee,
             safety_slippage_pct=fee_settings.safety_slippage_pct,
             validate_identity=False,
         )
@@ -220,6 +284,7 @@ class TriageDossierService:
         spec: DossierRouteSpec,
         *,
         hours: int = 24,
+        target_rr: float = DEFAULT_TARGET_RR,
         force_refresh: bool = False,
         now: datetime | None = None,
     ) -> dict[str, Any]:
@@ -227,6 +292,7 @@ class TriageDossierService:
         now_ms = int(current.timestamp() * 1000)
         now_s = int(current.timestamp())
         hours_clamped = 6 if hours <= 6 else (72 if hours >= 72 else 24)
+        rr_norm = normalize_target_rr(target_rr)
         cache_key = (
             spec.symbol.upper(),
             spec.pair_type.upper(),
@@ -247,7 +313,7 @@ class TriageDossierService:
             if last_force is not None and (now_mono - last_force) < _FORCE_REFRESH_COOLDOWN_SECONDS:
                 cached = self._cache.get(cache_key)
                 if cached is not None:
-                    return cached[1]
+                    return self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
             self._last_force_refresh[cache_key] = now_mono
             self._last_force_refresh.move_to_end(cache_key)
             while len(self._last_force_refresh) > _DOSSIER_CACHE_MAX_ENTRIES:
@@ -256,26 +322,44 @@ class TriageDossierService:
             cached = self._cache.get(cache_key)
             if cached is not None and (now_mono - cached[0]) < self._cache_ttl:
                 self._cache.move_to_end(cache_key)
-                return cached[1]
+                return self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
+            existing_flight = self._in_flight.get(cache_key)
+            if existing_flight is not None and not existing_flight.done():
+                evidence = await asyncio.shield(existing_flight)
+                return self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
 
-        async with self._sem:
-            dossier = await self._assemble(
-                app_state,
-                spec,
-                hours=hours_clamped,
-                force_refresh=force_refresh,
-                now=current,
-                now_ms=now_ms,
-                now_s=now_s,
-            )
+        async def _run_assemble() -> _DossierBaseEvidence:
+            async with self._sem:
+                ev = await self._assemble_evidence(
+                    app_state,
+                    spec,
+                    hours=hours_clamped,
+                    force_refresh=force_refresh,
+                    now=current,
+                    now_ms=now_ms,
+                    now_s=now_s,
+                )
+            self._cache[cache_key] = (monotonic(), ev)
+            self._cache.move_to_end(cache_key)
+            while len(self._cache) > _DOSSIER_CACHE_MAX_ENTRIES:
+                self._cache.popitem(last=False)
+            return ev
 
-        self._cache[cache_key] = (monotonic(), dossier)
-        self._cache.move_to_end(cache_key)
-        while len(self._cache) > _DOSSIER_CACHE_MAX_ENTRIES:
-            self._cache.popitem(last=False)
-        return dossier
+        if force_refresh:
+            evidence = await _run_assemble()
+            return self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
 
-    async def _assemble(
+        task = asyncio.create_task(_run_assemble())
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        self._in_flight[cache_key] = task
+        try:
+            evidence = await asyncio.shield(task)
+        finally:
+            if self._in_flight.get(cache_key) is task:
+                self._in_flight.pop(cache_key, None)
+        return self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+
+    async def _assemble_evidence(
         self,
         app_state: Any,
         spec: DossierRouteSpec,
@@ -285,7 +369,7 @@ class TriageDossierService:
         now: datetime,
         now_ms: int,
         now_s: int,
-    ) -> dict[str, Any]:
+    ) -> _DossierBaseEvidence:
         store = getattr(app_state, "snapshot_store", None)
         markets: list[MarketSnapshot] = store.get_all_markets() if store is not None else []
         opportunities: list[Opportunity] = store.get_opportunities() if store is not None else []
@@ -304,14 +388,31 @@ class TriageDossierService:
             card_settings = getattr(app_settings, "astro_card_settings", None) or AstroCardSettings()
 
         opp = self._resolve_live_opportunity(spec, markets, opportunities, fee_settings)
+        buy_leg = self._find_market(
+            markets,
+            symbol=spec.symbol,
+            exchange=spec.buy_exchange.lower(),
+            market_type=spec.buy_market_type,
+            raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol),
+            dex=(opp.buy_dex if opp else spec.buy_hl_dex),
+        )
+        sell_leg = self._find_market(
+            markets,
+            symbol=spec.symbol,
+            exchange=spec.sell_exchange.lower(),
+            market_type=spec.sell_market_type,
+            raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol),
+            dex=(opp.sell_dex if opp else spec.sell_hl_dex),
+        )
+        peer_markets = tuple(m for m in markets if m.symbol.upper() == spec.symbol.upper())
         ignored = ignored_exchange_set(risk_settings)
         fake_scorer: FakeOpportunityScorer | None = getattr(app_state, "fake_opportunity_scorer", None)
         frozen_keys = frozenset(fake_scorer.frozen) if fake_scorer is not None else frozenset()
         anchor_max_age = max(30.0, float(risk_settings.stale_after_seconds))
 
-        # 同步轻量区块：跨所锚定价带 + Event-Intel 红灯 + 24h 内存基线
+        # 同步轻量区块：跨所锚定价带 + Event-Intel 红灯 + 24h 内存基线（正反向）
         anchor = build_venue_anchor(
-            markets,
+            list(peer_markets),
             symbol=spec.symbol,
             buy_exchange=spec.buy_exchange,
             buy_market_type=spec.buy_market_type,
@@ -332,16 +433,28 @@ class TriageDossierService:
             sell_hl_dex=opp.sell_dex if opp else spec.sell_hl_dex,
             now_ms=now_ms,
         )
+        pair_kind_val = opp.type.value if opp else ("SF" if spec.pair_type.upper() == "SF" else "FF")
         rk = baseline_route_key(
-            opp.type.value if opp else ("SF" if spec.pair_type.upper() == "SF" else "FF"),
+            pair_kind_val,
             spec.symbol,
             spec.buy_exchange,
             spec.buy_market_type.value,
             spec.sell_exchange,
             spec.sell_market_type.value,
         )
+        rk_rev = baseline_route_key(
+            pair_kind_val,
+            spec.symbol,
+            spec.sell_exchange,
+            spec.sell_market_type.value,
+            spec.buy_exchange,
+            spec.buy_market_type.value,
+        )
         base_stats = self.baseline.stats(
             rk, current_spread_pct=opp.open_spread_pct if opp else None, now_s=now_s
+        )
+        base_stats_rev = self.baseline.stats(
+            rk_rev, current_spread_pct=(-opp.close_spread_pct if opp else None), now_s=now_s
         )
 
         # 4 路并发异步上游子任务（每路带独立超时，且整体受 2.5s 硬预算约束）
@@ -366,21 +479,41 @@ class TriageDossierService:
             except Exception as exc:  # noqa: BLE001
                 return "degraded", None, f"订单簿查询异常: {type(exc).__name__}"
 
-        async def _load_history() -> tuple[str, dict[str, Any]]:
+        async def _load_history() -> tuple[str, dict[str, Any], tuple[RawSpreadSample, ...], str, float | None]:
             points: list[list[float]] = []
+            raw_samples: list[RawSpreadSample] = []
+            local_width_samples: list[RawSpreadSample] = []
             source_name = "local_opportunity_history"
+            censored_below: float | None = 0.5
             hist_repo = getattr(app_state, "history_repo", None)
             since_dt = now - timedelta(hours=hours)
+            route_limit = max(500, int(hours * 3600 / 120) + 50)
             if hist_repo is not None:
                 try:
-                    rows = await asyncio.wait_for(
-                        hist_repo.list(
-                            symbol=spec.symbol.upper(),
-                            since=since_dt,
-                            limit=500,
-                        ),
-                        timeout=0.8,
-                    )
+                    list_sig = inspect.signature(hist_repo.list)
+                    supports_route_sql = "buy_exchange" in list_sig.parameters
+                    if supports_route_sql:
+                        rows = await asyncio.wait_for(
+                            hist_repo.list(
+                                symbol=spec.symbol.upper(),
+                                buy_exchange=spec.buy_exchange.lower(),
+                                sell_exchange=spec.sell_exchange.lower(),
+                                buy_market_type=spec.buy_market_type.value,
+                                sell_market_type=spec.sell_market_type.value,
+                                since=since_dt,
+                                limit=route_limit,
+                            ),
+                            timeout=0.8,
+                        )
+                    else:
+                        rows = await asyncio.wait_for(
+                            hist_repo.list(
+                                symbol=spec.symbol.upper(),
+                                since=since_dt,
+                                limit=route_limit,
+                            ),
+                            timeout=0.8,
+                        )
                     for r in rows:
                         if (
                             r.buy_exchange.lower() == spec.buy_exchange.lower()
@@ -389,15 +522,33 @@ class TriageDossierService:
                             and r.sell_market_type == spec.sell_market_type.value
                         ):
                             ts_ms = int(r.observed_at.timestamp() * 1000)
-                            points.append([ts_ms, round(float(r.open_spread_pct), 4)])
+                            op_val = float(r.open_spread_pct)
+                            cl_raw = getattr(r, "close_spread_pct", None)
+                            cl_val = float(cl_raw) if (cl_raw is not None and isfinite(float(cl_raw))) else None
+                            points.append([ts_ms, round(op_val, 4)])
+                            sample = RawSpreadSample(ts_ms=ts_ms, open_spread_pct=op_val, close_spread_pct=cl_val)
+                            raw_samples.append(sample)
+                            if cl_val is not None:
+                                local_width_samples.append(sample)
                     points.sort(key=lambda item: item[0])
+                    raw_samples.sort(key=lambda s: s.ts_ms)
                 except Exception:  # noqa: BLE001
                     points = []
+                    raw_samples = []
 
-            # 本地记录少于 12 点时，使用轻量单页 5m/15m K 线补齐（禁用 OI 与实时大包）
+            # P0-1：若本地记录不足 24 点、时间跨度不足 6h、或疑似 0.5% 左截断，自动走无截断轻量 5m/15m K 线补齐
+            local_span_min = (
+                (raw_samples[-1].ts_ms - raw_samples[0].ts_ms) / 60_000.0
+                if len(raw_samples) >= 2
+                else 0.0
+            )
+            local_min = min((s.open_spread_pct for s in raw_samples), default=None)
+            looks_censored = local_min is not None and local_min >= 0.48
+            needs_unbiased_kline = len(raw_samples) < 24 or local_span_min < 360.0 or looks_censored
+
             factory = getattr(app_state, "pair_spread_query_service_factory", None)
             if (
-                len(points) < 12
+                needs_unbiased_kline
                 and factory is not None
                 and spec.buy_exchange.lower() in SUPPORTED_PAIR_SPREAD_EXCHANGES
                 and spec.sell_exchange.lower() in SUPPORTED_PAIR_SPREAD_EXCHANGES
@@ -428,30 +579,61 @@ class TriageDossierService:
                         ),
                         timeout=1.8,
                     )
-                    pts = [
-                        [int(p.timestamp.timestamp() * 1000), round(float(p.open_spread_pct), 4)]
-                        for p in (qres.points or ())
-                        if p.open_spread_pct is not None and isfinite(p.open_spread_pct)
-                    ]
-                    if pts:
-                        points = pts
+                    kline_pts: list[list[float]] = []
+                    kline_raw: list[RawSpreadSample] = []
+                    # 若本地样本记录过真实盘口宽，估算一个代表宽挂到 K 线点仅用于平仓宽统计参考（不改变 open_spread）
+                    hist_widths = sorted(
+                        max(0.0, s.close_spread_pct - s.open_spread_pct)
+                        for s in local_width_samples
+                        if s.close_spread_pct is not None
+                    )
+                    med_width = _percentile(hist_widths, 0.60) if len(hist_widths) >= 8 else None
+                    for p in (qres.points or ()):
+                        if p.open_spread_pct is not None and isfinite(p.open_spread_pct):
+                            ts_ms = int(p.timestamp.timestamp() * 1000)
+                            op_val = float(p.open_spread_pct)
+                            cl_raw = getattr(p, "close_spread_pct", None)
+                            if cl_raw is not None and isfinite(float(cl_raw)):
+                                cl_val: float | None = float(cl_raw)
+                            elif med_width is not None:
+                                cl_val = op_val + med_width
+                            else:
+                                cl_val = None
+                            kline_pts.append([ts_ms, round(op_val, 4)])
+                            kline_raw.append(RawSpreadSample(ts_ms=ts_ms, open_spread_pct=op_val, close_spread_pct=cl_val))
+                    if kline_pts:
+                        points = kline_pts
+                        raw_samples = kline_raw
                         source_name = "exchange_light_kline"
+                        censored_below = None
                 except TimeoutError:
-                    return "degraded", {
-                        "source": source_name,
-                        "hours": hours,
-                        "points": _downsample_points(points),
-                        "baseline": base_stats.to_dict(),
-                        "error": "轻量历史 K 线查询超时(1.8s)",
-                    }
+                    return (
+                        "degraded",
+                        {
+                            "source": source_name,
+                            "hours": hours,
+                            "points": _downsample_points(points),
+                            "baseline": base_stats.to_dict(),
+                            "error": "轻量历史 K 线查询超时(1.8s)",
+                        },
+                        tuple(raw_samples),
+                        source_name,
+                        censored_below,
+                    )
                 except Exception as exc:  # noqa: BLE001
-                    return "degraded", {
-                        "source": source_name,
-                        "hours": hours,
-                        "points": _downsample_points(points),
-                        "baseline": base_stats.to_dict(),
-                        "error": f"历史查询降级: {type(exc).__name__}",
-                    }
+                    return (
+                        "degraded",
+                        {
+                            "source": source_name,
+                            "hours": hours,
+                            "points": _downsample_points(points),
+                            "baseline": base_stats.to_dict(),
+                            "error": f"历史查询降级: {type(exc).__name__}",
+                        },
+                        tuple(raw_samples),
+                        source_name,
+                        censored_below,
+                    )
                 finally:
                     close = getattr(svc, "aclose", None)
                     if close is not None:
@@ -472,14 +654,20 @@ class TriageDossierService:
                     else base_stats.current_percentile
                 ),
             }
-            return ("ok" if points else "degraded"), {
-                "source": source_name,
-                "hours": hours,
-                "points": _downsample_points(points),
-                "stats": summary_stats,
-                "baseline": base_stats.to_dict(),
-                "error": "" if points else "暂无足够历史样本",
-            }
+            return (
+                ("ok" if points else "degraded"),
+                {
+                    "source": source_name,
+                    "hours": hours,
+                    "points": _downsample_points(points),
+                    "stats": summary_stats,
+                    "baseline": base_stats.to_dict(),
+                    "error": "" if points else "暂无足够历史样本",
+                },
+                tuple(raw_samples),
+                source_name,
+                censored_below,
+            )
 
         delisting_idx: DelistingContextIndex | None = (
             self.delisting_index or getattr(app_state, "delisting_context", None)
@@ -598,9 +786,15 @@ class TriageDossierService:
             return fallback
 
         depth_status, ladder, depth_err = _unpack(tasks[0], ("degraded", None, "超过研判总预算(2.5s)"))
-        hist_status, hist_data = _unpack(
+        hist_status, hist_data, raw_history, history_source, censored_below_pct = _unpack(
             tasks[1],
-            ("degraded", {"source": "none", "hours": hours, "points": [], "stats": {}, "baseline": base_stats.to_dict(), "error": "超过研判总预算"}),
+            (
+                "degraded",
+                {"source": "none", "hours": hours, "points": [], "stats": {}, "baseline": base_stats.to_dict(), "error": "超过研判总预算"},
+                (),
+                "none",
+                None,
+            ),
         )
         news_status, news_items, delist_flag, news_err = _unpack(tasks[2], ("degraded", [], None, "超过研判总预算"))
         astro_status, astro_pairs, hl_gc_supported, astro_err = _unpack(tasks[3], ("degraded", [], True, "超过研判总预算"))
@@ -623,11 +817,11 @@ class TriageDossierService:
             "news_status": news_status,
             "news_error": news_err,
         }
+        schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
+        trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
         if opp is not None:
-            schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
-            trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
             f_preview = build_funding_arbitrage_preview(
-                [m for m in markets if m.symbol.upper() == spec.symbol.upper()],
+                list(peer_markets),
                 now=now,
                 trading_schedule=trading_schedule,
             )
@@ -645,13 +839,12 @@ class TriageDossierService:
             if matched_fc is not None:
                 funding_block["immediate_settlement"] = compute_immediate_settlement_check(matched_fc, now).to_dict()
 
-        # 区块 6：Astro 现存卡片态势 + 推荐建卡参数 + 同路线冲突预览
-        recommended = None
+        # 区块 6 基础身份冲突判定（仅依赖路由身份，与 target_rr 无关；缓存中不驻留全量 astro_pairs）
         conflict_preview: dict[str, Any] | None = None
         same_symbol_cards: list[dict[str, Any]] = []
         max_lev = getattr(getattr(app_state, "settings", None), "mobile_max_leverage", 10)
         if opp is not None:
-            recommended = recommend_astro_params(
+            base_rec = recommend_astro_params(
                 opp,
                 strategy_type=spec.strategy_type,
                 card_settings=card_settings,
@@ -661,7 +854,7 @@ class TriageDossierService:
                 max_leverage_limit=max_lev,
             )
             eq_bases = build_equivalent_bases(
-                recommended.pair_name,
+                base_rec.pair_name,
                 symbol=spec.symbol,
                 buy_raw_symbol=opp.buy_raw_symbol,
                 sell_raw_symbol=opp.sell_raw_symbol,
@@ -674,24 +867,24 @@ class TriageDossierService:
             )
             if not is_reverse_sf:
                 probe_pair, _probe_errs = build_authoritative_paused_pair(
-                    pair_type=recommended.pair_type,
-                    pair_name=recommended.pair_name,
+                    pair_type=base_rec.pair_type,
+                    pair_name=base_rec.pair_name,
                     buy_exchange=opp.buy_exchange,
                     sell_exchange=opp.sell_exchange,
-                    card_variant=recommended.card_variant,
-                    open_spread_pct=recommended.open_spread_pct,
-                    close_spread_pct=recommended.close_spread_pct,
-                    max_trade_usdt=recommended.max_trade_usdt,
-                    min_notional=recommended.min_notional,
-                    max_notional=recommended.max_notional,
-                    leverage=recommended.leverage,
-                    disable_close=recommended.disable_close,
-                    strategy_intent=recommended.strategy_intent,
+                    card_variant=base_rec.card_variant,
+                    open_spread_pct=base_rec.open_spread_pct,
+                    close_spread_pct=base_rec.close_spread_pct,
+                    max_trade_usdt=base_rec.max_trade_usdt,
+                    min_notional=base_rec.min_notional,
+                    max_notional=base_rec.max_notional,
+                    leverage=base_rec.leverage,
+                    disable_close=base_rec.disable_close,
+                    strategy_intent=base_rec.strategy_intent,
                     buy_raw_symbol=opp.buy_raw_symbol,
                     sell_raw_symbol=opp.sell_raw_symbol,
                     buy_hl_dex=opp.buy_dex,
                     sell_hl_dex=opp.sell_dex,
-                    regression_value=recommended.regression_value,
+                    regression_value=base_rec.regression_value,
                     max_leverage=max_lev,
                     hl_gc_supported=hl_gc_supported,
                 )
@@ -789,12 +982,130 @@ class TriageDossierService:
             verdict_level = "GREEN_FOCUS"
             verdict_label = "核心门禁通过，可重点评估"
 
-        quote_age_ms = max(0, int((now - opp.last_seen_at).total_seconds() * 1000)) if opp else None
+        return _DossierBaseEvidence(
+            spec=spec,
+            now=now,
+            now_ms=now_ms,
+            now_s=now_s,
+            hours=hours,
+            opp=opp,
+            buy_leg=buy_leg,
+            sell_leg=sell_leg,
+            peer_markets=peer_markets,
+            fee_settings=fee_settings,
+            card_settings=card_settings,
+            risk_settings=risk_settings,
+            max_leverage_limit=max_lev,
+            hl_gc_supported=hl_gc_supported,
+            frozen_keys=frozen_keys,
+            trading_schedule=trading_schedule,
+            anchor_dict=anchor.to_dict(),
+            anchor_has_ladder=bool(anchor.ladder),
+            base_stats_fwd=base_stats,
+            base_stats_rev=base_stats_rev,
+            raw_history=raw_history,
+            history_source=history_source,
+            censored_below_pct=censored_below_pct,
+            hist_status=hist_status,
+            hist_data=hist_data,
+            depth_status=depth_status,
+            ladder=ladder,
+            depth_err=depth_err,
+            funding_block=funding_block,
+            astro_status=astro_status,
+            astro_err=astro_err,
+            conflict_preview=conflict_preview,
+            same_symbol_cards=tuple(same_symbol_cards),
+            hard_flags=tuple(hard_flags),
+            soft_warnings=tuple(soft_warnings),
+            has_delisting_flag=(delist_flag is not None),
+            is_muted=is_muted,
+            verdict_level=verdict_level,
+            verdict_label=verdict_label,
+        )
 
+    def _project_dossier(
+        self,
+        ev: _DossierBaseEvidence,
+        *,
+        spec: DossierRouteSpec,
+        target_rr: float,
+    ) -> dict[str, Any]:
+        """无副作用纯投影：按 target_rr 现算平衡点与推荐参数，组装全新响应 dict（零共享可变引用）。"""
+        opp = ev.opp
+        ladder = ev.ladder
+        now_ms = ev.now_ms
+
+        non_convergent_reasons: list[str] = []
+        if ev.hard_flags:
+            titles = "；".join(str(f.get("title") or f.get("code") or "") for f in ev.hard_flags[:2])
+            non_convergent_reasons.append(f"命中硬红灯（{titles}）")
+        if ev.has_delisting_flag:
+            non_convergent_reasons.append("标的命中退市/下架官方公告")
+        hard_blocked = bool(non_convergent_reasons)
+        non_convergent_reason = "；".join(non_convergent_reasons)
+
+        eq_analysis = None
+        eq_dict: dict[str, Any]
+        if opp is not None and ev.buy_leg is not None and ev.sell_leg is not None:
+            try:
+                eq_analysis = analyze_route_equilibrium(
+                    opp=opp,
+                    buy_leg=ev.buy_leg,
+                    sell_leg=ev.sell_leg,
+                    peer_markets=ev.peer_markets,
+                    raw_history=ev.raw_history,
+                    history_source=ev.history_source,
+                    censored_below_pct=ev.censored_below_pct,
+                    baseline=self.baseline,
+                    baseline_fwd=ev.base_stats_fwd,
+                    baseline_rev=ev.base_stats_rev,
+                    ladder=ladder,
+                    fee_settings=ev.fee_settings,
+                    card_settings=ev.card_settings,
+                    risk_settings=ev.risk_settings,
+                    excluded_exchanges=DEFAULT_EXCLUDED_REF_EXCHANGES | self.excluded_signal_exchanges,
+                    frozen_keys=ev.frozen_keys,
+                    now=ev.now,
+                    target_rr=target_rr,
+                    hard_blocked=hard_blocked,
+                    non_convergent_reason=non_convergent_reason,
+                    trading_schedule=ev.trading_schedule,
+                    strategy_type=ev.spec.strategy_type,
+                )
+                eq_dict = eq_analysis.to_dict()
+            except Exception as exc:  # noqa: BLE001 - 平衡点降级绝不拖垮 6 区块主研判
+                eq_analysis = None
+                eq_dict = {
+                    "status": "degraded",
+                    "target_rr": target_rr,
+                    "error": f"平衡点计算降级: {type(exc).__name__}",
+                }
+        else:
+            eq_dict = {
+                "status": "unavailable",
+                "target_rr": target_rr,
+                "error": "缺少实时双腿行情快照，暂无法计算平衡点",
+            }
+
+        recommended = None
+        if opp is not None:
+            recommended = recommend_astro_params(
+                opp,
+                strategy_type=ev.spec.strategy_type,
+                card_settings=ev.card_settings,
+                baseline=ev.base_stats_fwd,
+                ladder=ladder,
+                hl_gc_supported=ev.hl_gc_supported,
+                max_leverage_limit=ev.max_leverage_limit,
+                equilibrium=eq_analysis,
+            )
+
+        quote_age_ms = max(0, int((ev.now - opp.last_seen_at).total_seconds() * 1000)) if opp else None
         depth_block: dict[str, Any] = {
-            "status": depth_status,
+            "status": ev.depth_status,
             "fetched_at_ms": ladder.fetched_at_ms if ladder else now_ms,
-            "error": depth_err,
+            "error": ev.depth_err,
             "buy_depth_usdt": ladder.buy_depth_usdt if ladder else None,
             "sell_depth_usdt": ladder.sell_depth_usdt if ladder else None,
             "min_depth_usdt": ladder.min_depth_usdt if ladder else None,
@@ -830,16 +1141,16 @@ class TriageDossierService:
             "signal_id": spec.signal_id,
             "draft_id": spec.draft_id,
             "route": {
-                "symbol": spec.symbol.upper(),
-                "pair_type": recommended.pair_type if recommended else spec.pair_type.upper(),
-                "buy_exchange": spec.buy_exchange.lower(),
-                "buy_market_type": spec.buy_market_type.value,
-                "buy_raw_symbol": opp.buy_raw_symbol if opp else spec.buy_raw_symbol,
-                "buy_hl_dex": opp.buy_dex if opp else spec.buy_hl_dex,
-                "sell_exchange": spec.sell_exchange.lower(),
-                "sell_market_type": spec.sell_market_type.value,
-                "sell_raw_symbol": opp.sell_raw_symbol if opp else spec.sell_raw_symbol,
-                "sell_hl_dex": opp.sell_dex if opp else spec.sell_hl_dex,
+                "symbol": ev.spec.symbol.upper(),
+                "pair_type": recommended.pair_type if recommended else ev.spec.pair_type.upper(),
+                "buy_exchange": ev.spec.buy_exchange.lower(),
+                "buy_market_type": ev.spec.buy_market_type.value,
+                "buy_raw_symbol": opp.buy_raw_symbol if opp else ev.spec.buy_raw_symbol,
+                "buy_hl_dex": opp.buy_dex if opp else ev.spec.buy_hl_dex,
+                "sell_exchange": ev.spec.sell_exchange.lower(),
+                "sell_market_type": ev.spec.sell_market_type.value,
+                "sell_raw_symbol": opp.sell_raw_symbol if opp else ev.spec.sell_raw_symbol,
+                "sell_hl_dex": opp.sell_dex if opp else ev.spec.sell_hl_dex,
                 "open_spread_pct": round(opp.open_spread_pct, 4) if opp else None,
                 "close_spread_pct": round(opp.close_spread_pct, 4) if opp else None,
                 "fee_adjusted_open_pct": round(opp.fee_adjusted_open_pct, 4) if opp else None,
@@ -849,31 +1160,32 @@ class TriageDossierService:
             "verdict": {
                 "status": "ok" if opp is not None else "unavailable",
                 "fetched_at_ms": now_ms,
-                "strategy_type": spec.strategy_type,
-                "level": verdict_level,
-                "label": verdict_label,
-                "muted": is_muted,
-                "hard_flags": hard_flags,
-                "soft_warnings": soft_warnings,
+                "strategy_type": ev.spec.strategy_type,
+                "level": ev.verdict_level,
+                "label": ev.verdict_label,
+                "muted": ev.is_muted,
+                "hard_flags": deepcopy(list(ev.hard_flags)),
+                "soft_warnings": deepcopy(list(ev.soft_warnings)),
             },
+            "equilibrium_analysis": eq_dict,
             "depth_ladder": depth_block,
             "venue_anchor": {
-                "status": "ok" if anchor.ladder else "unavailable",
+                "status": "ok" if ev.anchor_has_ladder else "unavailable",
                 "fetched_at_ms": now_ms,
-                **anchor.to_dict(),
+                **deepcopy(ev.anchor_dict),
             },
             "spread_history": {
-                "status": hist_status,
+                "status": ev.hist_status,
                 "fetched_at_ms": now_ms,
-                **hist_data,
+                **deepcopy(ev.hist_data),
             },
-            "funding_and_events": funding_block,
+            "funding_and_events": deepcopy(ev.funding_block),
             "astro_context": {
-                "status": astro_status,
+                "status": ev.astro_status,
                 "fetched_at_ms": now_ms,
-                "error": astro_err,
-                "same_symbol_cards": same_symbol_cards,
-                "conflict_preview": conflict_preview,
+                "error": ev.astro_err,
+                "same_symbol_cards": deepcopy(list(ev.same_symbol_cards)),
+                "conflict_preview": deepcopy(ev.conflict_preview),
                 "recommended_params": recommended.to_dict() if recommended else None,
             },
         }

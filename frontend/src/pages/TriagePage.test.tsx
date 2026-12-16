@@ -17,6 +17,11 @@ import {
 } from "../api/triage";
 import { getAstroStatus, getFeatures, getFloatingWatchSettings } from "../api/client";
 import { AppShell } from "../components/AppShell";
+import {
+  AstroDraftDrawer,
+  buildDossierRouteIdentityKey,
+  type AstroDraftPresetOverride
+} from "../components/triage/AstroDraftDrawer";
 import { TriagePage } from "./TriagePage";
 
 vi.mock("../api/triage", async () => {
@@ -1157,5 +1162,370 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(await screen.findByText("下架币")).toBeTruthy();
     expect(screen.getAllByText(/⚠️ 下架币：Gate\(合约 12-16 16:00\)/).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/本路线含下架所：Gate/)).toBeTruthy();
+  });
+
+  it("renders equilibrium R:R card, switches to reverse pure route without signal_id hijack, and enforces scalp manual-close ack in drawer", async () => {
+    const eqDossier = makeDossier({
+      equilibrium_analysis: {
+        status: "ok",
+        target_rr: 2.0,
+        allowed_target_rr: [1.5, 2.0, 2.5, 3.0],
+        action_zone: "UNATTRACTIVE",
+        direction_verdict: "REVERSE_BETTER",
+        live_open_spread_pct: 1.82,
+        live_close_spread_pct: 1.93,
+        expected_exit_pct: 0.91,
+        reversion_anchor_open_pct: 0.81,
+        exit_book_width_pct: 0.1,
+        breakeven_open_pct: 3.22,
+        recommended_open_pct: 8.5,
+        current_reward_pct: -1.4,
+        current_risk_pct: 4.5,
+        current_rr: null,
+        recommended_reward_pct: 5.28,
+        recommended_risk_pct: 2.64,
+        recommended_rr: 2.0,
+        block_card_creation: false,
+        history_reliable: true,
+        history_confidence: "high",
+        coverage_span_minutes: 1440,
+        bucket_count: 96,
+        censored_below_pct: null,
+        historical_exceed_ratio_pct: 1.2,
+        regime_shift: "NONE",
+        expected_hold_minutes: 60,
+        worst_hold_minutes: 180,
+        cost_breakdown: {
+          round_trip_fee_pct: 0.2,
+          open_slippage_pct: 0.04,
+          close_slippage_pct: 0.05,
+          total_trade_cost_pct: 0.29,
+          expected_funding_cost_pct: 2.02,
+          overrun_funding_risk_pct: 4.04,
+          tail_risk_pct: 0.25
+        },
+        buy_leg_funding: {
+          exchange: "okx",
+          market_type: "future",
+          side: "long",
+          interval_hours: 4,
+          next_settlement_ms: NOW_MS + 14_000_000,
+          minutes_to_settlement: 233,
+          progress_ratio: 0.03,
+          reported_rate_pct: -0.622,
+          projected_current_rate_pct: -0.99,
+          steady_rate_pct: -1.0,
+          premium_index_pct: -14.38,
+          premium_source: "exchange_premium",
+          cap_pct: 1.0,
+          floor_pct: -1.0,
+          cap_source: "exchange",
+          formula_family: "with_rate_variable_interval",
+          current_locked: false,
+          twap_ramping_warning: false,
+          offhours_half_premium: false,
+          near_cap_squeeze: true,
+          interval_rebound_warning: false,
+          notional_weight: 0.99
+        },
+        sell_leg_funding: {
+          exchange: "binance",
+          market_type: "future",
+          side: "short",
+          interval_hours: 1,
+          next_settlement_ms: NOW_MS + 3_200_000,
+          minutes_to_settlement: 53,
+          progress_ratio: 0.11,
+          reported_rate_pct: -0.233,
+          projected_current_rate_pct: -1.98,
+          steady_rate_pct: -2.0,
+          premium_index_pct: -12.74,
+          premium_source: "approx_mark_index",
+          cap_pct: 2.0,
+          floor_pct: -2.0,
+          cap_source: "exchange",
+          formula_family: "with_rate_clamp",
+          current_locked: false,
+          twap_ramping_warning: true,
+          offhours_half_premium: false,
+          near_cap_squeeze: true,
+          interval_rebound_warning: false,
+          notional_weight: 1.01
+        },
+        presets: [
+          {
+            key: "PRE_SETTLEMENT_SCALP",
+            label: "结算前快枪",
+            target_rr: null,
+            open_spread_pct: 1.77,
+            close_spread_pct: 0.91,
+            disable_close: false,
+            strategy_intent: "SPREAD_REVERSION",
+            breakeven_open_pct: 1.2,
+            cross_settlement_breakeven_pct: 3.22,
+            expected_reward_pct: 0.57,
+            risk_budget_pct: 0.8,
+            rr_ratio: 0.71,
+            allow_one_click: true,
+            disabled_reason: "",
+            requires_manual_close_ack: true,
+            manual_close_deadline_ms: NOW_MS + 3_000_000,
+            manual_close_deadline_text: "17:58 CST",
+            note: "必须在 17:58 CST 前手动平仓"
+          },
+          {
+            key: "BALANCED",
+            label: "平衡推荐 (2.0x)",
+            target_rr: 2.0,
+            open_spread_pct: 8.5,
+            close_spread_pct: 0.91,
+            disable_close: false,
+            strategy_intent: "SPREAD_REVERSION",
+            breakeven_open_pct: 3.22,
+            cross_settlement_breakeven_pct: 7.26,
+            expected_reward_pct: 5.28,
+            risk_budget_pct: 2.64,
+            rr_ratio: 2.0,
+            allow_one_click: false,
+            disabled_reason: "当前盈亏比不划算",
+            requires_manual_close_ack: false,
+            manual_close_deadline_ms: null,
+            manual_close_deadline_text: "",
+            note: "按目标 R:R=2.0x 求解"
+          }
+        ],
+        reverse_evaluation: {
+          status: "ok",
+          can_recommend: true,
+          label: "反手：多 binance / 空 okx",
+          live_reverse_open_pct: -1.93,
+          hold_minutes: 240,
+          projected_funding_cf_pct: 4.8,
+          reward_pct: 2.1,
+          risk_pct: 1.4,
+          rr_ratio: 1.5,
+          reverse_target_query: {
+            symbol: "SOLUSDT",
+            pair_type: "FR",
+            buy_exchange: "bybit",
+            buy_market_type: "future",
+            sell_exchange: "binance",
+            sell_market_type: "future",
+            strategy_type: "FUNDING_CARRY"
+          },
+          warnings: []
+        },
+        peer_comparison: []
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(eqDossier);
+
+    render(<TriagePage />);
+    expect(await screen.findByText(/谨防周期初表面费率误导/)).toBeTruthy();
+    expect(screen.getAllByText(/负期望/).length).toBeGreaterThanOrEqual(1);
+
+    // 1) 点击快枪档「带入建暂停卡」→ 打开抽屉且必须勾选手动强平确认才允许生成预览
+    const applyBtns = screen.getAllByRole("button", { name: /带入建暂停卡/ });
+    fireEvent.click(applyBtns[0]);
+    expect(await screen.findByText(/已套用平衡点预设「结算前快枪」/)).toBeTruthy();
+    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+    expect(previewBtn.disabled).toBe(true);
+    const ackBox = screen.getByRole("checkbox", { name: /我已知悉 Astro 无按时间自动平仓功能/ });
+    fireEvent.click(ackBox);
+    expect(previewBtn.disabled).toBe(false);
+
+    // 关闭抽屉并点击「切换研判反手方向」→ 必须发出纯路由查询（signal_id=null, strategy_type=FUNDING_CARRY）
+    fireEvent.click(screen.getByRole("button", { name: /^关\s*闭$/ }));
+    fireEvent.click(screen.getByRole("button", { name: /切换研判反手方向/ }));
+    await waitFor(() => {
+      const calls = vi.mocked(getTriageDossier).mock.calls;
+      const lastCall = calls[calls.length - 1]?.[0];
+      expect(lastCall?.signal_id).toBeNull();
+      expect(lastCall?.buy_exchange).toBe("bybit");
+      expect(lastCall?.sell_exchange).toBe("binance");
+      expect(lastCall?.strategy_type).toBe("FUNDING_CARRY");
+    });
+  });
+
+  it("preserves preloaded unknown draft lock when presetOverride arrives in same commit as drawer open (L3 P1 regression)", async () => {
+    const dossier = makeDossier();
+    const unknownDraft: AstroDraftRecord = {
+      draft_id: "draft-unk-race-1",
+      source: "web_session",
+      status: "unknown",
+      expected_action: "CREATE_PAUSED",
+      pair_type: "FR",
+      pair_name: "SOL-SOL",
+      strategy_intent: "SPREAD_REVERSION",
+      open_spread_pct: "1.4",
+      close_spread_pct: "0.2",
+      authoritative_pair: {
+        type: "FR",
+        name: "SOL-SOL",
+        buyEx: "binance",
+        sellEx: "bybit",
+        status: false,
+        disableOpen: true
+      },
+      diff: [],
+      warnings: [],
+      created_at_ms: NOW_MS - 30_000,
+      expires_at_ms: NOW_MS + 120_000,
+      remaining_sec: 120,
+      expired: false,
+      result_message: "网络抖动导致回执未明，禁止盲重试",
+      confirmed_at_ms: null
+    };
+    const identity = buildDossierRouteIdentityKey(dossier, unknownDraft);
+    const override: AstroDraftPresetOverride = {
+      nonce: 1,
+      routeIdentityKey: identity,
+      presetKey: "BALANCED",
+      label: "平衡推荐 (2.0x)",
+      targetRr: 2.0,
+      evidenceTsMs: dossier.generated_at_ms,
+      open_spread_pct: 2.1,
+      close_spread_pct: 0.3,
+      disable_close: false,
+      strategy_intent: "SPREAD_REVERSION",
+      requires_manual_close_ack: false,
+      manual_close_deadline_text: ""
+    };
+
+    // 先以 open=false & initialDraft=null 挂载，再在同一次提交里同时打开抽屉 + 注入 unknown initialDraft + 注入 presetOverride
+    const { rerender } = render(
+      <AstroDraftDrawer
+        open={false}
+        dossier={dossier}
+        initialDraft={null}
+        presetOverride={null}
+        onClose={() => {}}
+      />
+    );
+
+    rerender(
+      <AstroDraftDrawer
+        open={true}
+        dossier={dossier}
+        initialDraft={unknownDraft}
+        presetOverride={override}
+        onClose={() => {}}
+      />
+    );
+
+    // unknown 锁必须保持完整，绝不能被同帧 preset effect 清空 previewDraft
+    expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
+    expect(screen.queryByText(/已套用平衡点预设/)).toBeNull();
+    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+    expect(previewBtn.disabled).toBe(true);
+  });
+
+  it("rejects one-click equilibrium preset on TriagePage when deep-link unknown draft is preloaded", async () => {
+    window.history.replaceState({}, "", "/?page=triage&draft_id=draft-unk-page-1");
+    const unknownDraft: AstroDraftRecord = {
+      draft_id: "draft-unk-page-1",
+      source: "web_session",
+      status: "unknown",
+      expected_action: "CREATE_PAUSED",
+      pair_type: "FR",
+      pair_name: "SOL-SOL",
+      strategy_intent: "SPREAD_REVERSION",
+      open_spread_pct: "1.4",
+      close_spread_pct: "0.2",
+      authoritative_pair: {
+        type: "FR",
+        name: "SOL-SOL",
+        buyEx: "binance",
+        sellEx: "bybit",
+        status: false,
+        disableOpen: true
+      },
+      diff: [],
+      warnings: [],
+      created_at_ms: NOW_MS - 30_000,
+      expires_at_ms: NOW_MS + 120_000,
+      remaining_sec: 120,
+      expired: false,
+      result_message: "请核查 Astro 卡片列表",
+      confirmed_at_ms: null
+    };
+    const eqDossier = makeDossier({
+      equilibrium_analysis: {
+        status: "ok",
+        target_rr: 2.0,
+        allowed_target_rr: [1.5, 2.0, 2.5, 3.0],
+        action_zone: "ENTER_NOW",
+        direction_verdict: "CURRENT_BETTER",
+        live_open_spread_pct: 2.1,
+        live_close_spread_pct: 2.2,
+        expected_exit_pct: 0.4,
+        reversion_anchor_open_pct: 0.3,
+        exit_book_width_pct: 0.1,
+        breakeven_open_pct: 0.8,
+        recommended_open_pct: 1.9,
+        current_reward_pct: 1.3,
+        current_risk_pct: 0.6,
+        current_rr: 2.17,
+        recommended_reward_pct: 1.1,
+        recommended_risk_pct: 0.55,
+        recommended_rr: 2.0,
+        block_card_creation: false,
+        history_reliable: true,
+        history_confidence: "high",
+        coverage_span_minutes: 1440,
+        bucket_count: 96,
+        censored_below_pct: null,
+        historical_exceed_ratio_pct: 4.5,
+        regime_shift: "NONE",
+        expected_hold_minutes: 90,
+        worst_hold_minutes: 240,
+        cost_breakdown: {
+          round_trip_fee_pct: 0.2,
+          open_slippage_pct: 0.04,
+          close_slippage_pct: 0.05,
+          total_trade_cost_pct: 0.29,
+          expected_funding_cost_pct: 0.11,
+          overrun_funding_risk_pct: 0.2,
+          tail_risk_pct: 0.15
+        },
+        buy_leg_funding: undefined,
+        sell_leg_funding: undefined,
+        presets: [
+          {
+            key: "BALANCED",
+            label: "平衡推荐 (2.0x)",
+            target_rr: 2.0,
+            open_spread_pct: 1.9,
+            close_spread_pct: 0.4,
+            disable_close: false,
+            strategy_intent: "SPREAD_REVERSION",
+            breakeven_open_pct: 0.8,
+            cross_settlement_breakeven_pct: 1.0,
+            expected_reward_pct: 1.1,
+            risk_budget_pct: 0.55,
+            rr_ratio: 2.0,
+            allow_one_click: true,
+            disabled_reason: "",
+            requires_manual_close_ack: false,
+            manual_close_deadline_ms: null,
+            manual_close_deadline_text: "",
+            note: "正常达标预设"
+          }
+        ],
+        reverse_evaluation: undefined,
+        peer_comparison: []
+      }
+    });
+    vi.mocked(getAstroDraft).mockResolvedValue(unknownDraft);
+    vi.mocked(getTriageDossier).mockResolvedValue(eqDossier);
+
+    render(<TriagePage />);
+    const applyBtn = await screen.findByRole("button", { name: /带入建暂停卡/ });
+    fireEvent.click(applyBtn);
+
+    // 预载草案态点击预设不得覆写或绕过锁；手动打开查看预载草案仍处于 unknown 锁死状态
+    expect(screen.queryByText(/已套用平衡点预设/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /查看\/确认选中草案/ }));
+    expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
   });
 });

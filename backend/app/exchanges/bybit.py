@@ -72,6 +72,22 @@ class BybitAdapter(ExchangeAdapter):
             funding = parse_float(item.get("fundingRate"))
             interval = parse_float(item.get("fundingIntervalHour"))
             turnover = parse_float(item.get("turnover24h"))
+            raw_cap = parse_float(item.get("fundingCap"))
+            upper_cap = parse_float(item.get("upperFundingRate"))
+            lower_floor = parse_float(item.get("lowerFundingRate"))
+            if market_type == MarketType.FUTURE:
+                if upper_cap is not None or lower_floor is not None:
+                    cap_pct = abs(upper_cap) * 100 if upper_cap is not None else (abs(lower_floor) * 100 if lower_floor is not None else None)
+                    floor_pct = (-abs(lower_floor) * 100) if lower_floor is not None else (-cap_pct if cap_pct is not None else None)
+                elif raw_cap is not None and raw_cap > 0:
+                    cap_pct = raw_cap * 100
+                    floor_pct = -raw_cap * 100
+                else:
+                    cap_pct = None
+                    floor_pct = None
+            else:
+                cap_pct = None
+                floor_pct = None
             rows.append(
                 MarketSnapshot(
                     symbol=symbol,
@@ -87,6 +103,8 @@ class BybitAdapter(ExchangeAdapter):
                     funding_rate_pct=funding * 100 if funding is not None else None,
                     funding_interval_hours=int(interval) if interval is not None and market_type == MarketType.FUTURE else None,
                     funding_next_time=parse_datetime_ms(item.get("nextFundingTime")),
+                    funding_cap_pct=cap_pct,
+                    funding_floor_pct=floor_pct,
                     mark_price=parse_float(item.get("markPrice")),
                     index_price=parse_float(item.get("indexPrice")),
                     timestamp=now,
