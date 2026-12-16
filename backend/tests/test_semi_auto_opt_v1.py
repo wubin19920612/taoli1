@@ -1288,3 +1288,493 @@ async def test_exchange_symbol_permanent_blacklist_isolation_canonicalization_an
     finally:
         await auth_store.close()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_push_queue_and_dossier() -> None:
+    """验证下架公告轻索引精准去噪（防杠杆币/非USD交叉对/纯抵押借贷/暂缓下架误报），并在 PingDeck/队列/研判单全链路显式提醒。"""
+    import time
+    from app.api import routes_mobile, routes_triage
+    from app.core.security import COOKIE_NAME, SessionScopeMiddleware
+    from app.db.auth import AuthStore, session_hash
+    from app.db.repositories import AnnouncementRepository, SettingsRepository
+    from app.models.announcement import (
+        AnnouncementEventScheduleItem,
+        AnnouncementKind,
+        ExchangeAnnouncement,
+    )
+    from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
+    from app.services.semi_signal_engine import render_semi_signal_pingdeck_payload
+    from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
+
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    auth_store = await AuthStore.open(":memory:")
+    try:
+        ann_repo = AnnouncementRepository(db)
+        settings_repo = SettingsRepository(db)
+        semi_repo = SemiSignalRepository(db)
+        now = datetime(2026, 12, 16, 7, 42, 0, tzinfo=UTC)
+        now_ms = int(now.timestamp() * 1000)
+
+        # 写入真实生产形态公告集合：3 条真实下架 + 镜像无时间重复行 + 5 类典型误报噪声 + 1 条 >72h 过期旧下架
+        anns = [
+            ExchangeAnnouncement(
+                id="ann-gate-delist",
+                exchange="gate",
+                announcement_id="103335",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate Will Delist PNUT, LYN and GUA Perpetual Futures Trading Markets",
+                title_zh="Gate将下架PNUT、LYN和GUA永续合约交易市场",
+                url="https://www.gate.com/announcements/article/103335",
+                source="official",
+                symbols=["PNUT", "LYN", "GUA"],
+                market_type="futures",
+                event_time=datetime(2026, 12, 16, 8, 0, 0, tzinfo=UTC),
+                published_at=datetime(2026, 12, 15, 15, 37, 42, tzinfo=UTC),
+                fetched_at=now,
+            ),
+            # 镜像无 event_time 同源重复行：不得覆盖官网的精确 event_time
+            ExchangeAnnouncement(
+                id="ann-gate-mirror",
+                exchange="gate",
+                announcement_id="mirror-103335",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate Will Delist PNUT, LYN and GUA Perpetual Futures Trading Markets",
+                url="https://eqn.news/103335",
+                source="eqn_news",
+                symbols=["PNUT"],
+                market_type="futures",
+                event_time=None,
+                published_at=datetime(2026, 12, 15, 15, 37, 46, tzinfo=UTC),
+                fetched_at=now,
+            ),
+            # 5 天前发布的币安永续下架（测试超过旧 24h 公告窗口仍能命中）
+            ExchangeAnnouncement(
+                id="ann-binance-delist",
+                exchange="binance",
+                announcement_id="bn-550930",
+                kind=AnnouncementKind.DELISTING,
+                title="Binance Futures Will Delist Multiple USDⓈ-M Perpetual Contracts",
+                title_zh="币安合约将下架多个 U本位永续合约",
+                url="https://www.binance.com/en/support/announcement/550930",
+                source="official",
+                symbols=["PNUTUSDT", "LYNUSDT", "GUAUSDT"],
+                market_type="futures",
+                event_time=datetime(2026, 12, 17, 8, 30, 0, tzinfo=UTC),
+                published_at=datetime(2026, 12, 11, 11, 14, 51, tzinfo=UTC),
+                fetched_at=now,
+            ),
+            # 逐币 event_schedule 精确时间
+            ExchangeAnnouncement(
+                id="ann-bitget-sched",
+                exchange="bitget",
+                announcement_id="bg-903313",
+                kind=AnnouncementKind.DELISTING,
+                title="[Important] Bitget to delist FLEXUSDT futures",
+                title_zh="【重要】Bitget 关于 FLEXUSDT 下架合约的公告",
+                url="https://www.bitget.com/en/support/articles/903313",
+                source="official",
+                symbols=["FLEXUSDT"],
+                market_type="futures",
+                event_time=None,
+                event_schedule=[
+                    AnnouncementEventScheduleItem(symbol="FLEXUSDT", event_time=datetime(2026, 12, 18, 7, 0, 0, tzinfo=UTC))
+                ],
+                published_at=datetime(2026, 12, 15, 8, 56, 0, tzinfo=UTC),
+                fetched_at=now,
+            ),
+            # 噪声 1：杠杆代币（不得误报 BTCUSDT）
+            ExchangeAnnouncement(
+                id="ann-lev-token",
+                exchange="gate",
+                announcement_id="lev-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate Announcement on the Delisting of BTC3L and BTC3S",
+                url="https://www.gate.com/lev",
+                source="official",
+                symbols=["BTC3L", "BTC3S"],
+                market_type="spot",
+                event_time=datetime(2026, 12, 17, 7, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=4),
+                fetched_at=now,
+            ),
+            # 噪声 2：非 USD 交叉现货对（不得误报 CELOUSDT / OPENUSDT）
+            ExchangeAnnouncement(
+                id="ann-non-usd",
+                exchange="binance",
+                announcement_id="non-usd-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Notice of Removal of Spot Trading Pairs - 2026-12-18",
+                url="https://www.binance.com/nonusd",
+                source="official",
+                symbols=["CELO/TRY", "OPEN/BNB"],
+                market_type="spot",
+                event_time=datetime(2026, 12, 18, 3, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=2),
+                fetched_at=now,
+            ),
+            # 噪声 3：纯抵押/借贷移除（不得误报 HNTUSDT / KAVAUSDT）
+            ExchangeAnnouncement(
+                id="ann-collateral",
+                exchange="bybit",
+                announcement_id="col-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Discontinuation of HNT as Collateral and Lending Asset",
+                title_zh="關於 Bybit 不再支援 HNT 作爲抵押和可借資產的公告",
+                url="https://announcements.bybit.com/col",
+                source="official",
+                symbols=["HNT"],
+                market_type="margin/alpha",
+                event_time=datetime(2026, 12, 25, 8, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=12),
+                fetched_at=now,
+            ),
+            ExchangeAnnouncement(
+                id="ann-spot-margin",
+                exchange="bitget",
+                announcement_id="sm-1",
+                kind=AnnouncementKind.DELISTING,
+                title="关于Bitget 质押借贷下架 KAVA 币种的公告",
+                url="https://www.bitget.com/sm",
+                source="official",
+                symbols=["KAVA"],
+                market_type="spot margin",
+                event_time=datetime(2026, 12, 22, 3, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=12),
+                fetched_at=now,
+            ),
+            # 噪声 4：暂缓下架公告（不得误报 BCHUSDT）及正式币本位合约下架（不得误报 LTCUSDT）与英文杠杆代币下架（不得误报 DOGEUSDT）
+            ExchangeAnnouncement(
+                id="ann-postponed",
+                exchange="bitget",
+                announcement_id="post-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Bitget关于暂缓下架统一账户的BCHUSD 币本位合约的公告",
+                url="https://www.bitget.com/post",
+                source="official",
+                symbols=["BCHUSD"],
+                market_type="futures",
+                event_time=datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(days=2),
+                fetched_at=now,
+            ),
+            ExchangeAnnouncement(
+                id="ann-coin-m",
+                exchange="binance",
+                announcement_id="cm-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Binance Futures Will Delist LTCUSD Coin-M Perpetual Contract",
+                title_zh="币安合约将下架 LTCUSD 币本位永续合约",
+                url="https://www.binance.com/cm",
+                source="official",
+                symbols=["LTCUSD"],
+                market_type="futures",
+                event_time=datetime(2026, 12, 19, 8, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=5),
+                fetched_at=now,
+            ),
+            ExchangeAnnouncement(
+                id="ann-lev-title",
+                exchange="gate",
+                announcement_id="lev-title-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Delisting of DOGE Leveraged Tokens (DOGE3L, DOGE3S)",
+                url="https://www.gate.com/lev-doge",
+                source="official",
+                symbols=["DOGE", "DOGE3L", "DOGE3S"],
+                market_type=None,
+                event_time=datetime(2026, 12, 19, 8, 0, 0, tzinfo=UTC),
+                published_at=now - timedelta(hours=5),
+                fetched_at=now,
+            ),
+            # 镜像泛化行（无 market_type、无 event_time、晚发布几秒）：不得覆盖官网中文标题，也不得在同所重复展示 scope="all"
+            ExchangeAnnouncement(
+                id="ann-gate-generic-mirror",
+                exchange="gate",
+                announcement_id="mirror-generic-103335",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate Will Delist GUA",
+                url="https://eqn.news/generic-103335",
+                source="eqn_news",
+                symbols=["GUAUSDT_UMCBL", "GUA/USDT:USDT"],
+                market_type=None,
+                event_time=None,
+                published_at=datetime(2026, 12, 15, 15, 38, 10, tzinfo=UTC),
+                fetched_at=now,
+            ),
+            # 噪声 5：已下架超过 72h 的历史旧公告（已过窗口）
+            ExchangeAnnouncement(
+                id="ann-expired",
+                exchange="gate",
+                announcement_id="exp-1",
+                kind=AnnouncementKind.DELISTING,
+                title="Gate Will Delist OLDCOIN Perpetual Futures",
+                url="https://www.gate.com/exp",
+                source="official",
+                symbols=["OLDCOIN"],
+                market_type="futures",
+                event_time=now - timedelta(hours=80),
+                published_at=now - timedelta(days=8),
+                fetched_at=now,
+            ),
+        ]
+        for ann in anns:
+            await ann_repo.create_if_new(ann)
+
+        delisting_idx = DelistingContextIndex()
+        refreshed = await delisting_idx.refresh_if_stale(ann_repo, now=now)
+        assert refreshed is True
+
+        # 1) 真实下架精准命中 + 官网时间与中文标题不被镜像覆盖 + 同所无时间 scope="all" 镜像被抑制防重复
+        from app.services.delisting_context import _extract_delisting_base
+
+        assert _extract_delisting_base("GUAUSDT_UMCBL") == "GUA"
+        assert _extract_delisting_base("GUA-USDT-PERP") == "GUA"
+        assert _extract_delisting_base("GUA/USDT:USDT") == "GUA"
+        assert _extract_delisting_base("CELO/TRY:TRY") is None
+
+        gua_route_hits, gua_other_hits = delisting_idx.match_route(
+            "GUAUSDT", buy_exchange="binance", sell_exchange="gate", now=now
+        )
+        assert [n.exchange for n in gua_route_hits] == ["gate", "binance"]
+        assert gua_other_hits == []
+        assert "Gate将下架PNUT、LYN和GUA永续合约交易市场" == gua_route_hits[0].title
+        assert "gate.com/announcements/article/103335" in gua_route_hits[0].url
+
+        flag_gua = delisting_idx.build_red_flag(
+            "GUAUSDT", buy_exchange="binance", sell_exchange="gate", now=now
+        )
+        assert flag_gua is not None
+        assert flag_gua["code"] == DELISTING_FLAG_CODE
+        assert flag_gua["severity"] == "warning"  # 不静默吞单，保持可研判提醒
+        assert flag_gua["on_route_leg"] is True
+        assert "Gate" in flag_gua["title"] and "币安" in flag_gua["title"]
+        assert "12-16 16:00" in flag_gua["title"]  # UTC+8 北京时间
+        assert "现货/合约" not in flag_gua["detail"]  # 同所泛化镜像已抑制
+
+        flag_pnut = delisting_idx.build_red_flag(
+            "PNUTUSDT", buy_exchange="okx", sell_exchange="bybit", now=now
+        )
+        assert flag_pnut is not None
+        assert flag_pnut["on_route_leg"] is False
+        assert "下架提醒" in flag_pnut["title"]
+
+        flag_flex = delisting_idx.build_red_flag(
+            "FLEXUSDT", buy_exchange="bitget", sell_exchange="bybit", now=now
+        )
+        assert flag_flex is not None and "12-18 15:00" in flag_flex["title"]
+
+        # 2) 全部噪声（杠杆代币/非USD交叉对/抵押借贷/暂缓下架/纯币本位/杠杆代币标题/过期下架）零误报
+        for clean_sym in (
+            "BTCUSDT", "CELOUSDT", "OPENUSDT", "HNTUSDT", "KAVAUSDT",
+            "BCHUSDT", "LTCUSDT", "DOGEUSDT", "OLDCOINUSDT",
+        ):
+            assert delisting_idx.build_red_flag(clean_sym, buy_exchange="binance", sell_exchange="gate", now=now) is None
+
+        # 3) PingDeck 推送载荷：标题前置 ⚠️【下架币】、红主题、红标签、danger 字段
+        sig_gua = SemiAutoSignalCandidate(
+            signal_id="sig-gua-1",
+            signal_key=signal_key_for_route("FUNDING_CARRY", "FF", "GUAUSDT", "binance", "future", "gate", "future"),
+            strategy_type="FUNDING_CARRY",
+            tier="ACTIONABLE",
+            symbol="GUAUSDT",
+            pair_type="FF",
+            route={
+                "symbol": "GUAUSDT",
+                "pair_type": "FF",
+                "buy_exchange": "binance",
+                "buy_market_type": "future",
+                "sell_exchange": "gate",
+                "sell_market_type": "future",
+            },
+            metrics={"open_spread_pct": 4.06, "net_edge_pct": 0.28, "depth_usdt": 110.74},
+            red_flags=(),
+            score=78.0,
+            expires_at_ms=now_ms + 746_000,
+            created_at_ms=now_ms,
+        )
+        # 先写入不含下架标并标记已推送，验证新捕获下架公告时触发一次原地升级推送（source_version + 1）
+        row_init = await semi_repo.upsert_actionable(sig_gua, now_ms=now_ms)
+        await semi_repo.record_delivery_outcome(
+            row_init["signal_id"], expected_state="pending_push", ok=True, retryable=False, now_ms=now_ms
+        )
+        sig_gua_flagged = SemiAutoSignalCandidate(**{**sig_gua.__dict__, "red_flags": (flag_gua,)})
+        row_esc = await semi_repo.upsert_actionable(sig_gua_flagged, now_ms=now_ms + 5_000)
+        assert row_esc["delivery_state"] == "pending_push"
+        assert row_esc["source_version"] == 2
+        # 再次刷同下架标不再重复升级推送
+        await semi_repo.record_delivery_outcome(
+            row_esc["signal_id"], expected_state="pending_push", ok=True, retryable=False, now_ms=now_ms + 6_000
+        )
+        row_silent = await semi_repo.upsert_actionable(sig_gua_flagged, now_ms=now_ms + 10_000)
+        assert row_silent["delivery_state"] == "active_pushed"
+        assert row_silent["source_version"] == 2
+
+        payload = render_semi_signal_pingdeck_payload(
+            row_esc, is_dismiss=False, web_base_url="https://t.local", now_ms=now_ms + 5_000
+        )
+        assert payload["title"].startswith("⚠️【下架币】")
+        assert payload["card"]["theme"] == "red"
+        assert payload["card"]["tags"][0] == {"text": "下架币", "color": "red"}
+        assert payload["card"]["fields"][0]["label"] == "⚠️ 下架提醒"
+        assert payload["card"]["fields"][0]["tone"] == "danger"
+
+        # 4) /api/mobile/triage/signals 对旧持久化未带标信号也能即时补全下架标，且 TriageDossier 降级黄灯并带出 >24h 下架公告
+        sig_old = SemiAutoSignalCandidate(
+            signal_id="sig-lyn-old",
+            signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "LYNUSDT", "gate", "future", "bybit", "future"),
+            strategy_type="SPREAD_REVERSION",
+            tier="ACTIONABLE",
+            symbol="LYNUSDT",
+            pair_type="FF",
+            route={
+                "symbol": "LYNUSDT",
+                "pair_type": "FF",
+                "buy_exchange": "gate",
+                "buy_market_type": "future",
+                "sell_exchange": "bybit",
+                "sell_market_type": "future",
+            },
+            metrics={"open_spread_pct": 6.94, "net_edge_pct": 3.68},
+            red_flags=(),
+            score=82.0,
+            expires_at_ms=int(datetime.now(UTC).timestamp() * 1000) + 600_000,
+            created_at_ms=int(datetime.now(UTC).timestamp() * 1000),
+        )
+        await semi_repo.upsert_actionable(sig_old, now_ms=int(datetime.now(UTC).timestamp() * 1000))
+
+        app = FastAPI()
+        app.add_middleware(SessionScopeMiddleware)
+        app.include_router(routes_triage.router, prefix="/api", dependencies=[Depends(require_dashboard_password)])
+        app.include_router(routes_mobile.router, prefix="/api")
+        app.state.settings = Settings(
+            environment="test",
+            dashboard_password="secret-password",
+            dashboard_totp_secret=base64.b32encode(b"12345678901234567890").decode(),
+        )
+        app.state.auth_store = auth_store
+        app.state.settings_repo = settings_repo
+        app.state.announcement_repo = ann_repo
+        app.state.delisting_context = delisting_idx
+        app.state.semi_signal_repo = semi_repo
+        app.state.semi_signal_engine = SemiSignalEngine(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            repo=semi_repo,
+            delisting_index=delisting_idx,
+        )
+
+        class _EmptyStore:
+            def get_all_markets(self):
+                return []
+
+            def get_opportunities(self):
+                return []
+
+        app.state.snapshot_store = _EmptyStore()
+
+        raw_tok = "d4" * 32
+        now_s = time.time()
+        await auth_store.db.execute(
+            """
+            INSERT INTO auth_sessions (id_hash, created_at, expires_at, last_seen_at, ip, user_agent, scope)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (session_hash(raw_tok), now_s, now_s + 3600, now_s, "127.0.0.1", "astro-mobile", "mobile_readonly"),
+        )
+        await auth_store.db.commit()
+
+        client = TestClient(app)
+        client.cookies.set(COOKIE_NAME, raw_tok)
+        r_sigs = client.get("/api/mobile/triage/signals")
+        assert r_sigs.status_code == 200
+        lyn_sig = next(item for item in r_sigs.json()["actionable"] if item["symbol"] == "LYNUSDT")
+        assert any(f["code"] == DELISTING_FLAG_CODE for f in lyn_sig["red_flags"])
+
+        dossier_svc = TriageDossierService(
+            baseline=RollingSpreadBaseline(),
+            event_intel=EventIntelContextReader(""),
+            delisting_index=delisting_idx,
+        )
+        dossier_gua = await dossier_svc.build_dossier(
+            app.state,
+            DossierRouteSpec(
+                symbol="GUAUSDT",
+                pair_type="FF",
+                buy_exchange="binance",
+                buy_market_type=MarketType.FUTURE,
+                sell_exchange="gate",
+                sell_market_type=MarketType.FUTURE,
+            ),
+        )
+        assert dossier_gua["verdict"]["level"] == "AMBER_CAUTION"
+        assert any(w["code"] == DELISTING_FLAG_CODE for w in dossier_gua["verdict"]["soft_warnings"])
+        # 5 天前的币安永续下架公告（超旧 24h 窗口）也应置顶出现在 recent_announcements 中
+        recent_anns = dossier_gua["funding_and_events"]["recent_announcements"]
+        assert any(a["exchange"] == "binance" and a.get("kind") == "delisting" for a in recent_anns)
+        assert any(a["exchange"] == "gate" and a.get("kind") == "delisting" for a in recent_anns)
+
+        # 5) P1 回归：启用 semi_signal_supersede_legacy_spread_push=True 时，夜间大价差电话与审计事件仍携带下架提醒
+        from zoneinfo import ZoneInfo
+        from app.db.repositories import AlertEventRepository
+        from app.main import _process_alert_match
+        from app.models.alert import AlertRule
+        from app.models.settings import AlertMessageTemplateSettings
+        from app.services.alert_delivery_store import AlertDeliveryStore
+        from app.services.alert_engine import AlertEngine, AlertMatch
+        from app.services.alert_metrics import observe_alert_metrics
+        from app.services.big_spread_alert import BIG_SPREAD_RULE_ID, BigSpreadAlertEngine
+
+        phone_msgs: list[str] = []
+
+        class _FeishuPhoneSpy:
+            async def send_alert(self, *args, **kwargs):
+                raise AssertionError("切流开启时大价差不应走飞书卡片直发")
+
+            async def send_phone_urgent_text(self, text: str):
+                phone_msgs.append(text)
+
+        opp_gua_big = _mk_opp("GUAUSDT", "binance", "gate", open_pct=7.5, now=datetime.now(UTC))
+
+        class _BigStore:
+            def get_opportunities(self):
+                return [opp_gua_big]
+
+        app.state.snapshot_store = _BigStore()
+        app.state.alert_engine = AlertEngine()
+        app.state.big_spread_alert_engine = BigSpreadAlertEngine()
+        app.state.feishu_notifier = _FeishuPhoneSpy()
+        app.state.feishu_live_send_enabled = True
+        sh_hour = datetime.now(ZoneInfo("Asia/Shanghai")).hour
+        risk_phone = RiskSettings(
+            big_spread_alert_enabled=True,
+            big_spread_alert_pct=3.0,
+            big_spread_phone_enabled=True,
+            big_spread_phone_min_spread_pct=5.0,
+            big_spread_phone_start_hour=sh_hour,
+            big_spread_phone_end_hour=(sh_hour + 1) % 24,
+            big_spread_phone_max_per_night=5,
+            big_spread_phone_new_symbol_days=0,
+        )
+        await settings_repo.set_risk_settings(risk_phone)
+        big_rule = AlertRule(id=BIG_SPREAD_RULE_ID, name="大价差提醒", types=["FF"], min_open_spread_pct=3.0, cooldown_seconds=600)
+        big_match = AlertMatch(big_rule, opp_gua_big, [observe_alert_metrics(opp_gua_big, datetime.now(UTC))])
+        ev_repo = AlertEventRepository(db)
+        await _process_alert_match(
+            app,
+            big_match,
+            risk_phone,
+            AlertMessageTemplateSettings(),
+            AlertDeliveryStore(db),
+            ev_repo,
+            asyncio.Lock(),
+            Settings(environment="test", semi_signal_supersede_legacy_spread_push=True),
+        )
+        assert len(phone_msgs) == 1
+        assert "下架币" in phone_msgs[0] and "已由半自动 semi-opp 接管" not in phone_msgs[0]
+        events = await ev_repo.list(limit=5)
+        assert any("下架币" in ev.message for ev in events)
+    finally:
+        await auth_store.close()
+        await db.close()

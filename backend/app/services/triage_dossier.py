@@ -31,6 +31,7 @@ from app.services.big_spread_alert import (
     route_is_muted,
 )
 from app.services.data_filters import ignored_exchange_set
+from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
 from app.services.funding_arbitrage import build_funding_arbitrage_preview
@@ -116,9 +117,11 @@ class TriageDossierService:
         cache_ttl_seconds: float = _DOSSIER_CACHE_TTL_SECONDS,
         total_budget_seconds: float = _DOSSIER_TOTAL_BUDGET_SECONDS,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
+        delisting_index: DelistingContextIndex | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
+        self.delisting_index = delisting_index
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
         )
@@ -478,11 +481,54 @@ class TriageDossierService:
                 "error": "" if points else "暂无足够历史样本",
             }
 
-        async def _load_news() -> tuple[str, list[dict[str, Any]], str]:
+        delisting_idx: DelistingContextIndex | None = (
+            self.delisting_index or getattr(app_state, "delisting_context", None)
+        )
+
+        async def _load_news() -> tuple[str, list[dict[str, Any]], dict[str, Any] | None, str]:
             items: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            delist_flag: dict[str, Any] | None = None
             sym_base = spec.symbol.upper().removesuffix("USDT")
             ann_repo = getattr(app_state, "announcement_repo", None)
-            if ann_repo is not None:
+
+            idx = delisting_idx
+            if idx is None and ann_repo is not None:
+                idx = DelistingContextIndex()
+            if idx is not None:
+                if ann_repo is not None:
+                    try:
+                        await asyncio.wait_for(idx.refresh_if_stale(ann_repo, now=now), timeout=0.6)
+                    except Exception:  # noqa: BLE001 - 公告索引刷新降级不影响研判主流程
+                        pass
+                route_hits, other_hits = idx.match_route(
+                    spec.symbol,
+                    buy_exchange=spec.buy_exchange,
+                    buy_market_type=spec.buy_market_type.value,
+                    sell_exchange=spec.sell_exchange,
+                    sell_market_type=spec.sell_market_type.value,
+                    buy_raw_symbol=opp.buy_raw_symbol if opp else spec.buy_raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol if opp else spec.sell_raw_symbol,
+                    now=now,
+                )
+                delist_flag = idx.build_red_flag(
+                    spec.symbol,
+                    buy_exchange=spec.buy_exchange,
+                    buy_market_type=spec.buy_market_type.value,
+                    sell_exchange=spec.sell_exchange,
+                    sell_market_type=spec.sell_market_type.value,
+                    buy_raw_symbol=opp.buy_raw_symbol if opp else spec.buy_raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol if opp else spec.sell_raw_symbol,
+                    now=now,
+                )
+                for n in (*route_hits, *other_hits):
+                    d = n.to_announcement_dict()
+                    k = (str(d["exchange"]).lower(), str(d["title"]).strip().lower())
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        items.append(d)
+
+            if ann_repo is not None and len(items) < 8:
                 try:
                     anns = await asyncio.wait_for(ann_repo.list(limit=40), timeout=0.9)
                     cutoff = now - timedelta(hours=24)
@@ -493,17 +539,24 @@ class TriageDossierService:
                         syms = [str(s).upper().removesuffix("USDT") for s in (getattr(a, "symbols", None) or ())]
                         title = str(getattr(a, "title_zh", None) or getattr(a, "title", ""))
                         if sym_base in syms or sym_base in title.upper():
+                            ex_val = str(getattr(a, "exchange", ""))
+                            k = (ex_val.lower(), title[:140].strip().lower())
+                            if k in seen_keys:
+                                continue
+                            seen_keys.add(k)
+                            kind_val = getattr(a, "kind", None)
                             items.append({
                                 "source": "announcement",
-                                "exchange": getattr(a, "exchange", ""),
+                                "kind": kind_val.value if hasattr(kind_val, "value") else (str(kind_val) if kind_val else None),
+                                "exchange": ex_val,
                                 "title": title[:140],
                                 "published_at": pub.isoformat() if pub else None,
                             })
                             if len(items) >= 8:
                                 break
                 except Exception as exc:  # noqa: BLE001
-                    return "degraded", items, f"公告加载降级: {type(exc).__name__}"
-            return "ok", items, ""
+                    return "degraded", items, delist_flag, f"公告加载降级: {type(exc).__name__}"
+            return "ok", items, delist_flag, ""
 
         async def _load_astro() -> tuple[str, list[dict[str, Any]], bool, str]:
             client = getattr(app_state, "astro_client", None)
@@ -549,7 +602,7 @@ class TriageDossierService:
             tasks[1],
             ("degraded", {"source": "none", "hours": hours, "points": [], "stats": {}, "baseline": base_stats.to_dict(), "error": "超过研判总预算"}),
         )
-        news_status, news_items, news_err = _unpack(tasks[2], ("degraded", [], "超过研判总预算"))
+        news_status, news_items, delist_flag, news_err = _unpack(tasks[2], ("degraded", [], None, "超过研判总预算"))
         astro_status, astro_pairs, hl_gc_supported, astro_err = _unpack(tasks[3], ("degraded", [], True, "超过研判总预算"))
 
         # 区块 5：资金费率 + 近端结算净入账 + Event-Intel 上下文
@@ -670,6 +723,8 @@ class TriageDossierService:
         # 区块 1：结论与红绿灯（汇总所有硬红灯与软提醒）
         hard_flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity == "hard"]
         soft_warnings: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity != "hard"]
+        if delist_flag is not None:
+            soft_warnings.insert(0, delist_flag)
         hit_excluded = sorted({spec.buy_exchange.lower(), spec.sell_exchange.lower()} & self.excluded_signal_exchanges)
         if hit_excluded:
             soft_warnings.append({

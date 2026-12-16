@@ -1131,4 +1131,31 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     const blockedBtn = (await screen.findByRole("button", { name: /bybit·本币已屏蔽/ })) as HTMLButtonElement;
     expect(blockedBtn.disabled).toBe(true);
   });
+
+  it("highlights DELISTING_ANNOUNCED warning in both signal queue card and dossier verdict banner", async () => {
+    const delistFlag = {
+      code: "DELISTING_ANNOUNCED",
+      severity: "warning" as const,
+      title: "下架币：Gate(合约 12-16 16:00)、币安(合约 12-17 16:30)",
+      detail: "本路线含下架所：Gate(合约 12-16 16:00)；币安(合约 12-17 16:30) | 公告：Gate将下架GUA永续合约"
+    };
+    const sigResp = makeSignalsResp();
+    sigResp.actionable[0].red_flags = [delistFlag];
+    vi.mocked(listTriageSignals).mockResolvedValueOnce(sigResp);
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        verdict: {
+          ...makeDossier().verdict,
+          level: "AMBER_CAUTION",
+          label: "需人工复核提醒项",
+          soft_warnings: [delistFlag]
+        }
+      })
+    );
+
+    render(<TriagePage />);
+    expect(await screen.findByText("下架币")).toBeTruthy();
+    expect(screen.getAllByText(/⚠️ 下架币：Gate\(合约 12-16 16:00\)/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/本路线含下架所：Gate/)).toBeTruthy();
+  });
 });

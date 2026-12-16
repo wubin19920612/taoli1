@@ -1027,6 +1027,7 @@ export function TriagePage() {
                 const volUsdt = readNumMetric(sig.metrics, "volume_24h_usdt");
                 const altRoutes = readAltRoutes(sig.metrics);
                 const remainSec = sig.expires_at_ms > 0 ? Math.max(0, Math.ceil((sig.expires_at_ms - queueNowMs) / 1000)) : null;
+                const delistFlag = sig.red_flags.find((f) => f.code === "DELISTING_ANNOUNCED");
                 const hasHard = sig.red_flags.some((f) => f.severity === "hard");
                 return (
                   <div key={sig.signal_id} className="triage-signal-card-wrap">
@@ -1036,8 +1037,9 @@ export function TriagePage() {
                       onClick={() => selectSignal(sig)}
                     >
                       <div className="triage-signal-head">
-                        <Space size={4}>
+                        <Space size={4} wrap>
                           <strong>{sig.symbol}</strong>
+                          {delistFlag ? <Tag color="red">下架币</Tag> : null}
                           <Tag color={STRATEGY_COLOR[sig.strategy_type] || "default"}>
                             {STRATEGY_LABEL[sig.strategy_type] || sig.strategy_type}
                           </Tag>
@@ -1058,6 +1060,21 @@ export function TriagePage() {
                       <div className="triage-signal-route">
                         买 {sig.route.buy_exchange}({sig.route.buy_market_type}) → 卖 {sig.route.sell_exchange}({sig.route.sell_market_type})
                       </div>
+                      {delistFlag ? (
+                        <Tooltip title={delistFlag.detail}>
+                          <div
+                            style={{
+                              color: "#dc2626",
+                              fontSize: 12,
+                              fontWeight: 600,
+                              lineHeight: 1.35,
+                              marginBottom: 4
+                            }}
+                          >
+                            ⚠️ {delistFlag.title}
+                          </div>
+                        </Tooltip>
+                      ) : null}
                       <div className="triage-signal-metrics">
                         <span>开 <strong>{fmtSignedPct(execOpen)}</strong></span>
                         <span>
@@ -1331,6 +1348,21 @@ export function TriagePage() {
                   ) : null}
                 </div>
 
+                {(() => {
+                  const delistAlert = [...dossier.verdict.hard_flags, ...dossier.verdict.soft_warnings].find(
+                    (f) => f.code === "DELISTING_ANNOUNCED"
+                  );
+                  return delistAlert ? (
+                    <Alert
+                      type="error"
+                      showIcon
+                      style={{ marginTop: 8 }}
+                      message={`⚠️ ${delistAlert.title}`}
+                      description={delistAlert.detail}
+                    />
+                  ) : null;
+                })()}
+
                 {dossier.verdict.hard_flags.length > 0 || dossier.verdict.soft_warnings.length > 0 ? (
                   <div className="triage-flags-row">
                     {dossier.verdict.hard_flags.map((flag, i) => (
@@ -1342,8 +1374,11 @@ export function TriagePage() {
                     ))}
                     {dossier.verdict.soft_warnings.map((flag, i) => (
                       <Tooltip key={`w-${i}`} title={flag.detail}>
-                        <Tag color="orange" icon={<WarningOutlined />}>
-                          提醒：{flag.title}
+                        <Tag
+                          color={flag.code === "DELISTING_ANNOUNCED" ? "red" : "orange"}
+                          icon={<WarningOutlined />}
+                        >
+                          {flag.code === "DELISTING_ANNOUNCED" ? `下架提醒：${flag.title}` : `提醒：${flag.title}`}
                         </Tag>
                       </Tooltip>
                     ))}

@@ -33,6 +33,7 @@ from app.models.opportunity import Opportunity, OpportunityType
 from app.models.settings import BigSpreadMute, RiskSettings, normalize_mute_symbol
 from app.services.big_spread_alert import big_spread_is_muted
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
+from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader, EventIntelRedFlag
 from app.services.fake_opportunity import FakeOpportunityScorer, market_key, opportunity_keys
 from app.services.funding_arbitrage import (
@@ -764,7 +765,21 @@ class SemiSignalRepository:
                     "conservative_net_edge_pct", candidate.metrics.get("net_edge_pct")
                 )
 
-                should_escalate = (
+                old_red_flags = json.loads(existing["red_flags_json"]) if existing["red_flags_json"] else []
+                had_delist_flag = any(
+                    isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE for f in old_red_flags
+                )
+                has_delist_flag = any(
+                    isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE for f in candidate.red_flags
+                )
+                newly_delisting = (
+                    is_live_active
+                    and existing["delivery_state"] == "active_pushed"
+                    and has_delist_flag
+                    and not had_delist_flag
+                )
+
+                should_escalate = newly_delisting or (
                     is_live_active
                     and old_pushed_net is not None
                     and new_net is not None
@@ -1130,8 +1145,16 @@ def render_semi_signal_pingdeck_payload(
     buy_label = f"{route.get('buy_exchange')} {route.get('buy_market_type')}"
     sell_label = f"{route.get('sell_exchange')} {route.get('sell_market_type')}"
 
-    title = f"[{strategy_zh}] {sig['symbol']} {buy_label} → {sell_label}"
+    raw_flags = sig.get("red_flags") or []
+    delist_flag = next(
+        (f for f in raw_flags if isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE),
+        None,
+    )
+    delist_prefix = "⚠️【下架币】" if delist_flag else ""
+    title = f"{delist_prefix}[{strategy_zh}] {sig['symbol']} {buy_label} → {sell_label}"
     body_parts = []
+    if delist_flag:
+        body_parts.append(f"⚠️ {str(delist_flag.get('title') or '存在下架公告')}")
     if open_pct is not None:
         body_parts.append(f"可执行开仓 {float(open_pct):+.2f}%")
     if net_pct is not None:
@@ -1154,13 +1177,18 @@ def render_semi_signal_pingdeck_payload(
     if cap_usdt is not None:
         card_metrics.append({"label": "正边际容量", "value": f"{float(cap_usdt):,.0f}U", "tone": "muted"})
 
-    fields = [
+    fields: list[dict[str, Any]] = []
+    if delist_flag:
+        delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
+        fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
+    fields.extend([
         {"label": "路线", "value": f"买 {buy_label} → 卖 {sell_label}", "short": False},
         {"label": "综合评分", "value": f"{float(sig['score']):.0f}/100", "short": True},
         {"label": "策略类型", "value": strategy_zh, "short": True},
-    ]
-    if sig.get("red_flags"):
-        warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in sig["red_flags"][:3])
+    ])
+    other_flags = [f for f in raw_flags if not (isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE)]
+    if other_flags:
+        warn_titles = "、".join(str(f.get("title") or f.get("code")) for f in other_flags[:3])
         fields.append({"label": "风险提醒", "value": warn_titles[:120], "short": False, "tone": "warning"})
 
     actions: list[dict[str, Any]] = []
@@ -1175,12 +1203,16 @@ def render_semi_signal_pingdeck_payload(
             "style": "primary",
         })
 
+    tags: list[dict[str, str]] = []
+    if delist_flag:
+        tags.append({"text": "下架币", "color": "red"})
+    tags.extend([
+        {"text": strategy_zh, "color": "orange" if strategy == "SPREAD_REVERSION" else "blue"},
+        {"text": sig["pair_type"], "color": "gray"},
+    ])
     card: dict[str, Any] = {
-        "theme": "orange" if strategy == "SPREAD_REVERSION" else "blue",
-        "tags": [
-            {"text": strategy_zh, "color": "orange" if strategy == "SPREAD_REVERSION" else "blue"},
-            {"text": sig["pair_type"], "color": "gray"},
-        ],
+        "theme": "red" if delist_flag else ("orange" if strategy == "SPREAD_REVERSION" else "blue"),
+        "tags": tags,
         "metrics": card_metrics,
         "fields": fields,
         "actions": actions,
@@ -1413,12 +1445,14 @@ class SemiSignalEngine:
         thresholds: SemiSignalThresholds | None = None,
         excluded_ref_exchanges: frozenset[str] = DEFAULT_EXCLUDED_REF_EXCHANGES,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
+        delisting_index: DelistingContextIndex | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
         self.orderbook_validator = orderbook_validator
         self.repo = repo
         self.thresholds = thresholds or SemiSignalThresholds()
+        self.delisting_index = delisting_index
         self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
@@ -1759,6 +1793,19 @@ class SemiSignalEngine:
             )
 
             flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags]
+            if self.delisting_index is not None:
+                delist_flag = self.delisting_index.build_red_flag(
+                    opp.symbol,
+                    buy_exchange=opp.buy_exchange,
+                    buy_market_type=opp.buy_market_type.value,
+                    sell_exchange=opp.sell_exchange,
+                    sell_market_type=opp.sell_market_type.value,
+                    buy_raw_symbol=opp.buy_raw_symbol,
+                    sell_raw_symbol=opp.sell_raw_symbol,
+                    now=current,
+                )
+                if delist_flag is not None:
+                    flags.insert(0, delist_flag)
             if stats_before.new_listing_no_baseline:
                 flags.append(
                     EventIntelRedFlag(
@@ -2089,6 +2136,19 @@ class SemiSignalEngine:
                 now_ms=now_ms,
             )
             flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags]
+            if self.delisting_index is not None:
+                delist_flag = self.delisting_index.build_red_flag(
+                    cand.symbol,
+                    buy_exchange=cand.long_exchange,
+                    buy_market_type=cand.long_market_type,
+                    sell_exchange=cand.short_exchange,
+                    sell_market_type=cand.short_market_type,
+                    buy_raw_symbol=cand.long_raw_symbol,
+                    sell_raw_symbol=cand.short_raw_symbol,
+                    now=current,
+                )
+                if delist_flag is not None:
+                    flags.insert(0, delist_flag)
             if OFFHOURS_HALF_PREMIUM_TAG in cand.signal_tags:
                 flags.append(
                     EventIntelRedFlag(

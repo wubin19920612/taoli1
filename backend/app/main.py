@@ -118,6 +118,7 @@ from app.services.announcements import (
 from app.services.astro_alerts import AstroAlertService
 from app.services.astro_client import AstroClientError, AstroSdkClient, AstroSdkConfig
 from app.services.astro_drafts import AstroDraftStore
+from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.fake_opportunity import FakeOpportunityScorer
 from app.services.semi_signal_engine import (
@@ -900,6 +901,29 @@ async def _process_alert_match(
             if big_spread_is_muted(latest_opportunity or match.opportunity, latest_settings, datetime.now(UTC)):
                 fast_eligibility_failed = True
                 message += "；路线已屏蔽（big_spread_muted）"
+        delisting_ctx: DelistingContextIndex | None = getattr(app.state, "delisting_context", None)
+        if delisting_ctx is not None:
+            ann_repo = getattr(app.state, "announcement_repo", None)
+            if ann_repo is not None:
+                try:
+                    await asyncio.wait_for(
+                        delisting_ctx.refresh_if_stale(ann_repo, now=datetime.now(UTC)),
+                        timeout=0.4,
+                    )
+                except Exception:  # noqa: BLE001 - 告警链路下架索引刷新降级绝不阻断发送
+                    pass
+            target_opp = latest_opportunity or match.opportunity
+            delist_note = delisting_ctx.format_alert_line(
+                target_opp.symbol,
+                buy_exchange=target_opp.buy_exchange,
+                buy_market_type=target_opp.buy_market_type.value,
+                sell_exchange=target_opp.sell_exchange,
+                sell_market_type=target_opp.sell_market_type.value,
+                buy_raw_symbol=target_opp.buy_raw_symbol,
+                sell_raw_symbol=target_opp.sell_raw_symbol,
+            )
+            if delist_note:
+                message = f"{message}；{delist_note}" if is_big_spread else f"{message}\n{delist_note}"
         clean_phone_message: str | None = None
         if fast_eligibility_failed or (not is_big_spread and (signal_condition_failure or existing_card_skipped)):
             status = "muted"
@@ -1360,10 +1384,12 @@ def create_app(
             hook_token=app_settings.pingdeck_semi_opp_token,
             web_base_url=app_settings.semi_triage_web_base_url,
         )
+        app.state.delisting_context = DelistingContextIndex()
         app.state.triage_dossier_service = TriageDossierService(
             baseline=app.state.semi_spread_baseline,
             event_intel=app.state.event_intel_context,
             excluded_signal_exchanges=excluded_semi,
+            delisting_index=app.state.delisting_context,
         )
         app.state.semi_signal_engine = SemiSignalEngine(
             baseline=app.state.semi_spread_baseline,
@@ -1371,6 +1397,7 @@ def create_app(
             orderbook_validator=None,
             repo=app.state.semi_signal_repo,
             excluded_signal_exchanges=excluded_semi,
+            delisting_index=app.state.delisting_context,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1796,6 +1823,15 @@ def create_app(
                             markets = store.get_all_markets()
                             opps = store.get_opportunities()
                             app.state.fake_opportunity_scorer.score(markets, opps, now)
+                            try:
+                                await app.state.delisting_context.refresh_if_stale(
+                                    getattr(app.state, "announcement_repo", None),
+                                    now=now,
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception("semi-signal-loop delisting context refresh failed")
                             if app_settings.semi_auto_push_enabled:
                                 try:
                                     await app.state.semi_signal_engine.evaluate_spread_opportunities(

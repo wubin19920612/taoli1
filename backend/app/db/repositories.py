@@ -1386,6 +1386,38 @@ class AnnouncementRepository:
         rows = await cursor.fetchall()
         return [self._announcement_from_db(row) for row in rows]
 
+    async def list_recent_delistings(
+        self,
+        *,
+        published_since: datetime,
+        event_since: datetime,
+        limit: int = 300,
+    ) -> list[ExchangeAnnouncement]:
+        """查询近一段窗口内或仍临近/刚过下架时间的全部下架公告（用于推送前下架提醒索引）。"""
+        pub_dt = published_since.replace(tzinfo=UTC) if published_since.tzinfo is None else published_since.astimezone(UTC)
+        evt_dt = event_since.replace(tzinfo=UTC) if event_since.tzinfo is None else event_since.astimezone(UTC)
+        cursor = await self.db.execute(
+            """
+            SELECT * FROM exchange_announcements
+            WHERE kind = ?
+              AND alert_status != 'duplicate'
+              AND (
+                julianday(published_at) >= julianday(?)
+                OR (event_time IS NOT NULL AND julianday(event_time) >= julianday(?))
+              )
+            ORDER BY julianday(published_at) DESC, julianday(fetched_at) DESC
+            LIMIT ?
+            """,
+            (
+                AnnouncementKind.DELISTING.value,
+                pub_dt.isoformat(),
+                evt_dt.isoformat(),
+                max(1, min(int(limit), 500)),
+            ),
+        )
+        rows = await cursor.fetchall()
+        return [self._announcement_from_db(row) for row in rows]
+
     async def list_due_event_reminders(
         self,
         *,

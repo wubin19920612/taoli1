@@ -1,6 +1,7 @@
 """半自动一屏研判工作台 API（队列、6 区块研判单与一键 2h/24h 静音）。"""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 import re
 import time
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.models.market import MarketType
 from app.models.settings import BigSpreadMute, BigSpreadMuteRoute, normalize_mute_symbol
+from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
 from app.services.semi_signal_engine import RollingSpreadBaseline, SemiSignalEngine, SemiSignalRepository
 from app.services.triage_dossier import DossierRouteSpec, TriageDossierService
@@ -23,7 +25,8 @@ def _triage_service(request: Request) -> TriageDossierService:
     if svc is None:
         baseline = getattr(request.app.state, "semi_spread_baseline", None) or RollingSpreadBaseline()
         intel = getattr(request.app.state, "event_intel_context", None) or EventIntelContextReader()
-        svc = TriageDossierService(baseline=baseline, event_intel=intel)
+        delisting = getattr(request.app.state, "delisting_context", None)
+        svc = TriageDossierService(baseline=baseline, event_intel=intel, delisting_index=delisting)
         request.app.state.triage_dossier_service = svc
     return svc
 
@@ -214,6 +217,35 @@ def _default_excluded_exchanges(request: Request) -> list[str]:
     return []
 
 
+def _enrich_signal_delisting_flag(
+    sig: dict,
+    delisting: DelistingContextIndex | None,
+    now: datetime,
+) -> dict:
+    if delisting is None:
+        return sig
+    existing_flags = sig.get("red_flags")
+    if isinstance(existing_flags, list) and any(
+        isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE for f in existing_flags
+    ):
+        return sig
+    route = sig.get("route") or {}
+    flag = delisting.build_red_flag(
+        str(route.get("symbol") or sig.get("symbol") or ""),
+        buy_exchange=str(route.get("buy_exchange") or ""),
+        buy_market_type=str(route.get("buy_market_type") or "future"),
+        sell_exchange=str(route.get("sell_exchange") or ""),
+        sell_market_type=str(route.get("sell_market_type") or "future"),
+        buy_raw_symbol=route.get("buy_raw_symbol"),
+        sell_raw_symbol=route.get("sell_raw_symbol"),
+        now=now,
+    )
+    if flag is None:
+        return sig
+    merged_flags = [flag, *(existing_flags if isinstance(existing_flags, list) else [])]
+    return {**sig, "red_flags": merged_flags}
+
+
 @router.get("/signals")
 async def list_triage_signals(
     request: Request,
@@ -221,13 +253,24 @@ async def list_triage_signals(
     include_watch: bool = Query(default=True),
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict:
-    now_ms = int(time.time() * 1000)
+    now_dt = datetime.now(UTC)
+    now_ms = int(now_dt.timestamp() * 1000)
     repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
     engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
     intel: EventIntelContextReader | None = getattr(request.app.state, "event_intel_context", None)
+    delisting: DelistingContextIndex | None = getattr(request.app.state, "delisting_context", None)
+    ann_repo = getattr(request.app.state, "announcement_repo", None)
+    if delisting is not None and ann_repo is not None:
+        try:
+            await asyncio.wait_for(delisting.refresh_if_stale(ann_repo, now=now_dt), timeout=0.5)
+        except Exception:  # noqa: BLE001
+            pass
 
     actionable = await repo.list_recent(active_only=active_only, limit=limit, now_ms=now_ms) if repo is not None else []
     watch = engine.watch_queue[:limit] if (include_watch and engine is not None) else []
+    if delisting is not None:
+        actionable = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in actionable]
+        watch = [_enrich_signal_delisting_flag(item, delisting, now_dt) for item in watch]
     return {
         "generated_at_ms": now_ms,
         "event_intel_health": intel.health(now_ms=now_ms) if intel is not None else {"configured": False, "stale": False},
