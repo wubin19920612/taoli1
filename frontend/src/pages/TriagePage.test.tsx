@@ -1528,4 +1528,32 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     fireEvent.click(screen.getByRole("button", { name: /查看\/确认选中草案/ }));
     expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
   });
+
+  it("defaults dossier 10s auto-refresh to OFF, polls silently when ON, and pauses while draft drawer is open", async () => {
+    render(<TriagePage />);
+    const toggle = (await screen.findByRole("switch", { name: "详情自动刷新10s" })) as HTMLButtonElement;
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+
+    // 开启 10s 自动刷新
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const beforeCalls = vi.mocked(getTriageDossier).mock.calls.length;
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+
+      await vi.advanceTimersByTimeAsync(10_500);
+      await waitFor(() => {
+        expect(vi.mocked(getTriageDossier).mock.calls.length).toBeGreaterThan(beforeCalls);
+      });
+
+      // 打开建卡抽屉后自动暂停，推进 15s 不应再发自动刷新
+      fireEvent.click(screen.getByRole("button", { name: /预览原地更新暂停卡|准备创建安全暂停卡/ }));
+      expect(await screen.findByText(/自动刷新 10s（暂停）/)).toBeTruthy();
+      const pausedCalls = vi.mocked(getTriageDossier).mock.calls.length;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(vi.mocked(getTriageDossier).mock.calls.length).toBe(pausedCalls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
