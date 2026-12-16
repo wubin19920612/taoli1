@@ -5,6 +5,7 @@
 
 use bytes::Bytes;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use thiserror::Error;
 
@@ -102,11 +103,14 @@ impl PriceKey {
         }
     }
 
-    fn from_canonical_pos(digits: Vec<u8>, exp: i64) -> Self {
-        if let Some(scaled) = try_to_scaled_i128(&digits, exp) {
+    fn from_canonical_pos(digits: &[u8], exp: i64) -> Self {
+        if let Some(scaled) = try_to_scaled_i128(digits, exp) {
             Self::Fast(scaled)
         } else {
-            Self::Exact(ExactPosDec { digits, exp })
+            Self::Exact(ExactPosDec {
+                digits: digits.to_vec(),
+                exp,
+            })
         }
     }
 }
@@ -213,7 +217,8 @@ fn parse_nonneg_decimal(raw: &[u8]) -> Result<NonNegDec, DecError> {
 
     let mut seen_dot = false;
     let mut frac_digits: i64 = 0;
-    let mut digits = Vec::with_capacity(mantissa.len().min(64));
+    let mut digits = [0u8; MAX_MANTISSA_DIGITS];
+    let mut digits_len: usize = 0;
     let mut pending_zeros: usize = 0;
     let mut has_any_digit = false;
 
@@ -229,18 +234,20 @@ fn parse_nonneg_decimal(raw: &[u8]) -> Result<NonNegDec, DecError> {
                 frac_digits += 1;
             }
             if b == b'0' {
-                if !digits.is_empty() {
+                if digits_len > 0 {
                     pending_zeros = pending_zeros.saturating_add(1);
                 }
             } else {
-                if digits.len() + pending_zeros + 1 > MAX_MANTISSA_DIGITS {
+                if digits_len + pending_zeros + 1 > MAX_MANTISSA_DIGITS {
                     return Err(DecError::InvalidNumber);
                 }
-                for _ in 0..pending_zeros {
-                    digits.push(0);
+                if pending_zeros > 0 {
+                    digits[digits_len..digits_len + pending_zeros].fill(0);
+                    digits_len += pending_zeros;
+                    pending_zeros = 0;
                 }
-                pending_zeros = 0;
-                digits.push(b - b'0');
+                digits[digits_len] = b - b'0';
+                digits_len += 1;
             }
         } else {
             return Err(DecError::InvalidNumber);
@@ -250,7 +257,7 @@ fn parse_nonneg_decimal(raw: &[u8]) -> Result<NonNegDec, DecError> {
     if !has_any_digit {
         return Err(DecError::InvalidNumber);
     }
-    if digits.is_empty() {
+    if digits_len == 0 {
         // 含 "-0", "-0.0", "0E+999" 均等价于 0（与 Python Decimal("-0") == 0 严格一致）
         return Ok(NonNegDec::Zero);
     }
@@ -266,7 +273,10 @@ fn parse_nonneg_decimal(raw: &[u8]) -> Result<NonNegDec, DecError> {
     if exp.abs() > MAX_EXPONENT_ABS {
         return Err(DecError::InvalidNumber);
     }
-    Ok(NonNegDec::Pos(PriceKey::from_canonical_pos(digits, exp)))
+    Ok(NonNegDec::Pos(PriceKey::from_canonical_pos(
+        &digits[..digits_len],
+        exp,
+    )))
 }
 
 fn parse_exp(ep: &[u8]) -> Result<i64, DecError> {
@@ -294,12 +304,15 @@ fn parse_exp(ep: &[u8]) -> Result<i64, DecError> {
     Ok(if neg { -val } else { val })
 }
 
+#[inline]
 fn is_nonfinite_token(body: &[u8]) -> bool {
-    let lower: Vec<u8> = body.iter().map(|b| b.to_ascii_lowercase()).collect();
-    matches!(
-        lower.as_slice(),
-        b"nan" | b"snan" | b"inf" | b"infinity"
-    )
+    if body.first().is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
+        return false;
+    }
+    body.eq_ignore_ascii_case(b"nan")
+        || body.eq_ignore_ascii_case(b"snan")
+        || body.eq_ignore_ascii_case(b"inf")
+        || body.eq_ignore_ascii_case(b"infinity")
 }
 
 #[inline]
@@ -321,11 +334,11 @@ fn trim_ascii(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// 从 JSON 原始值中零浮点转换地提取十进制字面量字节：
-/// - JSON 字符串（如 `"100.2500"`）：去引号（有转义时解转义）
-/// - JSON 数字（如 `100.25` / `12`）：直取原始字节
+/// 从 JSON 原始值中零浮点转换且优先零拷贝借用地提取十进制字面量字节：
+/// - JSON 字符串（如 `"100.2500"`）：无转义直接借用切片，含转义时解转义
+/// - JSON 数字（如 `100.25` / `12`）：直取原始字节切片
 /// - 拒绝 `bool`/`null`/`array`/`object`
-pub fn extract_raw_decimal(raw: &RawValue) -> Result<Bytes, DecError> {
+pub fn extract_raw_decimal_cow<'a>(raw: &'a RawValue) -> Result<Cow<'a, [u8]>, DecError> {
     let s = raw.get().trim();
     let bytes = s.as_bytes();
     if bytes.is_empty() {
@@ -337,16 +350,24 @@ pub fn extract_raw_decimal(raw: &RawValue) -> Result<Bytes, DecError> {
         }
         let inner = &bytes[1..bytes.len() - 1];
         if !inner.contains(&b'\\') {
-            Ok(Bytes::copy_from_slice(inner))
+            Ok(Cow::Borrowed(inner))
         } else {
             let unescaped: String =
                 serde_json::from_str(s).map_err(|_| DecError::InvalidNumber)?;
-            Ok(Bytes::from(unescaped.into_bytes()))
+            Ok(Cow::Owned(unescaped.into_bytes()))
         }
     } else if bytes[0] == b'-' || bytes[0].is_ascii_digit() {
-        Ok(Bytes::copy_from_slice(bytes))
+        Ok(Cow::Borrowed(bytes))
     } else {
         Err(DecError::InvalidType)
+    }
+}
+
+/// 从 JSON 原始值中零浮点转换地提取十进制字面量字节（拥有态 `Bytes`）。
+pub fn extract_raw_decimal(raw: &RawValue) -> Result<Bytes, DecError> {
+    match extract_raw_decimal_cow(raw)? {
+        Cow::Borrowed(slice) => Ok(Bytes::copy_from_slice(slice)),
+        Cow::Owned(vec) => Ok(Bytes::from(vec)),
     }
 }
 
@@ -358,8 +379,16 @@ pub fn parse_nonneg_u64_raw(raw: &RawValue) -> Result<u64, DecError> {
         return Err(DecError::InvalidType);
     }
     if bytes[0] == b'"' {
-        let inner: String = serde_json::from_str(s).map_err(|_| DecError::InvalidNumber)?;
-        let t = inner.trim();
+        if bytes.len() < 2 || *bytes.last().unwrap() != b'"' {
+            return Err(DecError::InvalidNumber);
+        }
+        let inner = &s[1..s.len() - 1];
+        let cow: Cow<'_, str> = if !inner.as_bytes().contains(&b'\\') {
+            Cow::Borrowed(inner)
+        } else {
+            Cow::Owned(serde_json::from_str::<String>(s).map_err(|_| DecError::InvalidNumber)?)
+        };
+        let t = cow.trim();
         let t = t.strip_prefix('+').unwrap_or(t);
         if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
             return Err(DecError::InvalidNumber);
@@ -428,5 +457,26 @@ mod tests {
             let v: Box<RawValue> = serde_json::from_str(bad).unwrap();
             assert!(extract_raw_decimal(&v).is_err(), "expected err for {bad}");
         }
+    }
+
+    #[test]
+    fn extract_raw_decimal_cow_borrows_unescaped_and_owns_escaped() {
+        let s: Box<RawValue> = serde_json::from_str("\"12.500\"").unwrap();
+        assert!(matches!(
+            extract_raw_decimal_cow(&s).unwrap(),
+            Cow::Borrowed(b"12.500")
+        ));
+        let n: Box<RawValue> = serde_json::from_str("0.0010").unwrap();
+        assert!(matches!(
+            extract_raw_decimal_cow(&n).unwrap(),
+            Cow::Borrowed(b"0.0010")
+        ));
+        let esc: Box<RawValue> = serde_json::from_str(r#""12\u002e500""#).unwrap();
+        match extract_raw_decimal_cow(&esc).unwrap() {
+            Cow::Owned(v) => assert_eq!(v, b"12.500"),
+            Cow::Borrowed(_) => panic!("escaped string must decode into Cow::Owned"),
+        }
+        let u_esc: Box<RawValue> = serde_json::from_str(r#""179657\u0030000""#).unwrap();
+        assert_eq!(parse_nonneg_u64_raw(&u_esc).unwrap(), 1_796_570_000);
     }
 }

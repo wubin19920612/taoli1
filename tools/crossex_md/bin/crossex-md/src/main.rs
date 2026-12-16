@@ -9,11 +9,11 @@
 #[cfg(unix)]
 mod daemon {
     use md_link::{
-        handle_ping, parse_goodbye, read_frame, server_handshake,
+        handle_ping, parse_goodbye, read_frame, resolve_p1_flush_interval_ms, server_handshake,
         server::unix::{
             bind_uds_listener, configure_stream_buffers, resolve_uid_by_username, verify_peer_uid,
         },
-        write_frame, LinkError, OutboxError, P1_FLUSH_INTERVAL_MS,
+        write_frame, LinkError, OutboxError, P1_FLUSH_INTERVAL_ENV,
     };
     use md_proto::{
         clock, CatalogUpsertMsg, Frame, SentinelBaselineMsg, SentinelCatalogMsg,
@@ -45,6 +45,7 @@ mod daemon {
         pub socket_mode: u32,
         pub expected_peer_uid: u32,
         pub linger_secs: u64,
+        pub p1_flush_ms: u64,
         pub ws_cfg: WsSupervisorConfig,
     }
 
@@ -129,11 +130,22 @@ mod daemon {
             (None, None) => rustix::process::getuid().as_raw(),
         };
 
+        let (p1_flush_ms, invalid_p1_env) = resolve_p1_flush_interval_ms();
+        if let Some(bad) = invalid_p1_env {
+            warn!(
+                env = P1_FLUSH_INTERVAL_ENV,
+                raw = %bad,
+                effective_ms = p1_flush_ms,
+                "invalid CROSSEX_MD_P1_FLUSH_MS (expected 1..=10); falling back to default"
+            );
+        }
+
         Ok(Config {
             socket_path,
             socket_mode,
             expected_peer_uid,
             linger_secs,
+            p1_flush_ms,
             ws_cfg: WsSupervisorConfig {
                 url_overrides,
                 rotation_override_secs,
@@ -515,6 +527,7 @@ mod daemon {
         mut stream: UnixStream,
         shared: Arc<SharedState>,
         linger_secs: u64,
+        p1_flush_ms: u64,
     ) -> bool {
         if let Err(e) = configure_stream_buffers(&stream) {
             warn!(error = %e, "failed to configure UDS SO_SNDBUF");
@@ -552,7 +565,8 @@ mod daemon {
         });
 
         let mut tee_buf = TeeRoundBuffer::default();
-        let mut p1_tick = tokio::time::interval(Duration::from_millis(P1_FLUSH_INTERVAL_MS));
+        let mut p1_tick = tokio::time::interval(Duration::from_millis(p1_flush_ms));
+        p1_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut released_explicitly = false;
 
         loop {
@@ -820,6 +834,7 @@ mod daemon {
             socket = %cfg.socket_path.display(),
             expected_peer_uid = cfg.expected_peer_uid,
             linger_secs = cfg.linger_secs,
+            p1_flush_ms = cfg.p1_flush_ms,
             layout = md_proto::LAYOUT_FINGERPRINT,
             "crossex-md listening"
         );
@@ -872,8 +887,9 @@ mod daemon {
                     }
                     let s_clone = Arc::clone(&shared);
                     let linger = cfg.linger_secs;
+                    let p1_flush_ms = cfg.p1_flush_ms;
                     active_task = Some(tokio::spawn(async move {
-                        handle_session(stream, s_clone, linger).await
+                        handle_session(stream, s_clone, linger, p1_flush_ms).await
                     }));
                 }
             }
