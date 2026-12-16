@@ -9,7 +9,7 @@ use md_proto::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
-pub const P0_RING_CAP: usize = 256;
+pub const P0_RING_CAP: usize = 4096;
 pub const WATCH_FIFO_CAP: usize = 64;
 pub const P1_FLUSH_DIRTY_THRESHOLD: usize = 64;
 pub const P1_FLUSH_INTERVAL_MS: u64 = 2;

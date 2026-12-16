@@ -1,4 +1,4 @@
-//! `crossex-md` 独立行情与 Sentinel 粗筛 Sidecar（MVP-1：UDS 协议骨架 + Sentinel 先行）。
+//! `crossex-md` 独立行情与 Sentinel 粗筛 Sidecar（MVP-1 Sentinel + MVP-2 8 所 WS 盘口引擎）。
 //!
 //! 严格工程红线：
 //! - 零私钥、零 SQLite、零 OpenSSL；
@@ -13,20 +13,21 @@ mod daemon {
         server::unix::{
             bind_uds_listener, configure_stream_buffers, resolve_uid_by_username, verify_peer_uid,
         },
-        write_frame, CoalescingOutbox, LinkError, OutboxError, P1_FLUSH_INTERVAL_MS,
+        write_frame, LinkError, OutboxError, P1_FLUSH_INTERVAL_MS,
     };
     use md_proto::{
         clock, CatalogUpsertMsg, Frame, SentinelBaselineMsg, SentinelCatalogMsg,
         SentinelHotParamsMsg, SentinelRecordRejectMsg, SentinelRoundMsg, SetLighterRoutingMsg,
-        SetWatchMsg, SubFailMsg, SubscribeMsg, TeeHeader, UnsubAckMsg, UnsubscribeMsg,
-        VenueRateLimitMsg, FLAG_URGENT, MSG_CATALOG_UPSERT, MSG_GOODBYE, MSG_PING,
-        MSG_SENTINEL_BASELINE, MSG_SENTINEL_CATALOG, MSG_SENTINEL_HOTPARAMS,
-        MSG_SENTINEL_RECORD_REJECT, MSG_SENTINEL_ROUND, MSG_SENTINEL_TEE_RESULT,
-        MSG_SET_LIGHTER_ROUTING, MSG_SET_WATCH, MSG_SHADOW_TICKER_TEE, MSG_SUBSCRIBE,
-        MSG_SUB_FAIL, MSG_UNSUBSCRIBE, MSG_UNSUB_ACK, MSG_VENUE_RATE_LIMIT, TEE_HEADER_SIZE,
+        SetWatchMsg, SubscribeMsg, TeeHeader, UnsubscribeMsg, VenueRateLimitMsg, FLAG_URGENT,
+        MSG_CATALOG_UPSERT, MSG_GOODBYE, MSG_PING, MSG_SENTINEL_BASELINE, MSG_SENTINEL_CATALOG,
+        MSG_SENTINEL_HOTPARAMS, MSG_SENTINEL_RECORD_REJECT, MSG_SENTINEL_ROUND,
+        MSG_SENTINEL_TEE_RESULT, MSG_SET_LIGHTER_ROUTING, MSG_SET_WATCH, MSG_SHADOW_TICKER_TEE,
+        MSG_SUBSCRIBE, MSG_UNSUBSCRIBE, MSG_VENUE_RATE_LIMIT, TEE_HEADER_SIZE,
     };
     use md_sentinel::{SentinelEngine, TeeRoundBuffer, TickerPoller, VenueRateLimiter};
+    use md_ws::{validate_ws_url, SessionOutbox, Venue, WsSupervisorConfig, WsSupervisorHandle};
     use sd_notify::NotifyState;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
@@ -35,7 +36,7 @@ mod daemon {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
-    use tokio::sync::{mpsc, Notify};
+    use tokio::sync::Notify;
     use tracing::{error, info, warn};
 
     #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ mod daemon {
         pub socket_mode: u32,
         pub expected_peer_uid: u32,
         pub linger_secs: u64,
+        pub ws_cfg: WsSupervisorConfig,
     }
 
     pub fn parse_args() -> Result<Config, String> {
@@ -52,6 +54,9 @@ mod daemon {
         let mut peer_uid: Option<u32> = None;
         let mut peer_user: Option<String> = None;
         let mut linger_secs: u64 = 15;
+        let mut url_overrides: HashMap<Venue, String> = HashMap::new();
+        let mut rotation_override_secs: Option<(u64, u64)> = None;
+        let mut feed_state_interval_ms: u64 = 250;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -77,9 +82,39 @@ mod daemon {
                     let v = args.next().ok_or("missing --linger-secs value")?;
                     linger_secs = v.parse::<u64>().map_err(|_| format!("invalid --linger-secs: {v}"))?;
                 }
+                "--ws-url" => {
+                    let v = args.next().ok_or("missing --ws-url value")?;
+                    let (venue_s, url_s) = v
+                        .split_once('=')
+                        .ok_or_else(|| format!("invalid --ws-url (expected venue=url): {v}"))?;
+                    let venue = Venue::from_name(venue_s)
+                        .ok_or_else(|| format!("unsupported --ws-url venue: {venue_s}"))?;
+                    validate_ws_url(url_s)
+                        .map_err(|e| format!("invalid --ws-url target for {venue_s}: {e}"))?;
+                    url_overrides.insert(venue, url_s.to_string());
+                }
+                "--ws-rotation-secs" => {
+                    let v = args.next().ok_or("missing --ws-rotation-secs value")?;
+                    let (rot_s, hard_s) = v
+                        .split_once(',')
+                        .ok_or_else(|| format!("invalid --ws-rotation-secs (expected rot,hard): {v}"))?;
+                    let rot = rot_s.parse::<u64>().map_err(|_| format!("invalid rot secs: {rot_s}"))?;
+                    let hard = hard_s.parse::<u64>().map_err(|_| format!("invalid hard secs: {hard_s}"))?;
+                    if rot == 0 || hard <= rot {
+                        return Err("invalid --ws-rotation-secs ordering".into());
+                    }
+                    rotation_override_secs = Some((rot, hard));
+                }
+                "--ws-feed-state-ms" => {
+                    let v = args.next().ok_or("missing --ws-feed-state-ms value")?;
+                    feed_state_interval_ms = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --ws-feed-state-ms: {v}"))?
+                        .max(20);
+                }
                 "--help" | "-h" => {
                     println!(
-                        "crossex-md [--socket PATH] [--socket-mode OCTAL] [--peer-uid UID | --peer-user USER] [--linger-secs N]"
+                        "crossex-md [--socket PATH] [--socket-mode OCTAL] [--peer-uid UID | --peer-user USER] [--linger-secs N] [--ws-url VENUE=URL] [--ws-rotation-secs ROT,HARD] [--ws-feed-state-ms MS]"
                     );
                     std::process::exit(0);
                 }
@@ -99,15 +134,20 @@ mod daemon {
             socket_mode,
             expected_peer_uid,
             linger_secs,
+            ws_cfg: WsSupervisorConfig {
+                url_overrides,
+                rotation_override_secs,
+                feed_state_interval_ms,
+            },
         })
     }
 
     struct SharedState {
         engine: Mutex<SentinelEngine>,
         limiter: Mutex<VenueRateLimiter>,
-        session_tx: Mutex<Option<mpsc::Sender<Frame>>>,
+        ws: WsSupervisorHandle,
+        session_outbox: Mutex<Option<Arc<SessionOutbox>>>,
         session_active: AtomicBool,
-        session_abort: Notify,
         shutdown: AtomicBool,
         poll_wake: Notify,
         linger_reset: Notify,
@@ -115,13 +155,13 @@ mod daemon {
     }
 
     impl SharedState {
-        fn new() -> Self {
+        fn new(ws: WsSupervisorHandle) -> Self {
             Self {
                 engine: Mutex::new(SentinelEngine::new()),
                 limiter: Mutex::new(VenueRateLimiter::new()),
-                session_tx: Mutex::new(None),
+                ws,
+                session_outbox: Mutex::new(None),
                 session_active: AtomicBool::new(false),
-                session_abort: Notify::new(),
                 shutdown: AtomicBool::new(false),
                 poll_wake: Notify::new(),
                 linger_reset: Notify::new(),
@@ -129,22 +169,15 @@ mod daemon {
             }
         }
 
-        /// P0 通道发送：满 256 绝不静默丢帧，立即触发 `session_abort` 关闭当前 UDS 会话（fail-closed）。
+        /// P0 紧急出站：直写会话共享 `SessionOutbox`；满 256 绝不静默丢帧，立即触发 fail-closed 断连。
         fn send_p0_if_connected(&self, frame: Frame) {
-            let tx_opt = self.session_tx.lock().ok().and_then(|g| g.clone());
-            if let Some(tx) = tx_opt {
-                match tx.try_send(frame) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        error!("P0 channel full (256) -> fail-closed aborting active UDS session");
-                        self.session_abort.notify_one();
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
+            let ob_opt = self.session_outbox.lock().ok().and_then(|g| g.clone());
+            if let Some(ob) = ob_opt {
+                let _ = ob.push_p0_frame(frame);
             }
         }
 
-        fn clear_plan_and_state(&self, reason: &str) {
+        fn clear_plan_and_state(&self, reason: &'static str) {
             if let Ok(mut eng) = self.engine.lock() {
                 eng.has_plan = false;
                 eng.hot.paused = true;
@@ -155,8 +188,9 @@ mod daemon {
             if let Ok(mut dl) = self.linger_deadline_ns.lock() {
                 *dl = None;
             }
+            self.ws.clear_all(reason);
             self.poll_wake.notify_one();
-            info!(reason = reason, "cleared sentinel runtime state (idle/no-network)");
+            info!(reason = reason, "cleared sentinel and WS runtime state (idle/no-network)");
         }
     }
 
@@ -300,10 +334,26 @@ mod daemon {
         }
     }
 
+    const UDS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn write_frames_all<W: tokio::io::AsyncWrite + Unpin>(
+        writer: &mut W,
+        frames: &[Frame],
+    ) -> Result<(), LinkError> {
+        for frame in frames {
+            write_frame(writer, frame).await?;
+        }
+        writer.flush().await?;
+        Ok(())
+    }
+
     async fn flush_outbox<W: tokio::io::AsyncWrite + Unpin>(
         writer: &mut W,
-        outbox: &mut CoalescingOutbox,
+        outbox: &SessionOutbox,
     ) -> Result<(), LinkError> {
+        if outbox.is_aborted() {
+            return Err(LinkError::Handshake("p0_overflow"));
+        }
         let frames = match outbox.drain_frames(clock::mono_ns()) {
             Ok(f) => f,
             Err(OutboxError::Proto(e)) => return Err(LinkError::Proto(e)),
@@ -314,11 +364,20 @@ mod daemon {
         if frames.is_empty() {
             return Ok(());
         }
-        for frame in &frames {
-            write_frame(writer, frame).await?;
+        // 写路径必须与 outbox.aborted_notified() 及写超时并发竞争，防止对端卡死满缓冲时
+        // 永久阻塞在 write_all.await 而无法感知 P0 溢出 fail-closed 断连。
+        tokio::select! {
+            biased;
+            _ = outbox.aborted_notified() => {
+                Err(LinkError::Handshake("p0_overflow"))
+            }
+            res = tokio::time::timeout(UDS_WRITE_TIMEOUT, write_frames_all(writer, &frames)) => {
+                match res {
+                    Ok(inner) => inner,
+                    Err(_) => Err(LinkError::Handshake("uds_write_timeout")),
+                }
+            }
         }
-        writer.flush().await?;
-        Ok(())
     }
 
     async fn handle_session(
@@ -344,7 +403,7 @@ mod daemon {
         );
 
         let (mut reader, mut writer) = stream.into_split();
-        let (tx, mut rx) = mpsc::channel::<Frame>(256);
+        let outbox = SessionOutbox::new();
         {
             if let Ok(mut eng) = shared.engine.lock() {
                 // 新会话开启时重置同步代际，允许重连后的客户端从新 control_revision/plan_gen 全量重放。
@@ -353,15 +412,15 @@ mod daemon {
             if let Ok(mut dl) = shared.linger_deadline_ns.lock() {
                 *dl = None;
             }
-            if let Ok(mut guard) = shared.session_tx.lock() {
-                *guard = Some(tx);
+            if let Ok(mut guard) = shared.session_outbox.lock() {
+                *guard = Some(Arc::clone(&outbox));
             }
+            shared.ws.attach_session(Arc::clone(&outbox));
             shared.session_active.store(true, Ordering::Release);
             shared.linger_reset.notify_one();
             shared.poll_wake.notify_one();
         }
 
-        let mut outbox = CoalescingOutbox::new();
         let mut tee_buf = TeeRoundBuffer::default();
         let mut p1_tick = tokio::time::interval(Duration::from_millis(P1_FLUSH_INTERVAL_MS));
         let mut released_explicitly = false;
@@ -371,24 +430,22 @@ mod daemon {
                 released_explicitly = true;
                 break;
             }
+            if outbox.is_aborted() {
+                error!("session aborted due to P0 overflow or outbox error (fail-closed)");
+                break;
+            }
             tokio::select! {
                 biased;
-                _ = shared.session_abort.notified() => {
+                _ = outbox.aborted_notified() => {
                     error!("session aborted due to P0 overflow (fail-closed)");
                     break;
                 }
-                maybe_out = rx.recv() => {
-                    match maybe_out {
-                        Some(frame) => {
-                            if outbox.push_p0_frame(frame).is_err() {
-                                error!("P0 outbox ring overflow -> fail-closed closing session");
-                                break;
-                            }
-                            if flush_outbox(&mut writer, &mut outbox).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
+                _ = outbox.wake_notified() => {
+                    if outbox.is_aborted() {
+                        break;
+                    }
+                    if flush_outbox(&mut writer, &outbox).await.is_err() {
+                        break;
                     }
                 }
                 read_res = read_frame(&mut reader) => {
@@ -407,10 +464,10 @@ mod daemon {
                         MSG_PING => {
                             match handle_ping(&frame) {
                                 Ok(pong) => {
-                                    if outbox.push_p0_frame(pong).is_err() {
+                                    if !outbox.push_p0_frame(pong) {
                                         break;
                                     }
-                                    if flush_outbox(&mut writer, &mut outbox).await.is_err() {
+                                    if flush_outbox(&mut writer, &outbox).await.is_err() {
                                         break;
                                     }
                                 }
@@ -521,10 +578,10 @@ mod daemon {
                                             &res,
                                         ) {
                                             Ok(resp) => {
-                                                if outbox.push_p0_frame(resp).is_err() {
+                                                if !outbox.push_p0_frame(resp) {
                                                     break;
                                                 }
-                                                if flush_outbox(&mut writer, &mut outbox).await.is_err() {
+                                                if flush_outbox(&mut writer, &outbox).await.is_err() {
                                                     break;
                                                 }
                                             }
@@ -543,7 +600,10 @@ mod daemon {
                         }
                         MSG_SET_WATCH => {
                             match serde_json::from_slice::<SetWatchMsg>(&frame.payload) {
-                                Ok(msg) => outbox.set_watch(msg.indices),
+                                Ok(msg) => {
+                                    outbox.set_watch(msg.indices.iter().copied());
+                                    shared.ws.set_watch(msg);
+                                }
                                 Err(e) => {
                                     warn!(error = %e, "bad SET_WATCH payload");
                                     break;
@@ -551,38 +611,26 @@ mod daemon {
                             }
                         }
                         MSG_CATALOG_UPSERT => {
-                            if let Err(e) = serde_json::from_slice::<CatalogUpsertMsg>(&frame.payload) {
-                                warn!(error = %e, "bad CATALOG_UPSERT payload");
-                                break;
+                            match serde_json::from_slice::<CatalogUpsertMsg>(&frame.payload) {
+                                Ok(msg) => shared.ws.catalog_upsert(msg),
+                                Err(e) => {
+                                    warn!(error = %e, "bad CATALOG_UPSERT payload");
+                                    break;
+                                }
                             }
                         }
                         MSG_SET_LIGHTER_ROUTING => {
-                            if let Err(e) = serde_json::from_slice::<SetLighterRoutingMsg>(&frame.payload) {
-                                warn!(error = %e, "bad SET_LIGHTER_ROUTING payload");
-                                break;
+                            match serde_json::from_slice::<SetLighterRoutingMsg>(&frame.payload) {
+                                Ok(msg) => shared.ws.set_lighter_routing(msg),
+                                Err(e) => {
+                                    warn!(error = %e, "bad SET_LIGHTER_ROUTING payload");
+                                    break;
+                                }
                             }
                         }
                         MSG_SUBSCRIBE => {
                             match serde_json::from_slice::<SubscribeMsg>(&frame.payload) {
-                                Ok(msg) => {
-                                    let fail = SubFailMsg {
-                                        idx: msg.idx,
-                                        slot_epoch: msg.slot_epoch,
-                                        reason: "ws_engine_mvp2_pending".into(),
-                                    };
-                                    if let Ok(resp) = Frame::from_json(
-                                        MSG_SUB_FAIL,
-                                        FLAG_URGENT,
-                                        frame.header.seq_or_req_id,
-                                        &fail,
-                                    ) {
-                                        if outbox.push_p0_frame(resp).is_err()
-                                            || flush_outbox(&mut writer, &mut outbox).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
+                                Ok(msg) => shared.ws.subscribe(msg),
                                 Err(e) => {
                                     warn!(error = %e, "bad SUBSCRIBE payload");
                                     break;
@@ -591,24 +639,7 @@ mod daemon {
                         }
                         MSG_UNSUBSCRIBE => {
                             match serde_json::from_slice::<UnsubscribeMsg>(&frame.payload) {
-                                Ok(msg) => {
-                                    let ack = UnsubAckMsg {
-                                        idx: msg.idx,
-                                        slot_epoch: msg.slot_epoch,
-                                    };
-                                    if let Ok(resp) = Frame::from_json(
-                                        MSG_UNSUB_ACK,
-                                        FLAG_URGENT,
-                                        frame.header.seq_or_req_id,
-                                        &ack,
-                                    ) {
-                                        if outbox.push_p0_frame(resp).is_err()
-                                            || flush_outbox(&mut writer, &mut outbox).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                }
+                                Ok(msg) => shared.ws.unsubscribe(msg),
                                 Err(e) => {
                                     warn!(error = %e, "bad UNSUBSCRIBE payload");
                                     break;
@@ -622,7 +653,7 @@ mod daemon {
                     }
                 }
                 _ = p1_tick.tick() => {
-                    if outbox.has_any_pending() && flush_outbox(&mut writer, &mut outbox).await.is_err() {
+                    if outbox.has_any_pending() && flush_outbox(&mut writer, &outbox).await.is_err() {
                         break;
                     }
                 }
@@ -631,7 +662,8 @@ mod daemon {
 
         // 清理活跃会话引用
         shared.session_active.store(false, Ordering::Release);
-        if let Ok(mut guard) = shared.session_tx.lock() {
+        shared.ws.detach_session();
+        if let Ok(mut guard) = shared.session_outbox.lock() {
             *guard = None;
         }
         shared.poll_wake.notify_one();
@@ -664,7 +696,8 @@ mod daemon {
             "crossex-md listening"
         );
 
-        let shared = Arc::new(SharedState::new());
+        let ws_supervisor = WsSupervisorHandle::spawn(cfg.ws_cfg.clone());
+        let shared = Arc::new(SharedState::new(ws_supervisor));
         let wd_task = tokio::spawn(run_watchdog(Arc::clone(&shared)));
         let reaper_task = tokio::spawn(run_linger_reaper(Arc::clone(&shared)));
         let poll_task = tokio::spawn(run_sentinel_poller(Arc::clone(&shared), Arc::clone(&poller)));
@@ -720,6 +753,7 @@ mod daemon {
 
         let _ = sd_notify::notify(false, &[NotifyState::Stopping]);
         shared.shutdown.store(true, Ordering::Release);
+        shared.ws.clear_all("shutdown");
         shared.poll_wake.notify_one();
         shared.linger_reset.notify_one();
 

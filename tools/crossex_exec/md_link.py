@@ -31,7 +31,7 @@ HANDSHAKE_TIMEOUT_S = 2.000
 DEFAULT_CLOCK_PROOF_MAX_RTT_NS = 5_000_000
 WALL_MONO_DRIFT_WARN_NS = 50_000_000
 RECONNECT_BACKOFF_S = (0.1, 0.2, 0.5, 1.0)
-P0_OUTBOX_CAP = 256
+P0_OUTBOX_CAP = 4096
 P1_OUTBOX_CAP = 64
 
 
@@ -234,6 +234,10 @@ class MdLink:
         on_book_batch: Callable[[int, int, list[dict]], None] | None = None,
         on_slot_event: Callable[[dict], None] | None = None,
         on_feed_state: Callable[[dict], None] | None = None,
+        on_sub_ack: Callable[[dict], None] | None = None,
+        on_unsub_ack: Callable[[dict], None] | None = None,
+        on_sub_fail: Callable[[dict], None] | None = None,
+        on_tick: Callable[[], None] | None = None,
     ):
         self._socket_path = socket_path
         self._mode = mode
@@ -263,11 +267,18 @@ class MdLink:
         self._on_book_batch = on_book_batch
         self._on_slot_event = on_slot_event
         self._on_feed_state = on_feed_state
+        self._on_sub_ack = on_sub_ack
+        self._on_unsub_ack = on_unsub_ack
+        self._on_sub_fail = on_sub_fail
+        self._on_tick_cbs: list[Callable[[], None]] = []
+        if on_tick is not None:
+            self._on_tick_cbs.append(on_tick)
 
         self._p0_out: deque[bytes] = deque()
         self._p1_out: deque[bytes] = deque()
         self._force_disconnect_reason: str | None = None
         self._req_id = 0
+        self._slot_idx_seq = 0
         self._session_gen = 0
         self._connected = False
         self._last_welcome: dict | None = None
@@ -286,6 +297,7 @@ class MdLink:
         on_connect: Callable[[int, dict], None] | None = None,
         on_disconnect: Callable[[int, str], None] | None = None,
         on_clock_drift: Callable[[float], None] | None = None,
+        on_tick: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
             if on_connect is not None and on_connect not in self._on_connect_cbs:
@@ -294,6 +306,8 @@ class MdLink:
                 self._on_disconnect_cbs.append(on_disconnect)
             if on_clock_drift is not None and on_clock_drift not in self._on_clock_drift_cbs:
                 self._on_clock_drift_cbs.append(on_clock_drift)
+            if on_tick is not None and on_tick not in self._on_tick_cbs:
+                self._on_tick_cbs.append(on_tick)
 
     def unregister_lifecycle(
         self,
@@ -301,6 +315,7 @@ class MdLink:
         on_connect: Callable[[int, dict], None] | None = None,
         on_disconnect: Callable[[int, str], None] | None = None,
         on_clock_drift: Callable[[float], None] | None = None,
+        on_tick: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
             if on_connect is not None and on_connect in self._on_connect_cbs:
@@ -309,6 +324,8 @@ class MdLink:
                 self._on_disconnect_cbs.remove(on_disconnect)
             if on_clock_drift is not None and on_clock_drift in self._on_clock_drift_cbs:
                 self._on_clock_drift_cbs.remove(on_clock_drift)
+            if on_tick is not None and on_tick in self._on_tick_cbs:
+                self._on_tick_cbs.remove(on_tick)
 
     def set_handlers(
         self,
@@ -319,6 +336,9 @@ class MdLink:
         on_book_batch=None,
         on_slot_event=None,
         on_feed_state=None,
+        on_sub_ack=None,
+        on_unsub_ack=None,
+        on_sub_fail=None,
     ) -> None:
         with self._lock:
             if on_venue_rate_limit is not None:
@@ -333,6 +353,26 @@ class MdLink:
                 self._on_slot_event = on_slot_event
             if on_feed_state is not None:
                 self._on_feed_state = on_feed_state
+            if on_sub_ack is not None:
+                self._on_sub_ack = on_sub_ack
+            if on_unsub_ack is not None:
+                self._on_unsub_ack = on_unsub_ack
+            if on_sub_fail is not None:
+                self._on_sub_fail = on_sub_fail
+
+    def clear_ws_handlers(self) -> None:
+        with self._lock:
+            self._on_book_batch = None
+            self._on_slot_event = None
+            self._on_feed_state = None
+            self._on_sub_ack = None
+            self._on_unsub_ack = None
+            self._on_sub_fail = None
+
+    def next_slot_idx(self) -> int:
+        with self._lock:
+            self._slot_idx_seq += 1
+            return self._slot_idx_seq
 
     @property
     def connected(self) -> bool:
@@ -398,7 +438,7 @@ class MdLink:
         return self.enqueue_batch([frame_bytes], urgent=urgent)
 
     def enqueue_batch(self, frames: list[bytes], *, urgent: bool = True) -> bool:
-        """原子入队整批帧：P0 溢出（>256）立即主动断开当前会话触发 fail-closed 重连重放；
+        """原子入队整批帧：P0 溢出（>P0_OUTBOX_CAP）立即主动断开当前会话触发 fail-closed 重连重放；
         P1/Tee 溢出时按整轮原子丢弃，绝不撕裂单轮多所数据。"""
         if not frames:
             return True
@@ -686,6 +726,10 @@ class MdLink:
                     sock_events = want
 
                 ready = sel.select(0.05)
+                with self._lock:
+                    tick_cbs = tuple(self._on_tick_cbs)
+                if tick_cbs:
+                    self._emit_lifecycle(tick_cbs)
                 for key, mask in ready:
                     if key.data == 'wake':
                         try:
@@ -777,6 +821,9 @@ class MdLink:
             cb_bb = self._on_book_batch
             cb_se = self._on_slot_event
             cb_fs = self._on_feed_state
+            cb_sa = self._on_sub_ack
+            cb_ua = self._on_unsub_ack
+            cb_sf = self._on_sub_fail
 
         if mtype == L.MSG_VENUE_RATE_LIMIT:
             msg = json.loads(payload.decode('utf-8'))
@@ -802,3 +849,15 @@ class MdLink:
             fs = decode_feed_state(payload)
             if cb_fs is not None:
                 cb_fs(fs)
+        elif mtype == L.MSG_SUB_ACK:
+            msg = json.loads(payload.decode('utf-8'))
+            if cb_sa is not None:
+                cb_sa(msg)
+        elif mtype == L.MSG_UNSUB_ACK:
+            msg = json.loads(payload.decode('utf-8'))
+            if cb_ua is not None:
+                cb_ua(msg)
+        elif mtype == L.MSG_SUB_FAIL:
+            msg = json.loads(payload.decode('utf-8'))
+            if cb_sf is not None:
+                cb_sf(msg)

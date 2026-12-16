@@ -1201,6 +1201,7 @@ class WsBooks:
         self._stop = threading.Event()
         self._thread = None
         self._signal = None
+        self._router = None
         if capacity is not None:
             validated_init = {}
             for inst in instruments:
@@ -1299,7 +1300,13 @@ class WsBooks:
         self._key_epoch[key] = epoch
         return epoch
 
+    def _attach_router(self, router):
+        self._router = router
+
     def _compile(self):
+        if self._router is not None:
+            self._router._compile_from_backend()
+            return
         with self._lock:
             enabled = [(_LeaseOnlyInstrument(**vars(slot.inst)) if key in self._lease_hidden else slot.inst)
                        for key, (_, slot) in self._index.items() if slot.enabled]
@@ -1629,6 +1636,9 @@ class WsBooks:
             return edges - self._deferred_edges
 
     def _sync_lease_edges(self):
+        if self._router is not None:
+            self._router._sync_lease_edges()
+            return
         edges, _ = self.bus.allowed_edges_snapshot()
         if edges is not None:
             visible = self._visible_edges(edges, restore_deferred=True)
@@ -2018,6 +2028,8 @@ class WsBooks:
             self._invalidate_eval(state.inst.market.key)
         if notify:
             self.bus.invalidate((state.inst.market.key,))
+        if self._router is not None:
+            self._router._on_py_gap(state.inst.market.key)
         feed.sync((raw,))
 
     def _invalidate_eval(self, key):
@@ -2146,6 +2158,8 @@ class WsBooks:
             self.bus.invalidate((key,))
             return
         shard.failures = 0
+        if self._router is not None:
+            self._router._on_py_publish(key, view, now)
         ct0 = time.perf_counter_ns()
         self.bus.check_top(key, old, view, now)
         self._stage_check_top_ns += max(0, time.perf_counter_ns() - ct0)
@@ -2166,6 +2180,9 @@ class WsBooks:
         self._update_candidates(key, view, now, depth_changed=depth_changed, changed=changed)
 
     def _update_candidates(self, key, view, now, **changes):
+        if self._router is not None:
+            self._router._update_candidates(key, view, now, **changes)
+            return
         if not fresh_book(view, now, 1.0):
             with self._lock:
                 self._invalidate_eval(key)

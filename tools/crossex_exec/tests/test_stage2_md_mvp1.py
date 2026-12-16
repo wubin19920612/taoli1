@@ -535,7 +535,8 @@ class MdLinkAndProxyUnitTests(unittest.TestCase):
         shadow.close()
         self.assertNotIn(shadow._on_connect, link._on_connect_cbs)
 
-        # 5) P1 Tee 溢出按整轮原子丢弃（不撕裂已入队轮次），P0 满 256 主动触发 fail-closed 断连标志
+        # 5) P1 Tee 溢出按整轮原子丢弃（不撕裂已入队轮次），P0 满 P0_OUTBOX_CAP 主动触发 fail-closed 断连标志
+        from tools.crossex_exec.md_link import P0_OUTBOX_CAP
         link._p1_out.clear()
         self.assertTrue(link.enqueue_batch([b'a'] * 60, urgent=False))
         self.assertFalse(link.enqueue_batch([b'b'] * 6, urgent=False))
@@ -543,7 +544,7 @@ class MdLinkAndProxyUnitTests(unittest.TestCase):
         self.assertEqual(link.snapshot_metrics()['tee_dropped'], 6)
 
         link._p0_out.clear()
-        self.assertTrue(link.enqueue_batch([b'p'] * 256, urgent=True))
+        self.assertTrue(link.enqueue_batch([b'p'] * P0_OUTBOX_CAP, urgent=True))
         self.assertFalse(link.enqueue_raw(b'overflow', urgent=True))
         self.assertEqual(link._force_disconnect_reason, 'p0_out_overflow')
         self.assertEqual(link.snapshot_metrics()['p0_out_overflow'], 1)

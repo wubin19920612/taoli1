@@ -1,8 +1,9 @@
-"""Shadow Sentinel same-source byte Tee and deterministic parity comparator (MVP-1 G1)."""
+"""Shadow Sentinel same-source byte Tee (MVP-1 G1) and WS dual-run parity comparator (MVP-2 G2)."""
 
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 import math
 import threading
+import time
 
 from . import _md_layout as L
 from .md_link import MdLink, encode_frame, encode_json_frame, encode_tee_payload
@@ -342,5 +343,203 @@ class ShadowSentinelTee:
                 tee_enabled=self._tee_enabled,
                 pending_rounds=len(self._pending),
                 max_bps_diff=self._max_bps_diff,
+                last_mismatch=self._last_mismatch,
+            )
+
+
+def _quantiles_ms(samples: deque[float]) -> dict:
+    vals = sorted(samples)
+    if not vals:
+        return dict(count=0, p50=0.0, p95=0.0, p99=0.0, max=0.0)
+    n = len(vals)
+    return dict(
+        count=n,
+        p50=round(vals[(n - 1) // 2], 4),
+        p95=round(vals[(95 * n - 1) // 100], 4),
+        p99=round(vals[(99 * n - 1) // 100], 4),
+        max=round(vals[-1], 4),
+    )
+
+
+def _exact_levels_match(lhs_levels: tuple, rhs_levels: tuple) -> bool:
+    if len(lhs_levels) != len(rhs_levels):
+        return False
+    for (lp, lq), (rp, rq) in zip(lhs_levels, rhs_levels):
+        if lp.as_tuple() != rp.as_tuple() or lq.as_tuple() != rq.as_tuple():
+            return False
+    return True
+
+
+class WsShadowComparator:
+    """MVP-2 G2 影子双跑对账器：
+    - 轴一：按 `(market_key, exchange_ms)` 配对比较顶 5 档 `Decimal.as_tuple()`、配对率、`Δrecv_ms` 与 `e2e_ms`；
+    - 轴二：7 态 `hedge_stale_status` 一致率与逐所 gap 计数对比。
+    """
+
+    def __init__(
+        self,
+        shadow_venues: frozenset[str],
+        *,
+        ring_per_key: int = 16,
+        sample_cap: int = 512,
+        mono_clock=time.monotonic,
+    ):
+        self._venues = frozenset(shadow_venues)
+        self._ring_per_key = max(4, int(ring_per_key))
+        self._mono = mono_clock
+        self._lock = threading.Lock()
+        self._py_buf: dict[str, OrderedDict[int, tuple]] = {}
+        self._rust_buf: dict[str, OrderedDict[int, tuple]] = {}
+        self._delta_recv_ms: deque[float] = deque(maxlen=sample_cap)
+        self._e2e_ms: deque[float] = deque(maxlen=sample_cap)
+        self._metrics = Counter()
+        self._gaps_by_venue: dict[str, Counter] = {}
+        self._last_mismatch: dict | None = None
+
+    @property
+    def venues(self) -> frozenset[str]:
+        return self._venues
+
+    def _venue_of(self, key: str) -> str:
+        return key.split('|', 1)[0] if isinstance(key, str) else ''
+
+    def _record_and_pair(self, side: str, key: str, view, ipc_arrival_mono: float | None = None) -> None:
+        venue = self._venue_of(key)
+        if venue not in self._venues or view is None:
+            return
+        exch_ms = int(view.exchange_ms or round(view.exchange_at * 1000))
+        if exch_ms <= 0:
+            return
+        # 仅影子所且在对账路径按需提取顶 5 档 Decimal，避免非影子所额外开销。
+        bids = view.bids
+        asks = view.asks
+        recv_mono = float(view.received_mono)
+        e2e_ms = None
+        if side == 'rust' and ipc_arrival_mono is not None and recv_mono > 0:
+            diff_ms = (float(ipc_arrival_mono) - recv_mono) * 1000.0
+            if math.isfinite(diff_ms) and diff_ms >= 0.0:
+                e2e_ms = diff_ms
+
+        with self._lock:
+            self._metrics[f'{side}_updates'] += 1
+            if e2e_ms is not None:
+                self._e2e_ms.append(e2e_ms)
+            own_map = self._py_buf if side == 'py' else self._rust_buf
+            peer_map = self._rust_buf if side == 'py' else self._py_buf
+            peer_ring = peer_map.get(key)
+            peer_entry = peer_ring.pop(exch_ms, None) if peer_ring is not None else None
+            if peer_entry is not None:
+                self._compare_pair_locked(
+                    key,
+                    venue,
+                    exch_ms,
+                    py_entry=(bids, asks, recv_mono) if side == 'py' else peer_entry,
+                    rust_entry=peer_entry if side == 'py' else (bids, asks, recv_mono),
+                )
+                return
+            ring = own_map.get(key)
+            if ring is None:
+                ring = own_map[key] = OrderedDict()
+            ring[exch_ms] = (bids, asks, recv_mono)
+            ring.move_to_end(exch_ms)
+            while len(ring) > self._ring_per_key:
+                ring.popitem(last=False)
+                self._metrics[f'{side}_unpaired_evicted'] += 1
+
+    def _compare_pair_locked(
+        self,
+        key: str,
+        venue: str,
+        exch_ms: int,
+        *,
+        py_entry: tuple,
+        rust_entry: tuple,
+    ) -> None:
+        py_bids, py_asks, py_mono = py_entry
+        ru_bids, ru_asks, ru_mono = rust_entry
+        self._metrics['paired'] += 1
+        if py_mono > 0 and ru_mono > 0:
+            delta_ms = (ru_mono - py_mono) * 1000.0
+            if math.isfinite(delta_ms):
+                self._delta_recv_ms.append(delta_ms)
+        bids_ok = _exact_levels_match(py_bids, ru_bids)
+        asks_ok = _exact_levels_match(py_asks, ru_asks)
+        if bids_ok and asks_ok:
+            self._metrics['exact_matches'] += 1
+        else:
+            self._metrics['top5_mismatches'] += 1
+            self._last_mismatch = dict(
+                key=key,
+                venue=venue,
+                exch_ms=exch_ms,
+                py_top=(str(py_bids[0]) if py_bids else None, str(py_asks[0]) if py_asks else None),
+                rust_top=(str(ru_bids[0]) if ru_bids else None, str(ru_asks[0]) if ru_asks else None),
+            )
+
+    def on_py_book(self, key: str, view) -> None:
+        self._record_and_pair('py', key, view)
+
+    def on_rust_book(self, key: str, view, *, ipc_arrival_mono: float | None = None) -> None:
+        self._record_and_pair('rust', key, view, ipc_arrival_mono=self._mono() if ipc_arrival_mono is None else ipc_arrival_mono)
+
+    def on_py_gap(self, key: str) -> None:
+        venue = self._venue_of(key)
+        if venue not in self._venues:
+            return
+        with self._lock:
+            self._metrics['py_gaps'] += 1
+            self._gaps_by_venue.setdefault(venue, Counter())['py'] += 1
+
+    def on_rust_gap(self, key: str) -> None:
+        venue = self._venue_of(key)
+        if venue not in self._venues:
+            return
+        with self._lock:
+            self._metrics['rust_gaps'] += 1
+            self._gaps_by_venue.setdefault(venue, Counter())['rust'] += 1
+
+    def record_hedge_status_compare(self, key: str, py_status: str, rust_status: str) -> bool:
+        venue = self._venue_of(key)
+        if venue not in self._venues:
+            return True
+        matched = (py_status == rust_status)
+        with self._lock:
+            self._metrics['axis2_samples'] += 1
+            if matched:
+                self._metrics['axis2_matches'] += 1
+            else:
+                self._metrics['axis2_mismatches'] += 1
+                self._last_mismatch = dict(
+                    kind='axis2_hedge_stale_status',
+                    key=key,
+                    venue=venue,
+                    py_status=py_status,
+                    rust_status=rust_status,
+                )
+        return matched
+
+    def clear_pending(self) -> None:
+        with self._lock:
+            self._py_buf.clear()
+            self._rust_buf.clear()
+
+    def snapshot_metrics(self) -> dict:
+        with self._lock:
+            paired = self._metrics.get('paired', 0)
+            py_u = self._metrics.get('py_updates', 0)
+            ru_u = self._metrics.get('rust_updates', 0)
+            denom = min(py_u, ru_u)
+            pair_rate = round(paired / denom, 6) if denom > 0 else 1.0
+            a2_total = self._metrics.get('axis2_samples', 0)
+            a2_match = self._metrics.get('axis2_matches', 0)
+            a2_rate = round(a2_match / a2_total, 6) if a2_total > 0 else 1.0
+            return dict(
+                self._metrics,
+                venues=sorted(self._venues),
+                pair_rate=pair_rate,
+                axis2_match_rate=a2_rate,
+                delta_recv_ms=_quantiles_ms(self._delta_recv_ms),
+                e2e_ms=_quantiles_ms(self._e2e_ms),
+                gaps_by_venue={v: dict(c) for v, c in sorted(self._gaps_by_venue.items())},
                 last_mismatch=self._last_mismatch,
             )

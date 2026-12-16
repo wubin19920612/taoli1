@@ -34,6 +34,7 @@ from .accounts import Accounts
 from .market import LIVE_FUNDING_TTL, MarketData
 from .emergency_lease import BOUND, PINNED, READY, WARMING, LeaseTable
 from .fast_io import FastIO, PYTHON_SPLIT_RATES
+from .md_books import HybridWsRouter, MdBooks
 from .md_link import MdLink
 from .md_sentinel import SidecarSentinelProxy
 from .md_shadow import ShadowSentinelTee
@@ -722,7 +723,6 @@ class Phase3Coordinator:
         self._md_cfg = md_sidecar_settings(config)
         self._md_link = None
         self._md_shadow = None
-        self._md_ws_pending_alerted = False
         if not self._md_cfg['valid']:
             self._safe_alert('md_sidecar_config_invalid', errors=list(self._md_cfg['errors']))
         self._w7_session = None
@@ -1181,9 +1181,6 @@ class Phase3Coordinator:
         mode = self._md_cfg['mode']
         if mode == 'off':
             return None
-        if mode == 'full' and self._md_cfg['ws_venues'] and not self._md_ws_pending_alerted:
-            self._md_ws_pending_alerted = True
-            self._safe_alert('md_ws_mvp2_pending', ws_venues=sorted(self._md_cfg['ws_venues']))
         if self._md_link is None:
             self._md_link = MdLink(
                 self._md_cfg['socket_path'],
@@ -1192,6 +1189,23 @@ class Phase3Coordinator:
             )
             self._md_link.start()
         return self._md_link
+
+    def _build_ws_books(self, instruments, ws_kwargs):
+        mode = self._md_cfg['mode']
+        ws_venues = self._md_cfg['ws_venues']
+        ws_shadow = self._md_cfg['ws_shadow_venues']
+        if mode == 'off' or (not ws_venues and not ws_shadow):
+            return WsBooks(instruments, **ws_kwargs)
+        link = self._ensure_md_link()
+        if mode == 'full' and ws_venues == frozenset(ALL_URLS) and not ws_shadow:
+            return MdBooks(instruments, link=link, **ws_kwargs)
+        return HybridWsRouter(
+            instruments,
+            link=link,
+            ws_venues=ws_venues,
+            ws_shadow_venues=ws_shadow,
+            **ws_kwargs,
+        )
 
     def _publish_w7_plan(self, *, bump_topology=True):
         if self._w7_plan is None or self._w7['sentinel_mode'] == 'off':
@@ -2578,7 +2592,7 @@ class Phase3Coordinator:
             ws_kwargs = dict(bus=bus, capacity=self.capacity_total, priority_keys=priority_keys)
             if lighter_routing:
                 ws_kwargs['lighter_market_ids'] = lighter_routing
-            self.ws = WsBooks(markets.values(), **ws_kwargs)
+            self.ws = self._build_ws_books(markets.values(), ws_kwargs)
             if hasattr(self.ws, 'active_markets_with_version'):
                 active_markets, synced_ver = self.ws.active_markets_with_version()
             else:
@@ -2946,6 +2960,8 @@ class Phase3Coordinator:
                 md_stat['link'] = self._md_link.snapshot_metrics()
             if self._md_shadow is not None:
                 md_stat['shadow_sentinel'] = self._md_shadow.snapshot_metrics()
+            if self.ws is not None and callable(getattr(self.ws, 'md_metrics', None)):
+                md_stat['ws'] = self.ws.md_metrics()
             result['md_sidecar'] = md_stat
         if callable(getattr(self.engine, 'ws_diag_metrics', None)):
             wdiag = self.engine.ws_diag_metrics()

@@ -787,6 +787,8 @@ pub struct SentinelTeeResultMsg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogUpsertMsg {
+    #[serde(default)]
+    pub reset: bool,
     pub entries: Vec<CatalogEntryWire>,
 }
 
@@ -825,6 +827,8 @@ pub struct SubAckMsg {
     pub idx: u32,
     pub slot_epoch: u32,
     pub rust_shard_epoch: u32,
+    #[serde(default)]
+    pub shard_index: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

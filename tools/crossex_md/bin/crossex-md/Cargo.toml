@@ -15,6 +15,7 @@ bytes.workspace = true
 md-link = { path = "../../crates/md-link" }
 md-proto = { path = "../../crates/md-proto" }
 md-sentinel = { path = "../../crates/md-sentinel" }
+md-ws = { path = "../../crates/md-ws" }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -134,6 +134,14 @@ class CandidateBus:
         self._hedge_adverse_fault = False
         self._hedge_max_age = 1.0
         self._urgent = False
+        self._on_hedge_change = None
+
+    def set_hedge_listener(self, callback):
+        with self._lock:
+            self._on_hedge_change = callback
+            cur = self._hedge_key
+        if callback is not None and cur is not None:
+            callback(cur)
 
     def set_fx_bounds(self, coin, lower_bid, upper_ask, expires_at):
         """更新异币候选检测使用的交易级 FX 边界 (L=min bid, H=max ask, expires_at)。"""
@@ -514,6 +522,7 @@ class CandidateBus:
         if not (math.isfinite(max_age) and max_age > 0):
             raise ValueError("invalid_hedge_age")
         with self._lock:
+            prev_key = self._hedge_key
             if market_key != self._hedge_key:
                 self._hedge_fault = False
                 self._hedge_integrity_fault = False
@@ -537,6 +546,12 @@ class CandidateBus:
                 if adverse:
                     self._hedge_adverse_fault = True
                     self._hedge_fault = True
+            hedge_cb = self._on_hedge_change if market_key != prev_key else None
+        if hedge_cb is not None:
+            try:
+                hedge_cb(market_key)
+            except Exception:
+                pass
         if invalid:
             self.hub.notify("maker_urgent")
 
@@ -611,7 +626,13 @@ class CandidateBus:
             self._hedge_fault = False
             self._hedge_integrity_fault = False
             self._hedge_adverse_fault = False
-            return integrity, adverse
+            hedge_cb = self._on_hedge_change
+        if hedge_cb is not None:
+            try:
+                hedge_cb(None)
+            except Exception:
+                pass
+        return integrity, adverse
 
     def take_maker_urgent(self):
         with self._lock:
