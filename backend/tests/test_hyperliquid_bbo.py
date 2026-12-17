@@ -156,7 +156,9 @@ async def test_hyperliquid_bbo_overlay_preserves_other_fields_and_avoids_rest(cl
     adapter = HyperliquidAdapter(client=object(), bbo_stream=stream)
     adapter.post_json = AsyncMock(side_effect=[
         [{"name": "xyz"}, {"name": "cash"}, {"name": "io"}],
-        payload("BTC"), [], payload("xyz:TSLA"), payload("cash:TSLA"), payload("io:ANTH"),
+        payload("BTC"),
+        [], [], [], [], [],
+        payload("xyz:TSLA"), payload("cash:TSLA"), payload("io:ANTH"),
     ])
     adapter.fetch_order_book = AsyncMock(side_effect=AssertionError("unexpected REST book"))
     rows = await adapter.fetch_future_tickers()
@@ -178,7 +180,7 @@ async def test_hyperliquid_bbo_overlay_preserves_other_fields_and_avoids_rest(cl
                       "original_quote_currency", "contract_size_multiplier"):
             assert getattr(row, field) == getattr(original, field)
     adapter.fetch_order_book.assert_not_called()
-    assert adapter.post_json.await_count == 6
+    assert adapter.post_json.await_count == 10
 
 
 @pytest.mark.parametrize("case", ["expired", "crossed", "null", "disabled"])
@@ -223,7 +225,7 @@ async def test_hyperliquid_bbo_connection_and_quote_freshness(
     stream._connected = connected
     adapter = HyperliquidAdapter(client=object(), bbo_stream=stream)
     adapter.post_json = AsyncMock(side_effect=[
-        [{"name": "xyz"}], payload("BTC"), [], payload("xyz:TSLA"),
+        [{"name": "xyz"}], payload("BTC"), [], [], [], payload("xyz:TSLA"),
     ])
     rows = {row.raw_symbol: row for row in await adapter.fetch_future_tickers()}
     assert rows["BTC"].quote_kind == expected
@@ -278,7 +280,7 @@ async def test_hyperliquid_bbo_stale_priority_falls_back_to_existing_l2book(cloc
     stream.handle_message(message("io:ANTH"))
     clock[0] += 11
     adapter = HyperliquidAdapter(client=object(), bbo_stream=stream)
-    adapter.post_json = AsyncMock(side_effect=[[], payload("io:ANTH"), [], {
+    adapter.post_json = AsyncMock(side_effect=[[], payload("io:ANTH"), [], [], {
         "time": EXCHANGE_TIME,
         "levels": [[{"px": "98", "sz": "4"}], [{"px": "105", "sz": "5"}]],
     }])
@@ -486,7 +488,7 @@ async def test_hyperliquid_bbo_metadata_refresh_updates_coins_without_spot(monke
     monkeypatch.setattr(stream, "set_coins", set_coins)
     adapter = HyperliquidAdapter(client=object(), bbo_stream=stream)
     adapter.post_json = AsyncMock(side_effect=[
-        [], payload("BTC", "ETH"), [],
+        [], payload("BTC", "ETH"), [], [],
         [], payload("ETH", "xyz:TSLA"), [],
         [{"universe": []}, []],
     ])
