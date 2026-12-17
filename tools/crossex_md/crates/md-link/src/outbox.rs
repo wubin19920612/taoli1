@@ -1,4 +1,4 @@
-//! P0 紧急插队 + watch 独立 FIFO + P1 2ms latest-wins 合并出站队列。
+//! P0 紧急插队 + watch 独立 FIFO + P1 可配置 latest-wins 合并出站队列。
 
 use bytes::BytesMut;
 use md_proto::{
@@ -13,7 +13,37 @@ use thiserror::Error;
 pub const P0_RING_CAP: usize = 4096;
 pub const WATCH_FIFO_CAP: usize = 64;
 pub const P1_FLUSH_DIRTY_THRESHOLD: usize = 64;
-pub const P1_FLUSH_INTERVAL_MS: u64 = 2;
+pub const P1_FLUSH_INTERVAL_MS: u64 = 6;
+pub const P1_FLUSH_INTERVAL_MIN_MS: u64 = 1;
+pub const P1_FLUSH_INTERVAL_MAX_MS: u64 = 10;
+pub const P1_FLUSH_INTERVAL_ENV: &str = "CROSSEX_MD_P1_FLUSH_MS";
+
+/// 解析 P1 刷批间隔（毫秒）：允许 `1..=10`，缺失或越界回退默认 `6ms`（设 `2` 可秒退原 2ms）。
+/// 返回 `(effective_ms, invalid_input)`。
+pub fn parse_p1_flush_interval_ms(raw: Option<&str>) -> (u64, bool) {
+    let Some(raw_s) = raw else {
+        return (P1_FLUSH_INTERVAL_MS, false);
+    };
+    let trimmed = raw_s.trim();
+    if trimmed.is_empty() {
+        return (P1_FLUSH_INTERVAL_MS, false);
+    }
+    match trimmed.parse::<u64>() {
+        Ok(v) if (P1_FLUSH_INTERVAL_MIN_MS..=P1_FLUSH_INTERVAL_MAX_MS).contains(&v) => (v, false),
+        _ => (P1_FLUSH_INTERVAL_MS, true),
+    }
+}
+
+/// 读取环境变量 `CROSSEX_MD_P1_FLUSH_MS`，返回 `(effective_ms, ignored_invalid_raw)`。
+pub fn resolve_p1_flush_interval_ms() -> (u64, Option<String>) {
+    match std::env::var(P1_FLUSH_INTERVAL_ENV) {
+        Ok(val) => {
+            let (ms, invalid) = parse_p1_flush_interval_ms(Some(&val));
+            (ms, if invalid { Some(val) } else { None })
+        }
+        Err(_) => (P1_FLUSH_INTERVAL_MS, None),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum OutboxError {
@@ -300,31 +330,35 @@ impl CoalescingOutbox {
         }
 
         // Watch 键逐帧按 FIFO 刷出（带 FLAG_URGENT，不合并，按 64KiB 分批封装）。
-        let mut watch_records = Vec::new();
-        let mut watch_keys: Vec<u32> = self.watch_fifos.keys().copied().collect();
-        watch_keys.sort_unstable();
-        for key in watch_keys {
-            if let Some(q) = self.watch_fifos.get_mut(&key) {
-                while let Some(rec) = q.pop_front() {
-                    watch_records.push(rec);
+        if !self.watch_fifos.is_empty() {
+            let mut watch_records = Vec::new();
+            let mut watch_keys: Vec<u32> = self.watch_fifos.keys().copied().collect();
+            watch_keys.sort_unstable();
+            for key in watch_keys {
+                if let Some(q) = self.watch_fifos.get_mut(&key) {
+                    while let Some(rec) = q.pop_front() {
+                        watch_records.push(rec);
+                    }
                 }
             }
-        }
-        if !watch_records.is_empty() {
-            self.pack_book_batches(&watch_records, batch_mono_ns, FLAG_URGENT, &mut out)?;
+            if !watch_records.is_empty() {
+                self.pack_book_batches(&watch_records, batch_mono_ns, FLAG_URGENT, &mut out)?;
+            }
         }
 
-        // P1 合并盘口按脏列表刷出。
+        // P1 合并盘口按脏列表刷出（复用 p1_dirty 容量避免逐批重分配）。
         if !self.p1_dirty.is_empty() {
             let mut p1_records = Vec::with_capacity(self.p1_dirty.len());
-            let dirty = std::mem::take(&mut self.p1_dirty);
-            for idx in dirty {
+            let mut dirty = std::mem::take(&mut self.p1_dirty);
+            for &idx in &dirty {
                 let slot_i = idx as usize;
                 self.p1_dirty_mark[slot_i] = false;
                 if let Some(rec) = self.p1_slots[slot_i].take() {
                     p1_records.push(rec);
                 }
             }
+            dirty.clear();
+            self.p1_dirty = dirty;
             if !p1_records.is_empty() {
                 self.pack_book_batches(&p1_records, batch_mono_ns, 0, &mut out)?;
             }
@@ -354,52 +388,115 @@ impl CoalescingOutbox {
         base_flags: u8,
         out: &mut Vec<Frame>,
     ) -> Result<(), OutboxError> {
-        let mut rec_bufs: Vec<BytesMut> = Vec::with_capacity(records.len());
-        for rec in records {
-            let mut b = BytesMut::with_capacity(128);
-            rec.encode_into(&mut b)?;
-            rec_bufs.push(b);
+        self.pack_book_batches_with_limit(
+            records,
+            batch_mono_ns,
+            base_flags,
+            MAX_DATA_PAYLOAD_LEN as usize,
+            out,
+        )
+    }
+
+    /// WP-5D 单遍直写批封装：消除 `Vec<BytesMut>` 二次拷贝，同时严格保留
+    /// `count_in_chunk == 0` 单记录超限 `ProtoError::PayloadTooLarge` 契约（P1-3）。
+    fn pack_book_batches_with_limit(
+        &mut self,
+        records: &[BookUpdate],
+        batch_mono_ns: u64,
+        base_flags: u8,
+        max_body_limit: usize,
+        out: &mut Vec<Frame>,
+    ) -> Result<(), OutboxError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let max_body = max_body_limit.min(MAX_DATA_PAYLOAD_LEN as usize);
+        let init_cap = (md_proto::BATCH_HEADER_SIZE + records.len().saturating_mul(160))
+            .min(max_body.max(md_proto::BATCH_HEADER_SIZE));
+        let mut payload = new_batch_buf(batch_mono_ns, init_cap);
+        let mut count_in_chunk: u16 = 0;
+
+        for (i, rec) in records.iter().enumerate() {
+            if count_in_chunk == u16::MAX {
+                let frame = self.finish_batch_frame(payload, count_in_chunk, base_flags, true)?;
+                out.push(frame);
+                let rem_cap = (md_proto::BATCH_HEADER_SIZE
+                    + (records.len() - i).saturating_mul(160))
+                .min(max_body.max(md_proto::BATCH_HEADER_SIZE));
+                payload = new_batch_buf(batch_mono_ns, rem_cap);
+                count_in_chunk = 0;
+            }
+
+            let mark = payload.len();
+            rec.encode_into(&mut payload)?;
+            let rec_len = payload.len() - mark;
+
+            if payload.len() > max_body {
+                if count_in_chunk == 0 || md_proto::BATCH_HEADER_SIZE + rec_len > max_body {
+                    return Err(OutboxError::Proto(ProtoError::PayloadTooLarge {
+                        msg_type: MSG_BOOK_BATCH,
+                        len: (md_proto::BATCH_HEADER_SIZE + rec_len).min(u32::MAX as usize) as u32,
+                        limit: max_body.min(u32::MAX as usize) as u32,
+                    }));
+                }
+                let next_cap = (md_proto::BATCH_HEADER_SIZE
+                    + rec_len.max((records.len() - i).saturating_mul(160)))
+                .min(max_body);
+                let mut next_payload = new_batch_buf(batch_mono_ns, next_cap);
+                next_payload.extend_from_slice(&payload[mark..]);
+                payload.truncate(mark);
+
+                let frame = self.finish_batch_frame(payload, count_in_chunk, base_flags, true)?;
+                out.push(frame);
+
+                payload = next_payload;
+                count_in_chunk = 1;
+            } else {
+                count_in_chunk += 1;
+            }
         }
 
-        let max_body = MAX_DATA_PAYLOAD_LEN as usize;
-        let mut cursor = 0usize;
-        while cursor < rec_bufs.len() {
-            let mut chunk_end = cursor;
-            let mut chunk_bytes = md_proto::BATCH_HEADER_SIZE;
-            while chunk_end < rec_bufs.len() {
-                let next_len = rec_bufs[chunk_end].len();
-                if chunk_end > cursor && chunk_bytes + next_len > max_body {
-                    break;
-                }
-                chunk_bytes += next_len;
-                chunk_end += 1;
-                if chunk_end - cursor >= u16::MAX as usize {
-                    break;
-                }
-            }
-            let has_more = chunk_end < rec_bufs.len();
-            let mut payload = BytesMut::with_capacity(chunk_bytes);
-            let hdr = BatchHeader {
-                batch_mono_ns,
-                record_count: (chunk_end - cursor) as u16,
-                batch_flags: 0,
-            };
-            hdr.encode(&mut payload);
-            for rec in &rec_bufs[cursor..chunk_end] {
-                payload.extend_from_slice(rec);
-            }
-            let flags = base_flags | if has_more { FLAG_BATCH_CONT } else { 0 };
-            let seq = self.alloc_data_seq();
-            out.push(Frame::from_binary(
-                MSG_BOOK_BATCH,
-                flags,
-                seq,
-                payload.freeze(),
-            )?);
-            cursor = chunk_end;
+        if count_in_chunk > 0 {
+            let frame = self.finish_batch_frame(payload, count_in_chunk, base_flags, false)?;
+            out.push(frame);
         }
         Ok(())
     }
+
+    fn finish_batch_frame(
+        &mut self,
+        mut payload: BytesMut,
+        count_in_chunk: u16,
+        base_flags: u8,
+        has_more: bool,
+    ) -> Result<Frame, OutboxError> {
+        debug_assert!(payload.len() >= md_proto::BATCH_HEADER_SIZE);
+        // 回填 BatchHeader.record_count（偏移 8..10，little-endian u16）
+        payload[8..10].copy_from_slice(&count_in_chunk.to_le_bytes());
+        debug_assert_eq!(
+            BatchHeader::decode(&payload).map(|h| h.record_count).ok(),
+            Some(count_in_chunk)
+        );
+        let flags = base_flags | if has_more { FLAG_BATCH_CONT } else { 0 };
+        let seq = self.alloc_data_seq();
+        Ok(Frame::from_binary(
+            MSG_BOOK_BATCH,
+            flags,
+            seq,
+            payload.freeze(),
+        )?)
+    }
+}
+
+fn new_batch_buf(batch_mono_ns: u64, cap_hint: usize) -> BytesMut {
+    let mut buf = BytesMut::with_capacity(cap_hint.max(md_proto::BATCH_HEADER_SIZE));
+    BatchHeader {
+        batch_mono_ns,
+        record_count: 0,
+        batch_flags: 0,
+    }
+    .encode(&mut buf);
+    buf
 }
 
 fn merge_latest_wins(prev: BookUpdate, next: BookUpdate) -> BookUpdate {
@@ -556,5 +653,180 @@ mod tests {
         let frames = ob.drain_frames(3000).unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].header.msg_type, MSG_SLOT_EVENT);
+    }
+
+    #[test]
+    fn single_record_exceeding_limit_returns_payload_too_large() {
+        let mut ob = CoalescingOutbox::new();
+        let big_rec = sample_top(1, 1, BOOK_FLAG_CHANGED);
+        let mut measure = BytesMut::new();
+        big_rec.encode_into(&mut measure).unwrap();
+        let single_total = md_proto::BATCH_HEADER_SIZE + measure.len();
+
+        // count_in_chunk == 0：单条记录即超限 -> 必须严格返回 ProtoError::PayloadTooLarge（P1-3）
+        let mut out = Vec::new();
+        let err = ob
+            .pack_book_batches_with_limit(
+                std::slice::from_ref(&big_rec),
+                100,
+                0,
+                single_total - 1,
+                &mut out,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            OutboxError::Proto(ProtoError::PayloadTooLarge {
+                msg_type: MSG_BOOK_BATCH,
+                ..
+            })
+        ));
+        assert!(out.is_empty());
+
+        // count_in_chunk > 0 后紧跟单条自身超限记录 -> 同样返回 PayloadTooLarge（不死循环、不伪造残包）
+        let touch = BookUpdate::Touch(TouchRecord {
+            idx: 2,
+            slot_epoch: 1,
+            rust_shard_epoch: 1,
+            record_flags: 0,
+            revision: 1,
+            recv_mono_ns: 100,
+            recv_wall_ns: 1_800_000_000_000_000_000,
+            exch_ms: 1_800_000_000_001,
+            exch_seq: 1,
+        });
+        let mut touch_buf = BytesMut::new();
+        touch.encode_into(&mut touch_buf).unwrap();
+        let limit_fits_touch_only = md_proto::BATCH_HEADER_SIZE + touch_buf.len();
+        assert!(limit_fits_touch_only < single_total);
+        let mut out2 = Vec::new();
+        let err2 = ob
+            .pack_book_batches_with_limit(
+                &[touch, big_rec],
+                200,
+                0,
+                limit_fits_touch_only,
+                &mut out2,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err2,
+            OutboxError::Proto(ProtoError::PayloadTooLarge {
+                msg_type: MSG_BOOK_BATCH,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn single_pass_pack_multi_chunk_exact_boundary_and_cont_flag() {
+        let mut ob = CoalescingOutbox::new();
+        let r1 = sample_top(1, 1, BOOK_FLAG_CHANGED);
+        let r2 = sample_top(2, 2, BOOK_FLAG_TOP_PX_CHANGED);
+        let r3 = sample_top(3, 3, BOOK_FLAG_DEPTH_CHANGED);
+        let mut m = BytesMut::new();
+        r1.encode_into(&mut m).unwrap();
+        let rec_len = m.len();
+
+        // 恰好容纳 2 条的边界：2 条进 1 批无 FLAG_BATCH_CONT；第 3 条切出第 2 批，第 1 批带 FLAG_BATCH_CONT
+        let exact_two = md_proto::BATCH_HEADER_SIZE + rec_len * 2;
+        let mut two_out = Vec::new();
+        ob.pack_book_batches_with_limit(&[r1.clone(), r2.clone()], 500, 0, exact_two, &mut two_out)
+            .unwrap();
+        assert_eq!(two_out.len(), 1);
+        assert_eq!(two_out[0].header.flags & FLAG_BATCH_CONT, 0);
+        assert_eq!(BatchHeader::decode(&two_out[0].payload).unwrap().record_count, 2);
+
+        let mut three_out = Vec::new();
+        ob.pack_book_batches_with_limit(
+            &[r1.clone(), r2.clone(), r3.clone()],
+            600,
+            FLAG_URGENT,
+            exact_two,
+            &mut three_out,
+        )
+        .unwrap();
+        assert_eq!(three_out.len(), 2);
+        assert_eq!(three_out[0].header.flags, FLAG_URGENT | FLAG_BATCH_CONT);
+        assert_eq!(three_out[1].header.flags, FLAG_URGENT);
+        assert_eq!(BatchHeader::decode(&three_out[0].payload).unwrap().record_count, 2);
+        assert_eq!(BatchHeader::decode(&three_out[1].payload).unwrap().record_count, 1);
+        assert_eq!(three_out[0].header.seq_or_req_id + 1, three_out[1].header.seq_or_req_id);
+
+        // 真实 64KiB 跨批拆分（1000 条 TopRecord ≈ 80KiB > 64KiB）完整往返解码核验
+        let mut ob_big = CoalescingOutbox::new();
+        for i in 0..1000u32 {
+            ob_big
+                .push_book_update(sample_top(i, (i as u64) + 1, BOOK_FLAG_CHANGED), 1000)
+                .unwrap();
+        }
+        let frames = ob_big.drain_frames(2000).unwrap();
+        assert!(frames.len() >= 2);
+        let mut decoded_count = 0usize;
+        for (fi, f) in frames.iter().enumerate() {
+            assert_eq!(f.header.msg_type, MSG_BOOK_BATCH);
+            assert!(f.payload.len() <= MAX_DATA_PAYLOAD_LEN as usize);
+            let is_last = fi + 1 == frames.len();
+            assert_eq!(f.header.flags & FLAG_BATCH_CONT != 0, !is_last);
+            let bh = BatchHeader::decode(&f.payload).unwrap();
+            let mut off = md_proto::BATCH_HEADER_SIZE;
+            for _ in 0..bh.record_count {
+                let (rec, used) = TopRecord::decode(&f.payload[off..]).unwrap();
+                assert_eq!(rec.idx, decoded_count as u32);
+                assert_eq!(rec.revision, (decoded_count as u64) + 1);
+                off += used;
+                decoded_count += 1;
+            }
+            assert_eq!(off, f.payload.len());
+        }
+        assert_eq!(decoded_count, 1000);
+    }
+
+    #[test]
+    fn p1_flush_interval_env_parsing_bounds_and_2ms_rollback() {
+        assert_eq!(P1_FLUSH_INTERVAL_MS, 6);
+        assert_eq!(parse_p1_flush_interval_ms(None), (6, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("")), (6, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("  ")), (6, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("6")), (6, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("2")), (2, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("1")), (1, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("10")), (10, false));
+        assert_eq!(parse_p1_flush_interval_ms(Some("0")), (6, true));
+        assert_eq!(parse_p1_flush_interval_ms(Some("11")), (6, true));
+        assert_eq!(parse_p1_flush_interval_ms(Some("-2")), (6, true));
+        assert_eq!(parse_p1_flush_interval_ms(Some("abc")), (6, true));
+    }
+
+    #[test]
+    fn watch_set_and_sentinel_round_always_urgent_immediate() {
+        let mut ob = CoalescingOutbox::new();
+        ob.set_watch([42]);
+        ob.push_book_update(sample_top(42, 1, BOOK_FLAG_TOP_PX_CHANGED), 100)
+            .unwrap();
+        assert!(ob.should_flush_immediately());
+        let watch_frames = ob.drain_frames(200).unwrap();
+        assert_eq!(watch_frames.len(), 1);
+        assert_eq!(watch_frames[0].header.msg_type, MSG_BOOK_BATCH);
+        assert_ne!(watch_frames[0].header.flags & FLAG_URGENT, 0);
+
+        // 普通 P1 单槽未达 64 脏阈值 -> 不立即刷新，等待 p1_tick (6ms)
+        ob.push_book_update(sample_top(7, 1, BOOK_FLAG_CHANGED), 300)
+            .unwrap();
+        assert!(!ob.should_flush_immediately());
+
+        // MSG_SENTINEL_ROUND 走 P0 -> 恒为 0ms 立即唤醒且带 FLAG_URGENT
+        let sentinel_frame = Frame::from_binary(
+            md_proto::MSG_SENTINEL_ROUND,
+            FLAG_URGENT,
+            0,
+            Bytes::from_static(b"{}"),
+        )
+        .unwrap();
+        ob.push_p0_frame(sentinel_frame).unwrap();
+        assert!(ob.should_flush_immediately());
+        let drained = ob.drain_frames(400).unwrap();
+        assert_eq!(drained[0].header.msg_type, md_proto::MSG_SENTINEL_ROUND);
+        assert_ne!(drained[0].header.flags & FLAG_URGENT, 0);
     }
 }

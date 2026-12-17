@@ -109,8 +109,14 @@ impl SessionOutbox {
     }
 
     pub fn set_watch(&self, indices: impl IntoIterator<Item = u32>) {
-        if let Ok(mut ob) = self.outbox.lock() {
+        let should_wake = if let Ok(mut ob) = self.outbox.lock() {
             ob.set_watch(indices);
+            ob.should_flush_immediately()
+        } else {
+            false
+        };
+        if should_wake {
+            self.wake.notify_one();
         }
     }
 

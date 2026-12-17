@@ -2,21 +2,26 @@
 //!
 //! 实盘 `WsSupervisor` 与离线 `Golden Frame Replay` 共用同一份状态机，确保离线回放与实盘零差异。
 
-use crate::dec::{extract_raw_decimal, parse_nonneg_u64_raw, DecError, PriceKey, QtyVal};
+use crate::dec::{
+    extract_raw_decimal_cow, parse_nonneg_u64_raw, DecError, PriceKey, QtyVal,
+};
 use crate::venues::{
     build_command_json, build_ping, group_raws, inflate_ws_binary, topic_string, PingPayload,
     Venue, VenueError, ACK_TIMEOUT_SECS, IDLE_TIMEOUT_SECS, PING_INTERVAL_SECS, PONG_TIMEOUT_SECS,
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use md_link::BookUpdate;
 use md_proto::{
     RawLevel, SlotEvent, TopRecord, TouchRecord, BOOK_FLAG_CHANGED, BOOK_FLAG_DEPTH_CHANGED,
     BOOK_FLAG_SNAPSHOT_RESET, BOOK_FLAG_TOP_PX_CHANGED, SLOT_EVENT_GAP, SLOT_EVENT_TS_ANOMALY,
     TOP_LEVELS_N,
 };
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::Value;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -713,6 +718,278 @@ impl FeedMachine {
             return Vec::new();
         }
 
+        // WP-5A 快路径：借用反序列化（零顶层/内层 HashMap 与 Box<RawValue>）。
+        // 任何 Err、控制/ACK/错误特征或未知形态一律无缝回退 HashMap 慢路径（绝不直接 DropConnection，P0-1）。
+        if let Some(actions) =
+            self.try_handle_text_frame_fast(text, recv_mono_ns, recv_wall_ns, frame_rx)
+        {
+            return actions;
+        }
+
+        self.handle_text_frame_slow(text, recv_mono_ns, recv_wall_ns, frame_rx)
+    }
+
+    /// 仅供单测与 Golden Frame 字节等价对照使用的纯慢路径入口。
+    #[cfg(test)]
+    pub(crate) fn handle_text_frame_slow_only(
+        &mut self,
+        text: &str,
+        recv_mono_ns: u64,
+        recv_wall_ns: i64,
+    ) -> Vec<FeedAction> {
+        self.rx_seq += 1;
+        let frame_rx = self.rx_seq;
+        self.last_rx_mono_ns = self.last_rx_mono_ns.max(recv_mono_ns);
+        self.last_rx_wall_ns = recv_wall_ns;
+
+        if text == "pong" && matches!(self.venue, Venue::Okx | Venue::Bitget) {
+            self.accept_pong(recv_mono_ns);
+            return Vec::new();
+        }
+
+        self.handle_text_frame_slow(text, recv_mono_ns, recv_wall_ns, frame_rx)
+    }
+
+    fn try_handle_text_frame_fast(
+        &mut self,
+        text: &str,
+        recv_mono_ns: u64,
+        recv_wall_ns: i64,
+        frame_rx: u64,
+    ) -> Option<Vec<FeedAction>> {
+        match self.venue {
+            Venue::Binance | Venue::Aster => {
+                let env: BinanceEnvelope<'_> = serde_json::from_str(text).ok()?;
+                if env.id.is_some()
+                    || env.code.is_some()
+                    || env.error.is_some()
+                    || env.event.is_some()
+                    || env.success.is_some()
+                {
+                    return None;
+                }
+                let stream = env.stream?;
+                let raw_key = match self.topics.get(stream.as_ref()) {
+                    Some(r) => RawKey::from_str_copy(r),
+                    None => return Some(Vec::new()),
+                };
+                let data_raw = env.data?;
+                let row: BinanceRow<'_> = serde_json::from_str(data_raw.get()).ok()?;
+                let book = BookRowRef {
+                    s: row.s,
+                    t_ms: row.t_ms,
+                    u: row.u,
+                    cap_u: row.cap_u,
+                    pu: row.pu,
+                    bids: row.b,
+                    asks: row.a,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                self.process_book_frame(
+                    raw_key.as_str(),
+                    &book,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                    frame_rx,
+                    &mut actions,
+                );
+                Some(actions)
+            }
+            Venue::Bybit => {
+                let env: BybitEnvelope<'_> = serde_json::from_str(text).ok()?;
+                if env.op.is_some()
+                    || env.error.is_some()
+                    || env.event.is_some()
+                    || env.success.is_some()
+                {
+                    return None;
+                }
+                let topic = env.topic?;
+                let raw_key = match self.topics.get(topic.as_ref()) {
+                    Some(r) => RawKey::from_str_copy(r),
+                    None => return Some(Vec::new()),
+                };
+                let data_raw = env.data?;
+                let row: BybitRow<'_> = serde_json::from_str(data_raw.get()).ok()?;
+                let book = BookRowRef {
+                    s: row.s,
+                    u: row.u,
+                    seq: row.seq,
+                    bids: row.b,
+                    asks: row.a,
+                    env_cts: env.cts,
+                    env_type: env.kind,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                self.process_book_frame(
+                    raw_key.as_str(),
+                    &book,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                    frame_rx,
+                    &mut actions,
+                );
+                Some(actions)
+            }
+            Venue::Gate => {
+                let env: GateEnvelope<'_> = serde_json::from_str(text).ok()?;
+                if env.id.is_some() || env.error.is_some() || env.success.is_some() {
+                    return None;
+                }
+                if let Some(ev_raw) = env.event {
+                    if raw_str_cow(ev_raw).as_deref() != Some("update") {
+                        return None;
+                    }
+                }
+                if env.channel.as_deref() != Some("futures.obu") {
+                    return None;
+                }
+                let res_raw = env.result?;
+                let row: GateRow<'_> = serde_json::from_str(res_raw.get()).ok()?;
+                let s = row.s?;
+                let raw_key = match self.topics.get(s.as_ref()) {
+                    Some(r) => RawKey::from_str_copy(r),
+                    None => return Some(Vec::new()),
+                };
+                let book = BookRowRef {
+                    s: Some(s),
+                    t_ms: row.t,
+                    u: row.u,
+                    cap_u: row.cap_u,
+                    full: row.full,
+                    bids: row.b,
+                    asks: row.a,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                self.process_book_frame(
+                    raw_key.as_str(),
+                    &book,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                    frame_rx,
+                    &mut actions,
+                );
+                Some(actions)
+            }
+            Venue::Hyperliquid => {
+                let env: HlEnvelope<'_> = serde_json::from_str(text).ok()?;
+                if env.error.is_some() || env.event.is_some() || env.success.is_some() {
+                    return None;
+                }
+                if env.channel.as_deref() != Some("l2Book") {
+                    return None;
+                }
+                let data_raw = env.data?;
+                let row: HlRow<'_> = serde_json::from_str(data_raw.get()).ok()?;
+                let coin = row.coin?;
+                if !self.desired.contains_key(coin.as_ref()) {
+                    return Some(Vec::new());
+                }
+                let book = BookRowRef {
+                    t_ms: row.time,
+                    levels: row.levels,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                self.process_book_frame(
+                    coin.as_ref(),
+                    &book,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                    frame_rx,
+                    &mut actions,
+                );
+                Some(actions)
+            }
+            Venue::Okx | Venue::Bitget => {
+                let env: OkxBitgetEnvelope<'_> = serde_json::from_str(text).ok()?;
+                if env.event.is_some() || env.error.is_some() || env.success.is_some() {
+                    return None;
+                }
+                let arg = env.arg?;
+                if arg.channel.as_deref() != Some("books5") {
+                    return Some(Vec::new());
+                }
+                if self.venue == Venue::Bitget
+                    && arg.inst_type.as_deref() != Some("USDT-FUTURES")
+                {
+                    return Some(Vec::new());
+                }
+                let raw = arg.inst_id?;
+                if !self.desired.contains_key(raw.as_ref()) {
+                    return Some(Vec::new());
+                }
+                let data_raw = env.data?;
+                let first_raw = extract_first_array_raw(data_raw)?;
+                let row: OkxBitgetRow<'_> = serde_json::from_str(first_raw.get()).ok()?;
+                let book = BookRowRef {
+                    t_ms: row.ts,
+                    bids: row.bids,
+                    asks: row.asks,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                self.process_book_frame(
+                    raw.as_ref(),
+                    &book,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                    frame_rx,
+                    &mut actions,
+                );
+                Some(actions)
+            }
+            Venue::Lighter => {
+                let env: LighterEnvelope<'_> = serde_json::from_str(text).ok()?;
+                if env.error.is_some() || env.kind.as_deref() != Some("update/order_book") {
+                    return None;
+                }
+                let ch = env.channel?;
+                let raw_key = match self
+                    .lighter_channels
+                    .get(ch.as_ref())
+                    .filter(|r| self.desired.contains_key(*r))
+                {
+                    Some(r) => RawKey::from_str_copy(r),
+                    None => return Some(Vec::new()),
+                };
+                let ob_raw = env.order_book?;
+                let row: LighterRow<'_> = serde_json::from_str(ob_raw.get()).ok()?;
+                let book = BookRowRef {
+                    t_ms: row.last_updated_at,
+                    u: row.nonce,
+                    cap_u: row.begin_nonce,
+                    seq: row.offset,
+                    bids: row.bids,
+                    asks: row.asks,
+                    env_type: env.kind,
+                    env_offset: env.offset,
+                    ..Default::default()
+                };
+                let mut actions = Vec::new();
+                self.process_book_frame(
+                    raw_key.as_str(),
+                    &book,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                    frame_rx,
+                    &mut actions,
+                );
+                Some(actions)
+            }
+        }
+    }
+
+    fn handle_text_frame_slow(
+        &mut self,
+        text: &str,
+        recv_mono_ns: u64,
+        recv_wall_ns: i64,
+        frame_rx: u64,
+    ) -> Vec<FeedAction> {
         let top_map: HashMap<String, Box<RawValue>> = match serde_json::from_str(text) {
             Ok(m) => m,
             Err(_) => {
@@ -725,7 +1002,7 @@ impl FeedMachine {
         let mut actions = Vec::new();
         match self.venue {
             Venue::Lighter => {
-                self.handle_lighter(&top_map, recv_mono_ns, recv_wall_ns, &mut actions);
+                self.handle_lighter(&top_map, recv_mono_ns, recv_wall_ns, frame_rx, &mut actions);
                 return actions;
             }
             _ => {}
@@ -757,10 +1034,10 @@ impl FeedMachine {
             }
         };
 
+        let book = BookRowRef::from_maps(self.venue, &routed.row_map, &top_map);
         self.process_book_frame(
-            routed.raw,
-            &routed.row_map,
-            &top_map,
+            &routed.raw,
+            &book,
             recv_mono_ns,
             recv_wall_ns,
             frame_rx,
@@ -1190,6 +1467,7 @@ impl FeedMachine {
         msg: &HashMap<String, Box<RawValue>>,
         recv_mono_ns: u64,
         recv_wall_ns: i64,
+        frame_rx: u64,
         actions: &mut Vec<FeedAction>,
     ) {
         let mtype = raw_str(msg.get("type"));
@@ -1276,7 +1554,8 @@ impl FeedMachine {
                 if !pending_ok || !slot_ok {
                     return;
                 }
-                let stamp = match extract_exchange_stamp(Venue::Lighter, &row_map, msg) {
+                let book = BookRowRef::from_maps(Venue::Lighter, &row_map, msg);
+                let stamp = match extract_exchange_stamp(Venue::Lighter, &book) {
                     Ok(s) => s,
                     Err(_) => {
                         self.pop_pending_topic(&raw);
@@ -1290,8 +1569,7 @@ impl FeedMachine {
                 match apply_book_update(
                     Venue::Lighter,
                     self.states.get_mut(&raw).unwrap(),
-                    &row_map,
-                    msg,
+                    &book,
                     stamp,
                     recv_mono_ns,
                     recv_wall_ns,
@@ -1344,13 +1622,13 @@ impl FeedMachine {
                 let Ok(row_map) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(ob_raw.get()) else {
                     return;
                 };
+                let book = BookRowRef::from_maps(Venue::Lighter, &row_map, msg);
                 self.process_book_frame(
-                    raw,
-                    &row_map,
-                    msg,
+                    &raw,
+                    &book,
                     recv_mono_ns,
                     recv_wall_ns,
-                    self.rx_seq,
+                    frame_rx,
                     actions,
                 );
             }
@@ -1486,16 +1764,15 @@ impl FeedMachine {
 
     fn process_book_frame(
         &mut self,
-        raw: String,
-        row_map: &HashMap<String, Box<RawValue>>,
-        envelope: &HashMap<String, Box<RawValue>>,
+        raw: &str,
+        book: &BookRowRef<'_>,
         recv_mono_ns: u64,
         recv_wall_ns: i64,
         frame_rx: u64,
         actions: &mut Vec<FeedAction>,
     ) {
         let (ack, unsub_pending, request_id, state_epoch, sub_sent, sub_after_rx, has_staged) =
-            match self.states.get(&raw) {
+            match self.states.get(raw) {
                 Some(st) => (
                     st.ack,
                     st.unsub_pending,
@@ -1513,7 +1790,7 @@ impl FeedMachine {
         if !ack {
             // 仅 Gate / Bybit 允许在 SUB_ACK 到达前暂存新代快照与增量（严格对齐 ws_books.py:1015-1025）。
             let slot_ok = matches!(
-                self.desired.get(&raw),
+                self.desired.get(raw),
                 Some(d) if d.slot_epoch == state_epoch
             );
             if !matches!(self.venue, Venue::Gate | Venue::Bybit)
@@ -1525,9 +1802,9 @@ impl FeedMachine {
             }
             if !has_staged {
                 let is_snap = if self.venue == Venue::Gate {
-                    raw_bool(row_map.get("full")) == Some(true)
+                    raw_bool_ref(book.full) == Some(true)
                 } else {
-                    raw_str(envelope.get("type")).as_deref() == Some("snapshot")
+                    book.env_type.as_deref() == Some("snapshot")
                 };
                 if !is_snap {
                     return;
@@ -1535,7 +1812,7 @@ impl FeedMachine {
             }
         }
         if matches!(self.venue, Venue::Binance | Venue::Aster | Venue::Bybit)
-            && raw_str(row_map.get("s")).as_deref() != Some(raw.as_str())
+            && book.s.as_deref() != Some(raw)
         {
             actions.push(FeedAction::DropConnection {
                 reason: "topic_symbol_mismatch",
@@ -1543,46 +1820,45 @@ impl FeedMachine {
             return;
         }
 
-        let stamp = match extract_exchange_stamp(self.venue, row_map, envelope) {
+        let stamp = match extract_exchange_stamp(self.venue, book) {
             Ok(s) => s,
             Err(_) => {
                 if !ack {
-                    if let Some(st) = self.states.get_mut(&raw) {
+                    if let Some(st) = self.states.get_mut(raw) {
                         st.discard_staged();
                     }
                 }
-                self.trigger_gap(&raw, 0, ack, recv_mono_ns, recv_wall_ns, actions);
+                self.trigger_gap(raw, 0, ack, recv_mono_ns, recv_wall_ns, actions);
                 return;
             }
         };
 
-        let before_drops = self.states.get(&raw).map(|s| s.deep_anomaly_drops).unwrap_or(0);
+        let before_drops = self.states.get(raw).map(|s| s.deep_anomaly_drops).unwrap_or(0);
         let outcome = apply_book_update(
             self.venue,
-            self.states.get_mut(&raw).unwrap(),
-            row_map,
-            envelope,
+            self.states.get_mut(raw).unwrap(),
+            book,
             stamp,
             recv_mono_ns,
             recv_wall_ns,
         );
-        if let Some(st) = self.states.get(&raw) {
+        if let Some(st) = self.states.get(raw) {
             self.deep_anomaly_drops_total += st.deep_anomaly_drops.saturating_sub(before_drops);
         }
 
         match outcome {
             Err(_) => {
                 if !ack {
-                    if let Some(st) = self.states.get_mut(&raw) {
+                    if let Some(st) = self.states.get_mut(raw) {
                         st.discard_staged();
                     }
                 }
-                self.trigger_gap(&raw, stamp, ack, recv_mono_ns, recv_wall_ns, actions);
+                self.trigger_gap(raw, stamp, ack, recv_mono_ns, recv_wall_ns, actions);
             }
             Ok(BookApplyOutcome::Updated { snapshot, is_reset }) => {
                 if !ack {
                     let mono_ok = {
-                        let st = self.states.get_mut(&raw).unwrap();
+                        let st = self.states.get_mut(raw).unwrap();
                         if snapshot.recv_mono_ns == 0
                             || snapshot.recv_mono_ns < st.last_received_mono_ns
                         {
@@ -1594,24 +1870,24 @@ impl FeedMachine {
                         }
                     };
                     if !mono_ok {
-                        if let Some(st) = self.states.get_mut(&raw) {
+                        if let Some(st) = self.states.get_mut(raw) {
                             st.discard_staged();
                             st.view = None;
                         }
-                        self.trigger_gap(&raw, stamp, false, recv_mono_ns, recv_wall_ns, actions);
+                        self.trigger_gap(raw, stamp, false, recv_mono_ns, recv_wall_ns, actions);
                     }
                 } else {
-                    self.publish_snapshot(&raw, snapshot, is_reset, actions);
+                    self.publish_snapshot(raw, snapshot, is_reset, actions);
                 }
             }
             Ok(BookApplyOutcome::Duplicate) => {
                 // 对齐 ws_books.py:1048-1053：即使序列重复，若处于对冲 watch 且交易所时间戳异常（未来或超 1s 滞后），
                 // 上报 P0 SLOT_EVENT_TS_ANOMALY 交由 Python CandidateBus.hedge_timestamp_fault 权威裁决。
                 if ack && !self.is_warming {
-                    if let Some(st) = self.states.get(&raw) {
+                    if let Some(st) = self.states.get(raw) {
                         if st.view.is_some()
                             && self.watch_indices.contains(&st.idx)
-                            && self.session_bound.contains(&raw)
+                            && self.session_bound.contains(raw)
                         {
                             let recv_wall_ms = (recv_wall_ns / 1_000_000) as i128;
                             let diff_ms = recv_wall_ms - (stamp as i128);
@@ -1942,6 +2218,413 @@ struct RoutedFrame {
     row_map: HashMap<String, Box<RawValue>>,
 }
 
+/// 栈内联合约键缓冲，释放对 `self.topics` / `self.lighter_channels` 的不可变借用且 0 堆分配。
+enum RawKey {
+    Inline { buf: [u8; 64], len: usize },
+    Owned(String),
+}
+
+impl RawKey {
+    #[inline]
+    fn from_str_copy(s: &str) -> Self {
+        if s.len() <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline { buf, len: s.len() }
+        } else {
+            Self::Owned(s.to_owned())
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                std::str::from_utf8(&buf[..*len]).expect("valid utf-8 raw symbol")
+            }
+            Self::Owned(s) => s.as_str(),
+        }
+    }
+}
+
+/// 真正的零拷贝 `Cow<'de, str>` 反序列化（绕开 serde 默认 `impl Deserialize for Cow` 总是分配 `String` 的缺陷）。
+struct CowStrVisitor;
+
+impl<'de> Visitor<'de> for CowStrVisitor {
+    type Value = Cow<'de, str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    #[inline]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        Ok(Cow::Borrowed(v))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Cow::Owned(v))
+    }
+}
+
+struct CowStrSeed;
+
+impl<'de> DeserializeSeed<'de> for CowStrSeed {
+    type Value = Cow<'de, str>;
+
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(CowStrVisitor)
+    }
+}
+
+struct OptCowStrVisitor;
+
+impl<'de> Visitor<'de> for OptCowStrVisitor {
+    type Value = Option<Cow<'de, str>>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an optional string")
+    }
+
+    #[inline]
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    #[inline]
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    #[inline]
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(CowStrVisitor).map(Some)
+    }
+}
+
+#[inline]
+fn de_opt_cow_str<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_option(OptCowStrVisitor)
+}
+
+/// 区分“键缺失（`None`）”与“键存在且值为 `null`（`Some(RawValue("null"))`）”，
+/// 用于保留 `"code": null` 拒收、`"U": null` 报错等严格协议语义。
+#[inline]
+fn de_some_raw<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    <&'de RawValue as Deserialize>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct BinanceEnvelope<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    stream: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    data: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    id: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    code: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    event: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    success: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct BinanceRow<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    s: Option<Cow<'a, str>>,
+    #[serde(rename = "T", default, borrow, deserialize_with = "de_some_raw")]
+    t_ms: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    u: Option<&'a RawValue>,
+    #[serde(rename = "U", default, borrow, deserialize_with = "de_some_raw")]
+    cap_u: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    pu: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    b: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    a: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct BybitEnvelope<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    topic: Option<Cow<'a, str>>,
+    #[serde(rename = "type", default, borrow, deserialize_with = "de_opt_cow_str")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    cts: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    data: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    op: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    event: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    success: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct BybitRow<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    s: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    u: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    seq: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    b: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    a: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct GateEnvelope<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    channel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    event: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    id: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    result: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    success: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct GateRow<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    s: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    t: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    u: Option<&'a RawValue>,
+    #[serde(rename = "U", default, borrow, deserialize_with = "de_some_raw")]
+    cap_u: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    full: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    b: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    a: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct HlEnvelope<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    channel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    data: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    event: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    success: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct HlRow<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    coin: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    time: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    levels: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct OkxBitgetArg<'a> {
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    channel: Option<Cow<'a, str>>,
+    #[serde(rename = "instId", default, borrow, deserialize_with = "de_opt_cow_str")]
+    inst_id: Option<Cow<'a, str>>,
+    #[serde(rename = "instType", default, borrow, deserialize_with = "de_opt_cow_str")]
+    inst_type: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct OkxBitgetEnvelope<'a> {
+    #[serde(default, borrow)]
+    arg: Option<OkxBitgetArg<'a>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    data: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    event: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    error: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    success: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct OkxBitgetRow<'a> {
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    ts: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    bids: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    asks: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct LighterEnvelope<'a> {
+    #[serde(rename = "type", default, borrow, deserialize_with = "de_opt_cow_str")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_cow_str")]
+    channel: Option<Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    offset: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    order_book: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct LighterRow<'a> {
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    last_updated_at: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    nonce: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    begin_nonce: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    offset: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    bids: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "de_some_raw")]
+    asks: Option<&'a RawValue>,
+}
+
+/// 快慢路径共享的借用行视图，确保协议与建簿逻辑单点维护、零行为漂移。
+#[derive(Default)]
+struct BookRowRef<'a> {
+    s: Option<Cow<'a, str>>,
+    t_ms: Option<&'a RawValue>,
+    u: Option<&'a RawValue>,
+    cap_u: Option<&'a RawValue>,
+    pu: Option<&'a RawValue>,
+    seq: Option<&'a RawValue>,
+    full: Option<&'a RawValue>,
+    bids: Option<&'a RawValue>,
+    asks: Option<&'a RawValue>,
+    levels: Option<&'a RawValue>,
+    env_cts: Option<&'a RawValue>,
+    env_type: Option<Cow<'a, str>>,
+    env_offset: Option<&'a RawValue>,
+}
+
+impl<'a> BookRowRef<'a> {
+    fn from_maps(
+        venue: Venue,
+        row: &'a HashMap<String, Box<RawValue>>,
+        envelope: &'a HashMap<String, Box<RawValue>>,
+    ) -> Self {
+        let get_row = |k: &str| row.get(k).map(|b| b.as_ref());
+        let get_env = |k: &str| envelope.get(k).map(|b| b.as_ref());
+        match venue {
+            Venue::Binance | Venue::Aster => Self {
+                s: get_row("s").and_then(raw_str_cow),
+                t_ms: get_row("T"),
+                u: get_row("u"),
+                cap_u: get_row("U"),
+                pu: get_row("pu"),
+                bids: get_row("b"),
+                asks: get_row("a"),
+                ..Default::default()
+            },
+            Venue::Bybit => Self {
+                s: get_row("s").and_then(raw_str_cow),
+                u: get_row("u"),
+                seq: get_row("seq"),
+                bids: get_row("b"),
+                asks: get_row("a"),
+                env_cts: get_env("cts"),
+                env_type: get_env("type").and_then(raw_str_cow),
+                ..Default::default()
+            },
+            Venue::Gate => Self {
+                s: get_row("s").and_then(raw_str_cow),
+                t_ms: get_row("t"),
+                u: get_row("u"),
+                cap_u: get_row("U"),
+                full: get_row("full"),
+                bids: get_row("b"),
+                asks: get_row("a"),
+                ..Default::default()
+            },
+            Venue::Hyperliquid => Self {
+                t_ms: get_row("time"),
+                levels: get_row("levels"),
+                ..Default::default()
+            },
+            Venue::Okx | Venue::Bitget => Self {
+                t_ms: get_row("ts"),
+                bids: get_row("bids"),
+                asks: get_row("asks"),
+                ..Default::default()
+            },
+            Venue::Lighter => Self {
+                t_ms: get_row("last_updated_at"),
+                u: get_row("nonce"),
+                cap_u: get_row("begin_nonce"),
+                seq: get_row("offset"),
+                bids: get_row("bids"),
+                asks: get_row("asks"),
+                env_type: get_env("type").and_then(raw_str_cow),
+                env_offset: get_env("offset"),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+fn extract_first_array_raw(raw_array: &RawValue) -> Option<&RawValue> {
+    struct FirstElemVisitor;
+
+    impl<'de> Visitor<'de> for FirstElemVisitor {
+        type Value = Option<&'de RawValue>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a JSON array")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let first: Option<&'de RawValue> = seq.next_element()?;
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(first)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw_array.get());
+    de.deserialize_seq(FirstElemVisitor).ok().flatten()
+}
+
+#[derive(Debug)]
 enum BookApplyOutcome {
     Duplicate,
     Updated {
@@ -1960,18 +2643,16 @@ fn is_snapshot_fresh(snap: &TopSnapshot, now_wall_ns: i64, max_age_ns: i64) -> b
     (0..=max_age_ns).contains(&local_age) && (0..=max_age_ns).contains(&exch_age)
 }
 
-fn extract_exchange_stamp(
-    venue: Venue,
-    row: &HashMap<String, Box<RawValue>>,
-    envelope: &HashMap<String, Box<RawValue>>,
-) -> Result<u64, &'static str> {
+fn extract_exchange_stamp(venue: Venue, book: &BookRowRef<'_>) -> Result<u64, &'static str> {
     let raw_val = match venue {
-        Venue::Bybit => envelope.get("cts"),
-        Venue::Hyperliquid => row.get("time"),
-        Venue::Lighter => row.get("last_updated_at"),
-        Venue::Gate => row.get("t"),
-        Venue::Binance | Venue::Aster => row.get("T"),
-        Venue::Okx | Venue::Bitget => row.get("ts"),
+        Venue::Bybit => book.env_cts,
+        Venue::Hyperliquid
+        | Venue::Lighter
+        | Venue::Gate
+        | Venue::Binance
+        | Venue::Aster
+        | Venue::Okx
+        | Venue::Bitget => book.t_ms,
     }
     .ok_or("missing_exchange_time")?;
     let val = parse_nonneg_u64_raw(raw_val).map_err(|_| "invalid_integer")?;
@@ -1990,48 +2671,101 @@ fn extract_exchange_stamp(
     Ok(val)
 }
 
-/// 解析单条档位行（同时支持数组 `[px, qty, ...]` 与对象 `{"p"/"px"/"price", "s"/"sz"/"size"}`）。
-struct RawLevelPair {
-    px: Box<RawValue>,
-    qty: Box<RawValue>,
+/// WP-5B：借用态单条档位行（零 `Box<RawValue>`，支持数组 `[px, qty, ...]` 与对象 `{"px"/"price"/"p", "sz"/"size"/"s"}`）。
+#[derive(Clone, Copy)]
+struct BorrowedLevel<'a> {
+    px: &'a RawValue,
+    qty: &'a RawValue,
 }
 
-fn parse_level_rows(
-    raw_array: &RawValue,
+fn parse_level_rows<'a>(
+    raw_array: &'a RawValue,
     dict_keys: (&'static str, &'static str),
     slice_limit: Option<usize>,
     max_rows: usize,
-) -> Result<Vec<RawLevelPair>, &'static str> {
-    let items: Vec<Box<RawValue>> =
-        serde_json::from_str(raw_array.get()).map_err(|_| "invalid_depth")?;
-    let effective = match slice_limit {
-        Some(lim) => &items[..items.len().min(lim)],
-        None => &items[..],
+) -> Result<SmallVec<[BorrowedLevel<'a>; 32]>, &'static str> {
+    let mut de = serde_json::Deserializer::from_str(raw_array.get());
+    let seed = LevelsArraySeed {
+        pk: dict_keys.0,
+        qk: dict_keys.1,
+        slice_limit,
+        max_rows,
     };
-    if effective.len() > max_rows {
-        return Err("invalid_depth");
-    }
-    let mut out = Vec::with_capacity(effective.len());
-    for item in effective {
-        let mut de = serde_json::Deserializer::from_str(item.get());
-        let pair = de
-            .deserialize_any(LevelRowVisitor {
-                pk: dict_keys.0,
-                qk: dict_keys.1,
-            })
-            .map_err(|_| "invalid_level_shape")?;
-        out.push(pair);
-    }
-    Ok(out)
+    seed.deserialize(&mut de).map_err(|_| "invalid_depth")
 }
 
-struct LevelRowVisitor {
+struct LevelsArraySeed {
+    pk: &'static str,
+    qk: &'static str,
+    slice_limit: Option<usize>,
+    max_rows: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for LevelsArraySeed {
+    type Value = SmallVec<[BorrowedLevel<'de>; 32]>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LevelsArraySeed {
+    type Value = SmallVec<[BorrowedLevel<'de>; 32]>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("orderbook levels array")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut out = SmallVec::new();
+        loop {
+            if let Some(lim) = self.slice_limit {
+                if out.len() >= lim {
+                    // 超出 slice_limit 的尾部档位直接用 IgnoredAny 零分配消费
+                    while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+                    break;
+                }
+            }
+            if self.slice_limit.is_none() && out.len() >= self.max_rows {
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("invalid_depth"));
+                }
+                break;
+            }
+            let row_seed = LevelRowSeed {
+                pk: self.pk,
+                qk: self.qk,
+            };
+            let Some(pair) = seq.next_element_seed(row_seed)? else {
+                break;
+            };
+            if out.len() >= self.max_rows {
+                return Err(de::Error::custom("invalid_depth"));
+            }
+            out.push(pair);
+        }
+        Ok(out)
+    }
+}
+
+struct LevelRowSeed {
     pk: &'static str,
     qk: &'static str,
 }
 
-impl<'de> Visitor<'de> for LevelRowVisitor {
-    type Value = RawLevelPair;
+impl<'de> DeserializeSeed<'de> for LevelRowSeed {
+    type Value = BorrowedLevel<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LevelRowSeed {
+    type Value = BorrowedLevel<'de>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("orderbook level array or object")
@@ -2041,69 +2775,291 @@ impl<'de> Visitor<'de> for LevelRowVisitor {
     where
         A: SeqAccess<'de>,
     {
-        let px: Box<RawValue> = seq
+        let px: &'de RawValue = seq
             .next_element()?
             .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-        let qty: Box<RawValue> = seq
+        let qty: &'de RawValue = seq
             .next_element()?
             .ok_or_else(|| de::Error::invalid_length(1, &self))?;
         // 消费 OKX 等交易所附带的额外字段（如强平/挂单笔数）
         while seq.next_element::<de::IgnoredAny>()?.is_some() {}
-        Ok(RawLevelPair { px, qty })
+        Ok(BorrowedLevel { px, qty })
     }
 
     fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
-        let mut px: Option<Box<RawValue>> = None;
-        let mut qty: Option<Box<RawValue>> = None;
-        while let Some(k) = map.next_key::<String>()? {
-            if k == self.pk {
-                px = Some(map.next_value()?);
-            } else if k == self.qk {
-                qty = Some(map.next_value()?);
+        let mut px: Option<&'de RawValue> = None;
+        let mut qty: Option<&'de RawValue> = None;
+        // 键用 Cow<'de, str> 零拷贝借用（遇转义自动 Owned），重复键严格 last-wins
+        while let Some(k) = map.next_key_seed(CowStrSeed)? {
+            if k.as_ref() == self.pk {
+                px = Some(map.next_value::<&'de RawValue>()?);
+            } else if k.as_ref() == self.qk {
+                qty = Some(map.next_value::<&'de RawValue>()?);
             } else {
                 let _ = map.next_value::<de::IgnoredAny>()?;
             }
         }
         let px = px.ok_or_else(|| de::Error::missing_field(self.pk))?;
         let qty = qty.ok_or_else(|| de::Error::missing_field(self.qk))?;
-        Ok(RawLevelPair { px, qty })
+        Ok(BorrowedLevel { px, qty })
     }
 }
 
-fn apply_side(
+#[inline]
+fn cow_to_bytes(c: Cow<'_, [u8]>) -> Bytes {
+    match c {
+        Cow::Borrowed(slice) => Bytes::copy_from_slice(slice),
+        Cow::Owned(vec) => Bytes::from(vec),
+    }
+}
+
+struct ParsedLevel<'a> {
+    px_key: PriceKey,
+    qty_val: QtyVal,
+    raw_px: Cow<'a, [u8]>,
+    raw_qty: Cow<'a, [u8]>,
+}
+
+fn pre_parse_levels<'a>(
+    rows: &[BorrowedLevel<'a>],
+    has_oversized: &mut bool,
+) -> Result<SmallVec<[ParsedLevel<'a>; 32]>, &'static str> {
+    let mut out = SmallVec::with_capacity(rows.len());
+    for row in rows {
+        let raw_px = extract_raw_decimal_cow(row.px).map_err(dec_err_name)?;
+        let raw_qty = extract_raw_decimal_cow(row.qty).map_err(dec_err_name)?;
+        let px_key = PriceKey::parse(raw_px.as_ref()).map_err(dec_err_name)?;
+        let qty_val = QtyVal::parse(raw_qty.as_ref()).map_err(dec_err_name)?;
+        if raw_px.len() > u8::MAX as usize || raw_qty.len() > u8::MAX as usize {
+            *has_oversized = true;
+        }
+        out.push(ParsedLevel {
+            px_key,
+            qty_val,
+            raw_px,
+            raw_qty,
+        });
+    }
+    Ok(out)
+}
+
+fn apply_side_borrowed(
     table: &mut BTreeMap<PriceKey, BookLevel>,
-    rows: &[RawLevelPair],
+    rows: &[BorrowedLevel<'_>],
     delta: bool,
 ) -> Result<(), &'static str> {
     for row in rows {
-        let raw_px = extract_raw_decimal(&row.px).map_err(dec_err_name)?;
-        let raw_qty = extract_raw_decimal(&row.qty).map_err(dec_err_name)?;
-        let px_key = PriceKey::parse(&raw_px).map_err(dec_err_name)?;
-        let qty_val = QtyVal::parse(&raw_qty).map_err(dec_err_name)?;
+        let raw_px = extract_raw_decimal_cow(row.px).map_err(dec_err_name)?;
+        let raw_qty = extract_raw_decimal_cow(row.qty).map_err(dec_err_name)?;
+        let px_key = PriceKey::parse(raw_px.as_ref()).map_err(dec_err_name)?;
+        let qty_val = QtyVal::parse(raw_qty.as_ref()).map_err(dec_err_name)?;
         if qty_val.is_zero() {
+            // qty==0 删档 0 Bytes 分配
             if delta {
                 table.remove(&px_key);
             }
             // 对齐 ws_books.py:300-303：snapshot 中 qty==0 不覆盖也不删除先插入的同价档。
         } else if let Some(existing) = table.get_mut(&px_key) {
             // 对齐 Python dict[p] = q：更新已有价格键时保留旧键原始字面量，仅替换数量。
-            existing.raw_qty = raw_qty;
+            if existing.raw_qty.as_ref() != raw_qty.as_ref() {
+                existing.raw_qty = cow_to_bytes(raw_qty);
+            }
             existing.qty = qty_val;
         } else {
             table.insert(
                 px_key,
                 BookLevel {
-                    raw_px,
-                    raw_qty,
+                    raw_px: cow_to_bytes(raw_px),
+                    raw_qty: cow_to_bytes(raw_qty),
                     qty: qty_val,
                 },
             );
         }
     }
     Ok(())
+}
+
+fn apply_parsed_side(
+    table: &mut BTreeMap<PriceKey, BookLevel>,
+    rows: SmallVec<[ParsedLevel<'_>; 32]>,
+    delta: bool,
+) {
+    for row in rows {
+        if row.qty_val.is_zero() {
+            if delta {
+                table.remove(&row.px_key);
+            }
+        } else if let Some(existing) = table.get_mut(&row.px_key) {
+            if existing.raw_qty.as_ref() != row.raw_qty.as_ref() {
+                existing.raw_qty = cow_to_bytes(row.raw_qty);
+            }
+            existing.qty = row.qty_val;
+        } else {
+            table.insert(
+                row.px_key,
+                BookLevel {
+                    raw_px: cow_to_bytes(row.raw_px),
+                    raw_qty: cow_to_bytes(row.raw_qty),
+                    qty: row.qty_val,
+                },
+            );
+        }
+    }
+}
+
+/// WP-5C：增量帧原地应用并记录栈上回滚日志（保留已有 `PriceKey` 的 `existing.raw_px`）。
+fn apply_side_in_place(
+    table: &mut BTreeMap<PriceKey, BookLevel>,
+    rows: SmallVec<[ParsedLevel<'_>; 32]>,
+    undo: &mut SmallVec<[(PriceKey, Option<BookLevel>); 16]>,
+) {
+    for row in rows {
+        if row.qty_val.is_zero() {
+            // qty==0 删档 0 Bytes 分配；仅在确实移除已有档位时记录回滚项
+            if let Some(prev) = table.remove(&row.px_key) {
+                undo.push((row.px_key, Some(prev)));
+            }
+        } else if let Some(existing) = table.get_mut(&row.px_key) {
+            // 保留已有 PriceKey 的旧 existing.raw_px（对齐 Python dict[p] = q）
+            let new_raw_qty = if existing.raw_qty.as_ref() == row.raw_qty.as_ref() {
+                existing.raw_qty.clone()
+            } else {
+                cow_to_bytes(row.raw_qty)
+            };
+            undo.push((row.px_key, Some(existing.clone())));
+            existing.raw_qty = new_raw_qty;
+            existing.qty = row.qty_val;
+        } else {
+            let raw_px = cow_to_bytes(row.raw_px);
+            let raw_qty = cow_to_bytes(row.raw_qty);
+            let undo_key = row.px_key.clone();
+            table.insert(
+                row.px_key,
+                BookLevel {
+                    raw_px,
+                    raw_qty,
+                    qty: row.qty_val,
+                },
+            );
+            undo.push((undo_key, None));
+        }
+    }
+}
+
+fn rollback_side(
+    table: &mut BTreeMap<PriceKey, BookLevel>,
+    undo: SmallVec<[(PriceKey, Option<BookLevel>); 16]>,
+) {
+    for (k, prev) in undo.into_iter().rev() {
+        match prev {
+            Some(lvl) => {
+                table.insert(k, lvl);
+            }
+            None => {
+                table.remove(&k);
+            }
+        }
+    }
+}
+
+/// 非增量所（Binance/Aster/OKX/Bitget/Hyperliquid）栈上排重提顶：
+/// 零临时 `BTreeMap` 分配、丢弃深档 0 `Bytes` 分配，仅对存活顶 5 档打包至单个 `BytesMut` 切片。
+fn extract_top_non_depth_side<'a>(
+    rows: &[BorrowedLevel<'a>],
+    is_bids: bool,
+    deep_drops: &mut u64,
+) -> Result<SmallVec<[(PriceKey, Cow<'a, [u8]>, Cow<'a, [u8]>, QtyVal); TOP_LEVELS_N]>, &'static str> {
+    let mut entries: SmallVec<[(PriceKey, Cow<'a, [u8]>, Cow<'a, [u8]>, QtyVal); 20]> =
+        SmallVec::new();
+    for row in rows {
+        let raw_px = extract_raw_decimal_cow(row.px).map_err(dec_err_name)?;
+        let raw_qty = extract_raw_decimal_cow(row.qty).map_err(dec_err_name)?;
+        let px_key = PriceKey::parse(raw_px.as_ref()).map_err(dec_err_name)?;
+        let qty_val = QtyVal::parse(raw_qty.as_ref()).map_err(dec_err_name)?;
+        if qty_val.is_zero() {
+            // 对齐 ws_books.py:300-303：snapshot 中 qty==0 不覆盖也不删除先插入的同价档
+            continue;
+        }
+        if let Some(existing) = entries.iter_mut().find(|e| e.0 == px_key) {
+            // 对齐 Python dict[p] = q：保留先插入键的原始价格字面量，仅替换数量
+            existing.2 = raw_qty;
+            existing.3 = qty_val;
+        } else {
+            entries.push((px_key, raw_px, raw_qty, qty_val));
+        }
+    }
+
+    if is_bids {
+        entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    // 与 MAX_RETAINED_DEPTH=50 裁剪语义一致（防御性截断，当前所有非增量所 slice_limit <= 20）
+    if entries.len() > MAX_RETAINED_DEPTH {
+        entries.truncate(MAX_RETAINED_DEPTH);
+    }
+
+    let mut top: SmallVec<[(PriceKey, Cow<'a, [u8]>, Cow<'a, [u8]>, QtyVal); TOP_LEVELS_N]> =
+        SmallVec::new();
+    for (rank, entry) in entries.into_iter().enumerate() {
+        if entry.1.len() > u8::MAX as usize || entry.2.len() > u8::MAX as usize {
+            if rank < TOP_LEVELS_N {
+                return Err("top_literal_too_long");
+            }
+            *deep_drops += 1;
+        } else if top.len() < TOP_LEVELS_N {
+            top.push(entry);
+        }
+    }
+    Ok(top)
+}
+
+fn materialize_top_pair(
+    bids_raw: SmallVec<[(PriceKey, Cow<'_, [u8]>, Cow<'_, [u8]>, QtyVal); TOP_LEVELS_N]>,
+    asks_raw: SmallVec<[(PriceKey, Cow<'_, [u8]>, Cow<'_, [u8]>, QtyVal); TOP_LEVELS_N]>,
+) -> (Vec<(PriceKey, BookLevel)>, Vec<(PriceKey, BookLevel)>) {
+    let total_bytes: usize = bids_raw
+        .iter()
+        .chain(asks_raw.iter())
+        .map(|(_, px, qty, _)| px.len() + qty.len())
+        .sum();
+    let mut slab = BytesMut::with_capacity(total_bytes);
+    for (_, px, qty, _) in bids_raw.iter().chain(asks_raw.iter()) {
+        slab.extend_from_slice(px.as_ref());
+        slab.extend_from_slice(qty.as_ref());
+    }
+    let mut frozen = slab.freeze();
+    let mut bids = Vec::with_capacity(bids_raw.len());
+    for (pk, px, qty, qv) in bids_raw {
+        let raw_px = frozen.split_to(px.len());
+        let raw_qty = frozen.split_to(qty.len());
+        bids.push((
+            pk,
+            BookLevel {
+                raw_px,
+                raw_qty,
+                qty: qv,
+            },
+        ));
+    }
+    let mut asks = Vec::with_capacity(asks_raw.len());
+    for (pk, px, qty, qv) in asks_raw {
+        let raw_px = frozen.split_to(px.len());
+        let raw_qty = frozen.split_to(qty.len());
+        asks.push((
+            pk,
+            BookLevel {
+                raw_px,
+                raw_qty,
+                qty: qv,
+            },
+        ));
+    }
+    (bids, asks)
 }
 
 fn dec_err_name(e: DecError) -> &'static str {
@@ -2163,11 +3119,38 @@ fn trim_and_extract_top(
     Ok(top)
 }
 
+/// WP-5C 快路径裁剪与提顶：仅在全表与全部输入已保证 `<= 255B` 时调用，
+/// 免去扫描深处 45 个 `BTreeMap` 节点。
+fn trim_and_extract_top_bounded(
+    table: &mut BTreeMap<PriceKey, BookLevel>,
+    is_bids: bool,
+) -> Vec<(PriceKey, BookLevel)> {
+    while table.len() > MAX_RETAINED_DEPTH {
+        if is_bids {
+            table.pop_first();
+        } else {
+            table.pop_last();
+        }
+    }
+    let mut top = Vec::with_capacity(TOP_LEVELS_N);
+    if is_bids {
+        for (k, v) in table.iter().rev().take(TOP_LEVELS_N) {
+            debug_assert!(v.raw_px.len() <= u8::MAX as usize && v.raw_qty.len() <= u8::MAX as usize);
+            top.push((k.clone(), v.clone()));
+        }
+    } else {
+        for (k, v) in table.iter().take(TOP_LEVELS_N) {
+            debug_assert!(v.raw_px.len() <= u8::MAX as usize && v.raw_qty.len() <= u8::MAX as usize);
+            top.push((k.clone(), v.clone()));
+        }
+    }
+    top
+}
+
 fn apply_book_update(
     venue: Venue,
     state: &mut SlotBookState,
-    row: &HashMap<String, Box<RawValue>>,
-    envelope: &HashMap<String, Box<RawValue>>,
+    book: &BookRowRef<'_>,
     stamp: u64,
     recv_mono_ns: u64,
     recv_wall_ns: i64,
@@ -2178,27 +3161,27 @@ fn apply_book_update(
     let mut delta = false;
 
     if venue.is_binance_like() {
-        let u_val = parse_nonneg_u64_raw(row.get("u").ok_or("missing_u")?)
+        let u_val = parse_nonneg_u64_raw(book.u.ok_or("missing_u")?)
             .map_err(|_| "invalid_integer")?;
         if venue == Venue::Aster {
-            let cap_u = parse_nonneg_u64_raw(row.get("U").ok_or("missing_U")?)
+            let cap_u = parse_nonneg_u64_raw(book.cap_u.ok_or("missing_U")?)
                 .map_err(|_| "invalid_integer")?;
             if cap_u > u_val {
                 return Err("update_range_invalid");
             }
-            let pu = parse_nonneg_u64_raw(row.get("pu").ok_or("missing_pu")?)
+            let pu = parse_nonneg_u64_raw(book.pu.ok_or("missing_pu")?)
                 .map_err(|_| "invalid_integer")?;
             if pu > u_val {
                 return Err("update_prev_invalid");
             }
         } else {
-            if let Some(raw_cap_u) = row.get("U") {
+            if let Some(raw_cap_u) = book.cap_u {
                 let cap_u = parse_nonneg_u64_raw(raw_cap_u).map_err(|_| "invalid_integer")?;
                 if cap_u > u_val {
                     return Err("update_range_invalid");
                 }
             }
-            if let Some(raw_pu) = row.get("pu") {
+            if let Some(raw_pu) = book.pu {
                 let pu = parse_nonneg_u64_raw(raw_pu).map_err(|_| "invalid_integer")?;
                 if pu > u_val {
                     return Err("update_prev_invalid");
@@ -2215,67 +3198,58 @@ fn apply_book_update(
     } else if is_depth {
         let built = state.built;
         match venue {
-            Venue::Lighter => {
-                let kind = raw_str(envelope.get("type"));
-                match kind.as_deref() {
-                    Some("subscribed/order_book") => {
-                        if state.ack || built {
-                            return Err("lighter_unexpected_snapshot");
-                        }
-                        delta = false;
-                        u = parse_nonneg_u64_raw(row.get("nonce").ok_or("missing_nonce")?)
-                            .map_err(|_| "invalid_integer")? as i128;
-                        let off_raw = row
-                            .get("offset")
-                            .or_else(|| envelope.get("offset"))
-                            .ok_or("missing_offset")?;
-                        seq = parse_nonneg_u64_raw(off_raw).map_err(|_| "invalid_integer")? as i128;
+            Venue::Lighter => match book.env_type.as_deref() {
+                Some("subscribed/order_book") => {
+                    if state.ack || built {
+                        return Err("lighter_unexpected_snapshot");
                     }
-                    Some("update/order_book") => {
-                        delta = true;
-                        if !built {
-                            return Err("lighter_gap");
-                        }
-                        let begin_nonce =
-                            parse_nonneg_u64_raw(row.get("begin_nonce").ok_or("missing_begin_nonce")?)
-                                .map_err(|_| "invalid_integer")? as i128;
-                        u = parse_nonneg_u64_raw(row.get("nonce").ok_or("missing_nonce")?)
-                            .map_err(|_| "invalid_integer")? as i128;
-                        let off_raw = row
-                            .get("offset")
-                            .or_else(|| envelope.get("offset"))
-                            .ok_or("missing_offset")?;
-                        seq = parse_nonneg_u64_raw(off_raw).map_err(|_| "invalid_integer")? as i128;
-                        if begin_nonce != state.last_u || u < state.last_u || seq < state.last_seq {
-                            return Err("lighter_gap");
-                        }
-                        if u == state.last_u && seq == state.last_seq {
-                            let bids_empty = row
-                                .get("bids")
-                                .map(|r| r.get().trim() == "[]" || r.get().trim() == "null")
-                                .unwrap_or(true);
-                            let asks_empty = row
-                                .get("asks")
-                                .map(|r| r.get().trim() == "[]" || r.get().trim() == "null")
-                                .unwrap_or(true);
-                            if bids_empty && asks_empty {
-                                return Ok(BookApplyOutcome::Duplicate);
-                            }
-                            return Err("lighter_gap");
-                        }
-                    }
-                    _ => return Err("lighter_type"),
+                    delta = false;
+                    u = parse_nonneg_u64_raw(book.u.ok_or("missing_nonce")?)
+                        .map_err(|_| "invalid_integer")? as i128;
+                    let off_raw = book.seq.or(book.env_offset).ok_or("missing_offset")?;
+                    seq = parse_nonneg_u64_raw(off_raw).map_err(|_| "invalid_integer")? as i128;
                 }
-            }
+                Some("update/order_book") => {
+                    delta = true;
+                    if !built {
+                        return Err("lighter_gap");
+                    }
+                    let begin_nonce =
+                        parse_nonneg_u64_raw(book.cap_u.ok_or("missing_begin_nonce")?)
+                            .map_err(|_| "invalid_integer")? as i128;
+                    u = parse_nonneg_u64_raw(book.u.ok_or("missing_nonce")?)
+                        .map_err(|_| "invalid_integer")? as i128;
+                    let off_raw = book.seq.or(book.env_offset).ok_or("missing_offset")?;
+                    seq = parse_nonneg_u64_raw(off_raw).map_err(|_| "invalid_integer")? as i128;
+                    if begin_nonce != state.last_u || u < state.last_u || seq < state.last_seq {
+                        return Err("lighter_gap");
+                    }
+                    if u == state.last_u && seq == state.last_seq {
+                        let bids_empty = book
+                            .bids
+                            .map(|r| r.get().trim() == "[]" || r.get().trim() == "null")
+                            .unwrap_or(true);
+                        let asks_empty = book
+                            .asks
+                            .map(|r| r.get().trim() == "[]" || r.get().trim() == "null")
+                            .unwrap_or(true);
+                        if bids_empty && asks_empty {
+                            return Ok(BookApplyOutcome::Duplicate);
+                        }
+                        return Err("lighter_gap");
+                    }
+                }
+                _ => return Err("lighter_type"),
+            },
             Venue::Gate => {
-                u = parse_nonneg_u64_raw(row.get("u").ok_or("missing_u")?)
+                u = parse_nonneg_u64_raw(book.u.ok_or("missing_u")?)
                     .map_err(|_| "invalid_integer")? as i128;
-                delta = raw_bool(row.get("full")) != Some(true);
+                delta = raw_bool_ref(book.full) != Some(true);
                 if delta {
                     if !built {
                         return Err("gate_gap");
                     }
-                    let cap_u = parse_nonneg_u64_raw(row.get("U").ok_or("gate_gap")?)
+                    let cap_u = parse_nonneg_u64_raw(book.cap_u.ok_or("gate_gap")?)
                         .map_err(|_| "invalid_integer")? as i128;
                     if cap_u != state.last_u + 1 || u < state.last_u + 1 {
                         return Err("gate_gap");
@@ -2283,11 +3257,11 @@ fn apply_book_update(
                 }
             }
             Venue::Bybit => {
-                u = parse_nonneg_u64_raw(row.get("u").ok_or("missing_u")?)
+                u = parse_nonneg_u64_raw(book.u.ok_or("missing_u")?)
                     .map_err(|_| "invalid_integer")? as i128;
-                seq = parse_nonneg_u64_raw(row.get("seq").ok_or("missing_seq")?)
+                seq = parse_nonneg_u64_raw(book.seq.ok_or("missing_seq")?)
                     .map_err(|_| "invalid_integer")? as i128;
-                let kind = raw_str(envelope.get("type")).ok_or("bybit_type")?;
+                let kind = book.env_type.as_deref().ok_or("bybit_type")?;
                 if kind != "snapshot" && kind != "delta" {
                     return Err("bybit_type");
                 }
@@ -2295,7 +3269,8 @@ fn apply_book_update(
                     return Err("bybit_regression");
                 }
                 delta = kind != "snapshot" && u != 1;
-                if delta && (kind != "delta" || !built || u <= state.last_u || seq < state.last_seq) {
+                if delta && (kind != "delta" || !built || u <= state.last_u || seq < state.last_seq)
+                {
                     return Err("bybit_gap");
                 }
             }
@@ -2319,42 +3294,163 @@ fn apply_book_update(
     let max_rows = venue.max_rows();
 
     let (bid_rows, ask_rows) = if venue == Venue::Hyperliquid {
-        let levels_raw = row.get("levels").ok_or("invalid_depth")?;
-        let levels: Vec<Box<RawValue>> =
+        let levels_raw = book.levels.ok_or("invalid_depth")?;
+        let [bids_raw, asks_raw]: [&RawValue; 2] =
             serde_json::from_str(levels_raw.get()).map_err(|_| "invalid_depth")?;
-        if levels.len() != 2 {
-            return Err("invalid_depth");
-        }
         (
-            parse_level_rows(&levels[0], dict_keys, slice_limit, max_rows)?,
-            parse_level_rows(&levels[1], dict_keys, slice_limit, max_rows)?,
+            parse_level_rows(bids_raw, dict_keys, slice_limit, max_rows)?,
+            parse_level_rows(asks_raw, dict_keys, slice_limit, max_rows)?,
         )
     } else {
-        let (bk, ak) = if matches!(venue, Venue::Okx | Venue::Bitget | Venue::Lighter) {
-            ("bids", "asks")
-        } else {
-            ("b", "a")
-        };
-        let bids = match row.get(bk) {
+        let bids = match book.bids {
             Some(r) => parse_level_rows(r, dict_keys, slice_limit, max_rows)?,
-            None if delta => Vec::new(),
+            None if delta => SmallVec::new(),
             None => return Err("missing_bids"),
         };
-        let asks = match row.get(ak) {
+        let asks = match book.asks {
             Some(r) => parse_level_rows(r, dict_keys, slice_limit, max_rows)?,
-            None if delta => Vec::new(),
+            None if delta => SmallVec::new(),
             None => return Err("missing_asks"),
         };
         (bids, asks)
     };
 
-    let (mut next_bids, mut next_asks) = if delta {
-        (state.bids.clone(), state.asks.clone())
+    let exch_seq = if seq >= 0 {
+        seq as u64
+    } else if u >= 0 {
+        u as u64
     } else {
-        (BTreeMap::new(), BTreeMap::new())
+        0
     };
-    apply_side(&mut next_bids, &bid_rows, delta)?;
-    apply_side(&mut next_asks, &ask_rows, delta)?;
+
+    if delta {
+        debug_assert!(is_depth);
+        // WP-5C 阶段 1：全量预解析（任何解析错误立即返回，零污染 state；任一输入 >255B 回退原 clone() 慢路径）
+        let mut has_oversized = false;
+        let parsed_bids = pre_parse_levels(&bid_rows, &mut has_oversized)?;
+        let parsed_asks = pre_parse_levels(&ask_rows, &mut has_oversized)?;
+
+        if has_oversized {
+            let (mut next_bids, mut next_asks) = (state.bids.clone(), state.asks.clone());
+            apply_parsed_side(&mut next_bids, parsed_bids, true);
+            apply_parsed_side(&mut next_asks, parsed_asks, true);
+            let mut drops = 0u64;
+            let top_bids = trim_and_extract_top(&mut next_bids, true, &mut drops)?;
+            let top_asks = trim_and_extract_top(&mut next_asks, false, &mut drops)?;
+            state.deep_anomaly_drops += drops;
+            if top_bids.is_empty() || top_asks.is_empty() || top_bids[0].0 >= top_asks[0].0 {
+                return Err("empty_or_crossed_book");
+            }
+            if venue == Venue::Bybit && u == state.last_u {
+                return Err("bybit_conflicting_update");
+            }
+            state.bids = next_bids;
+            state.asks = next_asks;
+            state.built = true;
+            state.last_u = u;
+            state.last_seq = seq;
+            state.stamp = stamp;
+            return Ok(BookApplyOutcome::Updated {
+                snapshot: TopSnapshot {
+                    bids: top_bids,
+                    asks: top_asks,
+                    exch_ms: stamp,
+                    exch_seq,
+                    recv_mono_ns,
+                    recv_wall_ns,
+                },
+                is_reset: false,
+            });
+        }
+
+        // WP-5C 阶段 2：零 BTreeMap::clone() 原地应用 + SmallVec<[_; 16]> 逆序回滚（P2-1）
+        debug_assert!(!(venue == Venue::Bybit && u == state.last_u));
+        let mut bid_undo: SmallVec<[(PriceKey, Option<BookLevel>); 16]> = SmallVec::new();
+        let mut ask_undo: SmallVec<[(PriceKey, Option<BookLevel>); 16]> = SmallVec::new();
+        apply_side_in_place(&mut state.bids, parsed_bids, &mut bid_undo);
+        apply_side_in_place(&mut state.asks, parsed_asks, &mut ask_undo);
+
+        let valid_book = match (state.bids.last_key_value(), state.asks.first_key_value()) {
+            (Some((top_bid, _)), Some((top_ask, _))) => top_bid < top_ask,
+            _ => false,
+        };
+        if !valid_book {
+            rollback_side(&mut state.asks, ask_undo);
+            rollback_side(&mut state.bids, bid_undo);
+            return Err("empty_or_crossed_book");
+        }
+
+        // 先校验非空与未交叉通过后，再执行 MAX_RETAINED_DEPTH=50 裁剪与提取 TopSnapshot
+        let top_bids = trim_and_extract_top_bounded(&mut state.bids, true);
+        let top_asks = trim_and_extract_top_bounded(&mut state.asks, false);
+        state.built = true;
+        state.last_u = u;
+        state.last_seq = seq;
+        state.stamp = stamp;
+
+        return Ok(BookApplyOutcome::Updated {
+            snapshot: TopSnapshot {
+                bids: top_bids,
+                asks: top_asks,
+                exch_ms: stamp,
+                exch_seq,
+                recv_mono_ns,
+                recv_wall_ns,
+            },
+            is_reset: false,
+        });
+    }
+
+    // 非增量所（!is_depth，含 Binance/Aster/OKX/Bitget/Hyperliquid）：
+    // 全程栈上排重提顶 + 顶 5 档单块 BytesMut 切片（零 BTreeMap 与丢弃深档 Bytes 分配）。
+    if !is_depth {
+        let mut drops = 0u64;
+        let top_bids_raw = extract_top_non_depth_side(&bid_rows, true, &mut drops)?;
+        let top_asks_raw = extract_top_non_depth_side(&ask_rows, false, &mut drops)?;
+        state.deep_anomaly_drops += drops;
+
+        if top_bids_raw.is_empty()
+            || top_asks_raw.is_empty()
+            || top_bids_raw[0].0 >= top_asks_raw[0].0
+        {
+            return Err("empty_or_crossed_book");
+        }
+
+        let (top_bids, top_asks) = materialize_top_pair(top_bids_raw, top_asks_raw);
+        let candidate = TopSnapshot {
+            bids: top_bids,
+            asks: top_asks,
+            exch_ms: stamp,
+            exch_seq,
+            recv_mono_ns,
+            recv_wall_ns,
+        };
+
+        if u == state.last_u && seq == state.last_seq {
+            let duplicate = state
+                .view
+                .as_ref()
+                .map(|old| stamp == state.stamp && old.same_levels(&candidate))
+                .unwrap_or(false);
+            if duplicate {
+                return Ok(BookApplyOutcome::Duplicate);
+            }
+        }
+
+        state.last_u = u;
+        state.last_seq = seq;
+        state.stamp = stamp;
+
+        return Ok(BookApplyOutcome::Updated {
+            snapshot: candidate,
+            is_reset: true,
+        });
+    }
+
+    // !delta 且 is_depth（Bybit/Gate/Lighter 快照）：保持新建 BTreeMap 直至重复判定与 bybit_conflicting_update 校验全部通过（P1-2）
+    let (mut next_bids, mut next_asks) = (BTreeMap::new(), BTreeMap::new());
+    apply_side_borrowed(&mut next_bids, &bid_rows, false)?;
+    apply_side_borrowed(&mut next_asks, &ask_rows, false)?;
 
     let mut drops = 0u64;
     let top_bids = trim_and_extract_top(&mut next_bids, true, &mut drops)?;
@@ -2365,13 +3461,6 @@ fn apply_book_update(
         return Err("empty_or_crossed_book");
     }
 
-    let exch_seq = if seq >= 0 {
-        seq as u64
-    } else if u >= 0 {
-        u as u64
-    } else {
-        0
-    };
     let candidate = TopSnapshot {
         bids: top_bids,
         asks: top_asks,
@@ -2381,16 +3470,8 @@ fn apply_book_update(
         recv_wall_ns,
     };
 
-    if !delta && u == state.last_u && seq == state.last_seq {
-        let duplicate = if is_depth {
-            state.built && state.bids == next_bids && state.asks == next_asks
-        } else {
-            state
-                .view
-                .as_ref()
-                .map(|old| stamp == state.stamp && old.same_levels(&candidate))
-                .unwrap_or(false)
-        };
+    if u == state.last_u && seq == state.last_seq {
+        let duplicate = state.built && state.bids == next_bids && state.asks == next_asks;
         if duplicate {
             return Ok(BookApplyOutcome::Duplicate);
         }
@@ -2399,19 +3480,39 @@ fn apply_book_update(
         return Err("bybit_conflicting_update");
     }
 
-    if is_depth {
-        state.bids = next_bids;
-        state.asks = next_asks;
-        state.built = true;
-    }
+    state.bids = next_bids;
+    state.asks = next_asks;
+    state.built = true;
     state.last_u = u;
     state.last_seq = seq;
     state.stamp = stamp;
 
     Ok(BookApplyOutcome::Updated {
         snapshot: candidate,
-        is_reset: !delta,
+        is_reset: true,
     })
+}
+
+fn raw_str_cow(raw: &RawValue) -> Option<Cow<'_, str>> {
+    let s = raw.get().trim();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        let inner = &s[1..s.len() - 1];
+        if !inner.as_bytes().contains(&b'\\') {
+            return Some(Cow::Borrowed(inner));
+        }
+        return serde_json::from_str::<String>(s).ok().map(Cow::Owned);
+    }
+    None
+}
+
+fn raw_bool_ref(v: Option<&RawValue>) -> Option<bool> {
+    let s = v?.get().trim();
+    match s {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 fn raw_str(v: Option<&Box<RawValue>>) -> Option<String> {
@@ -2420,8 +3521,7 @@ fn raw_str(v: Option<&Box<RawValue>>) -> Option<String> {
 }
 
 fn raw_bool(v: Option<&Box<RawValue>>) -> Option<bool> {
-    let raw = v?;
-    serde_json::from_str::<bool>(raw.get()).ok()
+    raw_bool_ref(v.map(|b| b.as_ref()))
 }
 
 fn raw_strict_u64(v: &Box<RawValue>) -> Option<u64> {
@@ -2452,5 +3552,489 @@ fn raw_is_truthy(v: &Box<RawValue>) -> bool {
         Ok(Value::Array(a)) => !a.is_empty(),
         Ok(Value::Object(o)) => !o.is_empty(),
         Err(_) => true,
+    }
+}
+
+#[cfg(test)]
+mod stage3b_tests {
+    use super::*;
+
+    fn mk_slot(idx: u32, raw: &str) -> DesiredSlot {
+        DesiredSlot {
+            idx,
+            raw_symbol: raw.to_string(),
+            slot_epoch: 1,
+            enabled: true,
+        }
+    }
+
+    fn flush_cmds(fm: &mut FeedMachine, mono: u64, wall: i64) {
+        for a in fm.sync(None, mono, wall) {
+            if let FeedAction::SendText { cmd_id, .. } = a {
+                if cmd_id != 0 {
+                    fm.on_command_flushed(cmd_id);
+                }
+            }
+        }
+    }
+
+    fn snapshot_table(
+        table: &BTreeMap<PriceKey, BookLevel>,
+    ) -> Vec<(PriceKey, Vec<u8>, Vec<u8>, QtyVal)> {
+        table
+            .iter()
+            .map(|(k, v)| (k.clone(), v.raw_px.to_vec(), v.raw_qty.to_vec(), v.qty.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn wp5a_code_null_and_id_null_rejected_or_routed_via_slow_path() {
+        let wall: i64 = 1_796_570_000_000_000_000;
+        let ms: u64 = 1_796_570_000_000;
+        let mono: u64 = 10_000_000_000;
+
+        for venue in [Venue::Binance, Venue::Aster] {
+            let mut fm = FeedMachine::new(venue, 0, 1, false, mono, wall, BTreeMap::new());
+            fm.upsert_desired(mk_slot(1, "BTCUSDT"));
+            flush_cmds(&mut fm, mono, wall);
+            let _ = fm.handle_text_frame(r#"{"result":null,"id":1}"#, mono + 1, wall + 1);
+
+            // "code": null 即使携带合法 stream/data 也必须拒收（不得被快路径忽略）
+            let code_null = format!(
+                r#"{{"stream":"btcusdt@depth5@100ms","code":null,"data":{{"s":"BTCUSDT","T":{ms},"U":9,"u":10,"pu":8,"b":[["100","1"]],"a":[["101","1"]]}}}}"#
+            );
+            let acts = fm.handle_text_frame(&code_null, mono + 2, wall + 2);
+            assert!(
+                matches!(
+                    acts.as_slice(),
+                    [FeedAction::DropConnection {
+                        reason: "subscription_rejected"
+                    }]
+                ),
+                "venue={venue:?} must reject code:null, got {acts:?}"
+            );
+
+            // 转义键名 "\u0063ode": null 同样必须拒收
+            let escaped_code_null = format!(
+                r#"{{"stream":"btcusdt@depth5@100ms","\u0063ode":null,"data":{{"s":"BTCUSDT","T":{ms},"U":10,"u":11,"pu":10,"b":[["100","1"]],"a":[["101","1"]]}}}}"#
+            );
+            let acts2 = fm.handle_text_frame(&escaped_code_null, mono + 3, wall + 3);
+            assert!(matches!(
+                acts2.as_slice(),
+                [FeedAction::DropConnection {
+                    reason: "subscription_rejected"
+                }]
+            ));
+
+            // "id": null 必须落入 try_handle_ack 返回 Ok(true)，不得当盘口帧处理
+            let id_null = format!(
+                r#"{{"id":null,"stream":"btcusdt@depth5@100ms","data":{{"s":"BTCUSDT","T":{ms},"U":11,"u":12,"pu":11,"b":[["100","1"]],"a":[["101","1"]]}}}}"#
+            );
+            let acts3 = fm.handle_text_frame(&id_null, mono + 4, wall + 4);
+            assert!(acts3.is_empty(), "id:null must be handled as ack path, got {acts3:?}");
+            assert!(fm.states["BTCUSDT"].view.is_none());
+        }
+    }
+
+    #[test]
+    fn wp5a_non_object_data_result_order_book_matches_slow_path() {
+        let wall: i64 = 1_796_570_000_000_000_000;
+        let mono: u64 = 10_000_000_000;
+
+        // 1) Binance & Bybit acked + non-object data -> topic_symbol_mismatch（绝非 invalid_json_frame）
+        for (venue, ack_msg, bad_frames) in [
+            (
+                Venue::Binance,
+                r#"{"result":null,"id":1}"#,
+                vec![
+                    r#"{"stream":"btcusdt@depth5@100ms","data":[]}"#,
+                    r#"{"stream":"btcusdt@depth5@100ms","data":"oops"}"#,
+                    r#"{"stream":"btcusdt@depth5@100ms","data":null}"#,
+                    r#"{"stream":"btcusdt@depth5@100ms","data":123}"#,
+                ],
+            ),
+            (
+                Venue::Bybit,
+                r#"{"op":"subscribe","success":true,"req_id":"1"}"#,
+                vec![
+                    r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","cts":1,"data":[]}"#,
+                    r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","cts":1,"data":"oops"}"#,
+                    r#"{"topic":"orderbook.50.BTCUSDT","type":"delta","cts":1,"data":null}"#,
+                ],
+            ),
+        ] {
+            for bad in bad_frames {
+                let mut fast = FeedMachine::new(venue, 0, 1, false, mono, wall, BTreeMap::new());
+                let mut slow = FeedMachine::new(venue, 0, 1, false, mono, wall, BTreeMap::new());
+                fast.upsert_desired(mk_slot(1, "BTCUSDT"));
+                slow.upsert_desired(mk_slot(1, "BTCUSDT"));
+                flush_cmds(&mut fast, mono, wall);
+                flush_cmds(&mut slow, mono, wall);
+                let _ = fast.handle_text_frame(ack_msg, mono + 1, wall + 1);
+                let _ = slow.handle_text_frame_slow_only(ack_msg, mono + 1, wall + 1);
+
+                let fa = fast.handle_text_frame(bad, mono + 2, wall + 2);
+                let sa = slow.handle_text_frame_slow_only(bad, mono + 2, wall + 2);
+                assert!(matches!(
+                    fa.as_slice(),
+                    [FeedAction::DropConnection {
+                        reason: "topic_symbol_mismatch"
+                    }]
+                ));
+                assert_eq!(format!("{fa:?}"), format!("{sa:?}"));
+            }
+        }
+
+        // 2) Gate / Hyperliquid / OKX / Bitget / Lighter 非对象 data/result/order_book -> 静默忽略（0 DropConnection）
+        let cases: Vec<(Venue, &str, BTreeMap<String, u64>, &str, Vec<&str>)> = vec![
+            (
+                Venue::Gate,
+                "BTC_USDT",
+                BTreeMap::new(),
+                r#"{"event":"subscribe","id":1,"channel":"futures.obu","payload":["ob.BTC_USDT.50"],"result":{"status":"success"}}"#,
+                vec![
+                    r#"{"channel":"futures.obu","event":"update","result":[]}"#,
+                    r#"{"channel":"futures.obu","event":"update","result":"bad"}"#,
+                    r#"{"channel":"futures.obu","event":"update","result":null}"#,
+                ],
+            ),
+            (
+                Venue::Hyperliquid,
+                "ETH",
+                BTreeMap::new(),
+                r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETH","fast":true}}}"#,
+                vec![
+                    r#"{"channel":"l2Book","data":[]}"#,
+                    r#"{"channel":"l2Book","data":"bad"}"#,
+                    r#"{"channel":"l2Book","data":null}"#,
+                ],
+            ),
+            (
+                Venue::Okx,
+                "BTC-USDT-SWAP",
+                BTreeMap::new(),
+                r#"{"event":"subscribe","id":"1","arg":{"channel":"books5","instId":"BTC-USDT-SWAP"}}"#,
+                vec![
+                    r#"{"arg":{"channel":"books5","instId":"BTC-USDT-SWAP"},"data":{}}"#,
+                    r#"{"arg":{"channel":"books5","instId":"BTC-USDT-SWAP"},"data":[]}"#,
+                    r#"{"arg":{"channel":"books5","instId":"BTC-USDT-SWAP"},"data":[123]}"#,
+                    r#"{"arg":{"channel":"books5","instId":"BTC-USDT-SWAP"},"data":"bad"}"#,
+                ],
+            ),
+            (
+                Venue::Bitget,
+                "BTCUSDT",
+                BTreeMap::new(),
+                r#"{"event":"subscribe","arg":{"channel":"books5","instId":"BTCUSDT","instType":"USDT-FUTURES"}}"#,
+                vec![
+                    r#"{"arg":{"channel":"books5","instId":"BTCUSDT","instType":"USDT-FUTURES"},"data":{}}"#,
+                    r#"{"arg":{"channel":"books5","instId":"BTCUSDT","instType":"USDT-FUTURES"},"data":null}"#,
+                ],
+            ),
+            (
+                Venue::Lighter,
+                "ETH",
+                BTreeMap::from([("ETH".to_string(), 0u64)]),
+                r#"{"type":"connected"}"#,
+                vec![
+                    r#"{"type":"update/order_book","channel":"order_book:0","order_book":[]}"#,
+                    r#"{"type":"update/order_book","channel":"order_book:0","order_book":"bad"}"#,
+                    r#"{"type":"update/order_book","channel":"order_book:0","order_book":null}"#,
+                ],
+            ),
+        ];
+
+        for (venue, sym, lids, init_msg, bad_list) in cases {
+            let mut fast = FeedMachine::new(venue, 0, 1, false, mono, wall, lids.clone());
+            let mut slow = FeedMachine::new(venue, 0, 1, false, mono, wall, lids);
+            fast.upsert_desired(mk_slot(1, sym));
+            slow.upsert_desired(mk_slot(1, sym));
+            flush_cmds(&mut fast, mono, wall);
+            flush_cmds(&mut slow, mono, wall);
+            let _ = fast.handle_text_frame(init_msg, mono + 1, wall + 1);
+            let _ = slow.handle_text_frame_slow_only(init_msg, mono + 1, wall + 1);
+            for (i, bad) in bad_list.into_iter().enumerate() {
+                let t = mono + 10 + (i as u64);
+                let w = wall + 10 + (i as i64);
+                let fa = fast.handle_text_frame(bad, t, w);
+                let sa = slow.handle_text_frame_slow_only(bad, t, w);
+                assert!(fa.is_empty(), "venue={venue:?} bad={bad} expected ignore, got {fa:?}");
+                assert_eq!(format!("{fa:?}"), format!("{sa:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn wp5ab_duplicate_keys_last_wins_escaped_cow_and_slice_limit_ignored_any() {
+        let wall: i64 = 1_796_570_000_000_000_000;
+        let ms: u64 = 1_796_570_000_000;
+        let mono: u64 = 10_000_000_000;
+
+        // 1) 顶层重复键 + 内层重复键（快路径 Err 无缝回退慢路径 last-wins）+ 超 slice_limit 尾元素 IgnoredAny
+        let mut bn = FeedMachine::new(Venue::Binance, 0, 1, false, mono, wall, BTreeMap::new());
+        bn.upsert_desired(mk_slot(1, "BTCUSDT"));
+        flush_cmds(&mut bn, mono, wall);
+        let _ = bn.handle_text_frame(r#"{"result":null,"id":1}"#, mono + 1, wall + 1);
+        let dup_and_tail = format!(
+            r#"{{"stream":"wrong","stream":"btcusdt@depth5@100ms","data":{{"s":"WRONG","s":"BTCUSDT","T":{ms},"u":10,"b":[["100","1"],["99","1"],["98","1"],["97","1"],["96","1"],["ignored_not_level"],123],"a":[["101","2"],["102","2"],["103","2"],["104","2"],["105","2"],{{"junk":true}}]}}}}"#
+        );
+        let acts = bn.handle_text_frame(&dup_and_tail, mono + 2, wall + 2);
+        assert!(matches!(
+            acts.as_slice(),
+            [FeedAction::BookUpdate(BookUpdate::Top(r))] if r.bids.len() == 5 && r.asks.len() == 5
+        ));
+
+        // 2) 转义 Cow：Binance stream / s / 价格字面量转义
+        let escaped_bn = format!(
+            r#"{{"stream":"btcusdt\u0040depth5@100ms","data":{{"s":"BTC\u0055SDT","T":{},"u":11,"b":[["100\u002e50","1\u002e25"]],"a":[["101\u002e50","2\u002e50"]]}}}}"#,
+            ms + 10
+        );
+        let acts_esc = bn.handle_text_frame(&escaped_bn, mono + 10, wall + 10);
+        match acts_esc.as_slice() {
+            [FeedAction::BookUpdate(BookUpdate::Top(r))] => {
+                assert_eq!(r.bids[0].px.as_ref(), b"100.50");
+                assert_eq!(r.bids[0].qty.as_ref(), b"1.25");
+                assert_eq!(r.asks[0].px.as_ref(), b"101.50");
+                assert_eq!(r.asks[0].qty.as_ref(), b"2.50");
+            }
+            other => panic!("expected escaped TopRecord, got {other:?}"),
+        }
+
+        // 3) WP-5B 对象档位重复键 last-wins + 转义键/值 Cow（Hyperliquid & Lighter）
+        let mut hl = FeedMachine::new(Venue::Hyperliquid, 0, 1, false, mono, wall, BTreeMap::new());
+        hl.upsert_desired(mk_slot(2, "ETH"));
+        flush_cmds(&mut hl, mono, wall);
+        let _ = hl.handle_text_frame(
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETH","fast":true}}}"#,
+            mono + 1,
+            wall + 1,
+        );
+        let hl_frame = format!(
+            r#"{{"channel":"l2Book","data":{{"coin":"\u0045TH","time":{ms},"levels":[[{{"px":"2499.0","\u0070x":"2500\u002e25","sz":"0.5","s\u007a":"4\u002e75","n":2}}],[{{"px":"2501.0","px":"2500.75","sz":"1.0","sz":"3.25","n":1}}]]}}}}"#
+        );
+        let hl_acts = hl.handle_text_frame(&hl_frame, mono + 2, wall + 2);
+        match hl_acts.as_slice() {
+            [FeedAction::BookUpdate(BookUpdate::Top(r))] => {
+                assert_eq!(r.bids[0].px.as_ref(), b"2500.25");
+                assert_eq!(r.bids[0].qty.as_ref(), b"4.75");
+                assert_eq!(r.asks[0].px.as_ref(), b"2500.75");
+                assert_eq!(r.asks[0].qty.as_ref(), b"3.25");
+            }
+            other => panic!("expected HL last-wins/escaped TopRecord, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wp5c_same_frame_modify_then_delete_and_rollback_and_bybit_conflict() {
+        let wall: i64 = 1_796_570_000_000_000_000;
+        let ms: u64 = 1_796_570_000_000;
+        let mono: u64 = 10_000_000_000;
+
+        let mut st = SlotBookState::new(1, 1, false);
+        st.ack = true;
+
+        // 1) 初始快照：bid "100.00" qty="1.5", "99.00" qty="2.0"; ask "101.00" qty="3.0"
+        let snap_row: HashMap<String, Box<RawValue>> = serde_json::from_str(
+            r#"{"s":"BTCUSDT","u":10,"seq":20,"b":[["100.00","1.5"],["99.00","2.0"]],"a":[["101.00","3.0"]]}"#,
+        )
+        .unwrap();
+        let snap_env: HashMap<String, Box<RawValue>> =
+            serde_json::from_str(&format!(r#"{{"type":"snapshot","cts":{ms}}}"#)).unwrap();
+        let snap_ref = BookRowRef::from_maps(Venue::Bybit, &snap_row, &snap_env);
+        assert!(apply_book_update(Venue::Bybit, &mut st, &snap_ref, ms, mono, wall).is_ok());
+
+        // 2) 更新已有 PriceKey ("100" == "100.00") 必须保留旧 existing.raw_px="100.00"
+        let upd_row: HashMap<String, Box<RawValue>> = serde_json::from_str(
+            r#"{"s":"BTCUSDT","u":11,"seq":21,"b":[["100","7.0"]],"a":[]}"#,
+        )
+        .unwrap();
+        let delta_env: HashMap<String, Box<RawValue>> =
+            serde_json::from_str(&format!(r#"{{"type":"delta","cts":{}}}"#, ms + 5)).unwrap();
+        let upd_ref = BookRowRef::from_maps(Venue::Bybit, &upd_row, &delta_env);
+        match apply_book_update(Venue::Bybit, &mut st, &upd_ref, ms + 5, mono + 5, wall + 5) {
+            Ok(BookApplyOutcome::Updated { snapshot, .. }) => {
+                assert_eq!(snapshot.bids[0].1.raw_px.as_ref(), b"100.00");
+                assert_eq!(snapshot.bids[0].1.raw_qty.as_ref(), b"7.0");
+            }
+            other => panic!("expected updated, got {other:?}"),
+        }
+
+        let before_bids = snapshot_table(&st.bids);
+        let before_asks = snapshot_table(&st.asks);
+
+        // 3) 同帧：先改 "100" -> "9.0" 再删 "100.0" -> "0"，再删 "99.00" 再重插 "99" -> "4.0"，
+        //    再插新键 "98" -> 改 "98" -> 删 "98"，同时 ask 交叉 "95.00" 触发回滚！
+        let crossed_row: HashMap<String, Box<RawValue>> = serde_json::from_str(
+            r#"{"s":"BTCUSDT","u":12,"seq":22,"b":[["100","9.0"],["100.0","0"],["99.00","0"],["99","4.0"],["98","1"],["98","2"],["98","0"]],"a":[["95.00","1.0"]]}"#,
+        )
+        .unwrap();
+        let crossed_ref = BookRowRef::from_maps(Venue::Bybit, &crossed_row, &delta_env);
+        let err =
+            apply_book_update(Venue::Bybit, &mut st, &crossed_ref, ms + 10, mono + 10, wall + 10);
+        assert!(matches!(err, Err("empty_or_crossed_book")));
+        // 逆序回放 SmallVec 后必须 100% 字面量复原
+        assert_eq!(snapshot_table(&st.bids), before_bids);
+        assert_eq!(snapshot_table(&st.asks), before_asks);
+        assert_eq!(st.last_u, 11);
+
+        // 4) 同帧合法先改后删：bid "100" 先改 "9.0" 再删 "0"，剩 "99.00"
+        let valid_mod_del: HashMap<String, Box<RawValue>> = serde_json::from_str(
+            r#"{"s":"BTCUSDT","u":12,"seq":22,"b":[["100","9.0"],["100.0","0"]],"a":[]}"#,
+        )
+        .unwrap();
+        let valid_ref = BookRowRef::from_maps(Venue::Bybit, &valid_mod_del, &delta_env);
+        match apply_book_update(Venue::Bybit, &mut st, &valid_ref, ms + 12, mono + 12, wall + 12) {
+            Ok(BookApplyOutcome::Updated { snapshot, .. }) => {
+                assert_eq!(snapshot.bids.len(), 1);
+                assert_eq!(snapshot.bids[0].1.raw_px.as_ref(), b"99.00");
+            }
+            other => panic!("expected updated after modify-then-delete, got {other:?}"),
+        }
+
+        // 5) P1-2：!delta 快照同 u=12 但盘口不同 -> bybit_conflicting_update，且不污染既有 state
+        let before_conflict_bids = snapshot_table(&st.bids);
+        let conflict_snap: HashMap<String, Box<RawValue>> = serde_json::from_str(
+            r#"{"s":"BTCUSDT","u":12,"seq":22,"b":[["99.00","999.0"]],"a":[["101.00","3.0"]]}"#,
+        )
+        .unwrap();
+        let conflict_ref = BookRowRef::from_maps(Venue::Bybit, &conflict_snap, &snap_env);
+        let conflict_err =
+            apply_book_update(Venue::Bybit, &mut st, &conflict_ref, ms + 15, mono + 15, wall + 15);
+        assert!(matches!(conflict_err, Err("bybit_conflicting_update")));
+        assert_eq!(snapshot_table(&st.bids), before_conflict_bids);
+    }
+
+    #[test]
+    fn wp5c_50_level_trim_crossed_rollback_and_oversized_delta() {
+        let wall: i64 = 1_796_570_000_000_000_000;
+        let ms: u64 = 1_796_570_000_000;
+        let mono: u64 = 10_000_000_000;
+
+        // 预热满 50 档 bids (51..=100) 与 50 档 asks (101..=150)
+        let mut b50 = String::from("[");
+        let mut a50 = String::from("[");
+        for i in 0..50u64 {
+            if i > 0 {
+                b50.push(',');
+                a50.push(',');
+            }
+            b50.push_str(&format!(r#"["{}.00","{}.5"]"#, 100 - i, i + 1));
+            a50.push_str(&format!(r#"["{}.00","{}.5"]"#, 101 + i, i + 1));
+        }
+        b50.push(']');
+        a50.push(']');
+
+        let mut st = SlotBookState::new(3, 1, false);
+        st.ack = true;
+        let snap_row: HashMap<String, Box<RawValue>> = serde_json::from_str(&format!(
+            r#"{{"s":"ob.BTC_USDT.50","t":{ms},"u":100,"full":true,"b":{b50},"a":{a50}}}"#
+        ))
+        .unwrap();
+        let empty_env: HashMap<String, Box<RawValue>> = HashMap::new();
+        let snap_ref = BookRowRef::from_maps(Venue::Gate, &snap_row, &empty_env);
+        assert!(apply_book_update(Venue::Gate, &mut st, &snap_ref, ms, mono, wall).is_ok());
+        assert_eq!(st.bids.len(), MAX_RETAINED_DEPTH);
+        assert_eq!(st.asks.len(), MAX_RETAINED_DEPTH);
+
+        let before_bids = snapshot_table(&st.bids);
+        let before_asks = snapshot_table(&st.asks);
+
+        // P2-1 核心对抗：增量帧将 bids 推到 53 档（其中 105 交叉 ask 101），同时改 100、删 99，并将 asks 推到 51 档
+        // 若先裁剪再校验则会永久丢掉最低 3 档 51/52/53！必须先校验交叉并完整逆序回滚保留全部 50 档！
+        let crossed_53: HashMap<String, Box<RawValue>> = serde_json::from_str(&format!(
+            r#"{{"s":"ob.BTC_USDT.50","t":{},"U":101,"u":101,"b":[["105.00","1"],["104.00","1"],["103.00","1"],["102.00","1"],["100","99"],["99.00","0"]],"a":[["151.00","1"]]}}"#,
+            ms + 5
+        ))
+        .unwrap();
+        let crossed_ref = BookRowRef::from_maps(Venue::Gate, &crossed_53, &empty_env);
+        let err =
+            apply_book_update(Venue::Gate, &mut st, &crossed_ref, ms + 5, mono + 5, wall + 5);
+        assert!(matches!(err, Err("empty_or_crossed_book")));
+        assert_eq!(st.bids.len(), MAX_RETAINED_DEPTH);
+        assert_eq!(st.asks.len(), MAX_RETAINED_DEPTH);
+        assert_eq!(snapshot_table(&st.bids), before_bids);
+        assert_eq!(snapshot_table(&st.asks), before_asks);
+        assert!(st.bids.contains_key(&PriceKey::parse(b"51.00").unwrap()));
+
+        // 合法非交叉第 51 档增量（插入 100.50 < ask 101.00）：通过后再裁剪掉最低档 51.00，保持 50 档
+        let valid_51: HashMap<String, Box<RawValue>> = serde_json::from_str(&format!(
+            r#"{{"s":"ob.BTC_USDT.50","t":{},"U":101,"u":101,"b":[["100.50","2.5"]],"a":[]}}"#,
+            ms + 6
+        ))
+        .unwrap();
+        let valid_ref = BookRowRef::from_maps(Venue::Gate, &valid_51, &empty_env);
+        assert!(
+            apply_book_update(Venue::Gate, &mut st, &valid_ref, ms + 6, mono + 6, wall + 6).is_ok()
+        );
+        assert_eq!(st.bids.len(), MAX_RETAINED_DEPTH);
+        assert!(!st.bids.contains_key(&PriceKey::parse(b"51.00").unwrap()));
+        assert!(st.bids.contains_key(&PriceKey::parse(b"100.50").unwrap()));
+
+        // >255B 深档增量（rank >= 5）走原 clone() 慢路径：仅丢档 +1，顶 5 完好无 gap
+        let huge_qty = format!("1.{}", "0".repeat(260));
+        let deep_oversized: HashMap<String, Box<RawValue>> = serde_json::from_str(&format!(
+            r#"{{"s":"ob.BTC_USDT.50","t":{},"U":102,"u":102,"b":[["90.00","{huge_qty}"]],"a":[]}}"#,
+            ms + 10
+        ))
+        .unwrap();
+        let deep_ref = BookRowRef::from_maps(Venue::Gate, &deep_oversized, &empty_env);
+        let drops_before = st.deep_anomaly_drops;
+        assert!(
+            apply_book_update(Venue::Gate, &mut st, &deep_ref, ms + 10, mono + 10, wall + 10)
+                .is_ok()
+        );
+        assert_eq!(st.deep_anomaly_drops, drops_before + 1);
+        assert!(!st.bids.contains_key(&PriceKey::parse(b"90.00").unwrap()));
+
+        // >255B 顶档增量（rank 0）走原 clone() 慢路径：返回 top_literal_too_long 且零污染 state
+        let before_top_err = snapshot_table(&st.bids);
+        let top_oversized: HashMap<String, Box<RawValue>> = serde_json::from_str(&format!(
+            r#"{{"s":"ob.BTC_USDT.50","t":{},"U":103,"u":103,"b":[["100.50","{huge_qty}"]],"a":[]}}"#,
+            ms + 15
+        ))
+        .unwrap();
+        let top_ref = BookRowRef::from_maps(Venue::Gate, &top_oversized, &empty_env);
+        let top_err =
+            apply_book_update(Venue::Gate, &mut st, &top_ref, ms + 15, mono + 15, wall + 15);
+        assert!(matches!(top_err, Err("top_literal_too_long")));
+        assert_eq!(snapshot_table(&st.bids), before_top_err);
+    }
+
+    #[test]
+    fn wp5b_non_depth_hyperliquid_oversized_deep_vs_top() {
+        let wall: i64 = 1_796_570_000_000_000_000;
+        let ms: u64 = 1_796_570_000_000;
+        let mono: u64 = 10_000_000_000;
+        let huge_qty = format!("1.{}", "0".repeat(260));
+
+        let mut hl = FeedMachine::new(Venue::Hyperliquid, 0, 1, false, mono, wall, BTreeMap::new());
+        hl.upsert_desired(mk_slot(6, "ETH"));
+        flush_cmds(&mut hl, mono, wall);
+        let _ = hl.handle_text_frame(
+            r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETH","fast":true}}}"#,
+            mono + 1,
+            wall + 1,
+        );
+
+        // 第 6 档超 255B：仅丢档 +1，顶 5 完好发布
+        let deep_frame = format!(
+            r#"{{"channel":"l2Book","data":{{"coin":"ETH","time":{ms},"levels":[[{{"px":"2500","sz":"1"}},{{"px":"2499","sz":"1"}},{{"px":"2498","sz":"1"}},{{"px":"2497","sz":"1"}},{{"px":"2496","sz":"1"}},{{"px":"2495","sz":"{huge_qty}"}}],[{{"px":"2501","sz":"1"}},{{"px":"2502","sz":"1"}}]]}}}}"#
+        );
+        let acts = hl.handle_text_frame(&deep_frame, mono + 2, wall + 2);
+        assert_eq!(hl.deep_anomaly_drops_total, 1);
+        assert!(matches!(
+            acts.as_slice(),
+            [FeedAction::BookUpdate(BookUpdate::Top(r))] if r.bids.len() == 5
+        ));
+
+        // 顶 1 档超 255B：触发 SLOT_EVENT_GAP
+        let top_frame = format!(
+            r#"{{"channel":"l2Book","data":{{"coin":"ETH","time":{},"levels":[[{{"px":"2500","sz":"{huge_qty}"}}],[{{"px":"2501","sz":"1"}}]]}}}}"#,
+            ms + 5
+        );
+        let acts2 = hl.handle_text_frame(&top_frame, mono + 5, wall + 5);
+        assert!(acts2
+            .iter()
+            .any(|a| matches!(a, FeedAction::SlotEvent(ev) if ev.kind == SLOT_EVENT_GAP)));
     }
 }

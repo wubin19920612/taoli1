@@ -892,4 +892,190 @@ mod tests {
             "warming connection must never emit normal UnsubAck"
         );
     }
+
+    #[test]
+    fn golden_replay_fast_vs_slow_zero_diff_wire_bytes_all_venues() {
+        use md_link::CoalescingOutbox;
+
+        let base_wall: i64 = 1_796_570_000_000_000_000;
+        let base_ms: u64 = 1_796_570_000_000;
+        let base_mono: u64 = 10_000_000_000;
+        let huge_qty = format!("2.{}", "0".repeat(260));
+
+        let suites: Vec<(Venue, DesiredSlot, BTreeMap<String, u64>, Vec<String>)> = vec![
+            (
+                Venue::Binance,
+                slot(1, "BTCUSDT"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"result":null,"id":1}"#.into(),
+                    format!(r#"{{"stream":"btcusdt@depth5@100ms","data":{{"s":"BTCUSDT","T":{base_ms},"u":10,"b":[["100.0","1.5"],["99.5","2.0"]],"a":[["101.0","2.5"],["102.0","3.0"]]}}}}"#),
+                    format!(r#"{{"stream":"btcusdt@depth5@100ms","data":{{"s":"BTCUSDT","T":{},"u":11,"b":[["100.0","1.5"],["99.5","2.0"]],"a":[["101.0","2.5"],["102.0","3.0"]]}}}}"#, base_ms + 10),
+                    format!(r#"{{"stream":"btcusdt@depth5@100ms","data":{{"s":"BTCUSDT","T":{},"u":12,"b":[["100.0","3.5"],["99.5","2.0"]],"a":[["101.0","2.5"],["102.0","3.0"]]}}}}"#, base_ms + 20),
+                    format!(r#"{{"stream":"btcusdt\u0040depth5@100ms","data":{{"s":"BTC\u0055SDT","T":{},"u":13,"b":[["100\u002e5","4.0"],["99.5","2.0"]],"a":[["101.0","2.5"],["102.0","3.0"]]}}}}"#, base_ms + 30),
+                ],
+            ),
+            (
+                Venue::Bybit,
+                slot(2, "BTCUSDT"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"op":"subscribe","success":true,"req_id":"1"}"#.into(),
+                    format!(r#"{{"topic":"orderbook.50.BTCUSDT","type":"snapshot","cts":{base_ms},"data":{{"s":"BTCUSDT","u":10,"seq":20,"b":[["100.00","1.5"],["99.00","2"],["98.00","2"],["97.00","2"],["96.00","2"],["95.00","2"]],"a":[["101.00","2.5"],["102.00","3"]]}}}}"#),
+                    format!(r#"{{"topic":"orderbook.50.BTCUSDT","type":"delta","cts":{},"data":{{"s":"BTCUSDT","u":11,"seq":21,"b":[["100","4.5"],["99.00","0"]],"a":[["101.00","3.5"]]}}}}"#, base_ms + 10),
+                    format!(r#"{{"topic":"orderbook.50.BTCUSDT","type":"delta","cts":{},"data":{{"s":"BTCUSDT","u":12,"seq":22,"b":[["95.00","{huge_qty}"]],"a":[]}}}}"#, base_ms + 20),
+                    r#"{"op":"pong","ret_msg":"pong","success":true}"#.into(),
+                ],
+            ),
+            (
+                Venue::Gate,
+                slot(3, "BTC_USDT"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"event":"subscribe","id":1,"channel":"futures.obu","payload":["ob.BTC_USDT.50"],"result":{"status":"success"}}"#.into(),
+                    format!(r#"{{"channel":"futures.obu","result":{{"s":"ob.BTC_USDT.50","t":{base_ms},"u":100,"full":true,"b":[["90.0","1"],["89.0","2"]],"a":[["100.0","2"],["101.0","3"]]}}}}"#),
+                    format!(r#"{{"channel":"futures.obu","event":"update","result":{{"s":"ob.BTC_USDT.50","t":{},"U":101,"u":102,"b":[["91.0","2"],["90","5"]],"a":[["100","0"],["100.5","4"]]}}}}"#, base_ms + 10),
+                    r#"{"channel":"futures.pong"}"#.into(),
+                ],
+            ),
+            (
+                Venue::Okx,
+                slot(4, "BTC-USDT-SWAP"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"event":"subscribe","id":"1","arg":{"channel":"books5","instId":"BTC-USDT-SWAP"}}"#.into(),
+                    format!(r#"{{"arg":{{"channel":"books5","instId":"BTC-USDT-SWAP"}},"data":[{{"ts":"{base_ms}","bids":[["100.1","2","0","1"],["100.0","3","0","1"]],"asks":[["100.2","3","0","2"],["100.3","4","0","2"]]}}]}}"#),
+                    format!(r#"{{"arg":{{"channel":"books5","instId":"BTC-USDT-SWAP"}},"data":[{{"ts":"{}","bids":[["100.1","5","0","1"],["100.0","3","0","1"]],"asks":[["100.2","3","0","2"],["100.3","4","0","2"]]}}]}}"#, base_ms + 10),
+                ],
+            ),
+            (
+                Venue::Bitget,
+                slot(5, "BTCUSDT"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"event":"subscribe","arg":{"channel":"books5","instId":"BTCUSDT","instType":"USDT-FUTURES"}}"#.into(),
+                    format!(r#"{{"arg":{{"channel":"books5","instId":"BTCUSDT","instType":"USDT-FUTURES"}},"data":[{{"ts":"{base_ms}","bids":[["100","1"],["99","2"]],"asks":[["101","1"],["102","2"]]}}]}}"#),
+                    format!(r#"{{"arg":{{"channel":"books5","instId":"BTCUSDT","instType":"USDT-FUTURES"}},"data":[{{"ts":"{}","bids":[["100","1"],["99","2"]],"asks":[["101","2"],["102","2"]]}}]}}"#, base_ms + 15),
+                ],
+            ),
+            (
+                Venue::Hyperliquid,
+                slot(6, "ETH"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETH","fast":true}}}"#.into(),
+                    format!(r#"{{"channel":"l2Book","data":{{"coin":"ETH","time":{base_ms},"levels":[[{{"px":"2500.1","sz":"2.5","n":1}},{{"px":"2499.9","sz":"4.0","n":2}}],[{{"px":"2500.2","sz":"3.0","n":1}},{{"px":"2500.5","sz":"5.0","n":1}}]]}}}}"#),
+                    format!(r#"{{"channel":"l2Book","data":{{"coin":"ETH","time":{},"levels":[[{{"px":"2500.1","sz":"2.5","n":1}},{{"px":"2499.9","sz":"6.0","n":2}}],[{{"px":"2500.2","sz":"3.0","n":1}},{{"px":"2500.5","sz":"5.0","n":1}}]]}}}}"#, base_ms + 20),
+                ],
+            ),
+            (
+                Venue::Aster,
+                slot(7, "ETHUSDT"),
+                BTreeMap::new(),
+                vec![
+                    r#"{"result":null,"id":1}"#.into(),
+                    format!(r#"{{"stream":"ethusdt@depth5@100ms","data":{{"s":"ETHUSDT","T":{base_ms},"U":99,"u":100,"pu":98,"b":[["2500","1"]],"a":[["2501","1"]]}}}}"#),
+                    format!(r#"{{"stream":"ethusdt@depth5@100ms","data":{{"s":"ETHUSDT","T":{},"U":100,"u":101,"pu":100,"b":[["2500","2"]],"a":[["2501","1"]]}}}}"#, base_ms + 20),
+                ],
+            ),
+            (
+                Venue::Lighter,
+                slot(8, "ETH"),
+                BTreeMap::from([("ETH".to_string(), 0u64)]),
+                vec![
+                    r#"{"type":"connected"}"#.into(),
+                    format!(r#"{{"type":"subscribed/order_book","channel":"order_book:0","offset":100,"order_book":{{"code":0,"offset":100,"nonce":500,"last_updated_at":{},"bids":[{{"price":"2500.00","size":"2.5"}}],"asks":[{{"price":"2500.50","size":"3.0"}}]}}}}"#, base_ms * 1000),
+                    format!(r#"{{"type":"update/order_book","channel":"order_book:0","offset":101,"order_book":{{"offset":101,"begin_nonce":500,"nonce":501,"last_updated_at":{},"bids":[{{"price":"2500.00","size":"0"}},{{"price":"2500.20","size":"1.5"}}],"asks":[{{"price":"2500.50","size":"4.2"}}]}}}}"#, (base_ms + 10) * 1000),
+                ],
+            ),
+        ];
+
+        for (venue, desired_slot, lids, payloads) in suites {
+            let mut fast_m = FeedMachine::new(venue, 0, 1, false, base_mono, base_wall, lids.clone());
+            let mut slow_m = FeedMachine::new(venue, 0, 1, false, base_mono, base_wall, lids);
+            fast_m.auto_resub_on_gap = true;
+            slow_m.auto_resub_on_gap = true;
+            fast_m.upsert_desired(desired_slot.clone());
+            slow_m.upsert_desired(desired_slot);
+
+            let mut fast_sum = ReplaySummary::default();
+            let mut slow_sum = ReplaySummary::default();
+            let fi = fast_m.sync(None, base_mono, base_wall);
+            let si = slow_m.sync(None, base_mono, base_wall);
+            collect_actions(&mut fast_m, fi, &mut fast_sum);
+            collect_actions(&mut slow_m, si, &mut slow_sum);
+
+            let mut fast_ob = CoalescingOutbox::new();
+            let mut slow_ob = CoalescingOutbox::new();
+            let mut fast_wire = Vec::new();
+            let mut slow_wire = Vec::new();
+
+            for (i, payload) in payloads.iter().enumerate() {
+                let mono = base_mono + ((i as u64) + 1) * 1_000_000;
+                let wall = base_wall + ((i as i64) + 1) * 1_000_000;
+                let fa = fast_m.handle_text_frame(payload, mono, wall);
+                let sa = slow_m.handle_text_frame_slow_only(payload, mono, wall);
+                for a in &fa {
+                    match a {
+                        FeedAction::BookUpdate(u) => fast_ob.push_book_update(u.clone(), mono).unwrap(),
+                        FeedAction::SlotEvent(e) => fast_ob.push_slot_event(e.clone()).unwrap(),
+                        _ => {}
+                    }
+                }
+                for a in &sa {
+                    match a {
+                        FeedAction::BookUpdate(u) => slow_ob.push_book_update(u.clone(), mono).unwrap(),
+                        FeedAction::SlotEvent(e) => slow_ob.push_slot_event(e.clone()).unwrap(),
+                        _ => {}
+                    }
+                }
+                for f in fast_ob.drain_frames(mono).unwrap() {
+                    fast_wire.extend_from_slice(&f.encode_to_bytes());
+                }
+                for f in slow_ob.drain_frames(mono).unwrap() {
+                    slow_wire.extend_from_slice(&f.encode_to_bytes());
+                }
+                collect_actions(&mut fast_m, fa, &mut fast_sum);
+                collect_actions(&mut slow_m, sa, &mut slow_sum);
+            }
+
+            assert_eq!(fast_sum.emissions, slow_sum.emissions, "venue={venue:?} emissions mismatch");
+            assert_eq!(fast_sum.dropped_reason, slow_sum.dropped_reason, "venue={venue:?} drop mismatch");
+            assert_eq!(fast_m.deep_anomaly_drops_total, slow_m.deep_anomaly_drops_total, "venue={venue:?} drops mismatch");
+            assert_eq!(fast_wire, slow_wire, "venue={venue:?} wire bytes mismatch");
+            assert!(!fast_wire.is_empty(), "venue={venue:?} must emit non-empty wire bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_outbox_set_watch_wakes_promoted_p1_immediately() {
+        use crate::supervisor::{SessionOutbox, WsOutEvent};
+        use md_proto::{RawLevel, TopRecord, BOOK_FLAG_CHANGED, FLAG_URGENT};
+
+        let ob = SessionOutbox::new();
+        // 先作为普通 P1 入队（不触发立即唤醒）
+        assert!(ob.push_ws_event(WsOutEvent::BookUpdate(BookUpdate::Top(TopRecord {
+            idx: 11,
+            slot_epoch: 1,
+            rust_shard_epoch: 1,
+            record_flags: BOOK_FLAG_CHANGED,
+            revision: 1,
+            recv_mono_ns: 1000,
+            recv_wall_ns: 1_796_570_000_000_000_000,
+            exch_ms: 1_796_570_000_000,
+            exch_seq: 1,
+            bids: vec![RawLevel { px: bytes::Bytes::from_static(b"100"), qty: bytes::Bytes::from_static(b"1") }],
+            asks: vec![RawLevel { px: bytes::Bytes::from_static(b"101"), qty: bytes::Bytes::from_static(b"1") }],
+        }))));
+
+        // 加入 watch_set：必须立刻触发 wake_notified() 并以 FLAG_URGENT 刷出（0ms，不等 6ms p1_tick）
+        let wake = ob.wake_notified();
+        ob.set_watch([11u32]);
+        tokio::time::timeout(std::time::Duration::from_millis(50), wake)
+            .await
+            .expect("set_watch promoting pending P1 must wake immediately");
+        let frames = ob.drain_frames(2000).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_ne!(frames[0].header.flags & FLAG_URGENT, 0);
+    }
 }

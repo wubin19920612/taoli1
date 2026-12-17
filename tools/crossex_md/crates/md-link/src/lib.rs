@@ -4,8 +4,9 @@ pub mod outbox;
 pub mod server;
 
 pub use outbox::{
-    BookUpdate, CoalescingOutbox, OutboxError, P0_RING_CAP, P1_FLUSH_DIRTY_THRESHOLD,
-    P1_FLUSH_INTERVAL_MS, WATCH_FIFO_CAP,
+    parse_p1_flush_interval_ms, resolve_p1_flush_interval_ms, BookUpdate, CoalescingOutbox,
+    OutboxError, P0_RING_CAP, P1_FLUSH_DIRTY_THRESHOLD, P1_FLUSH_INTERVAL_ENV,
+    P1_FLUSH_INTERVAL_MAX_MS, P1_FLUSH_INTERVAL_MIN_MS, P1_FLUSH_INTERVAL_MS, WATCH_FIFO_CAP,
 };
 pub use server::{
     handle_ping, parse_goodbye, read_frame, server_handshake, write_frame, LinkError,
