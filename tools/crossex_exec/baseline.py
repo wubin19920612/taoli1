@@ -1026,7 +1026,8 @@ class Baseline:
                 before_batch()
             s3c_fast = stage3c_perf_fast_path_enabled()
             s3d_fast = stage3d_perf_fast_path_enabled()
-            batch_sz = 128 if s3d_fast else (256 if s3c_fast else (512 if v2 else 1024))
+            # 阶段 3D.1：恢复 batch_sz=256，消除 128 缩批导致的 2x SQLite 事务与轮次耗时回退。
+            batch_sz = 256 if (s3c_fast or s3d_fast) else (512 if v2 else 1024)
             batch = list(islice(keys, batch_sz))
             if not batch:
                 return
@@ -1036,16 +1037,17 @@ class Baseline:
             # decoded at a time. The reader never owns the account Store lock.
             with reader.snapshot() if reader else nullcontext():
                 if reader is not None and hasattr(reader, 'iter_baseline_windows'):
-                    use_peek_entries = (
+                    use_round_snap = (
                         s3d_fast and isinstance(self._cache, WindowCache)
                         and method_unhooked(self._cache, 'get', _ORIG_WINDOW_CACHE_GET)
                         and method_unhooked(self, '_calculate', _ORIG_BASELINE_CALCULATE)
-                        and hasattr(self._cache, 'peek_meta')
+                        and hasattr(self._cache, 'snapshot_entries_for_round')
                     )
-                    entries = {
-                        key: (self._cache.peek_meta(key) if use_peek_entries else self._cache.get(key))
-                        for key in batch
-                    }
+                    if use_round_snap:
+                        # 单锁批量快照：未压缩热/活跃键零二次查表，压缩冷键保留原始字节零提前解压。
+                        entries = self._cache.snapshot_entries_for_round(batch)
+                    else:
+                        entries = {key: self._cache.get(key) for key in batch}
                     p4b_hot_rev = not v2 and os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
                     fs_diag = {} if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else None
                     iter_kw = dict(active=active, zero_verified=self._zero_verified)
@@ -1069,40 +1071,38 @@ class Baseline:
                             ))
                             continue
                         want_rev = p4b_hot_rev and self._cache.is_hot(key)
-                        if use_peek_entries:
-                            meta_entry = entries[key]
-                            # 阶段 3D WP-9F：压缩态且窗口首尾与修订号均未变的冷键免 zlib 解压/重压，原地 touch 推进时间边界。
-                            if (meta_entry is not None and meta_entry.compressed
-                                    and revision is not None and incremental and not added
-                                    and meta_entry.revision == revision and meta_entry.context == ctx
-                                    and (meta_entry.stats['first_at'] is None or meta_entry.stats['first_at'] >= since_w)
-                                    and (meta_entry.stats['latest_at'] is None or meta_entry.stats['latest_at'] <= now)
-                                    and (not want_rev or not meta_entry.stats['count']
-                                         or meta_entry.reversed_stats is not None)):
-                                if fs_diag is not None:
-                                    self._count_diag('cache_unchanged')
-                                from .storage import _proven_window_since
-                                proven_since = _proven_window_since(reader, key, revision, now)
-                                no_future = proven_since is not None and proven_since <= since_w
-                                if meta_entry.until < now or (no_future and not meta_entry.no_future and meta_entry.until == now):
-                                    self._cache.touch(key, since_w, now, revision, payload=b'', stamps_bytes=b'',
-                                                      no_future=no_future, token=meta_entry.token)
-                                rev_st = (dict(meta_entry.reversed_stats)
-                                          if (want_rev and meta_entry.stats['count'] and meta_entry.reversed_stats is not None)
-                                          else None)
-                                computed.append((key, dict(meta_entry.stats), revision, rev_st))
-                                continue
-                            if meta_entry is None:
-                                pref = (None, revision, incremental, added)
-                            else:
-                                full_entry = self._cache.get(key)
-                                if (full_entry is not None and full_entry.token is meta_entry.token
-                                        and full_entry.revision == meta_entry.revision
-                                        and full_entry.since == meta_entry.since
-                                        and full_entry.until == meta_entry.until):
-                                    pref = (full_entry, revision, incremental, added)
+                        if use_round_snap:
+                            snap_entry = entries[key]
+                            if snap_entry is not None and snap_entry.compressed:
+                                # 阶段 3D WP-9F/3D.1：压缩态且窗口首尾与修订号均未变的冷键免 zlib 解压/重压，原地 touch 推进时间边界。
+                                if (revision is not None and incremental and not added
+                                        and snap_entry.revision == revision and snap_entry.context == ctx
+                                        and (snap_entry.stats['first_at'] is None or snap_entry.stats['first_at'] >= since_w)
+                                        and (snap_entry.stats['latest_at'] is None or snap_entry.stats['latest_at'] <= now)
+                                        and (not want_rev or not snap_entry.stats['count']
+                                             or snap_entry.reversed_stats is not None)):
+                                    if fs_diag is not None:
+                                        self._count_diag('cache_unchanged')
+                                    from .storage import _proven_window_since
+                                    proven_since = _proven_window_since(reader, key, revision, now)
+                                    no_future = proven_since is not None and proven_since <= since_w
+                                    if snap_entry.until < now or (no_future and not snap_entry.no_future and snap_entry.until == now):
+                                        self._cache.touch(key, since_w, now, revision, payload=b'', stamps_bytes=b'',
+                                                          no_future=no_future, token=snap_entry.token)
+                                    rev_st = (dict(snap_entry.reversed_stats)
+                                              if (want_rev and snap_entry.stats['count'] and snap_entry.reversed_stats is not None)
+                                              else None)
+                                    computed.append((key, dict(snap_entry.stats), revision, rev_st))
+                                    continue
+                                if incremental:
+                                    # 锁外按需直解当前轮次快照，零二次锁查且与 iter_baseline_windows 精确同源。
+                                    full_entry = self._cache.unpack_snapshot(snap_entry)
+                                    pref = (full_entry, revision, True, added)
                                 else:
-                                    pref = None
+                                    # 全量回退路径不读取旧窗口内容，免除无意义的 zlib 解压。
+                                    pref = (None, revision, False, added)
+                            else:
+                                pref = (snap_entry, revision, incremental, added)
                             result = self._calculate(
                                 key, now, reverse=want_rev, speculative_reverse=want_rev,
                                 active=active, reader=reader, context=ctx,
@@ -2054,7 +2054,8 @@ class Baseline:
                 inserted += 1
                 yield row
 
-        sample_batch_sz = 256 if stage3d_perf_fast_path_enabled() else 1024
+        # 阶段 3D.1：恢复 sample_batch_sz=1024，消除 256 缩批导致的 4x 事务写盘与 quotes_publish_ms 翻倍。
+        sample_batch_sz = 1024
         try:
             bases = self._retain_bases(bases)
             mids, rows = self._v1_samples(mids, bases, now)

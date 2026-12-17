@@ -3,7 +3,14 @@ from collections import defaultdict
 import time
 from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec, day
-from ._parse import FrozenDict, decimal_context_key, method_unhooked, stage15_perf_fast_path_enabled
+from ._parse import (
+    FrozenDict,
+    decimal_context_key,
+    method_unhooked,
+    stage15_perf_fast_path_enabled,
+    stage3d_perf_fast_path_enabled,
+    strict_json_eq,
+)
 from .inventory import leg_inventory
 from .external import ExternalUnverifiable, plain, route_symbol
 from .external_accounting import midnight, history_index, settlement_state, BITGET_FUNDING
@@ -432,12 +439,20 @@ class ProgramAccounting:
                     or ownership!=store.meta(OWNERSHIP_KEY,{})
                     or not 0<=self.clock()-captured<=10):
                 raise ValueError('program_snapshot_superseded')
-            store.set_meta('program_funding_anchor',anchor)
+            if stage3d_perf_fast_path_enabled():
+                if original_anchor is None or not strict_json_eq(anchor, original_anchor):
+                    store.set_meta('program_funding_anchor',anchor)
+            else:
+                store.set_meta('program_funding_anchor',anchor)
             store.set_meta('program_funding_checkpoint',checkpoint)
             if index!=previous:
                 store.set_meta('program_verified_history',index)
             store.set_meta('external_income',result)
             store.set_meta('program_activity',plain(activity))
-            store.set_meta('program_daily_upnl',baseline)
+            if stage3d_perf_fast_path_enabled():
+                if not strict_json_eq(baseline, store.meta('program_daily_upnl')):
+                    store.set_meta('program_daily_upnl',baseline)
+            else:
+                store.set_meta('program_daily_upnl',baseline)
             store.set_meta('program_last_upnl',dict(upnl=str(floating),positions=plain(amounts),captured_at=captured))
         return result

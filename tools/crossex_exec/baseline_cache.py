@@ -401,6 +401,40 @@ class WindowCache:
                 token=value.token,
             )
 
+    def snapshot_entries_for_round(self, keys):
+        """阶段 3D.1：单次持锁批量取轮次视图，未压缩键直接返回完整 Window（零双查），压缩冷键保留只读压缩快照（零提前解压）。"""
+        result = {}
+        with self.lock:
+            entries = self.entries
+            move = entries.move_to_end
+            for key in keys:
+                value = entries.get(key)
+                if value is None:
+                    result[key] = None
+                    continue
+                move(key)
+                stats_copy = dict(value.stats)
+                rev_copy = dict(value.reversed_stats) if value.reversed_stats is not None else None
+                result[key] = replace(value, stats=stats_copy, reversed_stats=rev_copy)
+        return result
+
+    @staticmethod
+    def unpack_snapshot(snap):
+        """锁外按需解压压缩冷键快照，返回可直接送入 advance_window 的未压缩 Window。"""
+        if not snap.compressed:
+            return snap
+        vbytes, stamps_bytes, offsets_bytes, order_bytes = _unpack_cold_window(snap.compressed, snap.count)
+        return replace(
+            snap,
+            payload=vbytes,
+            stamps_bytes=stamps_bytes,
+            offsets_bytes=offsets_bytes,
+            order_bytes=order_bytes,
+            base_off=0,
+            base_seq=0,
+            compressed=b'',
+        )
+
     def get(self, key):
         with self.lock:
             value = self.entries.get(key)
@@ -787,6 +821,24 @@ class WindowCache:
 
     def hot_short_window(self, key, reverse, now, *, context, expected_token=None):
         """阶段 3D WP-9B：对未压缩热键复用或就地构造精确 10m ShortView，返回 (b10m, v_16, valid_10m, revision) 或 None。"""
+        res = self._hot_short_window_core(
+            key, reverse, now, context=context, expected_token=expected_token, extend_horizon=None,
+        )
+        if res is None:
+            return None
+        b10m_lo, _b10m_hi, v_16, valid_10m, rev = res
+        return b10m_lo, v_16, valid_10m, rev
+
+    def hot_short_window_bounded(self, key, reverse, now, *, context, extend_horizon, expected_token=None):
+        """阶段 3D.1：临期左端滑出时计算 W0=[lo,hi) 与 W1=[lo+1,hi) 的零假阴性双窗保守包络。
+
+        返回 (b10m_lo, b10m_hi, v16_safe, valid_10m, revision) 或 None；未跨窗时 b10m_lo == b10m_hi。
+        """
+        return self._hot_short_window_core(
+            key, reverse, now, context=context, expected_token=expected_token, extend_horizon=extend_horizon,
+        )
+
+    def _hot_short_window_core(self, key, reverse, now, *, context, expected_token=None, extend_horizon=None):
         since = now - 600.0
         with self.lock:
             entry = self.entries.get(key)
@@ -807,39 +859,94 @@ class WindowCache:
             # 严守 Carbon [P0-3]：必须 hi == len(stamps) 杜绝未来样本滑入，且扣减 1e-5s（~42 ULP）防 float64 边界漂移。
             if hi != n_stamps or hi - lo < 16:
                 return None
+            first_at = stamps[lo]
             last_at = stamps[hi - 1]
             if not (0.0 <= now - last_at <= 60.0):
                 return None
-            valid_10m = min(stamps[lo] + 600.0, last_at + 60.0) - 1e-5
-            if not (math.isfinite(valid_10m) and valid_10m > now):
+            valid_0 = min(first_at + 600.0, last_at + 60.0) - 1e-5
+            if not (math.isfinite(valid_0) and valid_0 > now):
                 return None
+            valid_1 = None
+            if (extend_horizon is not None and valid_0 < extend_horizon
+                    and first_at + 600.0 < last_at + 60.0 and hi - (lo + 1) >= 16):
+                cand_v1 = min(stamps[lo + 1] + 600.0, last_at + 60.0) - 1e-5
+                if math.isfinite(cand_v1) and cand_v1 > valid_0:
+                    valid_1 = cand_v1
             view = entry.short_views[reverse]
-            if view is not None and (view.lo, view.hi) == (lo, hi) and len(view.values) >= 16:
-                return view.median, view.values[-16], valid_10m, entry.revision
+            cached_ordered = (
+                view.values
+                if (view is not None and (view.lo, view.hi) == (lo, hi) and len(view.values) >= 16)
+                else None
+            )
+            cached_b10m = view.median if cached_ordered is not None else None
             snap = entry
-        # 锁外解码至多 ~20 条 10m 样本并与 short_window_assessment 完全同源写入 ShortView。
+        if cached_ordered is not None:
+            ordered = cached_ordered
+            b10m_0 = cached_b10m
+            v16_0 = ordered[-16]
+            first_val_dec = None
+        else:
+            # 锁外解码至多 ~20 条 10m 样本并与 short_window_assessment 完全同源写入 ShortView。
+            try:
+                if snap.offsets_bytes:
+                    off = memoryview(snap.offsets_bytes).cast('I')
+                    k_start = off[lo] - snap.base_off
+                    k_end = off[hi] - snap.base_off - 1
+                    kept_vals = snap.payload[k_start:k_end].decode('ascii').split('\n')
+                else:
+                    _, all_vals = snap.columns()
+                    kept_vals = all_vals[lo:hi]
+                if len(kept_vals) != hi - lo or len(kept_vals) < 16:
+                    return None
+                values = [Decimal(v) for v in kept_vals]
+                if reverse:
+                    values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
+                if not all(v.is_finite() for v in values):
+                    return None
+                first_val_dec = values[0]
+                ordered = tuple(sorted(values))
+                n_ord = len(ordered)
+                b10m_0 = median(ordered[(n_ord - 1) // 2:n_ord // 2 + 1])
+                if not b10m_0.is_finite():
+                    return None
+                v16_0 = ordered[-16]
+            except (ValueError, TypeError, ArithmeticError, UnicodeDecodeError, IndexError):
+                return None
+            self.put_short_view(key, snap, reverse, lo, hi, now, ordered, b10m_0)
+        if valid_1 is None:
+            return b10m_0, b10m_0, v16_0, valid_0, snap.revision
+        # 左端临期：仅解析待滑出首样本，在 W0=[lo,hi) 与 W1=[lo+1,hi) 上取严格保守包络，零假阴性延展有效期。
         try:
-            if snap.offsets_bytes:
-                off = memoryview(snap.offsets_bytes).cast('I')
-                k_start = off[lo] - snap.base_off
-                k_end = off[hi] - snap.base_off - 1
-                kept_vals = snap.payload[k_start:k_end].decode('ascii').split('\n')
+            if first_val_dec is None:
+                if snap.offsets_bytes:
+                    off = memoryview(snap.offsets_bytes).cast('I')
+                    s0 = off[lo] - snap.base_off
+                    e0 = off[lo + 1] - snap.base_off - 1
+                    raw_drop = snap.payload[s0:e0].decode('ascii')
+                else:
+                    _, all_vals = snap.columns()
+                    raw_drop = all_vals[lo]
+                v_drop = Decimal(raw_drop)
+                if reverse:
+                    v_drop = (1 / (1 + v_drop / 10000) - 1) * 10000
+                if not v_drop.is_finite():
+                    return b10m_0, b10m_0, v16_0, valid_0, snap.revision
             else:
-                _, all_vals = snap.columns()
-                kept_vals = all_vals[lo:hi]
-            if len(kept_vals) != hi - lo or len(kept_vals) < 16:
-                return None
-            values = [Decimal(v) for v in kept_vals]
-            if reverse:
-                values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
-            if not all(v.is_finite() for v in values):
-                return None
-            ordered = tuple(sorted(values))
-            n_ord = len(ordered)
-            b10m = median(ordered[(n_ord - 1) // 2:n_ord // 2 + 1])
-            if not b10m.is_finite():
-                return None
+                v_drop = first_val_dec
+            drop_idx = bisect_left(ordered, v_drop)
+            if drop_idx >= len(ordered) or ordered[drop_idx] != v_drop:
+                return b10m_0, b10m_0, v16_0, valid_0, snap.revision
+            ordered_1 = ordered[:drop_idx] + ordered[drop_idx + 1:]
+            n1 = len(ordered_1)
+            if n1 < 16:
+                return b10m_0, b10m_0, v16_0, valid_0, snap.revision
+            b10m_1 = median(ordered_1[(n1 - 1) // 2:n1 // 2 + 1])
+            v16_1 = ordered_1[-16]
+            if not (b10m_1.is_finite() and v16_1.is_finite()):
+                return b10m_0, b10m_0, v16_0, valid_0, snap.revision
         except (ValueError, TypeError, ArithmeticError, UnicodeDecodeError, IndexError):
-            return None
-        self.put_short_view(key, snap, reverse, lo, hi, now, ordered, b10m)
-        return b10m, ordered[-16], valid_10m, snap.revision
+            return b10m_0, b10m_0, v16_0, valid_0, snap.revision
+        b10m_lo = b10m_0 if b10m_0 <= b10m_1 else b10m_1
+        b10m_hi = b10m_0 if b10m_0 >= b10m_1 else b10m_1
+        v16_safe = v16_0 if v16_0 <= v16_1 else v16_1
+        return b10m_lo, b10m_hi, v16_safe, valid_1, snap.revision

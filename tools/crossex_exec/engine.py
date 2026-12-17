@@ -4939,6 +4939,7 @@ class Engine:
         self._ensure_bus_suppression_hooks(bus)
         s3_fast = stage3_perf_fast_path_enabled()
         s3c_fast = stage3c_perf_fast_path_enabled()
+        s3d_fast = stage3d_perf_fast_path_enabled()
         now = self.clock()
         more_slides = False
         if not s3_fast:
@@ -4984,7 +4985,7 @@ class Engine:
         if not delta_capable:
             self._floor_delta_ctx = None
 
-        dctx = getattr(self, '_floor_delta_ctx', None) if (delta_capable and not inflight_now) else None
+        dctx = getattr(self, '_floor_delta_ctx', None) if (delta_capable and (s3d_fast or not inflight_now)) else None
         if dctx is not None:
             try:
                 global_dirty, stale_keys, dirty_pairs, edges_obj, fx_ver, _ = bus.floor_delta_probe(
@@ -5000,7 +5001,7 @@ class Engine:
                 global_sig = (
                     bus, edges_obj, cfg.get('values'), self._bus_fx_alignment,
                     f1_mode, ctx, bus.enter, bus.exit, fee_global_ver, g_clear, fx_ver, unacc,
-                    stage3d_perf_fast_path_enabled(), getattr(self.opening_limits, 'baseline_bps', None),
+                    s3d_fast, getattr(self.opening_limits, 'baseline_bps', None),
                 )
                 if not global_dirty and not disable_now and not dctx['disabled'] and dctx['global_sig'] == global_sig:
                     edges_by_bkey = dctx['edges_by_bkey']
@@ -5008,6 +5009,7 @@ class Engine:
                     bkey_meta_sig = dctx['bkey_meta_sig']
                     transient_bkeys = dctx['transient_bkeys']
                     bkey_by_pair = dctx['bkey_by_pair']
+                    bkey_need_rev = dctx.get('bkey_need_rev')
                     store_ref = self.store
                     dirty_bkeys = set()
                     for bk in edges_by_bkey:
@@ -5019,16 +5021,41 @@ class Engine:
                             f_at = meta.stats.get('first_at')
                             if isinstance(f_at, (int, float)) and math.isfinite(f_at) and f_at + WINDOW_SECONDS <= now:
                                 left_exp = True
-                        if (cur_ep != bkey_epochs.get(bk) or cur_msig != bkey_meta_sig.get(bk)
-                                or bk in stale_keys or bk in transient_bkeys or left_exp):
-                            dirty_bkeys.add(bk)
+                        if s3d_fast and inflight_now:
+                            # 阶段 3D.1：采样在途期间复用仍有效的 existing_transient，避免全量回退与重复临时滑窗。
+                            transient_ok = False
+                            if existing_transient is not None and meta is not None:
+                                tr = existing_transient.get(bk)
+                                if (tr is not None and tr.revision == meta.revision and tr.context == ctx
+                                        and tr.token is meta.token and tr.since <= now - WINDOW_SECONDS):
+                                    tr_first = tr.stats.get('first_at')
+                                    need_rev_bk = bkey_need_rev.get(bk, True) if bkey_need_rev is not None else True
+                                    if (isinstance(tr_first, (int, float)) and math.isfinite(tr_first)
+                                            and tr_first + WINDOW_SECONDS > now
+                                            and not (need_rev_bk and tr.reversed_stats is None and tr.stats.get('count'))):
+                                        transient_ok = True
+                            if (cur_ep != bkey_epochs.get(bk) or cur_msig != bkey_meta_sig.get(bk)
+                                    or bk in stale_keys
+                                    or (left_exp and not (bk in transient_bkeys and transient_ok))
+                                    or (bk in transient_bkeys and not transient_ok)):
+                                dirty_bkeys.add(bk)
+                        else:
+                            if (cur_ep != bkey_epochs.get(bk) or cur_msig != bkey_meta_sig.get(bk)
+                                    or bk in stale_keys or bk in transient_bkeys or left_exp):
+                                dirty_bkeys.add(bk)
                     for pair in dirty_pairs:
                         bk = bkey_by_pair.get(pair)
                         if bk is not None:
                             dirty_bkeys.add(bk)
-                    if not dirty_bkeys and not stale_keys and not dirty_pairs and not inflight_now:
-                        self._last_floor_sync_meta = (True, bool(edges_by_bkey), False)
-                        return False
+                    if not dirty_bkeys and not stale_keys and not dirty_pairs:
+                        if not inflight_now:
+                            self._last_floor_sync_meta = (True, bool(edges_by_bkey), False)
+                            return False
+                        if s3d_fast:
+                            round_at_chk = round_fn() if callable(round_fn) else None
+                            if round_at_chk is not None and self.clock() >= round_at_chk:
+                                self._last_floor_sync_meta = (True, bool(edges_by_bkey), False)
+                                return False
                     delta_raw_edges = [
                         (pair, legs) for bk in dirty_bkeys for pair, legs in edges_by_bkey[bk]
                     ]
@@ -5042,15 +5069,23 @@ class Engine:
                         with self._floor_sync_lock:
                             round_at2 = round_fn() if callable(round_fn) else None
                             still_inflight = round_at2 is not None and self.clock() >= round_at2
+                            transition_transient = (
+                                s3d_fast and inflight_now and not still_inflight and bool(existing_transient)
+                            )
                             if not still_inflight:
                                 transient_cache.clear()
+                                if transition_transient or (s3d_fast and (transient_bkeys - dirty_bkeys)):
+                                    more_slides = True
                             elif transient_out:
                                 transient_cache.update(transient_out)
                             mono_now = time.monotonic()
                             last_pub = getattr(self, '_last_floor_publish_mono', 0.0)
                             publish_now = (not more_slides) or (mono_now - last_pub >= 0.05)
                             if publish_now:
-                                transient_snap = dict(transient_cache) if transient_cache else None
+                                transient_snap = (
+                                    dict(transient_cache) if transient_cache
+                                    else (dict(existing_transient) if transition_transient else None)
+                                )
                                 committed, delta_floors, pre_ep, pre_meta = self._sync_bus_floors_delta(
                                     bus=bus, now=now, delta_raw_edges=delta_raw_edges,
                                     dirty_bkeys=dirty_bkeys,
@@ -5093,15 +5128,23 @@ class Engine:
         with self._floor_sync_lock:
             round_at2 = round_fn() if (p4b_on and callable(round_fn)) else None
             still_inflight = round_at2 is not None and self.clock() >= round_at2
+            transition_transient = (
+                s3d_fast and inflight_now and not still_inflight and bool(existing_transient)
+            )
             if not still_inflight:
                 transient_cache.clear()
+                if transition_transient:
+                    more_slides = True
             elif transient_out:
                 transient_cache.update(transient_out)
             mono_now = time.monotonic()
             last_pub = getattr(self, '_last_floor_publish_mono', 0.0)
             publish_now = (not more_slides) or (mono_now - last_pub >= 0.05)
             if publish_now:
-                transient_snap = dict(transient_cache) if transient_cache else None
+                transient_snap = (
+                    dict(transient_cache) if transient_cache
+                    else (dict(existing_transient) if transition_transient else None)
+                )
                 self._sync_bus_floors(bus=bus, now=now, transient_stats=transient_snap,
                                       record_delta_ctx=delta_capable)
                 self._last_floor_publish_mono = time.monotonic()
@@ -5168,13 +5211,19 @@ class Engine:
             edges_obj, raw_edges = None, bus.floor_edges()
         edges_by_bkey = None
         bkey_by_pair = None
+        bkey_need_rev = None
         if record_delta_ctx and edges_obj is not None:
             edges_by_bkey = {}
             bkey_by_pair = {}
+            bkey_need_rev = {}
             for pair, legs in raw_edges:
-                bk, _ = self._floor_edge_key(legs)
+                bk, rev_flag = self._floor_edge_key(legs)
                 edges_by_bkey.setdefault(bk, []).append((pair, legs))
                 bkey_by_pair[pair] = bk
+                if rev_flag:
+                    bkey_need_rev[bk] = True
+                elif bk not in bkey_need_rev:
+                    bkey_need_rev[bk] = False
         key_fee_vers_box = []
         pre_bkey_epochs = None
         pre_bkey_meta = None
@@ -5234,6 +5283,7 @@ class Engine:
                 ),
                 edges_by_bkey=edges_by_bkey,
                 bkey_by_pair=bkey_by_pair,
+                bkey_need_rev=bkey_need_rev,
                 all_pairs_count=len(raw_edges),
                 bkey_epochs=pre_bkey_epochs,
                 bkey_meta_sig=pre_bkey_meta,
@@ -5442,18 +5492,31 @@ class Engine:
                 p_lo = p_hi = None
                 if (can_10m and not used_transient and not getattr(entry, 'compressed', False)
                         and entry.no_future and entry.since <= now - 600.0 and entry.until <= now):
-                    short_info = cache.hot_short_window(
-                        key, reverse, now, context=ctx, expected_token=getattr(entry, 'token', None),
-                    )
+                    if hasattr(cache, 'hot_short_window_bounded'):
+                        short_info = cache.hot_short_window_bounded(
+                            key, reverse, now, context=ctx, extend_horizon=valid,
+                            expected_token=getattr(entry, 'token', None),
+                        )
+                    else:
+                        raw_short = cache.hot_short_window(
+                            key, reverse, now, context=ctx, expected_token=getattr(entry, 'token', None),
+                        )
+                        short_info = (raw_short[0], raw_short[0], raw_short[1], raw_short[2], raw_short[3]) if raw_short is not None else None
                     if short_info is not None:
-                        b10m, v_16, valid_10m, s_rev = short_info
-                        if s_rev == entry.revision and valid_10m > now:
-                            valid = min(valid, valid_10m)
-                            eff_10m = max(bps, b10m)
-                            if abs(eff_10m) > baseline_bps_lim:
+                        b10m_lo, b10m_hi, v_16, valid_10m, s_rev = short_info
+                        # 阶段 3D.1：临期余量不足 4s 且会截短 6h 有效地板时 fail-open 跳过 10m，杜绝批量临期过期打穿跳帧；
+                        # 且仅当 10m 真正收紧了地板（hard_blocked / eff_bps 抬升 / 持续区间）时才约束 valid。
+                        if s_rev == entry.revision and valid_10m > now and not (valid_10m < valid and valid_10m - now < 4.0):
+                            eff_lo = max(bps, b10m_lo)
+                            eff_hi = max(bps, b10m_hi)
+                            used_10m = False
+                            if abs(eff_lo) > baseline_bps_lim and abs(eff_hi) > baseline_bps_lim:
                                 hard_blocked = True
+                                used_10m = True
                             else:
-                                eff_bps = eff_10m
+                                if eff_lo > bps:
+                                    eff_bps = eff_lo
+                                    used_10m = True
                                 if bq == sq:
                                     b0_ref = max(dec(0), bps)
                                     if v_16 > b0_ref:
@@ -5464,6 +5527,9 @@ class Engine:
                                             hi_safe = _nextafter_4ulp_down(raw_hi)
                                             if lo_safe < hi_safe:
                                                 p_lo, p_hi = lo_safe, hi_safe
+                                                used_10m = True
+                            if used_10m:
+                                valid = min(valid, valid_10m)
                 split = None if hard_blocked else _floor_levels_split(legs, values, now, eff_bps, snapshots)
                 if split is not None and split[3] is not None:
                     valid = min(valid, split[3])
