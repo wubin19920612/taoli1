@@ -17,12 +17,18 @@ import threading
 import time
 
 from tools.fill_sim.core import Book, dec
-from ._parse import risk_decimal_context, stage3_perf_fast_path_enabled, stage3c_perf_fast_path_enabled
+from ._parse import (
+    method_unhooked,
+    risk_decimal_context,
+    stage3_perf_fast_path_enabled,
+    stage3c_perf_fast_path_enabled,
+    stage3d_perf_fast_path_enabled,
+)
 from . import _md_layout as L
 from .md_link import MdLink, encode_json_frame
 from .md_shadow import WsShadowComparator
 from .policy import Instrument, validate_spec
-from .trigger_bus import CandidateBus, fresh_book
+from .trigger_bus import CandidateBus, _ORIG_BUS_CHECK_TOP, fresh_book
 from .ws_books import (
     ALL_URLS,
     DATA_ERRORS,
@@ -212,6 +218,41 @@ class _LazyBookView:
         view.received_mono = received_mono
         return view
 
+    @classmethod
+    def _from_levels_blob_pos(
+        cls,
+        raw_levels_blob: bytes,
+        bid_n: int,
+        ask_n: int,
+        raw_top_bid_px: bytes,
+        raw_top_ask_px: bytes,
+        factor,
+        received_at: float,
+        exchange_at: float,
+        shard_epoch: int,
+        slot_epoch: int,
+        exchange_ms: int,
+        received_mono: float,
+    ) -> '_LazyBookView':
+        view = cls.__new__(cls)
+        view._raw_bids = None
+        view._raw_asks = None
+        view._levels_blob = raw_levels_blob
+        view._bid_n = bid_n
+        view._ask_n = ask_n
+        view.raw_top_bid_px = raw_top_bid_px
+        view.raw_top_ask_px = raw_top_ask_px
+        view._factor = factor
+        view._bids = None
+        view._asks = None
+        view.received_at = received_at
+        view.exchange_at = exchange_at
+        view.shard_epoch = shard_epoch
+        view.slot_epoch = slot_epoch
+        view.exchange_ms = exchange_ms
+        view.received_mono = received_mono
+        return view
+
     def _ensure_raw_levels(self) -> None:
         if self._raw_bids is None or self._raw_asks is None:
             blob = self._levels_blob
@@ -244,6 +285,34 @@ class _LazyBookView:
     def touch_copy(
         self,
         *,
+        received_at: float,
+        exchange_at: float,
+        shard_epoch: int,
+        slot_epoch: int,
+        exchange_ms: int,
+        received_mono: float,
+    ) -> '_LazyBookView':
+        view = _LazyBookView.__new__(_LazyBookView)
+        view._raw_bids = self._raw_bids
+        view._raw_asks = self._raw_asks
+        view._levels_blob = self._levels_blob
+        view._bid_n = self._bid_n
+        view._ask_n = self._ask_n
+        view.raw_top_bid_px = self.raw_top_bid_px
+        view.raw_top_ask_px = self.raw_top_ask_px
+        view._factor = self._factor
+        view._bids = self._bids
+        view._asks = self._asks
+        view.received_at = received_at
+        view.exchange_at = exchange_at
+        view.shard_epoch = shard_epoch
+        view.slot_epoch = slot_epoch
+        view.exchange_ms = exchange_ms
+        view.received_mono = received_mono
+        return view
+
+    def _touch_copy_pos(
+        self,
         received_at: float,
         exchange_at: float,
         shard_epoch: int,
@@ -360,6 +429,7 @@ class MdBooks:
         self._lifecycle = threading.Lock()
         self._slots: dict[str, _MdSlot] = {}
         self._idx_to_key: dict[int, str] = {}
+        self._idx_to_slot: dict[int, tuple[str, _MdSlot]] = {}
         self._local_idx_seq = 0
         self._pending_adds: dict[str, Instrument] = {}
         self._lease_gen = 0
@@ -448,6 +518,7 @@ class MdBooks:
         slot = _MdSlot(idx=idx, inst=replace(inst), epoch=epoch, enabled=True)
         self._slots[key] = slot
         self._idx_to_key[idx] = key
+        self._idx_to_slot[idx] = (key, slot)
         return slot
 
     def _slot_occupied_locked(self, slot: _MdSlot) -> bool:
@@ -470,6 +541,7 @@ class MdBooks:
                 continue
             del self._slots[key]
             self._idx_to_key.pop(slot.idx, None)
+            self._idx_to_slot.pop(slot.idx, None)
             reaped = True
         return reaped
 
@@ -1643,12 +1715,16 @@ class MdBooks:
         f_top_px = L.BOOK_FLAG_TOP_PX_CHANGED
         f_depth = L.BOOK_FLAG_DEPTH_CHANGED
 
+        s3d_fast = stage3d_perf_fast_path_enabled()
         # Lock 1：单次批锁校验并更新本批全部槽视图，产出原始帧序 frame_events（绝不持锁调 bus）。
         with self._lock:
             if not self._connected:
                 return
             idx_to_key = self._idx_to_key
+            idx_to_slot = self._idx_to_slot
             slots = self._slots
+            spec_hidden = self._spec_refresh_hidden
+            from_blob_pos = _LazyBookView._from_levels_blob_pos
             session_gen = self._session_gen
             seen_non_skip: set[str] = set()
             for rec in records:
@@ -1676,12 +1752,20 @@ class MdBooks:
                     exch_at = exch_ms / 1000.0
                     revision = int(rec['revision'])
 
-                key = idx_to_key.get(idx)
-                if key is None:
-                    continue
-                slot = slots.get(key)
-                if slot is None or not slot.enabled or slot.epoch != slot_epoch:
-                    continue
+                if s3d_fast:
+                    ks = idx_to_slot.get(idx)
+                    if ks is None:
+                        continue
+                    key, slot = ks
+                    if not slot.enabled or slot.epoch != slot_epoch:
+                        continue
+                else:
+                    key = idx_to_key.get(idx)
+                    if key is None:
+                        continue
+                    slot = slots.get(key)
+                    if slot is None or not slot.enabled or slot.epoch != slot_epoch:
+                        continue
                 if not slot.ack or slot.rust_shard_epoch != rust_se:
                     continue
                 comp_se = _composite_shard_epoch(session_gen, rust_se)
@@ -1704,20 +1788,26 @@ class MdBooks:
                         ask_n = rec[10]
                         if not bid_n or not ask_n:
                             continue
-                        view = _LazyBookView.from_levels_blob(
-                            rec[13],
-                            bid_n,
-                            ask_n,
-                            rec[11],
-                            rec[12],
-                            slot.factor,
-                            received_at=recv_wall,
-                            exchange_at=exch_at,
-                            shard_epoch=comp_se,
-                            slot_epoch=slot_epoch,
-                            exchange_ms=exch_ms,
-                            received_mono=recv_mono,
-                        )
+                        if s3d_fast:
+                            view = from_blob_pos(
+                                rec[13], bid_n, ask_n, rec[11], rec[12], slot.factor,
+                                recv_wall, exch_at, comp_se, slot_epoch, exch_ms, recv_mono,
+                            )
+                        else:
+                            view = _LazyBookView.from_levels_blob(
+                                rec[13],
+                                bid_n,
+                                ask_n,
+                                rec[11],
+                                rec[12],
+                                slot.factor,
+                                received_at=recv_wall,
+                                exchange_at=exch_at,
+                                shard_epoch=comp_se,
+                                slot_epoch=slot_epoch,
+                                exchange_ms=exch_ms,
+                                received_mono=recv_mono,
+                            )
                     else:
                         raw_bids = tuple(rec['bids'])
                         raw_asks = tuple(rec['asks'])
@@ -1737,14 +1827,19 @@ class MdBooks:
                 elif kind == touch_kind:
                     if old is None or (old.shard_epoch, old.slot_epoch) != (comp_se, slot_epoch):
                         continue
-                    view = old.touch_copy(
-                        received_at=recv_wall,
-                        exchange_at=exch_at,
-                        shard_epoch=comp_se,
-                        slot_epoch=slot_epoch,
-                        exchange_ms=exch_ms,
-                        received_mono=recv_mono,
-                    )
+                    if s3d_fast:
+                        view = old._touch_copy_pos(
+                            recv_wall, exch_at, comp_se, slot_epoch, exch_ms, recv_mono,
+                        )
+                    else:
+                        view = old.touch_copy(
+                            received_at=recv_wall,
+                            exchange_at=exch_at,
+                            shard_epoch=comp_se,
+                            slot_epoch=slot_epoch,
+                            exchange_ms=exch_ms,
+                            received_mono=recv_mono,
+                        )
                 else:
                     continue
 
@@ -1758,7 +1853,8 @@ class MdBooks:
                     shadow_views.append((key, view))
                     continue
 
-                self._reveal_spec_locked(key, slot, view, now)
+                if not s3d_fast or (spec_hidden and key in spec_hidden):
+                    self._reveal_spec_locked(key, slot, view, now)
                 changed = bool(rflags & f_changed) or old is None
                 top_px_changed = bool(rflags & f_top_px) or old is None
                 depth_changed = bool(rflags & f_depth) or old is None
@@ -1792,6 +1888,10 @@ class MdBooks:
         check_top_fn = bus.check_top
         has_expired_floor_fn = bus.has_expired_floor
         has_active_fn = bus.has_active
+        fast_check_top = (
+            s3d_fast and isinstance(bus, CandidateBus)
+            and method_unhooked(bus, 'check_top', _ORIG_BUS_CHECK_TOP)
+        )
         for ev in frame_events:
             key = ev[0]
             if key is None:
@@ -1799,9 +1899,10 @@ class MdBooks:
                 skip_candidates.pop(ev[1], None)
                 continue
             _, old, view, changed, depth_changed, skip_clean, skip_top = ev
-            ct0 = perf_ns()
-            check_top_fn(key, old, view, now)
-            self._stage_check_top_ns += max(0, perf_ns() - ct0)
+            if not fast_check_top or (bus._hedge_key is not None and key == bus._hedge_key):
+                ct0 = perf_ns()
+                check_top_fn(key, old, view, now)
+                self._stage_check_top_ns += max(0, perf_ns() - ct0)
 
             if s3c_fast:
                 if (skip_clean or skip_top) and key not in batch_updates:

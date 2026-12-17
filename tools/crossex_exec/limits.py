@@ -13,7 +13,8 @@ from . import ownership as ownership_module
 from . import position_values as position_values_module
 from . import program_risk as program_risk_module
 from ._parse import (MISSING, decimal_context_key, has_fill_evidence, method_unhooked,
-                     risk_decimal_context, strict_json_eq, validate_pair_books_sides)
+                     risk_decimal_context, stage3d_perf_fast_path_enabled, strict_json_eq,
+                     validate_pair_books_sides)
 from .background import _PublishedSnapshotProof
 from .external_fx import MAX_AGE, NATIVE_USD, require_fresh_fx
 from .stops import StopLocks
@@ -25,12 +26,14 @@ from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS, _ORIG_REQUIRE_PROGRAM_
                            valid_order_timestamp_ms)
 from .external import ExternalRegistry, _ORIG_EXT_RECORDS, route_symbol
 from .ownership import MAKER_RESERVED_PHASES, ProgramOwnership
-from .storage import (_EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
-                      _ORIG_STORE_ITER_ORDERS, _ORIG_STORE_ITER_ORDERS_READONLY, _ORIG_STORE_ITER_PAIRS,
+from .storage import (Store, _EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
+                      _ORIG_STORE_GET_OPEN_SLOT, _ORIG_STORE_ITER_ORDERS,
+                      _ORIG_STORE_ITER_ORDERS_READONLY, _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_ORDER, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_PAGES, _ORIG_STORE_PAIRS,
-                      _ORIG_STORE_CACHED_META, _ORIG_STORE_META, _ORIG_STORE_META_WITH_REVISION,
-                      _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL)
+                      _ORIG_STORE_READ_SNAPSHOT, _ORIG_STORE_CACHED_META, _ORIG_STORE_META,
+                      _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_IF_CHANGED,
+                      _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL)
 
 _ORIG_PROGRAM_OWNERSHIP_SPLIT = ProgramOwnership.split
 _ORIG_JOURNAL_POSITIONS = ownership_module.journal_positions
@@ -572,23 +575,131 @@ class HardLimits:
         unhooked_iter_pairs = method_unhooked(self.store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
         unhooked_orders = hasattr(self.store, 'orders_version') and unhooked_exp_rows and unhooked_iter_orders
         use_exposure_rows = hasattr(self.store, 'exposure_rows') and unhooked_iter_orders
+        def _check_proof_ttl(sample):
+            cap_at = snapshot.get('captured_at')
+            try:
+                if cap_at is None or isinstance(cap_at, bool):
+                    raise ValueError('account_snapshot_stale')
+                sample_d = dec(sample)
+                if not 0 <= sample_d - dec(cap_at) <= 10:
+                    raise ValueError('account_snapshot_stale')
+                return sample_d
+            except (TypeError, ValueError, ArithmeticError):
+                raise ValueError('account_snapshot_stale') from None
+
+        fast_now = _MISSING
+        fast_now_d = None
+        with risk_decimal_context(rounding=ROUND_CEILING):
+            dec_ctx = decimal_context_key()
+            cached_fast = self._exposure_full_cache
+            # 阶段 3D WP-9A：在 risk_decimal_context(ROUND_CEILING) 内、进入 read_snapshot() 之前执行单条原子 SELECT，
+            # 命中热缓存直接返回，彻底消除每候选开关 PRAGMA query_only=ON/OFF 引发的 sqlite3ExpirePreparedStatements 雪崩。
+            if (stage3d_perf_fast_path_enabled()
+                    and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
+                    and cached_fast is not None and cached_fast[1] is snapshot
+                    and intent is None and price_overrides is None and used_fx_coins is None
+                    and self._active_fx_coins is None
+                    and type(_proof) is _PublishedSnapshotProof
+                    and isinstance(self.store, Store)
+                    and type(snapshot.get('snapshot_version')) is int
+                    and unhooked_iter_orders and unhooked_exp_rows and unhooked_iter_pairs
+                    and method_unhooked(self.store, 'read_snapshot', _ORIG_STORE_READ_SNAPSHOT)
+                    and method_unhooked(self.store, 'get_open_slot', _ORIG_STORE_GET_OPEN_SLOT)
+                    and method_unhooked(self.store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
+                    and method_unhooked(self.store, '_pages', _ORIG_STORE_PAGES)
+                    and method_unhooked(self.store, 'pairs', _ORIG_STORE_PAIRS)
+                    and method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+                    and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                    and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                    and method_unhooked(self.store, 'cached_meta', _ORIG_STORE_CACHED_META)
+                    and method_unhooked(self.store, 'order', _ORIG_STORE_ORDER)
+                    and method_unhooked(self.store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
+                    and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                    and position_values_module.usd_value is _ORIG_USD_VALUE
+                    and position_values_module.notional_values is _ORIG_NOTIONAL_VALUES
+                    and position_values_module.quote_band is _ORIG_QUOTE_BAND
+                    and external_fx_module.checked_quote is _ORIG_CHECKED_QUOTE
+                    and program_risk_module.program_notionals is _ORIG_PROGRAM_NOTIONALS
+                    and ExternalRegistry._records_bundle is _ORIG_EXT_RECORDS_BUNDLE
+                    and ProgramOwnership._records_bundle is _ORIG_EXT_RECORDS_BUNDLE
+                    and notional_values is _ORIG_NOTIONAL_VALUES and usd_value is _ORIG_USD_VALUE
+                    and program_notionals is _ORIG_PROGRAM_NOTIONALS
+                    and ownership_module.journal_positions is _ORIG_JOURNAL_POSITIONS
+                    and ProgramOwnership.split is _ORIG_PROGRAM_OWNERSHIP_SPLIT
+                    and ProgramOwnership.records is _ORIG_EXT_RECORDS
+                    and ExternalRegistry.records is _ORIG_EXT_RECORDS):
+                db_fast = getattr(self.store, 'db', None)
+                if db_fast is not None:
+                    with self.store.lock:
+                        denied_until = getattr(self.store, '_data_version_auth_denied_until', 0.0)
+                        if (not self.store.closed and not self.store._rollback_poisoned
+                                and self.store._read_snapshot_depth == 0
+                                and not self.store._in_store_txn
+                                and not db_fast.in_transaction
+                                and not self.store._pending_audit_events
+                                and (not denied_until or time.monotonic() >= denied_until)
+                                and _proof.valid(snapshot, store=self.store)):
+                            fast_row = None
+                            try:
+                                fast_row = db_fast.execute("""
+                                    SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0),
+                                           coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0),
+                                           coalesce((SELECT rev FROM meta_revision WHERE key='external_contracts'), 0),
+                                           coalesce((SELECT rev FROM meta_revision WHERE key='program_crash_claims'), 0),
+                                           coalesce((SELECT rev FROM meta_revision WHERE key='account_snapshot_version'), 0),
+                                           data_version,
+                                           (SELECT value FROM main.meta WHERE key='account_snapshot_error'),
+                                           (SELECT value FROM main.meta WHERE key='account_snapshot_version'),
+                                           (SELECT value FROM main.meta WHERE key='open_slot'),
+                                           (SELECT 1 FROM main.meta WHERE key='external_contracts')
+                                    FROM pragma_data_version
+                                """).fetchone()
+                            except Exception:
+                                fast_row = None
+                            if fast_row is not None:
+                                fast_key = None
+                                try:
+                                    err_val = json.loads(fast_row[6]) if fast_row[6] is not None else None
+                                    persisted_sv = json.loads(fast_row[7]) if fast_row[7] is not None else None
+                                    slot_val = json.loads(fast_row[8]) if fast_row[8] is not None else None
+                                    if (not err_val and type(persisted_sv) is int
+                                            and persisted_sv == snapshot['snapshot_version']
+                                            and (slot_val is None or isinstance(slot_val, dict))):
+                                        if self.scope == 'program':
+                                            fast_ps = True
+                                        else:
+                                            psc = self._program_scope_cache
+                                            fast_ps = (
+                                                psc[2]
+                                                if (psc is not None and psc[0] is self.store
+                                                    and psc[1] == (fast_row[2], fast_row[9] is not None))
+                                                else None
+                                            )
+                                        if fast_ps is not None:
+                                            fast_key = (
+                                                self.store, snapshot['snapshot_version'], *fast_row[:6],
+                                                (slot_val or {}).get('owner_pair_id'),
+                                                (slot_val or {}).get('reserved_usd'),
+                                                db_fast.total_changes, bool(fast_ps), dec_ctx,
+                                            )
+                                except Exception:
+                                    fast_key = None
+                                cached_now = self._exposure_full_cache
+                                if (fast_key is not None and cached_now is not None
+                                        and cached_now[0] == fast_key and cached_now[1] is snapshot):
+                                    fast_now = self.clock()
+                                    fast_now_d = _check_proof_ttl(fast_now)
+                                    if (cached_now[2] <= fast_now_d
+                                            and all(at <= received <= fast_now_d and 0 <= fast_now_d - at <= MAX_AGE
+                                                    for at, received in cached_now[3])):
+                                        return cached_now[4]
+
         snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
         with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
             slot = self.store.get_open_slot() if hasattr(self.store, 'get_open_slot') else None
-            now = _MISSING
-            now_d = None
+            now = fast_now
+            now_d = fast_now_d
             _immutable_snapshot = False
-            def _check_proof_ttl(sample):
-                cap_at = snapshot.get('captured_at')
-                try:
-                    if cap_at is None or isinstance(cap_at, bool):
-                        raise ValueError('account_snapshot_stale')
-                    sample_d = dec(sample)
-                    if not 0 <= sample_d - dec(cap_at) <= 10:
-                        raise ValueError('account_snapshot_stale')
-                    return sample_d
-                except (TypeError, ValueError, ArithmeticError):
-                    raise ValueError('account_snapshot_stale') from None
             if type(_proof) is _PublishedSnapshotProof:
                 if not _proof.valid(snapshot, store=self.store):
                     raise ValueError('account_snapshot_superseded')
@@ -649,8 +760,9 @@ class HardLimits:
                                 db.total_changes, bool(self.program_scope), dec_ctx)
                 cached = self._exposure_full_cache
                 if full_key is not None and cached is not None and cached[0] == full_key and cached[1] is snapshot:
-                    now = self.clock()
-                    now_d = _check_proof_ttl(now)
+                    if now is _MISSING:
+                        now = self.clock()
+                        now_d = _check_proof_ttl(now)
                     if (cached[2] <= now_d
                             and all(at <= received <= now_d and 0 <= now_d - at <= MAX_AGE
                                     for at, received in cached[3])):

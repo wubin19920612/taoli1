@@ -1927,3 +1927,5 @@ def authorize_reserved_hedge(store, limits, snapshot, pair, hedge_intent, now, *
 
 
 _ORIG_QUOTE_MAKER = quote_maker
+_ORIG_CHECK_OPEN_TICK_BPS = check_open_tick_bps
+_ORIG_MAX_OPEN_TICK_BPS = max_open_tick_bps

@@ -31,6 +31,7 @@ from ._parse import (
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
+    stage3d_perf_fast_path_enabled,
     strict_json_loads as _strict_json_loads,
 )
 from .baseline import (
@@ -880,14 +881,18 @@ def _touch_proof_key(proofs, key, recent):
 
 def _touch_inner_proof(proofs, key, recent, proof):
     if len(recent) > 1 and next(reversed(recent)) != proof:
-        updated = dict(recent)
-        updated[proof] = updated.pop(proof)
-        if isinstance(proofs, OrderedDict):
-            proofs[key] = updated
-            proofs.move_to_end(key)
+        if stage3d_perf_fast_path_enabled():
+            recent[proof] = recent.pop(proof)
+            _touch_proof_key(proofs, key, recent)
         else:
-            proofs.pop(key, None)
-            proofs[key] = updated
+            updated = dict(recent)
+            updated[proof] = updated.pop(proof)
+            if isinstance(proofs, OrderedDict):
+                proofs[key] = updated
+                proofs.move_to_end(key)
+            else:
+                proofs.pop(key, None)
+                proofs[key] = updated
     else:
         _touch_proof_key(proofs, key, recent)
 
@@ -945,10 +950,12 @@ def _window_proven(proofs, key, previous):
         return False
 
 
-def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_insert=None):
+def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_insert=None,
+                           single_slot=False):
     # Keep a few exact bounds: an in-flight round and an on-demand read may
     # advance independently. A narrow read cannot certify a wider entry.
     proof = (revision, until)
+    s3d_fast = stage3d_perf_fast_path_enabled()
     with _WINDOW_PROOF_LOCK:
         diag = getattr(proofs, '_diag', None)
         recent = proofs.get(key)
@@ -956,15 +963,20 @@ def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_
             if since >= recent[proof]:
                 _touch_inner_proof(proofs, key, recent, proof)
                 return
-            updated = dict(recent)
-            updated.pop(proof, None)
-            updated[proof] = since
-            if isinstance(proofs, OrderedDict):
-                proofs[key] = updated
-                proofs.move_to_end(key)
+            if s3d_fast:
+                recent.pop(proof, None)
+                recent[proof] = since
+                _touch_proof_key(proofs, key, recent)
             else:
-                proofs.pop(key, None)
-                proofs[key] = updated
+                updated = dict(recent)
+                updated.pop(proof, None)
+                updated[proof] = since
+                if isinstance(proofs, OrderedDict):
+                    proofs[key] = updated
+                    proofs.move_to_end(key)
+                else:
+                    proofs.pop(key, None)
+                    proofs[key] = updated
             if hasattr(proofs, '_mutation_seq'):
                 proofs._mutation_seq += 1
             return
@@ -982,6 +994,26 @@ def _remember_window_proof(proofs, key, revision, since, until, *, max_keys_for_
                 if diag is not None:
                     diag['key_evict'] = diag.get('key_evict', 0) + 1
             proofs[key] = {proof: since}
+            if hasattr(proofs, '_mutation_seq'):
+                proofs._mutation_seq += 1
+        elif s3d_fast and single_slot:
+            # zero_empty 键（无任何样本且永不进 WindowCache）单槽原地覆盖最新 (rev, until)，零 slot_evict 与零 dict 重建。
+            recent.clear()
+            recent[proof] = since
+            _touch_proof_key(proofs, key, recent)
+            if hasattr(proofs, '_mutation_seq'):
+                proofs._mutation_seq += 1
+        elif s3d_fast:
+            keep = max(0, _WINDOW_PROOF_PER_KEY_LIMIT - 1)
+            evicted = max(0, len(recent) - keep)
+            if evicted:
+                for _ in range(evicted):
+                    recent.pop(next(iter(recent)))
+                if diag is not None:
+                    diag['slot_evict'] = diag.get('slot_evict', 0) + evicted
+            if _WINDOW_PROOF_PER_KEY_LIMIT > 0:
+                recent[proof] = since
+            _touch_proof_key(proofs, key, recent)
             if hasattr(proofs, '_mutation_seq'):
                 proofs._mutation_seq += 1
         else:
@@ -1630,13 +1662,29 @@ class Store(PublicStore):
                 return None
             try:
                 row = self.db.execute('PRAGMA data_version').fetchone()
+                if row is None or type(row[0]) is not int:
+                    return None
+                attached = None
+                db_list = self.db.execute('PRAGMA database_list').fetchall()
+                for db_entry in db_list:
+                    name = db_entry[1]
+                    if name not in ('main', 'temp'):
+                        qname = name.replace('"', '""')
+                        adv = self.db.execute(f'PRAGMA "{qname}".data_version').fetchone()
+                        asv = self.db.execute(f'PRAGMA "{qname}".schema_version').fetchone()
+                        if (adv is None or len(adv) != 1 or type(adv[0]) is not int
+                                or asv is None or len(asv) != 1 or type(asv[0]) is not int):
+                            return None
+                        if attached is None:
+                            attached = []
+                        attached.append((name, adv[0], asv[0]))
             except sqlite3.DatabaseError as err:
                 if self._is_auth_denied_error(err):
                     self._data_version_auth_denied_until = time.monotonic() + 1.0
                 raise
-            if row is None or type(row[0]) is not int:
-                return None
             self._data_version_auth_denied_until = 0.0
+            if attached is not None:
+                return self.db, row[0], self.db.total_changes, tuple(attached)
             return self.db, row[0], self.db.total_changes
 
     def indep_reject_key_token(self, baseline_key):
@@ -5321,9 +5369,10 @@ class BaselineReader:
             # Probe future bounds in bulk; publish only after validating the returned rows.
             if zero_verified is not None:
                 proof_cap = _effective_window_proof_limit() - 2048
+                s3d_single = stage3d_perf_fast_path_enabled()
                 for key in zero_empty:
                     _remember_window_proof(self._no_future_after, key, revisions[key], since, until,
-                                           max_keys_for_insert=proof_cap)
+                                           max_keys_for_insert=proof_cap, single_slot=s3d_single)
             candidates = revisions.keys() - sub_set
             if zero_verified is not None:
                 candidates -= zero_empty
@@ -5365,3 +5414,4 @@ _ORIG_STORE_CHECKPOINT_WAL = Store.checkpoint_wal
 _ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
 _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
+_ORIG_STORE_GET_OPEN_SLOT = Store.get_open_slot

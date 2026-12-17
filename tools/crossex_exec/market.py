@@ -10,12 +10,14 @@ import time
 import threading
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from ._parse import stage3c_perf_fast_path_enabled
+from ._parse import (shared_public_ssl_context, stage3c_perf_fast_path_enabled,
+                     stage3d_perf_fast_path_enabled)
 from tools.fill_sim.core import Market, dec
 from tools.fill_sim.exchanges import endpoint, parse_spec, parse_book, exact, check_response
 from tools.fill_sim.funding import funding_urls, parse_funding
 from tools.fill_sim.network import (DNS_RESOLVER, DeadlineSocket, Limiter, PublicClient,
-                                    connect_addresses, remaining_timeout)
+                                    connect_addresses, get_json as _fill_sim_get_json,
+                                    remaining_timeout)
 from tools.fill_sim.scheduler import RequestQueue, DaemonPool
 from .policy import mapped_instrument
 from .baseline import BATCH_URLS, FRESH_SECONDS, parse_tickers, supported_base
@@ -40,20 +42,122 @@ REST_FUNDING_TTL = 180
 OI_DATA_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError, ArithmeticError)
 DEX_EXCHANGES = frozenset(('hyperliquid', 'lighter'))
 _DEX_MAX_BODY = 8 * 1024 * 1024
-_DEX_SSL_CONTEXT = None
-_DEX_SSL_LOCK = threading.Lock()
+
+
+class _TrackedCatalogDict(dict):
+    """带单调写版本号的普通 dict 子类：完全兼容 isinstance(..., dict) 与原地修改，任何变异立即递增 _gen 失效衍生索引。"""
+    __slots__ = ('_gen',)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._gen = 0
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._gen += 1
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._gen += 1
+
+    def pop(self, *args):
+        existed = bool(args) and args[0] in self
+        result = super().pop(*args)
+        if existed:
+            self._gen += 1
+        return result
+
+    def popitem(self):
+        result = super().popitem()
+        self._gen += 1
+        return result
+
+    def clear(self):
+        if self:
+            super().clear()
+            self._gen += 1
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._gen += 1
+
+    def setdefault(self, key, default=None):
+        existed = key in self
+        result = super().setdefault(key, default)
+        if not existed:
+            self._gen += 1
+        return result
+
+    def __ior__(self, other):
+        result = super().__ior__(other)
+        self._gen += 1
+        return result
 
 
 def _dex_ssl_context():
-    global _DEX_SSL_CONTEXT
-    ctx = _DEX_SSL_CONTEXT
-    if ctx is None:
-        with _DEX_SSL_LOCK:
-            ctx = _DEX_SSL_CONTEXT
-            if ctx is None:
-                ctx = ssl.create_default_context()
-                _DEX_SSL_CONTEXT = ctx
-    return ctx
+    return shared_public_ssl_context()
+
+
+def _public_http_json(url, headers=None, timeout=3, total_timeout=8, clock=time.monotonic, resolver=None):
+    """零触碰 fill_sim 的公有 HTTP/HTTPS JSON 拉取器：100% 复刻 fill_sim.network.get_json 契约，HTTPS 复用只读共享 SSLContext。"""
+    if not stage3d_perf_fast_path_enabled():
+        return _fill_sim_get_json(url, headers=headers, timeout=timeout, total_timeout=total_timeout,
+                                  clock=clock, resolver=resolver)
+    parsed = urlsplit(url)
+    if parsed.scheme not in ('https', 'http') or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError('invalid_http_url')
+    deadline = clock() + total_timeout
+    addresses = (resolver or DNS_RESOLVER).resolve(parsed.hostname, deadline)
+    if parsed.scheme == 'https':
+        port = parsed.port if parsed.port is not None else http.client.HTTPSConnection.default_port
+        conn = http.client.HTTPSConnection(
+            parsed.hostname, port,
+            timeout=remaining_timeout(deadline, timeout, clock),
+            context=shared_public_ssl_context(),
+        )
+    else:
+        port = parsed.port if parsed.port is not None else http.client.HTTPConnection.default_port
+        conn = http.client.HTTPConnection(
+            parsed.hostname, port,
+            timeout=remaining_timeout(deadline, timeout, clock),
+        )
+    conn._create_connection = lambda address, *args: connect_addresses(
+        addresses, address[1], deadline, timeout, clock)
+    response = None
+    try:
+        conn.connect()
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError('request_deadline')
+        conn.sock.settimeout(min(timeout, remaining))
+        conn.request('GET', (parsed.path or '/') + ('?' + parsed.query if parsed.query else ''),
+                     headers={'User-Agent': 'taoli1-fill-sim/1', 'Connection': 'close', **(headers or {})})
+        response = http.client.HTTPResponse(DeadlineSocket(conn.sock, deadline, timeout, clock), method='GET')
+        response.begin()
+        if response.status != 200:
+            raise HTTPError(url, response.status, 'http_error', response.headers, None)
+        body = bytearray()
+        while True:
+            chunk = response.read1(65536)
+            if clock() >= deadline:
+                raise TimeoutError('request_deadline')
+            if not chunk:
+                if response.length not in (None, 0):
+                    raise http.client.IncompleteRead(bytes(body), response.length)
+                break
+            body.extend(chunk)
+            if len(body) > 8 * 1024 * 1024:
+                raise ValueError('response_too_large')
+        result = json.loads(body)
+        if clock() >= deadline:
+            raise TimeoutError('request_deadline')
+        return result
+    except TimeoutError:
+        raise TimeoutError('request_deadline') from None
+    finally:
+        if response is not None:
+            response.close()
+        conn.close()
 
 
 def lighter_funding_history_url(market_id: int, now: float) -> str:
@@ -350,13 +454,16 @@ def turnover(m,data):
 class MarketData:
     def __init__(self,store,clock=time.time,client=None,*,dex_post=None,dex_get=None):
         self.store,self.clock=store,clock
-        self.client=client or PublicClient(Limiter(state=store.meta('public_limiter'),opening_book_reserve=True))
+        self.client=client or PublicClient(
+            Limiter(state=store.meta('public_limiter'),opening_book_reserve=True),
+            transport=_public_http_json,
+        )
         self.queue=RequestQueue(self.client,clock)
         self.pool=DaemonPool(max_workers=4,thread_name_prefix='exec-public')
         # Only opening depth uses these workers. Both queues admit through the same limiter.
         self.opening_queue=RequestQueue(self.client,clock,record_timing=True)
         self.opening_pool=DaemonPool(max_workers=2,thread_name_prefix='exec-opening-book')
-        self.mapping={}
+        self.mapping=_TrackedCatalogDict()
         self.catalog_errors={}
         self._pump_lock=threading.Lock()
         self._mapping_lock=threading.Lock()
@@ -695,7 +802,7 @@ class MarketData:
     def publish_mapping(self,mapped,errors):
         with self.store.lock, self._mapping_lock:
             if not self.closed:
-                self.mapping=dict(mapped)
+                self.mapping=_TrackedCatalogDict(mapped)
                 self.catalog_errors=dict(errors)
                 self.store.set_meta('mapping',dict(at=self.clock(),errors=errors,
                                                    instruments={k:v.dump() for k,v in self.mapping.items()}))

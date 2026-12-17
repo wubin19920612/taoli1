@@ -5,8 +5,11 @@ Trade history proves quantity changes and checks account-book PnL/fees. The
 account book is the single cash source, so trades are not counted a second time.
 """
 from collections import defaultdict
+from types import MappingProxyType
+from weakref import WeakKeyDictionary
 
 from tools.fill_sim.core import dec, day
+from ._parse import decimal_context_key, method_unhooked, stage3d_perf_fast_path_enabled, strict_json_eq
 from .external import ExternalUnverifiable, plain, route_symbol, digest, canonical_json
 from .external_fx import NATIVE_USD, quote_band, upper_contribution
 from .program_risk import journal_pnl, journal_fingerprint
@@ -15,10 +18,40 @@ from .position_values import key_currency, usd_value
 from .funding import (funding_positions, funding_continuity, daily_continuity,
                       certify_daily, crossex_post_close_funding_keys)
 from .cash_identity import cash_identity, program_contract_identity
+from .storage import (
+    Store,
+    _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
+    _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_ITER_ORDERS_IMPL,
+    _ORIG_STORE_ITER_ORDERS_READONLY,
+    _ORIG_STORE_PAGES,
+    _ORIG_STORE_SAVE_ORDER,
+    readonly_non_excluded_orders,
+)
 
 BITGET_FUNDING = frozenset(('CONTRACT_MAIN_SETTLE_FEE_USER_IN','CONTRACT_MAIN_SETTLE_FEE_USER_OUT'))
 BITGET_TRADING = frozenset(('OPEN_LONG','OPEN_SHORT','CLOSE_LONG','CLOSE_SHORT','BUY_DEAL','SELL_DEAL'))
 CONVERSION_SYMBOL = 'HYPERLIQUID_CONVERT_USDC_USDT'
+_EXT_ACCOUNTING_ORDER_CACHE = WeakKeyDictionary()
+_ORIG_EA_REPLAY_PAIR_CASHFLOWS = replay_pair_cashflows
+_ORIG_EA_ROUTE_SYMBOL = route_symbol
+_ORIG_EA_PROGRAM_CONTRACT_IDENTITY = program_contract_identity
+
+
+def _ea_orders_cache_eligible(store):
+    return (
+        stage3d_perf_fast_path_enabled()
+        and isinstance(store, Store)
+        and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+        and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+        and method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY)
+        and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+        and method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+        and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+        and replay_pair_cashflows is _ORIG_EA_REPLAY_PAIR_CASHFLOWS
+        and route_symbol is _ORIG_EA_ROUTE_SYMBOL
+        and program_contract_identity is _ORIG_EA_PROGRAM_CONTRACT_IDENTITY
+    )
 
 
 def capital_transfer(row, *, bitget=False):
@@ -97,22 +130,52 @@ def program_activity(store,activity,captured,anchor=None):
         raise ValueError('history_coverage')
     owned={}
     expected,actual=defaultdict(lambda:dec(0)),defaultdict(lambda:dec(0))
-    pairs = defaultdict(list)
-    for row in store.iter_orders(exclude_states=('SHADOW','UNSENT')):
-        key=route_symbol(row['instrument'])
-        owned[key]=program_contract_identity(row['instrument']) if key[0]=='crossex' else None
-        if row['state'] not in ('TERMINAL','REJECTED') or row.get('accounting_pending'):
-            raise ValueError('program_accounting_pending')
-        quantity=dec(row.get('filled',0))
-        if quantity and row.get('vwap') is None:
-            raise ValueError('program_accounting_pending')
-        pairs[row['pair_id']].append(row)
-    for orders in pairs.values():
-        for row, at, value in replay_pair_cashflows(orders):
-            if value and not row.get('fills_detail') and row.get('fill_ms') is None:
-                raise ValueError('program_cash_time_unknown')
+    use_cache = _ea_orders_cache_eligible(store)
+    ver = store.orders_full_version() if use_cache else None
+    cache_key = (ver, decimal_context_key()) if ver is not None else None
+    cached_hit = None
+    if cache_key is not None:
+        with store.lock:
+            entry = _EXT_ACCOUNTING_ORDER_CACHE.get(store)
+        if entry is not None and entry[0] == cache_key:
+            cached_hit = entry[1]
+    if cached_hit is not None:
+        owned, cached_flows = cached_hit
+        for sym_key, at, value in cached_flows:
             if start <= at <= end:
-                expected[route_symbol(row['instrument'])] += value
+                expected[sym_key] += value
+    else:
+        pairs = defaultdict(list)
+        orders_iter = (readonly_non_excluded_orders(store) if use_cache
+                       else store.iter_orders(exclude_states=('SHADOW','UNSENT')))
+        for row in orders_iter:
+            key=route_symbol(row['instrument'])
+            owned[key]=program_contract_identity(row['instrument']) if key[0]=='crossex' else None
+            if row['state'] not in ('TERMINAL','REJECTED') or row.get('accounting_pending'):
+                raise ValueError('program_accounting_pending')
+            quantity=dec(row.get('filled',0))
+            if quantity and row.get('vwap') is None:
+                raise ValueError('program_accounting_pending')
+            pairs[row['pair_id']].append(row)
+        replayed = [] if cache_key is not None else None
+        for orders in pairs.values():
+            for row, at, value in replay_pair_cashflows(orders):
+                if value and not row.get('fills_detail') and row.get('fill_ms') is None:
+                    raise ValueError('program_cash_time_unknown')
+                sym_key = route_symbol(row['instrument'])
+                if replayed is not None:
+                    replayed.append((sym_key, at, value))
+                if start <= at <= end:
+                    expected[sym_key] += value
+        if cache_key is not None:
+            frozen_owned = MappingProxyType(dict(owned))
+            flows_tuple = tuple(replayed)
+            with store.lock:
+                cur_ver = store.orders_full_version()
+                if cur_ver == ver:
+                    prev = _EXT_ACCOUNTING_ORDER_CACHE.get(store)
+                    if prev is None or prev[0][0][1:] != ver[1:] or ver[0] >= prev[0][0][0]:
+                        _EXT_ACCOUNTING_ORDER_CACHE[store] = (cache_key, (frozen_owned, flows_tuple))
     funding=new_funding=dec(0)
     def is_new(name,identity):
         return anchor is not None and identity not in anchor['history_index'][name]
@@ -415,10 +478,25 @@ class ExternalAccounting:
                 native[coin]+=sign*amount
                 if amount and coin not in NATIVE_USD:
                     required.add(coin)
-        owned={}
-        for row in self.store.iter_orders(exclude_states=('SHADOW','UNSENT')):
-            key=route_symbol(row['instrument'])
-            owned[key]=program_contract_identity(row['instrument']) if key[0]=='crossex' else None
+        owned = None
+        if _ea_orders_cache_eligible(self.store):
+            ea_ver = self.store.orders_full_version()
+            if ea_ver is not None:
+                ea_key = (ea_ver, decimal_context_key())
+                with self.store.lock:
+                    ea_cached = _EXT_ACCOUNTING_ORDER_CACHE.get(self.store)
+                if ea_cached is not None and ea_cached[0] == ea_key:
+                    owned = ea_cached[1][0]
+            if owned is None:
+                owned = {}
+                for row in readonly_non_excluded_orders(self.store):
+                    key=route_symbol(row['instrument'])
+                    owned[key]=program_contract_identity(row['instrument']) if key[0]=='crossex' else None
+        else:
+            owned={}
+            for row in self.store.iter_orders(exclude_states=('SHADOW','UNSENT')):
+                key=route_symbol(row['instrument'])
+                owned[key]=program_contract_identity(row['instrument']) if key[0]=='crossex' else None
         epoch=int(anchor['captured_at']*1000)
         funding=dec(0)
         ledger=defaultdict(lambda:dec(0))
@@ -560,13 +638,21 @@ class ExternalAccounting:
                     or result['program_journal']!=journal_fingerprint(self.store)
                     or not 0<=self.clock()-captured<=10):
                 raise ValueError('external_snapshot_superseded')
-            self.store.set_meta('external_equity_anchor',anchor)
+            if stage3d_perf_fast_path_enabled():
+                if initial or not strict_json_eq(anchor, original_anchor):
+                    self.store.set_meta('external_equity_anchor',anchor)
+            else:
+                self.store.set_meta('external_equity_anchor',anchor)
             self.store.set_meta('external_income',result)
             self.store.set_meta('external_activity',plain(activity))
             if history!=prior_history:
                 self.store.set_meta('external_verified_history',history)
             self.store.set_meta('funding_checkpoint',checkpoint)
-            self.store.set_meta('program_daily_upnl',baseline)
+            if stage3d_perf_fast_path_enabled():
+                if not strict_json_eq(baseline, self.store.meta('program_daily_upnl')):
+                    self.store.set_meta('program_daily_upnl',baseline)
+            else:
+                self.store.set_meta('program_daily_upnl',baseline)
             if not last or captured>=last['captured_at']:
                 self.store.set_meta('program_last_upnl',dict(upnl=str(floating),
                     positions=projection['upnl_by_position'],captured_at=captured))

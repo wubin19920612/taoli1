@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, getcontext
 import math
 import os
+from statistics import median
 import sys
 import threading
 import zlib
@@ -783,3 +784,62 @@ class WindowCache:
                                                 charge=entry.charge+extra)
                 self.bytes += extra
                 self._short_view_keys.add(key)
+
+    def hot_short_window(self, key, reverse, now, *, context, expected_token=None):
+        """阶段 3D WP-9B：对未压缩热键复用或就地构造精确 10m ShortView，返回 (b10m, v_16, valid_10m, revision) 或 None。"""
+        since = now - 600.0
+        with self.lock:
+            entry = self.entries.get(key)
+            if (entry is None or entry.compressed or not entry.no_future
+                    or not entry.stamps_bytes or entry.context != context
+                    or entry.since > since or entry.until > now):
+                return None
+            if expected_token is not None and entry.token is not expected_token:
+                return None
+            rec = self._short_at.get(key)
+            last = rec[1] if (rec is not None and rec[0] is entry.stamps_bytes) else entry.short_at
+            if last is not None and now < last:
+                return None
+            stamps = memoryview(entry.stamps_bytes).cast('d')
+            n_stamps = len(stamps)
+            lo = bisect_left(stamps, since)
+            hi = bisect_right(stamps, now)
+            # 严守 Carbon [P0-3]：必须 hi == len(stamps) 杜绝未来样本滑入，且扣减 1e-5s（~42 ULP）防 float64 边界漂移。
+            if hi != n_stamps or hi - lo < 16:
+                return None
+            last_at = stamps[hi - 1]
+            if not (0.0 <= now - last_at <= 60.0):
+                return None
+            valid_10m = min(stamps[lo] + 600.0, last_at + 60.0) - 1e-5
+            if not (math.isfinite(valid_10m) and valid_10m > now):
+                return None
+            view = entry.short_views[reverse]
+            if view is not None and (view.lo, view.hi) == (lo, hi) and len(view.values) >= 16:
+                return view.median, view.values[-16], valid_10m, entry.revision
+            snap = entry
+        # 锁外解码至多 ~20 条 10m 样本并与 short_window_assessment 完全同源写入 ShortView。
+        try:
+            if snap.offsets_bytes:
+                off = memoryview(snap.offsets_bytes).cast('I')
+                k_start = off[lo] - snap.base_off
+                k_end = off[hi] - snap.base_off - 1
+                kept_vals = snap.payload[k_start:k_end].decode('ascii').split('\n')
+            else:
+                _, all_vals = snap.columns()
+                kept_vals = all_vals[lo:hi]
+            if len(kept_vals) != hi - lo or len(kept_vals) < 16:
+                return None
+            values = [Decimal(v) for v in kept_vals]
+            if reverse:
+                values = [(1 / (1 + v / 10000) - 1) * 10000 for v in values]
+            if not all(v.is_finite() for v in values):
+                return None
+            ordered = tuple(sorted(values))
+            n_ord = len(ordered)
+            b10m = median(ordered[(n_ord - 1) // 2:n_ord // 2 + 1])
+            if not b10m.is_finite():
+                return None
+        except (ValueError, TypeError, ArithmeticError, UnicodeDecodeError, IndexError):
+            return None
+        self.put_short_view(key, snap, reverse, lo, hi, now, ordered, b10m)
+        return b10m, ordered[-16], valid_10m, snap.revision

@@ -5,6 +5,8 @@ import copy
 import json
 import math
 import os
+import ssl
+import threading
 
 from tools.fill_sim.core import dec
 
@@ -27,6 +29,39 @@ def stage3_perf_fast_path_enabled():
 def stage3c_perf_fast_path_enabled():
     """阶段 3C 纯 Python 瘦身总开关（默认开启，受阶段 3A 总开关门控；设 '0' 100% 退回 0bc337d 语义）。"""
     return stage3_perf_fast_path_enabled() and os.environ.get('CROSSEX_STAGE3C_PERF_FAST_PATH', '1') != '0'
+
+
+def stage3d_perf_fast_path_enabled():
+    """阶段 3D crossex-exec 深度降耗总开关（默认开启，受阶段 3A 总开关门控；设 '0' 秒级回退 3C 语义）。"""
+    return stage3_perf_fast_path_enabled() and os.environ.get('CROSSEX_STAGE3D_PERF_FAST_PATH', '1') != '0'
+
+
+_SHARED_PUBLIC_SSL_ENTRY = None
+_SHARED_PUBLIC_SSL_LOCK = threading.Lock()
+_ORIG_SSL_CREATE_DEFAULT_CONTEXT = ssl.create_default_context
+_ORIG_SSL_CREATE_DEFAULT_HTTPS_CONTEXT = getattr(ssl, '_create_default_https_context', None)
+
+
+def shared_public_ssl_context():
+    """惰性创建全局只读默认 SSLContext（按 CA 环境变量键控，创建后永不修改任何属性，OpenSSL 3.0 多线程只读安全）；若测试覆写 ssl 工厂或加载自定义 CA 失败则返 None 透传标准默认行为。"""
+    if (ssl.create_default_context is not _ORIG_SSL_CREATE_DEFAULT_CONTEXT
+            or getattr(ssl, '_create_default_https_context', None) is not _ORIG_SSL_CREATE_DEFAULT_HTTPS_CONTEXT):
+        return None
+    ca_key = (os.environ.get('SSL_CERT_FILE'), os.environ.get('SSL_CERT_DIR'))
+    global _SHARED_PUBLIC_SSL_ENTRY
+    entry = _SHARED_PUBLIC_SSL_ENTRY
+    if entry is not None and entry[0] == ca_key:
+        return entry[1]
+    with _SHARED_PUBLIC_SSL_LOCK:
+        entry = _SHARED_PUBLIC_SSL_ENTRY
+        if entry is not None and entry[0] == ca_key:
+            return entry[1]
+        try:
+            ctx = _ORIG_SSL_CREATE_DEFAULT_CONTEXT()
+        except Exception:
+            return None
+        _SHARED_PUBLIC_SSL_ENTRY = (ca_key, ctx)
+        return ctx
 
 
 class _MissingSentinel:

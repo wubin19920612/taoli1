@@ -10,7 +10,7 @@ import time
 from types import MappingProxyType
 
 from tools.fill_sim.core import dec
-from ._parse import method_unhooked, stage3c_perf_fast_path_enabled
+from ._parse import method_unhooked, stage3c_perf_fast_path_enabled, stage3d_perf_fast_path_enabled
 from .policy import BinanceCategory, Instrument, UNBOUNDED_MAX_SIZE_VENUES, validate_spec
 from .settings import volume_floor
 from .storage import (
@@ -251,7 +251,13 @@ class Universe:
 
     def check_identity_prices(self, instruments, books):
         """Inherited identities require <=5% deviation in already-common units."""
-        if not any(self.eligibility_details(i)['category_source'].startswith('inherited:') for i in instruments):
+        if (stage3d_perf_fast_path_enabled()
+                and method_unhooked(self, 'eligibility_details', _ORIG_UNIVERSE_ELIGIBILITY_DETAILS)):
+            decisions = self._decisions_ro()
+            if not any(self.eligibility_details(i, decisions=decisions)['category_source'].startswith('inherited:')
+                       for i in instruments):
+                return
+        elif not any(self.eligibility_details(i)['category_source'].startswith('inherited:') for i in instruments):
             return
         try:
             if len(instruments) != 2 or len(books) != 2:
