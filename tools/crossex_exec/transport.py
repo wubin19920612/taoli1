@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 from tools.fill_sim.network import DNS_RESOLVER, DeadlineSocket, connect_addresses, remaining_timeout
+from ._parse import shared_public_ssl_context, stage3d_perf_fast_path_enabled
 from .security import REDACTOR
 
 
@@ -423,10 +424,17 @@ class Transport:
 
     def _connect(self, deadline):
         parsed = self.parsed
-        cls = _PooledHTTPSConnection if parsed.scheme == 'https' else _PooledHTTPConnection
         addresses = DNS_RESOLVER.resolve(parsed.hostname, deadline)
         timeout = self.timeout
-        conn = cls(parsed.hostname, parsed.port, timeout=timeout)
+        if parsed.scheme == 'https':
+            if stage3d_perf_fast_path_enabled():
+                conn = _PooledHTTPSConnection(
+                    parsed.hostname, parsed.port, timeout=timeout, context=shared_public_ssl_context(),
+                )
+            else:
+                conn = _PooledHTTPSConnection(parsed.hostname, parsed.port, timeout=timeout)
+        else:
+            conn = _PooledHTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
         conn._create_connection = lambda address, *args: connect_addresses(
             addresses, address[1], deadline, timeout, time.monotonic)
         try:

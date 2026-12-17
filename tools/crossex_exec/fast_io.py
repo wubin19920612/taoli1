@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode, urlsplit
 import zlib
 
 from tools.fill_sim.core import Book
+from ._parse import shared_public_ssl_context, stage3d_perf_fast_path_enabled
 from .baseline import BATCH_URLS
 from .market import (ColdReads, LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi,
                      _parse_retry_after_seconds, check_response, parse_execution_book)
@@ -351,7 +352,12 @@ class LiteTransport:
         target = parts.path + ('?' + parts.query if parts.query else '')
         timeout = self._remaining(deadline)
         if slot.conn is None:
-            slot.conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+            if parts.scheme == 'https' and stage3d_perf_fast_path_enabled():
+                slot.conn = http.client.HTTPSConnection(
+                    parts.netloc, timeout=timeout, context=shared_public_ssl_context(),
+                )
+            else:
+                slot.conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
         conn = slot.conn
         conn.timeout = timeout
         if conn.sock is not None:

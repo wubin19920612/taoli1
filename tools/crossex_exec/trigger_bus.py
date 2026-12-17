@@ -8,7 +8,8 @@ import os
 import threading
 import time
 
-from ._parse import stage3_perf_fast_path_enabled, stage3c_perf_fast_path_enabled
+from ._parse import (stage3_perf_fast_path_enabled, stage3c_perf_fast_path_enabled,
+                     stage3d_perf_fast_path_enabled)
 
 class WakeHub:
     def __init__(self):
@@ -64,8 +65,122 @@ class _Suppression:
     baseline_key: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _FloorExt:
+    """阶段 3D WP-9B 可选扩展地板（挂载于 _pair_floors[pair][10]，100% 向后兼容 10 元组契约）。"""
+    e0: float
+    e1: float
+    e2: float
+    hard_blocked: bool = False
+    p_lo: float | None = None
+    p_hi: float | None = None
+
+
 _SUPPRESSED_SKIP = object()
+_FLOOR_BLOCKED_SKIP = object()
 _INVALID_TOP = object()
+_MAKER_MOD = None
+
+
+def _get_maker_mod():
+    global _MAKER_MOD
+    if _MAKER_MOD is None:
+        from . import maker as _m
+        _MAKER_MOD = _m
+    return _MAKER_MOD
+
+
+def _coarse_bid_hi(inst, cap, cache):
+    """计算固定 tick 合约的保守粗 tick 价格下界（4-ULP 向下舍入，动态格点返 0.0 fail-open）。"""
+    try:
+        key = (inst.market.key, inst.tick, inst.multiplier, getattr(inst, 'price_grid_kind', None))
+        val = cache.get(key)
+    except (AttributeError, TypeError):
+        key = None
+        val = None
+    if val is not None:
+        return val
+    if getattr(inst, 'price_grid_kind', None):
+        val = 0.0
+    else:
+        try:
+            raw_tick = Fraction(inst.tick)
+            mult = Fraction(inst.multiplier)
+            cap_f = Fraction(cap)
+            if raw_tick > 0 and mult > 0 and cap_f > 0:
+                thr = float(raw_tick * 10000 / (cap_f * mult))
+                if math.isfinite(thr) and thr > 0.0:
+                    for _ in range(4):
+                        thr = math.nextafter(thr, 0.0)
+                    val = thr if thr > 0.0 else 0.0
+                else:
+                    val = 0.0
+            else:
+                val = 0.0
+        except (ArithmeticError, AttributeError, TypeError, ValueError):
+            val = 0.0
+    if key is not None:
+        cache[key] = val
+    return val
+
+
+def _floor_got_looser(prior, after, after_ext):
+    """判定新地板相对旧地板是否变宽松（任一腿门槛下降、硬阻断解除、或持续区间移除/缩窄）。"""
+    if prior is None:
+        return False
+    p_ext = prior[10] if len(prior) > 10 else None
+    if p_ext is None and after_ext is None:
+        return after < prior[0]
+    p_e0 = p_ext.e0 if p_ext is not None else prior[0]
+    p_e1 = p_ext.e1 if p_ext is not None else prior[0]
+    p_e2 = p_ext.e2 if p_ext is not None else prior[0]
+    p_hb = p_ext.hard_blocked if p_ext is not None else False
+    p_lo = p_ext.p_lo if p_ext is not None else None
+    p_hi = p_ext.p_hi if p_ext is not None else None
+    a_e0 = after_ext.e0 if after_ext is not None else after
+    a_e1 = after_ext.e1 if after_ext is not None else after
+    a_e2 = after_ext.e2 if after_ext is not None else after
+    a_hb = after_ext.hard_blocked if after_ext is not None else False
+    a_lo = after_ext.p_lo if after_ext is not None else None
+    a_hi = after_ext.p_hi if after_ext is not None else None
+    if a_e0 < p_e0 or a_e1 < p_e1 or a_e2 < p_e2:
+        return True
+    if p_hb and not a_hb:
+        return True
+    if p_lo is not None and (a_lo is None or a_lo > p_lo or a_hi < p_hi):
+        return True
+    return False
+
+
+def _parse_floor_input(value, legs, enter_default, fx, fx_version, now, s3d_fast):
+    """解析 4 元组或阶段 3D 5 元组地板输入，返回 (after, expires, cross, version, ext)。"""
+    after = enter_default
+    expires = version = None
+    cross = False
+    ext = None
+    if not value:
+        return after, expires, cross, version, ext
+    if len(value) == 5:
+        level, expires, cross, version, raw_ext = value
+    else:
+        level, expires, cross, version = value
+        raw_ext = None
+    if (math.isfinite(level) and math.isfinite(expires) and now < expires
+            and cross == (legs[0].spec.quote != legs[1].spec.quote)
+            and (not cross or version == fx and fx_version in (None, fx))):
+        after = max(after, level)
+        if s3d_fast and isinstance(raw_ext, _FloorExt):
+            e0 = max(after, raw_ext.e0) if math.isfinite(raw_ext.e0) else after
+            e1 = max(after, raw_ext.e1) if math.isfinite(raw_ext.e1) else after
+            e2 = max(after, raw_ext.e2) if math.isfinite(raw_ext.e2) else after
+            hb = bool(raw_ext.hard_blocked)
+            p_lo, p_hi = raw_ext.p_lo, raw_ext.p_hi
+            if not (not cross and p_lo is not None and p_hi is not None
+                    and math.isfinite(p_lo) and math.isfinite(p_hi) and p_lo < p_hi):
+                p_lo = p_hi = None
+            if hb or p_lo is not None or e0 > after or e1 > after or e2 > after:
+                ext = _FloorExt(e0, e1, e2, hb, p_lo, p_hi)
+    return after, expires, cross, version, ext
 
 
 def _hard_edge_invariants(buy, sell):
@@ -83,6 +198,34 @@ def _hard_edge_invariants(buy, sell):
 def _compatible(buy, sell):
     # 默认仅接受明确的加密资产身份。人工分类/股票的底层市场由调用方提供配对判定。
     return _hard_edge_invariants(buy, sell) and buy.category == sell.category == "crypto"
+
+
+def _bounds_blocked_by_floor(bounds, after, ext):
+    """判定历史越线 bounds 在新地板 (after, ext) 下是否已处于阻断/未越线区域。"""
+    if ext is not None:
+        if ext.hard_blocked:
+            return True
+        if bounds[0] < ext.e0 and bounds[1] < ext.e1 and bounds[2] < ext.e2:
+            return True
+        if ext.p_lo is not None and bounds[0] < ext.p_hi:
+            return True
+        return False
+    return max(bounds) < after
+
+
+def _project_maker_common(inst, price, tick, *, upward, native):
+    """与 maker._project_common_price 同源的被动挂单价投影：动态格点走 inst.price_grid().project()，异常 fail-open 返 None。"""
+    if getattr(inst, 'price_grid_kind', None):
+        try:
+            p_dec = price if isinstance(price, Decimal) else Decimal(str(price))
+            m = inst.multiplier
+            native_px = p_dec if native else p_dec * m
+            return inst.price_grid().project(native_px, 'up' if upward else 'down') / m
+        except (ArithmeticError, AttributeError, TypeError, ValueError):
+            return None
+    if native and (inst.quantity_multiplier != "1" and inst.multiplier != 1):
+        price = Fraction(price) / Fraction(inst.multiplier)
+    return _align_tick(price, tick, upward=upward)
 
 
 def _align_tick(price, tick, *, upward):
@@ -138,6 +281,9 @@ class CandidateBus:
         self._key_floor_meta = {}
         self._stale_floors = deque()
         self._invalidated_floors = {}
+        self._coarse_tick_env = None
+        self._coarse_tick_cap = None
+        self._coarse_tick_cache = {}
         self._pair_activity_gen = {}
         self._key_relax_gen = {}
         self._global_relax_gen = 0
@@ -460,6 +606,28 @@ class CandidateBus:
                     self._unsuppressed_pending.add(pair)
         return True
 
+    def _resolve_coarse_tick_locked(self):
+        if not stage3d_perf_fast_path_enabled():
+            return None, None
+        m = _get_maker_mod()
+        if (m.check_open_tick_bps is not m._ORIG_CHECK_OPEN_TICK_BPS
+                or m.max_open_tick_bps is not m._ORIG_MAX_OPEN_TICK_BPS):
+            return None, None
+        raw_env = os.environ.get('CROSSEX_MAX_OPEN_TICK_BPS', '')
+        if raw_env != self._coarse_tick_env:
+            try:
+                parsed = m.max_open_tick_bps()
+            except Exception:
+                parsed = None
+            new_cap = parsed if (parsed is not None and parsed > 0) else None
+            old_cap = self._coarse_tick_cap
+            if old_cap is not None and (new_cap is None or new_cap > old_cap):
+                self._global_relax_gen += 1
+            self._coarse_tick_env = raw_env
+            self._coarse_tick_cap = new_cap
+            self._coarse_tick_cache = {}
+        return self._coarse_tick_cap, self._coarse_tick_cache
+
     def _expire_floors_locked(self, key, now):
         meta = self._key_floor_meta.get(key)
         if meta is None:
@@ -469,6 +637,11 @@ class CandidateBus:
             return False
         expired = [pair for pair, *_ in self._edges.get(key, ())
                    if pair in self._pair_floors and not self._valid_floor(self._pair_floors[pair], now, self._fx_version)]
+        if expired and stage3d_perf_fast_path_enabled():
+            for pair in expired:
+                row = self._pair_floors.get(pair)
+                if row is not None and len(row) > 10:
+                    self._invalidated_floors.setdefault(pair, row)
         self._remove_floors_locked(expired)
         return bool(expired)
 
@@ -649,28 +822,30 @@ class CandidateBus:
                     prior = old.get(pair)
                     invalidated = self._invalidated_floors.pop(pair, None)
                     prior = prior or invalidated
-                    before = prior[0] if self._valid_floor_at(prior, now, fx, mono_now) else self.enter
-                    value = updates.get(pair)
-                    after = self.enter
-                    if value:
-                        level, expires, cross, version = value
-                        if (math.isfinite(level) and math.isfinite(expires) and now < expires
-                                and cross == (legs[0].spec.quote != legs[1].spec.quote)
-                                and (not cross or version == fx and fx_version in (None, fx))):
-                            after = max(after, level)
-                    if after != before or (prior and after == self.enter):
+                    prior_valid = self._valid_floor_at(prior, now, fx, mono_now)
+                    before = prior[0] if prior_valid else self.enter
+                    before_ext = (prior[10] if len(prior) > 10 else None) if prior_valid else None
+                    s3d_fast = stage3d_perf_fast_path_enabled()
+                    after, expires, cross, version, ext = _parse_floor_input(
+                        updates.get(pair), legs, self.enter, fx, fx_version, now, s3d_fast,
+                    )
+                    if after != before or ext != before_ext or (prior and after == self.enter and ext is None):
                         self._floor_seq += 1
                     new_row = None
-                    if after > self.enter:
-                        ver = prior[3] if prior and before == after else self._floor_seq
+                    if after > self.enter or ext is not None:
+                        ver = prior[3] if (prior and before == after and before_ext == ext) else self._floor_seq
                         if ver == self._floor_seq:
                             self._floor_seq += 1
                         _, guard, safe = self._build_enter_guard(after)
                         mono_expires = mono_now + (expires - now)
                         if prior and expires <= prior[2]:
                             mono_expires = min(prior[8], mono_expires)
-                        new_row = (after, after - (self.enter - self.exit), expires,
-                                   ver, cross, version, guard, safe, mono_expires, now)
+                        if ext is not None:
+                            new_row = (after, after - (self.enter - self.exit), expires,
+                                       ver, cross, version, guard, safe, mono_expires, now, ext)
+                        else:
+                            new_row = (after, after - (self.enter - self.exit), expires,
+                                       ver, cross, version, guard, safe, mono_expires, now)
                     if new_row != old.get(pair):
                         if updated is None:
                             updated = old.copy()
@@ -680,7 +855,9 @@ class CandidateBus:
                             updated.pop(pair, None)
                         touched_keys.add(pair[0])
                         touched_keys.add(pair[1])
-                    if prior and after < prior[0]:
+                    if s3d_fast and (after > self.enter or ext is not None):
+                        self._prune_tightened_floor_locked(pair, after, ext)
+                    if _floor_got_looser(prior, after, ext):
                         self._bounds_cache.pop(pair, None)
                         self._bump_key_relax_locked(pair)
                         relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
@@ -737,19 +914,17 @@ class CandidateBus:
                         continue
                     invalidated = self._invalidated_floors.pop(pair, None)
                     prior = prior or invalidated
-                    before = prior[0] if self._valid_floor(prior, now, fx) else self.enter
-                    value = floors.get(pair) if enabled else None
-                    after = self.enter
-                    if value:
-                        level, expires, cross, version = value
-                        if (math.isfinite(level) and math.isfinite(expires) and now < expires
-                                and cross == (legs[0].spec.quote != legs[1].spec.quote)
-                                and (not cross or version == fx and fx_version in (None, fx))):
-                            after = max(after, level)
-                    if after != before or (prior and after == self.enter):
+                    prior_valid = self._valid_floor(prior, now, fx)
+                    before = prior[0] if prior_valid else self.enter
+                    before_ext = (prior[10] if len(prior) > 10 else None) if prior_valid else None
+                    s3d_fast = stage3d_perf_fast_path_enabled()
+                    after, expires, cross, version, ext = _parse_floor_input(
+                        floors.get(pair) if enabled else None, legs, self.enter, fx, fx_version, now, s3d_fast,
+                    )
+                    if after != before or ext != before_ext or (prior and after == self.enter and ext is None):
                         self._floor_seq += 1
-                    if after > self.enter:
-                        ver = prior[3] if prior and before == after else self._floor_seq
+                    if after > self.enter or ext is not None:
+                        ver = prior[3] if (prior and before == after and before_ext == ext) else self._floor_seq
                         if ver == self._floor_seq:
                             # Reserve a distinct fallback version for expiry or FX invalidation.
                             self._floor_seq += 1
@@ -757,9 +932,15 @@ class CandidateBus:
                         mono_expires = time.monotonic() + (expires - now)
                         if prior and expires <= prior[2]:
                             mono_expires = min(prior[8], mono_expires)
-                        updated[pair] = (after, after - (self.enter - self.exit), expires,
-                                         ver, cross, version, guard, safe, mono_expires, now)
-                    if prior and after < prior[0]:
+                        if ext is not None:
+                            updated[pair] = (after, after - (self.enter - self.exit), expires,
+                                             ver, cross, version, guard, safe, mono_expires, now, ext)
+                        else:
+                            updated[pair] = (after, after - (self.enter - self.exit), expires,
+                                             ver, cross, version, guard, safe, mono_expires, now)
+                    if s3d_fast and (after > self.enter or ext is not None):
+                        self._prune_tightened_floor_locked(pair, after, ext)
+                    if _floor_got_looser(prior, after, ext):
                         self._bounds_cache.pop(pair, None)
                         self._bump_key_relax_locked(pair)
                         relaxed.append((pair, self._crossings.get(pair), self._pair_activity_gen.get(pair, 0)))
@@ -778,6 +959,26 @@ class CandidateBus:
             for pair, crossing, generation in relaxed:
                 self.update(pair[0], now, reader, now, _relaxed=(pair, graph, fx, published, crossing, generation))
         return True
+
+    def _prune_tightened_floor_locked(self, pair, after, ext):
+        """地板变严（hard_blocked、分腿门槛上调或持续区间扩大）时清理残留 _crossings/_pending，防 debounce 误吞新突破及吐出被禁旧候选。"""
+        if ext is not None and ext.hard_blocked:
+            had_p = self._pending.pop(pair, None) is not None
+            had_c = self._crossings.pop(pair, None) is not None
+            if had_p or had_c:
+                self._untrack_pair_locked(pair)
+            return
+        removed = False
+        old_c = self._crossings.get(pair)
+        if old_c is not None and _bounds_blocked_by_floor(old_c.bounds, after, ext):
+            self._crossings.pop(pair, None)
+            removed = True
+        old_p = self._pending.get(pair)
+        if old_p is not None and _bounds_blocked_by_floor(old_p.bounds, after, ext):
+            self._pending.pop(pair, None)
+            removed = True
+        if removed and pair not in self._crossings and pair not in self._pending:
+            self._untrack_pair_locked(pair)
 
     def _pair_uses_fx_coin(self, pair, coin=None):
         buy_inst = self._instruments.get(pair[0])
@@ -923,6 +1124,7 @@ class CandidateBus:
             self._top_cache = {}
             self._top_bytes_cache = {}
             self._bounds_cache = {}
+            self._coarse_tick_cache = {}
             self._instruments = new_instruments
             self._reader = read_books
             self._checker = check_books
@@ -1199,37 +1401,71 @@ class CandidateBus:
             m = Fraction(inst.multiplier)
             c_bid = Fraction(raw_bid) / m
             c_ask = Fraction(raw_ask) / m
-        maker_bid = _align_tick(c_bid, tick, upward=False)
-        mb_pos = maker_bid > 0
-        if mb_pos:
-            try:
-                mb_f = float(maker_bid)
-            except OverflowError:
-                mb_lo = None
+        if getattr(inst, 'price_grid_kind', None):
+            maker_bid = _project_maker_common(inst, raw_bid, tick, upward=False, native=True)
+            if maker_bid is None:
+                mb_pos, mb_lo = True, 0.0
             else:
-                mb_lo = math.nextafter(mb_f, 0.0) if math.isfinite(mb_f) else None
+                mb_pos = maker_bid > 0
+                if mb_pos:
+                    try:
+                        mb_f = float(maker_bid)
+                    except OverflowError:
+                        mb_lo = None
+                    else:
+                        mb_lo = math.nextafter(mb_f, 0.0) if math.isfinite(mb_f) else None
+                else:
+                    mb_lo = 0.0
+            maker_ask = _project_maker_common(inst, raw_ask, tick, upward=True, native=True)
+            if maker_ask is None:
+                ma_hi = math.inf
+            else:
+                try:
+                    ma_f = float(maker_ask)
+                except OverflowError:
+                    ma_hi = None
+                else:
+                    ma_hi = math.nextafter(ma_f, math.inf) if math.isfinite(ma_f) else None
         else:
-            mb_lo = 0.0
-        maker_ask = _align_tick(c_ask, tick, upward=True)
-        try:
-            ma_f = float(maker_ask)
-        except OverflowError:
-            ma_hi = None
-        else:
-            ma_hi = math.nextafter(ma_f, math.inf) if math.isfinite(ma_f) else None
+            maker_bid = _align_tick(c_bid, tick, upward=False)
+            mb_pos = maker_bid > 0
+            if mb_pos:
+                try:
+                    mb_f = float(maker_bid)
+                except OverflowError:
+                    mb_lo = None
+                else:
+                    mb_lo = math.nextafter(mb_f, 0.0) if math.isfinite(mb_f) else None
+            else:
+                mb_lo = 0.0
+            maker_ask = _align_tick(c_ask, tick, upward=True)
+            try:
+                ma_f = float(maker_ask)
+            except OverflowError:
+                ma_hi = None
+            else:
+                ma_hi = math.nextafter(ma_f, math.inf) if math.isfinite(ma_f) else None
         try:
             bf = float(c_bid)
         except OverflowError:
-            bid_hi = None
+            bid_hi = bid_lo = None
         else:
-            bid_hi = math.nextafter(bf, math.inf) if math.isfinite(bf) else None
+            if math.isfinite(bf):
+                bid_hi = math.nextafter(bf, math.inf)
+                bid_lo = math.nextafter(bf, 0.0)
+            else:
+                bid_hi = bid_lo = None
         try:
             af = float(c_ask)
         except OverflowError:
-            ask_lo = None
+            ask_lo = ask_hi = None
         else:
-            ask_lo = math.nextafter(af, 0.0) if math.isfinite(af) else None
-        return (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi)
+            if math.isfinite(af):
+                ask_lo = math.nextafter(af, 0.0)
+                ask_hi = math.nextafter(af, math.inf)
+            else:
+                ask_lo = ask_hi = None
+        return (raw_bid, raw_ask, qm, tick, bid_hi, ask_lo, mb_pos, mb_lo, ma_hi, bid_lo, ask_hi)
 
     @classmethod
     def _compute_market_top_from_bytes(cls, inst, raw_bid_b, raw_ask_b, tick):
@@ -1242,7 +1478,7 @@ class CandidateBus:
         if not (raw_bid.is_finite() and raw_bid > 0 and raw_ask.is_finite() and raw_ask > 0):
             return None
         res = cls._compute_market_top(inst, raw_bid, raw_ask, inst.quantity_multiplier, tick)
-        return (inst, raw_bid_b, raw_ask_b, tick, res[4], res[5], res[6], res[7], res[8])
+        return (inst, raw_bid_b, raw_ask_b, tick, res[4], res[5], res[6], res[7], res[8], res[9], res[10])
 
     def update_batch(self, items, read_books, fast_snap, token_factory):
         """阶段 3C WP-6 批量评估：单批进/出锁 + 单次批级 env_fp/sup_active_fn + 零锁抑制校验。
@@ -1264,6 +1500,7 @@ class CandidateBus:
             self._enter_guard_cache = guard
         enabled = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
         s3_fast = stage3_perf_fast_path_enabled()
+        s3d_fast = stage3d_perf_fast_path_enabled()
         sup_active_fn = self._suppression_active_fn
         sup_validator_fn = self._suppression_validator_fn
         sup_owner = self._suppression_owner
@@ -1271,6 +1508,7 @@ class CandidateBus:
         # 批入口单次持锁：排空待失效队列、处理地板过期、标记 pair 活跃代际并一次快照图/地板/FX/抑制/松弛代号。
         with self._lock:
             self._drain_stale_locked()
+            coarse_cap, coarse_cache = self._resolve_coarse_tick_locked() if s3d_fast else (None, None)
             graph = self._edges
             floors = self._pair_floors if enabled else None
             floor_seq = self._floor_seq if enabled else 0
@@ -1349,8 +1587,10 @@ class CandidateBus:
                 row = floors.get(pair) if floors else None
                 if _valid_floor_at(row, now, fx_ver, mono_now):
                     enter, use_fast_guard, enter_safe = row[0], row[6], row[7]
+                    ext = row[10] if (s3d_fast and len(row) > 10) else None
                 else:
                     enter, use_fast_guard, enter_safe = guard
+                    ext = None
                 bk, sk = pair
                 if not skew_valid:
                     if active_for_key:
@@ -1379,6 +1619,10 @@ class CandidateBus:
                             outcomes.append((pair, _SUPPRESSED_SKIP, None, None))
                         continue
                     sup_expired[pair] = sup
+                if ext is not None and ext.hard_blocked:
+                    if active_for_key:
+                        outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                    continue
                 bt = local_get(bk)
                 if bt is None:
                     b_inst_s, b_view = sa[0], sa[1]
@@ -1445,6 +1689,14 @@ class CandidateBus:
                     if active_for_key:
                         outcomes.append((pair, None, None, None))
                     continue
+                if coarse_cap is not None:
+                    c_buy = _coarse_bid_hi(a_inst, coarse_cap, coarse_cache)
+                    c_sell = _coarse_bid_hi(b_inst, coarse_cap, coarse_cache)
+                    if ((c_buy > 0.0 and bt[4] is not None and bt[4] < c_buy)
+                            or (c_sell > 0.0 and st[4] is not None and st[4] < c_sell)):
+                        if active_for_key:
+                            outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                        continue
                 if s3_fast and a_inst.spec.quote == b_inst.spec.quote:
                     fx_mult = 1.0
                 else:
@@ -1460,6 +1712,7 @@ class CandidateBus:
                     if not active_for_key and bc[3] < enter:
                         continue
                     bounds = bc[2]
+                    b0_lo = bc[5]
                 else:
                     mb_pos, mb_lo, buy_ask_lo = bt[6], bt[7], bt[5]
                     sell_bid_hi, ma_hi = st[4], st[8]
@@ -1477,12 +1730,26 @@ class CandidateBus:
                     b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
                     b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
                     b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                    if fx_mult == 1.0:
+                        s_bid_lo, b_ask_hi = st[9], bt[10]
+                        b0_lo = (-_inf if (s_bid_lo is None or b_ask_hi is None or b_ask_hi <= 0.0)
+                                 else _nextafter(s_bid_lo / b_ask_hi, -_inf) - 1.0)
+                    else:
+                        b0_lo = None
                     best = b0 if b0 >= b1 else b1
                     if b2 > best:
                         best = b2
                     bounds = (b0, b1, b2)
-                    bounds_cache[pair] = (bt, st, bounds, best, fx_mult)
+                    bounds_cache[pair] = (bt, st, bounds, best, fx_mult, b0_lo)
                     if not active_for_key and best < enter:
+                        continue
+                if ext is not None:
+                    if (ext.p_lo is not None and fx_mult == 1.0 and b0_lo is not None
+                            and ext.p_lo < b0_lo and bounds[0] < ext.p_hi):
+                        if active_for_key:
+                            outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                        continue
+                    if not active_for_key and bounds[0] < ext.e0 and bounds[1] < ext.e1 and bounds[2] < ext.e2:
                         continue
                 outcomes.append((pair, bounds, (sa, sb),
                                  sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
@@ -1558,7 +1825,7 @@ class CandidateBus:
                 mono_commit = time.monotonic()
                 for key, received_at, now, depth_changed, changed, outcomes in batch_outcomes:
                     for pair, bounds, tok_or_snap, pair_first in outcomes:
-                        if bounds is _SUPPRESSED_SKIP:
+                        if bounds is _SUPPRESSED_SKIP or bounds is _FLOOR_BLOCKED_SKIP:
                             had_p = self._pending.pop(pair, None) is not None
                             if self._crossings.pop(pair, None) is not None or had_p:
                                 self._untrack_pair_locked(pair)
@@ -1597,17 +1864,37 @@ class CandidateBus:
                         row = floors.get(pair) if floors else None
                         if _valid_floor_at(row, now, fx_ver, mono_commit):
                             enter_lvl, exit_level, version = row[0], row[1], row[3]
+                            ext_c = row[10] if (s3d_fast and len(row) > 10) else None
                         else:
                             enter_lvl, exit_level, version = self.enter, self.exit, floor_seq
-                        if previous and (previous.epochs != epochs or best < exit_level):
-                            self._crossings.pop(pair)
-                            self._pending.pop(pair, None)
-                            self._untrack_pair_locked(pair)
-                            previous = None
-                        if best < enter_lvl:
-                            if self._pending.pop(pair, None) is not None and pair not in self._crossings:
+                            ext_c = None
+                        if ext_c is not None:
+                            if ext_c.hard_blocked:
+                                had_p = self._pending.pop(pair, None) is not None
+                                if self._crossings.pop(pair, None) is not None or had_p:
+                                    self._untrack_pair_locked(pair)
+                                continue
+                            hyst = self.enter - self.exit
+                            if previous and (previous.epochs != epochs or (
+                                    b0 < ext_c.e0 - hyst and b1 < ext_c.e1 - hyst and b2 < ext_c.e2 - hyst)):
+                                self._crossings.pop(pair)
+                                self._pending.pop(pair, None)
                                 self._untrack_pair_locked(pair)
-                            continue
+                                previous = None
+                            if b0 < ext_c.e0 and b1 < ext_c.e1 and b2 < ext_c.e2:
+                                if self._pending.pop(pair, None) is not None and pair not in self._crossings:
+                                    self._untrack_pair_locked(pair)
+                                continue
+                        else:
+                            if previous and (previous.epochs != epochs or best < exit_level):
+                                self._crossings.pop(pair)
+                                self._pending.pop(pair, None)
+                                self._untrack_pair_locked(pair)
+                                previous = None
+                            if best < enter_lvl:
+                                if self._pending.pop(pair, None) is not None and pair not in self._crossings:
+                                    self._untrack_pair_locked(pair)
+                                continue
                         if previous and not changed:
                             continue
                         if previous and pair not in self._pending and not depth_changed:
@@ -1673,6 +1960,7 @@ class CandidateBus:
             self._enter_guard_cache = guard
         enabled = os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
         s3_fast = stage3_perf_fast_path_enabled()
+        s3d_fast = stage3d_perf_fast_path_enabled()
         sup_active_fn = self._suppression_active_fn
         sup_validator_fn = self._suppression_validator_fn
         sup_active = s3_fast and (sup_active_fn is None or bool(sup_active_fn()))
@@ -1682,6 +1970,7 @@ class CandidateBus:
             with self._lock:
                 self._drain_stale_locked()
                 self._expire_floors_locked(key, now)
+                coarse_cap, coarse_cache = self._resolve_coarse_tick_locked() if s3d_fast else (None, None)
                 if sup_active:
                     self._expire_suppressions_locked(key, now)
                 if initial_graph is None:
@@ -1731,8 +2020,10 @@ class CandidateBus:
                     row = floors.get(pair) if floors else None
                     if self._valid_floor(row, now, fx_ver):
                         enter, use_fast_guard, enter_safe = row[0], row[6], row[7]
+                        ext = row[10] if (s3d_fast and len(row) > 10) else None
                     else:
                         enter, use_fast_guard, enter_safe = guard
+                        ext = None
                     bk, sk = pair
                     if not skew_valid:
                         if active_for_key:
@@ -1762,6 +2053,10 @@ class CandidateBus:
                                 outcomes.append((pair, _SUPPRESSED_SKIP, None, None))
                             continue
                         sup_expired[pair] = sup
+                    if ext is not None and ext.hard_blocked:
+                        if active_for_key:
+                            outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                        continue
                     bt = local_get(bk)
                     if bt is None:
                         b_inst_s, b_view = sa[0], sa[1]
@@ -1828,6 +2123,14 @@ class CandidateBus:
                         if active_for_key:
                             outcomes.append((pair, None, None, None))
                         continue
+                    if coarse_cap is not None:
+                        c_buy = _coarse_bid_hi(a_inst, coarse_cap, coarse_cache)
+                        c_sell = _coarse_bid_hi(b_inst, coarse_cap, coarse_cache)
+                        if ((c_buy > 0.0 and bt[4] is not None and bt[4] < c_buy)
+                                or (c_sell > 0.0 and st[4] is not None and st[4] < c_sell)):
+                            if active_for_key:
+                                outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                            continue
                     if s3_fast and a_inst.spec.quote == b_inst.spec.quote:
                         fx_mult = 1.0
                     else:
@@ -1842,6 +2145,7 @@ class CandidateBus:
                         if not active_for_key and bc[3] < enter:
                             continue
                         bounds = bc[2]
+                        b0_lo = bc[5]
                     else:
                         mb_pos, mb_lo, buy_ask_lo = bt[6], bt[7], bt[5]
                         sell_bid_hi, ma_hi = st[4], st[8]
@@ -1859,12 +2163,26 @@ class CandidateBus:
                         b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
                         b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
                         b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                        if fx_mult == 1.0:
+                            s_bid_lo, b_ask_hi = st[9], bt[10]
+                            b0_lo = (-_inf if (s_bid_lo is None or b_ask_hi is None or b_ask_hi <= 0.0)
+                                     else _nextafter(s_bid_lo / b_ask_hi, -_inf) - 1.0)
+                        else:
+                            b0_lo = None
                         best = b0 if b0 >= b1 else b1
                         if b2 > best:
                             best = b2
                         bounds = (b0, b1, b2)
-                        bounds_cache[pair] = (bt, st, bounds, best, fx_mult)
+                        bounds_cache[pair] = (bt, st, bounds, best, fx_mult, b0_lo)
                         if not active_for_key and best < enter:
+                            continue
+                    if ext is not None:
+                        if (ext.p_lo is not None and fx_mult == 1.0 and b0_lo is not None
+                                and ext.p_lo < b0_lo and bounds[0] < ext.p_hi):
+                            if active_for_key:
+                                outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                            continue
+                        if not active_for_key and bounds[0] < ext.e0 and bounds[1] < ext.e1 and bounds[2] < ext.e2:
                             continue
                     outcomes.append((pair, bounds, (sa, sb),
                                      sa[1].received_at if sa[1].received_at >= sb[1].received_at else sb[1].received_at))
@@ -1881,6 +2199,11 @@ class CandidateBus:
             else:
                 for pair, legs, buy_tick, sell_tick in adj:
                     if _relaxed and pair != _relaxed[0]:
+                        continue
+                    row = floors.get(pair) if floors else None
+                    ext = (row[10] if (s3d_fast and len(row) > 10) else None) if self._valid_floor(row, now, fx_ver) else None
+                    if ext is not None and ext.hard_blocked:
+                        outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
                         continue
                     fx_mult = self._fx_multiplier(legs[0], legs[1], now, fx_snap)
                     if fx_mult is None:
@@ -1903,37 +2226,72 @@ class CandidateBus:
                         sup_expired[pair] = sup
                     buy, sell = books
                     buy_bid_px = buy.bids[0][0]
-                    bk_key = (pair[0], False)
+                    b_pg = getattr(legs[0], 'price_grid_kind', None)
+                    bk_key = (pair[0], False, (b_pg, getattr(legs[0], 'sz_decimals', None), legs[0].multiplier)) if b_pg else (pair[0], False)
                     cached = align_cache.get(bk_key)
                     if cached is not None and (cached[0] is buy_bid_px or cached[0] == buy_bid_px) and cached[1] is buy_tick:
                         mb_pos, mb_lo = cached[2], cached[3]
                     else:
-                        maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
-                        mb_pos = maker_bid > 0
-                        if mb_pos:
-                            mb_f = float(maker_bid)
-                            if not _isfinite(mb_f):
-                                raise OverflowError("float_overflow")
-                            mb_lo = _nextafter(mb_f, 0.0)
+                        if b_pg:
+                            maker_bid = _project_maker_common(legs[0], buy_bid_px, buy_tick, upward=False, native=False)
+                            if maker_bid is None:
+                                mb_pos, mb_lo = True, 0.0
+                            else:
+                                mb_pos = maker_bid > 0
+                                if mb_pos:
+                                    mb_f = float(maker_bid)
+                                    if not _isfinite(mb_f):
+                                        raise OverflowError("float_overflow")
+                                    mb_lo = _nextafter(mb_f, 0.0)
+                                else:
+                                    mb_lo = 0.0
                         else:
-                            mb_lo = 0.0
+                            maker_bid = _align_tick(buy_bid_px, buy_tick, upward=False)
+                            mb_pos = maker_bid > 0
+                            if mb_pos:
+                                mb_f = float(maker_bid)
+                                if not _isfinite(mb_f):
+                                    raise OverflowError("float_overflow")
+                                mb_lo = _nextafter(mb_f, 0.0)
+                            else:
+                                mb_lo = 0.0
                         align_cache[bk_key] = (buy_bid_px, buy_tick, mb_pos, mb_lo)
                     sell_ask_px = sell.asks[0][0]
-                    sk_key = (pair[1], True)
+                    s_pg = getattr(legs[1], 'price_grid_kind', None)
+                    sk_key = (pair[1], True, (s_pg, getattr(legs[1], 'sz_decimals', None), legs[1].multiplier)) if s_pg else (pair[1], True)
                     cached = align_cache.get(sk_key)
                     if cached is not None and (cached[0] is sell_ask_px or cached[0] == sell_ask_px) and cached[1] is sell_tick:
                         ma_hi = cached[2]
                     else:
-                        maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
-                        ma_f = float(maker_ask)
-                        if not _isfinite(ma_f):
-                            raise OverflowError("float_overflow")
-                        ma_hi = _nextafter(ma_f, _inf)
+                        if s_pg:
+                            maker_ask = _project_maker_common(legs[1], sell_ask_px, sell_tick, upward=True, native=False)
+                            if maker_ask is None:
+                                ma_hi = _inf
+                            else:
+                                ma_f = float(maker_ask)
+                                if not _isfinite(ma_f):
+                                    raise OverflowError("float_overflow")
+                                ma_hi = _nextafter(ma_f, _inf)
+                        else:
+                            maker_ask = _align_tick(sell_ask_px, sell_tick, upward=True)
+                            ma_f = float(maker_ask)
+                            if not _isfinite(ma_f):
+                                raise OverflowError("float_overflow")
+                            ma_hi = _nextafter(ma_f, _inf)
                         align_cache[sk_key] = (sell_ask_px, sell_tick, ma_hi)
                     sf = float(sell.bids[0][0])
                     bf = float(buy.asks[0][0])
                     if not (_isfinite(sf) and _isfinite(bf)):
                         raise OverflowError("float_overflow")
+                    if coarse_cap is not None:
+                        buy_bid_f = float(buy_bid_px)
+                        if _isfinite(buy_bid_f):
+                            c_buy = _coarse_bid_hi(legs[0], coarse_cap, coarse_cache)
+                            c_sell = _coarse_bid_hi(legs[1], coarse_cap, coarse_cache)
+                            if ((c_buy > 0.0 and _nextafter(buy_bid_f, _inf) < c_buy)
+                                    or (c_sell > 0.0 and _nextafter(sf, _inf) < c_sell)):
+                                outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                                continue
                     sell_bid_hi = _nextafter(sf, _inf)
                     buy_ask_lo = _nextafter(bf, 0.0)
                     if fx_mult != 1.0:
@@ -1942,6 +2300,13 @@ class CandidateBus:
                     b0 = _inf if buy_ask_lo <= 0.0 else _nextafter(sell_bid_hi / buy_ask_lo, _inf) - 1.0
                     b1 = (-_inf if not mb_pos else (_inf if mb_lo <= 0.0 else _nextafter(sell_bid_hi / mb_lo, _inf) - 1.0))
                     b2 = _inf if buy_ask_lo <= 0.0 else _nextafter(ma_hi / buy_ask_lo, _inf) - 1.0
+                    if ext is not None and ext.p_lo is not None and fx_mult == 1.0:
+                        sell_bid_lo = _nextafter(sf, 0.0)
+                        buy_ask_hi = _nextafter(bf, _inf)
+                        b0_lo = -_inf if buy_ask_hi <= 0.0 else _nextafter(sell_bid_lo / buy_ask_hi, -_inf) - 1.0
+                        if ext.p_lo < b0_lo and b0 < ext.p_hi:
+                            outcomes.append((pair, _FLOOR_BLOCKED_SKIP, None, None))
+                            continue
                     outcomes.append((pair, (b0, b1, b2), token, max(buy.received_at, sell.received_at)))
             notified = False
             with self._lock:
@@ -1970,7 +2335,7 @@ class CandidateBus:
                 fx_changed = self._fx_version != fx_ver
                 mono_commit = time.monotonic() if (sup_active and self._suppressed) else 0.0
                 for pair, bounds, tok_or_snap, pair_first in outcomes:
-                    if bounds is _SUPPRESSED_SKIP:
+                    if bounds is _SUPPRESSED_SKIP or bounds is _FLOOR_BLOCKED_SKIP:
                         had_p = self._pending.pop(pair, None) is not None
                         if self._crossings.pop(pair, None) is not None or had_p:
                             self._untrack_pair_locked(pair)
@@ -2022,17 +2387,37 @@ class CandidateBus:
                     row = floors.get(pair) if floors else None
                     if self._valid_floor(row, now, fx_ver):
                         enter, exit_level, version = row[0], row[1], row[3]
+                        ext_c = row[10] if (s3d_fast and len(row) > 10) else None
                     else:
                         enter, exit_level, version = self.enter, self.exit, floor_seq
-                    if previous and (previous.epochs != epochs or best < exit_level):
-                        self._crossings.pop(pair)
-                        self._pending.pop(pair, None)
-                        self._untrack_pair_locked(pair)
-                        previous = None
-                    if best < enter:
-                        if self._pending.pop(pair, None) is not None and pair not in self._crossings:
+                        ext_c = None
+                    if ext_c is not None:
+                        if ext_c.hard_blocked:
+                            had_p = self._pending.pop(pair, None) is not None
+                            if self._crossings.pop(pair, None) is not None or had_p:
+                                self._untrack_pair_locked(pair)
+                            continue
+                        hyst = self.enter - self.exit
+                        if previous and (previous.epochs != epochs or (
+                                b0 < ext_c.e0 - hyst and b1 < ext_c.e1 - hyst and b2 < ext_c.e2 - hyst)):
+                            self._crossings.pop(pair)
+                            self._pending.pop(pair, None)
                             self._untrack_pair_locked(pair)
-                        continue
+                            previous = None
+                        if b0 < ext_c.e0 and b1 < ext_c.e1 and b2 < ext_c.e2:
+                            if self._pending.pop(pair, None) is not None and pair not in self._crossings:
+                                self._untrack_pair_locked(pair)
+                            continue
+                    else:
+                        if previous and (previous.epochs != epochs or best < exit_level):
+                            self._crossings.pop(pair)
+                            self._pending.pop(pair, None)
+                            self._untrack_pair_locked(pair)
+                            previous = None
+                        if best < enter:
+                            if self._pending.pop(pair, None) is not None and pair not in self._crossings:
+                                self._untrack_pair_locked(pair)
+                            continue
                     if previous and not changed:
                         continue
                     if previous and pair not in self._pending and not depth_changed:
@@ -2076,6 +2461,13 @@ class CandidateBus:
                 pair, item = self._pending.popitem(last=False)
                 if pair not in self._crossings:
                     self._untrack_pair_locked(pair)
+                if stage3d_perf_fast_path_enabled():
+                    frow = self._pair_floors.get(pair)
+                    if (frow is not None and len(frow) > 10 and frow[10].hard_blocked
+                            and self._valid_floor(frow, check_at, self._fx_version)):
+                        if self._crossings.pop(pair, None) is not None:
+                            self._untrack_pair_locked(pair)
+                        continue
                 checker = self._checker or self._reader
                 legs = tuple(self._instruments[key] for key in pair)
                 if (legs[0].spec.quote != legs[1].spec.quote
@@ -2091,3 +2483,4 @@ class CandidateBus:
 
 
 _ORIG_BUS_SET_PAIR_FLOORS = CandidateBus.set_pair_floors
+_ORIG_BUS_CHECK_TOP = CandidateBus.check_top

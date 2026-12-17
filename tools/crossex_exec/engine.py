@@ -37,6 +37,7 @@ from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
 from ._parse import (
+    FrozenDict,
     check_funding_blacklist_row,
     decimal_context_key,
     method_unhooked,
@@ -45,6 +46,7 @@ from ._parse import (
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
+    stage3d_perf_fast_path_enabled,
     validate_pair_books_sides,
 )
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
@@ -66,8 +68,9 @@ from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_
 from .baseline_cache import WindowCache, arithmetic_context
 from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECONDS, INSTRUMENT_COOLDOWN_MISSING, Baseline,
                        BASELINE_HINT_SQL, VerifiedBaselineHint, _ORIG_BASELINE_REQUIRE, _ORIG_BASELINE_REQUIRE_V2,
-                       _ORIGINAL_WINDOW_TRUNCATED, _baseline_revision_clean, _round_ready, instrument_cooldown_active,
-                       normalize_stored_instrument_cooldowns, pair_key, pair_key_v2, supported_base)
+                       _ORIG_BASELINE_SHORT_WINDOW_ASSESSMENT, _ORIGINAL_WINDOW_TRUNCATED, _baseline_revision_clean,
+                       _round_ready, instrument_cooldown_active, normalize_stored_instrument_cooldowns, pair_key,
+                       pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
                         SKIP_REASONS, REVIEW_SKIP_REASONS, check_open_excluded_exchanges, exec_trigger_reason,
                         open_excluded_exchanges)
@@ -94,7 +97,8 @@ from .settlement_policy import (earliest_exit_deadline, is_funding_near_exit,
                                 is_funding_near_open, merge_refreshed_funding,
                                 min_next_funding_seconds, open_buffer_seconds)
 from .sizing import size_plan
-from .market import REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _parse_instrument_oi, value_open_interests
+from .market import (REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _TrackedCatalogDict,
+                     _parse_instrument_oi, value_open_interests)
 from .prewarm import LIVE_FUNDING_TTL, Prewarmer
 from .sentinel import OpenGateSnapshot
 from .ws_books import BookToken
@@ -173,7 +177,7 @@ from . import program_risk as program_risk_module
 from .program_risk import (require_program_proof, program_notionals, _ORIG_REQUIRE_PROGRAM_PROOF,
                            _ORIG_REQUIRE_FRESH_FX, _ORIG_JOURNAL_FINGERPRINT)
 from .watch import MAX_WATCH_CANDIDATES, WATCH_OFFSETS, RECOVERABLE, WatchCandidate
-from .trigger_bus import Candidate, CandidateBus, _ORIG_BUS_SET_PAIR_FLOORS, _Suppression
+from .trigger_bus import Candidate, CandidateBus, _FloorExt, _ORIG_BUS_SET_PAIR_FLOORS, _Suppression
 from .management import phase3_runtime
 from .history import ALLOWED_FILTER_KINDS, HistoryStatsCollector, collect_history_stats
 from .transport import AdmitWaitCollector, collect_admit_wait
@@ -355,6 +359,89 @@ def _floor_level(legs, values, now, bps, snapshots):
     return math.nextafter(float((bps + required - 1) / 10000), -math.inf), expiry
 
 
+def _nextafter_4ulp_down(x: float) -> float:
+    for _ in range(4):
+        x = math.nextafter(x, -math.inf)
+    return x
+
+
+def _nextafter_4ulp_up(x: float) -> float:
+    for _ in range(4):
+        x = math.nextafter(x, math.inf)
+    return x
+
+
+def _floor_levels_split(legs, values, now, bps, snapshots) -> tuple[float, float, float, float | None] | None:
+    """阶段 3D WP-9B 零假阴性分腿地板 (e0_taker, e1_m0, e2_m1, fee_expiry)：精确反解 maker_hedge_buffer_bps，绝不放大 1/frac 倍。"""
+    def _read_fee(snaps, leg, minimum):
+        snap = snaps[leg.market.key]
+        rate = dec(snap.rate)
+        if not (0 <= now - snap.captured_at < 3600 and minimum <= rate < dec('.02')):
+            raise ValueError('invalid_floor_fee')
+        return max(dec(0), rate), snap.captured_at + 3600.0
+
+    try:
+        bps_d = dec(bps)
+        minimum = dec(values['min_excess_bps'])
+        target = dec(values.get('min_target_net_bps', 5))
+        frac = dec(values['convergence_fraction'])
+        if not (bps_d.is_finite() and minimum.is_finite() and target.is_finite()
+                and frac.is_finite() and dec('0.5') <= frac <= dec('0.9')):
+            return None
+        bq, sq = legs[0].spec.quote, legs[1].spec.quote
+        fx = entry_fx_buffer_bps(bq, sq, values.get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS))
+        req_f0 = max(minimum + fx, (target + fx) / frac)
+        expiry = None
+        f_taker = f_m0 = f_m1 = dec(0)
+        maker_on = values.get('maker_enabled') == 1
+        if snapshots is not None and bq == 'USDT' and sq == 'USDT':
+            taker_snaps, maker_snaps = snapshots
+            try:
+                (t0, te0), (t1, te1) = (_read_fee(taker_snaps, leg, dec(0)) for leg in legs)
+            except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+                pass
+            else:
+                expiry = min(te0, te1)
+                f_taker = 2 * (t0 + t1) * 10000
+                if maker_on:
+                    r_min = min(dec(1), max(dec(0), 1 + (bps_d + req_f0) / 10000))
+                    try:
+                        m0, me0 = _read_fee(maker_snaps, legs[0], dec('-.005'))
+                        expiry = min(expiry, me0)
+                    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+                        m0 = dec(0)
+                    try:
+                        m1, me1 = _read_fee(maker_snaps, legs[1], dec('-.005'))
+                        expiry = min(expiry, me1)
+                    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
+                        m1 = dec(0)
+                    f_m0 = (m0 + t0 + r_min * 2 * t1) * 10000
+                    f_m1 = (2 * t0 + r_min * (m1 + t1)) * 10000
+        req_taker = max(minimum + f_taker + fx, (target + f_taker + fx) / frac)
+        eps_bps = dec('1e-6')
+        e_taker = (bps_d + req_taker - eps_bps) / 10000
+        if maker_on:
+            req_m0 = max(minimum + f_m0 + fx, (target + f_m0 + fx) / frac)
+            req_m1 = max(minimum + f_m1 + fx, (target + f_m1 + fx) / frac)
+            buf = dec(0)
+            if (maker.quote_maker is maker._ORIG_QUOTE_MAKER
+                    and maker._candidate is maker._ORIG_CANDIDATE):
+                raw_buf = dec(values.get('maker_hedge_buffer_bps', 3))
+                if raw_buf.is_finite() and dec(1) <= raw_buf <= dec(15):
+                    buf = raw_buf
+            e_m0 = (bps_d + req_m0 - eps_bps + buf) / (dec(10000) - buf)
+            e_m1 = (dec(1) + (bps_d + req_m1 - eps_bps) / dec(10000)) * (dec(1) + buf / dec(10000)) - dec(1)
+        else:
+            e_m0 = e_m1 = e_taker
+        vals = (float(e_taker), float(e_m0), float(e_m1))
+        if not all(math.isfinite(v) for v in vals):
+            return None
+        return (_nextafter_4ulp_down(vals[0]), _nextafter_4ulp_down(vals[1]),
+                _nextafter_4ulp_down(vals[2]), expiry)
+    except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _maker_leg_preference_key(cand, evidence, instruments, books, turnovers):
     m = cand['maker_leg']
     bid, ask = dec(books[m].bids[0][0]), dec(books[m].asks[0][0])
@@ -380,6 +467,9 @@ _ORIG_PREWARMER_PREFLIGHT_VERSIONS = Prewarmer.preflight_versions
 _ORIG_ACCOUNTS_FEE_PRESENCE_VERSIONS = Accounts.fee_presence_versions
 _ORIG_OPENING_LIMITS_FUNDING = OpeningLimits.funding
 _ORIG_OPENING_LIMITS_FLAT = OpeningLimits.flat
+_ORIG_OPENING_LIMITS_RESTRICTED = OpeningLimits.restricted
+_EMPTY_DECISIONS_SENTINEL = object()
+_OPTW3_SHARED_SYNC_KEYS = ('sync_ctx', 'pruned_sync_ctx', 'expected_cex_venues')
 
 
 def _mutation_sample(store):
@@ -1058,6 +1148,9 @@ class Engine:
         self._ws_funnel = Counter()
         self._ws_maker_leg_rejects = Counter()
         self._ws_stale_subreasons = Counter()
+        self._optw3_index_lock = threading.Lock()
+        self._optw3_unique_peers_cache = None
+        self._optw3_expected_cex_cache = None
         self._ws_maker_cancel_reasons = Counter()
         self._ws_maker_adverse_subreasons = Counter()
         self._ws_maker_unsent_reasons = Counter()
@@ -3017,6 +3110,40 @@ class Engine:
             ref_base, k_i = spec_base, _DEC_ONE
         return ex, mkey, raw_sym, spec_base, spec_quote, ref_base, k_i, mult_d
 
+    def _optw3_unique_peers_index(self, market_mapping, m_gen, confirmed):
+        """阶段 3D WP-9C：按 (mapping_ref, _gen, confirmed_ref) 强引用单槽缓存全表校验与按 base 分组索引。"""
+        lock = getattr(self, '_optw3_index_lock', None)
+        if lock is not None:
+            with lock:
+                cached = getattr(self, '_optw3_unique_peers_cache', None)
+        else:
+            cached = getattr(self, '_optw3_unique_peers_cache', None)
+        if cached is not None and cached[0] is market_mapping and cached[1] == m_gen and cached[2] is confirmed:
+            return cached[3], cached[4]
+        by_base = {}
+        valid = True
+        for mk, inst in list(market_mapping.items()):
+            parsed = self._optw3_valid_mapping_entry(mk, inst, confirmed, require_mk_match=True)
+            if parsed is None:
+                valid = False
+                by_base = None
+                break
+            ex, _mkey, _raw_sym, spec_base, _spec_quote, ref_base, _k_i, _mult_d = parsed
+            if inst.trading_blocked or inst.category in ('pre_ipo', 'commodity'):
+                continue
+            if alias(spec_base)[0] in _OPTW3_BLOCKED_BASES:
+                continue
+            by_base.setdefault(ref_base, {}).setdefault(ex, []).append((mk, inst))
+        if market_mapping._gen != m_gen:
+            return None, None
+        slot = (market_mapping, m_gen, confirmed, valid, by_base)
+        if lock is not None:
+            with lock:
+                self._optw3_unique_peers_cache = slot
+        else:
+            self._optw3_unique_peers_cache = slot
+        return valid, by_base
+
     def _optw3_unique_peers_for_base(self, base, target_exchanges, confirmed, market_mapping, *,
                                      require_usdt=True, include_identity=False):
         """单遍扫描 market_mapping 收集目标交易所集合的唯一活跃非黑名单合约；
@@ -3026,6 +3153,50 @@ class Engine:
         target_set = set(target_exchanges)
         if not target_set:
             return {}
+        if (stage3d_perf_fast_path_enabled() and type(market_mapping) is _TrackedCatalogDict
+                and type(confirmed) is MappingProxyType):
+            m_gen = market_mapping._gen
+            valid, by_base = self._optw3_unique_peers_index(market_mapping, m_gen, confirmed)
+            if valid is False:
+                return None
+            if valid is True and market_mapping._gen == m_gen:
+                ex_map = by_base.get(base)
+                if not ex_map:
+                    return {}
+                result = {}
+                tampered = False
+                for ex in target_set:
+                    items = ex_map.get(ex)
+                    if not items:
+                        continue
+                    matched = []
+                    for mk, inst in items:
+                        parsed = self._optw3_valid_mapping_entry(mk, inst, confirmed, require_mk_match=True)
+                        if parsed is None:
+                            return None
+                        p_ex, mkey, raw_sym, spec_base, spec_quote, ref_base, k_i, mult_d = parsed
+                        if p_ex != ex or ref_base != base:
+                            tampered = True
+                            break
+                        if inst.trading_blocked or inst.category in ('pre_ipo', 'commodity'):
+                            tampered = True
+                            break
+                        if alias(spec_base)[0] in _OPTW3_BLOCKED_BASES:
+                            tampered = True
+                            break
+                        matched.append((inst, k_i, (mkey, raw_sym, spec_base, spec_quote, mult_d, k_i)))
+                    if tampered:
+                        break
+                    if len(matched) != 1:
+                        continue
+                    inst, k_i, ident = matched[0]
+                    if k_i <= 0:
+                        continue
+                    if require_usdt and (ex not in BATCH_URLS or ident[3] != 'USDT'):
+                        continue
+                    result[ex] = (inst, k_i, ident) if include_identity else (inst, k_i)
+                if not tampered and market_mapping._gen == m_gen:
+                    return result
         matched_by_ex = {}
         for mk, inst in market_mapping.items():
             parsed = self._optw3_valid_mapping_entry(mk, inst, confirmed, require_mk_match=True)
@@ -3276,10 +3447,15 @@ class Engine:
                     or getattr(self, 'shutdown_requested', False)):
                 return 0
             snap_gen = getattr(self, '_ws_peer_prefetch_gen', 0)
-        raw_mapping = getattr(market, 'mapping', None)
-        if not isinstance(raw_mapping, dict):
-            return 0
-        market_mapping = dict(raw_mapping)
+        mapping_lock = getattr(market, '_mapping_lock', None)
+        with (mapping_lock if mapping_lock is not None else nullcontext()):
+            raw_mapping = getattr(market, 'mapping', None)
+            if not isinstance(raw_mapping, dict):
+                return 0
+            if stage3d_perf_fast_path_enabled() and type(raw_mapping) is _TrackedCatalogDict:
+                market_mapping = raw_mapping
+            else:
+                market_mapping = dict(raw_mapping)
         try:
             max_age = float(limits.book_age_seconds)
             threshold = dec(limits.normal_deviation_bps)
@@ -3684,6 +3860,85 @@ class Engine:
             peer_sources=peer_sources,
         )
 
+    def _optw3_expected_cex_index(self, market_mapping, m_gen, confirmed, decisions, dec_ref):
+        """阶段 3D WP-9C：强引用绑定 (mapping, _gen, confirmed, decisions) 的权威 CEX 目录索引，彻底杜绝动态拉黑漏检与 id() ABA。"""
+        lock = getattr(self, '_optw3_index_lock', None)
+        if lock is not None:
+            with lock:
+                cached = getattr(self, '_optw3_expected_cex_cache', None)
+        else:
+            cached = getattr(self, '_optw3_expected_cex_cache', None)
+        if (cached is not None and cached[0] is market_mapping and cached[1] == m_gen
+                and cached[2] is confirmed and cached[3] is dec_ref):
+            return cached[4], cached[5], cached[6]
+        all_mapping_cex = set()
+        by_alias = {}
+        valid = True
+        try:
+            for mk, inst in list(market_mapping.items()):
+                if inst is None:
+                    valid = False
+                    break
+                mkt = getattr(inst, 'market', None)
+                spec = getattr(inst, 'spec', None)
+                if mkt is None or spec is None:
+                    valid = False
+                    break
+                ex = getattr(mkt, 'exchange', None)
+                if ex not in BATCH_URLS or getattr(mkt, 'market_type', None) != 'future' or getattr(spec, 'quote', None) != 'USDT':
+                    continue
+                dec_row = decisions.get(spec.base)
+                if dec_row is not None and not isinstance(dec_row, (dict, MappingProxyType)):
+                    valid = False
+                    break
+                if (inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
+                        or alias(spec.base)[0] in _OPTW3_BLOCKED_BASES
+                        or (dec_row and dec_row.get('category') in ('pre_ipo', 'commodity'))):
+                    continue
+                all_mapping_cex.add(ex)
+                conf_entry = confirmed.get(mk, (spec.base, _DEC_ONE))
+                if not isinstance(conf_entry, (tuple, list)) or len(conf_entry) != 2:
+                    valid = False
+                    break
+                ref_base, k_raw = conf_entry
+                if not isinstance(ref_base, str) or not ref_base:
+                    valid = False
+                    break
+                k_i = dec(k_raw)
+                if not k_i.is_finite():
+                    valid = False
+                    break
+                ref_alias = alias(ref_base)[0]
+                cur = by_alias.get(ref_alias)
+                if cur is None and ref_alias in by_alias:
+                    continue
+                if k_i <= 0:
+                    by_alias[ref_alias] = None
+                    continue
+                if cur is None:
+                    by_alias[ref_alias] = {ex: (mk, inst)}
+                elif ex in cur:
+                    by_alias[ref_alias] = None
+                else:
+                    cur[ex] = (mk, inst)
+        except Exception:
+            valid = False
+        if market_mapping._gen != m_gen:
+            return None, None, None
+        frozen_cex = frozenset(all_mapping_cex) if valid else frozenset()
+        frozen_alias = (
+            {ak: (None if val is None else tuple((ex, mk, inst) for ex, (mk, inst) in val.items()))
+             for ak, val in by_alias.items()}
+            if valid else None
+        )
+        slot = (market_mapping, m_gen, confirmed, dec_ref, valid, frozen_cex, frozen_alias)
+        if lock is not None:
+            with lock:
+                self._optw3_expected_cex_cache = slot
+        else:
+            self._optw3_expected_cex_cache = slot
+        return valid, frozen_cex, frozen_alias
+
     def _optw3_expected_cex_venues(self, base, instruments, confirmed):
         """基于同轮完整合约目录、零目录错误、确认映射与全量 6 所批量采集覆盖构造权威 CEX 交易所集合。
         任一所目录失败/缺失、批量采集不完整、存在同所多合约歧义、异常对象、或近期基线快照出现目录外第 4 所，均 fail-closed 返回 None。
@@ -3693,9 +3948,15 @@ class Engine:
             if market is None:
                 return None
             mapping_lock = getattr(market, '_mapping_lock', None)
+            s3d_fast = stage3d_perf_fast_path_enabled()
+            mapping_gen = None
             with (mapping_lock if mapping_lock is not None else nullcontext()):
                 raw_mapping = getattr(market, 'mapping', None)
-                market_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) else None
+                if s3d_fast and type(raw_mapping) is _TrackedCatalogDict:
+                    market_mapping = raw_mapping
+                    mapping_gen = raw_mapping._gen
+                else:
+                    market_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) else None
                 raw_cat_errs = getattr(market, 'catalog_errors', None)
                 catalog_errors = dict(raw_cat_errs) if isinstance(raw_cat_errs, dict) else None
                 quote_exchanges = getattr(market, '_last_quote_exchanges', None)
@@ -3710,6 +3971,8 @@ class Engine:
             if any(f'__batch_invalid__:{ex}' in quote_obs for ex in BATCH_URLS):
                 return None
             decisions = {}
+            dec_ref = _EMPTY_DECISIONS_SENTINEL
+            dec_immutable = True
             universe = getattr(self, 'universe', None)
             if universe is not None:
                 dec_fn = getattr(universe, '_decisions_ro', None) or getattr(universe, '_decisions', None)
@@ -3718,45 +3981,82 @@ class Engine:
                     if raw_dec is not None and not isinstance(raw_dec, (dict, MappingProxyType)):
                         return None
                     decisions = raw_dec or {}
+                    dec_immutable = (
+                        isinstance(universe, Universe)
+                        and method_unhooked(universe, '_decisions_ro', _ORIG_UNIVERSE_DECISIONS_RO)
+                        and (raw_dec is None or type(raw_dec) in (FrozenDict, MappingProxyType))
+                    )
+                    dec_ref = _EMPTY_DECISIONS_SENTINEL if raw_dec is None else raw_dec
             target_alias = alias(base)[0]
-            all_mapping_cex = set()
-            seen_ex = set()
-            for mk, inst in market_mapping.items():
-                if inst is None:
+            seen_ex = None
+            if (mapping_gen is not None and type(confirmed) is MappingProxyType and dec_immutable):
+                idx_valid, all_mapping_cex, by_alias = self._optw3_expected_cex_index(
+                    market_mapping, mapping_gen, confirmed, decisions, dec_ref,
+                )
+                if idx_valid is False:
                     return None
-                mkt = getattr(inst, 'market', None)
-                spec = getattr(inst, 'spec', None)
-                if mkt is None or spec is None:
+                if idx_valid is True and market_mapping._gen == mapping_gen:
+                    if not set(BATCH_URLS).issubset(all_mapping_cex):
+                        return None
+                    if target_alias in by_alias:
+                        matched_rows = by_alias[target_alias]
+                        if matched_rows is None:
+                            return None
+                        spot_ok = True
+                        tmp_seen = set()
+                        for ex, _mk, inst in matched_rows:
+                            mkt = getattr(inst, 'market', None)
+                            spec = getattr(inst, 'spec', None)
+                            if (mkt is None or spec is None or getattr(mkt, 'exchange', None) != ex
+                                    or getattr(mkt, 'market_type', None) != 'future'
+                                    or getattr(spec, 'quote', None) != 'USDT'
+                                    or inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')):
+                                spot_ok = False
+                                break
+                            tmp_seen.add(ex)
+                        if spot_ok and market_mapping._gen == mapping_gen:
+                            seen_ex = tmp_seen
+                    elif market_mapping._gen == mapping_gen:
+                        seen_ex = set()
+            if seen_ex is None:
+                all_mapping_cex = set()
+                seen_ex = set()
+                for mk, inst in list(market_mapping.items()):
+                    if inst is None:
+                        return None
+                    mkt = getattr(inst, 'market', None)
+                    spec = getattr(inst, 'spec', None)
+                    if mkt is None or spec is None:
+                        return None
+                    ex = getattr(mkt, 'exchange', None)
+                    if ex not in BATCH_URLS or getattr(mkt, 'market_type', None) != 'future' or getattr(spec, 'quote', None) != 'USDT':
+                        continue
+                    dec_row = decisions.get(spec.base)
+                    if dec_row is not None and not isinstance(dec_row, (dict, MappingProxyType)):
+                        return None
+                    if (inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
+                            or alias(spec.base)[0] in _OPTW3_BLOCKED_BASES
+                            or (dec_row and dec_row.get('category') in ('pre_ipo', 'commodity'))):
+                        continue
+                    # 仅在通过活跃与黑名单过滤后才计入该所活跃目录证明，防止仅剩禁交易合约的所误算为目录健康。
+                    all_mapping_cex.add(ex)
+                    conf_entry = confirmed.get(mk, (spec.base, _DEC_ONE)) if isinstance(confirmed, (dict, MappingProxyType)) else (spec.base, _DEC_ONE)
+                    if not isinstance(conf_entry, (tuple, list)) or len(conf_entry) != 2:
+                        return None
+                    ref_base, k_raw = conf_entry
+                    if not isinstance(ref_base, str) or not ref_base:
+                        return None
+                    k_i = dec(k_raw)
+                    if not k_i.is_finite():
+                        return None
+                    if ref_base != base and alias(ref_base)[0] != target_alias:
+                        continue
+                    if k_i <= 0 or ex in seen_ex:
+                        return None
+                    seen_ex.add(ex)
+                # 全部 6 个 CEX 交易所必须在有效目录中均有活跃 USDT 合约，彻底杜绝单所目录失败被清空致第 4 所消失。
+                if not set(BATCH_URLS).issubset(all_mapping_cex):
                     return None
-                ex = getattr(mkt, 'exchange', None)
-                if ex not in BATCH_URLS or getattr(mkt, 'market_type', None) != 'future' or getattr(spec, 'quote', None) != 'USDT':
-                    continue
-                dec_row = decisions.get(spec.base)
-                if dec_row is not None and not isinstance(dec_row, (dict, MappingProxyType)):
-                    return None
-                if (inst.trading_blocked or inst.category in ('pre_ipo', 'commodity')
-                        or alias(spec.base)[0] in _OPTW3_BLOCKED_BASES
-                        or (dec_row and dec_row.get('category') in ('pre_ipo', 'commodity'))):
-                    continue
-                # 仅在通过活跃与黑名单过滤后才计入该所活跃目录证明，防止仅剩禁交易合约的所误算为目录健康。
-                all_mapping_cex.add(ex)
-                conf_entry = confirmed.get(mk, (spec.base, _DEC_ONE)) if isinstance(confirmed, (dict, MappingProxyType)) else (spec.base, _DEC_ONE)
-                if not isinstance(conf_entry, (tuple, list)) or len(conf_entry) != 2:
-                    return None
-                ref_base, k_raw = conf_entry
-                if not isinstance(ref_base, str) or not ref_base:
-                    return None
-                k_i = dec(k_raw)
-                if not k_i.is_finite():
-                    return None
-                if ref_base != base and alias(ref_base)[0] != target_alias:
-                    continue
-                if k_i <= 0 or ex in seen_ex:
-                    return None
-                seen_ex.add(ex)
-            # 全部 6 个 CEX 交易所必须在有效目录中均有活跃 USDT 合约，彻底杜绝单所目录失败被清空致第 4 所消失。
-            if not set(BATCH_URLS).issubset(all_mapping_cex):
-                return None
             baseline = getattr(self, 'baseline', None)
             latest_fn = getattr(baseline, 'latest', None)
             if callable(latest_fn):
@@ -4700,6 +5000,7 @@ class Engine:
                 global_sig = (
                     bus, edges_obj, cfg.get('values'), self._bus_fx_alignment,
                     f1_mode, ctx, bus.enter, bus.exit, fee_global_ver, g_clear, fx_ver, unacc,
+                    stage3d_perf_fast_path_enabled(), getattr(self.opening_limits, 'baseline_bps', None),
                 )
                 if not global_dirty and not disable_now and not dctx['disabled'] and dctx['global_sig'] == global_sig:
                     edges_by_bkey = dctx['edges_by_bkey']
@@ -4929,6 +5230,7 @@ class Engine:
                     bus, edges_obj, deepcopy(config.get('values')), self._bus_fx_alignment,
                     pre_f1_mode, arithmetic_context(), bus.enter, bus.exit,
                     pre_fee_global_ver, g_clear, snap_fx_ver, pre_unacc,
+                    stage3d_perf_fast_path_enabled(), getattr(self.opening_limits, 'baseline_bps', None),
                 ),
                 edges_by_bkey=edges_by_bkey,
                 bkey_by_pair=bkey_by_pair,
@@ -5069,10 +5371,26 @@ class Engine:
         aligned = self._bus_fx_alignment
         fx_ver = aligned[1] if aligned and aligned[0] is bus and aligned[2] is self.account_cache.value else None
         ctx = arithmetic_context()
+        s3d_fast = stage3d_perf_fast_path_enabled()
+        can_10m = False
+        baseline_bps_lim = None
+        if (s3d_fast and isinstance(cache, WindowCache)
+                and method_unhooked(cache, 'get', _ORIG_WINDOW_CACHE_GET)
+                and hasattr(cache, 'hot_short_window')
+                and method_unhooked(self.baseline, 'short_window_assessment', _ORIG_BASELINE_SHORT_WINDOW_ASSESSMENT)
+                and isinstance(self.opening_limits, OpeningLimits)
+                and method_unhooked(self.opening_limits, 'restricted', _ORIG_OPENING_LIMITS_RESTRICTED)
+                and not self.baseline._is_window_truncated(now - 600.0)):
+            try:
+                baseline_bps_lim = self.opening_limits.restricted(values).baseline_bps
+                can_10m = True
+            except Exception:
+                can_10m = False
         floors = {}
         for pair, (legs, key, reverse) in edges.items():
             rev = revisions.get(key)
             entry = entries[key]
+            used_transient = False
             # 优先使用已通过校验的常驻缓存元数据；若因在途 exec-baseline 左端过期或缺反向统计，回落合并 transient_stats。
             def _entry_usable(cand):
                 if (not cand or not _baseline_revision_clean(rev, cand)
@@ -5090,6 +5408,7 @@ class Engine:
                 tr = transient_stats.get(key) if transient_stats is not None else None
                 if tr is not None and _entry_usable(tr):
                     entry = tr
+                    used_transient = True
                 else:
                     continue
             stats = entry.stats
@@ -5114,8 +5433,59 @@ class Engine:
                     valid = min(valid, fee_expiry)
                     if valid <= now:
                         continue
-                floors[pair] = (max(bus.enter, level),
-                                valid, bq != sq, fx_ver if bq != sq else None)
+                base_enter = max(bus.enter, level)
+                if not s3d_fast:
+                    floors[pair] = (base_enter, valid, bq != sq, fx_ver if bq != sq else None)
+                    continue
+                eff_bps = bps
+                hard_blocked = False
+                p_lo = p_hi = None
+                if (can_10m and not used_transient and not getattr(entry, 'compressed', False)
+                        and entry.no_future and entry.since <= now - 600.0 and entry.until <= now):
+                    short_info = cache.hot_short_window(
+                        key, reverse, now, context=ctx, expected_token=getattr(entry, 'token', None),
+                    )
+                    if short_info is not None:
+                        b10m, v_16, valid_10m, s_rev = short_info
+                        if s_rev == entry.revision and valid_10m > now:
+                            valid = min(valid, valid_10m)
+                            eff_10m = max(bps, b10m)
+                            if abs(eff_10m) > baseline_bps_lim:
+                                hard_blocked = True
+                            else:
+                                eff_bps = eff_10m
+                                if bq == sq:
+                                    b0_ref = max(dec(0), bps)
+                                    if v_16 > b0_ref:
+                                        raw_lo = float(b0_ref / dec(10000)) + 1e-7
+                                        raw_hi = float((dec(2) * v_16 - b0_ref) / dec(10000)) - 1e-7
+                                        if math.isfinite(raw_lo) and math.isfinite(raw_hi):
+                                            lo_safe = _nextafter_4ulp_up(raw_lo)
+                                            hi_safe = _nextafter_4ulp_down(raw_hi)
+                                            if lo_safe < hi_safe:
+                                                p_lo, p_hi = lo_safe, hi_safe
+                split = None if hard_blocked else _floor_levels_split(legs, values, now, eff_bps, snapshots)
+                if split is not None and split[3] is not None:
+                    valid = min(valid, split[3])
+                if valid <= now:
+                    continue
+                if hard_blocked:
+                    ext = _FloorExt(base_enter, base_enter, base_enter, True, None, None)
+                elif split is not None:
+                    e0 = max(base_enter, split[0])
+                    e1 = max(base_enter, split[1])
+                    e2 = max(base_enter, split[2])
+                    ext = (_FloorExt(e0, e1, e2, False, p_lo, p_hi)
+                           if (p_lo is not None or e0 > base_enter or e1 > base_enter or e2 > base_enter)
+                           else None)
+                elif p_lo is not None:
+                    ext = _FloorExt(base_enter, base_enter, base_enter, False, p_lo, p_hi)
+                else:
+                    ext = None
+                if ext is not None:
+                    floors[pair] = (base_enter, valid, bq != sq, fx_ver if bq != sq else None, ext)
+                else:
+                    floors[pair] = (base_enter, valid, bq != sq, fx_ver if bq != sq else None)
             except (TypeError, KeyError, ValueError, ArithmeticError):
                 continue
         return floors, fx_ver, fee_ver
@@ -8703,7 +9073,7 @@ class Engine:
                 elif not self._requeue_ws_preflight(key, candidate, legs):
                     bus_full = True
 
-    def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None, sample_times=None):
+    def _ws_baseline_ready(self, base, instruments, now, limits=None, *, out_hint=None, sample_times=None, out_rev=None):
         is_v2 = self._uses_v2_baseline(instruments)
         key = (self._v2_baseline_key(base, instruments) if is_v2
                else pair_key(base, *(i.market.exchange for i in instruments)))
@@ -8846,6 +9216,8 @@ class Engine:
                 return False
             if sample_times is not None:
                 sample_times.extend((flat_state.get('first_at'), flat_state.get('latest_at')))
+            if out_rev is not None:
+                out_rev.append(revision)
             if (out_hint is not None and exact_cache and (not reverse or entry.reversed_stats is not None)
                     and isinstance(self.store, Store) and _p4a_enabled()):
                 if s3c_fast and hint_ver_tok is not None and hint_state_row is not None:
@@ -9514,6 +9886,8 @@ class Engine:
             pref_mode, tolerance = maker.leg_pref_config()
             qualified = []
             funnel = getattr(self, '_ws_funnel', None)
+            s3d_share_peer_ctx = stage3d_perf_fast_path_enabled()
+            shared_peer_ctx = {}
             for cand in candidates:
                 missing = [n for n in routed_legs if n not in cand['sizing']['oi_legs_used']]
                 if missing:
@@ -9522,8 +9896,11 @@ class Engine:
                     self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
                     last_depth_error = AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
                     continue
+                outlier_sync_cache = (
+                    {k: shared_peer_ctx[k] for k in _OPTW3_SHARED_SYNC_KEYS if k in shared_peer_ctx}
+                    if s3d_share_peer_ctx else {}
+                )
                 try:
-                    outlier_sync_cache = {}
                     evidence = self._check_outlier(limits, instruments, books, reference,
                                                    cand['excess_bps'], outlier_now, fx_band=fx_band,
                                                    allow_optw3_rescue=not used_favorable,
@@ -9545,6 +9922,11 @@ class Engine:
                         continue
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_outlier_rejected')
                     raise
+                finally:
+                    if s3d_share_peer_ctx:
+                        for _rk in _OPTW3_SHARED_SYNC_KEYS:
+                            if _rk in outlier_sync_cache and _rk not in shared_peer_ctx:
+                                shared_peer_ctx[_rk] = outlier_sync_cache[_rk]
                 qualified.append((cand, evidence))
                 if pref_mode == 'off' and not (isinstance(evidence, dict) and evidence.get('optw3_rule')):
                     break
@@ -10267,6 +10649,9 @@ class Engine:
         s3_pre_v_gate = None
         s3_fee_v_gate = None
         post_token = post_route = None
+        post_route_ok = False
+        post_token_deferred = False
+        baseline_key = None
         sample_times = []
         post_until = None
 
@@ -10556,15 +10941,23 @@ class Engine:
                         and method_unhooked(self.store, 'baseline_revision', _ORIG_STORE_BASELINE_REVISION)):
                     baseline_key = (self._v2_baseline_key(base, instruments) if self._uses_v2_baseline(instruments)
                                     else pair_key(base, *(i.market.exchange for i in instruments)))
-                    post_token = self.store.indep_reject_key_token(baseline_key)
                     lighter = [i.market.raw_symbol for i in instruments if i.market.exchange == 'lighter']
+                    post_route_ok = True
                     if lighter:
                         routes = pre_warmer.market.lighter_routing()
                         post_route = tuple(routes.get(symbol) for symbol in lighter)
                         if any(type(mid) is not int for mid in post_route):
-                            post_token = None
+                            post_route_ok = False
                     with self._ws_retry_lock:
                         post = self._ws_post_gate_funding_reject.get(key)
+                    # 阶段 3D WP-9A（吸收 Carbon [P1-1]）：仅在 post 未命中且 P4A 开启且非 observed 时延迟 10 列 SQL；
+                    # 异常写回时经 pre_tok(10522) -> sample_times(10587) -> post_token(11007) -> pre_tok 三明治复核闭合 TOCTOU。
+                    if (stage3d_perf_fast_path_enabled() and post is None and _p4a_enabled() and not observed):
+                        post_token_deferred = True
+                    else:
+                        post_token = self.store.indep_reject_key_token(baseline_key)
+                        if not post_route_ok:
+                            post_token = None
                     if (post_token is not None and post and post.limits == pre_limits
                             and callable(getattr(self.market, 'cached_turnovers', None))
                             and _reject_matches(post, pre_warmer, pre_ws, candidate.token.epochs, pre_versions,
@@ -10580,15 +10973,17 @@ class Engine:
                             cacheable_indep_reject = post.reason, post.until, post.min_now
                             raise AdmissionError(post.reason)
                 ready = False
+                observed_bkey_rev = []
                 if len(ws_legs) == len(instruments):
                     if (not observed and _p4a_enabled()
                             and method_unhooked(self, '_ws_baseline_ready', _ORIG_ENGINE_WS_BASELINE_READY)):
                         baseline_hints = []
                         ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits,
-                                                        out_hint=baseline_hints, sample_times=sample_times)
+                                                        out_hint=baseline_hints, sample_times=sample_times,
+                                                        out_rev=observed_bkey_rev)
                     elif post_token is not None and method_unhooked(self, '_ws_baseline_ready', _ORIG_ENGINE_WS_BASELINE_READY):
                         ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits,
-                                                        sample_times=sample_times)
+                                                        sample_times=sample_times, out_rev=observed_bkey_rev)
                     else:
                         ready = self._ws_baseline_ready(base, instruments, self.clock(), opening_limits)
                 if ready:
@@ -11004,7 +11399,16 @@ class Engine:
                 save = (indep_reject is not None and not claimed and p3_indep_ok and pre_tok is not None
                         and cacheable_indep_reject is not None and cacheable_indep_reject[0] == reason
                         and ws_legs and _mutation_sample(self.store) == pre_tok)
-                save_post = save and post_token is not None and self.store.indep_reject_key_token(baseline_key) == post_token
+                if save and post_token_deferred and post_route_ok and sample_times and baseline_key is not None:
+                    post_token = self.store.indep_reject_key_token(baseline_key)
+                    save_post = (
+                        post_token is not None
+                        and bool(observed_bkey_rev)
+                        and post_token[1:4] == observed_bkey_rev[0]
+                        and _mutation_sample(self.store) == pre_tok
+                    )
+                else:
+                    save_post = save and post_token is not None and self.store.indep_reject_key_token(baseline_key) == post_token
                 if save_post and sample_times:
                     try:
                         first, latest = map(dec, sample_times)

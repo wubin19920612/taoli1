@@ -25,6 +25,7 @@ from ._parse import (
     method_unhooked,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
+    stage3d_perf_fast_path_enabled,
     strict_nonneg_float as _finite_nonneg_float,
 )
 from .baseline_cache import (WindowCache, WindowMeta, LazySortedValues, _cache_compress_enabled,
@@ -1024,7 +1025,8 @@ class Baseline:
             if before_batch is not None:
                 before_batch()
             s3c_fast = stage3c_perf_fast_path_enabled()
-            batch_sz = 256 if s3c_fast else (512 if v2 else 1024)
+            s3d_fast = stage3d_perf_fast_path_enabled()
+            batch_sz = 128 if s3d_fast else (256 if s3c_fast else (512 if v2 else 1024))
             batch = list(islice(keys, batch_sz))
             if not batch:
                 return
@@ -1034,7 +1036,16 @@ class Baseline:
             # decoded at a time. The reader never owns the account Store lock.
             with reader.snapshot() if reader else nullcontext():
                 if reader is not None and hasattr(reader, 'iter_baseline_windows'):
-                    entries = {key: self._cache.get(key) for key in batch}
+                    use_peek_entries = (
+                        s3d_fast and isinstance(self._cache, WindowCache)
+                        and method_unhooked(self._cache, 'get', _ORIG_WINDOW_CACHE_GET)
+                        and method_unhooked(self, '_calculate', _ORIG_BASELINE_CALCULATE)
+                        and hasattr(self._cache, 'peek_meta')
+                    )
+                    entries = {
+                        key: (self._cache.peek_meta(key) if use_peek_entries else self._cache.get(key))
+                        for key in batch
+                    }
                     p4b_hot_rev = not v2 and os.environ.get('CROSSEX_OPTW_P4B_FAST_PATH', '1') != '0'
                     fs_diag = {} if os.environ.get('CROSSEX_OPTW_P4A_FAST_PATH', '1') != '0' else None
                     iter_kw = dict(active=active, zero_verified=self._zero_verified)
@@ -1045,8 +1056,9 @@ class Baseline:
                         except (TypeError, ValueError):
                             pass
                     zero_ver = self._zero_verified
+                    since_w = now - WINDOW_SECONDS
                     for key, revision, incremental, added in reader.iter_baseline_windows(
-                            batch, now - WINDOW_SECONDS, now, entries, **iter_kw):
+                            batch, since_w, now, entries, **iter_kw):
                         if (s3c_fast and revision == (0, 0, None) and not incremental and not added
                                 and key in zero_ver):
                             computed.append((
@@ -1057,11 +1069,51 @@ class Baseline:
                             ))
                             continue
                         want_rev = p4b_hot_rev and self._cache.is_hot(key)
-                        result = self._calculate(
-                            key, now, reverse=want_rev, speculative_reverse=want_rev,
-                            active=active, reader=reader, context=ctx,
-                            prefetched=(entries[key], revision, incremental, added),
-                            allow_cache_write=True)
+                        if use_peek_entries:
+                            meta_entry = entries[key]
+                            # 阶段 3D WP-9F：压缩态且窗口首尾与修订号均未变的冷键免 zlib 解压/重压，原地 touch 推进时间边界。
+                            if (meta_entry is not None and meta_entry.compressed
+                                    and revision is not None and incremental and not added
+                                    and meta_entry.revision == revision and meta_entry.context == ctx
+                                    and (meta_entry.stats['first_at'] is None or meta_entry.stats['first_at'] >= since_w)
+                                    and (meta_entry.stats['latest_at'] is None or meta_entry.stats['latest_at'] <= now)
+                                    and (not want_rev or not meta_entry.stats['count']
+                                         or meta_entry.reversed_stats is not None)):
+                                if fs_diag is not None:
+                                    self._count_diag('cache_unchanged')
+                                from .storage import _proven_window_since
+                                proven_since = _proven_window_since(reader, key, revision, now)
+                                no_future = proven_since is not None and proven_since <= since_w
+                                if meta_entry.until < now or (no_future and not meta_entry.no_future and meta_entry.until == now):
+                                    self._cache.touch(key, since_w, now, revision, payload=b'', stamps_bytes=b'',
+                                                      no_future=no_future, token=meta_entry.token)
+                                rev_st = (dict(meta_entry.reversed_stats)
+                                          if (want_rev and meta_entry.stats['count'] and meta_entry.reversed_stats is not None)
+                                          else None)
+                                computed.append((key, dict(meta_entry.stats), revision, rev_st))
+                                continue
+                            if meta_entry is None:
+                                pref = (None, revision, incremental, added)
+                            else:
+                                full_entry = self._cache.get(key)
+                                if (full_entry is not None and full_entry.token is meta_entry.token
+                                        and full_entry.revision == meta_entry.revision
+                                        and full_entry.since == meta_entry.since
+                                        and full_entry.until == meta_entry.until):
+                                    pref = (full_entry, revision, incremental, added)
+                                else:
+                                    pref = None
+                            result = self._calculate(
+                                key, now, reverse=want_rev, speculative_reverse=want_rev,
+                                active=active, reader=reader, context=ctx,
+                                prefetched=pref,
+                                allow_cache_write=True)
+                        else:
+                            result = self._calculate(
+                                key, now, reverse=want_rev, speculative_reverse=want_rev,
+                                active=active, reader=reader, context=ctx,
+                                prefetched=(entries[key], revision, incremental, added),
+                                allow_cache_write=True)
                         if result is None:
                             return
                         computed.append((key, *result))
@@ -2002,13 +2054,14 @@ class Baseline:
                 inserted += 1
                 yield row
 
+        sample_batch_sz = 256 if stage3d_perf_fast_path_enabled() else 1024
         try:
             bases = self._retain_bases(bases)
             mids, rows = self._v1_samples(mids, bases, now)
             valid = bool(mids) and quotes_valid()
             if not valid:
                 self._clear_quotes(now, active)
-            v1_ok = bool(self.store.add_baseline_samples(_counted(rows), now, active, prune=False, batch_size=1024))
+            v1_ok = bool(self.store.add_baseline_samples(_counted(rows), now, active, prune=False, batch_size=sample_batch_sz))
             if not v1_ok:
                 return
         finally:
@@ -2016,7 +2069,7 @@ class Baseline:
             if observations and active():
                 try:
                     v2_rows, keys = self._v2_samples(observations, sample_now)
-                    v2_ok = self.store.add_baseline_samples(_counted(v2_rows), sample_now, active, prune=False, batch_size=1024)
+                    v2_ok = self.store.add_baseline_samples(_counted(v2_rows), sample_now, active, prune=False, batch_size=sample_batch_sz)
                     if v2_ok:
                         v2_keys.update(keys)
                 except Exception as error:
@@ -2180,3 +2233,4 @@ _ORIG_BASELINE_CALCULATE = Baseline._calculate
 _ORIG_BASELINE_READ_WINDOW = Baseline._read_window
 _ORIG_BASELINE_CALC_AND_SAVE_V2 = Baseline._calculate_and_save_v2
 _ORIG_BASELINE_READ_ONLY_STATE = Baseline._read_only_state
+_ORIG_BASELINE_SHORT_WINDOW_ASSESSMENT = Baseline.short_window_assessment
