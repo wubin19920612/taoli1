@@ -1823,3 +1823,207 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
     finally:
         await auth_store.close()
         await db.close()
+
+
+def test_pingdeck_dismiss_payload_preserves_delisting_badge_and_fields() -> None:
+    """撤旧覆写必须保留下架币标题前缀、红色下架标签与下架提醒字段，避免原地覆写洗掉下架风险提示。"""
+    from app.services.delisting_context import DELISTING_FLAG_CODE
+    from app.services.semi_signal_engine import render_semi_signal_pingdeck_payload
+
+    t0_ms = int(datetime(2026, 12, 17, 3, 12, 49, tzinfo=UTC).timestamp() * 1000)
+    dismiss_ms = t0_ms + 29_000
+    base_sig = {
+        "signal_id": "sig-pnut-dismiss",
+        "signal_key": "semi:spread_reversion:PNUTUSDT:FF:hyperliquid:future:main:bybit:future:main",
+        "strategy_type": "SPREAD_REVERSION",
+        "symbol": "PNUTUSDT",
+        "pair_type": "FF",
+        "route": {
+            "buy_exchange": "hyperliquid",
+            "buy_market_type": "future",
+            "sell_exchange": "bybit",
+            "sell_market_type": "future",
+        },
+        "metrics": {
+            "executable_open_pct": 2.95,
+            "conservative_net_edge_pct": 2.40,
+            "first_triggered_at_ms": t0_ms,
+            "wave_trigger_count": 2,
+        },
+        "score": 82.0,
+        "source_version": 31,
+        "expires_at_ms": t0_ms + 180_000,
+        "created_at_ms": t0_ms,
+        "dismiss_reason": "价差已回落（当前 行情消失 < 失效线 2.28%，连续 3 拍）",
+    }
+
+    # 1) 下架币撤旧：标题、正文、tags[0]、fields[0] 均保留下架提醒，主题仍维持灰态撤旧
+    sig_delist = {
+        **base_sig,
+        "red_flags": [
+            {
+                "code": DELISTING_FLAG_CODE,
+                "severity": "warning",
+                "title": "下架币：Bybit(合约 12-17 17:00 剩5h47m)",
+                "detail": "本路线含下架所：Bybit(合约 12-17 17:00 剩5h47m) | 公告：PNUTUSDT 下架",
+            }
+        ],
+    }
+    p_delist = render_semi_signal_pingdeck_payload(sig_delist, is_dismiss=True, now_ms=dismiss_ms)
+    assert p_delist["dismiss"] is True
+    assert p_delist["priority"] == "info"
+    assert p_delist["title"] == "[已撤旧] ⚠️【下架币】PNUTUSDT 价差脉冲"
+    assert p_delist["body"].startswith("⚠️ 下架币：Bybit(合约 12-17 17:00 剩5h47m)｜该半自动机会已失效")
+    assert "首报 11:12:49" in p_delist["body"]
+    assert p_delist["card"]["theme"] == "gray"
+    assert p_delist["card"]["status"] == "failed"
+    assert p_delist["card"]["tags"] == [
+        {"text": "下架币", "color": "red"},
+        {"text": "已撤旧", "color": "gray"},
+    ]
+    assert p_delist["card"]["fields"][0]["label"] == "⚠️ 下架提醒"
+    assert p_delist["card"]["fields"][0]["tone"] == "danger"
+    assert "Bybit(合约 12-17 17:00 剩5h47m)" in p_delist["card"]["fields"][0]["value"]
+    assert p_delist["card"]["fields"][1]["label"] == "撤旧原因"
+    assert p_delist["card"]["fields"][2]["label"] == "首报时间"
+
+    # 2) 非下架币撤旧：保持原样不引入多余前缀或标签
+    sig_normal = {**base_sig, "symbol": "NOTUSDT", "red_flags": []}
+    p_normal = render_semi_signal_pingdeck_payload(sig_normal, is_dismiss=True, now_ms=dismiss_ms)
+    assert p_normal["title"] == "[已撤旧] NOTUSDT 价差脉冲"
+    assert p_normal["card"]["tags"] == [{"text": "已撤旧", "color": "gray"}]
+    assert p_normal["card"]["fields"][0]["label"] == "撤旧原因"
+    assert not p_normal["body"].startswith("⚠️")
+
+    # 3) 脏 red_flags 元素与非字符串 dismiss_reason 均不抛错
+    sig_dirty = {**base_sig, "symbol": "NOTUSDT", "red_flags": [None, "bad-flag"], "dismiss_reason": 503}
+    p_dirty_dis = render_semi_signal_pingdeck_payload(sig_dirty, is_dismiss=True, now_ms=dismiss_ms)
+    assert "503" in p_dirty_dis["body"]
+    p_dirty_act = render_semi_signal_pingdeck_payload(sig_dirty, is_dismiss=False, now_ms=dismiss_ms)
+    assert p_dirty_act["dismiss"] is not True if "dismiss" in p_dirty_act else True
+
+
+def test_delisting_context_recovers_legacy_hyperliquid_vote_announcement_without_symbols() -> None:
+    """历史已入库的 Hyperliquid 投票下架公告（symbols=[]、event_time=None）也能即时命中并解析时间与合约范围。"""
+    from app.models.announcement import AnnouncementKind, ExchangeAnnouncement
+    from app.services.delisting_context import DelistingContextIndex
+
+    now = datetime(2026, 12, 17, 3, 12, 0, tzinfo=UTC)  # 北京时间 11:12
+    hl_legacy = ExchangeAnnouncement(
+        exchange="hyperliquid",
+        source="hyperliquid-official-announcements",
+        announcement_id="609",
+        title="Validators will vote on whether to delist PNUT around 9:00 UTC on 17 December.",
+        url="https://t.me/hyperliquid_announcements/609",
+        kind=AnnouncementKind.DELISTING,
+        market_type=None,
+        symbols=[],
+        summary=(
+            "Validators will vote on whether to delist PNUT around 9:00 UTC on 17 December.\n\n"
+            "If validators vote to delist an asset, the perps will settle to the 1 hour time weighted spot oracle price."
+        ),
+        published_at=datetime(2026, 12, 16, 17, 10, 55, tzinfo=UTC),
+        event_time=None,
+        fetched_at=datetime(2026, 12, 16, 17, 11, 0, tzinfo=UTC),
+    )
+    hl_kpepe = ExchangeAnnouncement(
+        exchange="hyperliquid",
+        source="hyperliquid-official-announcements",
+        announcement_id="610",
+        title="Validators will vote on whether to delist kPEPE on 17 December at 9:00 UTC.",
+        url="https://t.me/hyperliquid_announcements/610",
+        kind=AnnouncementKind.DELISTING,
+        market_type=None,
+        symbols=[],
+        summary="The perps will settle before voting.",
+        published_at=datetime(2026, 12, 16, 17, 10, 55, tzinfo=UTC),
+        event_time=None,
+        fetched_at=datetime(2026, 12, 16, 17, 11, 0, tzinfo=UTC),
+    )
+    hl_rejected = ExchangeAnnouncement(
+        exchange="hyperliquid",
+        source="hyperliquid-official-announcements",
+        announcement_id="611",
+        title="Validators voted not to delist DOGE.",
+        url="https://t.me/hyperliquid_announcements/611",
+        kind=AnnouncementKind.DELISTING,
+        market_type=None,
+        symbols=[],
+        published_at=datetime(2026, 12, 16, 18, 0, 0, tzinfo=UTC),
+        event_time=None,
+        fetched_at=datetime(2026, 12, 16, 18, 1, 0, tzinfo=UTC),
+    )
+    hl_hip3 = ExchangeAnnouncement(
+        exchange="hyperliquid",
+        source="hyperliquid-official-announcements",
+        announcement_id="612",
+        title="Validators will vote on whether to delist xyz:GOLD around 9:00 UTC on 17 December.",
+        url="https://t.me/hyperliquid_announcements/612",
+        kind=AnnouncementKind.DELISTING,
+        market_type=None,
+        symbols=[],
+        published_at=datetime(2026, 12, 16, 18, 0, 0, tzinfo=UTC),
+        event_time=None,
+        fetched_at=datetime(2026, 12, 16, 18, 1, 0, tzinfo=UTC),
+    )
+
+    idx = DelistingContextIndex()
+    idx.load_announcements([hl_legacy, hl_kpepe, hl_rejected, hl_hip3], now=now)
+
+    flag_pnut = idx.build_red_flag(
+        "PNUTUSDT",
+        buy_exchange="hyperliquid",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        buy_raw_symbol="PNUT",
+        sell_raw_symbol="PNUTUSDT",
+        now=now,
+    )
+    assert flag_pnut is not None
+    assert flag_pnut["on_route_leg"] is True
+    assert "Hyperliquid(合约 12-17 17:00 剩5h48m)" in flag_pnut["title"]
+    assert flag_pnut["earliest_event_time"] == "2026-12-17T09:00:00+00:00"
+
+    flag_pepe = idx.build_red_flag(
+        "1000PEPEUSDT",
+        buy_exchange="binance",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        now=now,
+    )
+    assert flag_pepe is not None
+    assert "Hyperliquid" in flag_pepe["title"]
+
+    assert idx.build_red_flag("DOGEUSDT", buy_exchange="hyperliquid", sell_exchange="bybit", now=now) is None
+    assert idx.build_red_flag("GOLDUSDT", buy_exchange="hyperliquid", sell_exchange="bybit", now=now) is None
+
+    # 已有 symbols 但缺 event_time 的 HL 行（如镜像源）同样补齐下架倒计时
+    hl_sym_only = ExchangeAnnouncement(
+        exchange="hyperliquid",
+        source="eqn",
+        announcement_id="eqn-609",
+        title="Validators will vote on whether to delist 1INCH around 9:00 UTC on Dec. 17th.",
+        url="https://example.com/609",
+        kind=AnnouncementKind.DELISTING,
+        market_type="futures",
+        symbols=["1INCH"],
+        summary="The perps will settle before voting.",
+        published_at=datetime(2026, 12, 16, 17, 10, 55, tzinfo=UTC),
+        event_time=None,
+        fetched_at=datetime(2026, 12, 16, 17, 11, 0, tzinfo=UTC),
+    )
+    idx2 = DelistingContextIndex()
+    idx2.load_announcements([hl_sym_only], now=now)
+    flag_1inch = idx2.build_red_flag(
+        "1INCHUSDT",
+        buy_exchange="hyperliquid",
+        buy_market_type="future",
+        sell_exchange="bybit",
+        sell_market_type="future",
+        now=now,
+    )
+    assert flag_1inch is not None
+    assert flag_1inch["earliest_event_time"] == "2026-12-17T09:00:00+00:00"
+    assert "12-17 17:00 剩5h48m" in flag_1inch["title"]

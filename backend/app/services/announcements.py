@@ -28,6 +28,7 @@ from app.services.announcement_localization import AnnouncementLocalizationServi
 from app.services.announcement_polling import run_announcement_sources
 from app.services.announcement_public_pages import TelegramChannelParser
 from app.services.announcement_relevance import is_arbitrage_relevant_announcement
+from app.services.delisting_context import extract_hyperliquid_delisting_info
 
 AlertSender = Callable[[str], None | Awaitable[None]]
 SettingsLoader = Callable[[], Awaitable[AnnouncementSettings]]
@@ -2464,22 +2465,39 @@ class HyperliquidOfficialAnnouncementProvider(HttpAnnouncementProvider):
         if not parser.posts:
             raise ValueError("Hyperliquid official channel returned no valid dated posts")
         rows: list[ExchangeAnnouncement] = []
+        now_utc = _as_utc(self._now_fn())
         for post in parser.posts:
             title = post.text.splitlines()[0][:240]
+            summary = post.text[:4000]
+            kind = classify_announcement(title)
+            # Preserve publisher text (including DEX-qualified names); do not
+            # turn generic news or HIP-3 references into native-market identities.
+            if kind == AnnouncementKind.DELISTING:
+                hl_symbols, hl_event_time, hl_market_type = extract_hyperliquid_delisting_info(
+                    title, summary=summary, published_at=post.published_at
+                )
+            else:
+                hl_symbols, hl_event_time, hl_market_type = [], None, None
+            reminder_status = (
+                "pending"
+                if hl_symbols and hl_event_time is not None and _as_utc(hl_event_time) > now_utc
+                else "not_applicable"
+            )
             rows.append(ExchangeAnnouncement(
                 exchange=self.exchange,
                 source=self.source,
                 announcement_id=post.post_id,
                 title=title,
                 url=f"https://t.me/{self.channel}/{post.post_id}",
-                kind=classify_announcement(title),
+                kind=kind,
                 category="official-channel",
-                # Preserve publisher text (including DEX-qualified names); do not
-                # turn generic news or HIP-3 references into native-market identities.
-                symbols=[],
-                summary=post.text[:4000],
+                market_type=hl_market_type,
+                symbols=hl_symbols,
+                summary=summary,
                 published_at=post.published_at,
-                fetched_at=self._now_fn(),
+                event_time=hl_event_time,
+                fetched_at=now_utc,
+                event_reminder_status=reminder_status,
             ))
         return rows
 

@@ -52,6 +52,12 @@ _POSTPONED_KEYWORDS = (
     "cancel delist",
     "suspend delist",
     "revok",
+    "not to delist",
+    "will not delist",
+    "did not vote to delist",
+    "not be delist",
+    "against delist",
+    "against the delist",
 )
 _FUTURES_TITLE_KEYWORDS = (
     "perpetual",
@@ -133,6 +139,158 @@ _LEVERAGED_TOKEN_TITLE_KEYWORDS = (
 _LEVERAGED_TOKEN_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,}[2-5][LS]$")
 _CONTRACT_SUFFIXES = ("-USDT-SWAP", "-USD-SWAP", "_UMCBL", "-SWAP", "_SWAP", "-PERP", "_PERP")
 _QUOTE_SUFFIXES = ("-USDT", "_USDT", "USDT", "-USDC", "_USDC", "USDC", "-USD", "_USD", "USD")
+_HL_K_MULTIPLIER_RE = re.compile(r"^k([A-Z][A-Z0-9]{1,14})$")
+_HL_DEX_QUALIFIED_RE = re.compile(r"\b(?![0-9]+:[0-9]+\b)[A-Za-z0-9][A-Za-z0-9_-]*:[A-Za-z0-9_-]+\b")
+_HL_URL_RE = re.compile(r"https?://\S+", re.I)
+_HL_DELIST_SEGMENT_RE = re.compile(
+    r"\bdelist(?:ed|ing)?(?:\s+of)?\s+([^.;\n]{1,180}?)(?=\s+\b(?:around|at|on|by|before|after|from|due|effective|starting)\b|[.;\n]|$)",
+    re.I,
+)
+_HL_PASSIVE_DELIST_SEGMENT_RE = re.compile(
+    r"(?:^|[.;\n]\s*)([^.;\n]{1,180}?)\s+(?:will|is|are|has|have)\s+(?:be\s+|been\s+|being\s+)?delisted\b",
+    re.I,
+)
+_HL_DELIST_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])\$?(k[A-Z][A-Z0-9]{1,14}|[0-9]{0,7}[A-Z][A-Z0-9]{0,14})(?![A-Za-z0-9_:])"
+)
+_HL_ORDINAL_OR_UNIT_RE = re.compile(r"^\d+(?:ST|ND|RD|TH|AM|PM|H|M|S|D|X)$")
+_HL_PERP_MENTION_RE = re.compile(r"\bperps?\b|\bperpetuals?\b", re.I)
+_HL_STOP_WORDS = frozenset({
+    "A", "I", "THE", "AN", "AND", "OR", "OF", "TO", "IN", "ON", "AT", "BY", "FOR",
+    "IS", "ARE", "BE", "BEEN", "BEING", "WILL", "HAS", "HAVE", "WAS", "WERE",
+    "NOT", "NO", "IF", "AS", "IT", "ITS", "UTC", "USD", "USDT", "USDC",
+    "PERP", "PERPS", "PERPETUAL", "PERPETUALS", "SPOT", "TRADING", "PAIR", "PAIRS",
+    "HIP", "DEX", "ASSET", "ASSETS", "MARKET", "MARKETS", "CONTRACT", "CONTRACTS",
+    "TOKEN", "TOKENS", "HYPERLIQUID", "VALIDATORS",
+})
+_EN_MONTHS: dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_HL_TIME_BEFORE_DAY_MON_RE = re.compile(
+    r"\b(\d{1,2}):(\d{2})\s*UTC\s+(?:on\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?(?:,?\s*(20\d{2}))?\b",
+    re.I,
+)
+_HL_TIME_BEFORE_MON_DAY_RE = re.compile(
+    r"\b(\d{1,2}):(\d{2})\s*UTC\s+(?:on\s+)?([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(20\d{2}))?\b",
+    re.I,
+)
+_HL_DAY_MON_BEFORE_TIME_RE = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?(?:,?\s*(20\d{2}))?\s+(?:at|around)\s+(\d{1,2}):(\d{2})\s*UTC\b",
+    re.I,
+)
+_HL_MON_DAY_BEFORE_TIME_RE = re.compile(
+    r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(20\d{2}))?\s+(?:at|around)\s+(\d{1,2}):(\d{2})\s*UTC\b",
+    re.I,
+)
+
+
+def _infer_hl_utc_datetime(
+    *,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    explicit_year: int | None,
+    published_at: datetime | None,
+) -> datetime | None:
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 1 <= month <= 12 and 1 <= day <= 31):
+        return None
+    pub = _as_utc(published_at)
+    if explicit_year is not None:
+        try:
+            return datetime(explicit_year, month, day, hour, minute, tzinfo=UTC)
+        except ValueError:
+            return None
+    if pub is None:
+        return None
+    candidates: list[datetime] = []
+    for y in (pub.year - 1, pub.year, pub.year + 1):
+        try:
+            candidates.append(datetime(y, month, day, hour, minute, tzinfo=UTC))
+        except ValueError:
+            continue
+    if not candidates:
+        return None
+    return min(candidates, key=lambda dt: abs((dt - pub).total_seconds()))
+
+
+def extract_hyperliquid_delisting_info(
+    title: str,
+    *,
+    summary: str = "",
+    published_at: datetime | None = None,
+) -> tuple[list[str], datetime | None, str | None]:
+    """从 Hyperliquid 官方下架公告标题提取原生币种、UTC 下架投票时间与合约市场类型（排除 HIP-3 符号与否决公告）。"""
+    raw_title = str(title or "").strip()
+    if not raw_title:
+        return [], None, None
+    if any(kw in raw_title.lower() for kw in _POSTPONED_KEYWORDS):
+        return [], None, None
+
+    sanitized = _HL_DEX_QUALIFIED_RE.sub(" ", _HL_URL_RE.sub(" ", raw_title))
+    symbols: list[str] = []
+    seen: set[str] = set()
+    segments = [m.group(1) for m in _HL_DELIST_SEGMENT_RE.finditer(sanitized)]
+    if not segments:
+        segments = [m.group(1) for m in _HL_PASSIVE_DELIST_SEGMENT_RE.finditer(sanitized)]
+    for segment in segments:
+        for tok_match in _HL_DELIST_TOKEN_RE.finditer(segment):
+            tok = tok_match.group(1)
+            k_match = _HL_K_MULTIPLIER_RE.fullmatch(tok)
+            norm_tok = f"1000{k_match.group(1)}" if k_match else tok.upper()
+            if (
+                len(norm_tok) > 15
+                or norm_tok in _HL_STOP_WORDS
+                or _HL_ORDINAL_OR_UNIT_RE.fullmatch(norm_tok)
+                or norm_tok in seen
+            ):
+                continue
+            seen.add(norm_tok)
+            symbols.append(norm_tok)
+
+    event_time: datetime | None = None
+    time_sources = (raw_title, str(summary or "")) if summary else (raw_title,)
+    for src_text in time_sources:
+        if not src_text:
+            continue
+        for pat, kind in (
+            (_HL_TIME_BEFORE_DAY_MON_RE, "t_dm"),
+            (_HL_TIME_BEFORE_MON_DAY_RE, "t_md"),
+            (_HL_DAY_MON_BEFORE_TIME_RE, "dm_t"),
+            (_HL_MON_DAY_BEFORE_TIME_RE, "md_t"),
+        ):
+            m = pat.search(src_text)
+            if not m:
+                continue
+            if kind == "t_dm":
+                hour, minute, day_s, mon_s, yr_s = m.groups()
+            elif kind == "t_md":
+                hour, minute, mon_s, day_s, yr_s = m.groups()
+            elif kind == "dm_t":
+                day_s, mon_s, yr_s, hour, minute = m.groups()
+            else:
+                mon_s, day_s, yr_s, hour, minute = m.groups()
+            month_num = _EN_MONTHS.get(mon_s.lower())
+            if month_num is None:
+                continue
+            event_time = _infer_hl_utc_datetime(
+                month=month_num,
+                day=int(day_s),
+                hour=int(hour),
+                minute=int(minute),
+                explicit_year=int(yr_s) if yr_s else None,
+                published_at=published_at,
+            )
+            if event_time is not None:
+                break
+        if event_time is not None:
+            break
+
+    market_type = "futures" if _HL_PERP_MENTION_RE.search(f"{raw_title} {summary or ''}") else None
+    return symbols, event_time, market_type
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -148,9 +306,11 @@ def _exchange_label(exchange: str) -> str:
 
 def _extract_delisting_base(raw_symbol: str, *, skip_leveraged_tokens: bool = False) -> str | None:
     """将公告/路线中的标的规范化为基础币种；拒绝非 USD 现货交叉对（如 CELO/TRY）并兼容 CCXT/合约后缀。"""
-    s = str(raw_symbol or "").strip().upper()
-    if not s:
+    raw_trimmed = str(raw_symbol or "").strip()
+    if not raw_trimmed:
         return None
+    k_match = _HL_K_MULTIPLIER_RE.fullmatch(raw_trimmed)
+    s = f"1000{k_match.group(1)}" if k_match else raw_trimmed.upper()
     if "/" in s:
         base_part, quote_raw = s.split("/", 1)
         # 兼容 CCXT 格式如 GUA/USDT:USDT
@@ -251,6 +411,8 @@ def _classify_market_scope(ann: ExchangeAnnouncement) -> str | None:
         return None
     if any(kw in title_combined for kw in _MARGIN_LOAN_TITLE_KEYWORDS):
         return None
+    if (ann.exchange or "").strip().lower() == "hyperliquid" and _HL_PERP_MENTION_RE.search(ann.summary or ""):
+        return "futures"
     return "all"
 
 
@@ -357,6 +519,22 @@ def build_delisting_map(
                 continue
             for k in _expand_base_keys(base):
                 symbol_times.setdefault(k, default_event_time)
+        if exchange == "hyperliquid" and (not symbol_times or any(v is None for v in symbol_times.values())):
+            hl_syms, hl_evt, _ = extract_hyperliquid_delisting_info(
+                ann.title or "", summary=ann.summary or "", published_at=published_at
+            )
+            if not symbol_times:
+                fallback_evt = default_event_time or hl_evt
+                for raw_sym in hl_syms:
+                    base = _extract_delisting_base(raw_sym, skip_leveraged_tokens=True)
+                    if not base:
+                        continue
+                    for k in _expand_base_keys(base):
+                        symbol_times.setdefault(k, fallback_evt)
+            elif hl_evt is not None:
+                for k, v in list(symbol_times.items()):
+                    if v is None:
+                        symbol_times[k] = hl_evt
 
         for sym_key, evt_dt in symbol_times.items():
             mkey = (sym_key, exchange, scope)

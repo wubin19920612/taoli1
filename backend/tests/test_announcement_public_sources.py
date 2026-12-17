@@ -167,3 +167,73 @@ async def test_hyper_invalid_snapshot_does_not_delist_markets_or_replace_state(u
             await provider.aclose()
     finally:
         await db.close()
+
+
+def test_official_channel_extracts_native_delisting_symbols_time_and_excludes_hip3() -> None:
+    provider = HyperliquidOfficialAnnouncementProvider(now_fn=lambda: datetime(2026, 12, 16, 18, 0, tzinfo=UTC))
+    html = "".join([
+        telegram_post(
+            "609",
+            "Validators will vote on whether to delist PNUT around 9:00 UTC on 17 December."
+            "<br><br>If validators vote to delist an asset, the perps will settle to the 1 hour time weighted spot oracle price.",
+            date="2026-12-16T17:10:55+00:00",
+        ),
+        telegram_post(
+            "610",
+            "Validators will vote on whether to delist $LYN, kPEPE, 1INCH, 0x1:ABC and xyz:ABC at 14:30 UTC on January 3rd.",
+            date="2026-12-30T10:00:00+00:00",
+        ),
+        telegram_post(
+            "611",
+            "Validators did not vote to delist PNUT.",
+            date="2026-12-17T10:00:00+00:00",
+        ),
+        telegram_post(
+            "612",
+            "0G and W perps will be delisted.<br>Settlement around 9:00 UTC on Dec. 17th.",
+            date="2026-12-16T17:30:00+00:00",
+        ),
+        telegram_post(
+            "613",
+            "Validators will vote on whether to delist PNUT perp and DOGE perp around 9:00 UTC on 15 December.",
+            date="2026-12-14T10:00:00+00:00",
+        ),
+        telegram_post(
+            "614",
+            "Validators voted against the delisting of SOL.",
+            date="2026-12-16T17:40:00+00:00",
+        ),
+    ])
+    rows = provider._parse_page(html)
+    assert len(rows) == 6
+
+    pnut, multi, rejected, passive, multi_perp, against = rows
+    assert pnut.kind == AnnouncementKind.DELISTING
+    assert pnut.symbols == ["PNUT"]
+    assert pnut.event_time == datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+    assert pnut.market_type == "futures"
+    assert pnut.event_reminder_status == "pending"
+
+    assert multi.kind == AnnouncementKind.DELISTING
+    assert multi.symbols == ["LYN", "1000PEPE", "1INCH"]  # kPEPE 规范为 1000PEPE；HIP-3 0x1:ABC/xyz:ABC 严禁解析成原生币种
+    assert multi.event_time == datetime(2027, 1, 3, 14, 30, tzinfo=UTC)
+    assert multi.market_type is None
+    assert multi.event_reminder_status == "pending"
+
+    assert rejected.kind == AnnouncementKind.DELISTING
+    assert rejected.symbols == []
+    assert rejected.event_time is None
+    assert rejected.event_reminder_status == "not_applicable"
+
+    assert passive.kind == AnnouncementKind.DELISTING
+    assert passive.symbols == ["0G", "W"]
+    assert passive.event_time == datetime(2026, 12, 17, 9, 0, tzinfo=UTC)  # 从第二行 summary 回退解析序数日期
+    assert passive.market_type == "futures"
+    assert passive.event_reminder_status == "pending"
+
+    assert multi_perp.symbols == ["PNUT", "DOGE"]
+    assert multi_perp.event_time == datetime(2026, 12, 15, 9, 0, tzinfo=UTC)
+    assert multi_perp.event_reminder_status == "not_applicable"  # 已过期下架不置 pending
+
+    assert against.symbols == []
+    assert against.event_reminder_status == "not_applicable"

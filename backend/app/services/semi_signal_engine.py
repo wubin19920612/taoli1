@@ -2181,11 +2181,24 @@ def render_semi_signal_pingdeck_payload(
         "EVENT_DRIVEN": "事件驱动",
     }.get(strategy, strategy)
     first_info = _build_first_triggered_info(sig, metrics, now_ms=ts)
+    raw_flags = sig.get("red_flags") if isinstance(sig.get("red_flags"), (list, tuple)) else []
+    delist_flag = next(
+        (f for f in raw_flags if isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE),
+        None,
+    )
+    delist_prefix = "⚠️【下架币】" if delist_flag else ""
 
     if is_dismiss:
-        reason = sig.get("dismiss_reason") or "价差回落或窗口已关闭"
-        title = f"[已撤旧] {sig['symbol']} {strategy_zh}"
-        dismiss_fields: list[dict[str, Any]] = [{"label": "撤旧原因", "value": reason[:140], "short": False}]
+        reason = str(sig.get("dismiss_reason") or "价差回落或窗口已关闭")
+        title = f"[已撤旧] {delist_prefix}{sig['symbol']} {strategy_zh}"
+        dismiss_fields: list[dict[str, Any]] = []
+        dismiss_tags: list[dict[str, str]] = []
+        if delist_flag:
+            delist_val = str(delist_flag.get("detail") or delist_flag.get("title") or "该标的近期存在交易所下架公告")
+            dismiss_fields.append({"label": "⚠️ 下架提醒", "value": delist_val[:160], "short": False, "tone": "danger"})
+            dismiss_tags.append({"text": "下架币", "color": "red"})
+        dismiss_fields.append({"label": "撤旧原因", "value": reason[:140], "short": False})
+        dismiss_tags.append({"text": "已撤旧", "color": "gray"})
         dismiss_meta: dict[str, Any] = {
             "signal_id": sig_id,
             "strategy_type": strategy,
@@ -2199,6 +2212,9 @@ def render_semi_signal_pingdeck_payload(
             dismiss_meta["wave_trigger_count"] = first_info["wave_trigger_count"]
         else:
             body = f"该半自动机会已失效（{reason}），通知已自动撤旧。"
+        if delist_flag:
+            delist_summary = str(delist_flag.get("title") or "存在下架公告")
+            body = f"⚠️ {delist_summary}｜{body}"
         payload: dict[str, Any] = {
             "schema_version": "1.1",
             "title": title,
@@ -2216,7 +2232,7 @@ def render_semi_signal_pingdeck_payload(
             "card": {
                 "theme": "gray",
                 "status": "failed",
-                "tags": [{"text": "已撤旧", "color": "gray"}],
+                "tags": dismiss_tags,
                 "metrics": [],
                 "fields": dismiss_fields,
                 "markdown": body,
@@ -2241,12 +2257,6 @@ def render_semi_signal_pingdeck_payload(
         logger.warning("PingDeck funding summary skipped: signal_id=%s err=%s", sig_id, type(exc).__name__)
         funding_summary = None
 
-    raw_flags = sig.get("red_flags") or []
-    delist_flag = next(
-        (f for f in raw_flags if isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE),
-        None,
-    )
-    delist_prefix = "⚠️【下架币】" if delist_flag else ""
     title = f"{delist_prefix}[{strategy_zh}] {sig['symbol']} {buy_label} → {sell_label}"
     body_parts = []
     if delist_flag:
@@ -2293,7 +2303,7 @@ def render_semi_signal_pingdeck_payload(
     ])
     if first_info is not None:
         fields.append({"label": "首报时间", "value": first_info["field_value"], "short": True})
-    other_flags = [f for f in raw_flags if not (isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE)]
+    other_flags = [f for f in raw_flags if isinstance(f, dict) and f.get("code") != DELISTING_FLAG_CODE]
     regime_code = str(metrics.get("regime_code") or "")
     regime_label = str(metrics.get("regime_label") or "")
     if regime_code in {"PREMIUM_COLLAPSE_LAG", "PREMIUM_SURGE_LAG", "FUNDING_INTERVAL_CHANGE"} and regime_label:
