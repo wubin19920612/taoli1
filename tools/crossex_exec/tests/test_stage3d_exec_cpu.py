@@ -24,11 +24,13 @@ from tools.crossex_exec import (
     baseline_cache as baseline_cache_mod,
     engine as engine_mod,
     external_accounting as ea_mod,
+    funding as funding_mod,
     limits as limits_mod,
     maker as maker_mod,
     market as market_mod,
     md_books as md_books_mod,
     policy as policy_mod,
+    program_accounting as pa_mod,
     storage as storage_mod,
     trigger_bus as bus_mod,
     universe as universe_mod,
@@ -45,6 +47,8 @@ from tools.crossex_exec.baseline_cache import WindowCache, arithmetic_context
 from tools.crossex_exec.limits import HardLimits
 from tools.crossex_exec.market import MarketData, _TrackedCatalogDict, _public_http_json
 from tools.crossex_exec.md_books import MdBooks, _LazyBookView
+from tools.crossex_exec.ownership import ProgramOwnership, program_contracts
+from tools.crossex_exec.program_accounting import ProgramAccounting, _FundingStore
 from tools.crossex_exec.settings import SCHEMA
 from tools.crossex_exec.storage import Store, _ProofMap, _remember_window_proof
 from tools.crossex_exec.trigger_bus import CandidateBus, _FloorExt
@@ -1008,6 +1012,528 @@ class WP9FBaselineAndProofTests(unittest.TestCase):
                         self.assertEqual(calc_spy.call_count, 1, '_calculate hook 不得被零解压快路径绕过！')
                 finally:
                     store.close()
+
+
+class Stage3D1TrimTests(unittest.TestCase):
+    """阶段 3D.1 小切口精修对抗单测：平铺粗 tick 下沉、fast_guard 抬升、baseline 批尺寸/零双查、10m 抗抖/在途差量与 funding_continuity 缓存。"""
+
+    def test_stage3d1_coarse_tick_flat_map_and_post_fast_guard_active_cleanup(self):
+        """验证平铺 coarse_tick_map 预计算、动态格点豁免、下沉至 fast_guard 后仍精确清理活跃 _crossings/_pending 及尊重 hook。"""
+        fixed_buy = _inst('binance', 'LOW', tick='0.001')
+        fixed_sell = _inst('bitget', 'LOW', tick='0.001')
+        dyn_sell = _inst('okx', 'LOW', tick='0.001', price_grid_kind='hyperliquid', sz_decimals=2)
+        pair = (fixed_buy.market.key, fixed_sell.market.key)
+        tok = SimpleNamespace(epochs=(1, 1), revisions=(1, 1), received_at=(NOW, NOW))
+        cur_books = [None]
+        reader = lambda *a, **kw: (cur_books[0], tok)
+
+        bus = CandidateBus(enter_bps=5.0, exit_bps=0.0, debounce_bps=0.5)
+        bus.compile([fixed_buy, fixed_sell, dyn_sell], reader)
+
+        # 预计算平铺字典仅含固定 tick 正阈值，动态格点豁免；compile 重建清空重建。
+        with patch.dict(os.environ, {'CROSSEX_MAX_OPEN_TICK_BPS': '20'}):
+            with bus._lock:
+                cmap = bus._resolve_coarse_tick_locked()
+            self.assertIsInstance(cmap, dict)
+            self.assertIn(fixed_buy.market.key, cmap)
+            self.assertIn(fixed_sell.market.key, cmap)
+            self.assertNotIn(dyn_sell.market.key, cmap)
+            self.assertAlmostEqual(cmap[fixed_buy.market.key], 0.5, places=6)
+            # 第二次直接命中同一平铺字典对象（零重建）。
+            with bus._lock:
+                self.assertIs(bus._resolve_coarse_tick_locked(), cmap)
+            # hook maker.check_open_tick_bps 时必须返回 None 完整退出。
+            with patch.object(maker_mod, 'check_open_tick_bps', lambda *a, **kw: None):
+                with bus._lock:
+                    self.assertIsNone(bus._resolve_coarse_tick_locked())
+
+        # 核心对抗：在 update_batch / update(fast_snap) 路径中，先在细 tick 价格下越线激活 _crossings/_pending，
+        # 随后价格跌入粗 tick 区间，必须穿透 fast_guard 检查并原子清除 _pending 与 _crossings！
+        for mode in ('batch', 'fast'):
+            with self.subTest(mode=mode):
+                bus_m = CandidateBus(enter_bps=5.0, exit_bps=0.0, debounce_bps=0.5)
+                bus_m.set_allowed_edges([pair])
+                bus_m.compile([fixed_buy, fixed_sell], reader)
+                with patch.dict(os.environ, {'CROSSEX_MAX_OPEN_TICK_BPS': '20'}):
+                    # t1: 价格 1.00（tick=10 bps <= 20 bps），价差 100 bps -> 入队并激活 _crossings/_pending。
+                    b_ok = [Book([['0.999', '100']], [['1.000', '100']], NOW, NOW),
+                            Book([['1.010', '100']], [['1.011', '100']], NOW, NOW)]
+                    cur_books[0] = b_ok
+                    snap_ok = {
+                        pair[0]: (fixed_buy, b_ok[0], 1, 1, NOW * 1000),
+                        pair[1]: (fixed_sell, b_ok[1], 1, 1, NOW * 1000),
+                    }
+                    if mode == 'batch':
+                        bus_m.update_batch([(pair[0], NOW, NOW, False, True)], reader, snap_ok, lambda *a: tok)
+                    else:
+                        bus_m.update(pair[0], NOW, reader, NOW, fast_snap=snap_ok, token_factory=lambda *a: tok)
+                    self.assertIn(pair, bus_m._pending)
+                    self.assertIn(pair, bus_m._crossings)
+
+                    # t2: 价格跌至 0.25（tick=40 bps > 20 bps），即便价差依然 400 bps -> 必须原子清 _pending 与 _crossings！
+                    b_coarse = [Book([['0.250', '100']], [['0.251', '100']], NOW, NOW),
+                                Book([['0.260', '100']], [['0.261', '100']], NOW, NOW)]
+                    cur_books[0] = b_coarse
+                    snap_coarse = {
+                        pair[0]: (fixed_buy, b_coarse[0], 1, 2, NOW * 1000),
+                        pair[1]: (fixed_sell, b_coarse[1], 1, 2, NOW * 1000),
+                    }
+                    if mode == 'batch':
+                        bus_m.update_batch([(pair[0], NOW, NOW, False, True)], reader, snap_coarse, lambda *a: tok)
+                    else:
+                        bus_m.update(pair[0], NOW, reader, NOW, fast_snap=snap_coarse, token_factory=lambda *a: tok)
+                    self.assertNotIn(pair, bus_m._pending)
+                    self.assertNotIn(pair, bus_m._crossings)
+                    self.assertIsNone(bus_m.pop(NOW))
+
+                    # 关闭 3D 开关后不再走粗 tick 总线拦截。
+                    with patch.dict(os.environ, {'CROSSEX_STAGE3D_PERF_FAST_PATH': '0'}):
+                        if mode == 'batch':
+                            bus_m.update_batch([(pair[0], NOW, NOW, False, True)], reader, snap_coarse, lambda *a: tok)
+                        else:
+                            bus_m.update(pair[0], NOW, reader, NOW, fast_snap=snap_coarse, token_factory=lambda *a: tok)
+                        self.assertIsNotNone(bus_m.pop(NOW))
+
+    def test_stage3d1_fast_guard_lifted_to_min_ext_zero_false_negative(self):
+        """验证 fast_guard 安全抬升至 min(ext.e0, ext.e1, ext.e2)：中间价差零 _bounds_cache 写入，边界零假阴性，三腿等值省 _FloorExt。"""
+        legs = [_inst('binance', 'ETH', tick='0.01'), _inst('bitget', 'ETH', tick='0.01')]
+        pair = (legs[0].market.key, legs[1].market.key)
+        tok = SimpleNamespace(epochs=(1, 1), revisions=(1, 1), received_at=(NOW, NOW))
+        cur_books = [None]
+        reader = lambda *a, **kw: (cur_books[0], tok)
+
+        bus = CandidateBus(enter_bps=5.0, exit_bps=3.0, debounce_bps=0.5)
+        bus.set_allowed_edges([pair])
+        bus.compile(legs, reader)
+        # base_enter=15bps，ext=(30bps, 25bps, 20bps) -> 保持 row[0]=0.0015 向后契约不变，同时 fast_guard 抬升至 min_ext = 20bps
+        ext = _FloorExt(0.0030, 0.0025, 0.0020)
+        bus.set_pair_floors({pair: (0.0015, NOW + 30.0, False, None, ext)}, now=NOW)
+        row = bus._pair_floors[pair]
+        self.assertAlmostEqual(row[0], 0.0015, places=12)
+        self.assertTrue(row[6])
+        self.assertGreater(row[7], 1.00199)
+        self.assertLess(row[7], 1.0020)
+        self.assertEqual(len(row), 11)
+
+        # 中间价差 18bps（大于旧 base_enter=15bps 但小于 min_ext=20bps）：必须被抬升后的 fast_guard 直接剪枝，不写入 _bounds_cache！
+        b_mid = [Book([['99.99', '10']], [['100.00', '10']], NOW, NOW),
+                 Book([['100.17', '10']], [['100.18', '10']], NOW, NOW)]
+        snap_mid = {
+            pair[0]: (legs[0], b_mid[0], 1, 1, NOW * 1000),
+            pair[1]: (legs[1], b_mid[1], 1, 1, NOW * 1000),
+        }
+        bus.update_batch([(pair[0], NOW, NOW, False, True)], reader, snap_mid, lambda *a: tok)
+        self.assertIsNone(bus.pop(NOW))
+        self.assertNotIn(pair, bus._bounds_cache, '中间价差应被抬升后的 fast_guard 直接剪枝，不应计算并写入 _bounds_cache！')
+
+        # 精确卡边界：b0=18bps<30, b1=18bps<25, b2=20.1bps>=20 -> 零假阴性必须入队！
+        b_edge = [Book([['99.99', '10']], [['100.00', '10']], NOW, NOW),
+                  Book([['100.18', '10']], [['100.201', '10']], NOW, NOW)]
+        cur_books[0] = b_edge
+        snap_edge = {
+            pair[0]: (legs[0], b_edge[0], 1, 2, NOW * 1000),
+            pair[1]: (legs[1], b_edge[1], 1, 2, NOW * 1000),
+        }
+        bus.update_batch([(pair[0], NOW, NOW, False, True)], reader, snap_edge, lambda *a: tok)
+        self.assertIsNotNone(bus.pop(NOW), '卡在 min(ext) 边界的合规 Maker 腿被误杀！')
+        self.assertIn(pair, bus._crossings)
+
+        # 三腿相等且无 p_lo/hard_blocked -> 保持 row[0]=0.0015、抬升 fast_guard 至 22bps，放宽回 15bps 时仍触发 relaxed！
+        bus.set_pair_floors({pair: (0.0015, NOW + 30.0, False, None, _FloorExt(0.0022, 0.0022, 0.0022))}, now=NOW)
+        eq_row = bus._pair_floors[pair]
+        self.assertAlmostEqual(eq_row[0], 0.0015, places=12)
+        self.assertGreater(eq_row[7], 1.00219)
+        self.assertLess(eq_row[7], 1.0022)
+        # 放宽回 0.0015 -> 静默盘口（b2=20.1bps）经 relaxed 立即唤醒！
+        bus.set_pair_floors({pair: (0.0015, NOW + 30.0, False, None)}, read_books=reader, now=NOW)
+        self.assertIsNotNone(bus.pop(NOW), '地板放宽后静默盘口未触发 relaxed 重评！')
+
+        # 回滚开关 =0 时 fast_guard 退回 base_enter=15bps。
+        with patch.dict(os.environ, {'CROSSEX_STAGE3D_PERF_FAST_PATH': '0'}):
+            bus.set_pair_floors({pair: (0.0015, NOW + 30.0, False, None, ext)}, now=NOW)
+            self.assertAlmostEqual(bus._pair_floors[pair][0], 0.0015, places=12)
+            self.assertLess(bus._pair_floors[pair][7], 1.0015)
+
+    def test_stage3d1_baseline_restores_batch_sizes_and_zero_double_lookup(self):
+        """验证恢复 sample_batch_sz=1024 / batch_sz=256，消除未压缩热键 peek_meta+get 双查，并保持冷键零解压与增量直解。"""
+        with patch.dict(os.environ, {'CROSSEX_OPTW_BASELINE_CACHE_COMPRESS': '1',
+                                     'CROSSEX_STAGE3D_PERF_FAST_PATH': '1'}):
+            with tempfile.TemporaryDirectory() as td:
+                store = Store(Path(td) / 'baseline_3d1.db')
+                try:
+                    bl = Baseline(store, clock=lambda: NOW)
+                    # 1. 验证 _pipeline_round 传给 add_baseline_samples 的 batch_size=1024。
+                    seen_sample_bs = []
+                    orig_add = store.add_baseline_samples
+
+                    def spy_add(*a, **kw):
+                        seen_sample_bs.append(kw.get('batch_size'))
+                        return orig_add(*a, **kw)
+
+                    with patch.object(store, 'add_baseline_samples', side_effect=spy_add):
+                        bl.record_pipeline(
+                            {'ETH': {'binance': dec('100'), 'bitget': dec('100.1')}},
+                            ['ETH'], NOW, [], NOW, set(),
+                            active=lambda: True, quotes_valid=lambda: True, on_v2_error=lambda e: None,
+                        )
+                    self.assertTrue(seen_sample_bs and all(bs == 1024 for bs in seen_sample_bs),
+                                    f'预期 sample_batch_sz=1024，实得 {seen_sample_bs}')
+
+                    # 2. 验证 _record_key_states batch_sz=256（300 个键应拆成 256 + 44 两批而非 128 三批）。
+                    seen_batches = []
+                    keys_300 = [f'B{i}|binance|bitget' for i in range(300)]
+                    with store.baseline_reader() as reader:
+                        orig_iter = reader.iter_baseline_windows
+
+                        def spy_iter(b, *a, **kw):
+                            seen_batches.append(len(b))
+                            return orig_iter(b, *a, **kw)
+
+                        with patch.object(reader, 'iter_baseline_windows', side_effect=spy_iter):
+                            bl._record_key_states(keys_300, NOW, lambda: True, reader, pipeline=True)
+                    self.assertEqual(seen_batches, [256, 44])
+
+                    # 3. 构造 1 个未压缩热键 + 2 个压缩冷键（1 个未变、1 个新增增量样本）。
+                    hot_key = 'HOT|binance|bitget'
+                    cold_same = 'COLD1|binance|bitget'
+                    cold_inc = 'COLD2|binance|bitget'
+                    bl._cache.pin_hot_keys([hot_key])
+                    rows = []
+                    for k in (hot_key, cold_same, cold_inc):
+                        for i in range(40):
+                            ts = NOW - 1200 + i * 30
+                            rows.append((k, int(ts // 30), ts, '2.0'))
+                    store.add_baseline_samples(rows, NOW, prune=False)
+                    with store.baseline_reader() as reader:
+                        bl._record_key_states([hot_key, cold_same, cold_inc], NOW, lambda: True, reader, pipeline=True)
+                    with bl._cache.lock:
+                        self.assertFalse(bool(bl._cache.entries[hot_key].compressed))
+                        self.assertTrue(bool(bl._cache.entries[cold_same].compressed))
+                        self.assertTrue(bool(bl._cache.entries[cold_inc].compressed))
+
+                    # 给 hot_key 和 cold_inc 各追加 1 条新样本（cold_same 保持未变）。
+                    t_next = NOW + 30.0
+                    store.add_baseline_samples([
+                        (hot_key, int(t_next // 30), t_next, '4.0'),
+                        (cold_inc, int(t_next // 30), t_next, '4.0'),
+                    ], t_next, prune=False)
+
+                    # 第二轮：监控 peek_meta、get（使用 _ORIG 替换检测不破坏 unhooked）与 _unpack_cold_window。
+                    unpack_calls = []
+                    orig_unpack = baseline_cache_mod._unpack_cold_window
+
+                    def spy_unpack(*a, **kw):
+                        unpack_calls.append(1)
+                        return orig_unpack(*a, **kw)
+
+                    peek_calls = []
+                    orig_peek = bl._cache.peek_meta
+
+                    def spy_peek(*a, **kw):
+                        peek_calls.append(a[0])
+                        return orig_peek(*a, **kw)
+
+                    with patch.object(baseline_cache_mod, '_unpack_cold_window', side_effect=spy_unpack), \
+                         patch.object(bl._cache, 'peek_meta', side_effect=spy_peek):
+                        with store.baseline_reader() as reader:
+                            bl._record_key_states([hot_key, cold_same, cold_inc], t_next, lambda: True, reader, pipeline=True)
+                    # 未压缩热键绝不走 peek_meta 双查；cold_same 零解压，仅 cold_inc 触发 1 次锁外直解！
+                    self.assertEqual(peek_calls, [])
+                    self.assertEqual(len(unpack_calls), 1, f'仅增量压缩冷键应解压 1 次，实得 {len(unpack_calls)}')
+                    with bl._cache.lock:
+                        self.assertEqual(bl._cache.entries[hot_key].count, 41)
+                        self.assertEqual(bl._cache.entries[cold_same].until, t_next)
+                        self.assertEqual(bl._cache.entries[cold_inc].count, 41)
+                finally:
+                    store.close()
+
+    def test_stage3d1_valid_10m_bounded_envelope_anti_jitter_and_inflight_delta(self):
+        """验证 10m 左端临期双窗保守包络（含 hard_blocked 反例零误杀）、未收紧不截断 valid、右端临期兜底及在途差量复用。"""
+        cache = WindowCache()
+        key = 'ETH|binance|bitget'
+        ctx = arithmetic_context()
+        # 20 条样本：stamps[0] = NOW - 599.0（1s 后滑出！），stamps[1] = NOW - 569.0（31s 后滑出），stamps[-1] = NOW - 29.0。
+        stamps = [NOW - 599.0 + i * 30.0 for i in range(20)]
+        # 首样本极高 200 bps，其余 19 条为 [10..10]（9条）+ [60..60]（10条）:
+        # W0 (20条): 9个10, 10个60, 1个200 -> 排序后 [10]*9 + [60]*10 + [200] -> median=(60+60)/2=60, v16=ordered[4]=10
+        # W1 (19条): 9个10, 10个60 -> 排序后 [10]*9 + [60]*10 -> median=60; 改为 10个10, 9个60, 1个200:
+        # W0 (20条): [10]*10 + [60]*9 + [200] -> idx9=10, idx10=60 -> median=35; v16=ordered[4]=10
+        # 再做非对称：W0=[60]*10 + [10]*9 + [200] -> [10]*9 + [60]*10 + [200] -> med0=60
+        # W1 去掉 200 -> [10]*9 + [60]*10 -> med1=60。改 W0=[10]*10 + [60]*9 + [200](首样本):
+        # W0: [10]*10 + [60]*9 + [200] -> med0=(10+60)/2=35；W1: [10]*10 + [60]*9 -> idx9=10 -> med1=10!
+        vals_str = ['200'] + ['10'] * 10 + ['60'] * 9
+        stats = dict(baseline_bps='0', mad_bps='0', count=20, first_at=stamps[0], latest_at=stamps[-1])
+        cache.pin_hot_keys([key])
+        cache.put_columns(key, NOW - WINDOW_SECONDS, NOW, (20, 0, None), stamps, vals_str, stats, no_future=True)
+
+        # 原 hot_short_window 保持精确单窗契约不变（valid_10m ≈ NOW + 1.0s）。
+        raw_info = cache.hot_short_window(key, False, NOW, context=ctx)
+        self.assertIsNotNone(raw_info)
+        self.assertEqual(raw_info[0], dec('35'))
+        self.assertAlmostEqual(raw_info[2], stamps[0] + 600.0 - 1e-5, places=6)
+
+        # hot_short_window_bounded 传入 extend_horizon=NOW+15.0：延展至 stamps[1]+600.0-1e-5（~NOW+31s），并取双窗保守包络！
+        bnd = cache.hot_short_window_bounded(key, False, NOW, context=ctx, extend_horizon=NOW + 15.0)
+        self.assertIsNotNone(bnd)
+        b_lo, b_hi, v16_safe, valid_ext, rev = bnd
+        self.assertEqual(b_lo, dec('10'))
+        self.assertEqual(b_hi, dec('35'))
+        self.assertEqual(v16_safe, dec('10'))
+        self.assertAlmostEqual(valid_ext, stamps[1] + 600.0 - 1e-5, places=6)
+
+        # 验证 Engine._floor_snapshot 的三项策略：
+        # (a) 跨窗 hard_blocked 反例：lim=30，W0 b10m=35 (>30) 但 W1 b10m=10 (<=30) -> 绝不误标 hard_blocked！
+        # (b) 10m 未收紧地板（bps=40 > b10m=35 且 v16<=40）-> 绝不截短 6h valid！
+        # (c) 右端临期（last_at + 60 - now = 2.0s < 4.0s）-> fail-open 放弃 10m 紧致，不截短 6h valid！
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        legs = [_inst('binance', 'ETH'), _inst('bitget', 'ETH')]
+        pair = (legs[0].market.key, legs[1].market.key)
+        now_box = [NOW]
+        eng = engine_mod.Engine(store, SimpleNamespace(mapping=_TrackedCatalogDict()),
+                                SimpleNamespace(cross=None, bitget=None), clock=lambda: now_box[0])
+        self.addCleanup(eng.close)
+        eng.opening_limits = engine_mod.OpeningLimits({'CROSSEX_MAX_BASELINE_BPS': '30'})
+        bus = CandidateBus(enter_bps=5.0, exit_bps=0.0)
+        bus.set_allowed_edges([pair])
+        bus.compile(legs)
+        eng.ws_books = SimpleNamespace(bus=bus)
+        cfg = {'values': _values(maker_enabled=1, max_baseline_bps=50)}
+        bkey = pair_key('ETH', 'binance', 'bitget')
+        store.save_baseline_states([dict(key=bkey, baseline_bps='0', mad_bps='0', count=20,
+                                         first_at=stamps[0], latest_at=stamps[-1],
+                                         ready=True, blocked=False, checked_at=NOW, at=NOW)])
+        store.add_baseline_samples([(bkey, int(t // 30), t, v) for t, v in zip(stamps, vals_str)], NOW, prune=False)
+        rev_db = store.baseline_revisions([bkey])[bkey]
+        eng.baseline._cache.pin_hot_keys([bkey])
+        eng.baseline._cache.put_columns(
+            bkey, NOW - WINDOW_SECONDS, NOW, rev_db, stamps, vals_str,
+            dict(baseline_bps='0', mad_bps='0', count=20, first_at=stamps[0], latest_at=stamps[-1],
+                 ready=True, blocked=False),
+            no_future=True,
+        )
+        floors_a, _, _ = eng._floor_snapshot(bus, NOW, cfg, [(pair, tuple(legs))])
+        self.assertIn(pair, floors_a)
+        row_a = floors_a[pair]
+        # 未被截短成 NOW+1.0，而是保留完整 NOW+15.0，且不误标 hard_blocked！
+        self.assertAlmostEqual(row_a[1], NOW + 15.0, places=5)
+        if len(row_a) == 5:
+            self.assertFalse(row_a[4].hard_blocked)
+
+        # (b) 10m 未收紧地板（bps=40 > b10m=35 且 v16<=40，且此时 valid_10m 故意设为短于 now+15.0 的 now+8.0）-> 绝不截短 6h valid！
+        eng.opening_limits = engine_mod.OpeningLimits()
+        eng.baseline._cache.put_columns(
+            bkey, NOW - WINDOW_SECONDS, NOW, rev_db, stamps, vals_str,
+            dict(baseline_bps='40', mad_bps='0', count=20, first_at=stamps[0], latest_at=stamps[-1],
+                 ready=True, blocked=False),
+            no_future=True,
+        )
+        t_mid = stamps[-1] + 52.0  # last_at+60-t_mid = 8.0s (>4s 临期门槛，但 <15s)
+        now_box[0] = t_mid
+        floors_b, _, _ = eng._floor_snapshot(bus, t_mid, cfg, [(pair, tuple(legs))])
+        self.assertIn(pair, floors_b)
+        self.assertAlmostEqual(floors_b[pair][1], t_mid + 15.0, places=5,
+                               msg='10m 未收紧任何地板维度时绝不应截短 6h valid！')
+
+        # 恢复 baseline_bps='0' 测右端临期兜底 (c)
+        eng.opening_limits = engine_mod.OpeningLimits({'CROSSEX_MAX_BASELINE_BPS': '30'})
+        eng.baseline._cache.put_columns(
+            bkey, NOW - WINDOW_SECONDS, NOW, rev_db, stamps, vals_str,
+            dict(baseline_bps='0', mad_bps='0', count=20, first_at=stamps[0], latest_at=stamps[-1],
+                 ready=True, blocked=False),
+            no_future=True,
+        )
+
+        # (c) 右端临期：推进 now 到 stamps[-1] + 58.0（距 last_at+60 仅剩 2.0s < 4.0s），10m 应 fail-open 跳过，valid 仍为 now+15.0！
+        t_right = stamps[-1] + 58.0
+        now_box[0] = t_right
+        floors_c, _, _ = eng._floor_snapshot(bus, t_right, cfg, [(pair, tuple(legs))])
+        self.assertIn(pair, floors_c)
+        self.assertAlmostEqual(floors_c[pair][1], t_right + 15.0, places=5)
+
+        # (d) 验证在途采样（inflight_now=True）下 sync_bus_floors 走差量复用 existing_transient，零重复 slide_cached_for_floors！
+        now_box[0] = NOW
+        eng.sync_bus_floors()
+        self.assertIsNotNone(eng._floor_delta_ctx)
+        # 构造左端刚刚过期的窗口，启动 inflight_round
+        exp_stamps = [NOW - WINDOW_SECONDS - 1.0 + i * 30.0 for i in range(20)]
+        store.add_baseline_samples([(bkey, int(t // 30), t, '1') for t in exp_stamps[:1]], NOW, prune=False)
+        rev_exp = store.baseline_revisions([bkey])[bkey]
+        eng.baseline._cache.put_columns(
+            bkey, NOW - WINDOW_SECONDS - 30.0, NOW, rev_exp, exp_stamps, ['1'] * 20,
+            dict(baseline_bps='1', mad_bps='0', count=20, first_at=exp_stamps[0], latest_at=exp_stamps[-1],
+                 ready=True, blocked=False),
+            no_future=True,
+        )
+        # 刷新一次建立 clean dctx（此时 now_box < exp_stamps[0]+WINDOW_SECONDS）
+        now_box[0] = exp_stamps[0] + WINDOW_SECONDS - 5.0
+        eng.sync_bus_floors()
+        self.assertIsNotNone(eng._floor_delta_ctx)
+
+        # 进入在途采样，且时间跨过左端过期点
+        now_box[0] = exp_stamps[0] + WINDOW_SECONDS + 1.0
+        release = eng.baseline.acquire_inflight_round(now_box[0] - 0.5)
+        released = False
+        try:
+            with patch.object(eng.baseline, 'slide_cached_for_floors',
+                              wraps=eng.baseline.slide_cached_for_floors) as slide_spy:
+                eng.sync_bus_floors()
+                self.assertEqual(slide_spy.call_count, 1)
+                self.assertIn(bkey, eng._floor_delta_ctx['transient_bkeys'])
+                # 第二次在途调用（0.25s 后）：直接复用 existing_transient，零重复 slide_cached_for_floors！
+                now_box[0] += 0.25
+                eng.sync_bus_floors()
+                self.assertEqual(slide_spy.call_count, 1, '在途复用 valid existing_transient 时不应重复滑窗！')
+
+            # 红队 [P2] 过渡竞态复现：入口 inflight_now=True（携带 existing_transient）且本边临期进入 dirty_bkeys，
+            # 在 _prepare_bus_floor_cache 期间采样恰巧结束（still_inflight=False），过渡提交绝不丢失地板且返回 more_slides=True！
+            now_box[0] += 13.0  # 临期 <2.5s 触发 dirty_pairs，同时仍未越过 exp_stamps[1]+WINDOW_SECONDS
+            orig_prep = eng._prepare_bus_floor_cache
+
+            def release_during_prep(*a, **kw):
+                nonlocal released
+                res_prep = orig_prep(*a, **kw)
+                if not released:
+                    release()
+                    released = True
+                return res_prep
+
+            eng._last_floor_publish_mono = 0.0
+            with patch.object(eng, '_prepare_bus_floor_cache', side_effect=release_during_prep):
+                more = eng.sync_bus_floors()
+            self.assertTrue(more, '过渡帧结束在途时必须返回 more_slides=True 驱动下一拍实滑！')
+            self.assertIn(pair, bus._pair_floors, '过渡帧提交绝不应令复用 existing_transient 的边短暂丢地板！')
+        finally:
+            if not released:
+                release()
+        # 紧随其后的非在途 sync_bus_floors：自动实滑并清理 transient_bkeys 切回常驻！
+        now_box[0] += 0.25
+        eng.sync_bus_floors()
+        self.assertNotIn(bkey, eng._floor_delta_ctx['transient_bkeys'])
+
+    def test_stage3d1_funding_continuity_order_cache_and_program_accounting_skip_writes(self):
+        """验证 funding_continuity 共享 WeakKeyDictionary + (orders_full_version, dec_ctx) 缓存、畸形单退回与 ProgramAccounting 跳过未变写盘。"""
+        with tempfile.TemporaryDirectory() as td:
+            store = Store(Path(td) / 'pa_3d1.db')
+            try:
+                origin = NOW - 86400.0
+                t_open = int((origin + 3600.0) * 1000)
+                t_close = t_open + 1800_000
+                inst_cx = _inst('binance', 'ETH').dump()
+                inst_cx['symbol'] = 'BINANCE_FUTURE_ETH_USDT'
+                inst_cx['market']['symbol'] = inst_cx['symbol']
+                inst_bg = _inst('bitget', 'ETH').dump()
+                inst_bg['symbol'] = 'ETHUSDT'
+                inst_bg['market']['symbol'] = inst_bg['symbol']
+                for leg, inst, side in ((0, inst_cx, 'long'), (1, inst_bg, 'short')):
+                    store.save_order(dict(
+                        cid=f'o_{leg}_open', pair_id='p1', leg=leg, side='buy' if side == 'long' else 'sell',
+                        position_side=side, reduce_only=False, state='TERMINAL', quantity='1', price='100',
+                        filled='1', vwap='100', fee='0.02', fill_ms=t_open, created_at=t_open / 1000.0,
+                        instrument=inst,
+                    ))
+                    store.save_order(dict(
+                        cid=f'o_{leg}_close', pair_id='p1', leg=leg, side='sell' if side == 'long' else 'buy',
+                        position_side=side, reduce_only=True, state='TERMINAL', quantity='1', price='100.1',
+                        filled='1', vwap='100.1', fee='0.02', fill_ms=t_close, created_at=t_close / 1000.0,
+                        instrument=inst,
+                    ))
+                store.set_meta('account_snapshot_version', 1)
+                cset = program_contracts(store)
+                snap = dict(
+                    captured_at=NOW, accounting_at=NOW, snapshot_version=1,
+                    program_contracts=[list(k) for k in sorted(cset)], program_origin=origin,
+                    positions={}, notionals={}, raw_positions=dict(crossex=[], bitget=[]),
+                    raw_accounts=dict(crossex=dict(assets=[]), bitget=dict(assets=[])),
+                    activity=dict(
+                        from_ms=int(origin * 1000), to_ms=int(NOW * 1000), complete=True,
+                        crossex_book=[], bitget_book=[], crossex_trades=[],
+                        crossex_position_history=[dict(
+                            position_id='cp1', symbol=inst_cx['symbol'], exchange_type='BINANCE',
+                            business_type='FUTURE', position_side='LONG', closed_type='COMPLETE_CLOSED',
+                            coin='USDT', create_time=t_open, update_time=t_close, funding_fee='0',
+                        )],
+                        bitget_position_history=[dict(
+                            symbol=inst_bg['symbol'], marginCoin='USDT', category='USDT-FUTURES',
+                            posSide='short', createdTime=str(t_open), updatedTime=str(t_close),
+                            totalFunding='0',
+                        )],
+                    ),
+                    external_fx={}, margin_coverage=dict(currencies=['USDT']),
+                )
+                reg = ProgramOwnership(store, lambda: NOW)
+                pa = ProgramAccounting(store, reg, lambda: NOW)
+                proj = reg.split(snap)
+                # 首次评估建 anchor/checkpoint 并填充 _FUNDING_CONTINUITY_ORDER_CACHE。
+                self.assertTrue(pa.evaluate(snap, proj)['verified'])
+                self.assertIn(store, funding_mod._FUNDING_CONTINUITY_ORDER_CACHE)
+                first_key = funding_mod._FUNDING_CONTINUITY_ORDER_CACHE[store][0]
+                self.assertIs(funding_mod._fc_resolve_cache_store(_FundingStore(store)), store)
+
+                # 第二次稳态评估：命中同一版本缓存，并跳过未变的 program_funding_anchor 与 program_daily_upnl 写盘！
+                written_on = []
+                orig_set_meta = store.set_meta
+
+                def spy_set_meta(k, v):
+                    written_on.append(k)
+                    return orig_set_meta(k, v)
+
+                with patch.dict(os.environ, {'CROSSEX_STAGE3D_PERF_FAST_PATH': '1'}), \
+                     patch.object(store, 'set_meta', side_effect=spy_set_meta):
+                    self.assertTrue(pa.evaluate(snap, proj)['verified'])
+                self.assertEqual(funding_mod._FUNDING_CONTINUITY_ORDER_CACHE[store][0], first_key)
+                self.assertIn('external_income', written_on)
+                self.assertNotIn('program_funding_anchor', written_on)
+                self.assertNotIn('program_daily_upnl', written_on)
+
+                # Decimal 上下文精度变更 -> cache_key 随 decimal_context_key() 变化并重建！
+                with localcontext() as dctx:
+                    dctx.prec = 18
+                    self.assertTrue(pa.evaluate(snap, proj, persist=False)['verified'])
+                    self.assertNotEqual(funding_mod._FUNDING_CONTINUITY_ORDER_CACHE[store][0], first_key)
+
+                # 回滚开关 =0 时恢复原写盘行为。
+                written_off = []
+
+                def spy_set_meta_off(k, v):
+                    written_off.append(k)
+                    return orig_set_meta(k, v)
+
+                with patch.dict(os.environ, {'CROSSEX_STAGE3D_PERF_FAST_PATH': '0'}), \
+                     patch.object(store, 'set_meta', side_effect=spy_set_meta_off):
+                    self.assertTrue(pa.evaluate(snap, proj)['verified'])
+                self.assertIn('program_funding_anchor', written_off)
+                self.assertIn('program_daily_upnl', written_off)
+
+                # 新增缺失仓位生命周期的成交单 -> orders_full_version() 失效缓存并立刻报 program_funding_lifetime_missing！
+                t_unmatched = int((NOW - 120.0) * 1000)
+                store.save_order(dict(
+                    cid='o_unmatched', pair_id='p2', leg=0, side='buy', position_side='long',
+                    reduce_only=False, state='TERMINAL', quantity='1', price='100',
+                    filled='1', vwap='100', fee='0.02', fill_ms=t_unmatched, created_at=t_unmatched / 1000.0,
+                    instrument=inst_cx,
+                ))
+                anchor = store.meta('program_funding_anchor')
+                view = pa_mod.funding_view(snap, cset, pa_mod.readonly_non_excluded_orders(store))
+                with self.assertRaisesRegex(ValueError, '^program_funding_lifetime_missing$'):
+                    funding_mod.funding_continuity(store, anchor, view)
+
+                # 遗留畸形单（缺合法 instrument/position_side）：绝不写入缓存，epoch 前宽容跳过、epoch 后原样抛错。
+                bad_store = Store(Path(td) / 'pa_3d1_bad.db')
+                try:
+                    bad_store.save_order(dict(
+                        cid='o_bad_legacy', pair_id='p_bad', leg=0, side='buy', position_side='invalid_side',
+                        reduce_only=False, state='TERMINAL', quantity='1', price='100',
+                        filled='1', vwap='100', fee='0', fill_ms=int((origin - 7200) * 1000),
+                        created_at=origin - 7200, instrument={'broken': True},
+                    ))
+                    after_bad = funding_mod.funding_continuity(bad_store, anchor, view)
+                    self.assertIsInstance(after_bad, dict)
+                    self.assertNotIn(bad_store, funding_mod._FUNDING_CONTINUITY_ORDER_CACHE)
+                finally:
+                    bad_store.close()
+            finally:
+                store.close()
 
 
 if __name__ == '__main__':
