@@ -11,6 +11,9 @@
   --triage-line-stroke: #0f766e;
   --triage-p50-stroke: #64748b;
   --triage-cur-stroke: #f59e0b;
+  --triage-buy-stroke: #10b981;
+  --triage-sell-stroke: #ef4444;
+  --triage-idx-stroke: #f59e0b;
   display: grid;
   gap: 12px;
   min-width: 0;
@@ -29,6 +32,9 @@
   --triage-line-stroke: #34d399;
   --triage-p50-stroke: #94a3b8;
   --triage-cur-stroke: #fbbf24;
+  --triage-buy-stroke: #34d399;
+  --triage-sell-stroke: #f87171;
+  --triage-idx-stroke: #fbbf24;
 }
 
 .app-shell-quiet .triage-page {
@@ -44,6 +50,9 @@
   --triage-line-stroke: #586b66;
   --triage-p50-stroke: #7a8582;
   --triage-cur-stroke: #81745f;
+  --triage-buy-stroke: #3f7d65;
+  --triage-sell-stroke: #b55454;
+  --triage-idx-stroke: #9e7634;
 }
 
 .triage-topbar {
@@ -213,9 +222,12 @@
 .triage-verdict-kpis {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px 18px;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+  padding-top: 6px;
+  border-top: 1px solid var(--triage-border);
 }
 
 .triage-verdict-kpis strong {
@@ -226,6 +238,59 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.triage-mute-menu-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  min-width: 156px;
+}
+
+.triage-help-th {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: help;
+}
+
+.triage-decomp-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+  font-size: 12px;
+}
+
+.triage-decomp-formula {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.triage-decomp-op {
+  color: var(--triage-muted);
+  font-weight: 600;
+}
+
+.triage-reverse-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+  font-size: 12px;
 }
 
 .triage-grid-2 {
@@ -250,6 +315,7 @@
 .triage-block-kpis {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px 14px;
   font-size: 12px;
   color: var(--triage-muted);
@@ -265,11 +331,23 @@
   gap: 8px;
 }
 
+.triage-hist24-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
 .triage-history-kpis {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
   font-size: 12px;
   color: var(--triage-muted);
   font-variant-numeric: tabular-nums;
@@ -279,9 +357,116 @@
   color: var(--triage-text);
 }
 
+.triage-prem60-box {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+  border-radius: 6px;
+}
+
+.triage-prem60-head,
+.triage-prem60-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 12px;
+}
+
+.triage-prem60-subhead {
+  padding-top: 6px;
+  border-top: 1px solid var(--triage-border);
+}
+
+.triage-prem60-legend {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--triage-muted);
+}
+
+.triage-prem60-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.triage-legend-line {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+}
+
+.triage-legend-line.is-buy {
+  background: var(--triage-buy-stroke);
+}
+
+.triage-legend-line.is-sell {
+  background: var(--triage-sell-stroke);
+}
+
+.triage-legend-line.is-idx {
+  height: 0;
+  border-top: 2px dashed var(--triage-idx-stroke);
+}
+
+.triage-prem60-svg {
+  width: 100%;
+  height: 114px;
+  display: block;
+}
+
+.triage-prem60-spread-svg {
+  width: 100%;
+  height: 84px;
+  display: block;
+}
+
+.triage-prem-buy-line {
+  fill: none;
+  stroke: var(--triage-buy-stroke);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.triage-prem-sell-line {
+  fill: none;
+  stroke: var(--triage-sell-stroke);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.triage-prem-idx-line {
+  fill: none;
+  stroke: var(--triage-idx-stroke);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  stroke-linejoin: round;
+}
+
+.triage-prem-buy-dot {
+  fill: var(--triage-buy-stroke);
+}
+
+.triage-prem-sell-dot {
+  fill: var(--triage-sell-stroke);
+}
+
+.triage-sparkline-grid {
+  stroke: var(--triage-border);
+  stroke-width: 1;
+}
+
 .triage-sparkline-svg {
   width: 100%;
-  height: 140px;
+  height: 156px;
   display: block;
   background: var(--triage-subtle);
   border: 1px solid var(--triage-border);
@@ -295,21 +480,28 @@
 .triage-sparkline-line {
   fill: none;
   stroke: var(--triage-line-stroke);
-  stroke-width: 2;
+  stroke-width: 2.1;
   stroke-linejoin: round;
   stroke-linecap: round;
 }
 
 .triage-sparkline-p50 {
   stroke: var(--triage-p50-stroke);
-  stroke-width: 1;
+  stroke-width: 1.1;
   stroke-dasharray: 4 3;
 }
 
 .triage-sparkline-current {
   stroke: var(--triage-cur-stroke);
-  stroke-width: 1.25;
+  stroke-width: 1.3;
   stroke-dasharray: 3 3;
+}
+
+.triage-sparkline-cur-label {
+  font-size: 10px;
+  font-weight: 600;
+  fill: var(--triage-cur-stroke);
+  font-variant-numeric: tabular-nums;
 }
 
 .triage-sparkline-dot {
@@ -320,6 +512,52 @@
   font-size: 10px;
   fill: var(--triage-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.triage-index-sub-active {
+  color: #10b981 !important;
+  border-color: rgba(16, 185, 129, 0.45) !important;
+  background: rgba(16, 185, 129, 0.10) !important;
+}
+
+.triage-comp-change-alert {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.10);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.taoli-theme-dark .triage-comp-change-alert {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.triage-comp-snapshot-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.triage-comp-snapshot-row.is-changed {
+  color: #ef4444;
+}
+
+.triage-event-section {
+  display: grid;
+  gap: 4px;
+}
+
+.triage-event-section.is-bordered {
+  padding-top: 8px;
+  border-top: 1px solid var(--triage-border);
 }
 
 .triage-empty-inline {
@@ -410,98 +648,6 @@
 
 .triage-mono {
   font-variant-numeric: tabular-nums;
-}
-
-.triage-eq-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-@media (max-width: 960px) {
-  .triage-eq-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.triage-eq-kpi-box {
-  display: grid;
-  gap: 3px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--triage-drawer-border, rgba(148, 163, 184, 0.25));
-  background: var(--triage-drawer-subtle, rgba(148, 163, 184, 0.06));
-}
-
-.triage-eq-kpi-highlight {
-  border-color: rgba(22, 163, 74, 0.45);
-  background: rgba(22, 163, 74, 0.08);
-}
-
-.triage-eq-kpi-label {
-  font-size: 11px;
-  opacity: 0.72;
-}
-
-.triage-eq-kpi-val {
-  font-size: 15px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.triage-eq-kpi-sub {
-  font-size: 11px;
-  opacity: 0.72;
-}
-
-.triage-eq-presets-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-@media (max-width: 960px) {
-  .triage-eq-presets-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.triage-eq-preset-item {
-  display: grid;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid var(--triage-drawer-border, rgba(148, 163, 184, 0.25));
-  background: var(--triage-drawer-subtle, rgba(148, 163, 184, 0.04));
-}
-
-.triage-eq-preset-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.triage-eq-preset-nums {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  font-size: 12px;
-}
-
-.triage-eq-leg-row {
-  padding: 6px 8px;
-  border-radius: 6px;
-  background: var(--triage-drawer-subtle, rgba(148, 163, 184, 0.06));
-  font-size: 12px;
-}
-
-.triage-eq-horizons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .triage-open-gate-strip {

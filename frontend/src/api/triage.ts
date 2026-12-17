@@ -134,6 +134,9 @@ export interface TriageRegimeLegState {
   cap_source: string;
   reset_suspected: boolean;
   interval_changed_from?: number | null;
+  premium_delta_15m_pct?: number | null;
+  premium_delta_span_min?: number | null;
+  index_price?: number | null;
 }
 
 export interface TriageFundingRuleChangeItem {
@@ -179,11 +182,15 @@ export interface VenueAnchorEntry {
   bid: number;
   ask: number;
   mid: number;
+  index_price?: number | null;
+  premium_pct?: number | null;
   age_ms: number;
   is_buy_leg: boolean;
   is_sell_leg: boolean;
   excluded_from_anchor: boolean;
   dev_from_median_bps?: number;
+  dev_from_median_pct?: number | null;
+  index_dev_from_median_pct?: number | null;
 }
 
 export interface TriageVenueAnchorBlock {
@@ -194,6 +201,11 @@ export interface TriageVenueAnchorBlock {
   outlier_leg: "buy" | "sell" | "both" | "none" | "unknown" | string;
   buy_dev_bps: number | null;
   sell_dev_bps: number | null;
+  index_median_price?: number | null;
+  index_max_gap_pct?: number | null;
+  buy_index_price?: number | null;
+  sell_index_price?: number | null;
+  buy_sell_index_diff_pct?: number | null;
   ladder: VenueAnchorEntry[];
 }
 
@@ -219,8 +231,11 @@ export interface TriageSpreadHistoryBlock {
   stats?: {
     sample_count?: number;
     p10?: number | null;
+    p25?: number | null;
     p50?: number | null;
+    p75?: number | null;
     p90?: number | null;
+    p95?: number | null;
     min?: number | null;
     max?: number | null;
     current_percentile?: number | null;
@@ -338,6 +353,8 @@ export interface TriageEquilibriumLegFunding {
   near_cap_squeeze: boolean;
   interval_rebound_warning: boolean;
   notional_weight: number;
+  index_price?: number | null;
+  mark_price?: number | null;
 }
 
 export interface TriageEquilibriumTimelineEvent {
@@ -425,6 +442,8 @@ export interface TriageEquilibriumPeerRow {
   sell_market_type: string;
   sell_raw_symbol?: string | null;
   sell_hl_dex?: string | null;
+  buy_interval_hours?: number | null;
+  sell_interval_hours?: number | null;
   live_open_pct: number;
   next_1h_funding_pct: number;
   aligned_funding_pct: number;
@@ -544,6 +563,25 @@ export interface TriageOpenGateBlock {
   sell_leg: TriageOpenGateLeg;
 }
 
+export interface TriagePremiumSeriesPoint {
+  ts_ms: number;
+  buy_premium_pct: number | null;
+  sell_premium_pct: number | null;
+  index_diff_pct: number | null;
+  open_spread_pct: number | null;
+}
+
+export interface TriagePremiumSeries60m {
+  points: TriagePremiumSeriesPoint[];
+  buy_peak_60m_pct: number | null;
+  sell_peak_60m_pct: number | null;
+  buy_delta_15m_pct: number | null;
+  sell_delta_15m_pct: number | null;
+  buy_delta_span_min: number | null;
+  sell_delta_span_min: number | null;
+  max_abs_index_diff_60m_pct: number | null;
+}
+
 export interface TriageDossierResponse {
   generated_at_ms: number;
   quote_age_ms: number | null;
@@ -578,6 +616,7 @@ export interface TriageDossierResponse {
   };
   equilibrium_analysis?: TriageEquilibriumAnalysis | null;
   regime_analysis?: TriageRegimeAnalysis | null;
+  premium_series_60m?: TriagePremiumSeries60m | null;
   open_gate?: TriageOpenGateBlock | null;
   depth_ladder: TriageDepthBlock;
   venue_anchor: TriageVenueAnchorBlock;

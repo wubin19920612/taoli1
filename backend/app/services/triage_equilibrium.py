@@ -139,6 +139,8 @@ class LegFundingProjection:
     near_cap_squeeze: bool
     interval_rebound_warning: bool
     notional_weight: float
+    index_price: float | None = None
+    mark_price: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -164,6 +166,8 @@ class LegFundingProjection:
             "near_cap_squeeze": self.near_cap_squeeze,
             "interval_rebound_warning": self.interval_rebound_warning,
             "notional_weight": round(self.notional_weight, 4),
+            "index_price": self.index_price if (self.index_price is not None and isfinite(self.index_price) and self.index_price > 0) else None,
+            "mark_price": self.mark_price if (self.mark_price is not None and isfinite(self.mark_price) and self.mark_price > 0) else None,
         }
 
 
@@ -426,6 +430,32 @@ def _resolve_next_settlement(
     return t_u, is_okx_next_period
 
 
+def _formula_unclamped_steady_rate_pct(
+    exchange: str,
+    *,
+    premium_pct: float,
+    interval_hours: int,
+    formula_type: str | None = None,
+) -> float:
+    """按各交易所真实资金费率公式推算未封顶稳态费率（供周期内先加权平均、最后再按上下限封顶）。"""
+    ex = exchange.strip().lower()
+    if ex == "okx":
+        if (formula_type or "").strip().lower() == "norate":
+            # OKX noRate 不除以 8/N
+            return float(premium_pct)
+        # OKX withRate：括号内固定 8h 利率基准 0.01%，算完后整体除以 (8/N)
+        period_adj = 8.0 / max(1, interval_hours)
+        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
+        return inner / period_adj
+    if ex == "hyperliquid":
+        # HL premium 与 0.01% 利率均为 8h 口径，按小时支付必须 /8
+        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
+        return inner / 8.0
+    # Binance / Bybit / Bitget / Gate / 其他标准 CEX：仅利率项按周期缩放，溢价不缩放
+    interest = 0.01 * (max(1, interval_hours) / 8.0)
+    return premium_pct + _clamp(interest - premium_pct, -0.05, 0.05)
+
+
 def _formula_steady_rate_pct(
     exchange: str,
     *,
@@ -435,23 +465,13 @@ def _formula_steady_rate_pct(
     cap_pct: float,
     formula_type: str | None = None,
 ) -> float:
-    """按各交易所真实资金费率公式推算稳态费率（P0-1 + P1-1 定稿）。"""
-    ex = exchange.strip().lower()
-    if ex == "okx":
-        if (formula_type or "").strip().lower() == "norate":
-            # OKX noRate 不除以 8/N，直接钳位
-            return _clamp(premium_pct, floor_pct, cap_pct)
-        # OKX withRate：括号内固定 8h 利率基准 0.01%，算完后整体除以 (8/N)
-        period_adj = 8.0 / max(1, interval_hours)
-        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
-        return _clamp(inner / period_adj, floor_pct, cap_pct)
-    if ex == "hyperliquid":
-        # HL premium 与 0.01% 利率均为 8h 口径，按小时支付必须 /8
-        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
-        return _clamp(inner / 8.0, floor_pct, cap_pct)
-    # Binance / Bybit / Bitget / Gate / 其他标准 CEX：仅利率项按周期缩放，溢价不缩放
-    interest = 0.01 * (max(1, interval_hours) / 8.0)
-    raw = premium_pct + _clamp(interest - premium_pct, -0.05, 0.05)
+    """按各交易所真实资金费率公式推算稳态费率（含上下限封顶）。"""
+    raw = _formula_unclamped_steady_rate_pct(
+        exchange,
+        premium_pct=premium_pct,
+        interval_hours=interval_hours,
+        formula_type=formula_type,
+    )
     return _clamp(raw, floor_pct, cap_pct)
 
 
@@ -496,6 +516,8 @@ def project_leg_funding(
             near_cap_squeeze=False,
             interval_rebound_warning=False,
             notional_weight=notional_weight,
+            index_price=_normalized_leg_price(leg),
+            mark_price=_normalized_leg_price(leg),
         )
 
     interval_hours = int(leg.funding_interval_hours) if (leg.funding_interval_hours and leg.funding_interval_hours > 0) else 8
@@ -567,34 +589,36 @@ def project_leg_funding(
             bound = max(0.75, abs_rep)
         cap_pct, floor_pct, cap_source = bound, -bound, "assumed"
 
-    # 稳态隐含费率
+    # 稳态隐含费率（同时保留未封顶原始稳态，确保周期内按交易所真实顺序「先加权平均，最后再封顶」）
     if premium_pct is not None:
-        steady_rate = _formula_steady_rate_pct(
+        raw_steady_rate = _formula_unclamped_steady_rate_pct(
             ex,
             premium_pct=premium_pct,
             interval_hours=interval_hours,
-            floor_pct=floor_pct,
-            cap_pct=cap_pct,
             formula_type=leg.funding_formula_type,
         )
+        steady_rate = _clamp(raw_steady_rate, floor_pct, cap_pct)
     else:
-        steady_rate = _clamp(reported or 0.0, floor_pct, cap_pct)
+        raw_steady_rate = reported or 0.0
+        steady_rate = _clamp(raw_steady_rate, floor_pct, cap_pct)
 
-    # 本期终值连续包络（彻底消除 alpha=0.40 断崖跳变，P0-2 + P1-2）
+    # 本期终值连续包络：同号/近零时按交易所真实物理顺序「先按未封顶稳态加权，最后按 [floor, cap] 封顶」；
+    # 异号时（如已报费率触顶正值而瞬时溢价插针反号）改用封顶稳态，避免未封顶极端值拉反终值符号
     if current_locked and reported is not None:
         projected_current = reported
     elif reported is None:
         projected_current = steady_rate
     else:
-        f_blend = _clamp(elapsed_weight * reported + (1.0 - elapsed_weight) * steady_rate, floor_pct, cap_pct)
-        same_dir_or_near_zero = (reported * steady_rate >= 0) or (abs(reported) < 0.05)
+        same_dir_or_near_zero = (reported * raw_steady_rate >= 0) or (abs(reported) < 0.05)
+        blend_target = raw_steady_rate if same_dir_or_near_zero else steady_rate
+        f_blend = _clamp(elapsed_weight * reported + (1.0 - elapsed_weight) * blend_target, floor_pct, cap_pct)
         if (
             profile.reported_rate_semantics == "PROGRESS_OR_TWAP"
             and premium_pct is not None
             and abs(premium_pct) >= 0.50
             and same_dir_or_near_zero
         ):
-            f_progress = _clamp(reported + (1.0 - elapsed_weight) * steady_rate, floor_pct, cap_pct)
+            f_progress = _clamp(reported + (1.0 - elapsed_weight) * raw_steady_rate, floor_pct, cap_pct)
         else:
             f_progress = f_blend
         # 非对称安全边际：始终选取对本腿当前方向现金流更不利（更小）的一端，平滑连续无跳变
@@ -620,6 +644,9 @@ def project_leg_funding(
         and ex in {"binance", "bybit", "bitget"}
     )
 
+    leg_idx_px = float(leg.index_price) if (leg.index_price is not None and isfinite(leg.index_price) and leg.index_price > 0) else None
+    leg_mark_px = float(leg.mark_price) if (leg.mark_price is not None and isfinite(leg.mark_price) and leg.mark_price > 0) else None
+
     return LegFundingProjection(
         exchange=ex,
         market_type=leg.market_type.value,
@@ -643,6 +670,8 @@ def project_leg_funding(
         near_cap_squeeze=near_cap_squeeze,
         interval_rebound_warning=interval_rebound_warning,
         notional_weight=notional_weight,
+        index_price=leg_idx_px,
+        mark_price=leg_mark_px,
     )
 
 
@@ -1654,6 +1683,8 @@ def _build_peer_comparison(
             "sell_market_type": b.market_type.value,
             "sell_raw_symbol": b.raw_symbol,
             "sell_hl_dex": b.dex,
+            "buy_interval_hours": bp.interval_hours,
+            "sell_interval_hours": sp_leg.interval_hours,
             "live_open_pct": round(p_opp.open_spread_pct, 4),
             "next_1h_funding_pct": round(cf_1h, 4),
             "aligned_funding_pct": round(cf_align, 4),
@@ -2128,6 +2159,8 @@ def analyze_route_equilibrium(
         "sell_market_type": sell_leg.market_type.value,
         "sell_raw_symbol": sell_leg.raw_symbol,
         "sell_hl_dex": sell_leg.dex,
+        "buy_interval_hours": buy_proj.interval_hours,
+        "sell_interval_hours": sell_proj.interval_hours,
         "live_open_pct": round(live_open_bbo, 4),
         "next_1h_funding_pct": round(cf_1h_cur, 4),
         "aligned_funding_pct": round(cf_align, 4),

@@ -32,6 +32,7 @@ from app.services.arb_regime_analyzer import (
     QUOTE_STALE_FLAG_CODE,
     RollingPremiumFundingMemory,
     TRAP_FLAG_CODE,
+    _market_pf_key,
     analyze_arb_regime,
 )
 from app.services.astro_alerts import _same_logical_pair_identity
@@ -115,6 +116,131 @@ def _history_interval_seconds(hours: int) -> int:
     return 3600  # 1h -> <= 72 pts
 
 
+def _build_premium_series_60m(
+    *,
+    pf_mem: RollingPremiumFundingMemory | None,
+    spec: DossierRouteSpec,
+    buy_leg: MarketSnapshot | None,
+    sell_leg: MarketSnapshot | None,
+    opp: Opportunity | None,
+    raw_history: Sequence[RawSpreadSample],
+    regime_buy_prem: float | None,
+    regime_sell_prem: float | None,
+    regime_buy_peak: float | None,
+    regime_sell_peak: float | None,
+    regime_buy_delta_15m: float | None,
+    regime_sell_delta_15m: float | None,
+    regime_buy_delta_span: int | None,
+    regime_sell_delta_span: int | None,
+    current_index_diff_pct: float | None,
+    now_s: int,
+) -> dict[str, Any]:
+    """聚合最近 60 分钟 1m 桶的双腿溢价、两所指数差与合约价差，供 Web 同轴联动图直接渲染。"""
+    bucket_ms = 60_000
+    cur_bucket_ms = (now_s // 60) * bucket_ms
+    min_bucket_ms = cur_bucket_ms - 60 * bucket_ms
+
+    buy_map: dict[int, tuple[float | None, float | None]] = {}
+    sell_map: dict[int, tuple[float | None, float | None]] = {}
+    if pf_mem is not None:
+        if spec.buy_market_type == MarketType.FUTURE:
+            bk = _market_pf_key(
+                spec.buy_exchange,
+                spec.buy_market_type,
+                spec.symbol,
+                buy_leg.raw_symbol if buy_leg else spec.buy_raw_symbol,
+                buy_leg.dex if buy_leg else spec.buy_hl_dex,
+            )
+            for ts_ms, prem, idx_px in pf_mem.series_60m(bk, now_s=now_s):
+                buy_map[ts_ms] = (prem, idx_px)
+        if spec.sell_market_type == MarketType.FUTURE:
+            sk = _market_pf_key(
+                spec.sell_exchange,
+                spec.sell_market_type,
+                spec.symbol,
+                sell_leg.raw_symbol if sell_leg else spec.sell_raw_symbol,
+                sell_leg.dex if sell_leg else spec.sell_hl_dex,
+            )
+            for ts_ms, prem, idx_px in pf_mem.series_60m(sk, now_s=now_s):
+                sell_map[ts_ms] = (prem, idx_px)
+
+    spread_buckets: dict[int, list[float]] = {}
+    for sample in raw_history:
+        if sample.ts_ms < min_bucket_ms or sample.ts_ms > cur_bucket_ms + bucket_ms:
+            continue
+        if not isfinite(sample.open_spread_pct):
+            continue
+        b_ms = (sample.ts_ms // bucket_ms) * bucket_ms
+        if min_bucket_ms <= b_ms <= cur_bucket_ms:
+            spread_buckets.setdefault(b_ms, []).append(float(sample.open_spread_pct))
+    spread_map: dict[int, float] = {
+        b_ms: (sum(vals) / len(vals)) for b_ms, vals in spread_buckets.items() if vals
+    }
+
+    # 注入当前实时快照桶（保证最新 1 点与顶部实时指标对齐）
+    cur_buy_idx = (
+        float(buy_leg.index_price)
+        if (buy_leg is not None and buy_leg.index_price is not None and isfinite(buy_leg.index_price) and buy_leg.index_price > 0)
+        else None
+    )
+    cur_sell_idx = (
+        float(sell_leg.index_price)
+        if (sell_leg is not None and sell_leg.index_price is not None and isfinite(sell_leg.index_price) and sell_leg.index_price > 0)
+        else None
+    )
+    if regime_buy_prem is not None or cur_buy_idx is not None:
+        prev_bp, prev_bi = buy_map.get(cur_bucket_ms, (None, None))
+        buy_map[cur_bucket_ms] = (
+            regime_buy_prem if regime_buy_prem is not None else prev_bp,
+            cur_buy_idx if cur_buy_idx is not None else prev_bi,
+        )
+    if regime_sell_prem is not None or cur_sell_idx is not None:
+        prev_sp, prev_si = sell_map.get(cur_bucket_ms, (None, None))
+        sell_map[cur_bucket_ms] = (
+            regime_sell_prem if regime_sell_prem is not None else prev_sp,
+            cur_sell_idx if cur_sell_idx is not None else prev_si,
+        )
+    if opp is not None and isfinite(opp.open_spread_pct):
+        spread_map[cur_bucket_ms] = float(opp.open_spread_pct)
+
+    all_ts = sorted(set(buy_map.keys()) | set(sell_map.keys()) | set(spread_map.keys()))
+    if len(all_ts) > 65:
+        all_ts = all_ts[-65:]
+
+    points: list[dict[str, Any]] = []
+    max_abs_idx_diff: float | None = None
+    for ts_ms in all_ts:
+        bp, b_idx = buy_map.get(ts_ms, (0.0 if spec.buy_market_type == MarketType.SPOT else None, None))
+        sp, s_idx = sell_map.get(ts_ms, (0.0 if spec.sell_market_type == MarketType.SPOT else None, None))
+        idx_diff: float | None = None
+        if b_idx is not None and s_idx is not None and (b_idx + s_idx) > 0:
+            idx_diff = 2.0 * (s_idx - b_idx) / (s_idx + b_idx) * 100.0
+        elif ts_ms == cur_bucket_ms and current_index_diff_pct is not None and isfinite(current_index_diff_pct):
+            idx_diff = float(current_index_diff_pct)
+        if idx_diff is not None and isfinite(idx_diff):
+            if max_abs_idx_diff is None or abs(idx_diff) > max_abs_idx_diff:
+                max_abs_idx_diff = abs(idx_diff)
+        op_sp = spread_map.get(ts_ms)
+        points.append({
+            "ts_ms": ts_ms,
+            "buy_premium_pct": round(bp, 4) if (bp is not None and isfinite(bp)) else None,
+            "sell_premium_pct": round(sp, 4) if (sp is not None and isfinite(sp)) else None,
+            "index_diff_pct": round(idx_diff, 4) if (idx_diff is not None and isfinite(idx_diff)) else None,
+            "open_spread_pct": round(op_sp, 4) if (op_sp is not None and isfinite(op_sp)) else None,
+        })
+
+    return {
+        "points": points,
+        "buy_peak_60m_pct": round(regime_buy_peak, 4) if (regime_buy_peak is not None and isfinite(regime_buy_peak)) else None,
+        "sell_peak_60m_pct": round(regime_sell_peak, 4) if (regime_sell_peak is not None and isfinite(regime_sell_peak)) else None,
+        "buy_delta_15m_pct": round(regime_buy_delta_15m, 4) if (regime_buy_delta_15m is not None and isfinite(regime_buy_delta_15m)) else None,
+        "sell_delta_15m_pct": round(regime_sell_delta_15m, 4) if (regime_sell_delta_15m is not None and isfinite(regime_sell_delta_15m)) else None,
+        "buy_delta_span_min": regime_buy_delta_span,
+        "sell_delta_span_min": regime_sell_delta_span,
+        "max_abs_index_diff_60m_pct": round(max_abs_idx_diff, 4) if max_abs_idx_diff is not None else None,
+    }
+
+
 @dataclass(frozen=True)
 class DossierRouteSpec:
     symbol: str
@@ -180,6 +306,7 @@ class _DossierBaseEvidence:
     ladder_funding_label: str
     open_gate_dict: dict[str, Any] | None = None
     reverse_open_gate_block_reason: str = ""
+    premium_series_60m: dict[str, Any] | None = None
 
 
 class TriageDossierService:
@@ -448,6 +575,10 @@ class TriageDossierService:
             buy_market_type=spec.buy_market_type,
             sell_exchange=spec.sell_exchange,
             sell_market_type=spec.sell_market_type,
+            buy_raw_symbol=buy_leg.raw_symbol if buy_leg else spec.buy_raw_symbol,
+            sell_raw_symbol=sell_leg.raw_symbol if sell_leg else spec.sell_raw_symbol,
+            buy_hl_dex=buy_leg.dex if buy_leg else spec.buy_hl_dex,
+            sell_hl_dex=sell_leg.dex if sell_leg else spec.sell_hl_dex,
             now=now,
             ignored_exchanges=ignored,
             excluded_ref_exchanges=DEFAULT_EXCLUDED_REF_EXCHANGES | self.excluded_signal_exchanges,
@@ -500,6 +631,8 @@ class TriageDossierService:
             sell_market_type=spec.sell_market_type,
             markets=list(peer_markets),
             opp=opp,
+            buy_market=buy_leg,
+            sell_market=sell_leg,
             baseline_p50_pct=base_stats.p50,
             delta_from_p50_pct=base_stats.delta_from_p50_pct,
             strategy_type=spec.strategy_type,
@@ -704,8 +837,11 @@ class TriageDossierService:
             summary_stats = {
                 "sample_count": len(vals),
                 "p10": round(_percentile(vals, 0.10), 4) if vals else base_stats.p10,
+                "p25": round(_percentile(vals, 0.25), 4) if vals else None,
                 "p50": round(_percentile(vals, 0.50), 4) if vals else base_stats.p50,
+                "p75": round(_percentile(vals, 0.75), 4) if vals else None,
                 "p90": round(_percentile(vals, 0.90), 4) if vals else base_stats.p90,
+                "p95": round(_percentile(vals, 0.95), 4) if vals else None,
                 "min": round(vals[0], 4) if vals else base_stats.min_val,
                 "max": round(vals[-1], 4) if vals else base_stats.max_val,
                 "current_percentile": (
@@ -926,6 +1062,8 @@ class TriageDossierService:
                 sell_market_type=spec.sell_market_type,
                 markets=list(peer_markets),
                 opp=opp,
+                buy_market=buy_leg,
+                sell_market=sell_leg,
                 baseline_p50_pct=effective_p50,
                 delta_from_p50_pct=effective_delta,
                 strategy_type=spec.strategy_type,
@@ -1330,6 +1468,25 @@ class TriageDossierService:
             verdict_level = "GREEN_FOCUS"
             verdict_label = "核心门禁通过，可重点评估"
 
+        premium_series_60m = _build_premium_series_60m(
+            pf_mem=pf_mem,
+            spec=spec,
+            buy_leg=buy_leg,
+            sell_leg=sell_leg,
+            opp=opp,
+            raw_history=raw_history,
+            regime_buy_prem=regime.buy_leg.premium_pct,
+            regime_sell_prem=regime.sell_leg.premium_pct,
+            regime_buy_peak=regime.buy_leg.premium_peak_60m_pct,
+            regime_sell_peak=regime.sell_leg.premium_peak_60m_pct,
+            regime_buy_delta_15m=regime.buy_leg.premium_delta_15m_pct,
+            regime_sell_delta_15m=regime.sell_leg.premium_delta_15m_pct,
+            regime_buy_delta_span=regime.buy_leg.premium_delta_span_min,
+            regime_sell_delta_span=regime.sell_leg.premium_delta_span_min,
+            current_index_diff_pct=anchor.buy_sell_index_diff_pct,
+            now_s=now_s,
+        )
+
         return _DossierBaseEvidence(
             spec=spec,
             now=now,
@@ -1375,6 +1532,7 @@ class TriageDossierService:
             ladder_funding_label=regime.ladder_funding_label,
             open_gate_dict=open_gate_report.to_dict() if open_gate_report is not None else None,
             reverse_open_gate_block_reason=reverse_open_gate_block_reason,
+            premium_series_60m=premium_series_60m,
         )
 
     def _project_dossier(
@@ -1448,6 +1606,14 @@ class TriageDossierService:
                 eq_dict["rationale"] = list(dict.fromkeys(eq_rationale))
                 if ev.reverse_open_gate_block_reason and isinstance(eq_dict.get("reverse_evaluation"), dict):
                     eq_dict["reverse_evaluation"]["can_recommend"] = False
+                    if eq_dict.get("direction_verdict") == "REVERSE_BETTER":
+                        eq_dict["direction_verdict"] = (
+                            "CURRENT_BETTER"
+                            if eq_dict.get("action_zone") == "ENTER_NOW"
+                            else "NEITHER_ATTRACTIVE"
+                        )
+                    elif eq_dict.get("direction_verdict") == "BOTH_VIABLE":
+                        eq_dict["direction_verdict"] = "CURRENT_BETTER"
                     rev_note = str(eq_dict["reverse_evaluation"].get("reason") or "")
                     if ev.reverse_open_gate_block_reason not in rev_note:
                         eq_dict["reverse_evaluation"]["reason"] = (
@@ -1572,6 +1738,7 @@ class TriageDossierService:
             },
             "equilibrium_analysis": eq_dict,
             "regime_analysis": deepcopy(ev.regime_dict),
+            "premium_series_60m": deepcopy(ev.premium_series_60m),
             "open_gate": deepcopy(ev.open_gate_dict),
             "depth_ladder": depth_block,
             "venue_anchor": {

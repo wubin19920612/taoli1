@@ -1,157 +1,512 @@
 import {
+  CaretDownOutlined,
+  CaretRightOutlined,
+  QuestionCircleOutlined,
   SwapOutlined,
-  ThunderboltOutlined,
   WarningOutlined
 } from "@ant-design/icons";
-import { Alert, Button, Card, Collapse, Segmented, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { Alert, Button, Card, Space, Table, Tag, Tooltip, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import type {
+  TriageDossierResponse,
   TriageEquilibriumAnalysis,
   TriageEquilibriumLegFunding,
   TriageEquilibriumPeerRow,
-  TriageEquilibriumPreset,
   TriageEquilibriumReverseTarget,
-  TriageEquilibriumTimelineEvent
+  TriageEquilibriumTimelineEvent,
+  TriageFundingAndEventsBlock,
+  TriageRegimeAnalysis,
+  TriageRegimeLegState,
+  TriageVenueAnchorBlock
 } from "../../api/triage";
+import { marketTypeText } from "../../constants/marketLabels";
 
 interface TriageEquilibriumCardProps {
   analysis: TriageEquilibriumAnalysis | null | undefined;
-  targetRr: number;
-  loading?: boolean;
-  onChangeTargetRr: (rr: number) => void;
-  onApplyPreset: (preset: TriageEquilibriumPreset) => void;
+  regime?: TriageRegimeAnalysis | null;
+  venueAnchor?: TriageVenueAnchorBlock | null;
+  openSpreadPct?: number | null;
+  fundingEvents?: TriageFundingAndEventsBlock | null;
+  route: TriageDossierResponse["route"];
   onSwitchRoute: (target: TriageEquilibriumReverseTarget) => void;
 }
 
+interface LegTableRow {
+  key: "buy" | "sell";
+  side: "long" | "short";
+  dirLabel: string;
+  exchange: string;
+  marketType: string;
+  rawSymbol?: string | null;
+  hlDex?: string | null;
+  intervalHours: number | null;
+  intervalChangedFrom: number | null;
+  minutesToSettlement: number | null;
+  nextSettlementMs: number | null;
+  reportedRatePct: number | null;
+  projectedRatePct: number | null;
+  premiumPct: number | null;
+  premiumDelta15mPct: number | null;
+  premiumDeltaSpanMin: number | null;
+  capPct: number | null;
+  floorPct: number | null;
+  capSource: string;
+  currentLocked: boolean;
+  twapRampingWarning: boolean;
+  offhoursHalfPremium: boolean;
+  nearCapSqueeze: boolean;
+  resetSuspected: boolean;
+  isCapped: boolean;
+}
+
+function isFiniteNum(v: number | null | undefined): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
 function fmtPct(v: number | null | undefined, digits = 2): string {
-  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  if (!isFiniteNum(v)) return "—";
   return `${v >= 0 ? "+" : ""}${v.toFixed(digits)}%`;
 }
 
-function fmtRr(rr: number | null | undefined, reward: number | null | undefined): string {
-  if (typeof reward === "number" && Number.isFinite(reward) && reward <= 0) {
-    return "负期望";
+function fmtClockHm(ms: number | null | undefined): string {
+  if (!isFiniteNum(ms) || ms <= 0) return "";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function formatCapRange(floorPct: number | null, capPct: number | null, capSource: string): string {
+  if (!isFiniteNum(capPct) && !isFiniteNum(floorPct)) return "—";
+  const suffix = capSource === "assumed" ? "(估)" : "";
+  if (isFiniteNum(capPct) && isFiniteNum(floorPct) && Math.abs(capPct + floorPct) < 1e-4) {
+    return `±${capPct.toFixed(2)}%${suffix}`;
   }
-  if (typeof rr !== "number" || !Number.isFinite(rr)) return "—";
-  return `${rr.toFixed(2)}x`;
+  const f = isFiniteNum(floorPct) ? `${floorPct.toFixed(2)}%` : "—";
+  const c = isFiniteNum(capPct) ? `+${capPct.toFixed(2)}%` : "—";
+  return `${f} ~ ${c}${suffix}`;
 }
 
-function actionZoneMeta(zone?: string): { text: string; color: string } {
-  if (zone === "ENTER_NOW") return { text: "已达平衡区 · 可进场", color: "green" };
-  if (zone === "WAIT_FOR_EQUILIBRIUM") return { text: "等待走阔挂单", color: "orange" };
-  return { text: "不划算 / 暂放弃", color: "red" };
-}
-
-function directionMeta(verdict?: string): { text: string; color: string } {
-  if (verdict === "REVERSE_BETTER") return { text: "反手吃资费更优", color: "purple" };
-  if (verdict === "BOTH_VIABLE") return { text: "双向均有机会", color: "blue" };
-  if (verdict === "CURRENT_BETTER") return { text: "当前方向占优", color: "green" };
-  return { text: "双向暂不划算", color: "default" };
-}
-
-function renderLegFundingLine(label: string, leg?: TriageEquilibriumLegFunding) {
-  if (!leg) return null;
-  const premText =
-    typeof leg.premium_index_pct === "number" && Number.isFinite(leg.premium_index_pct)
-      ? `${leg.premium_index_pct >= 0 ? "+" : ""}${leg.premium_index_pct.toFixed(2)}%`
-      : "—";
-  const capText =
-    typeof leg.cap_pct === "number" && Number.isFinite(leg.cap_pct)
-      ? `±${leg.cap_pct.toFixed(2)}%${leg.cap_source === "assumed" ? "(估)" : ""}`
-      : "—";
-  const etaText =
-    typeof leg.minutes_to_settlement === "number" && Number.isFinite(leg.minutes_to_settlement)
-      ? `${Math.round(leg.minutes_to_settlement)}m`
-      : "—";
-  return (
-    <div className="triage-eq-leg-row">
-      <Space size={6} wrap>
-        <Tag color={leg.side === "long" ? "green" : "volcano"}>{label} · {leg.exchange}</Tag>
-        <span className="triage-mono">周期 <strong>{leg.interval_hours ?? "—"}h</strong>（距结 {etaText}）</span>
-        <span className="triage-mono">溢价 <strong>{premText}</strong></span>
-        <span className="triage-mono">上限 <strong>{capText}</strong></span>
-        <span className="triage-mono">
-          表面 {fmtPct(leg.reported_rate_pct, 3)} → 终值{" "}
-          <strong style={{ color: leg.twap_ramping_warning ? "#ef4444" : undefined }}>
-            {fmtPct(leg.projected_current_rate_pct, 3)}
-          </strong>
-        </span>
-        {leg.current_locked ? <Tag color="blue">当期锁死</Tag> : null}
-        {leg.twap_ramping_warning ? <Tag color="red">周期初爬升预警</Tag> : null}
-        {leg.offhours_half_premium ? <Tag color="purple">休市半溢价</Tag> : null}
-      </Space>
-    </div>
+function buildLegRow(
+  key: "buy" | "sell",
+  eqLeg: TriageEquilibriumLegFunding | undefined,
+  regLeg: TriageRegimeLegState | undefined,
+  fallbackExchange: string,
+  fallbackMarketType: string,
+  fallbackRawSymbol: string | null,
+  fallbackHlDex: string | null,
+  fallbackRate: number | null | undefined,
+  fallbackInterval: number | null | undefined
+): LegTableRow {
+  const side: "long" | "short" = key === "buy" ? "long" : "short";
+  const marketType = eqLeg?.market_type ?? regLeg?.market_type ?? fallbackMarketType;
+  const isSpot = marketType === "spot";
+  const projected = eqLeg
+    ? eqLeg.projected_current_rate_pct
+    : regLeg?.effective_funding_rate_pct ?? (isSpot ? 0 : fallbackRate ?? null);
+  const reported = eqLeg?.reported_rate_pct ?? regLeg?.raw_funding_rate_pct ?? (isSpot ? 0 : fallbackRate ?? null);
+  const capPct = eqLeg?.cap_pct ?? regLeg?.cap_pct ?? null;
+  const floorPct = eqLeg?.floor_pct ?? regLeg?.floor_pct ?? null;
+  const nearCap = Boolean(
+    eqLeg?.near_cap_squeeze
+    || regLeg?.is_capped
+    || (isFiniteNum(projected) && isFiniteNum(capPct) && capPct > 0 && projected >= capPct - 0.02)
+    || (isFiniteNum(projected) && isFiniteNum(floorPct) && floorPct < 0 && projected <= floorPct + 0.02)
   );
+  return {
+    key,
+    side,
+    dirLabel: key === "buy" ? "买(多)" : "卖(空)",
+    exchange: eqLeg?.exchange ?? regLeg?.exchange ?? fallbackExchange,
+    marketType,
+    rawSymbol: fallbackRawSymbol,
+    hlDex: fallbackHlDex,
+    intervalHours: isSpot ? null : (eqLeg?.interval_hours ?? regLeg?.interval_hours ?? fallbackInterval ?? null),
+    intervalChangedFrom: regLeg?.interval_changed_from ?? null,
+    minutesToSettlement: isSpot ? null : (eqLeg?.minutes_to_settlement ?? regLeg?.minutes_to_settlement ?? null),
+    nextSettlementMs: isSpot ? null : (eqLeg?.next_settlement_ms ?? null),
+    reportedRatePct: reported,
+    projectedRatePct: projected,
+    premiumPct: regLeg?.premium_pct ?? eqLeg?.premium_index_pct ?? (isSpot ? 0 : null),
+    premiumDelta15mPct: regLeg?.premium_delta_15m_pct ?? null,
+    premiumDeltaSpanMin: regLeg?.premium_delta_span_min ?? null,
+    capPct: isSpot ? null : capPct,
+    floorPct: isSpot ? null : floorPct,
+    capSource: eqLeg?.cap_source ?? regLeg?.cap_source ?? "",
+    currentLocked: Boolean(eqLeg?.current_locked),
+    twapRampingWarning: Boolean(eqLeg?.twap_ramping_warning),
+    offhoursHalfPremium: Boolean(eqLeg?.offhours_half_premium),
+    nearCapSqueeze: nearCap,
+    resetSuspected: Boolean(regLeg?.reset_suspected),
+    isCapped: Boolean(regLeg?.is_capped)
+  };
+}
+
+function legProjectedBadge(row: LegTableRow): { text: string; color: string; alertText: boolean } | null {
+  if (row.marketType === "spot" || !isFiniteNum(row.projectedRatePct)) return null;
+  const cf = row.side === "long" ? -row.projectedRatePct : row.projectedRatePct;
+  const dirWord = cf > 0.005 ? "收息" : cf < -0.005 ? "付息" : "平息";
+  const tone = cf > 0.005 ? "green" : cf < -0.005 ? "red" : "default";
+  if (row.currentLocked) {
+    return { text: `已锁 · ${dirWord}`, color: cf < -0.005 ? "red" : "blue", alertText: cf < -0.25 };
+  }
+  if (row.twapRampingWarning) {
+    return { text: `爬升 · ${dirWord}`, color: cf < -0.005 ? "red" : "orange", alertText: true };
+  }
+  if (row.nearCapSqueeze) {
+    return { text: `打满 · ${dirWord}`, color: tone, alertText: cf < -0.25 };
+  }
+  if (row.offhoursHalfPremium) {
+    return { text: `休市半溢 · ${dirWord}`, color: "purple", alertText: cf < -0.25 };
+  }
+  return { text: dirWord, color: tone, alertText: cf < -0.25 };
 }
 
 export function TriageEquilibriumCard({
   analysis,
-  targetRr,
-  loading = false,
-  onChangeTargetRr,
-  onApplyPreset,
+  regime,
+  venueAnchor,
+  openSpreadPct,
+  fundingEvents,
+  route,
   onSwitchRoute
 }: TriageEquilibriumCardProps) {
+  const [peersOpen, setPeersOpen] = useState(false);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+
+  const buyRow = useMemo(
+    () =>
+      buildLegRow(
+        "buy",
+        analysis?.buy_leg_funding,
+        regime?.buy_leg,
+        route.buy_exchange,
+        route.buy_market_type,
+        route.buy_raw_symbol,
+        route.buy_hl_dex,
+        fundingEvents?.buy_funding_rate_pct,
+        fundingEvents?.buy_interval_hours
+      ),
+    [analysis?.buy_leg_funding, regime?.buy_leg, route, fundingEvents]
+  );
+
+  const sellRow = useMemo(
+    () =>
+      buildLegRow(
+        "sell",
+        analysis?.sell_leg_funding,
+        regime?.sell_leg,
+        route.sell_exchange,
+        route.sell_market_type,
+        route.sell_raw_symbol,
+        route.sell_hl_dex,
+        fundingEvents?.sell_funding_rate_pct,
+        fundingEvents?.sell_interval_hours
+      ),
+    [analysis?.sell_leg_funding, regime?.sell_leg, route, fundingEvents]
+  );
+
+  const legRows = useMemo(() => [buyRow, sellRow], [buyRow, sellRow]);
+
+  // 价差来源物理拆解：当前合约价差 ≈ 两所现货指数差 + 两所合约溢价差
+  const decomp = useMemo(() => {
+    const spread = isFiniteNum(openSpreadPct)
+      ? openSpreadPct
+      : isFiniteNum(analysis?.live_open_spread_pct)
+        ? analysis.live_open_spread_pct
+        : null;
+
+    const buyIdx = analysis?.buy_leg_funding?.index_price ?? regime?.buy_leg.index_price ?? venueAnchor?.buy_index_price ?? null;
+    const sellIdx = analysis?.sell_leg_funding?.index_price ?? regime?.sell_leg.index_price ?? venueAnchor?.sell_index_price ?? null;
+    let indexDiff: number | null = null;
+    if (isFiniteNum(buyIdx) && isFiniteNum(sellIdx) && buyIdx > 0 && sellIdx > 0) {
+      indexDiff = (2.0 * (sellIdx - buyIdx)) / (sellIdx + buyIdx) * 100.0;
+    } else if (isFiniteNum(venueAnchor?.buy_sell_index_diff_pct)) {
+      indexDiff = venueAnchor.buy_sell_index_diff_pct;
+    }
+
+    let premDiff: number | null = null;
+    if (isFiniteNum(buyRow.premiumPct) && isFiniteNum(sellRow.premiumPct)) {
+      premDiff = sellRow.premiumPct - buyRow.premiumPct;
+    } else if (isFiniteNum(regime?.premium_gap_pct)) {
+      premDiff = regime.premium_gap_pct;
+    }
+
+    const idxGap = Math.max(
+      isFiniteNum(indexDiff) ? Math.abs(indexDiff) : 0,
+      isFiniteNum(venueAnchor?.index_max_gap_pct) ? Math.abs(venueAnchor.index_max_gap_pct) : 0
+    );
+
+    let tag: { text: string; color: string };
+    if (isFiniteNum(indexDiff) && Math.abs(indexDiff) >= 0.5) {
+      tag = { text: "警告：两所指数已劈叉！", color: "red" };
+    } else if (regime?.code === "PRICED_IN_FUNDING_TRAP") {
+      tag = { text: "溢价横盘无松动 · 慎正开", color: "red" };
+    } else if (regime?.code === "PREMIUM_COLLAPSE_LAG" || regime?.code === "PREMIUM_SURGE_LAG") {
+      tag = { text: "指数一致 · 合约溢价异动", color: "green" };
+    } else if (isFiniteNum(indexDiff) && Math.abs(indexDiff) < 0.15 && isFiniteNum(premDiff) && Math.abs(premDiff) >= 0.3) {
+      tag = { text: "指数一致 · 纯合约掉队", color: "green" };
+    } else if (isFiniteNum(indexDiff) && Math.abs(indexDiff) < 0.15) {
+      tag = { text: "两所指数基本一致", color: "default" };
+    } else if (isFiniteNum(indexDiff)) {
+      tag = { text: "两所指数略有偏差", color: "orange" };
+    } else {
+      tag = { text: "指数价暂缺", color: "default" };
+    }
+
+    return { spread, indexDiff, premDiff, idxGap, tag };
+  }, [openSpreadPct, analysis, regime, venueAnchor, buyRow.premiumPct, sellRow.premiumPct]);
+
+  const timeline = analysis?.funding_timeline ?? [];
+  const peers = analysis?.peer_comparison ?? [];
+  const nextEvent = timeline[0] ?? null;
+  const cum4h = useMemo(() => {
+    const within4h = timeline.filter((e) => e.offset_minutes <= 245);
+    if (within4h.length > 0) return within4h[within4h.length - 1].cumulative_net_cf_pct;
+    return regime?.expected_4h_net_funding_pct ?? null;
+  }, [timeline, regime?.expected_4h_net_funding_pct]);
+
+  const ledgerBadge = useMemo<{ text: string; color: string }>(() => {
+    if (isFiniteNum(decomp.indexDiff) && Math.abs(decomp.indexDiff) >= 0.5) {
+      return { text: "指数劈叉 · 留意成分变动", color: "orange" };
+    }
+    if (regime?.code === "PRICED_IN_FUNDING_TRAP") {
+      return { text: "持续贴水 · 逆风付息", color: "red" };
+    }
+    if (regime?.code === "PREMIUM_COLLAPSE_LAG") {
+      return { text: "溢价急收 · 定价滞后", color: "green" };
+    }
+    if (regime?.code === "PREMIUM_SURGE_LAG") {
+      return { text: "溢价骤扩 · 异动窗口", color: "blue" };
+    }
+    if (buyRow.twapRampingWarning || sellRow.twapRampingWarning) {
+      return { text: "周期初爬升预警", color: "red" };
+    }
+    const refCf = nextEvent?.net_cf_pct ?? cum4h;
+    if (isFiniteNum(refCf) && refCf > 0.05) return { text: "近期顺风收息", color: "green" };
+    if (isFiniteNum(refCf) && refCf < -0.05) return { text: "近期逆风付息", color: "orange" };
+    return { text: "资费平稳", color: "default" };
+  }, [decomp.indexDiff, regime?.code, buyRow.twapRampingWarning, sellRow.twapRampingWarning, nextEvent, cum4h]);
+
+  const quickSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (isFiniteNum(decomp.indexDiff) && Math.abs(decomp.indexDiff) >= 0.5) {
+      parts.push(`两所指数差 ${fmtPct(decomp.indexDiff)}`);
+    }
+    if (nextEvent) {
+      const hm = fmtClockHm(nextEvent.at_ms);
+      parts.push(`下次结算${hm ? `(${hm})` : ""} ${fmtPct(nextEvent.net_cf_pct)}`);
+    }
+    if (isFiniteNum(cum4h)) {
+      parts.push(`4h 累计 ${fmtPct(cum4h)}`);
+    }
+    return parts.join(" · ");
+  }, [decomp.indexDiff, nextEvent, cum4h]);
+
+  const legColumns = useMemo<ColumnsType<LegTableRow>>(
+    () => [
+      {
+        title: "方向 · 交易所",
+        key: "dir",
+        render: (_, r) => (
+          <Space size={6} wrap>
+            <Tag color={r.side === "long" ? "green" : "volcano"} style={{ marginInlineEnd: 0 }}>
+              {r.dirLabel}
+            </Tag>
+            <strong>{r.exchange}</strong>
+            {r.marketType === "spot" ? <Tag style={{ marginInlineEnd: 0 }}>现货</Tag> : null}
+            {r.hlDex ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>{r.hlDex}</Tag> : null}
+          </Space>
+        )
+      },
+      {
+        title: "周期 · 距结算",
+        key: "cycle",
+        render: (_, r) => {
+          if (r.marketType === "spot") {
+            return <Typography.Text type="secondary">现货（无资费）</Typography.Text>;
+          }
+          const iv = r.intervalHours ? `${r.intervalHours}h` : "—";
+          const eta = isFiniteNum(r.minutesToSettlement) ? `剩 ${Math.max(0, Math.round(r.minutesToSettlement))}m` : "—";
+          const hm = fmtClockHm(r.nextSettlementMs);
+          return (
+            <Space size={4} wrap className="triage-mono">
+              <span>
+                {iv} · {eta}
+                {hm ? ` (${hm})` : ""}
+              </span>
+              {r.intervalChangedFrom ? (
+                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                  原{r.intervalChangedFrom}h
+                </Tag>
+              ) : null}
+            </Space>
+          );
+        }
+      },
+      {
+        title: (
+          <Tooltip title="交易所此刻直接显示的实时资金费率">
+            <span className="triage-help-th">
+              当前费率 <QuestionCircleOutlined />
+            </span>
+          </Tooltip>
+        ),
+        key: "rep",
+        align: "right",
+        render: (_, r) => (
+          <Space size={4} className="triage-mono">
+            <Typography.Text type="secondary">
+              {r.marketType === "spot" ? "—" : fmtPct(r.reportedRatePct, 3)}
+            </Typography.Text>
+            {r.resetSuspected ? (
+              <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                刚过整点
+              </Tag>
+            ) : null}
+          </Space>
+        )
+      },
+      {
+        title: (
+          <Tooltip title="按周期剩余时间与当前溢价加权，最后按上下限封顶推算的整点结算值">
+            <span className="triage-help-th">
+              预计结算 <QuestionCircleOutlined />
+            </span>
+          </Tooltip>
+        ),
+        key: "proj",
+        align: "right",
+        render: (_, r) => {
+          if (r.marketType === "spot") return <span className="triage-mono">—</span>;
+          const badge = legProjectedBadge(r);
+          return (
+            <Space size={6} className="triage-mono">
+              <strong style={{ color: badge?.alertText ? "#ef4444" : undefined }}>
+                {fmtPct(r.projectedRatePct, 3)}
+              </strong>
+              {badge ? (
+                <Tag color={badge.color} style={{ marginInlineEnd: 0 }}>
+                  {badge.text}
+                </Tag>
+              ) : null}
+            </Space>
+          );
+        }
+      },
+      {
+        title: (
+          <Tooltip title="合约相对现货指数的升贴水比例，及最近 15 分钟变化幅度">
+            <span className="triage-help-th">
+              较现货溢价 · 15m变化 <QuestionCircleOutlined />
+            </span>
+          </Tooltip>
+        ),
+        key: "prem",
+        align: "right",
+        render: (_, r) => {
+          if (r.marketType === "spot") return <span className="triage-mono">0.00%</span>;
+          const delta = r.premiumDelta15mPct;
+          const span = r.premiumDeltaSpanMin ?? 15;
+          const hasDelta = isFiniteNum(delta);
+          const arrow = hasDelta ? (delta >= 0.3 ? " ↗" : delta <= -0.3 ? " ↘" : "") : "";
+          let deltaColor = "default";
+          if (hasDelta && Math.abs(delta) >= 0.3) {
+            if (isFiniteNum(r.premiumPct)) {
+              const prevAbs = Math.abs(r.premiumPct - delta);
+              const curAbs = Math.abs(r.premiumPct);
+              deltaColor = curAbs < prevAbs - 0.15 ? "green" : curAbs > prevAbs + 0.15 ? "red" : "default";
+            } else {
+              deltaColor = delta > 0 ? "green" : "red";
+            }
+          }
+          return (
+            <Space size={6} className="triage-mono">
+              <strong>{fmtPct(r.premiumPct, 2)}</strong>
+              {hasDelta ? (
+                <Tag color={deltaColor} style={{ marginInlineEnd: 0 }}>
+                  {span}m {fmtPct(delta, 1)}
+                  {arrow}
+                </Tag>
+              ) : null}
+            </Space>
+          );
+        }
+      },
+      {
+        title: "资费上下限",
+        key: "cap",
+        align: "right",
+        render: (_, r) => (
+          <Typography.Text type="secondary" className="triage-mono">
+            {r.marketType === "spot" ? "—" : formatCapRange(r.floorPct, r.capPct, r.capSource)}
+          </Typography.Text>
+        )
+      }
+    ],
+    []
+  );
+
   const peerColumns = useMemo<ColumnsType<TriageEquilibriumPeerRow>>(
     () => [
       {
         title: "路线（买→卖）",
         key: "route",
         render: (_, r) => (
-          <Space size={4}>
+          <Space size={4} wrap>
             <strong className="triage-mono">
-              {r.buy_exchange}→{r.sell_exchange}
+              {r.buy_exchange} → {r.sell_exchange}
             </strong>
-            {r.is_current ? <Tag color="blue">当前</Tag> : null}
+            {r.is_current ? <Tag color="blue" style={{ marginInlineEnd: 0 }}>当前</Tag> : null}
             {r.twap_ramping_warning ? (
-              <Tooltip title="该路线空/多腿处于周期初爬升态，终值资费将显著高于表面实时费率">
-                <Tag color="red">爬升</Tag>
+              <Tooltip title="该路线存在周期初爬升态，整点结算资费将显著高于此刻显示值">
+                <Tag color="red" style={{ marginInlineEnd: 0 }}>爬升</Tag>
               </Tooltip>
             ) : null}
           </Space>
         )
       },
       {
-        title: "实时价差",
+        title: "周期(买/卖)",
+        key: "intervals",
+        render: (_, r) => {
+          const bText = r.buy_market_type === "spot" ? "现货" : r.buy_interval_hours ? `${r.buy_interval_hours}h` : "—";
+          const sText = r.sell_market_type === "spot" ? "现货" : r.sell_interval_hours ? `${r.sell_interval_hours}h` : "—";
+          return <span className="triage-mono">{bText} / {sText}</span>;
+        }
+      },
+      {
+        title: "当前价差",
         dataIndex: "live_open_pct",
         align: "right",
         render: (v: number) => <span className="triage-mono">{fmtPct(v)}</span>
       },
       {
-        title: "1h / 对齐终值资费",
-        key: "funding",
+        title: "下 1h 净资费",
+        dataIndex: "next_1h_funding_pct",
         align: "right",
-        render: (_, r) => (
-          <span className="triage-mono">
-            {fmtPct(r.next_1h_funding_pct)} / {fmtPct(r.aligned_funding_pct)} ({r.aligned_hours}h)
+        render: (v: number) => (
+          <span
+            className="triage-mono"
+            style={{ color: v < -0.005 ? "#ef4444" : v > 0.005 ? "#10b981" : undefined }}
+          >
+            {fmtPct(v)}
           </span>
         )
       },
       {
-        title: "保本线 BE",
-        dataIndex: "breakeven_pct",
+        title: "对齐周期累计净资费",
+        key: "aligned",
         align: "right",
-        render: (v: number) => <span className="triage-mono">{fmtPct(v)}</span>
-      },
-      {
-        title: "推荐开仓 S*",
-        dataIndex: "recommended_open_pct",
-        align: "right",
-        render: (v: number) => <strong className="triage-mono">{fmtPct(v)}</strong>
-      },
-      {
-        title: "当前 R:R",
-        key: "rr",
-        align: "right",
-        render: (_, r) => {
-          const negative = r.live_open_pct <= r.breakeven_pct;
-          return (
-            <Tag color={negative ? "red" : (r.current_rr ?? 0) >= targetRr ? "green" : "orange"}>
-              {negative ? "负期望" : r.current_rr !== null ? `${r.current_rr.toFixed(2)}x` : "—"}
-            </Tag>
-          );
-        }
+        render: (_, r) => (
+          <strong
+            className="triage-mono"
+            style={{ color: r.aligned_funding_pct < -0.005 ? "#ef4444" : r.aligned_funding_pct > 0.005 ? "#10b981" : undefined }}
+          >
+            {fmtPct(r.aligned_funding_pct)} ({r.aligned_hours}h)
+          </strong>
+        )
       },
       {
         title: "操作",
@@ -159,7 +514,7 @@ export function TriageEquilibriumCard({
         align: "right",
         render: (_, r) =>
           r.is_current ? (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>当前路线</Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>当前</Typography.Text>
           ) : (
             <Button
               size="small"
@@ -167,7 +522,7 @@ export function TriageEquilibriumCard({
               onClick={() =>
                 onSwitchRoute({
                   symbol: r.symbol,
-                  pair_type: "FR",
+                  pair_type: r.buy_market_type === "spot" || r.sell_market_type === "spot" ? "SF" : "FR",
                   buy_exchange: r.buy_exchange,
                   buy_market_type: r.buy_market_type,
                   buy_raw_symbol: r.buy_raw_symbol,
@@ -185,28 +540,41 @@ export function TriageEquilibriumCard({
           )
       }
     ],
-    [onSwitchRoute, targetRr]
+    [onSwitchRoute]
   );
 
   const timelineColumns = useMemo<ColumnsType<TriageEquilibriumTimelineEvent>>(
     () => [
       {
-        title: "距今",
-        dataIndex: "offset_minutes",
-        render: (v: number) => <span className="triage-mono">+{Math.round(v)}m</span>
+        title: "结算时刻",
+        key: "time",
+        render: (_, ev) => {
+          const hm = fmtClockHm(ev.at_ms);
+          return (
+            <span className="triage-mono">
+              {hm ? `${hm} ` : ""}(+{Math.round(ev.offset_minutes)}m)
+            </span>
+          );
+        }
       },
       {
-        title: "多腿结算",
+        title: "买(多)腿",
         key: "buy",
-        render: (_, ev) => (ev.buy_leg_settled ? fmtPct(ev.buy_leg_cf_pct, 3) : "—")
+        align: "right",
+        render: (_, ev) => (
+          <span className="triage-mono">{ev.buy_leg_settled ? fmtPct(ev.buy_leg_cf_pct, 3) : "—"}</span>
+        )
       },
       {
-        title: "空腿结算",
+        title: "卖(空)腿",
         key: "sell",
-        render: (_, ev) => (ev.sell_leg_settled ? fmtPct(ev.sell_leg_cf_pct, 3) : "—")
+        align: "right",
+        render: (_, ev) => (
+          <span className="triage-mono">{ev.sell_leg_settled ? fmtPct(ev.sell_leg_cf_pct, 3) : "—"}</span>
+        )
       },
       {
-        title: "本次净额",
+        title: "本次净资费",
         dataIndex: "net_cf_pct",
         align: "right",
         render: (v: number) => (
@@ -229,299 +597,198 @@ export function TriageEquilibriumCard({
     []
   );
 
-  if (!analysis || analysis.status === "unavailable") {
+  const hasAnyFundingData = Boolean(
+    analysis?.buy_leg_funding
+    || analysis?.sell_leg_funding
+    || regime
+    || isFiniteNum(fundingEvents?.buy_funding_rate_pct)
+    || isFiniteNum(fundingEvents?.sell_funding_rate_pct)
+  );
+
+  if (!hasAnyFundingData && (!analysis || analysis.status === "unavailable")) {
     return (
-      <Card className="triage-block-card" size="small" title="高盈亏比平衡点与终值资费博弈">
+      <Card className="triage-block-card" size="small" title="双腿资费与溢价变化">
         <Typography.Text type="secondary">
-          {analysis?.error || "当前路线缺少双腿行情快照，暂未生成平衡点评估"}
+          {analysis?.error || "当前路线缺少双腿实时快照，暂未生成资费与溢价明细"}
         </Typography.Text>
       </Card>
     );
   }
 
-  if (analysis.error && analysis.recommended_open_pct === undefined) {
-    return (
-      <Card className="triage-block-card" size="small" title="高盈亏比平衡点与终值资费博弈">
-        <Alert type="warning" showIcon message={analysis.error} />
-      </Card>
-    );
-  }
-
-  const zone = actionZoneMeta(analysis.action_zone);
-  const dir = directionMeta(analysis.direction_verdict);
-  const ramping = Boolean(
-    analysis.buy_leg_funding?.twap_ramping_warning || analysis.sell_leg_funding?.twap_ramping_warning
+  const ramping = Boolean(buyRow.twapRampingWarning || sellRow.twapRampingWarning);
+  const rev = analysis?.reverse_evaluation;
+  const showReverseStrip = Boolean(
+    analysis?.direction_verdict === "REVERSE_BETTER"
+    && rev?.can_recommend !== false
+    && rev?.reverse_target_query
   );
-  const rev = analysis.reverse_evaluation;
-  const presets = analysis.presets ?? [];
-  const allowedRr = analysis.allowed_target_rr?.length ? analysis.allowed_target_rr : [1.5, 2.0, 2.5, 3.0];
+  const maxTimelineHours = timeline.length > 0 ? Math.max(1, Math.round(timeline[timeline.length - 1].offset_minutes / 60)) : 4;
 
   return (
     <Card
-      className="triage-block-card triage-equilibrium-card"
+      className="triage-block-card triage-funding-card"
       size="small"
       title={
         <Space size={8} wrap>
-          <span>高盈亏比平衡点与终值资费博弈</span>
-          <Tag color={zone.color}>{zone.text}</Tag>
-          <Tag color={dir.color}>{dir.text}</Tag>
-          {analysis.history_reliable === false ? (
+          <span>双腿资费与溢价变化</span>
+          <Tag color={ledgerBadge.color}>{ledgerBadge.text}</Tag>
+          {route.buy_market_type !== "spot" && route.sell_market_type !== "spot" && buyRow.intervalHours && sellRow.intervalHours && buyRow.intervalHours !== sellRow.intervalHours ? (
             <Tag color="orange">
-              {analysis.history_confidence === "censored" ? "样本左截断 · 只读参考" : "历史覆盖不足 · 只读参考"}
+              周期不同 ({buyRow.intervalHours}h / {sellRow.intervalHours}h)
             </Tag>
           ) : null}
         </Space>
       }
       extra={
-        <Space size={8} wrap>
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>目标 R:R</Typography.Text>
-          <Segmented
-            size="small"
-            disabled={loading}
-            value={targetRr}
-            onChange={(v) => onChangeTargetRr(Number(v))}
-            options={allowedRr.map((r) => ({ label: `${r.toFixed(1)}x`, value: r }))}
-          />
-        </Space>
+        quickSummary ? (
+          <Typography.Text type="secondary" className="triage-mono" style={{ fontSize: 12 }}>
+            {quickSummary}
+          </Typography.Text>
+        ) : null
       }
     >
       <Space direction="vertical" size={10} style={{ width: "100%" }}>
+        <Table
+          size="small"
+          pagination={false}
+          rowKey="key"
+          columns={legColumns}
+          dataSource={legRows}
+          scroll={{ x: 640 }}
+        />
+
+        {/* 1 行价差来源物理拆解 */}
+        <div className="triage-decomp-strip triage-mono" data-testid="triage-decomp-strip">
+          <div className="triage-decomp-formula">
+            <strong>价差来源</strong>
+            <span>
+              当前合约价差 <strong>{fmtPct(decomp.spread)}</strong>
+            </span>
+            <span className="triage-decomp-op">=</span>
+            <span>
+              两所现货指数差{" "}
+              <strong
+                style={{
+                  color: isFiniteNum(decomp.indexDiff)
+                    ? Math.abs(decomp.indexDiff) >= 0.5
+                      ? "#ef4444"
+                      : Math.abs(decomp.indexDiff) < 0.15
+                        ? "#10b981"
+                        : "#f59e0b"
+                    : undefined
+                }}
+              >
+                {fmtPct(decomp.indexDiff)}
+              </strong>
+            </span>
+            <span className="triage-decomp-op">+</span>
+            <span>
+              两所合约溢价差{" "}
+              <strong style={{ color: "var(--triage-accent)" }}>{fmtPct(decomp.premDiff)}</strong>
+            </span>
+          </div>
+          <Tag color={decomp.tag.color} style={{ marginInlineEnd: 0 }}>
+            {decomp.tag.text}
+          </Tag>
+        </div>
+
         {ramping ? (
           <Alert
             type="error"
             showIcon
             icon={<WarningOutlined />}
-            message="谨防周期初表面费率误导：溢价指数偏深，按本周期终值推算净资费将大幅偏离当前表面费率"
+            message="周期初提醒：交易所刚过整点，当前显示费率偏低，按此刻溢价推算整点结算将显著走阔"
           />
         ) : null}
 
-        {analysis.direction_verdict === "REVERSE_BETTER" && rev?.reverse_target_query ? (
-          <Alert
-            type="info"
-            showIcon
-            icon={<SwapOutlined />}
-            message={
-              <Space wrap size={8}>
-                <span>
-                  <strong>反手吃资费性价比更高</strong>（{rev.label}：预计持仓 {rev.hold_minutes?.toFixed(0) ?? "—"}m 净资费{" "}
-                  {fmtPct(rev.projected_funding_cf_pct)}，净期望 {fmtPct(rev.reward_pct)}，R:R{" "}
-                  {fmtRr(rev.rr_ratio, rev.reward_pct)}）
-                </span>
-                <Button
-                  size="small"
-                  type="primary"
-                  icon={<SwapOutlined />}
-                  onClick={() => onSwitchRoute(rev.reverse_target_query!)}
-                >
-                  切换研判反手方向
-                </Button>
-              </Space>
-            }
-          />
-        ) : null}
-
-        {/* 核心四指标条 */}
-        <div className="triage-eq-kpi-grid">
-          <div className="triage-eq-kpi-box">
-            <span className="triage-eq-kpi-label">现价差 & 实时 R:R</span>
-            <strong className="triage-mono triage-eq-kpi-val">
-              {fmtPct(analysis.live_open_spread_pct)}{" "}
-              <Tag
-                color={
-                  (analysis.current_reward_pct ?? -1) <= 0
-                    ? "red"
-                    : (analysis.current_rr ?? 0) >= targetRr
-                      ? "green"
-                      : "orange"
-                }
-              >
-                {fmtRr(analysis.current_rr, analysis.current_reward_pct)}
+        {/* 条件反手提示条（仅反手更优时展示，纯大白话） */}
+        {showReverseStrip && rev?.reverse_target_query ? (
+          <div className="triage-reverse-strip" data-testid="triage-reverse-strip">
+            <Space wrap size={8}>
+              <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                反手吃资费更优
               </Tag>
-            </strong>
-            <span className="triage-eq-kpi-sub">
-              现净预期 {fmtPct(analysis.current_reward_pct)} / 风险 {fmtPct(analysis.current_risk_pct)}
-            </span>
-          </div>
-
-          <div className="triage-eq-kpi-box">
-            <span className="triage-eq-kpi-label">终值保本底线 (BE)</span>
-            <strong className="triage-mono triage-eq-kpi-val">{fmtPct(analysis.breakeven_open_pct)}</strong>
-            <span className="triage-eq-kpi-sub">
-              含 {analysis.expected_hold_minutes?.toFixed(0) ?? "—"}m 资费 {fmtPct(analysis.cost_breakdown?.expected_funding_cost_pct)} + 滑费{" "}
-              {fmtPct(analysis.cost_breakdown?.total_trade_cost_pct)}
-            </span>
-          </div>
-
-          <div className="triage-eq-kpi-box triage-eq-kpi-highlight">
-            <span className="triage-eq-kpi-label">推荐平衡开仓位 S*</span>
-            <strong className="triage-mono triage-eq-kpi-val">{fmtPct(analysis.recommended_open_pct)}</strong>
-            <span className="triage-eq-kpi-sub">
-              目标 {fmtRr(analysis.recommended_rr, analysis.recommended_reward_pct)}
-              {typeof analysis.historical_exceed_ratio_pct === "number"
-                ? ` · 24h 历史触达 ${analysis.historical_exceed_ratio_pct.toFixed(1)}%`
-                : ""}
-            </span>
-          </div>
-
-          <div className="triage-eq-kpi-box">
-            <span className="triage-eq-kpi-label">同源预期清仓位 S_exit*</span>
-            <strong className="triage-mono triage-eq-kpi-val">{fmtPct(analysis.expected_exit_pct)}</strong>
-            <span className="triage-eq-kpi-sub">
-              回归锚 {fmtPct(analysis.reversion_anchor_open_pct)} + 平仓宽 {fmtPct(analysis.exit_book_width_pct)}
-            </span>
-          </div>
-        </div>
-
-        {/* 三档策略预设与一键带入 */}
-        {presets.length > 0 ? (
-          <div className="triage-eq-presets-grid">
-            {presets.map((preset) => (
-              <div key={preset.key} className="triage-eq-preset-item">
-                <div className="triage-eq-preset-head">
-                  <Space size={4}>
-                    <strong>{preset.label}</strong>
-                    {preset.requires_manual_close_ack ? <Tag color="orange">需手动强平</Tag> : null}
-                  </Space>
-                  <Tag color={preset.expected_reward_pct <= 0 ? "red" : preset.allow_one_click ? "green" : "default"}>
-                    {fmtRr(preset.rr_ratio, preset.expected_reward_pct)}
-                  </Tag>
-                </div>
-                <div className="triage-eq-preset-nums triage-mono">
-                  <span>开 <strong>{fmtPct(preset.open_spread_pct)}</strong></span>
-                  <span>
-                    清 <strong>{fmtPct(preset.close_spread_pct)}</strong>
-                    {preset.disable_close ? (
-                      <Tag color="orange" style={{ marginLeft: 4 }}>
-                        已禁清（占位值）
-                      </Tag>
-                    ) : null}
-                  </span>
-                  <span>BE {fmtPct(preset.breakeven_open_pct)}</span>
-                  <span>跨结BE {fmtPct(preset.cross_settlement_breakeven_pct)}</span>
-                </div>
-                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                  {preset.note}
-                </Typography.Text>
-                <div>
-                  <Tooltip title={!preset.allow_one_click ? (preset.disabled_reason || "当前降级只读，不可一键带入") : undefined}>
-                    <Button
-                      size="small"
-                      type={preset.key === "BALANCED" && preset.allow_one_click ? "primary" : "default"}
-                      icon={<ThunderboltOutlined />}
-                      disabled={!preset.allow_one_click}
-                      onClick={() => onApplyPreset(preset)}
-                    >
-                      {preset.allow_one_click ? "带入建暂停卡" : "仅只读参考"}
-                    </Button>
-                  </Tooltip>
-                </div>
-              </div>
-            ))}
+              <span>
+                反向{" "}
+                <strong>
+                  买 {rev.reverse_target_query.buy_exchange}（{marketTypeText(rev.reverse_target_query.buy_exchange, rev.reverse_target_query.buy_market_type, rev.reverse_target_query.buy_raw_symbol)}）
+                  → 卖 {rev.reverse_target_query.sell_exchange}（{marketTypeText(rev.reverse_target_query.sell_exchange, rev.reverse_target_query.sell_market_type, rev.reverse_target_query.sell_raw_symbol)}）
+                </strong>
+                ：反手价差 <strong className="triage-mono">{fmtPct(rev.live_reverse_open_pct)}</strong>
+                {isFiniteNum(rev.projected_1h_cf_pct) ? (
+                  <>
+                    ，下 1h 净资费{" "}
+                    <strong className="triage-mono" style={{ color: rev.projected_1h_cf_pct >= 0 ? "#10b981" : "#ef4444" }}>
+                      {fmtPct(rev.projected_1h_cf_pct)}
+                    </strong>
+                  </>
+                ) : null}
+                {isFiniteNum(rev.projected_funding_cf_pct) ? (
+                  <>
+                    ，{rev.hold_minutes ? `${Math.round(rev.hold_minutes)}m ` : ""}累计净资费{" "}
+                    <strong className="triage-mono" style={{ color: rev.projected_funding_cf_pct >= 0 ? "#10b981" : "#ef4444" }}>
+                      {fmtPct(rev.projected_funding_cf_pct)}
+                    </strong>
+                  </>
+                ) : null}
+              </span>
+            </Space>
+            <Button
+              size="small"
+              type="primary"
+              icon={<SwapOutlined />}
+              onClick={() => onSwitchRoute(rev.reverse_target_query!)}
+            >
+              切反手研判
+            </Button>
           </div>
         ) : null}
 
-        {analysis.warnings && analysis.warnings.length > 0 ? (
-          <Alert
-            type="warning"
-            showIcon
-            message={analysis.warnings.join("；")}
+        {/* 两个紧凑折叠入口 */}
+        {peers.length > 0 || timeline.length > 0 ? (
+          <Space size={8} wrap>
+            {peers.length > 0 ? (
+              <Button
+                size="small"
+                icon={peersOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
+                onClick={() => setPeersOpen((v) => !v)}
+              >
+                同币多所路线对比 ({peers.length} 条)
+              </Button>
+            ) : null}
+            {timeline.length > 0 ? (
+              <Button
+                size="small"
+                icon={timelineOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
+                onClick={() => setTimelineOpen((v) => !v)}
+              >
+                未来 {maxTimelineHours}h 逐整点结算表
+              </Button>
+            ) : null}
+          </Space>
+        ) : null}
+
+        {peersOpen && peers.length > 0 ? (
+          <Table
+            size="small"
+            pagination={false}
+            rowKey={(r) => `${r.buy_exchange}-${r.sell_exchange}-${r.buy_raw_symbol ?? ""}-${r.sell_raw_symbol ?? ""}`}
+            columns={peerColumns}
+            dataSource={peers}
+            scroll={{ x: 560 }}
           />
         ) : null}
 
-        {(() => {
-          const linkedNotes = (analysis.rationale ?? []).filter((r) => r.includes("联动"));
-          return linkedNotes.length > 0 ? (
-            <Alert
-              type="info"
-              showIcon
-              message={linkedNotes.join("；")}
-            />
-          ) : null;
-        })()}
-
-        {/* 可折叠明细：终值资费时间轴 + 反手评估 + 同币多所横向 PK */}
-        <Collapse
-          size="small"
-          items={[
-            {
-              key: "funding_timeline",
-              label: `终值资费时间轴与 4 档持仓窗口（对齐周期 ${analysis.horizon_summaries?.length ? analysis.horizon_summaries[analysis.horizon_summaries.length - 1].label : "—"}）`,
-              children: (
-                <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                  {renderLegFundingLine("多腿", analysis.buy_leg_funding)}
-                  {renderLegFundingLine("空腿", analysis.sell_leg_funding)}
-                  {analysis.horizon_summaries && analysis.horizon_summaries.length > 0 ? (
-                    <div className="triage-eq-horizons">
-                      {analysis.horizon_summaries.map((h) => (
-                        <Tag key={h.key} color={h.net_funding_cf_pct < -0.2 ? "red" : h.net_funding_cf_pct > 0.2 ? "green" : "default"}>
-                          {h.label}：资费 {fmtPct(h.net_funding_cf_pct)} · BE {fmtPct(h.breakeven_open_pct)}
-                        </Tag>
-                      ))}
-                    </div>
-                  ) : null}
-                  {analysis.funding_timeline && analysis.funding_timeline.length > 0 ? (
-                    <Table
-                      size="small"
-                      pagination={false}
-                      rowKey="at_ms"
-                      columns={timelineColumns}
-                      dataSource={analysis.funding_timeline}
-                      scroll={{ y: 180 }}
-                    />
-                  ) : null}
-                </Space>
-              )
-            },
-            ...(rev
-              ? [
-                  {
-                    key: "reverse",
-                    label: `反手方向博弈（${rev.label} · ${fmtRr(rev.rr_ratio, rev.reward_pct)}）`,
-                    children: (
-                      <Space direction="vertical" size={6} style={{ width: "100%" }}>
-                        <div className="triage-block-kpis triage-mono">
-                          <span>反手现价差 <strong>{fmtPct(rev.live_reverse_open_pct)}</strong></span>
-                          <span>预计资费收入 <strong>{fmtPct(rev.projected_funding_cf_pct)}</strong></span>
-                          <span>净期望 / 风险 <strong>{fmtPct(rev.reward_pct)} / {fmtPct(rev.risk_pct)}</strong></span>
-                          <span>反手 R:R <strong>{fmtRr(rev.rr_ratio, rev.reward_pct)}</strong></span>
-                        </div>
-                        {rev.warnings?.length ? (
-                          <Alert type="warning" showIcon message={rev.warnings.join("；")} />
-                        ) : null}
-                        {rev.reverse_target_query ? (
-                          <Button
-                            size="small"
-                            icon={<SwapOutlined />}
-                            onClick={() => onSwitchRoute(rev.reverse_target_query!)}
-                          >
-                            切换到反手路线深度研判
-                          </Button>
-                        ) : null}
-                      </Space>
-                    )
-                  }
-                ]
-              : []),
-            ...(analysis.peer_comparison && analysis.peer_comparison.length > 0
-              ? [
-                  {
-                    key: "peer_pk",
-                    label: `同币多所横向 PK 对比（共 ${analysis.peer_comparison.length} 条合法活跃路线）`,
-                    children: (
-                      <Table
-                        size="small"
-                        pagination={false}
-                        rowKey={(r) => `${r.buy_exchange}-${r.sell_exchange}-${r.buy_raw_symbol ?? ""}-${r.sell_raw_symbol ?? ""}`}
-                        columns={peerColumns}
-                        dataSource={analysis.peer_comparison}
-                        scroll={{ x: 640 }}
-                      />
-                    )
-                  }
-                ]
-              : [])
-          ]}
-        />
+        {timelineOpen && timeline.length > 0 ? (
+          <Table
+            size="small"
+            pagination={false}
+            rowKey="at_ms"
+            columns={timelineColumns}
+            dataSource={timeline}
+            scroll={{ y: 180 }}
+          />
+        ) : null}
       </Space>
     </Card>
   );

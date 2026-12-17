@@ -436,6 +436,11 @@ class VenueAnchorReport:
     buy_dev_bps: float | None
     sell_dev_bps: float | None
     ladder: tuple[dict[str, Any], ...]
+    index_median_price: float | None = None
+    index_max_gap_pct: float | None = None
+    buy_index_price: float | None = None
+    sell_index_price: float | None = None
+    buy_sell_index_diff_pct: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -444,6 +449,13 @@ class VenueAnchorReport:
             "outlier_leg": self.outlier_leg,
             "buy_dev_bps": round(self.buy_dev_bps, 2) if self.buy_dev_bps is not None else None,
             "sell_dev_bps": round(self.sell_dev_bps, 2) if self.sell_dev_bps is not None else None,
+            "index_median_price": self.index_median_price,
+            "index_max_gap_pct": round(self.index_max_gap_pct, 4) if self.index_max_gap_pct is not None else None,
+            "buy_index_price": self.buy_index_price,
+            "sell_index_price": self.sell_index_price,
+            "buy_sell_index_diff_pct": (
+                round(self.buy_sell_index_diff_pct, 4) if self.buy_sell_index_diff_pct is not None else None
+            ),
             "ladder": list(self.ladder),
         }
 
@@ -457,6 +469,10 @@ def build_venue_anchor(
     sell_exchange: str,
     sell_market_type: MarketType,
     now: datetime,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
     ignored_exchanges: set[str] = frozenset(),
     excluded_ref_exchanges: frozenset[str] = DEFAULT_EXCLUDED_REF_EXCHANGES,
     max_age_seconds: float = 30.0,
@@ -467,13 +483,25 @@ def build_venue_anchor(
     ts = now.timestamp()
     buy_ex = buy_exchange.lower()
     sell_ex = sell_exchange.lower()
+    buy_raw_u = (buy_raw_symbol or "").strip().upper() or None
+    sell_raw_u = (sell_raw_symbol or "").strip().upper() or None
+
+    def _norm_anchor_dex(ex_name: str, dex_val: str | None) -> str:
+        d = (dex_val or "").strip().lower()
+        return (d or "main") if ex_name == "hyperliquid" else d
+
+    buy_dex_norm = _norm_anchor_dex(buy_ex, buy_hl_dex) if (buy_hl_dex is not None or buy_ex == "hyperliquid") else None
+    sell_dex_norm = _norm_anchor_dex(sell_ex, sell_hl_dex) if (sell_hl_dex is not None or sell_ex == "hyperliquid") else None
     local_limit_s = max(15.0, float(max_age_seconds))
     source_limit_s = max(90.0, local_limit_s * 3.0)
 
     entries: list[dict[str, Any]] = []
     ref_mids: list[float] = []
+    ref_indices: list[float] = []
     buy_mid: float | None = None
     sell_mid: float | None = None
+    buy_index_price: float | None = None
+    sell_index_price: float | None = None
 
     for m in markets:
         if m.symbol.upper() != sym_upper:
@@ -496,15 +524,52 @@ def build_venue_anchor(
         mid = (m.bid + m.ask) / 2.0
         if not isfinite(mid) or mid <= 0:
             continue
-        is_buy = ex == buy_ex and m.market_type == buy_market_type
-        is_sell = ex == sell_ex and m.market_type == sell_market_type
+        is_buy = (
+            ex == buy_ex
+            and m.market_type == buy_market_type
+            and (buy_raw_u is None or (m.raw_symbol or "").strip().upper() == buy_raw_u)
+            and (buy_dex_norm is None or _norm_anchor_dex(ex, m.dex) == buy_dex_norm)
+        )
+        is_sell = (
+            ex == sell_ex
+            and m.market_type == sell_market_type
+            and (sell_raw_u is None or (m.raw_symbol or "").strip().upper() == sell_raw_u)
+            and (sell_dex_norm is None or _norm_anchor_dex(ex, m.dex) == sell_dex_norm)
+        )
+        leg_idx: float | None = None
+        if m.market_type == MarketType.SPOT:
+            leg_idx = mid
+        elif m.index_price is not None and isfinite(m.index_price) and m.index_price > 0:
+            leg_idx = float(m.index_price)
+
+        leg_prem: float | None = None
+        if m.market_type == MarketType.SPOT:
+            leg_prem = 0.0
+        elif m.premium_index_pct is not None and isfinite(m.premium_index_pct):
+            leg_prem = float(m.premium_index_pct)
+        elif (
+            m.mark_price is not None
+            and isfinite(m.mark_price)
+            and leg_idx is not None
+            and leg_idx > 0
+        ):
+            leg_prem = (float(m.mark_price) - leg_idx) / leg_idx * 100.0
+        elif leg_idx is not None and leg_idx > 0:
+            leg_prem = (mid - leg_idx) / leg_idx * 100.0
+
         if is_buy:
             buy_mid = mid
+            if leg_idx is not None:
+                buy_index_price = leg_idx
         if is_sell:
             sell_mid = mid
+            if leg_idx is not None:
+                sell_index_price = leg_idx
         in_ref_pool = (ex not in excluded_ref_exchanges) or is_buy or is_sell
         if in_ref_pool:
             ref_mids.append(mid)
+            if m.market_type == MarketType.FUTURE and leg_idx is not None:
+                ref_indices.append(leg_idx)
         entries.append(
             {
                 "exchange": ex,
@@ -514,6 +579,8 @@ def build_venue_anchor(
                 "bid": m.bid,
                 "ask": m.ask,
                 "mid": mid,
+                "index_price": leg_idx,
+                "premium_pct": round(leg_prem, 4) if (leg_prem is not None and isfinite(leg_prem)) else None,
                 "age_ms": int(age_s * 1000),
                 "is_buy_leg": is_buy,
                 "is_sell_leg": is_sell,
@@ -533,6 +600,27 @@ def build_venue_anchor(
             else (sorted_mids[mid_idx - 1] + sorted_mids[mid_idx]) / 2.0
         )
 
+    index_median_price: float | None = None
+    index_max_gap_pct: float | None = None
+    if len(ref_indices) >= 2:
+        sorted_idx = sorted(ref_indices)
+        i_mid = len(sorted_idx) // 2
+        index_median_price = (
+            sorted_idx[i_mid]
+            if len(sorted_idx) % 2 == 1
+            else (sorted_idx[i_mid - 1] + sorted_idx[i_mid]) / 2.0
+        )
+        if index_median_price > 0:
+            index_max_gap_pct = (sorted_idx[-1] - sorted_idx[0]) / index_median_price * 100.0
+            for e in entries:
+                ep = e.get("index_price")
+                if isinstance(ep, (int, float)) and isfinite(ep) and ep > 0:
+                    e["index_dev_from_median_pct"] = round((ep - index_median_price) / index_median_price * 100.0, 4)
+
+    buy_sell_index_diff_pct: float | None = None
+    if buy_index_price is not None and sell_index_price is not None and (buy_index_price + sell_index_price) > 0:
+        buy_sell_index_diff_pct = 2.0 * (sell_index_price - buy_index_price) / (sell_index_price + buy_index_price) * 100.0
+
     buy_dev_bps: float | None = None
     sell_dev_bps: float | None = None
     outlier_leg = "unknown"
@@ -542,7 +630,9 @@ def build_venue_anchor(
         if sell_mid is not None:
             sell_dev_bps = (sell_mid - median_price) / median_price * 10_000.0
         for e in entries:
-            e["dev_from_median_bps"] = round((e["mid"] - median_price) / median_price * 10_000.0, 2)
+            dev_bps = (e["mid"] - median_price) / median_price * 10_000.0
+            e["dev_from_median_bps"] = round(dev_bps, 2)
+            e["dev_from_median_pct"] = round(dev_bps / 100.0, 4)
         buy_out = buy_dev_bps is not None and abs(buy_dev_bps) >= 15.0
         sell_out = sell_dev_bps is not None and abs(sell_dev_bps) >= 15.0
         if buy_out and sell_out:
@@ -561,6 +651,11 @@ def build_venue_anchor(
         buy_dev_bps=buy_dev_bps,
         sell_dev_bps=sell_dev_bps,
         ladder=tuple(entries),
+        index_median_price=index_median_price,
+        index_max_gap_pct=index_max_gap_pct,
+        buy_index_price=buy_index_price,
+        sell_index_price=sell_index_price,
+        buy_sell_index_diff_pct=buy_sell_index_diff_pct,
     )
 
 

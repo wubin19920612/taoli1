@@ -1,9 +1,14 @@
 import {
   AudioMutedOutlined,
+  CaretDownOutlined,
+  CaretRightOutlined,
   CheckCircleOutlined,
+  CheckOutlined,
   DownOutlined,
   ExclamationCircleOutlined,
   LineChartOutlined,
+  PlusOutlined,
+  QuestionCircleOutlined,
   RadarChartOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -31,8 +36,17 @@ import {
   Typography,
   message
 } from "antd";
+import type { MenuProps } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createIndexComponentWatchItem,
+  deleteIndexComponentWatchItem,
+  getIndexComponentAutoWatch,
+  listIndexComponentChanges,
+  listIndexComponentSnapshots,
+  listIndexComponentWatchlist
+} from "../api/client";
 import {
   getAstroDraft,
   getTriageDossier,
@@ -49,18 +63,20 @@ import {
   type TriageDepthTier,
   type TriageDossierQuery,
   type TriageDossierResponse,
-  type TriageEquilibriumPreset,
   type TriageEquilibriumReverseTarget,
   type TriageMuteItem,
   type TriageOpenGateLeg,
   type TriageSignalItem,
   type VenueAnchorEntry
 } from "../api/triage";
-import {
-  AstroDraftDrawer,
-  buildDossierRouteIdentityKey,
-  type AstroDraftPresetOverride
-} from "../components/triage/AstroDraftDrawer";
+import type {
+  IndexComponent,
+  IndexComponentAutoWatchStatus,
+  IndexComponentChange,
+  IndexComponentSnapshot,
+  IndexComponentWatchItem
+} from "../api/types";
+import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
 import { TriageEquilibriumCard } from "../components/triage/TriageEquilibriumCard";
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
@@ -82,18 +98,41 @@ const STRATEGY_COLOR: Record<string, string> = {
   EVENT_DRIVEN: "purple"
 };
 
-const OUTLIER_LEG_LABEL: Record<string, { text: string; color: string }> = {
-  buy: { text: "买腿单边低估（可重点看）", color: "green" },
-  sell: { text: "卖腿单边高估（可重点看）", color: "green" },
-  both: { text: "双腿均偏离中位", color: "orange" },
-  none: { text: "双腿贴近中位价", color: "default" },
-  unknown: { text: "参考所不足", color: "default" }
-};
-
 const QUICK_MUTE_EXCHANGES = ["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"] as const;
+const INDEX_EXCHANGE_ORDER = ["binance", "okx", "bybit", "bitget", "gate"];
+
+function isFiniteNum(v: number | null | undefined): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
 
 function normalizeMuteSymbolClient(raw: string): string {
   return raw.trim().toUpperCase().replace(/[-_/]/g, "");
+}
+
+function stripMultiplierBase(usdtSym: string): string {
+  const base = usdtSym.endsWith("USDT") ? usdtSym.slice(0, -4) : usdtSym;
+  return base.replace(/^(1000000|100000|10000|1000|100|10|1M|K)(?=[A-Z])/, "");
+}
+
+function isSameUnderlyingWatchSymbol(primaryUsdtSym: string, candidateUsdtSym: string): boolean {
+  if (!primaryUsdtSym || !candidateUsdtSym) return false;
+  if (primaryUsdtSym === candidateUsdtSym) return true;
+  const pBase = stripMultiplierBase(primaryUsdtSym);
+  const cBase = stripMultiplierBase(candidateUsdtSym);
+  return pBase.length > 0 && pBase === cBase;
+}
+
+const NON_USDT_QUOTES = ["USDC", "BUSD", "FDUSD", "TUSD", "USDE", "EUR", "USD"] as const;
+
+function normalizeIndexWatchSymbol(raw: string): string {
+  const tail = raw.trim().toUpperCase().split(":").pop() ?? "";
+  const normalized = tail.replace(/[_/]/g, "-").replace(/-SWAP$/, "").replace(/-/g, "");
+  if (!normalized) return "";
+  if (normalized.endsWith("USDT")) return normalized;
+  if (NON_USDT_QUOTES.some((q) => normalized.length > q.length && normalized.endsWith(q))) {
+    return "";
+  }
+  return `${normalized}USDT`;
 }
 
 function isExchangeMuteItem(item: TriageMuteItem): boolean {
@@ -110,12 +149,12 @@ function exchangeSymbolMuteVenue(item: TriageMuteItem): string {
 }
 
 function fmtSignedPct(v: number | null | undefined, digits = 2): string {
-  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  if (!isFiniteNum(v)) return "—";
   return `${v >= 0 ? "+" : ""}${v.toFixed(digits)}%`;
 }
 
 function fmtUsd(v: number | null | undefined): string {
-  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  if (!isFiniteNum(v)) return "—";
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M U`;
   if (v >= 1000) return `${(v / 1000).toFixed(1)}k U`;
   return `${v.toFixed(0)} U`;
@@ -136,13 +175,13 @@ function readAltRoutes(metrics: Record<string, unknown>): TriageAltRoute[] {
 }
 
 function fmtAgeMs(ms: number | null | undefined): string {
-  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  if (!isFiniteNum(ms)) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function fmtGatePrice(v: number | null | undefined): string {
-  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  if (!isFiniteNum(v)) return "—";
   if (v === 0) return "0";
   const abs = Math.abs(v);
   if (abs >= 1000) return v.toFixed(2);
@@ -154,10 +193,88 @@ function fmtGatePrice(v: number | null | undefined): string {
   return v.toPrecision(5);
 }
 
+function formatPairTypePlain(pairType: string): string {
+  const pt = pairType.trim().toUpperCase();
+  if (pt === "FF" || pt === "FR") return "合约对合约";
+  if (pt === "SF") return "现货对合约";
+  return pt;
+}
+
+function formatComponentSourceName(source: string): string {
+  return source
+    .split(/[^a-zA-Z0-9]+/)
+    .filter(Boolean)
+    .map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`)
+    .join("");
+}
+
+function formatComponentWeight(weight?: number | null): string {
+  if (!isFiniteNum(weight)) return "";
+  const pct = weight * 100;
+  return `${Math.abs(pct - Math.round(pct)) < 0.05 ? Math.round(pct) : pct.toFixed(1)}%`;
+}
+
+function formatSnapshotComponentsLine(components: IndexComponent[]): string {
+  if (!components.length) return "暂无成分明细";
+  const sorted = [...components].sort((a, b) => (b.weight ?? 0) - (a.weight ?? 0));
+  return sorted
+    .map((c) => {
+      const name = formatComponentSourceName(c.source) || c.source;
+      const w = formatComponentWeight(c.weight);
+      return w ? `${name} ${w}` : name;
+    })
+    .join(" · ");
+}
+
+function formatIndexChangeSummary(change: IndexComponentChange): string {
+  const oldMap = new Map(change.old_components.map((c) => [`${c.source}:${c.symbol}`, c]));
+  const newMap = new Map(change.new_components.map((c) => [`${c.source}:${c.symbol}`, c]));
+  const keys = Array.from(new Set([...oldMap.keys(), ...newMap.keys()]));
+  const diffs: Array<{ source: string; oldW: number; newW: number; delta: number }> = [];
+  for (const key of keys) {
+    const oldC = oldMap.get(key);
+    const newC = newMap.get(key);
+    const oldW = oldC?.weight ?? 0;
+    const newW = newC?.weight ?? 0;
+    if (Math.abs(newW - oldW) < 1e-6) continue;
+    diffs.push({
+      source: formatComponentSourceName((newC ?? oldC)?.source ?? key),
+      oldW,
+      newW,
+      delta: Math.abs(newW - oldW)
+    });
+  }
+  diffs.sort((a, b) => b.delta - a.delta);
+  if (diffs.length === 0) {
+    const addedCount = change.added_components.length;
+    const removedCount = change.removed_components.length;
+    if (addedCount || removedCount) {
+      return `新增 ${addedCount} 项 / 移除 ${removedCount} 项`;
+    }
+    return "指数成分列表已更新";
+  }
+  return diffs
+    .slice(0, 3)
+    .map((d) => `${d.source} 权重 ${formatComponentWeight(d.oldW) || "0%"} → ${formatComponentWeight(d.newW) || "0%"}`)
+    .join("，");
+}
+
+function formatRelativeTimePlain(isoText: string): string {
+  const ts = Date.parse(isoText);
+  if (!Number.isFinite(ts)) return "近期";
+  const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60_000));
+  if (diffMin < 1) return "刚刚";
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHours = Math.round(diffMin / 60);
+  if (diffHours < 48) return `${diffHours} 小时前`;
+  const d = new Date(ts);
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
 const OPEN_GATE_STATE_META: Record<TriageOpenGateLeg["state"], { text: string; color: string }> = {
-  available: { text: "公开可开", color: "green" },
-  tight: { text: "贴墙预警", color: "orange" },
-  blocked: { text: "禁开阻断", color: "red" },
+  available: { text: "可开仓", color: "green" },
+  tight: { text: "贴近限价墙", color: "orange" },
+  blocked: { text: "禁止开仓", color: "red" },
   unknown: { text: "待核实", color: "default" }
 };
 
@@ -259,10 +376,7 @@ export function TriagePage() {
   const [strategyFilter, setStrategyFilter] = useState<StrategyFilter>("ALL");
   const [searchKeyword, setSearchKeyword] = useState("");
   const [hours, setHours] = useState<number>(24);
-  const [targetRr, setTargetRr] = useState<number>(2.0);
   const [dossierAutoRefresh, setDossierAutoRefresh] = useState<boolean>(false);
-  const [presetOverride, setPresetOverride] = useState<AstroDraftPresetOverride | null>(null);
-  const presetNonceRef = useRef(0);
 
   const [signalsLoading, setSignalsLoading] = useState(false);
   const [signalsError, setSignalsError] = useState<string | null>(null);
@@ -288,6 +402,14 @@ export function TriagePage() {
   const [lastConfirmedCardId, setLastConfirmedCardId] = useState<string | null>(null);
   const [queueNowMs, setQueueNowMs] = useState(() => Date.now());
 
+  // 5 大所指数成分一键订阅 + 成分快照/近期变动
+  const [indexWatchlist, setIndexWatchlist] = useState<IndexComponentWatchItem[]>([]);
+  const [indexAutoWatch, setIndexAutoWatch] = useState<IndexComponentAutoWatchStatus | null>(null);
+  const [indexSubBusy, setIndexSubBusy] = useState(false);
+  const [indexSnapshots, setIndexSnapshots] = useState<IndexComponentSnapshot[]>([]);
+  const [indexChanges, setIndexChanges] = useState<IndexComponentChange[]>([]);
+  const [indexCompOpen, setIndexCompOpen] = useState(false);
+
   const signalsSeqRef = useRef(0);
   const signalsAbortRef = useRef<AbortController | null>(null);
   const dossierSeqRef = useRef(0);
@@ -297,6 +419,9 @@ export function TriagePage() {
   const activeQueryRef = useRef<TriageDossierQuery | null>(activeQuery);
   activeQueryRef.current = activeQuery;
   const muteOpBusyRef = useRef(false);
+  const indexSubBusyRef = useRef(false);
+  const indexCompSeqRef = useRef(0);
+  const currentWatchSymbolRef = useRef("");
 
   const loadSignals = useCallback(async (opts: { silent?: boolean; skipMutes?: boolean } = {}) => {
     const seq = ++signalsSeqRef.current;
@@ -373,14 +498,13 @@ export function TriagePage() {
         setDossier(null);
         setSelectedDraft(null);
         setDrawerOpen(false);
-        setPresetOverride(null);
       }
 
       try {
         const targetHours = opts.hoursOverride ?? hours;
         const [dosResp, draftResp] = await Promise.all([
           getTriageDossier(
-            { ...query, hours: targetHours, target_rr: targetRr, force_refresh: opts.forceRefresh },
+            { ...query, hours: targetHours, force_refresh: opts.forceRefresh },
             controller.signal
           ),
           query.draft_id
@@ -409,8 +533,119 @@ export function TriagePage() {
         }
       }
     },
-    [hours, targetRr]
+    [hours]
   );
+
+  // 初始化拉取指数成分手动订阅清单与自动联动状态（静默容错）
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.allSettled([listIndexComponentWatchlist(), getIndexComponentAutoWatch()]).then(
+      ([manualRes, autoRes]) => {
+        if (cancelled) return;
+        if (manualRes.status === "fulfilled" && Array.isArray(manualRes.value)) {
+          setIndexWatchlist(manualRes.value);
+        }
+        if (autoRes.status === "fulfilled" && autoRes.value) {
+          setIndexAutoWatch(autoRes.value);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const currentWatchSymbol = useMemo(
+    () => (dossier?.route.symbol ? normalizeIndexWatchSymbol(dossier.route.symbol) : ""),
+    [dossier?.route.symbol]
+  );
+  currentWatchSymbolRef.current = currentWatchSymbol;
+
+  // 收集当前路线及跨所报价中所有同源 USDT 符号（兼容 PEPEUSDT <-> 1000PEPEUSDT 别名落库，严防跨币污染）
+  const routeIndexMatchSymbols = useMemo(() => {
+    const out = new Set<string>();
+    if (!currentWatchSymbol) return [];
+    out.add(currentWatchSymbol);
+    const addSym = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const norm = normalizeIndexWatchSymbol(raw);
+      if (norm && isSameUnderlyingWatchSymbol(currentWatchSymbol, norm)) {
+        out.add(norm);
+      }
+    };
+    addSym(dossier?.route.buy_raw_symbol);
+    addSym(dossier?.route.sell_raw_symbol);
+    for (const entry of dossier?.venue_anchor.ladder ?? []) {
+      addSym(entry.raw_symbol);
+    }
+    return Array.from(out).slice(0, 3);
+  }, [currentWatchSymbol, dossier?.route.buy_raw_symbol, dossier?.route.sell_raw_symbol, dossier?.venue_anchor.ladder]);
+
+  const routeIndexMatchKey = routeIndexMatchSymbols.join("|");
+
+  const loadSymbolIndexComponents = useCallback(async (primarySym: string, matchSymbols: string[]) => {
+    const seq = ++indexCompSeqRef.current;
+    const querySymbols = matchSymbols.length > 0 ? matchSymbols : (primarySym ? [primarySym] : []);
+    if (!primarySym || querySymbols.length === 0) {
+      setIndexSnapshots([]);
+      setIndexChanges([]);
+      return;
+    }
+    const matchSet = new Set(querySymbols);
+    const [snapBatches, changeBatches] = await Promise.all([
+      Promise.all(
+        querySymbols.map((sym) =>
+          listIndexComponentSnapshots({ symbol: sym, limit: 30 }).catch(() => [] as IndexComponentSnapshot[])
+        )
+      ),
+      Promise.all(
+        querySymbols.map((sym) =>
+          listIndexComponentChanges({ symbol: sym, limit: 15 }).catch(() => [] as IndexComponentChange[])
+        )
+      )
+    ]);
+    if (seq !== indexCompSeqRef.current || currentWatchSymbolRef.current !== primarySym) return;
+    const snapMap = new Map<string, IndexComponentSnapshot>();
+    for (const batch of snapBatches) {
+      for (const s of batch) {
+        const norm = normalizeIndexWatchSymbol(s.symbol);
+        if (!matchSet.has(norm)) continue;
+        const key = `${s.exchange.toLowerCase()}|${norm}`;
+        const prev = snapMap.get(key);
+        if (!prev || Date.parse(s.observed_at) > Date.parse(prev.observed_at)) {
+          snapMap.set(key, s);
+        }
+      }
+    }
+    const exactSnaps = Array.from(snapMap.values()).sort((a, b) => {
+      const ia = INDEX_EXCHANGE_ORDER.indexOf(a.exchange.toLowerCase());
+      const ib = INDEX_EXCHANGE_ORDER.indexOf(b.exchange.toLowerCase());
+      const ra = ia === -1 ? 99 : ia;
+      const rb = ib === -1 ? 99 : ib;
+      return ra - rb || a.exchange.localeCompare(b.exchange);
+    });
+    const changeMap = new Map<string, IndexComponentChange>();
+    for (const batch of changeBatches) {
+      for (const c of batch) {
+        if (!matchSet.has(normalizeIndexWatchSymbol(c.symbol))) continue;
+        changeMap.set(c.id, c);
+      }
+    }
+    const exactChanges = Array.from(changeMap.values()).sort(
+      (a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)
+    );
+    setIndexSnapshots(exactSnaps);
+    setIndexChanges(exactChanges);
+  }, []);
+
+  // 切换标的时拉取该标的的 5 所指数成分快照与近期变更
+  useEffect(() => {
+    setIndexSnapshots([]);
+    setIndexChanges([]);
+    setIndexCompOpen(false);
+    if (!currentWatchSymbol) return;
+    void loadSymbolIndexComponents(currentWatchSymbol, routeIndexMatchSymbols);
+  }, [currentWatchSymbol, routeIndexMatchKey, loadSymbolIndexComponents]);
 
   // 监听 URL 变化（PingDeck 深链 / 机会表跳转 / 浏览器前进后退）
   useEffect(() => {
@@ -441,14 +676,14 @@ export function TriagePage() {
     };
   }, [loadSignals]);
 
-  // 选中路由、时间窗或目标 R:R 变化时加载/投影研判单
+  // 选中路由或时间窗变化时加载研判单
   useEffect(() => {
     void loadDossier(activeQuery, { hoursOverride: hours });
     return () => {
       dossierInFlightRef.current = false;
       dossierAbortRef.current?.abort();
     };
-  }, [activeQuery, hours, targetRr, loadDossier]);
+  }, [activeQuery, hours, loadDossier]);
 
   // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单抽屉打开时自动暂停）
   useEffect(() => {
@@ -467,7 +702,7 @@ export function TriagePage() {
     };
   }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, hours, loadDossier]);
 
-  // P1-4：切换反手或同币横向 PK 路线时必须构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
+  // P1-4：切换反手或同币多所路线时构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
     const next: TriageDossierQuery = {
       signal_id: null,
@@ -486,7 +721,6 @@ export function TriagePage() {
     };
     setActiveQuery(next);
     setSelectedDraft(null);
-    setPresetOverride(null);
     const url = new URL("/", window.location.origin);
     url.searchParams.set("page", "triage");
     url.searchParams.set("symbol", target.symbol);
@@ -555,6 +789,65 @@ export function TriagePage() {
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   };
 
+  const manualIndexWatchItem = useMemo(() => {
+    if (!currentWatchSymbol) return null;
+    const matchSet = new Set(routeIndexMatchSymbols.length > 0 ? routeIndexMatchSymbols : [currentWatchSymbol]);
+    return (
+      indexWatchlist.find((item) => normalizeIndexWatchSymbol(item.symbol) === currentWatchSymbol)
+      ?? indexWatchlist.find((item) => matchSet.has(normalizeIndexWatchSymbol(item.symbol)))
+      ?? null
+    );
+  }, [indexWatchlist, currentWatchSymbol, routeIndexMatchSymbols]);
+
+  const autoIndexWatchActive = useMemo(() => {
+    if (!currentWatchSymbol || !indexAutoWatch?.enabled) return false;
+    const matchSet = new Set(routeIndexMatchSymbols.length > 0 ? routeIndexMatchSymbols : [currentWatchSymbol]);
+    return indexAutoWatch.items.some((item) => matchSet.has(normalizeIndexWatchSymbol(item.symbol)));
+  }, [indexAutoWatch, currentWatchSymbol, routeIndexMatchSymbols]);
+
+  const handleToggleIndexSubscription = async () => {
+    if (!currentWatchSymbol || indexSubBusyRef.current) return;
+    indexSubBusyRef.current = true;
+    setIndexSubBusy(true);
+    const targetSym = currentWatchSymbol;
+    const targetMatchSymbols = [...routeIndexMatchSymbols];
+    try {
+      if (manualIndexWatchItem) {
+        await deleteIndexComponentWatchItem(manualIndexWatchItem.id);
+        const latest = await listIndexComponentWatchlist().catch(() => null);
+        if (latest) {
+          setIndexWatchlist(latest);
+        } else {
+          setIndexWatchlist((prev) => prev.filter((item) => item.id !== manualIndexWatchItem.id));
+        }
+        message.success(`已取消订阅 ${targetSym} 指数成分监控`);
+      } else {
+        const created = await createIndexComponentWatchItem({ symbol: targetSym, note: "研判台一键订阅" });
+        const latest = await listIndexComponentWatchlist().catch(() => null);
+        if (latest) {
+          setIndexWatchlist(latest);
+        } else {
+          setIndexWatchlist((prev) => [
+            created,
+            ...prev.filter((item) => normalizeIndexWatchSymbol(item.symbol) !== targetSym)
+          ]);
+        }
+        message.success(
+          `已订阅 ${targetSym} 指数成分监控（Binance / OKX / Bybit / Bitget / Gate），成分变更将实时推送`
+        );
+        // 仅当用户仍停留在原标的时刷新快照，防止异步返回覆盖新切换标的的面板
+        if (currentWatchSymbolRef.current === targetSym) {
+          void loadSymbolIndexComponents(targetSym, targetMatchSymbols);
+        }
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      indexSubBusyRef.current = false;
+      setIndexSubBusy(false);
+    }
+  };
+
   const handleMute = async (mode: "2h" | "24h" | "perm_route" | "perm_symbol") => {
     if (!dossier || muteOpBusyRef.current) return;
     muteOpBusyRef.current = true;
@@ -590,7 +883,6 @@ export function TriagePage() {
           : `已静音 ${res.symbol}（${durationHours}h）`;
       message.success(`${label}，同步撤旧 ${res.dismissed_signals} 条活跃信号`);
       void loadSignals({ silent: true, skipMutes: Array.isArray(res.items) });
-      // 仅当用户未在等待期间切换标的时刷新当前研判单；并回退用完整路线参数避免 WATCH 信号被立即剔除后按旧 signal_id 查出 404
       if (JSON.stringify(activeQueryRef.current ?? null) === startQueryJson) {
         const routeQuery: TriageDossierQuery = startQuery?.signal_id
           ? {
@@ -795,126 +1087,160 @@ export function TriagePage() {
     });
   }, [queueTab, actionable, watchQueue, strategyFilter, searchKeyword]);
 
+  // 4 列全大白话盘口深度表（已删除 VWAP、费用/资费、扣费净差）
   const depthColumns: ColumnsType<TriageDepthTier> = [
     {
-      title: "试算金额",
+      title: "单笔开仓金额",
       dataIndex: "notional_usdt",
       key: "notional_usdt",
-      render: (v: number) => <strong className="triage-mono">{v} U</strong>
+      render: (v: number) => <strong className="triage-mono">{v.toLocaleString()} U</strong>
     },
     {
-      title: "可吃覆盖",
-      key: "fill",
-      render: (_, r) => (
-        <Tag color={r.fully_filled ? "green" : "orange"}>
-          {r.fully_filled ? "足量" : `${Math.round(Math.min(r.buy_filled_usdt, r.sell_filled_usdt))}U`}
-        </Tag>
-      )
-    },
-    {
-      title: "VWAP 开仓",
+      title: (
+        <Tooltip title="按当前真实 20 档挂单吃单后的平均成交价差">
+          <span className="triage-help-th">
+            实际能拿到的价差 <QuestionCircleOutlined />
+          </span>
+        </Tooltip>
+      ),
       dataIndex: "executable_open_pct",
       key: "exec",
       align: "right",
-      render: (v: number | null) => <span className="triage-mono">{fmtSignedPct(v)}</span>
+      render: (v: number | null) => <strong className="triage-mono">{fmtSignedPct(v)}</strong>
     },
     {
-      title: "滑点损耗",
+      title: (
+        <Tooltip title="比买一/卖一多损耗掉的吃单滑点">
+          <span className="triage-help-th">
+            吃单滑点 <QuestionCircleOutlined />
+          </span>
+        </Tooltip>
+      ),
       dataIndex: "slippage_loss_pct",
       key: "slip",
       align: "right",
       render: (v: number | null) => {
-        if (typeof v !== "number" || !Number.isFinite(v)) return <span className="triage-mono">—</span>;
+        if (!isFiniteNum(v)) return <span className="triage-mono">—</span>;
         const abs = Math.abs(v);
-        return <span className="triage-mono">{abs < 0.005 ? "0.00%" : `-${abs.toFixed(2)}%`}</span>;
-      }
-    },
-    {
-      title: "费用 / 资费",
-      key: "cost",
-      align: "right",
-      render: (_, r) => (
-        <span className="triage-mono">
-          -{r.cost_pct.toFixed(2)}% / {fmtSignedPct(r.funding_edge_pct)}
-        </span>
-      )
-    },
-    {
-      title: "价差净边际 / 含资费",
-      key: "net",
-      align: "right",
-      render: (_, r) => {
-        const spreadNet = typeof r.spread_net_edge_pct === "number"
-          ? r.spread_net_edge_pct
-          : (typeof r.executable_open_pct === "number" ? r.executable_open_pct - r.cost_pct : null);
-        const totalNet = r.net_edge_pct;
         return (
-          <Space direction="vertical" size={0} align="end">
-            <Typography.Text
-              strong
-              type={typeof spreadNet === "number" && spreadNet > 0 ? "success" : "danger"}
-              className="triage-mono"
-            >
-              {fmtSignedPct(spreadNet)}
-            </Typography.Text>
-            {typeof totalNet === "number" && (spreadNet === null || Math.abs(totalNet - spreadNet) >= 0.005) ? (
-              <Typography.Text
-                type={totalNet <= 0 ? "danger" : "secondary"}
-                style={{ fontSize: 11 }}
-                className="triage-mono"
-              >
-                含息 {fmtSignedPct(totalNet)}
-              </Typography.Text>
-            ) : null}
-          </Space>
+          <Typography.Text type="secondary" className="triage-mono">
+            {abs < 0.005 ? "0.00%" : `-${abs.toFixed(2)}%`}
+          </Typography.Text>
         );
       }
+    },
+    {
+      title: "能否一次吃满",
+      key: "fill",
+      align: "right",
+      render: (_, r) => (
+        <Tag color={r.fully_filled ? "green" : "orange"} style={{ marginInlineEnd: 0 }}>
+          {r.fully_filled ? "可吃满" : `仅够 ${Math.round(Math.min(r.buy_filled_usdt, r.sell_filled_usdt))} U`}
+        </Tag>
+      )
     }
   ];
 
+  // 5 列全大白话跨所报价与指数对比表（全部统一 %，彻底消灭 bp）
   const anchorColumns: ColumnsType<VenueAnchorEntry> = [
     {
       title: "交易所",
       key: "ex",
       render: (_, r) => (
         <Space size={4} wrap>
-          <span>{r.exchange}</span>
-          <Tag>{marketTypeText(r.exchange, r.market_type, r.raw_symbol)}</Tag>
-          {r.dex ? <Tag color="cyan">{r.dex}</Tag> : null}
-          {r.is_buy_leg ? <Tag color="green">买腿</Tag> : null}
-          {r.is_sell_leg ? <Tag color="red">卖腿</Tag> : null}
-          {r.excluded_from_anchor ? <Tag color="default">排除参考</Tag> : null}
+          <strong>{r.exchange}</strong>
+          {r.is_buy_leg ? <Tag color="green" style={{ marginInlineEnd: 0 }}>买</Tag> : null}
+          {r.is_sell_leg ? <Tag color="red" style={{ marginInlineEnd: 0 }}>卖</Tag> : null}
+          {r.market_type === "spot" ? <Tag style={{ marginInlineEnd: 0 }}>现货</Tag> : null}
+          {r.dex ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>{r.dex}</Tag> : null}
+          {r.excluded_from_anchor ? <Tag color="default" style={{ marginInlineEnd: 0 }}>不计参考</Tag> : null}
         </Space>
       )
     },
     {
-      title: "中间价",
+      title: "合约价",
       dataIndex: "mid",
       key: "mid",
       align: "right",
-      render: (v: number) => <span className="triage-mono">{v.toPrecision(6)}</span>
+      render: (v: number) => <span className="triage-mono">{fmtGatePrice(v)}</span>
     },
     {
-      title: "偏离中位 (bp)",
-      dataIndex: "dev_from_median_bps",
-      key: "dev",
+      title: (
+        <Tooltip title="该所合约价格相对所有交易所中位价是偏低(便宜)还是偏高(贵)">
+          <span className="triage-help-th">
+            较别家贵/便宜 <QuestionCircleOutlined />
+          </span>
+        </Tooltip>
+      ),
+      key: "dev_pct",
       align: "right",
-      render: (v: number | undefined) => {
-        if (typeof v !== "number") return "—";
-        const tone = Math.abs(v) >= 15 ? (v > 0 ? "danger" : "success") : undefined;
+      render: (_, r) => {
+        const devPct = isFiniteNum(r.dev_from_median_pct)
+          ? r.dev_from_median_pct
+          : isFiniteNum(r.dev_from_median_bps)
+            ? r.dev_from_median_bps / 100.0
+            : null;
+        if (!isFiniteNum(devPct)) return <span className="triage-mono">—</span>;
+        if (Math.abs(devPct) < 0.005) {
+          return <Typography.Text type="secondary" className="triage-mono">0.00% (中位)</Typography.Text>;
+        }
+        const significant = Math.abs(devPct) >= 0.15;
+        const tone = significant ? (devPct < 0 ? "success" : "danger") : "secondary";
         return (
-          <Typography.Text strong={Math.abs(v) >= 15} type={tone} className="triage-mono">
-            {`${v >= 0 ? "+" : ""}${v.toFixed(1)} bp`}
+          <Typography.Text strong={significant} type={tone} className="triage-mono">
+            {devPct < 0 ? `便宜 ${Math.abs(devPct).toFixed(2)}%` : `贵 ${devPct.toFixed(2)}%`}
           </Typography.Text>
         );
       }
     },
     {
-      title: "延迟",
-      dataIndex: "age_ms",
-      key: "age",
+      title: (
+        <Tooltip title="该所自己算的现货参考价；如果唯独某所和别人不同，说明它的指数成分异常">
+          <span className="triage-help-th">
+            现货指数价 <QuestionCircleOutlined />
+          </span>
+        </Tooltip>
+      ),
+      key: "index_price",
       align: "right",
-      render: (v: number) => <span className="triage-mono">{fmtAgeMs(v)}</span>
+      render: (_, r) => {
+        if (!isFiniteNum(r.index_price)) return <span className="triage-mono">—</span>;
+        const idxDev = r.index_dev_from_median_pct;
+        const outlier = isFiniteNum(idxDev) && Math.abs(idxDev) >= 0.3;
+        return (
+          <Typography.Text strong={outlier} type={outlier ? "danger" : undefined} className="triage-mono">
+            {fmtGatePrice(r.index_price)}
+            {outlier ? ` (${idxDev > 0 ? "高" : "低"} ${Math.abs(idxDev).toFixed(1)}%)` : ""}
+          </Typography.Text>
+        );
+      }
+    },
+    {
+      title: (
+        <Tooltip title="合约价相对自家现货指数价的涨跌百分比：负数=贴水，正数=溢价">
+          <span className="triage-help-th">
+            较现货升贴水 <QuestionCircleOutlined />
+          </span>
+        </Tooltip>
+      ),
+      key: "premium_pct",
+      align: "right",
+      render: (_, r) => {
+        if (!isFiniteNum(r.premium_pct)) return <span className="triage-mono">—</span>;
+        if (Math.abs(r.premium_pct) < 0.01) {
+          return <Typography.Text type="secondary" className="triage-mono">平水 0.00%</Typography.Text>;
+        }
+        const notable = Math.abs(r.premium_pct) >= 1.0;
+        return (
+          <Typography.Text
+            strong={notable}
+            type={notable ? "warning" : undefined}
+            className="triage-mono"
+          >
+            {r.premium_pct < 0 ? `贴水 ${r.premium_pct.toFixed(2)}%` : `溢价 +${r.premium_pct.toFixed(2)}%`}
+          </Typography.Text>
+        );
+      }
     }
   ];
 
@@ -978,9 +1304,183 @@ export function TriagePage() {
         ? "预览原地更新暂停卡"
         : "预览并建暂停卡";
 
-  const outlierMeta = dossier
-    ? OUTLIER_LEG_LABEL[dossier.venue_anchor.outlier_leg] ?? { text: dossier.venue_anchor.outlier_leg, color: "default" }
-    : null;
+  // 跨所报价与指数对比卡片的大白话状态徽章
+  const anchorBadge = useMemo<{ text: string; color: string } | null>(() => {
+    if (!dossier) return null;
+    const va = dossier.venue_anchor;
+    if (isFiniteNum(va.index_max_gap_pct) && va.index_max_gap_pct >= 0.5) {
+      const worst = [...va.ladder]
+        .filter((e) => isFiniteNum(e.index_dev_from_median_pct))
+        .sort((a, b) => Math.abs(b.index_dev_from_median_pct!) - Math.abs(a.index_dev_from_median_pct!))[0];
+      if (worst && isFiniteNum(worst.index_dev_from_median_pct)) {
+        const dir = worst.index_dev_from_median_pct > 0 ? "偏高" : "偏低";
+        return {
+          text: `${worst.exchange} 指数${dir} ${Math.abs(worst.index_dev_from_median_pct).toFixed(2)}%`,
+          color: "red"
+        };
+      }
+      return { text: `各所指数相差 ${va.index_max_gap_pct.toFixed(2)}%`, color: "red" };
+    }
+    if (va.outlier_leg === "buy" && isFiniteNum(va.buy_dev_bps)) {
+      const pct = va.buy_dev_bps / 100.0;
+      return {
+        text: `${dossier.route.buy_exchange} 合约${pct < 0 ? "便宜" : "贵"} ${Math.abs(pct).toFixed(2)}%`,
+        color: "green"
+      };
+    }
+    if (va.outlier_leg === "sell" && isFiniteNum(va.sell_dev_bps)) {
+      const pct = va.sell_dev_bps / 100.0;
+      return {
+        text: `${dossier.route.sell_exchange} 合约${pct > 0 ? "贵" : "便宜"} ${Math.abs(pct).toFixed(2)}%`,
+        color: "green"
+      };
+    }
+    if (va.outlier_leg === "both") return { text: "双腿均偏离别家", color: "orange" };
+    if (va.outlier_leg === "none") return { text: "各所报价接近", color: "default" };
+    return { text: "参考所不足", color: "default" };
+  }, [dossier]);
+
+  // 顶栏「静音 / 拉黑 ▾」分组菜单（方案 1：9 按钮收为 3 按钮）
+  const muteMenuItems = useMemo<MenuProps["items"]>(() => {
+    if (!dossier) return [];
+    const normSym = normalizeMuteSymbolClient(dossier.route.symbol);
+    const mutedExSet = new Set(
+      mutes
+        .filter((m) => isExchangeMuteItem(m))
+        .map((m) => (m.exchange || m.buy_exchange || "").toLowerCase())
+    );
+    const mutedExSymSet = new Set(
+      mutes
+        .filter(
+          (m) =>
+            isExchangeSymbolMuteItem(m)
+            && m.permanent
+            && m.both_directions
+            && normalizeMuteSymbolClient(m.symbol) === normSym
+        )
+        .map((m) => exchangeSymbolMuteVenue(m))
+    );
+    const buyEx = dossier.route.buy_exchange.toLowerCase();
+    const sellEx = dossier.route.sell_exchange.toLowerCase();
+    const buyExBlocked = mutedExSet.has(buyEx) || defaultExcludedExchanges.includes(buyEx);
+    const sellExBlocked = mutedExSet.has(sellEx) || defaultExcludedExchanges.includes(sellEx);
+    const buyExSymBlocked = buyExBlocked || mutedExSymSet.has(buyEx);
+    const sellExSymBlocked = sellExBlocked || mutedExSymSet.has(sellEx);
+
+    return [
+      {
+        type: "group",
+        label: "临时静音",
+        children: [
+          {
+            key: "mute_2h",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>静音 2h</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>双方向</Typography.Text>
+              </span>
+            ),
+            onClick: () => void handleMute("2h")
+          },
+          {
+            key: "mute_24h",
+            label: (
+              <span className="triage-mute-menu-row">
+                <span>静音 24h</span>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>双方向</Typography.Text>
+              </span>
+            ),
+            onClick: () => void handleMute("24h")
+          }
+        ]
+      },
+      { type: "divider" },
+      {
+        type: "group",
+        label: "路线 / 本币永久拉黑",
+        children: [
+          {
+            key: "perm_route",
+            danger: true,
+            label: `永久拉黑路线 (${dossier.route.buy_exchange}↔${dossier.route.sell_exchange})`,
+            onClick: () => void handleMute("perm_route")
+          },
+          {
+            key: "perm_symbol",
+            danger: true,
+            label: `拉黑整币 (${dossier.route.symbol})`,
+            onClick: () => void handleMute("perm_symbol")
+          },
+          {
+            key: `perm_ex_sym:${buyEx}`,
+            danger: !buyExSymBlocked,
+            disabled: buyExSymBlocked,
+            label: buyExSymBlocked
+              ? `${dossier.route.buy_exchange}·本币已屏蔽`
+              : `仅拉黑 ${dossier.route.buy_exchange} 本币`,
+            onClick: () => void handleMuteExchangeSymbol(dossier.route.buy_exchange, dossier.route.symbol)
+          },
+          ...(sellEx !== buyEx
+            ? [
+                {
+                  key: `perm_ex_sym:${sellEx}`,
+                  danger: !sellExSymBlocked,
+                  disabled: sellExSymBlocked,
+                  label: sellExSymBlocked
+                    ? `${dossier.route.sell_exchange}·本币已屏蔽`
+                    : `仅拉黑 ${dossier.route.sell_exchange} 本币`,
+                  onClick: () => void handleMuteExchangeSymbol(dossier.route.sell_exchange, dossier.route.symbol)
+                }
+              ]
+            : [])
+        ]
+      },
+      { type: "divider" },
+      {
+        type: "group",
+        label: "整所永久拉黑",
+        children: [
+          {
+            key: `perm_ex:${buyEx}`,
+            danger: !buyExBlocked,
+            disabled: buyExBlocked,
+            label: buyExBlocked
+              ? `${dossier.route.buy_exchange} 整所已屏蔽`
+              : `拉黑整个 ${dossier.route.buy_exchange}（全部标的）`,
+            onClick: () => void handleMuteExchange(dossier.route.buy_exchange)
+          },
+          ...(sellEx !== buyEx
+            ? [
+                {
+                  key: `perm_ex:${sellEx}`,
+                  danger: !sellExBlocked,
+                  disabled: sellExBlocked,
+                  label: sellExBlocked
+                    ? `${dossier.route.sell_exchange} 整所已屏蔽`
+                    : `拉黑整个 ${dossier.route.sell_exchange}（全部标的）`,
+                  onClick: () => void handleMuteExchange(dossier.route.sell_exchange)
+                }
+              ]
+            : [])
+        ]
+      }
+    ];
+  }, [dossier, mutes, defaultExcludedExchanges]);
+
+  const latestIndexChange = indexChanges[0] ?? null;
+  const changedExchangesSet = useMemo(
+    () => new Set(indexChanges.map((c) => c.exchange.toLowerCase())),
+    [indexChanges]
+  );
+
+  const dossierRouteKey = dossier
+    ? `${dossier.route.symbol}|${dossier.route.buy_exchange}|${dossier.route.buy_market_type}|${dossier.route.sell_exchange}|${dossier.route.sell_market_type}|${dossier.route.buy_hl_dex ?? ""}|${dossier.route.sell_hl_dex ?? ""}`
+    : "";
+
+  const bookWidthPct =
+    dossier && isFiniteNum(dossier.route.open_spread_pct) && isFiniteNum(dossier.route.close_spread_pct)
+      ? Math.max(0, dossier.route.close_spread_pct - dossier.route.open_spread_pct)
+      : null;
 
   return (
     <div className="page triage-page">
@@ -1009,7 +1509,7 @@ export function TriagePage() {
           </Button>
           {dossier ? (
             <>
-              <Tooltip title="开启后每 10 秒静默刷新当前研判盘口与平衡点（打开建卡抽屉或切到后台时自动暂停）">
+              <Tooltip title="开启后每 10 秒静默刷新当前研判盘口与资费溢价（打开建卡抽屉或切到后台时自动暂停）">
                 <Space size={6} align="center" style={{ padding: "0 4px" }}>
                   <Switch
                     size="small"
@@ -1245,7 +1745,7 @@ export function TriagePage() {
           </div>
         </Card>
 
-        {/* 右侧：6 区块一屏研判工作区 */}
+        {/* 右侧：极简大白话 5 区块一屏研判工作区 */}
         <main className="triage-dossier-col">
           {dossierError ? (
             <Alert type="error" showIcon message="加载研判单失败" description={dossierError} />
@@ -1256,7 +1756,7 @@ export function TriagePage() {
               <div style={{ padding: 48, textAlign: "center", display: "grid", gap: 12, justifyItems: "center" }}>
                 <Spin />
                 <Typography.Text type="secondary">
-                  正在并发聚合盘口深度、跨所锚定价、24h 基线、Event-Intel 与 Astro 现存卡...
+                  正在并发聚合盘口深度、跨所报价与指数、历史价差、Event-Intel 与 Astro 现存卡...
                 </Typography.Text>
               </div>
             </Card>
@@ -1268,7 +1768,7 @@ export function TriagePage() {
             </Card>
           ) : (
             <>
-              {/* 区块 1：红绿灯结论与 15 秒快捷处置栏 */}
+              {/* 区块 1：顶栏结论与极简 3 按钮（方案 1） */}
               <section className={`triage-verdict-banner level-${dossier.verdict.level}`}>
                 <div className="triage-verdict-top">
                   <Space direction="vertical" size={4}>
@@ -1294,7 +1794,9 @@ export function TriagePage() {
                       <Typography.Title level={4} style={{ margin: 0 }}>
                         {dossier.route.symbol}
                       </Typography.Title>
-                      <Tag>{dossier.route.pair_type}</Tag>
+                      <Tooltip title={`Astro 卡片类型：${dossier.route.pair_type}`}>
+                        <Tag>{formatPairTypePlain(dossier.route.pair_type)}</Tag>
+                      </Tooltip>
                       <Tag color={STRATEGY_COLOR[dossier.verdict.strategy_type] || "default"}>
                         {STRATEGY_LABEL[dossier.verdict.strategy_type] || dossier.verdict.strategy_type}
                       </Tag>
@@ -1305,166 +1807,68 @@ export function TriagePage() {
                         </Tag>
                       ) : null}
                     </Space>
-                    <Typography.Text type="secondary">
+                    <Typography.Text type="secondary" className="triage-mono">
                       买 {dossier.route.buy_exchange}（{marketTypeText(dossier.route.buy_exchange, dossier.route.buy_market_type, dossier.route.buy_raw_symbol)}
                       {dossier.route.buy_hl_dex ? ` · ${dossier.route.buy_hl_dex}` : ""}）
-                      {dossier.route.buy_ask ? ` @ ${dossier.route.buy_ask}` : ""}
+                      {dossier.route.buy_ask ? ` @ ${fmtGatePrice(dossier.route.buy_ask)}` : ""}
                       {"  →  "}
                       卖 {dossier.route.sell_exchange}（{marketTypeText(dossier.route.sell_exchange, dossier.route.sell_market_type, dossier.route.sell_raw_symbol)}
                       {dossier.route.sell_hl_dex ? ` · ${dossier.route.sell_hl_dex}` : ""}）
-                      {dossier.route.sell_bid ? ` @ ${dossier.route.sell_bid}` : ""}
+                      {dossier.route.sell_bid ? ` @ ${fmtGatePrice(dossier.route.sell_bid)}` : ""}
                     </Typography.Text>
                   </Space>
 
+                  {/* 方案 1：9 按钮收为 3 按钮 */}
                   <Space wrap>
                     <Button
                       type="primary"
                       icon={<SafetyCertificateOutlined />}
                       disabled={primaryCtaDisabled}
-                      onClick={() => {
-                        setPresetOverride(null);
-                        setDrawerOpen(true);
-                      }}
+                      onClick={() => setDrawerOpen(true)}
                     >
                       {primaryCtaLabel}
                     </Button>
-                    <Button
-                      icon={<AudioMutedOutlined />}
-                      loading={muteLoading === "2h"}
-                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                      onClick={() => void handleMute("2h")}
-                    >
-                      静音 2h
-                    </Button>
-                    <Button
-                      loading={muteLoading === "24h"}
-                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                      onClick={() => void handleMute("24h")}
-                    >
-                      静音 24h
-                    </Button>
-                    <Button
-                      danger
-                      icon={<StopOutlined />}
-                      loading={muteLoading === "perm_route"}
-                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                      onClick={() => void handleMute("perm_route")}
-                    >
-                      永久拉黑路线
-                    </Button>
-                    <Button
-                      danger
-                      loading={muteLoading === "perm_symbol"}
-                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                      onClick={() => void handleMute("perm_symbol")}
-                    >
-                      拉黑整币
-                    </Button>
-                    {(() => {
-                      const normSym = normalizeMuteSymbolClient(dossier.route.symbol);
-                      const mutedExSet = new Set(
-                        mutes
-                          .filter((m) => isExchangeMuteItem(m))
-                          .map((m) => (m.exchange || m.buy_exchange || "").toLowerCase())
-                      );
-                      const mutedExSymSet = new Set(
-                        mutes
-                          .filter(
-                            (m) =>
-                              isExchangeSymbolMuteItem(m)
-                              && m.permanent
-                              && m.both_directions
-                              && normalizeMuteSymbolClient(m.symbol) === normSym
-                          )
-                          .map((m) => exchangeSymbolMuteVenue(m))
-                      );
-                      const buyEx = dossier.route.buy_exchange.toLowerCase();
-                      const sellEx = dossier.route.sell_exchange.toLowerCase();
-                      const buyExBlocked = mutedExSet.has(buyEx) || defaultExcludedExchanges.includes(buyEx);
-                      const sellExBlocked = mutedExSet.has(sellEx) || defaultExcludedExchanges.includes(sellEx);
-                      const buyExSymBlocked = buyExBlocked || mutedExSymSet.has(buyEx);
-                      const sellExSymBlocked = sellExBlocked || mutedExSymSet.has(sellEx);
-                      const wholeExMenuItems = [
-                        {
-                          key: `ex:${buyEx}`,
-                          label: buyExBlocked
-                            ? `${dossier.route.buy_exchange} 整所已屏蔽`
-                            : `拉黑整个 ${dossier.route.buy_exchange}（全部标的）`,
-                          danger: !buyExBlocked,
-                          disabled: buyExBlocked,
-                          onClick: () => void handleMuteExchange(dossier.route.buy_exchange)
-                        },
-                        ...(sellEx !== buyEx
-                          ? [
-                              {
-                                key: `ex:${sellEx}`,
-                                label: sellExBlocked
-                                  ? `${dossier.route.sell_exchange} 整所已屏蔽`
-                                  : `拉黑整个 ${dossier.route.sell_exchange}（全部标的）`,
-                                danger: !sellExBlocked,
-                                disabled: sellExBlocked,
-                                onClick: () => void handleMuteExchange(dossier.route.sell_exchange)
-                              }
-                            ]
-                          : [])
-                      ];
-                      return (
-                        <>
-                          <Button
-                            danger={!buyExSymBlocked}
-                            loading={muteLoading === `perm_ex_sym:${buyEx}`}
-                            disabled={buyExSymBlocked || dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                            onClick={() => void handleMuteExchangeSymbol(dossier.route.buy_exchange, dossier.route.symbol)}
-                          >
-                            {buyExSymBlocked
-                              ? `${dossier.route.buy_exchange}·本币已屏蔽`
-                              : `仅拉黑 ${dossier.route.buy_exchange} 本币`}
-                          </Button>
-                          {sellEx !== buyEx ? (
-                            <Button
-                              danger={!sellExSymBlocked}
-                              loading={muteLoading === `perm_ex_sym:${sellEx}`}
-                              disabled={sellExSymBlocked || dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                              onClick={() => void handleMuteExchangeSymbol(dossier.route.sell_exchange, dossier.route.symbol)}
-                            >
-                              {sellExSymBlocked
-                                ? `${dossier.route.sell_exchange}·本币已屏蔽`
-                                : `仅拉黑 ${dossier.route.sell_exchange} 本币`}
-                            </Button>
-                          ) : null}
-                          <Dropdown
-                            trigger={["click"]}
-                            menu={{ items: wholeExMenuItems }}
-                            disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                          >
-                            <Button
-                              danger={!(buyExBlocked && sellExBlocked)}
-                              loading={muteLoading === `perm_ex:${buyEx}` || muteLoading === `perm_ex:${sellEx}`}
-                              disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
-                            >
-                              拉黑整所 <DownOutlined />
-                            </Button>
-                          </Dropdown>
-                        </>
-                      );
-                    })()}
                     <Button
                       icon={<LineChartOutlined />}
                       onClick={() => openPairMonitorFromDossier(dossier)}
                     >
                       价差曲线
                     </Button>
+                    <Dropdown
+                      trigger={["click"]}
+                      menu={{ items: muteMenuItems }}
+                      disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                    >
+                      <Button
+                        icon={<AudioMutedOutlined />}
+                        loading={muteLoading !== null}
+                        disabled={dossierLoading || muteLoading !== null || removingMuteKey !== null}
+                      >
+                        静音 / 拉黑 <DownOutlined />
+                      </Button>
+                    </Dropdown>
                   </Space>
                 </div>
 
+                {/* 实时核心 4 项（已删除「扣费开仓」） */}
                 <div className="triage-verdict-kpis">
-                  <span>名义开仓 <strong>{fmtSignedPct(dossier.route.open_spread_pct)}</strong></span>
-                  <span>扣费开仓 <strong>{fmtSignedPct(dossier.route.fee_adjusted_open_pct)}</strong></span>
-                  <Tooltip title="平仓价差线：正值代表当前两所盘口仍拉开的价差，回落至 ≤0% 平仓才获利">
-                    <span>当前平仓线 <strong>{fmtSignedPct(dossier.route.close_spread_pct)}</strong></span>
+                  <span>
+                    现开仓价差{" "}
+                    <strong style={{ color: (dossier.route.open_spread_pct ?? 0) > 0 ? "#10b981" : undefined }}>
+                      {fmtSignedPct(dossier.route.open_spread_pct)}
+                    </strong>
+                  </span>
+                  <Tooltip title="反向平仓时两所盘口价差；回落至 0% 以下平仓可赚取全部价差">
+                    <span>
+                      现平仓价差{" "}
+                      <strong>
+                        {fmtSignedPct(dossier.route.close_spread_pct)}
+                        {isFiniteNum(bookWidthPct) ? ` (盘口宽 ${bookWidthPct.toFixed(2)}%)` : ""}
+                      </strong>
+                    </span>
                   </Tooltip>
                   <span>
-                    正边际容量 <strong>{fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}</strong>
+                    正收益可做深度 <strong>{fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}</strong>
                   </span>
                   {dossier.astro_context.conflict_preview ? (
                     <Tag
@@ -1493,7 +1897,7 @@ export function TriagePage() {
                             : "warning"
                     }
                     showIcon
-                    style={{ marginTop: 8 }}
+                    style={{ marginTop: 4 }}
                     message={
                       <Space size={6} wrap>
                         <Tag
@@ -1507,7 +1911,7 @@ export function TriagePage() {
                                   : "orange"
                           }
                         >
-                          结构判定：{dossier.regime_analysis.label}
+                          {dossier.regime_analysis.label}
                         </Tag>
                         <span>{dossier.regime_analysis.headline}</span>
                       </Space>
@@ -1523,7 +1927,7 @@ export function TriagePage() {
                     <Alert
                       type="error"
                       showIcon
-                      style={{ marginTop: 8 }}
+                      style={{ marginTop: 4 }}
                       message={`⚠️ ${delistAlert.title}`}
                       description={delistAlert.detail}
                     />
@@ -1561,52 +1965,180 @@ export function TriagePage() {
                 />
               ) : null}
 
-              {/* 平衡点与盈亏比（R:R）自动评价区块 */}
+              {/* 区块 2：双腿资费与溢价变化（2 行 6 列大白话表 + 价差来源物理拆解 + 条件反手条 + 双折叠） */}
               <TriageEquilibriumCard
                 analysis={dossier.equilibrium_analysis}
-                targetRr={targetRr}
-                loading={dossierLoading}
-                onChangeTargetRr={(rr) => {
-                  setPresetOverride(null);
-                  setTargetRr(rr);
-                }}
-                onApplyPreset={(preset: TriageEquilibriumPreset) => {
-                  if (!preset.allow_one_click) return;
-                  if (hasPreloadedDraft) {
-                    message.warning("当前已预载指定草案，为防重复建卡已禁止预设覆写，请先查看当前草案或切换普通路线");
-                    return;
-                  }
-                  const identity = buildDossierRouteIdentityKey(dossier, null);
-                  presetNonceRef.current += 1;
-                  setPresetOverride({
-                    nonce: presetNonceRef.current,
-                    routeIdentityKey: identity,
-                    presetKey: preset.key,
-                    label: preset.label,
-                    targetRr: preset.target_rr,
-                    evidenceTsMs: dossier.generated_at_ms,
-                    open_spread_pct: preset.open_spread_pct,
-                    close_spread_pct: preset.close_spread_pct,
-                    disable_close: preset.disable_close,
-                    strategy_intent: preset.strategy_intent,
-                    requires_manual_close_ack: preset.requires_manual_close_ack,
-                    manual_close_deadline_text: preset.manual_close_deadline_text
-                  });
-                  setDrawerOpen(true);
-                }}
+                regime={dossier.regime_analysis}
+                venueAnchor={dossier.venue_anchor}
+                openSpreadPct={dossier.route.open_spread_pct}
+                fundingEvents={dossier.funding_and_events}
+                route={dossier.route}
                 onSwitchRoute={selectPureRoute}
               />
 
+              {/* 区块 3：左「溢价联动与历史价差」｜ 右「各交易所报价与指数对比 + 一键订阅指数成分」 */}
               <div className="triage-grid-2">
-                {/* 区块 2：多档真实盘口深度阶梯 */}
+                <TriageSpreadChart
+                  history={dossier.spread_history}
+                  premiumSeries60m={dossier.premium_series_60m}
+                  currentSpreadPct={dossier.route.open_spread_pct}
+                  buyExchange={dossier.route.buy_exchange}
+                  sellExchange={dossier.route.sell_exchange}
+                  buyPremiumPct={dossier.regime_analysis?.buy_leg.premium_pct ?? dossier.equilibrium_analysis?.buy_leg_funding?.premium_index_pct ?? null}
+                  sellPremiumPct={dossier.regime_analysis?.sell_leg.premium_pct ?? dossier.equilibrium_analysis?.sell_leg_funding?.premium_index_pct ?? null}
+                  currentIndexDiffPct={dossier.venue_anchor.buy_sell_index_diff_pct ?? null}
+                  hours={hours}
+                  onChangeHours={setHours}
+                  routeKey={dossierRouteKey}
+                />
+
                 <Card
                   className="triage-block-card"
                   size="small"
-                  title="盘口多档 VWAP 深度阶梯"
+                  title={
+                    <Space size={6} wrap>
+                      <span>各交易所报价与指数对比</span>
+                      {anchorBadge ? <Tag color={anchorBadge.color}>{anchorBadge.text}</Tag> : null}
+                    </Space>
+                  }
                   extra={
-                    <Tag color={dossier.depth_ladder.status === "ok" ? "green" : "orange"}>
-                      {dossier.depth_ladder.status === "ok" ? "实时 depth20" : "盘口降级"}
-                    </Tag>
+                    currentWatchSymbol ? (
+                      <Tooltip
+                        title={
+                          manualIndexWatchItem
+                            ? "已加入手动订阅（覆盖 Binance / OKX / Bybit / Bitget / Gate 5 所），点击取消"
+                            : autoIndexWatchActive
+                              ? "当前已由浮窗/持仓/运行卡片自动联动监控；点击可固定加入手动订阅列表"
+                              : "订阅后将监控 Binance / OKX / Bybit / Bitget / Gate 5 所现货指数成分权重变动并实时推送"
+                        }
+                      >
+                        <Button
+                          size="small"
+                          data-testid="index-sub-btn"
+                          loading={indexSubBusy}
+                          type={manualIndexWatchItem || autoIndexWatchActive ? "default" : "primary"}
+                          ghost={!manualIndexWatchItem && !autoIndexWatchActive}
+                          icon={manualIndexWatchItem || autoIndexWatchActive ? <CheckOutlined /> : <PlusOutlined />}
+                          className={
+                            manualIndexWatchItem || autoIndexWatchActive ? "triage-index-sub-active" : undefined
+                          }
+                          onClick={() => void handleToggleIndexSubscription()}
+                        >
+                          {manualIndexWatchItem
+                            ? "已订阅指数成分 (5所)"
+                            : autoIndexWatchActive
+                              ? "自动监控指数成分 (5所)"
+                              : "订阅指数成分变动 (5所)"}
+                        </Button>
+                      </Tooltip>
+                    ) : null
+                  }
+                >
+                  <div className="triage-block-kpis">
+                    <span>
+                      各所现货指数价：
+                      {isFiniteNum(dossier.venue_anchor.index_max_gap_pct) ? (
+                        <strong
+                          style={{
+                            color:
+                              dossier.venue_anchor.index_max_gap_pct >= 0.5
+                                ? "#ef4444"
+                                : dossier.venue_anchor.index_max_gap_pct >= 0.15
+                                  ? "#f59e0b"
+                                  : "#10b981"
+                          }}
+                        >
+                          {dossier.venue_anchor.index_max_gap_pct >= 0.5
+                            ? `出现分化！（最大差 ${dossier.venue_anchor.index_max_gap_pct.toFixed(2)}%）`
+                            : dossier.venue_anchor.index_max_gap_pct >= 0.15
+                              ? `略有偏差（最大差 ${dossier.venue_anchor.index_max_gap_pct.toFixed(2)}%）`
+                              : `基本一致（最大差仅 ${dossier.venue_anchor.index_max_gap_pct.toFixed(2)}%）`}
+                        </strong>
+                      ) : (
+                        <strong>参考 {dossier.venue_anchor.healthy_venue_count} 家交易所</strong>
+                      )}
+                    </span>
+                    <span>
+                      现货参考价{" "}
+                      <strong>
+                        {fmtGatePrice(
+                          dossier.venue_anchor.index_median_price ?? dossier.venue_anchor.reference_median_price
+                        )}
+                      </strong>
+                    </span>
+                  </div>
+
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey={(r) => `${r.exchange}-${r.market_type}-${r.raw_symbol ?? ""}-${r.dex ?? ""}`}
+                    columns={anchorColumns}
+                    dataSource={dossier.venue_anchor.ladder}
+                    scroll={{ y: 210, x: 480 }}
+                    locale={{ emptyText: "暂无跨所实时报价" }}
+                  />
+
+                  {latestIndexChange ? (
+                    <div className="triage-comp-change-alert" data-testid="index-comp-change-alert">
+                      ⚠️ {formatRelativeTimePlain(latestIndexChange.created_at)}检测到{" "}
+                      <strong>{latestIndexChange.exchange}</strong> 指数成分变动：
+                      {formatIndexChangeSummary(latestIndexChange)}
+                    </div>
+                  ) : null}
+
+                  <div>
+                    <Button
+                      size="small"
+                      icon={indexCompOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
+                      onClick={() => setIndexCompOpen((v) => !v)}
+                    >
+                      查看各所指数成分与权重 ({indexSnapshots.length > 0 ? `${indexSnapshots.length}所` : "5所"})
+                    </Button>
+                    {indexCompOpen ? (
+                      <div className="triage-comp-snapshot-box triage-mono" data-testid="index-comp-snapshot-box">
+                        {indexSnapshots.length > 0 ? (
+                          indexSnapshots.map((snap) => {
+                            const hasRecentChange = changedExchangesSet.has(snap.exchange.toLowerCase());
+                            return (
+                              <div
+                                key={`${snap.exchange}-${snap.symbol}`}
+                                className={`triage-comp-snapshot-row${hasRecentChange ? " is-changed" : ""}`}
+                              >
+                                <strong>
+                                  {formatComponentSourceName(snap.exchange)}
+                                  {hasRecentChange ? " (近期变更)" : ""}
+                                </strong>
+                                ：{formatSnapshotComponentsLine(snap.components)}
+                              </div>
+                            );
+                          })
+                        ) : (
+                          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                            暂无已入库的指数成分快照；点击右上角「订阅指数成分变动」后，后台巡检将自动抓齐 5 所成分权重。
+                          </Typography.Text>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                </Card>
+              </div>
+
+              {/* 区块 4：左「不同金额实盘开仓深度 & 限价检查」｜ 右「事件防雷与交易所公告」 */}
+              <div className="triage-grid-2">
+                <Card
+                  className="triage-block-card"
+                  size="small"
+                  title="不同金额实盘开仓深度 & 限价检查"
+                  extra={
+                    dossier.depth_ladder.status !== "ok" ? (
+                      <Tag color="orange">盘口数据降级</Tag>
+                    ) : dossier.open_gate?.blocked ? (
+                      <Tag color="red">存在禁开阻断</Tag>
+                    ) : dossier.open_gate?.buy_leg.state === "tight" || dossier.open_gate?.sell_leg.state === "tight" ? (
+                      <Tag color="orange">贴近限价墙 · 注意余量</Tag>
+                    ) : (
+                      <Tag color="green">盘口正常 · 双腿可开仓</Tag>
+                    )
                   }
                 >
                   {dossier.depth_ladder.status !== "ok" ? (
@@ -1616,40 +2148,67 @@ export function TriagePage() {
                       message={dossier.depth_ladder.error || "盘口深度暂不可用，其余研判区块仍可正常参考"}
                     />
                   ) : null}
+
                   <div className="triage-block-kpis">
-                    {typeof dossier.depth_ladder.top_open_pct === "number" ? (
-                      <span>实时顶档开仓 <strong>{fmtSignedPct(dossier.depth_ladder.top_open_pct)}</strong></span>
+                    <span>
+                      买一/卖一价差{" "}
+                      <strong>
+                        {fmtSignedPct(dossier.depth_ladder.top_open_pct ?? dossier.route.open_spread_pct)}
+                      </strong>
+                    </span>
+                    <span>
+                      前20档深度{" "}
+                      <strong>
+                        买 {fmtUsd(dossier.depth_ladder.buy_depth_usdt)} / 卖 {fmtUsd(dossier.depth_ladder.sell_depth_usdt)}
+                      </strong>
+                    </span>
+                    {dossier.open_gate
+                      && !dossier.open_gate.blocked
+                      && isFiniteNum(dossier.open_gate.buy_leg.headroom_pct)
+                      && isFiniteNum(dossier.open_gate.sell_leg.headroom_pct) ? (
+                      <span>
+                        距交易所限价墙{" "}
+                        <strong
+                          style={{
+                            color:
+                              Math.min(
+                                dossier.open_gate.buy_leg.headroom_pct,
+                                dossier.open_gate.sell_leg.headroom_pct
+                              ) < 2.0
+                                ? "#f59e0b"
+                                : "#10b981"
+                          }}
+                        >
+                          买腿还有 {dossier.open_gate.buy_leg.headroom_pct.toFixed(1)}% / 卖腿还有{" "}
+                          {dossier.open_gate.sell_leg.headroom_pct.toFixed(1)}%
+                        </strong>
+                      </span>
                     ) : null}
-                    {dossier.depth_ladder.funding_label ? (
-                      <span>资费口径 <strong>{dossier.depth_ladder.funding_label}</strong></span>
-                    ) : null}
-                    <span>买腿深度 <strong>{fmtUsd(dossier.depth_ladder.buy_depth_usdt)}</strong></span>
-                    <span>卖腿深度 <strong>{fmtUsd(dossier.depth_ladder.sell_depth_usdt)}</strong></span>
-                    <span>买/卖延迟 <strong>{fmtAgeMs(dossier.depth_ladder.buy_book_age_ms)} / {fmtAgeMs(dossier.depth_ladder.sell_book_age_ms)}</strong></span>
                   </div>
+
                   {dossier.open_gate ? (
                     <div
                       className={`triage-open-gate-strip${dossier.open_gate.blocked ? " is-blocked" : ""}`}
                       data-testid="triage-open-gate-strip"
                     >
                       <div className="triage-open-gate-head">
-                        <span>开仓门禁与限价保护带</span>
+                        <span>距交易所限价墙 &amp; 开仓检查</span>
                         <Space size={4}>
                           {dossier.open_gate.status === "degraded" ? (
-                            <Tooltip title={dossier.open_gate.error || "实时权威限价探针降级，当前按缓存规则/公式判定"}>
-                              <Tag color="orange">限价探针降级</Tag>
+                            <Tooltip title={dossier.open_gate.error || "实时限价查询降级，当前按缓存规则估算"}>
+                              <Tag color="orange">限价查询降级</Tag>
                             </Tooltip>
                           ) : null}
                           <Tag color={dossier.open_gate.blocked ? "red" : "green"}>
-                            {dossier.open_gate.blocked ? "存在禁开阻断" : "双腿公开未见阻断"}
+                            {dossier.open_gate.blocked ? "存在禁开阻断" : "双腿可开仓"}
                           </Tag>
                         </Space>
                       </div>
                       <div className="triage-open-gate-legs">
                         {(
                           [
-                            { label: "买腿开多", leg: dossier.open_gate.buy_leg },
-                            { label: "卖腿开空", leg: dossier.open_gate.sell_leg }
+                            { label: "买腿", leg: dossier.open_gate.buy_leg },
+                            { label: "卖腿", leg: dossier.open_gate.sell_leg }
                           ] as const
                         ).map(({ label, leg }) => {
                           const meta = OPEN_GATE_STATE_META[leg.state] ?? OPEN_GATE_STATE_META.unknown;
@@ -1659,26 +2218,43 @@ export function TriagePage() {
                                 <strong>{label}</strong> {leg.exchange}
                               </span>
                               <Tooltip title={leg.detail || leg.title}>
-                                <Tag color={meta.color}>{meta.text}</Tag>
+                                <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>
+                                  {meta.text}
+                                </Tag>
                               </Tooltip>
                               {leg.state !== "available" && leg.title ? <span>{leg.title}</span> : null}
-                              {typeof leg.limit_price === "number" ? (
+                              {isFiniteNum(leg.limit_price) ? (
                                 <span className="triage-open-gate-meta">
-                                  {leg.side === "buy" ? "buyLmt" : "sellLmt"}{" "}
-                                  <strong>{fmtGatePrice(leg.limit_price)}</strong>
-                                  {typeof leg.headroom_pct === "number" ? (
-                                    <>（余量 <strong>{fmtSignedPct(leg.headroom_pct, 2)}</strong>）</>
-                                  ) : null}
+                                  {isFiniteNum(leg.headroom_pct) ? (
+                                    leg.headroom_pct >= 0 ? (
+                                      <>
+                                        距限价墙还有{" "}
+                                        <strong style={{ color: leg.headroom_pct < 2.0 ? "#f59e0b" : "#10b981" }}>
+                                          {leg.headroom_pct.toFixed(2)}%
+                                        </strong>
+                                      </>
+                                    ) : (
+                                      <>
+                                        已触及限价墙{" "}
+                                        <strong style={{ color: "#ef4444" }}>
+                                          {fmtSignedPct(leg.headroom_pct, 2)}
+                                        </strong>
+                                      </>
+                                    )
+                                  ) : (
+                                    "交易所限价"
+                                  )}
+                                  {" "}（限价 <strong>{fmtGatePrice(leg.limit_price)}</strong>）
                                 </span>
                               ) : null}
-                              {typeof leg.oi_ratio_pct === "number" ? (
+                              {isFiniteNum(leg.oi_ratio_pct) ? (
                                 <span className="triage-open-gate-meta">
-                                  OI 上限 <strong>{leg.oi_ratio_pct.toFixed(1)}%</strong>
+                                  持仓上限已用 <strong>{leg.oi_ratio_pct.toFixed(1)}%</strong>
                                 </span>
                               ) : null}
                               {leg.source ? (
                                 <Tooltip title={leg.source}>
-                                  <Tag>{leg.authoritative ? "权威实时" : "规则/公式"}</Tag>
+                                  <Tag style={{ marginInlineEnd: 0 }}>{leg.authoritative ? "实时查询" : "规则估算"}</Tag>
                                 </Tooltip>
                               ) : null}
                             </div>
@@ -1687,6 +2263,7 @@ export function TriagePage() {
                       </div>
                     </div>
                   ) : null}
+
                   <Table
                     size="small"
                     pagination={false}
@@ -1697,263 +2274,124 @@ export function TriagePage() {
                   />
                 </Card>
 
-                {/* 区块 3：跨所锚定价带 */}
                 <Card
                   className="triage-block-card"
                   size="small"
-                  title="跨所锚定价带（识别单边偏离）"
-                  extra={outlierMeta ? <Tag color={outlierMeta.color}>{outlierMeta.text}</Tag> : null}
-                >
-                  <div className="triage-block-kpis">
-                    <span>健康参考所 <strong>{dossier.venue_anchor.healthy_venue_count}</strong></span>
-                    <span>
-                      参考中位价{" "}
-                      <strong>
-                        {typeof dossier.venue_anchor.reference_median_price === "number"
-                          ? dossier.venue_anchor.reference_median_price.toPrecision(6)
-                          : "—"}
-                      </strong>
-                    </span>
-                    <span>
-                      买/卖偏离{" "}
-                      <strong>
-                        {typeof dossier.venue_anchor.buy_dev_bps === "number" ? `${dossier.venue_anchor.buy_dev_bps.toFixed(1)}bp` : "—"} /{" "}
-                        {typeof dossier.venue_anchor.sell_dev_bps === "number" ? `${dossier.venue_anchor.sell_dev_bps.toFixed(1)}bp` : "—"}
-                      </strong>
-                    </span>
-                  </div>
-                  <Table
-                    size="small"
-                    pagination={false}
-                    rowKey={(r) => `${r.exchange}-${r.market_type}-${r.raw_symbol ?? ""}-${r.dex ?? ""}`}
-                    columns={anchorColumns}
-                    dataSource={dossier.venue_anchor.ladder}
-                    scroll={{ y: 210 }}
-                    locale={{ emptyText: "暂无跨所实时报价" }}
-                  />
-                </Card>
-              </div>
-
-              <div className="triage-grid-2">
-                {/* 区块 4：历史价差分布与 24h 基线 */}
-                <Card
-                  className="triage-block-card"
-                  size="small"
-                  title="历史价差分布与 24h 基线"
+                  title="事件防雷与交易所公告"
                   extra={
-                    <Segmented
-                      size="small"
-                      value={hours}
-                      onChange={(v) => setHours(Number(v))}
-                      options={[
-                        { label: "6h", value: 6 },
-                        { label: "24h", value: 24 },
-                        { label: "72h", value: 72 }
-                      ]}
-                    />
-                  }
-                >
-                  <TriageSpreadChart
-                    history={dossier.spread_history}
-                    currentSpreadPct={dossier.route.open_spread_pct}
-                    breakevenPct={dossier.equilibrium_analysis?.breakeven_open_pct ?? null}
-                    recommendedOpenPct={dossier.equilibrium_analysis?.recommended_open_pct ?? null}
-                  />
-                </Card>
-
-                {/* 区块 5：资费动态趋势、基差拆解与人工决策因子面板 */}
-                <Card
-                  className="triage-block-card"
-                  size="small"
-                  title="资费动态趋势、基差拆解与人工决策因子"
-                  extra={
-                    dossier.regime_analysis?.interval_mismatch ? (
-                      <Tag color="red">周期错配 {dossier.regime_analysis.interval_mismatch}</Tag>
-                    ) : dossier.funding_and_events.immediate_settlement ? (
-                      <Tag color={dossier.funding_and_events.immediate_settlement.ok ? "green" : "red"}>
-                        {dossier.funding_and_events.immediate_settlement.ok
-                          ? `近端结算净入 ${fmtSignedPct(dossier.funding_and_events.immediate_settlement.immediate_net_cashflow_pct, 3)}`
-                          : "近端结算错配拦截"}
+                    dossier.funding_and_events.event_intel.stale ? (
+                      <Tag color="orange">
+                        防雷源陈旧 ({Math.round(dossier.funding_and_events.event_intel.age_seconds ?? 0)}s)
                       </Tag>
-                    ) : null
-                  }
-                >
-                  <div className="triage-block-kpis">
-                    {!(dossier.equilibrium_analysis?.buy_leg_funding && dossier.equilibrium_analysis?.sell_leg_funding) ? (
-                      <>
-                        <span>
-                          当前费率（买/卖）{" "}
-                          <strong>
-                            {fmtSignedPct(dossier.funding_and_events.buy_funding_rate_pct, 3)} /{" "}
-                            {fmtSignedPct(dossier.funding_and_events.sell_funding_rate_pct, 3)}
-                          </strong>
-                        </span>
-                        <span>
-                          周期（买/卖）{" "}
-                          <strong>
-                            {dossier.funding_and_events.buy_interval_hours ?? "—"}h /{" "}
-                            {dossier.funding_and_events.sell_interval_hours ?? "—"}h
-                          </strong>
-                        </span>
-                      </>
-                    ) : null}
-                    {dossier.regime_analysis ? (
-                      <>
-                        <span>
-                          溢价指数（买/卖）{" "}
-                          <strong>
-                            {fmtSignedPct(dossier.regime_analysis.buy_leg.premium_pct)} /{" "}
-                            {fmtSignedPct(dossier.regime_analysis.sell_leg.premium_pct)}
-                          </strong>
-                        </span>
-                        <span>
-                          每小时 / 4h / 8h 净资费{" "}
-                          <Typography.Text
-                            strong
-                            type={
-                              (dossier.regime_analysis.expected_4h_net_funding_pct ?? 0) <= -0.5
-                                ? "danger"
-                                : (dossier.regime_analysis.hourly_net_funding_pct ?? 0) > 0
-                                  ? "success"
-                                  : undefined
-                            }
-                          >
-                            {fmtSignedPct(dossier.regime_analysis.hourly_net_funding_pct)}/h ·{" "}
-                            {fmtSignedPct(dossier.regime_analysis.expected_4h_net_funding_pct)}/4h ·{" "}
-                            {fmtSignedPct(dossier.regime_analysis.expected_8h_net_funding_pct)}/8h
-                          </Typography.Text>
-                        </span>
-                        {typeof dossier.regime_analysis.spot_spread_pct === "number" ? (
-                          <span>
-                            同刻现货差 / 合约贴水{" "}
-                            <strong>
-                              {fmtSignedPct(dossier.regime_analysis.spot_spread_pct)} /{" "}
-                              {fmtSignedPct(dossier.regime_analysis.futures_minus_spot_basis_pct)}
-                            </strong>
-                          </span>
-                        ) : null}
-                      </>
+                    ) : dossier.funding_and_events.event_intel.available ? (
+                      <Tag color="green">
+                        Event-Intel 正常 ({Math.round(dossier.funding_and_events.event_intel.age_seconds ?? 0)}s)
+                      </Tag>
                     ) : (
-                      <span>
-                        下期同周期边际 <strong>{fmtSignedPct(dossier.funding_and_events.next_cycle_edge_pct, 3)}</strong>
-                      </span>
-                    )}
-                  </div>
-
+                      <Tag>Event-Intel 未连接</Tag>
+                    )
+                  }
+                >
                   {dossier.regime_analysis ? (
-                    <Space wrap size={4} style={{ marginBottom: 8 }}>
-                      <Tag>
-                        60m 溢价趋势：
-                        {({
-                          collapsing: "骤降收敛",
-                          surging: "初起放大",
-                          sustained_extreme: "持续极端",
-                          normal: "平稳",
-                          unknown: "样本不足"
-                        } as Record<string, string>)[dossier.regime_analysis.premium_trend] || dossier.regime_analysis.premium_trend}
-                      </Tag>
-                      {dossier.regime_analysis.buy_leg.is_capped ? (() => {
-                        const leg = dossier.regime_analysis.buy_leg;
-                        const bound = (leg.effective_funding_rate_pct ?? 0) < 0 ? leg.floor_pct : leg.cap_pct;
-                        return <Tag color="red">买腿触顶{typeof bound === "number" ? ` (${bound}%)` : ""}</Tag>;
-                      })() : null}
-                      {dossier.regime_analysis.sell_leg.is_capped ? (() => {
-                        const leg = dossier.regime_analysis.sell_leg;
-                        const bound = (leg.effective_funding_rate_pct ?? 0) < 0 ? leg.floor_pct : leg.cap_pct;
-                        return <Tag color="red">卖腿触顶{typeof bound === "number" ? ` (${bound}%)` : ""}</Tag>;
-                      })() : null}
-                      {dossier.regime_analysis.buy_leg.reset_suspected || dossier.regime_analysis.sell_leg.reset_suspected ? (
-                        <Tag color="orange">整点重置防抖生效</Tag>
+                    <div className="triage-block-kpis">
+                      <span>
+                        近 60m 溢价变化{" "}
+                        <strong>
+                          {({
+                            collapsing: "快速收窄",
+                            surging: "初起放大",
+                            sustained_extreme: "持续极端无变化",
+                            normal: "走势平稳",
+                            unknown: "样本累积中"
+                          } as Record<string, string>)[dossier.regime_analysis.premium_trend]
+                            || dossier.regime_analysis.premium_trend}
+                        </strong>
+                      </span>
+                      {isFiniteNum(dossier.regime_analysis.spot_spread_pct) ? (
+                        <span>
+                          同期现货价差 <strong>{fmtSignedPct(dossier.regime_analysis.spot_spread_pct)}</strong>
+                        </span>
                       ) : null}
-                      {!(dossier.equilibrium_analysis?.buy_leg_funding && dossier.equilibrium_analysis?.sell_leg_funding)
-                        && ((typeof dossier.regime_analysis.buy_leg.minutes_to_settlement === "number"
-                          && Number.isFinite(dossier.regime_analysis.buy_leg.minutes_to_settlement))
-                          || (typeof dossier.regime_analysis.sell_leg.minutes_to_settlement === "number"
-                            && Number.isFinite(dossier.regime_analysis.sell_leg.minutes_to_settlement))) ? (
-                          <Tag>
-                            距结算 买{typeof dossier.regime_analysis.buy_leg.minutes_to_settlement === "number" && Number.isFinite(dossier.regime_analysis.buy_leg.minutes_to_settlement) ? `${Math.max(0, Math.round(dossier.regime_analysis.buy_leg.minutes_to_settlement))}m` : "—"} / 卖{typeof dossier.regime_analysis.sell_leg.minutes_to_settlement === "number" && Number.isFinite(dossier.regime_analysis.sell_leg.minutes_to_settlement) ? `${Math.max(0, Math.round(dossier.regime_analysis.sell_leg.minutes_to_settlement))}m` : "—"}
-                          </Tag>
-                        ) : null}
-                    </Space>
+                      {dossier.regime_analysis.buy_leg.reset_suspected || dossier.regime_analysis.sell_leg.reset_suspected ? (
+                        <Tag color="orange" style={{ marginInlineEnd: 0 }}>刚过整点 · 费率防抖生效</Tag>
+                      ) : null}
+                    </div>
                   ) : null}
 
-                  {dossier.regime_analysis && dossier.regime_analysis.reasons.length > 0 ? (
-                    <ul className="triage-news-list" style={{ marginBottom: 8 }}>
-                      {dossier.regime_analysis.reasons.map((r, idx) => (
-                        <li key={`rg-${idx}`}>{r}</li>
-                      ))}
-                    </ul>
-                  ) : null}
-
-                  {dossier.regime_analysis && dossier.regime_analysis.funding_rule_changes.length > 0 ? (
-                    <div style={{ marginBottom: 8 }}>
-                      <Typography.Text strong style={{ fontSize: 12 }}>72h 资费周期 / 限额变更公告</Typography.Text>
+                  <div className="triage-event-section">
+                    <Typography.Text strong style={{ fontSize: 12 }}>
+                      72h 资费周期 / 限额 / 指数公告
+                    </Typography.Text>
+                    {(dossier.regime_analysis?.funding_rule_changes?.length ?? 0) > 0 || latestIndexChange ? (
                       <ul className="triage-news-list">
-                        {dossier.regime_analysis.funding_rule_changes.map((rc, idx) => (
+                        {latestIndexChange ? (
+                          <li key="idx-chg">
+                            <Tag color="orange">成分监测</Tag>
+                            {latestIndexChange.exchange} 指数成分发生变动：{formatIndexChangeSummary(latestIndexChange)}
+                          </li>
+                        ) : null}
+                        {(dossier.regime_analysis?.funding_rule_changes ?? []).map((rc, idx) => (
                           <li key={`rc-${idx}`}>
                             <Tag color={rc.on_route_leg ? "orange" : "default"}>{rc.exchange}</Tag>
                             {rc.title}
                           </li>
                         ))}
                       </ul>
-                    </div>
-                  ) : null}
+                    ) : (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        近 72h 无资费周期、限额或指数成分变更公告。
+                      </Typography.Text>
+                    )}
+                  </div>
 
-                  {dossier.funding_and_events.immediate_settlement ? (
-                    <Alert
-                      type={dossier.funding_and_events.immediate_settlement.ok ? "success" : "error"}
-                      showIcon
-                      message={
-                        dossier.funding_and_events.immediate_settlement.ok
-                          ? `距最近结算 ${dossier.funding_and_events.immediate_settlement.minutes_to_settlement?.toFixed(0) ?? "—"} 分钟 · 保守预期 ${fmtSignedPct(dossier.funding_and_events.immediate_settlement.conservative_expected_pnl_pct, 3)}`
-                          : dossier.funding_and_events.immediate_settlement.reason
-                      }
-                    />
-                  ) : null}
-
-                  {dossier.funding_and_events.event_intel.active_events.length > 0 ? (
-                    <div>
-                      <Typography.Text strong style={{ fontSize: 12 }}>Event-Intel 活跃事件</Typography.Text>
+                  <div className="triage-event-section is-bordered">
+                    <Typography.Text strong style={{ fontSize: 12 }}>
+                      Event-Intel 与 24h 交易所公告
+                    </Typography.Text>
+                    {dossier.funding_and_events.event_intel.active_events.length > 0 ||
+                    dossier.funding_and_events.recent_announcements.length > 0 ? (
                       <ul className="triage-news-list">
                         {dossier.funding_and_events.event_intel.active_events.map((ev, idx) => (
-                          <li key={idx}>
+                          <li key={`ev-${idx}`}>
                             <Tag color="orange">{String(ev.kind ?? "event")}</Tag>
                             {String(ev.title ?? ev.detail ?? JSON.stringify(ev))}
                           </li>
                         ))}
-                      </ul>
-                    </div>
-                  ) : (
-                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                      Event-Intel 活跃防雷列表无该标的命中项。
-                    </Typography.Text>
-                  )}
-
-                  {dossier.funding_and_events.recent_announcements.length > 0 ? (
-                    <div>
-                      <Typography.Text strong style={{ fontSize: 12 }}>24h 交易所相关公告</Typography.Text>
-                      <ul className="triage-news-list">
                         {dossier.funding_and_events.recent_announcements.map((a, idx) => (
-                          <li key={idx}>
+                          <li key={`ann-${idx}`}>
                             <Tag>{a.exchange}</Tag>
                             {a.title}
                           </li>
                         ))}
                       </ul>
-                    </div>
-                  ) : null}
+                    ) : (
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        Event-Intel 无命中风险事件；近 24h 无下架或充提暂停公告。
+                      </Typography.Text>
+                    )}
+                  </div>
                 </Card>
               </div>
 
-              {/* 区块 6：Astro 现存卡片态势与推荐参数速览 */}
+              {/* 区块 5：Astro 现存卡片态势 */}
               <Card
                 className="triage-block-card"
                 size="small"
-                title="Astro 现存卡片态势与推荐暂停卡参数"
+                title={
+                  <Space size={8} wrap>
+                    <span>Astro 现存卡片</span>
+                    <Tag color={dossier.astro_context.status === "ok" ? "green" : "orange"}>
+                      {dossier.astro_context.status === "ok" ? "在线" : "状态降级"}
+                    </Tag>
+                    {recommended?.disable_close ? (
+                      <Tag color="orange">已禁清（占位值，不触发自动平仓）</Tag>
+                    ) : null}
+                  </Space>
+                }
                 extra={
-                  <Tag color={dossier.astro_context.status === "ok" ? "green" : "orange"}>
-                    {dossier.astro_context.status === "ok" ? "Astro 在线" : "Astro 状态降级"}
-                  </Tag>
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    点击顶栏「{primaryCtaLabel}」自行定参
+                  </Typography.Text>
                 }
               >
                 {dossier.astro_context.status !== "ok" ? (
@@ -1964,37 +2402,19 @@ export function TriagePage() {
                   />
                 ) : null}
 
-                {recommended ? (
-                  <div className="triage-block-kpis">
-                    <span>推荐卡型 <strong>{recommended.pair_type} ({recommended.pair_name})</strong></span>
-                    <span>路线变体 <strong>{recommended.card_variant}</strong></span>
-                    <span>
-                      开/清仓{" "}
-                      <strong>
-                        {fmtSignedPct(recommended.open_spread_pct)} / {fmtSignedPct(recommended.close_spread_pct)}
-                      </strong>
-                      {recommended.disable_close ? (
-                        <Tag color="orange" style={{ marginLeft: 6 }}>
-                          已禁清（占位值，不触发自动平仓）
-                        </Tag>
-                      ) : null}
-                    </span>
-                    <span>禁清仓 <strong>{recommended.disable_close ? "是（仅占位，不触发自动平仓）" : "否"}</strong></span>
-                    <span>总仓位 / 单笔 <strong>{recommended.max_trade_usdt}U · 单笔[{recommended.min_notional}~{recommended.max_notional}U] · {recommended.leverage}x</strong></span>
-                    {recommended.regression_value !== "1" ? (
-                      <Tag color="purple">倍率基准 {recommended.regression_value}</Tag>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <Table
-                  size="small"
-                  pagination={false}
-                  rowKey={(c) => String(c.id || `${c.name ?? ""}-${c.type ?? ""}-${c.buyEx ?? ""}-${c.sellEx ?? ""}`)}
-                  columns={existingCardColumns}
-                  dataSource={dossier.astro_context.same_symbol_cards}
-                  locale={{ emptyText: "Astro 远端暂无同标的现存卡片" }}
-                />
+                {dossier.astro_context.same_symbol_cards.length === 0 ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    远端暂无同标的运行中或暂停卡片
+                  </Typography.Text>
+                ) : (
+                  <Table
+                    size="small"
+                    pagination={false}
+                    rowKey={(c) => String(c.id || `${c.name ?? ""}-${c.type ?? ""}-${c.buyEx ?? ""}-${c.sellEx ?? ""}`)}
+                    columns={existingCardColumns}
+                    dataSource={dossier.astro_context.same_symbol_cards}
+                  />
+                )}
               </Card>
             </>
           )}
@@ -2092,7 +2512,7 @@ export function TriagePage() {
           {mutes.length === 0 ? (
             <Empty
               image={Empty.PRESENTED_IMAGE_SIMPLE}
-              description="暂无永久黑名单或临时静音项。在研判页点击「静音」或「永久拉黑」后会归集到这里，支持随时移除。"
+              description="暂无永久黑名单或临时静音项。在研判页点击「静音 / 拉黑」后会归集到这里，支持随时移除。"
             />
           ) : (
             <Space direction="vertical" size={10} style={{ width: "100%" }}>
@@ -2165,11 +2585,7 @@ export function TriagePage() {
         dossier={dossier}
         initialDraft={hasPreloadedDraft ? selectedDraft : null}
         deadlineMs={activeQuery?.deadline_ms ?? null}
-        presetOverride={presetOverride}
-        onClose={() => {
-          setDrawerOpen(false);
-          setPresetOverride(null);
-        }}
+        onClose={() => setDrawerOpen(false)}
         onConfirmed={(result: AstroDraftConfirmResponse) => {
           const cid = result.card_id ?? result.draft.expected_card_id ?? null;
           if (cid) setLastConfirmedCardId(cid);

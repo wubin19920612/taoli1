@@ -87,10 +87,26 @@ def _is_finite_num(val: float | None) -> bool:
     return val is not None and isfinite(val)
 
 
-def _market_pf_key(exchange: str, market_type: str | MarketType, symbol: str, raw_symbol: str | None = None, dex: str | None = None) -> tuple[str, str, str, str]:
-    mt = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
+def _normalize_pf_dex(exchange: str, dex: str | None) -> str:
     dex_norm = (dex or "").strip().lower()
-    return (exchange.strip().lower(), mt, symbol.strip().upper(), dex_norm)
+    if exchange == "hyperliquid":
+        return dex_norm or "main"
+    return dex_norm
+
+
+def _market_pf_key(
+    exchange: str,
+    market_type: str | MarketType,
+    symbol: str,
+    raw_symbol: str | None = None,
+    dex: str | None = None,
+) -> tuple[str, str, str, str, str]:
+    ex_norm = exchange.strip().lower()
+    mt = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
+    sym_norm = symbol.strip().upper()
+    raw_norm = (raw_symbol or "").strip().upper()
+    dex_norm = _normalize_pf_dex(ex_norm, dex)
+    return (ex_norm, mt, sym_norm, raw_norm, dex_norm)
 
 
 def build_spot_median_map(
@@ -189,20 +205,29 @@ def compute_spot_spread_pct(
 
 
 class _MarketPFRing:
-    """紧凑有界单市场 60m 溢价/资费/周期环形缓冲（array('I') + array('f') + array('b')）。"""
+    """紧凑有界单市场 60m 溢价/资费/周期/指数价环形缓冲（array('I') + array('f') + array('b')）。"""
 
-    __slots__ = ("buckets", "premiums", "fundings", "intervals")
+    __slots__ = ("buckets", "premiums", "fundings", "intervals", "index_prices")
 
     def __init__(self) -> None:
         self.buckets = array("I")
         self.premiums = array("f")
         self.fundings = array("f")
         self.intervals = array("b")
+        self.index_prices = array("f")
 
-    def observe(self, bucket: int, prem: float | None, fr: float | None, iv: int | None) -> None:
+    def observe(
+        self,
+        bucket: int,
+        prem: float | None,
+        fr: float | None,
+        iv: int | None,
+        index_price: float | None = None,
+    ) -> None:
         p_val = float(prem) if _is_finite_num(prem) else _NAN
         f_val = float(fr) if _is_finite_num(fr) else _NAN
         i_val = max(0, min(127, int(iv))) if (iv is not None and iv > 0) else 0
+        idx_val = float(index_price) if (_is_finite_num(index_price) and float(index_price) > 0) else _NAN
         if self.buckets and self.buckets[-1] == bucket:
             if not isnan(p_val):
                 self.premiums[-1] = p_val
@@ -210,6 +235,8 @@ class _MarketPFRing:
                 self.fundings[-1] = f_val
             if i_val > 0:
                 self.intervals[-1] = i_val
+            if not isnan(idx_val):
+                self.index_prices[-1] = idx_val
             return
         if self.buckets and bucket < self.buckets[-1]:
             return
@@ -217,6 +244,7 @@ class _MarketPFRing:
         self.premiums.append(p_val)
         self.fundings.append(f_val)
         self.intervals.append(i_val)
+        self.index_prices.append(idx_val)
         cutoff = max(0, bucket - _PF_WINDOW_BUCKETS)
         drop = 0
         n = len(self.buckets)
@@ -227,6 +255,7 @@ class _MarketPFRing:
             del self.premiums[:drop]
             del self.fundings[:drop]
             del self.intervals[:drop]
+            del self.index_prices[:drop]
 
 
 class RollingPremiumFundingMemory:
@@ -234,7 +263,22 @@ class RollingPremiumFundingMemory:
 
     def __init__(self, *, max_markets: int = _PF_MAX_MARKETS) -> None:
         self.max_markets = max(128, int(max_markets))
-        self._rings: OrderedDict[tuple[str, str, str, str], _MarketPFRing] = OrderedDict()
+        self._rings: OrderedDict[tuple[str, str, str, str, str], _MarketPFRing] = OrderedDict()
+
+    def _lookup_ring(self, key: tuple[str, str, str, str, str]) -> _MarketPFRing | None:
+        ring = self._rings.get(key)
+        if ring is not None:
+            return ring
+        ex, mt, sym, raw_norm, dex_norm = key
+        if not raw_norm:
+            matched: _MarketPFRing | None = None
+            for k, r in self._rings.items():
+                if k[0] == ex and k[1] == mt and k[2] == sym and k[4] == dex_norm:
+                    if matched is not None:
+                        return None
+                    matched = r
+            return matched
+        return None
 
     def observe_markets(
         self,
@@ -265,20 +309,20 @@ class RollingPremiumFundingMemory:
                 self._rings[key] = ring
             else:
                 self._rings.move_to_end(key)
-            ring.observe(bucket, prem, m.funding_rate_pct, m.funding_interval_hours)
+            ring.observe(bucket, prem, m.funding_rate_pct, m.funding_interval_hours, index_price=m.index_price)
             observed += 1
         return observed
 
     def recent_effective_funding(
         self,
-        key: tuple[str, str, str, str],
+        key: tuple[str, str, str, str, str],
         *,
         now_s: int,
         min_age_s: int = 180,
         max_age_s: int = 1800,
     ) -> float | None:
         """取 3~30 分钟前最近一次显著有效费率（供整点刚结算重置防抖回代）。"""
-        ring = self._rings.get(key)
+        ring = self._lookup_ring(key)
         if ring is None or not ring.buckets:
             return None
         cur_b = now_s // _PF_BUCKET_SECONDS
@@ -297,12 +341,12 @@ class RollingPremiumFundingMemory:
 
     def premium_stats_60m(
         self,
-        key: tuple[str, str, str, str],
+        key: tuple[str, str, str, str, str],
         *,
         now_s: int,
     ) -> tuple[float | None, float | None, int]:
         """返回 `(60m内绝对值最大溢价带符号, 12~60m前早期基准溢价带符号, 有效样本数)`。"""
-        ring = self._rings.get(key)
+        ring = self._lookup_ring(key)
         if ring is None or not ring.buckets:
             return None, None, 0
         cur_b = now_s // _PF_BUCKET_SECONDS
@@ -332,12 +376,12 @@ class RollingPremiumFundingMemory:
 
     def interval_change_60m(
         self,
-        key: tuple[str, str, str, str],
+        key: tuple[str, str, str, str, str],
         *,
         now_s: int,
     ) -> tuple[int, int] | None:
         """若 60m 内某合约结算周期发生跳变（如 4h→1h），返回 `(old_iv, new_iv)`。"""
-        ring = self._rings.get(key)
+        ring = self._lookup_ring(key)
         if ring is None or len(ring.buckets) < 2:
             return None
         cur_b = now_s // _PF_BUCKET_SECONDS
@@ -357,6 +401,76 @@ class RollingPremiumFundingMemory:
         if first_iv is not None and last_iv is not None and first_iv != last_iv:
             return first_iv, last_iv
         return None
+
+    def premium_delta_minutes(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+        current_premium_pct: float | None = None,
+        lookback_minutes: int = 15,
+    ) -> tuple[float | None, int | None]:
+        """计算最近 lookback_minutes 分钟的溢价变化量 (当前 - 约 lookback 分钟前, 实际跨度分钟数)。"""
+        ring = self._lookup_ring(key)
+        if ring is None or not ring.buckets:
+            return None, None
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        cur_val = float(current_premium_pct) if _is_finite_num(current_premium_pct) else None
+        if cur_val is None:
+            for idx in range(len(ring.buckets) - 1, -1, -1):
+                if cur_b - ring.buckets[idx] <= 2 and not isnan(ring.premiums[idx]):
+                    cur_val = float(ring.premiums[idx])
+                    break
+        if cur_val is None:
+            return None, None
+        target_b = cur_b - max(2, int(lookback_minutes))
+        max_b = cur_b - 2
+        min_b = cur_b - max(int(lookback_minutes) + 5, 20)
+        best_val: float | None = None
+        best_b: int | None = None
+        best_dist: int | None = None
+        for idx in range(len(ring.buckets)):
+            b = ring.buckets[idx]
+            if b < min_b or b > max_b:
+                continue
+            val = ring.premiums[idx]
+            if isnan(val):
+                continue
+            dist = abs(b - target_b)
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_val = float(val)
+                best_b = int(b)
+        if best_val is None or best_b is None:
+            return None, None
+        span_min = max(1, cur_b - best_b)
+        return cur_val - best_val, span_min
+
+    def series_60m(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+    ) -> list[tuple[int, float | None, float | None]]:
+        """返回近 60 分钟 1m 桶轨迹：[(ts_ms, premium_pct, index_price), ...]。"""
+        ring = self._lookup_ring(key)
+        if ring is None or not ring.buckets:
+            return []
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - 60
+        out: list[tuple[int, float | None, float | None]] = []
+        for idx in range(len(ring.buckets)):
+            b = ring.buckets[idx]
+            if b < min_b or b > cur_b:
+                continue
+            p_raw = ring.premiums[idx]
+            i_raw = ring.index_prices[idx]
+            p_val = float(p_raw) if not isnan(p_raw) else None
+            i_val = float(i_raw) if (not isnan(i_raw) and i_raw > 0) else None
+            if p_val is None and i_val is None:
+                continue
+            out.append((int(b) * _PF_BUCKET_SECONDS * 1000, p_val, i_val))
+        return out
 
 
 @dataclass(frozen=True)
@@ -533,6 +647,9 @@ class LegFundingPremiumState:
     reset_suspected: bool
     reset_fallback_rate_pct: float | None
     interval_changed_from: int | None = None
+    premium_delta_15m_pct: float | None = None
+    premium_delta_span_min: int | None = None
+    index_price: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -541,6 +658,9 @@ class LegFundingPremiumState:
             "premium_pct": round(self.premium_pct, 4) if _is_finite_num(self.premium_pct) else None,
             "premium_source": self.premium_source,
             "premium_peak_60m_pct": round(self.premium_peak_60m_pct, 4) if _is_finite_num(self.premium_peak_60m_pct) else None,
+            "premium_delta_15m_pct": round(self.premium_delta_15m_pct, 4) if _is_finite_num(self.premium_delta_15m_pct) else None,
+            "premium_delta_span_min": self.premium_delta_span_min,
+            "index_price": self.index_price if (_is_finite_num(self.index_price) and float(self.index_price) > 0) else None,
             "raw_funding_rate_pct": round(self.raw_funding_rate_pct, 4) if _is_finite_num(self.raw_funding_rate_pct) else None,
             "effective_funding_rate_pct": round(self.effective_funding_rate_pct, 4) if _is_finite_num(self.effective_funding_rate_pct) else None,
             "interval_hours": self.interval_hours,
@@ -648,14 +768,24 @@ def _evaluate_leg_state(
     pf_key = _market_pf_key(ex_low, market_type, symbol, market.raw_symbol if market else None, market.dex if market else None)
     peak_60m: float | None = None
     earlier_prem: float | None = None
+    delta_15m: float | None = None
+    delta_span_min: int | None = None
     prev_fr: float | None = None
     iv_changed_from: int | None = None
     if memory is not None:
         peak_60m, earlier_prem, _cnt = memory.premium_stats_60m(pf_key, now_s=now_s)
+        delta_15m, delta_span_min = memory.premium_delta_minutes(
+            pf_key, now_s=now_s, current_premium_pct=prem, lookback_minutes=15
+        )
         prev_fr = memory.recent_effective_funding(pf_key, now_s=now_s)
         iv_chg = memory.interval_change_60m(pf_key, now_s=now_s)
         if iv_chg is not None:
             iv_changed_from = iv_chg[0]
+    leg_index_price = (
+        float(market.index_price)
+        if (market is not None and _is_finite_num(market.index_price) and float(market.index_price) > 0)
+        else None
+    )
 
     rem_s: float | None = None
     if next_t is not None:
@@ -703,7 +833,10 @@ def _evaluate_leg_state(
         and prem is not None
         and abs(prem) >= 0.50
     ):
-        from app.services.triage_equilibrium import project_leg_funding
+        from app.services.triage_equilibrium import (
+            _formula_unclamped_steady_rate_pct,
+            project_leg_funding,
+        )
 
         proj = project_leg_funding(
             market,
@@ -714,7 +847,19 @@ def _evaluate_leg_state(
         if proj.twap_ramping_warning and proj.progress_ratio <= 0.40:
             w = max(0.0, min(1.0, proj.progress_ratio))
             base_rep = float(eff_fr) if eff_fr is not None else proj.steady_rate_pct
-            blended = w * base_rep + (1.0 - w) * proj.steady_rate_pct
+            raw_steady = (
+                _formula_unclamped_steady_rate_pct(
+                    ex_low,
+                    premium_pct=proj.premium_index_pct,
+                    interval_hours=proj.interval_hours or iv,
+                    formula_type=market.funding_formula_type,
+                )
+                if proj.premium_index_pct is not None
+                else proj.steady_rate_pct
+            )
+            same_dir_or_near_zero = (base_rep * raw_steady >= 0) or (abs(base_rep) < 0.05)
+            blend_target = raw_steady if same_dir_or_near_zero else proj.steady_rate_pct
+            blended = w * base_rep + (1.0 - w) * blend_target
             if proj.floor_pct is not None and proj.cap_pct is not None:
                 blended = min(max(blended, proj.floor_pct), proj.cap_pct)
             cur_cf = (-eff_fr if side == "long" else eff_fr) if eff_fr is not None else 0.0
@@ -756,6 +901,9 @@ def _evaluate_leg_state(
         reset_suspected=reset_suspected,
         reset_fallback_rate_pct=reset_fallback,
         interval_changed_from=iv_changed_from,
+        premium_delta_15m_pct=delta_15m,
+        premium_delta_span_min=delta_span_min,
+        index_price=leg_index_price,
     )
 
 
@@ -917,6 +1065,7 @@ def analyze_arb_regime(
     s_ex = sell_exchange.strip().lower()
 
     if buy_market is None:
+        buy_opp_dex = _normalize_pf_dex(b_ex, opp.buy_dex) if (opp and opp.buy_dex) else None
         buy_market = next(
             (
                 m
@@ -925,10 +1074,12 @@ def analyze_arb_regime(
                 and m.market_type == buy_market_type
                 and m.symbol.upper() == sym_u
                 and (not opp or not opp.buy_raw_symbol or m.raw_symbol == opp.buy_raw_symbol)
+                and (buy_opp_dex is None or _normalize_pf_dex(b_ex, m.dex) == buy_opp_dex)
             ),
             None,
         )
     if sell_market is None:
+        sell_opp_dex = _normalize_pf_dex(s_ex, opp.sell_dex) if (opp and opp.sell_dex) else None
         sell_market = next(
             (
                 m
@@ -937,6 +1088,7 @@ def analyze_arb_regime(
                 and m.market_type == sell_market_type
                 and m.symbol.upper() == sym_u
                 and (not opp or not opp.sell_raw_symbol or m.raw_symbol == opp.sell_raw_symbol)
+                and (sell_opp_dex is None or _normalize_pf_dex(s_ex, m.dex) == sell_opp_dex)
             ),
             None,
         )
