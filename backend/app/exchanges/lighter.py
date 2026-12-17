@@ -19,6 +19,7 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_lighter_open_rule
 
 LIGHTER_URL = "https://mainnet.zklighter.elliot.ai/api/v1"
 LIGHTER_WS_URL = "wss://mainnet.zklighter.elliot.ai/stream"
@@ -211,6 +212,7 @@ class LighterAdapter(ExchangeAdapter):
         self._details: tuple[datetime, dict[str, Any]] | None = None
         self._details_retry_after: datetime | None = None
         self._details_lock = asyncio.Lock()
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
 
     async def _market_details(self) -> dict[str, Any]:
         async with self._details_lock:
@@ -254,13 +256,28 @@ class LighterAdapter(ExchangeAdapter):
             self._details = (utc_now(), details)
             self._details_retry_after = None
             self._markets.clear()
+            open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+            now_ms = int(self._details[0].timestamp() * 1000)
             for market_type, key in (
                 (MarketType.FUTURE, "order_book_details"),
                 (MarketType.SPOT, "spot_order_book_details"),
             ):
                 for row in details[key]:
-                    if isinstance(row, dict) and row.get("status") == "active" and isinstance(row.get("market_id"), int):
+                    if not isinstance(row, dict):
+                        continue
+                    if row.get("status") == "active" and isinstance(row.get("market_id"), int):
                         self._markets[(market_type, str(row.get("symbol", "")))] = row["market_id"]
+                    if row.get("symbol"):
+                        rule = parse_lighter_open_rule(
+                            row,
+                            exchange=self.name,
+                            market_type=market_type,
+                            now_ms=now_ms,
+                        )
+                        if rule.raw_symbol:
+                            open_rules[(market_type.value, rule.raw_symbol)] = rule
+            if open_rules:
+                self._open_rules = open_rules
             return details
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:

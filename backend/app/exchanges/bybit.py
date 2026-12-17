@@ -1,3 +1,8 @@
+import asyncio
+import logging
+from time import monotonic
+from urllib.parse import quote
+
 from app.exchanges.base import (
     ExchangeAdapter,
     compact_usdt_symbol,
@@ -9,18 +14,80 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_bybit_open_rule
+
+logger = logging.getLogger(__name__)
+BYBIT_OPEN_RULES_REFRESH_SECONDS = 60.0
+BYBIT_OPEN_RULES_TIMEOUT_SECONDS = 3.0
+BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS = 20.0
+BYBIT_OPEN_RULES_MAX_PAGES = 2
 
 
 class BybitAdapter(ExchangeAdapter):
     name = "bybit"
+
+    def __init__(self, *args, open_rules_refresh_seconds: float = BYBIT_OPEN_RULES_REFRESH_SECONDS, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        self._open_rules_refreshed_at: float | None = None
+        self._open_rules_retry_after: float = 0.0
+        self._open_rules_refresh_seconds = max(open_rules_refresh_seconds, 0.0)
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload = await self.get_json("https://api.bybit.com/v5/market/tickers?category=spot")
         return self._parse(payload.get("result", {}).get("list", []), MarketType.SPOT)
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
-        payload = await self.get_json("https://api.bybit.com/v5/market/tickers?category=linear")
+        payload, _ = await asyncio.gather(
+            self.get_json("https://api.bybit.com/v5/market/tickers?category=linear"),
+            self._refresh_open_rules_if_stale(),
+        )
         return self._parse(payload.get("result", {}).get("list", []), MarketType.FUTURE)
+
+    async def _refresh_open_rules_if_stale(self) -> None:
+        now_mono = monotonic()
+        if now_mono < self._open_rules_retry_after:
+            return
+        if (
+            self._open_rules_refreshed_at is not None
+            and (now_mono - self._open_rules_refreshed_at) < self._open_rules_refresh_seconds
+        ):
+            return
+        try:
+            rules: dict[tuple[str, str], ContractOpenRule] = {}
+            cursor = ""
+            now_ms = int(utc_now().timestamp() * 1000)
+            for _ in range(BYBIT_OPEN_RULES_MAX_PAGES):
+                url = "https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000"
+                if cursor:
+                    url += f"&cursor={quote(cursor, safe='')}"
+                payload = await asyncio.wait_for(
+                    self.get_json(url),
+                    timeout=BYBIT_OPEN_RULES_TIMEOUT_SECONDS,
+                )
+                result = payload.get("result", {}) if isinstance(payload, dict) else {}
+                rows = result.get("list", []) if isinstance(result, dict) else []
+                for item in rows if isinstance(rows, list) else ():
+                    if not isinstance(item, dict) or not item.get("symbol"):
+                        continue
+                    rule = parse_bybit_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+                    if rule is not None and rule.raw_symbol:
+                        rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
+                next_cursor = str(result.get("nextPageCursor", "")).strip() if isinstance(result, dict) else ""
+                if not next_cursor or next_cursor == cursor:
+                    break
+                cursor = next_cursor
+            if rules:
+                self._open_rules = rules
+                self._open_rules_refreshed_at = monotonic()
+                self._open_rules_retry_after = 0.0
+            else:
+                self._open_rules_retry_after = monotonic() + BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 低频规则补拉失败设 20s 退避，严禁每拍拖慢主 ticker
+            self._open_rules_retry_after = monotonic() + BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+            logger.debug("Bybit open rules refresh skipped: %s", type(exc).__name__)
 
     async def fetch_order_book(
         self,

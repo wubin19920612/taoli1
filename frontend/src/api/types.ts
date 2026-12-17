@@ -422,6 +422,12 @@ export interface MarketTradeAvailability {
   sell_open: TradeActionStatus;
   buy_reduce_only: TradeActionStatus;
   sell_reduce_only: TradeActionStatus;
+  buy_limit_price?: number | null;
+  sell_limit_price?: number | null;
+  buy_limit_headroom_pct?: number | null;
+  sell_limit_headroom_pct?: number | null;
+  price_limit_source?: string | null;
+  open_interest_ratio_pct?: number | null;
 }
 
 export interface ContractIndexComponent {

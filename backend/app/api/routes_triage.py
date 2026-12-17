@@ -28,12 +28,14 @@ def _triage_service(request: Request) -> TriageDossierService:
         delisting = getattr(request.app.state, "delisting_context", None)
         pf_mem = getattr(request.app.state, "premium_funding_memory", None)
         fr_idx = getattr(request.app.state, "funding_rule_index", None)
+        open_gate = getattr(request.app.state, "exchange_open_gate", None)
         svc = TriageDossierService(
             baseline=baseline,
             event_intel=intel,
             delisting_index=delisting,
             premium_funding_memory=pf_mem,
             funding_rule_index=fr_idx,
+            open_gate_index=open_gate,
         )
         request.app.state.triage_dossier_service = svc
     return svc

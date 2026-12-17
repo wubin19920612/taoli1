@@ -13,6 +13,7 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_bitget_open_rule
 
 RTOKEN_SYMBOL_REFRESH_SECONDS = 300.0
 
@@ -82,6 +83,7 @@ class BitgetAdapter(ExchangeAdapter):
         self._rtoken_spot_symbols: set[str] = set(KNOWN_RTOKEN_SPOT_SYMBOLS)
         self._rtoken_symbols_refreshed_at: float | None = None
         self._rtoken_symbol_refresh_seconds = max(rtoken_symbol_refresh_seconds, 0.0)
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload, rtoken_symbols = await asyncio.gather(
@@ -149,12 +151,19 @@ class BitgetAdapter(ExchangeAdapter):
             return {}
         rows = payload.get("data", []) if isinstance(payload, dict) else []
         multipliers: dict[str, float] = {}
+        open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        now_ms = int(utc_now().timestamp() * 1000)
         for item in rows if isinstance(rows, list) else []:
             if not isinstance(item, dict) or not item.get("symbol"):
                 continue
+            rule = parse_bitget_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+            if rule.raw_symbol:
+                open_rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
             multiplier = parse_float(item.get("sizeMultiplier"))
             if multiplier is not None and multiplier > 0:
                 multipliers[str(item["symbol"])] = multiplier
+        if open_rules:
+            self._open_rules = open_rules
         return multipliers
 
     async def fetch_order_book(

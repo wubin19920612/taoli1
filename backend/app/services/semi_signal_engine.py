@@ -45,6 +45,23 @@ from app.services.big_spread_alert import big_spread_is_muted
 from app.services.data_filters import ignored_exchange_set, symbol_is_excluded
 from app.services.delisting_context import DELISTING_FLAG_CODE, DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader, EventIntelRedFlag
+from app.services.exchange_open_gate import (
+    CODE_DELISTING_OPEN_CUTOFF,
+    CODE_DELISTING_UPCOMING,
+    CODE_DIRECTIONAL_REDUCE_ONLY,
+    CODE_FORCE_REDUCE_ONLY,
+    CODE_OI_CAP_BLOCKED,
+    CODE_OI_CAP_TIGHT,
+    CODE_PRICE_LIMIT_BLOCKED,
+    CODE_PRICE_LIMIT_TIGHT,
+    CODE_PUBLIC_RESTRICTED,
+    CODE_VOLATILE_DYNAMIC_RISK,
+    ExchangeOpenGateIndex,
+    LivePriceLimitSnapshot,
+    OPEN_GATE_ACTIVE_DISMISS_HEADROOM_PCT,
+    OPEN_GATE_BLOCK_HEADROOM_PCT,
+    RouteOpenGateReport,
+)
 from app.services.fake_opportunity import FakeOpportunityScorer, market_key, opportunity_keys
 from app.services.funding_arbitrage import (
     OFFHOURS_HALF_PREMIUM_TAG,
@@ -817,6 +834,7 @@ class SemiSignalRepository:
                 old_delivered_ended_ms = _valid_epoch_ms(old_raw_metrics.get("_last_delivered_ended_at_ms"))
                 old_delivered_end_status = str(old_raw_metrics.get("_last_delivered_end_status") or "")
                 old_delivered_has_delist = bool(old_raw_metrics.get("_last_delivered_has_delisting"))
+                old_delivered_blocked_legs = old_raw_metrics.get("_last_delivered_blocked_legs")
                 old_pushed_net = old_raw_metrics.get(
                     "_last_pushed_net_edge_pct",
                     old_raw_metrics.get("conservative_net_edge_pct", old_raw_metrics.get("net_edge_pct")),
@@ -867,6 +885,8 @@ class SemiSignalRepository:
                         silent_metrics["_last_delivered_ended_at_ms"] = old_delivered_ended_ms
                         silent_metrics["_last_delivered_end_status"] = old_delivered_end_status
                         silent_metrics["_last_delivered_has_delisting"] = old_delivered_has_delist
+                        if isinstance(old_delivered_blocked_legs, list) and old_delivered_blocked_legs:
+                            silent_metrics["_last_delivered_blocked_legs"] = old_delivered_blocked_legs
                     silent_metrics["_wave_last_seen_at_ms"] = ts
                     await self.db.execute(
                         """
@@ -952,6 +972,8 @@ class SemiSignalRepository:
                         pushed_metrics["_last_delivered_ended_at_ms"] = old_delivered_ended_ms
                         pushed_metrics["_last_delivered_end_status"] = old_delivered_end_status
                         pushed_metrics["_last_delivered_has_delisting"] = old_delivered_has_delist
+                        if isinstance(old_delivered_blocked_legs, list) and old_delivered_blocked_legs:
+                            pushed_metrics["_last_delivered_blocked_legs"] = old_delivered_blocked_legs
                     pushed_metrics["_wave_last_seen_at_ms"] = ts
                     next_ver = int(existing["source_version"]) + 1
                     # 过期/失效路线重新激活时重置 created_at_ms，避免历史 created_at_ms 造成 TTL 显示失真；同脉冲升级则保留原 created_at_ms
@@ -1148,6 +1170,7 @@ class SemiSignalRepository:
             cand_status = status
             cand_net: float | None = None
             cand_delist = row_has_delisting
+            cand_blocked_legs: list[list[str]] | None = None
 
             if has_cycle_tracking:
                 cycle_delivered = bool(raw_metrics.get("_cycle_delivered"))
@@ -1168,6 +1191,9 @@ class SemiSignalRepository:
                     cand_status = str(raw_metrics.get("_last_delivered_end_status") or status)
                     cand_net = _finite_float(raw_metrics.get("_last_delivered_net_edge_pct"))
                     cand_delist = bool(raw_metrics.get("_last_delivered_has_delisting"))
+                    raw_bl = raw_metrics.get("_last_delivered_blocked_legs")
+                    if isinstance(raw_bl, list) and raw_bl:
+                        cand_blocked_legs = raw_bl
             else:
                 # 兼容升级前旧数据行（无 _cycle_delivered 追踪位）
                 if "_wave_pushed_count" in raw_metrics:
@@ -1200,6 +1226,7 @@ class SemiSignalRepository:
                 "ended_at_ms": cand_ended_ms,
                 "last_pushed_net_edge_pct": cand_net,
                 "has_delisting": cand_delist,
+                "blocked_legs": cand_blocked_legs,
             }
 
         for sym_u, info in latest.items():
@@ -1229,6 +1256,7 @@ class SemiSignalRepository:
         status: str = "INVALIDATED",
         reason: str = "",
         now_ms: int | None = None,
+        blocked_legs: list[list[str]] | None = None,
     ) -> bool:
         ts = now_ms if now_ms is not None else int(time.time() * 1000)
         next_status = status if status in ("EXPIRED", "INVALIDATED", "DISMISSED") else "INVALIDATED"
@@ -1265,6 +1293,10 @@ class SemiSignalRepository:
                 raw_metrics["_last_delivered_ended_at_ms"] = ts
                 raw_metrics["_last_delivered_end_status"] = next_status
                 raw_metrics["_last_delivered_has_delisting"] = has_delist
+                if blocked_legs:
+                    raw_metrics["_last_delivered_blocked_legs"] = blocked_legs
+                else:
+                    raw_metrics.pop("_last_delivered_blocked_legs", None)
                 raw_metrics["_cycle_delivered"] = False
                 metrics_updated = True
             # 若升级版尚未送达就被撤旧，将展示报数回正为真实已送达次数，避免撤旧卡虚标未发出的报数
@@ -2574,6 +2606,35 @@ def _score_spread_post_depth(
     return round(min(100.0, max(0.0, edge_score + cap_score + vol_score + impulse_score + breakout_score)), 2)
 
 
+_OPEN_GATE_FLAG_CODES: frozenset[str] = frozenset(
+    {
+        CODE_PUBLIC_RESTRICTED,
+        CODE_DIRECTIONAL_REDUCE_ONLY,
+        CODE_FORCE_REDUCE_ONLY,
+        CODE_DELISTING_OPEN_CUTOFF,
+        CODE_DELISTING_UPCOMING,
+        CODE_OI_CAP_BLOCKED,
+        CODE_OI_CAP_TIGHT,
+        CODE_PRICE_LIMIT_BLOCKED,
+        CODE_PRICE_LIMIT_TIGHT,
+        CODE_VOLATILE_DYNAMIC_RISK,
+    }
+)
+
+
+def _insert_open_gate_flags(flags: list[dict[str, Any]], new_flags: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去除旧门禁标后，紧跟下架提醒之后、常规资费/新币提醒之前插入，确保 PingDeck other_flags[:3] 优先露出。"""
+    cleaned = [
+        f for f in flags if not (isinstance(f, dict) and str(f.get("code") or "") in _OPEN_GATE_FLAG_CODES)
+    ]
+    if not new_flags:
+        return cleaned
+    insert_pos = 1 if (cleaned and isinstance(cleaned[0], dict) and cleaned[0].get("code") == DELISTING_FLAG_CODE) else 0
+    for item in reversed(new_flags):
+        cleaned.insert(insert_pos, item)
+    return cleaned
+
+
 class SemiSignalEngine:
     """三策略高信噪比筛选引擎：价差脉冲 + 防错配资费流 + Event-Intel 红灯互锁 + 同币去重折叠 + 活跃信号自动撤旧。"""
 
@@ -2590,6 +2651,7 @@ class SemiSignalEngine:
         delisting_index: DelistingContextIndex | None = None,
         premium_funding_memory: RollingPremiumFundingMemory | None = None,
         funding_rule_index: FundingRuleChangeIndex | None = None,
+        open_gate_index: ExchangeOpenGateIndex | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
@@ -2599,6 +2661,7 @@ class SemiSignalEngine:
         self.delisting_index = delisting_index
         self.premium_funding_memory = premium_funding_memory or RollingPremiumFundingMemory()
         self.funding_rule_index = funding_rule_index
+        self.open_gate_index = open_gate_index
         self.excluded_ref_exchanges = frozenset(ex.strip().lower() for ex in excluded_ref_exchanges if ex and ex.strip())
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
@@ -2611,6 +2674,8 @@ class SemiSignalEngine:
         self._runtime_muted_exchanges: frozenset[str] = frozenset()
         # 价差回落撤旧防抖计数：signal_id -> (source_version, 连续回落拍数)，巡检末尾按活跃集合裁剪保持有界
         self._spread_drop_streaks: dict[str, tuple[int, int]] = {}
+        # 连续限价带临界撤旧防抖（0% < headroom <= 0.25% 需 2 拍确认，实质越界 <=0% 与离散禁开 1 拍即撤）
+        self._price_limit_block_streaks: dict[str, tuple[int, int]] = {}
         # 活跃路线缺席计数：(symbol, strategy_type) -> (incumbent_signal_key, 连续缺席拍数)，防单拍掉队触发 5s 乒乓切换
         self._route_absent_streaks: dict[tuple[str, str], tuple[str, int]] = {}
 
@@ -2779,6 +2844,161 @@ class SemiSignalEngine:
         buy_key, sell_key = opportunity_keys(opp)
         return buy_key in fake_scorer.frozen or sell_key in fake_scorer.frozen
 
+    @staticmethod
+    def _match_leg_market(
+        sym_markets: list[MarketSnapshot],
+        *,
+        exchange: str,
+        market_type: MarketType | str,
+        raw_symbol: str | None = None,
+        dex: str | None = None,
+    ) -> MarketSnapshot | None:
+        ex_low = exchange.strip().lower()
+        mt_val = market_type.value if isinstance(market_type, MarketType) else str(market_type).lower()
+        raw_up = (raw_symbol or "").strip().upper()
+        dex_low = (dex or "").strip().lower()
+        candidates = [
+            m
+            for m in sym_markets
+            if m.exchange.lower() == ex_low
+            and m.market_type.value == mt_val
+            and (not raw_up or m.raw_symbol.upper() == raw_up)
+            and (not dex_low or (m.dex or "main").lower() == dex_low)
+        ]
+        if not candidates and raw_up:
+            candidates = [
+                m for m in sym_markets if m.exchange.lower() == ex_low and m.market_type.value == mt_val
+            ]
+        return max(candidates, key=lambda m: m.timestamp, default=None)
+
+    def _evaluate_route_open_gate(
+        self,
+        *,
+        sym_markets: list[MarketSnapshot],
+        buy_exchange: str,
+        buy_market_type: MarketType | str,
+        buy_raw_symbol: str | None,
+        buy_ask: float | None,
+        sell_exchange: str,
+        sell_market_type: MarketType | str,
+        sell_raw_symbol: str | None,
+        sell_bid: float | None,
+        buy_dex: str | None = None,
+        sell_dex: str | None = None,
+        buy_market: MarketSnapshot | None = None,
+        sell_market: MarketSnapshot | None = None,
+        regime: ArbitrageRegimeReport | None = None,
+        buy_probe: LivePriceLimitSnapshot | None = None,
+        sell_probe: LivePriceLimitSnapshot | None = None,
+        now: datetime | None = None,
+        block_headroom_pct: float = OPEN_GATE_BLOCK_HEADROOM_PCT,
+        include_volatile_warning: bool = True,
+    ) -> RouteOpenGateReport | None:
+        if self.open_gate_index is None:
+            return None
+        b_mkt = buy_market or self._match_leg_market(
+            sym_markets,
+            exchange=buy_exchange,
+            market_type=buy_market_type,
+            raw_symbol=buy_raw_symbol,
+            dex=buy_dex,
+        )
+        s_mkt = sell_market or self._match_leg_market(
+            sym_markets,
+            exchange=sell_exchange,
+            market_type=sell_market_type,
+            raw_symbol=sell_raw_symbol,
+            dex=sell_dex,
+        )
+        return self.open_gate_index.evaluate_route(
+            buy_exchange=buy_exchange,
+            buy_market_type=buy_market_type,
+            buy_raw_symbol=buy_raw_symbol or (b_mkt.raw_symbol if b_mkt is not None else None),
+            buy_ask=buy_ask,
+            sell_exchange=sell_exchange,
+            sell_market_type=sell_market_type,
+            sell_raw_symbol=sell_raw_symbol or (s_mkt.raw_symbol if s_mkt is not None else None),
+            sell_bid=sell_bid,
+            buy_market=b_mkt,
+            sell_market=s_mkt,
+            buy_dex=buy_dex or (b_mkt.dex if b_mkt is not None else None),
+            sell_dex=sell_dex or (s_mkt.dex if s_mkt is not None else None),
+            buy_probe=buy_probe,
+            sell_probe=sell_probe,
+            buy_premium_pct=regime.buy_leg.premium_pct if regime is not None else None,
+            buy_premium_peak_60m_pct=regime.buy_leg.premium_peak_60m_pct if regime is not None else None,
+            sell_premium_pct=regime.sell_leg.premium_pct if regime is not None else None,
+            sell_premium_peak_60m_pct=regime.sell_leg.premium_peak_60m_pct if regime is not None else None,
+            now=now,
+            block_headroom_pct=block_headroom_pct,
+            include_volatile_warning=include_volatile_warning,
+        )
+
+    async def _collect_blocked_incumbents(
+        self,
+        strategy_type: str,
+        active_by_group: dict[tuple[str, str], list[dict[str, Any]]],
+        markets_by_sym: dict[str, list[MarketSnapshot]],
+        *,
+        now: datetime,
+    ) -> tuple[set[str], dict[str, list[list[str]]], dict[str, str]]:
+        """识别本拍已被开仓门禁阻断的现存活跃主推路线（含 5s 缓存实时权威限价探针），供同币健康替代路线当拍原子接棒。"""
+        blocked_keys: set[str] = set()
+        blocked_legs_map: dict[str, list[list[str]]] = {}
+        block_reasons: dict[str, str] = {}
+        if self.open_gate_index is None:
+            return blocked_keys, blocked_legs_map, block_reasons
+        for (sym_u, st), sigs in active_by_group.items():
+            if st != strategy_type or not sigs:
+                continue
+            primary = sigs[0]
+            route = primary.get("route") or {}
+            sig_key = str(primary.get("signal_key") or "")
+            if not sig_key:
+                continue
+            b_ex = str(route.get("buy_exchange") or "")
+            b_mt = str(route.get("buy_market_type") or "future")
+            b_raw = route.get("buy_raw_symbol")
+            s_ex = str(route.get("sell_exchange") or "")
+            s_mt = str(route.get("sell_market_type") or "future")
+            s_raw = route.get("sell_raw_symbol")
+            b_dex = route.get("buy_hl_dex")
+            s_dex = route.get("sell_hl_dex")
+            inc_b_probe, inc_s_probe = await self.open_gate_index.probe_route_live(
+                buy_exchange=b_ex,
+                buy_market_type=b_mt,
+                buy_raw_symbol=b_raw,
+                sell_exchange=s_ex,
+                sell_market_type=s_mt,
+                sell_raw_symbol=s_raw,
+                buy_dex=b_dex,
+                sell_dex=s_dex,
+                now=now,
+            )
+            gate = self._evaluate_route_open_gate(
+                sym_markets=markets_by_sym.get(sym_u, []),
+                buy_exchange=b_ex,
+                buy_market_type=b_mt,
+                buy_raw_symbol=b_raw,
+                buy_ask=None,
+                sell_exchange=s_ex,
+                sell_market_type=s_mt,
+                sell_raw_symbol=s_raw,
+                sell_bid=None,
+                buy_dex=b_dex,
+                sell_dex=s_dex,
+                buy_probe=inc_b_probe,
+                sell_probe=inc_s_probe,
+                now=now,
+                block_headroom_pct=OPEN_GATE_ACTIVE_DISMISS_HEADROOM_PCT,
+                include_volatile_warning=False,
+            )
+            if gate is not None and (gate.is_discrete_blocked or gate.is_hard_price_breach):
+                blocked_keys.add(sig_key)
+                blocked_legs_map[sig_key] = [[ex, mt] for ex, mt in gate.blocked_legs]
+                block_reasons[sig_key] = gate.block_summary()
+        return blocked_keys, blocked_legs_map, block_reasons
+
     async def _dedupe_and_persist_group_winners(
         self,
         strategy_type: str,
@@ -2787,6 +3007,9 @@ class SemiSignalEngine:
         *,
         now_ms: int,
         suppressed_out: list[SemiAutoSignalCandidate] | None = None,
+        incumbent_blocked_keys: set[str] | None = None,
+        incumbent_blocked_legs_map: dict[str, list[list[str]]] | None = None,
+        incumbent_block_reasons: dict[str, str] | None = None,
     ) -> list[SemiAutoSignalCandidate]:
         """同币同策略最优去重折叠：每组仅保留 1 条主推路线，其余折入 alt_routes，并带乒乓切换防抖与同币重推冷却。"""
         by_symbol: dict[str, list[SemiAutoSignalCandidate]] = {}
@@ -2848,35 +3071,58 @@ class SemiSignalEngine:
                             # 新挑战路线分差未过防抖阈值（60s 驻留期内需 >=15 分压倒性优势）：保留原活跃路线并将挑战路线刷入 alt_routes
                             chosen = incumbent
                 else:
-                    # 原活跃路线本拍缺席（常见于单拍行情闪烁或 depth20 卡 500U 边界）：
-                    # 必须连续缺席 >= absent_confirm 拍且已满最短驻留期才允许切换，杜绝 5s 乒乓互撤刷屏
-                    prev_k, prev_cnt = self._route_absent_streaks.get((sym, strategy_type), ("", 0))
-                    absent_cnt = (prev_cnt + 1) if prev_k == incumbent_key else 1
-                    if absent_cnt < absent_confirm or incumbent_age_s < min_hold_s:
-                        self._route_absent_streaks[(sym, strategy_type)] = (incumbent_key, absent_cnt)
-                        if suppressed_out is not None:
-                            suppressed_out.append(
-                                SemiAutoSignalCandidate(
-                                    signal_id=chosen.signal_id,
-                                    signal_key=chosen.signal_key,
-                                    strategy_type=chosen.strategy_type,
-                                    tier="WATCH",
-                                    symbol=chosen.symbol,
-                                    pair_type=chosen.pair_type,
-                                    route=chosen.route,
-                                    metrics=chosen.metrics,
-                                    red_flags=chosen.red_flags,
-                                    score=chosen.score,
-                                    expires_at_ms=chosen.expires_at_ms,
-                                    created_at_ms=chosen.created_at_ms,
+                    # 若原活跃路线本拍已命中交易所开仓门禁阻断，立即豁免缺席防抖与 60s 驻留保护，让同币健康路线原子接棒
+                    incumbent_gate_blocked = bool(incumbent_blocked_keys and incumbent_key in incumbent_blocked_keys)
+                    if incumbent_gate_blocked:
+                        self._route_absent_streaks.pop((sym, strategy_type), None)
+                    else:
+                        # 原活跃路线本拍缺席（常见于单拍行情闪烁或 depth20 卡 500U 边界）：
+                        # 必须连续缺席 >= absent_confirm 拍且已满最短驻留期才允许切换，杜绝 5s 乒乓互撤刷屏
+                        prev_k, prev_cnt = self._route_absent_streaks.get((sym, strategy_type), ("", 0))
+                        absent_cnt = (prev_cnt + 1) if prev_k == incumbent_key else 1
+                        if absent_cnt < absent_confirm or incumbent_age_s < min_hold_s:
+                            self._route_absent_streaks[(sym, strategy_type)] = (incumbent_key, absent_cnt)
+                            if suppressed_out is not None:
+                                suppressed_out.append(
+                                    SemiAutoSignalCandidate(
+                                        signal_id=chosen.signal_id,
+                                        signal_key=chosen.signal_key,
+                                        strategy_type=chosen.strategy_type,
+                                        tier="WATCH",
+                                        symbol=chosen.symbol,
+                                        pair_type=chosen.pair_type,
+                                        route=chosen.route,
+                                        metrics=chosen.metrics,
+                                        red_flags=chosen.red_flags,
+                                        score=chosen.score,
+                                        expires_at_ms=chosen.expires_at_ms,
+                                        created_at_ms=chosen.created_at_ms,
+                                    )
                                 )
-                            )
-                        continue
-                    self._route_absent_streaks.pop((sym, strategy_type), None)
+                            continue
+                        self._route_absent_streaks.pop((sym, strategy_type), None)
             else:
                 # 同币当前无活跃信号：校验撤旧/到期后的同币重推冷却（用户手动解除静音的 DISMISSED 不触发冷却）
                 prev_info = recent_delivered.get(sym)
                 if prev_info is not None and prev_info["status"] != "DISMISSED":
+                    # 若上次撤旧因单所开仓门禁阻断，且新候选双腿均不涉及该受限 (exchange, market_type)，豁免同币冷却立即放行健康路线
+                    prev_blocked_raw = prev_info.get("blocked_legs")
+                    prev_blocked_set = {
+                        (str(pair[0]).lower(), str(pair[1]).lower())
+                        for pair in (prev_blocked_raw if isinstance(prev_blocked_raw, list) else ())
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    }
+                    cand_leg_set = {
+                        (
+                            str(chosen.route.get("buy_exchange", "")).lower(),
+                            str(chosen.route.get("buy_market_type", "future")).lower(),
+                        ),
+                        (
+                            str(chosen.route.get("sell_exchange", "")).lower(),
+                            str(chosen.route.get("sell_market_type", "future")).lower(),
+                        ),
+                    }
+                    exempt_by_healthy_replacement = bool(prev_blocked_set and not (cand_leg_set & prev_blocked_set))
                     cand_has_delist = any(
                         isinstance(f, dict) and f.get("code") == DELISTING_FLAG_CODE
                         for f in chosen.red_flags
@@ -2884,7 +3130,7 @@ class SemiSignalEngine:
                     is_delisting = cand_has_delist or bool(prev_info.get("has_delisting"))
                     cd_s = delist_cooldown_s if is_delisting else base_cooldown_s
                     elapsed_s = (now_ms - int(prev_info["ended_at_ms"])) / 1000.0
-                    if cd_s > 0 and -5.0 <= elapsed_s < cd_s:
+                    if (not exempt_by_healthy_replacement) and cd_s > 0 and -5.0 <= elapsed_s < cd_s:
                         new_net = _finite_float(
                             chosen.metrics.get(
                                 "conservative_net_edge_pct", chosen.metrics.get("net_edge_pct")
@@ -2924,15 +3170,25 @@ class SemiSignalEngine:
             if self.repo is not None:
                 # 先撤旧除胜出路线外的同币旧活跃信号，保证 PingDeck 队列先撤旧再推新
                 for old_sig in existing_actives:
-                    if str(old_sig["signal_key"]) != winner.signal_key:
+                    old_key = str(old_sig["signal_key"])
+                    if old_key != winner.signal_key:
+                        old_block_reason = (incumbent_block_reasons or {}).get(old_key)
+                        old_blocked_legs = (incumbent_blocked_legs_map or {}).get(old_key)
+                        dismiss_reason = (
+                            f"原路线触发开仓门禁({old_block_reason})，已切至健康路线（{winner.route.get('buy_exchange')}→"
+                            f"{winner.route.get('sell_exchange')}，{winner.score:.0f}分）"
+                            if old_block_reason
+                            else (
+                                f"已切换至更优同币路线（{winner.route.get('buy_exchange')}→"
+                                f"{winner.route.get('sell_exchange')}，{winner.score:.0f}分）"
+                            )
+                        )
                         await self.repo.mark_pending_dismiss(
                             str(old_sig["signal_id"]),
                             status="INVALIDATED",
-                            reason=(
-                                f"已切换至更优同币路线（{winner.route.get('buy_exchange')}→"
-                                f"{winner.route.get('sell_exchange')}，{winner.score:.0f}分）"
-                            ),
+                            reason=dismiss_reason,
                             now_ms=now_ms,
+                            blocked_legs=old_blocked_legs,
                         )
                 await self.repo.upsert_actionable(
                     winner,
@@ -3165,6 +3421,26 @@ class SemiSignalEngine:
                     ).to_dict()
                 )
 
+            gate_pre = self._evaluate_route_open_gate(
+                sym_markets=sym_markets,
+                buy_exchange=opp.buy_exchange,
+                buy_market_type=opp.buy_market_type,
+                buy_raw_symbol=opp.buy_raw_symbol,
+                buy_ask=opp.buy_ask,
+                sell_exchange=opp.sell_exchange,
+                sell_market_type=opp.sell_market_type,
+                sell_raw_symbol=opp.sell_raw_symbol,
+                sell_bid=opp.sell_bid,
+                buy_dex=opp.buy_dex,
+                sell_dex=opp.sell_dex,
+                regime=regime,
+                now=current,
+            )
+            if gate_pre is not None:
+                gate_flags = [*gate_pre.hard_flags(), *gate_pre.soft_warnings()]
+                if gate_flags:
+                    flags = _insert_open_gate_flags(flags, gate_flags)
+
             hard_blocked = any(f["severity"] == "hard" for f in flags)
             is_persistent_depeg = (
                 duration_s > th.persistent_depeg_seconds
@@ -3324,6 +3600,44 @@ class SemiSignalEngine:
                         is_fresh_impulse=is_fresh_impulse,
                         delta_from_p50_pct=stats_before.delta_from_p50_pct,
                     )
+
+                # Top-K 盘口复核后：用同次 depth20 顶档价 + Bybit/OKX/HL 5s LRU 权威探针二次复核开仓门禁
+                if self.open_gate_index is not None and tier == "ACTIONABLE":
+                    b_probe, s_probe = await self.open_gate_index.probe_route_live(
+                        buy_exchange=opp.buy_exchange,
+                        buy_market_type=opp.buy_market_type,
+                        buy_raw_symbol=opp.buy_raw_symbol,
+                        sell_exchange=opp.sell_exchange,
+                        sell_market_type=opp.sell_market_type,
+                        sell_raw_symbol=opp.sell_raw_symbol,
+                        buy_dex=opp.buy_dex,
+                        sell_dex=opp.sell_dex,
+                        timeout_seconds=1.2,
+                        now=current,
+                    )
+                    gate_post = self._evaluate_route_open_gate(
+                        sym_markets=markets_by_sym.get(opp.symbol.upper(), []),
+                        buy_exchange=opp.buy_exchange,
+                        buy_market_type=opp.buy_market_type,
+                        buy_raw_symbol=opp.buy_raw_symbol,
+                        buy_ask=ladder.top_buy_ask if ladder.top_buy_ask is not None else opp.buy_ask,
+                        sell_exchange=opp.sell_exchange,
+                        sell_market_type=opp.sell_market_type,
+                        sell_raw_symbol=opp.sell_raw_symbol,
+                        sell_bid=ladder.top_sell_bid if ladder.top_sell_bid is not None else opp.sell_bid,
+                        buy_dex=opp.buy_dex,
+                        sell_dex=opp.sell_dex,
+                        regime=regime,
+                        buy_probe=b_probe,
+                        sell_probe=s_probe,
+                        now=current,
+                    )
+                    if gate_post is not None:
+                        flags = _insert_open_gate_flags(
+                            flags, [*gate_post.hard_flags(), *gate_post.soft_warnings()]
+                        )
+                        if gate_post.is_blocked:
+                            tier = "WATCH"
             elif self.orderbook_validator is not None:
                 # 超过本轮 Top-K 盘口检查配额的候选暂放 WATCH，不盲推，也绝不误撤活跃旧卡
                 tier = "WATCH"
@@ -3370,12 +3684,18 @@ class SemiSignalEngine:
             watch_items = [c for c in watch_items if not self._matches_runtime_mutes(c, filter_now)]
 
         cooldown_suppressed: list[SemiAutoSignalCandidate] = []
+        inc_blocked_keys, inc_blocked_legs, inc_block_reasons = await self._collect_blocked_incumbents(
+            "SPREAD_REVERSION", active_by_group, markets_by_sym, now=current
+        )
         actionable = await self._dedupe_and_persist_group_winners(
             "SPREAD_REVERSION",
             raw_actionable,
             active_by_group,
             now_ms=now_ms,
             suppressed_out=cooldown_suppressed,
+            incumbent_blocked_keys=inc_blocked_keys,
+            incumbent_blocked_legs_map=inc_blocked_legs,
+            incumbent_block_reasons=inc_block_reasons,
         )
         if cooldown_suppressed:
             watch_items.extend(cooldown_suppressed)
@@ -3571,6 +3891,43 @@ class SemiSignalEngine:
                         detail="当前处于 TradFi 休市半价溢价时段，注意复盘跳空与费率变化",
                     ).to_dict()
                 )
+            fc_buy_probe = None
+            fc_sell_probe = None
+            if self.open_gate_index is not None:
+                fc_buy_probe, fc_sell_probe = await self.open_gate_index.probe_route_live(
+                    buy_exchange=cand.long_exchange,
+                    buy_market_type=cand.long_market_type,
+                    buy_raw_symbol=cand.long_raw_symbol,
+                    sell_exchange=cand.short_exchange,
+                    sell_market_type=cand.short_market_type,
+                    sell_raw_symbol=cand.short_raw_symbol,
+                    buy_dex=buy_dex,
+                    sell_dex=sell_dex,
+                    now=current,
+                )
+            gate_fc = self._evaluate_route_open_gate(
+                sym_markets=sym_mkts,
+                buy_exchange=cand.long_exchange,
+                buy_market_type=cand.long_market_type,
+                buy_raw_symbol=cand.long_raw_symbol,
+                buy_ask=long_mkt.ask if long_mkt is not None else None,
+                sell_exchange=cand.short_exchange,
+                sell_market_type=cand.short_market_type,
+                sell_raw_symbol=cand.short_raw_symbol,
+                sell_bid=short_mkt.bid if short_mkt is not None else None,
+                buy_dex=buy_dex,
+                sell_dex=sell_dex,
+                buy_market=long_mkt,
+                sell_market=short_mkt,
+                buy_probe=fc_buy_probe,
+                sell_probe=fc_sell_probe,
+                regime=fc_regime,
+                now=current,
+            )
+            if gate_fc is not None:
+                gate_fc_flags = [*gate_fc.hard_flags(), *gate_fc.soft_warnings()]
+                if gate_fc_flags:
+                    flags = _insert_open_gate_flags(flags, gate_fc_flags)
             if any(f["severity"] == "hard" for f in flags) or intel_ctx.downgrade_to_watch:
                 continue
 
@@ -3733,11 +4090,17 @@ class SemiSignalEngine:
             filter_now = datetime.now(UTC)
             raw_actionable = [c for c in raw_actionable if not self._matches_runtime_mutes(c, filter_now)]
 
+        fc_blocked_keys, fc_blocked_legs, fc_block_reasons = await self._collect_blocked_incumbents(
+            "FUNDING_CARRY", active_by_group, by_sym, now=current
+        )
         return await self._dedupe_and_persist_group_winners(
             "FUNDING_CARRY",
             raw_actionable,
             active_by_group,
             now_ms=now_ms,
+            incumbent_blocked_keys=fc_blocked_keys,
+            incumbent_blocked_legs_map=fc_blocked_legs,
+            incumbent_block_reasons=fc_block_reasons,
         )
 
     async def reconcile_active_signals(
@@ -3834,11 +4197,81 @@ class SemiSignalEngine:
             if any(f.severity == "hard" for f in intel_ctx.red_flags):
                 titles = "、".join(f.title for f in intel_ctx.red_flags if f.severity == "hard")
                 self._spread_drop_streaks.pop(sig_id, None)
+                self._price_limit_block_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="INVALIDATED", reason=f"触发防雷硬红灯：{titles}", now_ms=now_ms
                 )
                 dismissed += 1
                 continue
+
+            if self.open_gate_index is not None and markets is not None:
+                rec_buy_mt = str(route.get("buy_market_type") or "future")
+                rec_sell_mt = str(route.get("sell_market_type") or "future")
+                rec_buy_raw = route.get("buy_raw_symbol")
+                rec_sell_raw = route.get("sell_raw_symbol")
+                rec_buy_dex = route.get("buy_hl_dex")
+                rec_sell_dex = route.get("sell_hl_dex")
+                rec_b_probe, rec_s_probe = await self.open_gate_index.probe_route_live(
+                    buy_exchange=buy_ex,
+                    buy_market_type=rec_buy_mt,
+                    buy_raw_symbol=rec_buy_raw,
+                    sell_exchange=sell_ex,
+                    sell_market_type=rec_sell_mt,
+                    sell_raw_symbol=rec_sell_raw,
+                    buy_dex=rec_buy_dex,
+                    sell_dex=rec_sell_dex,
+                    now=current,
+                )
+                gate_live = self._evaluate_route_open_gate(
+                    sym_markets=markets_by_sym.get(str(sig["symbol"]).upper(), []),
+                    buy_exchange=buy_ex,
+                    buy_market_type=rec_buy_mt,
+                    buy_raw_symbol=rec_buy_raw,
+                    buy_ask=None,
+                    sell_exchange=sell_ex,
+                    sell_market_type=rec_sell_mt,
+                    sell_raw_symbol=rec_sell_raw,
+                    sell_bid=None,
+                    buy_dex=rec_buy_dex,
+                    sell_dex=rec_sell_dex,
+                    buy_probe=rec_b_probe,
+                    sell_probe=rec_s_probe,
+                    now=current,
+                    block_headroom_pct=OPEN_GATE_ACTIVE_DISMISS_HEADROOM_PCT,
+                    include_volatile_warning=False,
+                )
+                if gate_live is not None and (gate_live.is_discrete_blocked or gate_live.is_hard_price_breach):
+                    self._spread_drop_streaks.pop(sig_id, None)
+                    self._price_limit_block_streaks.pop(sig_id, None)
+                    await self.repo.mark_pending_dismiss(
+                        sig_id,
+                        status="INVALIDATED",
+                        reason=f"开仓门禁阻断：{gate_live.block_summary()}",
+                        now_ms=now_ms,
+                        blocked_legs=[[ex, mt] for ex, mt in gate_live.blocked_legs],
+                    )
+                    dismissed += 1
+                    continue
+                if gate_live is not None and gate_live.is_price_limit_blocked:
+                    sig_ver = int(sig.get("source_version") or 0)
+                    prev_ver, prev_cnt = self._price_limit_block_streaks.get(sig_id, (-1, 0))
+                    streak = (prev_cnt + 1) if prev_ver == sig_ver else 1
+                    if streak >= 2:
+                        self._spread_drop_streaks.pop(sig_id, None)
+                        self._price_limit_block_streaks.pop(sig_id, None)
+                        await self.repo.mark_pending_dismiss(
+                            sig_id,
+                            status="INVALIDATED",
+                            reason=f"限价保护带阻断(连续2拍)：{gate_live.block_summary()}",
+                            now_ms=now_ms,
+                            blocked_legs=[[ex, mt] for ex, mt in gate_live.blocked_legs],
+                        )
+                        dismissed += 1
+                        continue
+                    self._price_limit_block_streaks[sig_id] = (sig_ver, streak)
+                    seen_active_ids.add(sig_id)
+                else:
+                    self._price_limit_block_streaks.pop(sig_id, None)
 
             if sig["strategy_type"] == "SPREAD_REVERSION":
                 rk = baseline_route_key(
@@ -3948,6 +4381,9 @@ class SemiSignalEngine:
         if self._spread_drop_streaks:
             for stale_id in [sid for sid in self._spread_drop_streaks if sid not in seen_active_ids]:
                 self._spread_drop_streaks.pop(stale_id, None)
+        if self._price_limit_block_streaks:
+            for stale_id in [sid for sid in self._price_limit_block_streaks if sid not in seen_active_ids]:
+                self._price_limit_block_streaks.pop(stale_id, None)
         return dismissed
 
     @staticmethod

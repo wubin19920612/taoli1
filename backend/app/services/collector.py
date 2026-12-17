@@ -148,6 +148,7 @@ class MarketCollector:
         timing_window: int = 120,
         snapshot_slots: Sequence[LatestSnapshotSlot] | None = None,
         risk_settings_timeout_seconds: float = 2.0,
+        open_gate_index=None,
     ) -> None:
         self.adapters = adapters
         self.store = store
@@ -170,6 +171,7 @@ class MarketCollector:
         self.stage_timings = StageTimings(timing_window)
         self.snapshot_slots = snapshot_slots
         self.risk_settings_timeout_seconds = risk_settings_timeout_seconds
+        self.open_gate_index = open_gate_index
         self._risk_settings_loaded = False
         self._risk_settings_fallbacks = 0
         if snapshot_slots is not None:
@@ -307,6 +309,8 @@ class MarketCollector:
             self.store.set_exchange_errors(errors)
             self.store.mark_published(self._now_fn())
             self._publish_to_slots(filtered_markets, filtered_opportunities)
+            if self.open_gate_index is not None:
+                self.open_gate_index.sync_from_adapters(active_adapters)
         if self.snapshot_slots is None:
             with self.stage_timings.measure(sample, "history"):
                 if self.history_recorder is not None:

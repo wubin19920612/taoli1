@@ -274,6 +274,7 @@ SERVICE_PATHS = (
     "multi_exchange_premium_monitor._next_allowed", "multi_exchange_premium_monitor._locks",
     "multi_exchange_premium_monitor._request_at", "multi_exchange_premium_monitor._exchange_retry_at",
     "multi_exchange_premium_monitor.status",
+    "exchange_open_gate._rules", "exchange_open_gate._probe_cache",
     "service_controller._tasks",
 
 )
@@ -347,9 +348,9 @@ def build_census_targets(app_services: object) -> list[CensusTarget]:
 
     groups = (
         ("market_collector.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
-                                       "market_errors", "_collateral_names")),
+                                       "market_errors", "_collateral_names", "_open_rules")),
         ("trade_availability_service.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
-                                                 "market_errors", "_collateral_names")),
+                                                 "market_errors", "_collateral_names", "_open_rules")),
         ("announcement_provider.providers", ("_localization._cache", "_localization._missing_until",
                                               "last_source_errors", "last_source_articles")),
     )

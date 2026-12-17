@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime
+import logging
 import math
+from time import monotonic
 from urllib.parse import quote
 
 from app.exchanges.base import (
@@ -14,6 +16,13 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_okx_open_rule
+
+logger = logging.getLogger(__name__)
+OKX_AUX_TIMEOUT_SECONDS = 3.0
+OKX_OI_REFRESH_SECONDS = 30.0
+OKX_OI_FAILURE_BACKOFF_SECONDS = 20.0
+OKX_OI_MAX_AGE_SECONDS = 600.0
 
 
 def okx_ticker_volume_24h_usdt(item: dict, market_type: MarketType) -> float | None:
@@ -45,6 +54,10 @@ class OKXAdapter(ExchangeAdapter):
         super().__init__(*args, **kwargs)
         self._last_known_intervals: dict[str, int] = {}
         self._contract_multipliers: dict[str, float] = {}
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        self._oi_usd_by_inst: dict[str, float] = {}
+        self._oi_refreshed_at: float | None = None
+        self._oi_retry_after: float = 0.0
 
     def _cache_contract_multiplier(self, inst_id: str, value: float | None) -> float | None:
         if value is None or not math.isfinite(value) or value <= 0:
@@ -68,10 +81,16 @@ class OKXAdapter(ExchangeAdapter):
         return self._parse_tickers(payload.get("data", []), MarketType.SPOT)
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
-        payload = await self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SWAP")
+        payload, mark_prices, oi_usd_by_inst = await asyncio.gather(
+            self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SWAP"),
+            self._fetch_mark_prices(),
+            self._fetch_open_interest_usd(),
+        )
         tickers = self._parse_tickers(payload.get("data", []), MarketType.FUTURE)
-        funding_by_symbol = await self._fetch_funding_by_symbol(tickers)
-        contract_multipliers = await self._fetch_contract_multipliers()
+        funding_by_symbol, contract_multipliers = await asyncio.gather(
+            self._fetch_funding_by_symbol(tickers),
+            self._fetch_contract_multipliers(oi_usd_by_inst=oi_usd_by_inst),
+        )
         enriched: list[MarketSnapshot] = []
         for row in tickers:
             item = funding_by_symbol.get(row.raw_symbol, {})
@@ -116,6 +135,7 @@ class OKXAdapter(ExchangeAdapter):
                         "funding_cap_pct": cap_pct,
                         "funding_floor_pct": floor_pct,
                         "premium_index_pct": premium * 100 if premium is not None else None,
+                        "mark_price": mark_prices.get(row.raw_symbol, row.mark_price),
                         "funding_formula_type": formula_type,
                         "funding_method": method,
                         "contract_size_multiplier": (
@@ -127,7 +147,79 @@ class OKXAdapter(ExchangeAdapter):
             )
         return enriched
 
-    async def _fetch_contract_multipliers(self) -> dict[str, float]:
+    async def _fetch_mark_prices(self) -> dict[str, float]:
+        try:
+            payload = await asyncio.wait_for(
+                self.get_json("https://www.okx.com/api/v5/public/mark-price?instType=SWAP"),
+                timeout=OKX_AUX_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - markPrice 补拉失败绝不阻断主 ticker 或触发整所冷却
+            logger.debug("OKX mark-price refresh skipped: %s", type(exc).__name__)
+            return {}
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        out: dict[str, float] = {}
+        for item in rows if isinstance(rows, list) else ():
+            if not isinstance(item, dict):
+                continue
+            inst_id = item.get("instId")
+            mp = parse_float(item.get("markPx"))
+            if inst_id and mp is not None and math.isfinite(mp) and mp > 0:
+                out[str(inst_id)] = mp
+        return out
+
+    def _fresh_oi_map(self, now_mono: float | None = None) -> dict[str, float]:
+        """仅返回未超 600s 有效期的 OI 映射，杜绝上游 OI 持续故障时被 now_ms 洗白永久误锁。"""
+        if self._oi_refreshed_at is None:
+            return {}
+        now_m = monotonic() if now_mono is None else now_mono
+        if (now_m - self._oi_refreshed_at) > OKX_OI_MAX_AGE_SECONDS:
+            return {}
+        return self._oi_usd_by_inst
+
+    async def _fetch_open_interest_usd(self) -> dict[str, float]:
+        now_mono = monotonic()
+        if now_mono < self._oi_retry_after:
+            return self._fresh_oi_map(now_mono)
+        if (
+            self._oi_refreshed_at is not None
+            and (now_mono - self._oi_refreshed_at) < OKX_OI_REFRESH_SECONDS
+        ):
+            return self._fresh_oi_map(now_mono)
+        try:
+            payload = await asyncio.wait_for(
+                self.get_json("https://www.okx.com/api/v5/public/open-interest?instType=SWAP"),
+                timeout=OKX_AUX_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - OI 补拉失败设 20s 退避且严格遵循 600s 超龄失效
+            self._oi_retry_after = monotonic() + OKX_OI_FAILURE_BACKOFF_SECONDS
+            logger.debug("OKX open-interest refresh skipped: %s", type(exc).__name__)
+            return self._fresh_oi_map()
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        out: dict[str, float] = {}
+        for item in rows if isinstance(rows, list) else ():
+            if not isinstance(item, dict):
+                continue
+            inst_id = item.get("instId")
+            oi_usd = parse_float(item.get("oiUsd"))
+            if inst_id and oi_usd is not None and math.isfinite(oi_usd) and oi_usd >= 0:
+                out[str(inst_id).upper()] = oi_usd
+        if out:
+            self._oi_usd_by_inst = out
+            self._oi_refreshed_at = monotonic()
+            self._oi_retry_after = 0.0
+        else:
+            self._oi_retry_after = monotonic() + OKX_OI_FAILURE_BACKOFF_SECONDS
+        return self._fresh_oi_map()
+
+    async def _fetch_contract_multipliers(
+        self,
+        *,
+        oi_usd_by_inst: dict[str, float] | None = None,
+    ) -> dict[str, float]:
         try:
             payload = await self.get_json(
                 "https://www.okx.com/api/v5/public/instruments?instType=SWAP"
@@ -136,14 +228,27 @@ class OKXAdapter(ExchangeAdapter):
             return {}
         rows = payload.get("data", []) if isinstance(payload, dict) else []
         multipliers: dict[str, float] = {}
+        open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        oi_map = oi_usd_by_inst if oi_usd_by_inst is not None else self._fresh_oi_map()
+        now_ms = int(utc_now().timestamp() * 1000)
         for item in rows if isinstance(rows, list) else []:
             if not isinstance(item, dict) or not item.get("instId"):
                 continue
+            inst_id = str(item["instId"])
+            rule = parse_okx_open_rule(
+                item,
+                market_type=MarketType.FUTURE,
+                now_ms=now_ms,
+                oi_usd=oi_map.get(inst_id.upper()),
+            )
+            if rule.raw_symbol:
+                open_rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
             multiplier = _parse_okx_contract_multiplier(item)
             if multiplier is not None:
-                inst_id = str(item["instId"])
                 multipliers[inst_id] = multiplier
                 self._cache_contract_multiplier(inst_id, multiplier)
+        if open_rules:
+            self._open_rules = open_rules
         return multipliers
 
     async def _fetch_single_contract_multiplier(self, inst_id: str) -> float | None:

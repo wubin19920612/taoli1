@@ -1,4 +1,6 @@
 import asyncio
+import logging
+from time import monotonic
 
 import httpx
 
@@ -14,12 +16,25 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_aster_open_rule
+
+logger = logging.getLogger(__name__)
+ASTER_OPEN_RULES_REFRESH_SECONDS = 60.0
+ASTER_OPEN_RULES_TIMEOUT_SECONDS = 3.0
+ASTER_OPEN_RULES_FAILURE_BACKOFF_SECONDS = 20.0
 
 
 class AsterAdapter(ExchangeAdapter):
     name = "aster"
     spot_base_url = "https://sapi.asterdex.com"
     futures_base_url = "https://fapi.asterdex.com"
+
+    def __init__(self, *args, open_rules_refresh_seconds: float = ASTER_OPEN_RULES_REFRESH_SECONDS, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        self._open_rules_refreshed_at: float | None = None
+        self._open_rules_retry_after: float = 0.0
+        self._open_rules_refresh_seconds = max(open_rules_refresh_seconds, 0.0)
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.spot_base_url}/api/v1/ticker/bookTicker")
@@ -28,10 +43,11 @@ class AsterAdapter(ExchangeAdapter):
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/bookTicker")
         rows = self._parse_book(data if isinstance(data, list) else [], MarketType.FUTURE)
-        intervals, premium, volumes = await asyncio.gather(
+        intervals, premium, volumes, _ = await asyncio.gather(
             self._fetch_funding_intervals(),
             self._fetch_premium_index(),
             self._fetch_future_24h_volumes(),
+            self._refresh_open_rules_if_stale(),
         )
         enriched: list[MarketSnapshot] = []
         for row in rows:
@@ -145,3 +161,38 @@ class AsterAdapter(ExchangeAdapter):
             if symbol and volume is not None and volume >= 0:
                 volumes[symbol] = volume
         return volumes
+
+    async def _refresh_open_rules_if_stale(self) -> None:
+        now_mono = monotonic()
+        if now_mono < self._open_rules_retry_after:
+            return
+        if (
+            self._open_rules_refreshed_at is not None
+            and (now_mono - self._open_rules_refreshed_at) < self._open_rules_refresh_seconds
+        ):
+            return
+        try:
+            payload = await asyncio.wait_for(
+                self.get_json(f"{self.futures_base_url}/fapi/v1/exchangeInfo"),
+                timeout=ASTER_OPEN_RULES_TIMEOUT_SECONDS,
+            )
+            rows = payload.get("symbols", []) if isinstance(payload, dict) else []
+            rules: dict[tuple[str, str], ContractOpenRule] = {}
+            now_ms = int(utc_now().timestamp() * 1000)
+            for item in rows if isinstance(rows, list) else ():
+                if not isinstance(item, dict) or not item.get("symbol"):
+                    continue
+                rule = parse_aster_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+                if rule.raw_symbol:
+                    rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
+            if rules:
+                self._open_rules = rules
+                self._open_rules_refreshed_at = monotonic()
+                self._open_rules_retry_after = 0.0
+            else:
+                self._open_rules_retry_after = monotonic() + ASTER_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 低频规则补拉失败设 20s 退避，严禁每拍拖慢主 ticker
+            self._open_rules_retry_after = monotonic() + ASTER_OPEN_RULES_FAILURE_BACKOFF_SECONDS
+            logger.debug("Aster open rules refresh skipped: %s", type(exc).__name__)

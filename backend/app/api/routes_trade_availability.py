@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Request
 from app.models.market import MarketType
 from app.models.trade_availability import (
     TradeAvailabilityResult,
+    TradeAvailabilityState,
     TradeAvailabilityWatch,
     TradeAvailabilityWatchCreate,
 )
@@ -88,7 +89,18 @@ async def create_watch(
         "last_sell_state": market.sell_open.state,
         "last_buy_reduce_only_state": market.buy_reduce_only.state,
         "last_sell_reduce_only_state": market.sell_reduce_only.state,
+        "last_buy_block_reason": (
+            market.buy_open.reason_code
+            if market.buy_open.state == TradeAvailabilityState.BLOCKED
+            else None
+        ),
+        "last_sell_block_reason": (
+            market.sell_open.reason_code
+            if market.sell_open.state == TradeAvailabilityState.BLOCKED
+            else None
+        ),
         "last_checked_at": now,
+        "last_notified_at": existing.last_notified_at if existing else None,
         "created_at": existing.created_at if existing else now,
         "updated_at": now,
     }

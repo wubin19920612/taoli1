@@ -775,6 +775,7 @@ async def test_hyperliquid_parses_perp_contexts_from_info_endpoint() -> None:
         ("https://api.hyperliquid.xyz/info", {"type": "perpDexs"}),
         ("https://api.hyperliquid.xyz/info", {"type": "metaAndAssetCtxs"}),
         ("https://api.hyperliquid.xyz/info", {"type": "predictedFundings"}),
+        ("https://api.hyperliquid.xyz/info", {"type": "perpsAtOpenInterestCap"}),
     ]
     assert rows[0].symbol == "BTCUSDT"
     assert rows[0].exchange == "hyperliquid"
@@ -874,6 +875,9 @@ async def test_hyperliquid_fetches_stock_perp_dexes_without_merging_same_ticker(
         ("https://api.hyperliquid.xyz/info", "perpDexs", None),
         ("https://api.hyperliquid.xyz/info", "metaAndAssetCtxs", None),
         ("https://api.hyperliquid.xyz/info", "predictedFundings", None),
+        ("https://api.hyperliquid.xyz/info", "perpsAtOpenInterestCap", None),
+        ("https://api.hyperliquid.xyz/info", "perpsAtOpenInterestCap", "xyz"),
+        ("https://api.hyperliquid.xyz/info", "perpsAtOpenInterestCap", "cash"),
         ("https://api.hyperliquid.xyz/info", "metaAndAssetCtxs", "xyz"),
         ("https://api.hyperliquid.xyz/info", "metaAndAssetCtxs", "cash"),
     ]
@@ -1093,9 +1097,9 @@ def test_exchange_adapters_use_shared_get_json(adapter_cls, monkeypatch) -> None
     asyncio.run(adapter.fetch_future_tickers())
 
     expected_calls_by_adapter = {
-        AsterAdapter: 5,
+        AsterAdapter: 6,
         BitgetAdapter: 5,
-        BybitAdapter: 2,
+        BybitAdapter: 3,
         GateAdapter: 3,
         HTXAdapter: 3,
     }

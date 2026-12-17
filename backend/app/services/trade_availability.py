@@ -35,6 +35,26 @@ from app.models.trade_availability import (
     TradeEvidenceState,
     TransferAvailabilityState,
 )
+from app.services.exchange_open_gate import (
+    CODE_OI_CAP_BLOCKED,
+    CODE_PRICE_LIMIT_BLOCKED,
+    ContractOpenRule,
+    LivePriceLimitSnapshot,
+    OPEN_GATE_HARD_BREACH_HEADROOM_PCT,
+    OPEN_GATE_MONITOR_RECOVERY_COOLDOWN_SECONDS,
+    OPEN_GATE_MONITOR_RECOVERY_HEADROOM_PCT,
+    OPEN_GATE_MONITOR_RECOVERY_OI_RATIO_PCT,
+    _is_truthy_enabled,
+    _safe_price_multiplier,
+    evaluate_rule_open_gate,
+    parse_aster_open_rule,
+    parse_binance_open_rule,
+    parse_bitget_open_rule,
+    parse_bybit_open_rule,
+    parse_gate_open_rule,
+    parse_lighter_open_rule,
+    parse_okx_open_rule,
+)
 from app.services.hyperliquid_trade_status import HyperliquidTradeStatusService
 from app.services.index_components import (
     BinanceIndexComponentProvider,
@@ -81,6 +101,12 @@ class _PublicMarketInfo:
     source: str
     restrictions: list[str] = field(default_factory=list)
     force_reduce_only: bool = False
+    buy_open_blocked: bool = False
+    sell_open_blocked: bool = False
+    open_block_reason_code: str = ""
+    open_block_reason: str = ""
+    open_rule: ContractOpenRule | None = None
+    live_probe: LivePriceLimitSnapshot | None = None
     maker_fee_pct: float | None = None
     taker_fee_pct: float | None = None
     contract_size_multiplier: float = 1.0
@@ -168,6 +194,7 @@ def _open_action(
     info: _PublicMarketInfo,
     price: float | None,
     depth: float | None,
+    gate_verdict: Any | None = None,
 ) -> TradeActionStatus:
     allowed = info.buy_allowed if side == "buy" else info.sell_allowed
     if info.trading is False or allowed is False:
@@ -175,10 +202,21 @@ def _open_action(
             "PUBLIC_MARKET_RESTRICTED",
             "；".join(info.restrictions) or f"公开状态 {info.status_code} 不允许该方向交易",
         )
+    dir_blocked = info.buy_open_blocked if side == "buy" else info.sell_open_blocked
     if info.force_reduce_only:
         return _blocked(
-            "FORCE_REDUCE_ONLY",
-            "公开市场配置为仅减仓；普通订单不能新开或增加仓位",
+            info.open_block_reason_code or "FORCE_REDUCE_ONLY",
+            info.open_block_reason or "公开市场配置为仅减仓；普通订单不能新开或增加仓位",
+        )
+    if dir_blocked:
+        return _blocked(
+            info.open_block_reason_code or "DIRECTIONAL_REDUCE_ONLY",
+            info.open_block_reason or "公开风控限制该方向新开仓（仅允许 Reduce Only 平仓）",
+        )
+    if gate_verdict is not None and gate_verdict.state == "blocked":
+        return _blocked(
+            gate_verdict.reason_code,
+            gate_verdict.detail or gate_verdict.title,
         )
     if info.trading is None or allowed is None:
         return TradeActionStatus(
@@ -816,12 +854,87 @@ class TradeAvailabilityService:
             book,
             contract_size_multiplier=info.contract_size_multiplier,
         )
-        display_bid = best_bid if best_bid is not None else market.bid
-        display_ask = best_ask if best_ask is not None else market.ask
+        # 原始报价空间契约：_fetch_book 返回原始价，若回退至 SnapshotStore 缩放价需先除以 price_multiplier 还原
+        mult = _safe_price_multiplier(market.symbol_alias_price_multiplier)
+        raw_fallback_bid = market.bid / mult if market.bid else None
+        raw_fallback_ask = market.ask / mult if market.ask else None
+        raw_mark = (
+            info.mark_price
+            if info.mark_price is not None
+            else (market.mark_price / mult if market.mark_price else None)
+        )
+        raw_index = (
+            info.index_price
+            if info.index_price is not None
+            else (market.index_price / mult if market.index_price else None)
+        )
+        display_bid = best_bid if best_bid is not None else raw_fallback_bid
+        display_ask = best_ask if best_ask is not None else raw_fallback_ask
         restrictions = list(info.restrictions)
         if book_error:
             restrictions.append(f"{book_error}；买一卖一回退为聚合行情快照")
         now = datetime.now(UTC)
+        now_ms = int(now.timestamp() * 1000)
+
+        buy_gate = None
+        sell_gate = None
+        if info.open_rule is not None or info.live_probe is not None:
+            buy_gate = evaluate_rule_open_gate(
+                exchange=market.exchange.lower(),
+                market_type=market.market_type,
+                raw_symbol=market.raw_symbol,
+                side="buy",
+                rule=info.open_rule,
+                reference_price=display_ask,
+                mark_price=raw_mark,
+                index_price=raw_index,
+                live_probe=info.live_probe,
+                price_multiplier=1.0,
+                now_ms=now_ms,
+                block_headroom_pct=OPEN_GATE_HARD_BREACH_HEADROOM_PCT,
+                approx_block_headroom_pct=OPEN_GATE_HARD_BREACH_HEADROOM_PCT,
+                include_volatile_warning=False,
+            )
+            sell_gate = evaluate_rule_open_gate(
+                exchange=market.exchange.lower(),
+                market_type=market.market_type,
+                raw_symbol=market.raw_symbol,
+                side="sell",
+                rule=info.open_rule,
+                reference_price=display_bid,
+                mark_price=raw_mark,
+                index_price=raw_index,
+                live_probe=info.live_probe,
+                price_multiplier=1.0,
+                now_ms=now_ms,
+                block_headroom_pct=OPEN_GATE_HARD_BREACH_HEADROOM_PCT,
+                approx_block_headroom_pct=OPEN_GATE_HARD_BREACH_HEADROOM_PCT,
+                include_volatile_warning=False,
+            )
+            for label, gv in (("开多", buy_gate), ("开空", sell_gate)):
+                if gv.state in {"tight", "blocked"} and gv.detail and gv.detail not in restrictions:
+                    restrictions.append(f"{label}：{gv.detail}")
+
+        buy_limit_price = buy_gate.limit_price if buy_gate is not None else None
+        sell_limit_price = sell_gate.limit_price if sell_gate is not None else None
+        buy_limit_headroom = (
+            round(buy_gate.headroom_pct, 3)
+            if (buy_gate is not None and buy_gate.headroom_pct is not None)
+            else None
+        )
+        sell_limit_headroom = (
+            round(sell_gate.headroom_pct, 3)
+            if (sell_gate is not None and sell_gate.headroom_pct is not None)
+            else None
+        )
+        price_limit_source = (
+            (buy_gate.source if (buy_gate is not None and buy_gate.limit_price is not None) else None)
+            or (sell_gate.source if (sell_gate is not None and sell_gate.limit_price is not None) else None)
+        )
+        oi_ratio = (
+            (buy_gate.oi_ratio_pct if (buy_gate is not None and buy_gate.oi_ratio_pct is not None) else None)
+            or (sell_gate.oi_ratio_pct if (sell_gate is not None and sell_gate.oi_ratio_pct is not None) else None)
+        )
         combined_error = "；".join(
             item for item in (metadata_error, book_error, transfer_error) if item
         ) or None
@@ -855,24 +968,32 @@ class TradeAvailabilityService:
             funding_next_rate_pct=market.funding_next_rate_pct,
             funding_interval_hours=market.funding_interval_hours or info.funding_interval_hours,
             funding_next_time=market.funding_next_time,
-            mark_price=market.mark_price or info.mark_price,
-            index_price=market.index_price or info.index_price,
+            mark_price=raw_mark,
+            index_price=raw_index,
             maker_fee_pct=info.maker_fee_pct,
             taker_fee_pct=info.taker_fee_pct,
             market_multiplier=market.symbol_alias_price_multiplier,
             contract_size_multiplier=info.contract_size_multiplier,
+            buy_limit_price=buy_limit_price,
+            sell_limit_price=sell_limit_price,
+            buy_limit_headroom_pct=buy_limit_headroom,
+            sell_limit_headroom_pct=sell_limit_headroom,
+            price_limit_source=price_limit_source,
+            open_interest_ratio_pct=round(oi_ratio, 1) if oi_ratio is not None else None,
             spot_transfer=spot_transfer,
             buy_open=_open_action(
                 side="buy",
                 info=info,
                 price=best_ask,
                 depth=ask_depth,
+                gate_verdict=buy_gate,
             ),
             sell_open=_open_action(
                 side="sell",
                 info=info,
                 price=best_bid,
                 depth=bid_depth,
+                gate_verdict=sell_gate,
             ),
             buy_reduce_only=_reduce_action(
                 market_type=market.market_type,
@@ -1167,6 +1288,44 @@ class TradeAvailabilityService:
                 return item
         return None
 
+    @staticmethod
+    def _info_from_rule(
+        rule: ContractOpenRule,
+        *,
+        live_probe: LivePriceLimitSnapshot | None = None,
+        maker_fee_pct: float | None = None,
+        taker_fee_pct: float | None = None,
+        contract_size_multiplier: float = 1.0,
+        volume_24h_usdt: float | None = None,
+        funding_rate_pct: float | None = None,
+        funding_interval_hours: int | None = None,
+        mark_price: float | None = None,
+        index_price: float | None = None,
+    ) -> _PublicMarketInfo:
+        return _PublicMarketInfo(
+            trading=rule.trading,
+            buy_allowed=rule.buy_allowed,
+            sell_allowed=rule.sell_allowed,
+            status_code=rule.status,
+            source=rule.source,
+            restrictions=list(rule.restrictions),
+            force_reduce_only=rule.force_reduce_only,
+            buy_open_blocked=rule.buy_open_blocked,
+            sell_open_blocked=rule.sell_open_blocked,
+            open_block_reason_code=rule.open_block_reason_code,
+            open_block_reason=rule.open_block_reason,
+            open_rule=rule,
+            live_probe=live_probe,
+            maker_fee_pct=maker_fee_pct,
+            taker_fee_pct=taker_fee_pct,
+            contract_size_multiplier=contract_size_multiplier,
+            volume_24h_usdt=volume_24h_usdt,
+            funding_rate_pct=funding_rate_pct,
+            funding_interval_hours=funding_interval_hours,
+            mark_price=mark_price,
+            index_price=index_price,
+        )
+
     async def _info_binance(self, market: MarketSnapshot) -> _PublicMarketInfo:
         volume_24h = None
         if market.market_type == MarketType.SPOT:
@@ -1183,24 +1342,14 @@ class TradeAvailabilityService:
             source = "Binance spot exchangeInfo"
         else:
             url = "https://fapi.binance.com/fapi/v1/exchangeInfo"
-            payload = await self._get_json(url, cache_key="binance:future:exchangeInfo")
+            payload = await self._get_json(url, cache_key="binance:future:exchangeInfo", cache_seconds=10)
             row = self._find(payload.get("symbols", []), "symbol", market.raw_symbol)
             source = "Binance futures exchangeInfo"
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
-        status = str(row.get("status", "UNKNOWN"))
-        spot_allowed = row.get("isSpotTradingAllowed") is not False
-        trading = status == "TRADING" and (spot_allowed or market.market_type == MarketType.FUTURE)
-        restrictions = [] if trading else [f"公开状态为 {status}"]
-        return _PublicMarketInfo(
-            trading,
-            trading,
-            trading,
-            status,
-            source,
-            restrictions,
-            volume_24h_usdt=volume_24h,
-        )
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        rule = parse_binance_open_rule(row, market_type=market.market_type, now_ms=now_ms)
+        return self._info_from_rule(rule, volume_24h_usdt=volume_24h)
 
     async def _info_okx(self, market: MarketSnapshot) -> _PublicMarketInfo:
         inst_type = "SPOT" if market.market_type == MarketType.SPOT else "SWAP"
@@ -1208,27 +1357,67 @@ class TradeAvailabilityService:
             "https://www.okx.com/api/v5/public/instruments"
             f"?instType={inst_type}&instId={quote(market.raw_symbol)}"
         )
-        payload = await self._get_json(url)
+        if market.market_type == MarketType.FUTURE:
+            pl_url = f"https://www.okx.com/api/v5/public/price-limit?instId={quote(market.raw_symbol)}"
+            oi_url = f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={quote(market.raw_symbol)}"
+            results = await asyncio.gather(
+                self._get_json(url),
+                self._get_json(pl_url, cache_key=f"okx:price-limit:{market.raw_symbol.upper()}", cache_seconds=5),
+                self._get_json(oi_url, cache_key=f"okx:open-interest:{market.raw_symbol.upper()}", cache_seconds=10),
+                return_exceptions=True,
+            )
+            if isinstance(results[0], BaseException):
+                raise results[0]
+            payload = results[0]
+            pl_payload = results[1] if isinstance(results[1], dict) else None
+            oi_payload = results[2] if isinstance(results[2], dict) else None
+        else:
+            payload = await self._get_json(url)
+            pl_payload = None
+            oi_payload = None
+
         row = self._find(payload.get("data", []), "instId", market.raw_symbol)
         source = "OKX public instruments"
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
-        status = str(row.get("state", "UNKNOWN"))
-        trading = status == "live"
-        restrictions = [] if trading else [f"公开状态为 {status}"]
+
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        oi_usd: float | None = None
+        if oi_payload is not None and str(oi_payload.get("code", "")) == "0":
+            oi_rows = oi_payload.get("data")
+            if isinstance(oi_rows, list) and oi_rows and isinstance(oi_rows[0], dict):
+                oi_usd = parse_float(oi_rows[0].get("oiUsd"))
+
+        rule = parse_okx_open_rule(row, market_type=market.market_type, now_ms=now_ms, oi_usd=oi_usd)
+        live_probe: LivePriceLimitSnapshot | None = None
+        if market.market_type == MarketType.FUTURE and pl_payload is not None and str(pl_payload.get("code", "")) == "0":
+            pl_rows = pl_payload.get("data")
+            pl_row = pl_rows[0] if isinstance(pl_rows, list) and pl_rows and isinstance(pl_rows[0], dict) else None
+            if pl_row is not None and _is_truthy_enabled(pl_row.get("enabled")):
+                b_lmt = parse_float(pl_row.get("buyLmt"))
+                s_lmt = parse_float(pl_row.get("sellLmt"))
+                buy_v = b_lmt if (b_lmt is not None and b_lmt > 0) else None
+                sell_v = s_lmt if (s_lmt is not None and s_lmt > 0) else None
+                if buy_v is not None or sell_v is not None:
+                    live_probe = LivePriceLimitSnapshot(
+                        buy_limit=buy_v,
+                        sell_limit=sell_v,
+                        oi_ratio_pct=rule.oi_ratio_pct,
+                        at_oi_cap=None,
+                        source="OKX price-limit",
+                        observed_at_ms=now_ms,
+                        authoritative=True,
+                    )
+
         contract_size = 1.0
         if market.market_type == MarketType.FUTURE:
             ct_val = parse_float(row.get("ctVal"))
             ct_mult = parse_float(row.get("ctMult")) or 1.0
             if ct_val is not None and ct_val > 0:
                 contract_size = ct_val * ct_mult
-        return _PublicMarketInfo(
-            trading,
-            trading,
-            trading,
-            status,
-            source,
-            restrictions,
+        return self._info_from_rule(
+            rule,
+            live_probe=live_probe,
             contract_size_multiplier=contract_size,
         )
 
@@ -1238,63 +1427,81 @@ class TradeAvailabilityService:
             "https://api.bybit.com/v5/market/instruments-info"
             f"?category={category}&symbol={quote(market.raw_symbol)}"
         )
-        payload = await self._get_json(url)
+        if market.market_type == MarketType.FUTURE:
+            pl_url = (
+                "https://api.bybit.com/v5/market/price-limit"
+                f"?category=linear&symbol={quote(market.raw_symbol)}"
+            )
+            results = await asyncio.gather(
+                self._get_json(url),
+                self._get_json(pl_url, cache_key=f"bybit:price-limit:{market.raw_symbol.upper()}", cache_seconds=5),
+                return_exceptions=True,
+            )
+            if isinstance(results[0], BaseException):
+                raise results[0]
+            payload = results[0]
+            pl_payload = results[1] if isinstance(results[1], dict) else None
+        else:
+            payload = await self._get_json(url)
+            pl_payload = None
+
         rows = payload.get("result", {}).get("list", []) if isinstance(payload, dict) else []
         row = self._find(rows, "symbol", market.raw_symbol)
         source = "Bybit instruments-info"
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
-        status = str(row.get("status", "UNKNOWN"))
-        trading = status == "Trading"
-        restrictions = [] if trading else [f"公开状态为 {status}"]
-        if row.get("isPreListing") is True:
-            restrictions.append("公开元数据标记为 Pre-Market")
-        return _PublicMarketInfo(trading, trading, trading, status, source, restrictions)
+
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        rule = parse_bybit_open_rule(
+            row,
+            market_type=market.market_type,
+            now_ms=now_ms,
+            allow_non_perpetual=True,
+        )
+        assert rule is not None
+        live_probe: LivePriceLimitSnapshot | None = None
+        if market.market_type == MarketType.FUTURE and pl_payload is not None and pl_payload.get("retCode") in (0, "0"):
+            pl_res = pl_payload.get("result")
+            if isinstance(pl_res, dict):
+                b_lmt = parse_float(pl_res.get("buyLmt"))
+                s_lmt = parse_float(pl_res.get("sellLmt"))
+                buy_v = b_lmt if (b_lmt is not None and b_lmt > 0) else None
+                sell_v = s_lmt if (s_lmt is not None and s_lmt > 0) else None
+                if buy_v is not None or sell_v is not None:
+                    live_probe = LivePriceLimitSnapshot(
+                        buy_limit=buy_v,
+                        sell_limit=sell_v,
+                        oi_ratio_pct=None,
+                        at_oi_cap=None,
+                        source="Bybit price-limit",
+                        observed_at_ms=now_ms,
+                        authoritative=True,
+                    )
+        return self._info_from_rule(rule, live_probe=live_probe)
 
     async def _info_gate(self, market: MarketSnapshot) -> _PublicMarketInfo:
         raw = market.raw_symbol.replace("-", "_")
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
         if market.market_type == MarketType.SPOT:
             url = f"https://api.gateio.ws/api/v4/spot/currency_pairs/{quote(raw)}"
             row = await self._get_json(url)
-            source = "Gate spot currency_pairs"
-            status = str(row.get("trade_status", "unknown"))
-            buy_allowed = status in {"tradable", "buyable"}
-            sell_allowed = status in {"tradable", "sellable"}
-            restrictions = []
-            if not buy_allowed:
-                restrictions.append(f"{status} 不允许普通买入")
-            if not sell_allowed:
-                restrictions.append(f"{status} 不允许普通卖出")
-            fee = parse_float(row.get("fee"))
-            return _PublicMarketInfo(
-                buy_allowed or sell_allowed,
-                buy_allowed,
-                sell_allowed,
-                status,
-                source,
-                restrictions,
-                maker_fee_pct=fee,
-                taker_fee_pct=fee,
-            )
+            rule = parse_gate_open_rule(row if isinstance(row, dict) else {}, market_type=MarketType.SPOT, now_ms=now_ms)
+            fee = parse_float(row.get("fee")) if isinstance(row, dict) else None
+            return self._info_from_rule(rule, maker_fee_pct=fee, taker_fee_pct=fee)
         url = f"https://api.gateio.ws/api/v4/futures/usdt/contracts/{quote(raw)}"
         row = await self._get_json(url)
-        source = "Gate futures contract"
-        status = str(row.get("status", "unknown"))
-        trading = status == "trading" and row.get("in_delisting") is not True
-        restrictions = [] if trading else [f"公开状态为 {status}，delisting={bool(row.get('in_delisting'))}"]
-        contract_size = parse_float(row.get("quanto_multiplier")) or 1.0
-        maker = parse_float(row.get("maker_fee_rate"))
-        taker = parse_float(row.get("taker_fee_rate"))
-        return _PublicMarketInfo(
-            trading,
-            trading,
-            trading,
-            status,
-            source,
-            restrictions,
+        row_dict = row if isinstance(row, dict) else {}
+        rule = parse_gate_open_rule(row_dict, market_type=MarketType.FUTURE, now_ms=now_ms)
+        contract_size = parse_float(row_dict.get("quanto_multiplier")) or 1.0
+        maker = parse_float(row_dict.get("maker_fee_rate"))
+        taker = parse_float(row_dict.get("taker_fee_rate"))
+        return self._info_from_rule(
+            rule,
             maker_fee_pct=maker * 100 if maker is not None else None,
             taker_fee_pct=taker * 100 if taker is not None else None,
             contract_size_multiplier=contract_size,
+            mark_price=parse_float(row_dict.get("mark_price")),
+            index_price=parse_float(row_dict.get("index_price")),
         )
 
     async def _info_bitget(self, market: MarketSnapshot) -> _PublicMarketInfo:
@@ -1302,8 +1509,6 @@ class TradeAvailabilityService:
             url = f"https://api.bitget.com/api/v2/spot/public/symbols?symbol={quote(market.raw_symbol)}"
             payload = await self._get_json(url)
             row = self._find(payload.get("data", []), "symbol", market.raw_symbol)
-            status_field = "status"
-            expected = "online"
             source = "Bitget spot symbols"
         else:
             url = (
@@ -1312,23 +1517,15 @@ class TradeAvailabilityService:
             )
             payload = await self._get_json(url)
             row = self._find(payload.get("data", []), "symbol", market.raw_symbol)
-            status_field = "symbolStatus"
-            expected = "normal"
             source = "Bitget futures contracts"
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
-        status = str(row.get(status_field, "unknown"))
-        trading = status == expected
-        restrictions = [] if trading else [f"公开状态为 {status}"]
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        rule = parse_bitget_open_rule(row, market_type=market.market_type, now_ms=now_ms)
         maker = parse_float(row.get("makerFeeRate"))
         taker = parse_float(row.get("takerFeeRate"))
-        return _PublicMarketInfo(
-            trading,
-            trading,
-            trading,
-            status,
-            source,
-            restrictions,
+        return self._info_from_rule(
+            rule,
             maker_fee_pct=maker * 100 if maker is not None else None,
             taker_fee_pct=taker * 100 if taker is not None else None,
         )
@@ -1373,19 +1570,13 @@ class TradeAvailabilityService:
         row = self._find(payload.get("symbols", []), "symbol", market.raw_symbol)
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
-        status = str(row.get("status", "UNKNOWN"))
-        trading = status == "TRADING"
-        restrictions = [] if trading else [f"公开状态为 {status}"]
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        rule = parse_aster_open_rule(row, market_type=market.market_type, now_ms=now_ms)
         volume = parse_float(ticker.get("quoteVolume")) if isinstance(ticker, dict) else None
         funding = parse_float(premium.get("lastFundingRate"))
         interval = parse_float(row.get("fundingIntervalHours"))
-        return _PublicMarketInfo(
-            trading,
-            trading,
-            trading,
-            status,
-            source,
-            restrictions,
+        return self._info_from_rule(
+            rule,
             volume_24h_usdt=volume,
             funding_rate_pct=funding * 100 if funding is not None else None,
             funding_interval_hours=(
@@ -1445,30 +1636,23 @@ class TradeAvailabilityService:
         source = INDEX_SOURCE_LABELS[profile.exchange]
         if row is None:
             return _PublicMarketInfo(False, False, False, "NOT_FOUND", source, ["公开元数据不存在该原始市场"])
-        status = str(row.get("status", "unknown"))
-        frozen = row.get("is_frozen") is True
-        config = row.get("market_config", {}) if isinstance(row.get("market_config"), dict) else {}
-        force_reduce_only = config.get("force_reduce_only") is True
-        trading = status == "active" and not frozen
-        restrictions = []
-        if not trading:
-            restrictions.append(f"公开状态为 {status}，frozen={frozen}")
-        if force_reduce_only:
-            restrictions.append("公开配置 force_reduce_only=true")
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        rule = parse_lighter_open_rule(
+            row,
+            exchange=profile.exchange,
+            market_type=market.market_type,
+            now_ms=now_ms,
+        )
         maker = parse_float(row.get("maker_fee")) if row.get("is_maker_fee_enabled") is not False else 0.0
         taker = parse_float(row.get("taker_fee")) if row.get("is_taker_fee_enabled") is not False else 0.0
         contract_size = parse_float(row.get("multiplier")) or 1.0
-        return _PublicMarketInfo(
-            trading,
-            trading,
-            trading,
-            status,
-            source,
-            restrictions,
-            force_reduce_only=force_reduce_only,
+        return self._info_from_rule(
+            rule,
             maker_fee_pct=maker * 100 if maker is not None else None,
             taker_fee_pct=taker * 100 if taker is not None else None,
             contract_size_multiplier=contract_size,
+            mark_price=parse_float(row.get("mark_price")),
+            index_price=parse_float(row.get("index_price")),
         )
 
 
@@ -1628,22 +1812,62 @@ class TradeAvailabilityMonitor:
                     raise RuntimeError(message)
                 recovered: list[str] = []
                 recovered_actions: list[str] = []
+                next_buy_state = market.buy_open.state
+                next_sell_state = market.sell_open.state
+                next_buy_block_reason = (
+                    market.buy_open.reason_code
+                    if market.buy_open.state == TradeAvailabilityState.BLOCKED
+                    else None
+                )
+                next_sell_block_reason = (
+                    market.sell_open.reason_code
+                    if market.sell_open.state == TradeAvailabilityState.BLOCKED
+                    else None
+                )
+                in_dynamic_cooldown = (
+                    watch.last_notified_at is not None
+                    and (now - watch.last_notified_at).total_seconds() < OPEN_GATE_MONITOR_RECOVERY_COOLDOWN_SECONDS
+                )
+
+                def _dynamic_recovery_ready(prev_reason: str | None, headroom: float | None) -> bool:
+                    if prev_reason == CODE_PRICE_LIMIT_BLOCKED:
+                        if headroom is not None and headroom < OPEN_GATE_MONITOR_RECOVERY_HEADROOM_PCT:
+                            return False
+                        return not in_dynamic_cooldown
+                    if prev_reason in {CODE_OI_CAP_BLOCKED, "OPEN_INTEREST_CAP"}:
+                        if (
+                            market.open_interest_ratio_pct is not None
+                            and market.open_interest_ratio_pct > OPEN_GATE_MONITOR_RECOVERY_OI_RATIO_PCT
+                        ):
+                            return False
+                        return not in_dynamic_cooldown
+                    return True
+
                 if (
                     watch.monitor_buy
                     and watch.last_buy_state is not None
                     and watch.last_buy_state != TradeAvailabilityState.AVAILABLE
                     and market.buy_open.state == TradeAvailabilityState.AVAILABLE
                 ):
-                    recovered.append("buy")
-                    recovered_actions.append("buy_open")
+                    if _dynamic_recovery_ready(watch.last_buy_block_reason, market.buy_limit_headroom_pct):
+                        recovered.append("buy")
+                        recovered_actions.append("buy_open")
+                    else:
+                        # 仍在限价/OI 恢复迟滞带或 600s 冷却内：保留原 BLOCKED 态与原因，避免临界震荡刷屏
+                        next_buy_state = watch.last_buy_state
+                        next_buy_block_reason = watch.last_buy_block_reason
                 if (
                     watch.monitor_sell
                     and watch.last_sell_state is not None
                     and watch.last_sell_state != TradeAvailabilityState.AVAILABLE
                     and market.sell_open.state == TradeAvailabilityState.AVAILABLE
                 ):
-                    recovered.append("sell")
-                    recovered_actions.append("sell_open")
+                    if _dynamic_recovery_ready(watch.last_sell_block_reason, market.sell_limit_headroom_pct):
+                        recovered.append("sell")
+                        recovered_actions.append("sell_open")
+                    else:
+                        next_sell_state = watch.last_sell_state
+                        next_sell_block_reason = watch.last_sell_block_reason
                 if (
                     watch.market_type == MarketType.FUTURE
                     and watch.last_buy_reduce_only_state is not None
@@ -1683,10 +1907,12 @@ class TradeAvailabilityMonitor:
                 )
                 updated = watch.model_copy(
                     update={
-                        "last_buy_state": market.buy_open.state,
-                        "last_sell_state": market.sell_open.state,
+                        "last_buy_state": next_buy_state,
+                        "last_sell_state": next_sell_state,
                         "last_buy_reduce_only_state": market.buy_reduce_only.state,
                         "last_sell_reduce_only_state": market.sell_reduce_only.state,
+                        "last_buy_block_reason": next_buy_block_reason,
+                        "last_sell_block_reason": next_sell_block_reason,
                         "last_checked_at": now,
                         "last_notified_at": now if event else watch.last_notified_at,
                         "last_error": None,

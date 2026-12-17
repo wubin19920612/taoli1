@@ -503,3 +503,44 @@
   flex-wrap: wrap;
   gap: 6px;
 }
+
+.triage-open-gate-strip {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--triage-border);
+  background: var(--triage-subtle);
+  font-size: 12px;
+}
+
+.triage-open-gate-strip.is-blocked {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.triage-open-gate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.triage-open-gate-legs {
+  display: grid;
+  gap: 4px;
+}
+
+.triage-open-gate-leg {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.triage-open-gate-meta {
+  color: var(--triage-muted);
+}

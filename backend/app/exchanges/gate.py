@@ -15,6 +15,7 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_gate_open_rule
 
 
 class GateAdapter(ExchangeAdapter):
@@ -25,6 +26,7 @@ class GateAdapter(ExchangeAdapter):
         self.bbo_runtime = bbo_runtime
         self.batch_quotes_executable = batch_quotes_executable
         self._contract_multipliers: dict[str, float] = {}
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
 
     def _cache_contract_multiplier(self, contract: str, value: float | None) -> float | None:
         if value is None or not math.isfinite(value) or value <= 0:
@@ -254,6 +256,8 @@ class GateAdapter(ExchangeAdapter):
         if not isinstance(data, list):
             return {}
         info: dict[str, dict] = {}
+        open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        now_ms = int(utc_now().timestamp() * 1000)
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -262,4 +266,9 @@ class GateAdapter(ExchangeAdapter):
                 continue
             info[name] = item
             self._cache_contract_multiplier(str(name), parse_float(item.get("quanto_multiplier")))
+            rule = parse_gate_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+            if rule.raw_symbol:
+                open_rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
+        if open_rules:
+            self._open_rules = open_rules
         return info

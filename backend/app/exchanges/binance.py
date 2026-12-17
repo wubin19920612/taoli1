@@ -10,6 +10,7 @@ from app.exchanges.base import (
 )
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_binance_open_rule
 
 
 class _ContractMultipliers(dict[str, float]):
@@ -25,6 +26,10 @@ class BinanceAdapter(ExchangeAdapter):
     name = "binance"
     spot_base_url = "https://data-api.binance.vision"
     futures_base_url = "https://fapi.binance.com"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.spot_base_url}/api/v3/ticker/bookTicker")
@@ -91,6 +96,8 @@ class BinanceAdapter(ExchangeAdapter):
             return {}
         rows = payload.get("symbols", []) if isinstance(payload, dict) else []
         multipliers = _ContractMultipliers()
+        open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        now_ms = int(utc_now().timestamp() * 1000)
         for item in rows if isinstance(rows, list) else []:
             if not isinstance(item, dict) or not item.get("symbol"):
                 continue
@@ -98,6 +105,9 @@ class BinanceAdapter(ExchangeAdapter):
             if not contract_type:
                 continue
             symbol = str(item["symbol"])
+            rule = parse_binance_open_rule(item, market_type=MarketType.FUTURE, now_ms=now_ms)
+            if rule.raw_symbol:
+                open_rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
             if item.get("status") != "TRADING":
                 if contract_type == "TRADIFI_PERPETUAL":
                     multipliers.inactive_tradfi_symbols.add(symbol)
@@ -106,6 +116,8 @@ class BinanceAdapter(ExchangeAdapter):
             underlying = item.get("underlyingType")
             if contract_type == "TRADIFI_PERPETUAL" and isinstance(underlying, str) and underlying.strip():
                 multipliers.tradfi_underlying_types[symbol] = underlying.strip().upper()
+        if open_rules:
+            self._open_rules = open_rules
         return multipliers
 
     async def fetch_trading_schedule(self) -> dict:

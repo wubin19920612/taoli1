@@ -52,6 +52,7 @@ import {
   type TriageEquilibriumPreset,
   type TriageEquilibriumReverseTarget,
   type TriageMuteItem,
+  type TriageOpenGateLeg,
   type TriageSignalItem,
   type VenueAnchorEntry
 } from "../api/triage";
@@ -139,6 +140,26 @@ function fmtAgeMs(ms: number | null | undefined): string {
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
+
+function fmtGatePrice(v: number | null | undefined): string {
+  if (typeof v !== "number" || !Number.isFinite(v)) return "—";
+  if (v === 0) return "0";
+  const abs = Math.abs(v);
+  if (abs >= 1000) return v.toFixed(2);
+  if (abs >= 1) return Number(v.toPrecision(6)).toString();
+  if (abs >= 1e-6) {
+    const decimals = Math.min(8, Math.max(4, Math.ceil(-Math.log10(abs)) + 4));
+    return v.toFixed(decimals).replace(/0+$/, "").replace(/\.$/, "");
+  }
+  return v.toPrecision(5);
+}
+
+const OPEN_GATE_STATE_META: Record<TriageOpenGateLeg["state"], { text: string; color: string }> = {
+  available: { text: "公开可开", color: "green" },
+  tight: { text: "贴墙预警", color: "orange" },
+  blocked: { text: "禁开阻断", color: "red" },
+  unknown: { text: "待核实", color: "default" }
+};
 
 function parsePositiveInt(raw: string | null): number | null {
   if (!raw) return null;
@@ -1606,6 +1627,66 @@ export function TriagePage() {
                     <span>卖腿深度 <strong>{fmtUsd(dossier.depth_ladder.sell_depth_usdt)}</strong></span>
                     <span>买/卖延迟 <strong>{fmtAgeMs(dossier.depth_ladder.buy_book_age_ms)} / {fmtAgeMs(dossier.depth_ladder.sell_book_age_ms)}</strong></span>
                   </div>
+                  {dossier.open_gate ? (
+                    <div
+                      className={`triage-open-gate-strip${dossier.open_gate.blocked ? " is-blocked" : ""}`}
+                      data-testid="triage-open-gate-strip"
+                    >
+                      <div className="triage-open-gate-head">
+                        <span>开仓门禁与限价保护带</span>
+                        <Space size={4}>
+                          {dossier.open_gate.status === "degraded" ? (
+                            <Tooltip title={dossier.open_gate.error || "实时权威限价探针降级，当前按缓存规则/公式判定"}>
+                              <Tag color="orange">限价探针降级</Tag>
+                            </Tooltip>
+                          ) : null}
+                          <Tag color={dossier.open_gate.blocked ? "red" : "green"}>
+                            {dossier.open_gate.blocked ? "存在禁开阻断" : "双腿公开未见阻断"}
+                          </Tag>
+                        </Space>
+                      </div>
+                      <div className="triage-open-gate-legs">
+                        {(
+                          [
+                            { label: "买腿开多", leg: dossier.open_gate.buy_leg },
+                            { label: "卖腿开空", leg: dossier.open_gate.sell_leg }
+                          ] as const
+                        ).map(({ label, leg }) => {
+                          const meta = OPEN_GATE_STATE_META[leg.state] ?? OPEN_GATE_STATE_META.unknown;
+                          return (
+                            <div key={`${label}-${leg.exchange}-${leg.raw_symbol}`} className="triage-open-gate-leg">
+                              <span>
+                                <strong>{label}</strong> {leg.exchange}
+                              </span>
+                              <Tooltip title={leg.detail || leg.title}>
+                                <Tag color={meta.color}>{meta.text}</Tag>
+                              </Tooltip>
+                              {leg.state !== "available" && leg.title ? <span>{leg.title}</span> : null}
+                              {typeof leg.limit_price === "number" ? (
+                                <span className="triage-open-gate-meta">
+                                  {leg.side === "buy" ? "buyLmt" : "sellLmt"}{" "}
+                                  <strong>{fmtGatePrice(leg.limit_price)}</strong>
+                                  {typeof leg.headroom_pct === "number" ? (
+                                    <>（余量 <strong>{fmtSignedPct(leg.headroom_pct, 2)}</strong>）</>
+                                  ) : null}
+                                </span>
+                              ) : null}
+                              {typeof leg.oi_ratio_pct === "number" ? (
+                                <span className="triage-open-gate-meta">
+                                  OI 上限 <strong>{leg.oi_ratio_pct.toFixed(1)}%</strong>
+                                </span>
+                              ) : null}
+                              {leg.source ? (
+                                <Tooltip title={leg.source}>
+                                  <Tag>{leg.authoritative ? "权威实时" : "规则/公式"}</Tag>
+                                </Tooltip>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
                   <Table
                     size="small"
                     pagination={false}

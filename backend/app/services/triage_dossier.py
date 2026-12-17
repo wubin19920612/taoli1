@@ -48,6 +48,11 @@ from app.services.big_spread_alert import (
 from app.services.data_filters import ignored_exchange_set
 from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
+from app.services.exchange_open_gate import (
+    ExchangeOpenGateIndex,
+    LivePriceLimitSnapshot,
+    RouteOpenGateReport,
+)
 from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
 from app.services.funding_arbitrage import build_funding_arbitrage_preview
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
@@ -173,6 +178,8 @@ class _DossierBaseEvidence:
     regime_code: str
     regime_dict: dict[str, Any]
     ladder_funding_label: str
+    open_gate_dict: dict[str, Any] | None = None
+    reverse_open_gate_block_reason: str = ""
 
 
 class TriageDossierService:
@@ -190,12 +197,14 @@ class TriageDossierService:
         delisting_index: DelistingContextIndex | None = None,
         premium_funding_memory: RollingPremiumFundingMemory | None = None,
         funding_rule_index: FundingRuleChangeIndex | None = None,
+        open_gate_index: ExchangeOpenGateIndex | None = None,
     ) -> None:
         self.baseline = baseline
         self.event_intel = event_intel
         self.delisting_index = delisting_index
         self.premium_funding_memory = premium_funding_memory
         self.funding_rule_index = funding_rule_index
+        self.open_gate_index = open_gate_index
         self.excluded_signal_exchanges = frozenset(
             ex.strip().lower() for ex in excluded_signal_exchanges if ex and ex.strip()
         )
@@ -822,11 +831,42 @@ class TriageDossierService:
             except Exception as exc:  # noqa: BLE001
                 return "degraded", [], True, f"Astro 卡片列表异常: {type(exc).__name__}"
 
+        open_gate_idx: ExchangeOpenGateIndex | None = (
+            self.open_gate_index or getattr(app_state, "exchange_open_gate", None)
+        )
+
+        async def _load_open_gate() -> tuple[str, LivePriceLimitSnapshot | None, LivePriceLimitSnapshot | None, str]:
+            if open_gate_idx is None:
+                return "unavailable", None, None, "开仓门禁索引未初始化"
+            try:
+                b_probe, s_probe = await asyncio.wait_for(
+                    open_gate_idx.probe_route_live(
+                        buy_exchange=spec.buy_exchange,
+                        buy_market_type=spec.buy_market_type,
+                        buy_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
+                        sell_exchange=spec.sell_exchange,
+                        sell_market_type=spec.sell_market_type,
+                        sell_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
+                        buy_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
+                        sell_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
+                        force_refresh=force_refresh,
+                        timeout_seconds=1.2,
+                        now=now,
+                    ),
+                    timeout=1.4,
+                )
+                return "ok", b_probe, s_probe, ""
+            except TimeoutError:
+                return "degraded", None, None, "实时限价探针超时(1.4s)，已回退本地规则评估"
+            except Exception as exc:  # noqa: BLE001
+                return "degraded", None, None, f"实时限价探针降级: {type(exc).__name__}"
+
         tasks = [
             asyncio.create_task(_load_depth()),
             asyncio.create_task(_load_history()),
             asyncio.create_task(_load_news()),
             asyncio.create_task(_load_astro()),
+            asyncio.create_task(_load_open_gate()),
         ]
         done, pending = await asyncio.wait(tasks, timeout=self._total_budget)
         for p in pending:
@@ -854,6 +894,9 @@ class TriageDossierService:
         )
         news_status, news_items, delist_flag, news_err = _unpack(tasks[2], ("degraded", [], None, "超过研判总预算"))
         astro_status, astro_pairs, hl_gc_supported, astro_err = _unpack(tasks[3], ("degraded", [], True, "超过研判总预算"))
+        open_gate_probe_status, og_buy_probe, og_sell_probe, og_probe_err = _unpack(
+            tasks[4], ("degraded", None, None, "超过研判总预算，已回退本地规则评估")
+        )
 
         # 优先采用无截断轻 K 线历史 P50（或冷启动/基线缺失时回退历史库 P50），消除左截断内存基线与历史图/平衡点卡口径冲突
         hist_stats = hist_data.get("stats") or {}
@@ -1048,11 +1091,92 @@ class TriageDossierService:
                             "bExPosition": card.get("bExPosition"),
                         })
 
-        # 区块 1：结论与红绿灯（汇总所有硬红灯、套利结构判别与软提醒）
+        # 区块 1 之前：用同次 depth20 顶档价（降级回退快照）完成正向与反手方向性开仓门禁最终核算
+        open_gate_report: RouteOpenGateReport | None = None
+        reverse_open_gate_block_reason = ""
+        if open_gate_idx is not None:
+            ref_buy_ask = (
+                ladder.top_buy_ask
+                if (ladder is not None and ladder.top_buy_ask is not None)
+                else (opp.buy_ask if opp is not None else (buy_leg.ask if buy_leg is not None else None))
+            )
+            ref_sell_bid = (
+                ladder.top_sell_bid
+                if (ladder is not None and ladder.top_sell_bid is not None)
+                else (opp.sell_bid if opp is not None else (sell_leg.bid if sell_leg is not None else None))
+            )
+            open_gate_report = open_gate_idx.evaluate_route(
+                buy_exchange=spec.buy_exchange,
+                buy_market_type=spec.buy_market_type,
+                buy_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
+                buy_ask=ref_buy_ask,
+                sell_exchange=spec.sell_exchange,
+                sell_market_type=spec.sell_market_type,
+                sell_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
+                sell_bid=ref_sell_bid,
+                buy_market=buy_leg,
+                sell_market=sell_leg,
+                buy_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
+                sell_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
+                buy_probe=og_buy_probe,
+                sell_probe=og_sell_probe,
+                buy_premium_pct=regime.buy_leg.premium_pct,
+                buy_premium_peak_60m_pct=regime.buy_leg.premium_peak_60m_pct,
+                sell_premium_pct=regime.sell_leg.premium_pct,
+                sell_premium_peak_60m_pct=regime.sell_leg.premium_peak_60m_pct,
+                now=now,
+            )
+            if open_gate_probe_status != "ok" and og_probe_err:
+                open_gate_report = RouteOpenGateReport(
+                    status="degraded",
+                    buy_leg=open_gate_report.buy_leg,
+                    sell_leg=open_gate_report.sell_leg,
+                    fetched_at_ms=open_gate_report.fetched_at_ms,
+                    error=og_probe_err,
+                )
+            # 零额外网络开销复核反手方向（原卖腿改开多用 sell_probe，原买腿改开空用 buy_probe）
+            rev_buy_ask = (
+                ladder.reverse_top_buy_ask
+                if (ladder is not None and ladder.reverse_top_buy_ask is not None)
+                else (sell_leg.ask if sell_leg is not None else None)
+            )
+            rev_sell_bid = (
+                ladder.reverse_top_sell_bid
+                if (ladder is not None and ladder.reverse_top_sell_bid is not None)
+                else (buy_leg.bid if buy_leg is not None else None)
+            )
+            rev_gate = open_gate_idx.evaluate_route(
+                buy_exchange=spec.sell_exchange,
+                buy_market_type=spec.sell_market_type,
+                buy_raw_symbol=(opp.sell_raw_symbol if opp else spec.sell_raw_symbol) or (sell_leg.raw_symbol if sell_leg else None),
+                buy_ask=rev_buy_ask,
+                sell_exchange=spec.buy_exchange,
+                sell_market_type=spec.buy_market_type,
+                sell_raw_symbol=(opp.buy_raw_symbol if opp else spec.buy_raw_symbol) or (buy_leg.raw_symbol if buy_leg else None),
+                sell_bid=rev_sell_bid,
+                buy_market=sell_leg,
+                sell_market=buy_leg,
+                buy_dex=(opp.sell_dex if opp else spec.sell_hl_dex) or (sell_leg.dex if sell_leg else None),
+                sell_dex=(opp.buy_dex if opp else spec.buy_hl_dex) or (buy_leg.dex if buy_leg else None),
+                buy_probe=og_sell_probe,
+                sell_probe=og_buy_probe,
+                now=now,
+                include_volatile_warning=False,
+            )
+            if rev_gate.is_blocked:
+                reverse_open_gate_block_reason = f"反手方向命中交易所开仓门禁：{rev_gate.block_summary()}"
+
+        # 区块 1：结论与红绿灯（汇总所有硬红灯、开仓门禁、套利结构判别与软提醒）
         hard_flags: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity == "hard"]
         soft_warnings: list[dict[str, Any]] = [f.to_dict() for f in intel_ctx.red_flags if f.severity != "hard"]
         if delist_flag is not None:
             soft_warnings.insert(0, delist_flag)
+        if open_gate_report is not None:
+            for og_hard in reversed(open_gate_report.hard_flags()):
+                hard_flags.insert(0, og_hard)
+            insert_pos = 1 if (soft_warnings and soft_warnings[0].get("code") == "DELISTING_ANNOUNCED") else 0
+            for og_warn in reversed(open_gate_report.soft_warnings()):
+                soft_warnings.insert(insert_pos, og_warn)
         if regime.code == "PRICED_IN_FUNDING_TRAP":
             hard_flags.insert(
                 0,
@@ -1249,6 +1373,8 @@ class TriageDossierService:
             regime_code=regime.code,
             regime_dict=regime.to_dict(),
             ladder_funding_label=regime.ladder_funding_label,
+            open_gate_dict=open_gate_report.to_dict() if open_gate_report is not None else None,
+            reverse_open_gate_block_reason=reverse_open_gate_block_reason,
         )
 
     def _project_dossier(
@@ -1320,6 +1446,16 @@ class TriageDossierService:
                     )
                 eq_dict["warnings"] = list(dict.fromkeys(eq_warnings))
                 eq_dict["rationale"] = list(dict.fromkeys(eq_rationale))
+                if ev.reverse_open_gate_block_reason and isinstance(eq_dict.get("reverse_evaluation"), dict):
+                    eq_dict["reverse_evaluation"]["can_recommend"] = False
+                    rev_note = str(eq_dict["reverse_evaluation"].get("reason") or "")
+                    if ev.reverse_open_gate_block_reason not in rev_note:
+                        eq_dict["reverse_evaluation"]["reason"] = (
+                            f"{ev.reverse_open_gate_block_reason}；{rev_note}"
+                            if rev_note
+                            else ev.reverse_open_gate_block_reason
+                        )
+                    eq_dict["warnings"] = list(dict.fromkeys([*eq_dict["warnings"], ev.reverse_open_gate_block_reason]))
             except Exception as exc:  # noqa: BLE001 - 平衡点降级绝不拖垮 6 区块主研判
                 eq_analysis = None
                 eq_dict = {
@@ -1436,6 +1572,7 @@ class TriageDossierService:
             },
             "equilibrium_analysis": eq_dict,
             "regime_analysis": deepcopy(ev.regime_dict),
+            "open_gate": deepcopy(ev.open_gate_dict),
             "depth_ladder": depth_block,
             "venue_anchor": {
                 "status": "ok" if ev.anchor_has_ladder else "unavailable",

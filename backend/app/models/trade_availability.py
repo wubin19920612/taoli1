@@ -133,6 +133,12 @@ class MarketTradeAvailability(BaseModel):
     fee_note: str = "手续费未计入状态与盘口价格；实际费率取决于账户等级和订单类型"
     market_multiplier: float = Field(default=1.0, gt=0)
     contract_size_multiplier: float = Field(default=1.0, gt=0)
+    buy_limit_price: float | None = None
+    sell_limit_price: float | None = None
+    buy_limit_headroom_pct: float | None = None
+    sell_limit_headroom_pct: float | None = None
+    price_limit_source: str | None = None
+    open_interest_ratio_pct: float | None = Field(default=None, ge=0)
     spot_transfer: SpotTransferAvailability | None = None
     buy_open: TradeActionStatus
     sell_open: TradeActionStatus
@@ -183,6 +189,8 @@ class TradeAvailabilityWatch(BaseModel):
     last_sell_state: TradeAvailabilityState | None = None
     last_buy_reduce_only_state: TradeAvailabilityState | None = None
     last_sell_reduce_only_state: TradeAvailabilityState | None = None
+    last_buy_block_reason: str | None = None
+    last_sell_block_reason: str | None = None
     last_checked_at: datetime | None = None
     last_notified_at: datetime | None = None
     last_error: str | None = None

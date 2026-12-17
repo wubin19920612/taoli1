@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterable
+import logging
+from time import monotonic
 
 from app.exchanges.base import (
     ExchangeAdapter,
@@ -14,6 +16,13 @@ from app.exchanges.base import (
 from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
 from app.models.market import MarketSnapshot, MarketType
 from app.models.orderbook import OrderBookSnapshot
+from app.services.exchange_open_gate import ContractOpenRule, parse_hyperliquid_open_rule
+
+logger = logging.getLogger(__name__)
+HL_OI_CAP_REFRESH_SECONDS = 60.0
+HL_OI_CAP_TIMEOUT_SECONDS = 3.0
+HL_OI_CAP_FAILURE_BACKOFF_SECONDS = 20.0
+HL_OI_CAP_MAX_AGE_SECONDS = 600.0
 
 
 class HyperliquidAdapter(ExchangeAdapter):
@@ -28,6 +37,12 @@ class HyperliquidAdapter(ExchangeAdapter):
         self.market_errors: dict[str, str] = {}
         self._collateral_names: dict[int, str] = {0: "USDC"}
         self._bbo_coins_by_dex: dict[str, set[str]] = {}
+        self._open_rules: dict[tuple[str, str], ContractOpenRule] = {}
+        # 单 DEX 独立记录 (refreshed_mono, capped_set)，严格遵守 600s 超龄失效不洗白
+        self._oi_cap_by_dex: dict[str, tuple[float, set[str]]] = {}
+        self._oi_cap_refreshed_at: float | None = None
+        self._oi_cap_retry_after: float = 0.0
+        self._perp_universe_flags: dict[str, tuple[str, bool]] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload = await self.post_json(self.info_url, {"type": "spotMetaAndAssetCtxs"})
@@ -37,16 +52,24 @@ class HyperliquidAdapter(ExchangeAdapter):
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
         self.market_errors = {}
+        self._perp_universe_flags = {}
         perp_dex_names = await self._fetch_perp_dex_names()
         payload = await self.post_json(self.info_url, {"type": "metaAndAssetCtxs"})
         rows = self._parse_perp_payload(payload)
         if self.bbo_stream is not None:
             self._bbo_coins_by_dex["main"] = {row.raw_symbol for row in rows}
-        predicted_fundings = await self._fetch_predicted_fundings()
+        semaphore = asyncio.Semaphore(self.perp_dex_concurrency)
+
+        async def _fetch_predicted_limited() -> dict[str, dict[str, dict]]:
+            async with semaphore:
+                return await self._fetch_predicted_fundings()
+
+        predicted_fundings, _ = await asyncio.gather(
+            _fetch_predicted_limited(),
+            self._refresh_oi_caps_if_stale(perp_dex_names, semaphore=semaphore),
+        )
 
         if perp_dex_names:
-            semaphore = asyncio.Semaphore(self.perp_dex_concurrency)
-
             async def fetch_limited(dex_name: str) -> list[MarketSnapshot]:
                 async with semaphore:
                     return await self._fetch_perp_dex_rows(dex_name)
@@ -62,6 +85,7 @@ class HyperliquidAdapter(ExchangeAdapter):
                     self._bbo_coins_by_dex[dex_name] = {row.raw_symbol for row in result}
                 rows.extend(result)
 
+        self._rebuild_open_rules()
         rows = self._dedupe_perp_rows_by_market(
             self._attach_predicted_fundings(rows, predicted_fundings)
         )
@@ -71,6 +95,83 @@ class HyperliquidAdapter(ExchangeAdapter):
                 coin for coins in self._bbo_coins_by_dex.values() for coin in coins
             )
         return await self._attach_priority_order_books(rows)
+
+    async def _refresh_oi_caps_if_stale(
+        self,
+        perp_dex_names: list[str],
+        *,
+        semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
+        now_mono = monotonic()
+        if now_mono < self._oi_cap_retry_after:
+            return
+        if (
+            self._oi_cap_refreshed_at is not None
+            and (now_mono - self._oi_cap_refreshed_at) < HL_OI_CAP_REFRESH_SECONDS
+        ):
+            return
+        dexes = ["main", *[d.strip().lower() for d in perp_dex_names if d and d.strip()]]
+        sem = semaphore or asyncio.Semaphore(self.perp_dex_concurrency)
+
+        async def _fetch_one(dex_name: str) -> tuple[str, set[str] | None]:
+            body: dict[str, str] = {"type": "perpsAtOpenInterestCap"}
+            if dex_name != "main":
+                body["dex"] = dex_name
+            async with sem:
+                try:
+                    payload = await asyncio.wait_for(
+                        self.post_json(self.info_url, body),
+                        timeout=HL_OI_CAP_TIMEOUT_SECONDS,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - OI cap 补拉失败设 20s 退避且不洗白单 DEX 超龄数据
+                    logger.debug("Hyperliquid OI cap refresh skipped dex=%s: %s", dex_name, type(exc).__name__)
+                    return dex_name, None
+            if not isinstance(payload, list):
+                return dex_name, None
+            return dex_name, {str(item).strip().upper() for item in payload if isinstance(item, str) and item.strip()}
+
+        results = await asyncio.gather(*(_fetch_one(d) for d in dexes), return_exceptions=True)
+        succeeded = 0
+        done_mono = monotonic()
+        for item in results:
+            if isinstance(item, tuple) and item[1] is not None:
+                self._oi_cap_by_dex[item[0]] = (done_mono, item[1])
+                succeeded += 1
+        if succeeded == len(dexes) and dexes:
+            self._oi_cap_refreshed_at = done_mono
+            self._oi_cap_retry_after = 0.0
+        elif succeeded > 0:
+            # 部分 DEX 失败：已成功 DEX 已更新时间戳，同时对失败 DEX 走 20s 退避防每拍连撞超时
+            self._oi_cap_retry_after = done_mono + HL_OI_CAP_FAILURE_BACKOFF_SECONDS
+        else:
+            self._oi_cap_retry_after = done_mono + HL_OI_CAP_FAILURE_BACKOFF_SECONDS
+
+    def _rebuild_open_rules(self) -> None:
+        if not self._perp_universe_flags:
+            return
+        now_ms = int(utc_now().timestamp() * 1000)
+        now_mono = monotonic()
+        rules: dict[tuple[str, str], ContractOpenRule] = {}
+        for raw_up, (dex, is_delisted) in self._perp_universe_flags.items():
+            entry = self._oi_cap_by_dex.get(dex)
+            if entry is not None and (now_mono - entry[0]) <= HL_OI_CAP_MAX_AGE_SECONDS:
+                capped = entry[1]
+            else:
+                capped = set()
+            bare = raw_up.split(":", 1)[-1]
+            at_cap = raw_up in capped or bare in capped or (dex != "main" and f"{dex.upper()}:{bare}" in capped)
+            rule = parse_hyperliquid_open_rule(
+                raw_symbol=raw_up,
+                dex=dex,
+                is_delisted=is_delisted,
+                at_oi_cap=at_cap,
+                now_ms=now_ms,
+            )
+            rules[(MarketType.FUTURE.value, rule.raw_symbol)] = rule
+        if rules:
+            self._open_rules = rules
 
     async def fetch_order_book(
         self,
@@ -389,9 +490,13 @@ class HyperliquidAdapter(ExchangeAdapter):
         for asset, item in zip(universe, contexts):
             if not isinstance(asset, dict):
                 continue
-            if asset.get("isDelisted") is True:
-                continue
             raw_coin = str(asset.get("name", "")).strip()
+            is_delisted = asset.get("isDelisted") is True
+            if raw_coin and not raw_coin.startswith("@") and "/" not in raw_coin:
+                dex_for_rule = raw_coin.split(":", 1)[0].strip().lower() if ":" in raw_coin else "main"
+                self._perp_universe_flags[raw_coin.upper()] = (dex_for_rule, is_delisted)
+            if is_delisted:
+                continue
             if not raw_coin or raw_coin.startswith("@") or "/" in raw_coin:
                 continue
             base_coin = raw_coin.split(":", 1)[1] if ":" in raw_coin else raw_coin

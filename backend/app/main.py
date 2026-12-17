@@ -121,6 +121,7 @@ from app.services.astro_drafts import AstroDraftStore
 from app.services.arb_regime_analyzer import FundingRuleChangeIndex, RollingPremiumFundingMemory
 from app.services.delisting_context import DelistingContextIndex
 from app.services.event_intel_context import EventIntelContextReader
+from app.services.exchange_open_gate import ExchangeOpenGateIndex
 from app.services.fake_opportunity import FakeOpportunityScorer
 from app.services.semi_signal_engine import (
     RollingSpreadBaseline,
@@ -1388,6 +1389,7 @@ def create_app(
         app.state.delisting_context = DelistingContextIndex()
         app.state.premium_funding_memory = RollingPremiumFundingMemory()
         app.state.funding_rule_index = FundingRuleChangeIndex()
+        app.state.exchange_open_gate = ExchangeOpenGateIndex()
         app.state.triage_dossier_service = TriageDossierService(
             baseline=app.state.semi_spread_baseline,
             event_intel=app.state.event_intel_context,
@@ -1395,6 +1397,7 @@ def create_app(
             delisting_index=app.state.delisting_context,
             premium_funding_memory=app.state.premium_funding_memory,
             funding_rule_index=app.state.funding_rule_index,
+            open_gate_index=app.state.exchange_open_gate,
         )
         app.state.semi_signal_engine = SemiSignalEngine(
             baseline=app.state.semi_spread_baseline,
@@ -1405,6 +1408,7 @@ def create_app(
             delisting_index=app.state.delisting_context,
             premium_funding_memory=app.state.premium_funding_memory,
             funding_rule_index=app.state.funding_rule_index,
+            open_gate_index=app.state.exchange_open_gate,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1804,6 +1808,7 @@ def create_app(
                 market_validation=app.state.market_validation,
                 snapshot_slots=snapshot_slots,
                 risk_settings_timeout_seconds=app_settings.collector_risk_settings_timeout_seconds,
+                open_gate_index=app.state.exchange_open_gate,
             )
             app.state.market_collector = collector
             shadow_consumer = None
@@ -1848,6 +1853,7 @@ def create_app(
                                 raise
                             except Exception:
                                 logger.exception("semi-signal-loop announcement context refresh failed")
+                            app.state.exchange_open_gate.sync_from_adapters(exchange_adapters)
                             app.state.semi_signal_engine.observe_markets(markets, risk, now=now)
                             if app_settings.semi_auto_push_enabled:
                                 try:
@@ -2056,6 +2062,7 @@ def create_app(
                     "pair_spread_funding_recorder",
                     "trade_availability_service",
                     "hyperliquid_trade_status_service",
+                    "exchange_open_gate",
                     "account_connection_service",
                     "instrument_market_cap_service",
                     "instrument_statistics_service",

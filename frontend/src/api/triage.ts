@@ -517,6 +517,33 @@ export interface TriageAstroContextBlock {
   recommended_params: RecommendedAstroParams | null;
 }
 
+export interface TriageOpenGateLeg {
+  exchange: string;
+  market_type: string;
+  raw_symbol: string;
+  side: "buy" | "sell";
+  state: "available" | "tight" | "blocked" | "unknown";
+  reason_code: string;
+  title: string;
+  detail: string;
+  reference_price: number | null;
+  limit_price: number | null;
+  headroom_pct: number | null;
+  oi_ratio_pct: number | null;
+  is_reduce_only_only: boolean;
+  authoritative: boolean;
+  source: string;
+}
+
+export interface TriageOpenGateBlock {
+  status: TriageSectionStatus;
+  fetched_at_ms: number;
+  error: string;
+  blocked: boolean;
+  buy_leg: TriageOpenGateLeg;
+  sell_leg: TriageOpenGateLeg;
+}
+
 export interface TriageDossierResponse {
   generated_at_ms: number;
   quote_age_ms: number | null;
@@ -551,6 +578,7 @@ export interface TriageDossierResponse {
   };
   equilibrium_analysis?: TriageEquilibriumAnalysis | null;
   regime_analysis?: TriageRegimeAnalysis | null;
+  open_gate?: TriageOpenGateBlock | null;
   depth_ladder: TriageDepthBlock;
   venue_anchor: TriageVenueAnchorBlock;
   spread_history: TriageSpreadHistoryBlock;

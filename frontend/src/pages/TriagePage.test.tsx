@@ -1679,4 +1679,79 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       expect(screen.getAllByText(/已禁清（占位值，不触发自动平仓）/).length).toBeGreaterThanOrEqual(2);
     });
   });
+
+  it("renders open_gate directional protection strip with blocked/tight badges and price limits", async () => {
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        verdict: {
+          ...makeDossier().verdict,
+          level: "RED_BLOCKED",
+          label: "命中 2 条硬红灯（不建议盲开）",
+          hard_flags: [
+            {
+              code: "DIRECTIONAL_REDUCE_ONLY",
+              severity: "hard",
+              title: "买腿 binance 禁开多(仅减仓)",
+              detail: "Binance POSITION_RISK_CONTROL(LONG)：禁止开多，仅允许减仓"
+            },
+            {
+              code: "PRICE_LIMIT_BLOCKED",
+              severity: "hard",
+              title: "卖腿 bybit 卖价触及跌停限价墙",
+              detail: "卖一价 0.0003910 已贴近/突破卖价下限 0.0003918（余量 -0.20%）"
+            }
+          ]
+        },
+        open_gate: {
+          status: "ok",
+          fetched_at_ms: NOW_MS,
+          error: "",
+          blocked: true,
+          buy_leg: {
+            exchange: "binance",
+            market_type: "future",
+            raw_symbol: "NOTUSDT",
+            side: "buy",
+            state: "blocked",
+            reason_code: "DIRECTIONAL_REDUCE_ONLY",
+            title: "禁开多(仅减仓)",
+            detail: "Binance POSITION_RISK_CONTROL(LONG)：禁止开多，仅允许减仓",
+            reference_price: 0.000405,
+            limit_price: null,
+            headroom_pct: null,
+            oi_ratio_pct: null,
+            is_reduce_only_only: true,
+            authoritative: false,
+            source: "Binance futures exchangeInfo"
+          },
+          sell_leg: {
+            exchange: "bybit",
+            market_type: "future",
+            raw_symbol: "NOTUSDT",
+            side: "sell",
+            state: "blocked",
+            reason_code: "PRICE_LIMIT_BLOCKED",
+            title: "卖价触及跌停限价墙",
+            detail: "卖一价 0.0003910 触及 sellLmt 0.0003918",
+            reference_price: 0.000391,
+            limit_price: 0.0003918,
+            headroom_pct: -0.205,
+            oi_ratio_pct: null,
+            is_reduce_only_only: false,
+            authoritative: true,
+            source: "Bybit price-limit"
+          }
+        }
+      })
+    );
+
+    render(<TriagePage />);
+    const strip = await screen.findByTestId("triage-open-gate-strip");
+    expect(within(strip).getByText("开仓门禁与限价保护带")).toBeTruthy();
+    expect(within(strip).getByText("存在禁开阻断")).toBeTruthy();
+    expect(within(strip).getByText("禁开多(仅减仓)")).toBeTruthy();
+    expect(within(strip).getByText("0.0003918")).toBeTruthy();
+    expect(within(strip).getByText("-0.20%")).toBeTruthy();
+    expect(within(strip).getByText("权威实时")).toBeTruthy();
+  });
 });

@@ -819,6 +819,29 @@ function MarketDiagnosticDetails({
               <TradeActionTile action={market.sell_reduce_only} label="平多" hint="Reduce Only Sell" />
             </> : null}
           </div>
+          {market.buy_limit_price != null ? (
+            <TradeMetric
+              label="买入限价上限 (buyLmt)"
+              value={price(market.buy_limit_price) + (market.buy_limit_headroom_pct != null ? `（余量 ${signedPct(market.buy_limit_headroom_pct, 2)}）` : "")}
+              tone={market.buy_limit_headroom_pct != null && market.buy_limit_headroom_pct <= 0.5 ? "negative" : undefined}
+              tooltip={market.price_limit_source ?? undefined}
+            />
+          ) : null}
+          {market.sell_limit_price != null ? (
+            <TradeMetric
+              label="卖出限价下限 (sellLmt)"
+              value={price(market.sell_limit_price) + (market.sell_limit_headroom_pct != null ? `（余量 ${signedPct(market.sell_limit_headroom_pct, 2)}）` : "")}
+              tone={market.sell_limit_headroom_pct != null && market.sell_limit_headroom_pct <= 0.5 ? "negative" : undefined}
+              tooltip={market.price_limit_source ?? undefined}
+            />
+          ) : null}
+          {market.open_interest_ratio_pct != null ? (
+            <TradeMetric
+              label="平台 OI 上限占比"
+              value={`${market.open_interest_ratio_pct.toFixed(1)}%`}
+              tone={market.open_interest_ratio_pct >= 98 ? "negative" : undefined}
+            />
+          ) : null}
           {issue || watch ? <Button
             size="small" type={watch ? "default" : "primary"}
             icon={watch ? <CloseOutlined /> : <BellOutlined />}
