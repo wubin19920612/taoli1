@@ -39,17 +39,15 @@ class HyperliquidAdapter(ExchangeAdapter):
         self.market_errors = {}
         perp_dex_names = await self._fetch_perp_dex_names()
         payload = await self.post_json(self.info_url, {"type": "metaAndAssetCtxs"})
-        rows = self._parse_perp_payload(payload)
-        if self.bbo_stream is not None:
-            self._bbo_coins_by_dex["main"] = {row.raw_symbol for row in rows}
         predicted_fundings = await self._fetch_predicted_fundings()
 
+        dex_payloads: list[tuple[str, object]] = []
         if perp_dex_names:
             semaphore = asyncio.Semaphore(self.perp_dex_concurrency)
 
-            async def fetch_limited(dex_name: str) -> list[MarketSnapshot]:
+            async def fetch_limited(dex_name: str) -> object:
                 async with semaphore:
-                    return await self._fetch_perp_dex_rows(dex_name)
+                    return await self._fetch_perp_dex_payload(dex_name)
 
             dex_results = await asyncio.gather(
                 *(fetch_limited(dex_name) for dex_name in perp_dex_names),
@@ -58,9 +56,24 @@ class HyperliquidAdapter(ExchangeAdapter):
             for dex_name, result in zip(perp_dex_names, dex_results, strict=True):
                 if isinstance(result, Exception):
                     continue
-                if self.bbo_stream is not None:
-                    self._bbo_coins_by_dex[dex_name] = {row.raw_symbol for row in result}
-                rows.extend(result)
+                dex_payloads.append((dex_name, result))
+
+        if any(
+            (token := self._payload_collateral_token(item)) is not None
+            and token not in self._collateral_names
+            for item in (payload, *(p for _, p in dex_payloads))
+        ):
+            await self._refresh_collateral_names()
+
+        rows = self._parse_perp_payload(payload)
+        if self.bbo_stream is not None:
+            self._bbo_coins_by_dex["main"] = {row.raw_symbol for row in rows}
+
+        for dex_name, dex_payload in dex_payloads:
+            dex_rows = self._parse_perp_payload(dex_payload)
+            if self.bbo_stream is not None:
+                self._bbo_coins_by_dex[dex_name] = {row.raw_symbol for row in dex_rows}
+            rows.extend(dex_rows)
 
         rows = self._dedupe_perp_rows_by_market(
             self._attach_predicted_fundings(rows, predicted_fundings)
@@ -128,9 +141,27 @@ class HyperliquidAdapter(ExchangeAdapter):
             return None
         return base if market_type == MarketType.FUTURE else f"{base}/USDC"
 
+    async def _fetch_perp_dex_payload(self, dex_name: str) -> object:
+        return await self.post_json(self.info_url, {"type": "metaAndAssetCtxs", "dex": dex_name})
+
     async def _fetch_perp_dex_rows(self, dex_name: str) -> list[MarketSnapshot]:
-        payload = await self.post_json(self.info_url, {"type": "metaAndAssetCtxs", "dex": dex_name})
+        payload = await self._fetch_perp_dex_payload(dex_name)
         return self._parse_perp_payload(payload)
+
+    def _payload_collateral_token(self, payload: object) -> int | None:
+        meta, _ = self._split_payload(payload)
+        collateral = meta.get("collateralToken", 0)
+        return collateral if isinstance(collateral, int) and not isinstance(collateral, bool) else None
+
+    async def _refresh_collateral_names(self) -> None:
+        try:
+            payload = await self.post_json(self.info_url, {"type": "spotMeta"})
+        except Exception:  # noqa: BLE001 - collateral lookup is best-effort enrichment.
+            return
+        if isinstance(payload, dict):
+            tokens = payload.get("tokens")
+            if isinstance(tokens, list):
+                self._spot_token_names(tokens)
 
     async def _fetch_predicted_fundings(self) -> dict[str, dict[str, dict]]:
         try:
