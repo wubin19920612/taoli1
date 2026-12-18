@@ -41,6 +41,87 @@ def send_latency_trim_enabled():
     return os.environ.get('CROSSEX_SEND_LATENCY_TRIM', '1') != '0'
 
 
+def ioc_adaptive_pad_enabled():
+    """主线①a INTENT 阶段自适应保护限价垫开关（默认 '1' 开启；设 '0' 退回固定 3bps）。"""
+    return os.environ.get('CROSSEX_IOC_ADAPTIVE_PAD', '1') != '0'
+
+
+def ioc_send_shrink_enabled():
+    """主线①b stage='send' 写 SENT 前原子向下缩量开关（默认 '1' 开启；设 '0' 退回原路径）。"""
+    return os.environ.get('CROSSEX_IOC_SEND_SHRINK', '1') != '0'
+
+
+def maker_prewal_release_enabled():
+    """主线②a/②b maker_open 门禁前置、check_order 去重与零拷贝快照开关（默认 '1' 开启；设 '0' 退回基线）。"""
+    return os.environ.get('CROSSEX_MAKER_PREWAL_RELEASE', '1') != '0'
+
+
+def reconcile_batch_enabled():
+    """主线②c 5s reconcile 三段合批开关（默认 '1' 开启；设 '0' 退回逐条写盘原路径）。"""
+    return os.environ.get('CROSSEX_RECONCILE_BATCH', '1') != '0'
+
+
+def book_skew_diag_enabled():
+    """主线③ open_book_skew_ms 滞后盘口内存分桶诊断开关（默认 '1' 开启；设 '0' 关计数且旁路 gate_lag 阈值）。"""
+    return os.environ.get('CROSSEX_BOOK_SKEW_DIAG', '1') != '0'
+
+
+def _env_clamped_decimal(name, default, minimum, maximum):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    text = raw.strip()
+    if not text or '_' in text:
+        return default
+    with risk_decimal_context():
+        try:
+            val = dec(text)
+        except (ValueError, TypeError, ArithmeticError):
+            return default
+        if not val.is_finite():
+            return default
+        if val < minimum:
+            return minimum
+        if val > maximum:
+            return maximum
+        return val
+
+
+def ioc_pad_share():
+    """D1: 超额余量让渡比例，默认 Decimal('0.35')，硬夹 [0, 0.5]。"""
+    return _env_clamped_decimal('CROSSEX_IOC_PAD_SHARE', Decimal('0.35'), Decimal('0'), Decimal('0.5'))
+
+
+def ioc_pad_max_leg_bps():
+    """D2: 单腿自适应限价垫上限 (bps)，默认 Decimal('20')，硬夹 [3, 25]。"""
+    return _env_clamped_decimal('CROSSEX_IOC_PAD_MAX_LEG_BPS', Decimal('20'), Decimal('3'), Decimal('25'))
+
+
+def ioc_shrink_max_frac():
+    """D3: stage='send' 单次缩量最大降幅，默认 Decimal('0.5')，硬夹 [0, 0.5]。"""
+    return _env_clamped_decimal('CROSSEX_IOC_SHRINK_MAX_FRAC', Decimal('0.5'), Decimal('0'), Decimal('0.5'))
+
+
+def gate_lag_max_skew_ms():
+    """主线③ gate_lag 方向可选拦截阈值 (ms)，默认未设（返回 None）；仅 [10, 500] 且 CROSSEX_BOOK_SKEW_DIAG='1' 生效。"""
+    if not book_skew_diag_enabled():
+        return None
+    raw = os.environ.get('CROSSEX_GATE_LAG_MAX_SKEW_MS')
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or '_' in text:
+        return None
+    with risk_decimal_context():
+        try:
+            val = dec(text)
+        except (ValueError, TypeError, ArithmeticError):
+            return None
+        if not val.is_finite() or val < Decimal('10') or val > Decimal('500'):
+            return None
+        return val
+
+
 _SHARED_PUBLIC_SSL_ENTRY = None
 _SHARED_PUBLIC_SSL_LOCK = threading.Lock()
 _ORIG_SSL_CREATE_DEFAULT_CONTEXT = ssl.create_default_context
