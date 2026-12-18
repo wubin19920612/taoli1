@@ -9048,8 +9048,14 @@ class Engine:
                                         self.alert(_r, details=_d, event_kind=_ek)
                                     if equity_halt and hasattr(self, 'stops') and 'account_equity_drop' not in self.stops.reasons:
                                         self.stops.add('account_equity_drop')
-                            except Exception:
-                                pass
+                            except Exception as restore_err:
+                                try:
+                                    self.store.event(
+                                        'SEG_A_HALT_RESTORE_FAILED',
+                                        dict(error_kind=type(restore_err).__name__),
+                                    )
+                                except Exception:
+                                    pass
                         raise
             finally:
                 tls.alert_buf = prev_buf
@@ -9059,7 +9065,19 @@ class Engine:
                 self._flush_alert_buffer(buf_a, suppress_errors=seg_a_err)
                 if deferred_ext_warns:
                     for _debts in deferred_ext_warns:
-                        self.limits._handle_external_liability_warning(_debts)
+                        if seg_a_err:
+                            try:
+                                self.limits._handle_external_liability_warning(_debts)
+                            except Exception as warn_err:
+                                try:
+                                    self.store.event(
+                                        'EXT_WARN_DEFER_FAILED',
+                                        dict(error_kind=type(warn_err).__name__),
+                                    )
+                                except Exception:
+                                    pass
+                        else:
+                            self.limits._handle_external_liability_warning(_debts)
             if action_a == 'flatten':
                 self.flatten_all('circuit_breaker')
             elif action_a == 'protect':
