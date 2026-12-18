@@ -47,6 +47,7 @@ interface LegTableRow {
   reportedRatePct: number | null;
   projectedRatePct: number | null;
   premiumPct: number | null;
+  premiumSource: string;
   premiumDelta15mPct: number | null;
   premiumDeltaSpanMin: number | null;
   capPct: number | null;
@@ -67,6 +68,54 @@ function isFiniteNum(v: number | null | undefined): v is number {
 function fmtPct(v: number | null | undefined, digits = 2): string {
   if (!isFiniteNum(v)) return "—";
   return `${v >= 0 ? "+" : ""}${v.toFixed(digits)}%`;
+}
+
+function fmtSignedZeroCleanPct(v: number | null | undefined, digits = 3): string {
+  if (!isFiniteNum(v)) return "—";
+  const threshold = 0.5 * 10 ** -digits;
+  if (Math.abs(v) < threshold) {
+    return `${(0).toFixed(digits)}%`;
+  }
+  return `${v > 0 ? "+" : ""}${v.toFixed(digits)}%`;
+}
+
+interface PremiumSourceMeta {
+  label: "原生" | "估";
+  isNative: boolean;
+  tooltip: string;
+}
+
+const PREMIUM_SOURCE_META: Record<string, PremiumSourceMeta> = {
+  exchange_premium: {
+    label: "原生",
+    isNative: true,
+    tooltip: "交易所原生溢价指数（exchange_premium）：交易所直接上报，与资金费率公式同源"
+  },
+  mark_index: {
+    label: "估",
+    isNative: false,
+    tooltip: "估算溢价（mark_index）：由标记价格相对现货指数价差近似推算"
+  },
+  approx_mark_index: {
+    label: "估",
+    isNative: false,
+    tooltip: "估算溢价（approx_mark_index）：由标记价格相对现货指数价差近似估算"
+  },
+  spot_median: {
+    label: "估",
+    isNative: false,
+    tooltip: "估算溢价（spot_median）：由合约中间价相对同标的现货中位价近似估算"
+  },
+  peer_index_fallback: {
+    label: "估",
+    isNative: false,
+    tooltip: "估算溢价（peer_index_fallback）：由合约中间价相对跨所参考指数中位价近似估算"
+  }
+};
+
+function resolvePremiumSourceMeta(source: string): PremiumSourceMeta | null {
+  const key = source.trim().toLowerCase();
+  return PREMIUM_SOURCE_META[key] ?? null;
 }
 
 function fmtClockHm(ms: number | null | undefined): string {
@@ -102,7 +151,7 @@ function buildLegRow(
   const side: "long" | "short" = key === "buy" ? "long" : "short";
   const marketType = eqLeg?.market_type ?? regLeg?.market_type ?? fallbackMarketType;
   const isSpot = marketType === "spot";
-  const projected = eqLeg
+  const projected = isFiniteNum(eqLeg?.projected_current_rate_pct)
     ? eqLeg.projected_current_rate_pct
     : regLeg?.effective_funding_rate_pct ?? (isSpot ? 0 : fallbackRate ?? null);
   const reported = eqLeg?.reported_rate_pct ?? regLeg?.raw_funding_rate_pct ?? (isSpot ? 0 : fallbackRate ?? null);
@@ -114,6 +163,21 @@ function buildLegRow(
     || (isFiniteNum(projected) && isFiniteNum(capPct) && capPct > 0 && projected >= capPct - 0.02)
     || (isFiniteNum(projected) && isFiniteNum(floorPct) && floorPct < 0 && projected <= floorPct + 0.02)
   );
+  let premiumPct: number | null = isSpot ? 0 : null;
+  let premiumSource = isSpot ? "spot" : "";
+  if (isSpot) {
+    premiumPct = 0;
+    premiumSource = "spot";
+  } else if (isFiniteNum(regLeg?.premium_pct)) {
+    premiumPct = regLeg.premium_pct;
+    premiumSource = regLeg.premium_source ?? "";
+  } else if (isFiniteNum(eqLeg?.premium_index_pct)) {
+    premiumPct = eqLeg.premium_index_pct;
+    premiumSource = eqLeg.premium_source ?? "";
+  } else {
+    premiumPct = null;
+    premiumSource = regLeg?.premium_source ?? eqLeg?.premium_source ?? "";
+  }
   return {
     key,
     side,
@@ -128,7 +192,8 @@ function buildLegRow(
     nextSettlementMs: isSpot ? null : (eqLeg?.next_settlement_ms ?? null),
     reportedRatePct: reported,
     projectedRatePct: projected,
-    premiumPct: regLeg?.premium_pct ?? eqLeg?.premium_index_pct ?? (isSpot ? 0 : null),
+    premiumPct,
+    premiumSource,
     premiumDelta15mPct: regLeg?.premium_delta_15m_pct ?? null,
     premiumDeltaSpanMin: regLeg?.premium_delta_span_min ?? null,
     capPct: isSpot ? null : capPct,
@@ -143,24 +208,24 @@ function buildLegRow(
   };
 }
 
-function legProjectedBadge(row: LegTableRow): { text: string; color: string; alertText: boolean } | null {
+function legProjectedBadge(row: LegTableRow): { text: string; color: string } | null {
   if (row.marketType === "spot" || !isFiniteNum(row.projectedRatePct)) return null;
   const cf = row.side === "long" ? -row.projectedRatePct : row.projectedRatePct;
   const dirWord = cf > 0.005 ? "收息" : cf < -0.005 ? "付息" : "平息";
   const tone = cf > 0.005 ? "green" : cf < -0.005 ? "red" : "default";
   if (row.currentLocked) {
-    return { text: `已锁 · ${dirWord}`, color: cf < -0.005 ? "red" : "blue", alertText: cf < -0.25 };
+    return { text: `已锁 · ${dirWord}`, color: cf < -0.005 ? "red" : "blue" };
   }
   if (row.twapRampingWarning) {
-    return { text: `爬升 · ${dirWord}`, color: cf < -0.005 ? "red" : "orange", alertText: true };
+    return { text: `爬升 · ${dirWord}`, color: cf < -0.005 ? "red" : "orange" };
   }
   if (row.nearCapSqueeze) {
-    return { text: `打满 · ${dirWord}`, color: tone, alertText: cf < -0.25 };
+    return { text: `打满 · ${dirWord}`, color: tone };
   }
   if (row.offhoursHalfPremium) {
-    return { text: `休市半溢 · ${dirWord}`, color: "purple", alertText: cf < -0.25 };
+    return { text: `休市半溢 · ${dirWord}`, color: "purple" };
   }
-  return { text: dirWord, color: tone, alertText: cf < -0.25 };
+  return { text: dirWord, color: tone };
 }
 
 export function TriageEquilibriumCard({
@@ -370,36 +435,46 @@ export function TriageEquilibriumCard({
       },
       {
         title: (
-          <Tooltip title="按周期剩余时间与当前溢价加权，最后按上下限封顶推算的整点结算值">
+          <Tooltip title="主行已按本腿持仓方向折算为实际资费收支（做多取 -费率、做空取 +费率；+ 绿字=收息，- 红字=付息）；次行灰字保留交易所原始预测费率（按周期剩余时间与当前溢价加权并封顶推算）方便核对">
             <span className="triage-help-th">
-              预计结算 <QuestionCircleOutlined />
+              预计结算 (实际收支) <QuestionCircleOutlined />
             </span>
           </Tooltip>
         ),
         key: "proj",
         align: "right",
         render: (_, r) => {
-          if (r.marketType === "spot") return <span className="triage-mono">—</span>;
+          if (r.marketType === "spot" || !isFiniteNum(r.projectedRatePct)) {
+            return <span className="triage-mono">—</span>;
+          }
+          const rawCf = r.side === "long" ? -r.projectedRatePct : r.projectedRatePct;
+          const cf = Object.is(rawCf, -0) ? 0 : rawCf;
+          const cfColor = cf > 0.005 ? "#10b981" : cf < -0.005 ? "#ef4444" : undefined;
           const badge = legProjectedBadge(r);
           return (
-            <Space size={6} className="triage-mono">
-              <strong style={{ color: badge?.alertText ? "#ef4444" : undefined }}>
-                {fmtPct(r.projectedRatePct, 3)}
-              </strong>
-              {badge ? (
-                <Tag color={badge.color} style={{ marginInlineEnd: 0 }}>
-                  {badge.text}
-                </Tag>
-              ) : null}
-            </Space>
+            <div className="triage-proj-cell triage-mono" data-testid={`triage-proj-cell-${r.key}`}>
+              <Space size={6} align="center">
+                <strong style={{ color: cfColor }}>
+                  {fmtSignedZeroCleanPct(cf, 3)}
+                </strong>
+                {badge ? (
+                  <Tag color={badge.color} style={{ marginInlineEnd: 0 }}>
+                    {badge.text}
+                  </Tag>
+                ) : null}
+              </Space>
+              <Typography.Text type="secondary" className="triage-proj-raw-rate">
+                费率 {fmtSignedZeroCleanPct(r.projectedRatePct, 3)}
+              </Typography.Text>
+            </div>
           );
         }
       },
       {
         title: (
-          <Tooltip title="合约相对现货指数的升贴水比例，及最近 15 分钟变化幅度">
+          <Tooltip title="驱动永续合约资金费率的溢价指数及最近 15 分钟变化幅度；「原生」代表交易所直出溢价指数，「估」代表基于标记/指数价或现货参考价近似估算">
             <span className="triage-help-th">
-              较现货溢价 · 15m变化 <QuestionCircleOutlined />
+              溢价指数 · 15m变化 <QuestionCircleOutlined />
             </span>
           </Tooltip>
         ),
@@ -421,9 +496,17 @@ export function TriageEquilibriumCard({
               deltaColor = delta > 0 ? "green" : "red";
             }
           }
+          const srcMeta = isFiniteNum(r.premiumPct) ? resolvePremiumSourceMeta(r.premiumSource) : null;
           return (
-            <Space size={6} className="triage-mono">
+            <Space size={6} className="triage-mono" data-testid={`triage-prem-cell-${r.key}`}>
               <strong>{fmtPct(r.premiumPct, 2)}</strong>
+              {srcMeta ? (
+                <Tooltip title={srcMeta.tooltip}>
+                  <span className={`triage-prem-src-badge ${srcMeta.isNative ? "is-native" : "is-est"}`}>
+                    {srcMeta.label}
+                  </span>
+                </Tooltip>
+              ) : null}
               {hasDelta ? (
                 <Tag color={deltaColor} style={{ marginInlineEnd: 0 }}>
                   {span}m {fmtPct(delta, 1)}

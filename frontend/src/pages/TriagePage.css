@@ -234,6 +234,76 @@
   font-size: 15px;
 }
 
+.triage-depth-kpi {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  cursor: help;
+}
+
+.triage-kpi-sub-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--triage-muted);
+  background: var(--triage-subtle);
+  border: 1px solid var(--triage-border);
+}
+
+.triage-kpi-help-icon {
+  font-size: 12px;
+  color: var(--triage-muted);
+}
+
+.triage-proj-cell {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  line-height: 1.25;
+}
+
+.triage-proj-raw-rate {
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.triage-prem-src-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: help;
+  border: 1px solid var(--triage-border);
+}
+
+.triage-prem-src-badge.is-native {
+  color: var(--triage-accent);
+  background: var(--triage-active-bg);
+  border-color: var(--triage-active-border);
+}
+
+.triage-prem-src-badge.is-est {
+  color: var(--triage-muted);
+  background: var(--triage-subtle);
+  border-color: var(--triage-border);
+}
+
+.triage-brake-reasons-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+}
+
 .triage-flags-row {
   display: flex;
   flex-wrap: wrap;

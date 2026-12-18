@@ -528,8 +528,8 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     const openBtn = await screen.findByRole("button", { name: /预览原地更新暂停卡/ });
     fireEvent.click(openBtn);
 
-    // 点击生成权威预览
-    const previewBtn = await screen.findByRole("button", { name: /生成权威预览与冲突检查/ });
+    // 点击仅预览 / 演练
+    const previewBtn = await screen.findByRole("button", { name: /仅预览 \/ 演练/ });
     fireEvent.click(previewBtn);
 
     // 校验原地更新免重载横幅与旧值 -> 新值 Diff 表
@@ -546,7 +546,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
 
     // 重新生成预览 -> 演练校验 dry_run -> 填入确认名 -> 确认原地更新
     fireEvent.change(nameInput, { target: { value: "SOL-SOL" } });
-    fireEvent.click(screen.getByRole("button", { name: /生成权威预览与冲突检查/ }));
+    fireEvent.click(screen.getByRole("button", { name: /仅预览 \/ 演练/ }));
     expect(await screen.findByText(/第二步：核对权威草案并二次确认/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /演练校验/ }));
@@ -598,12 +598,12 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
 
     // 1) 409 冲突展示卡片 ID 并阻断
-    fireEvent.click(await screen.findByRole("button", { name: /生成权威预览与冲突检查/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /仅预览 \/ 演练/ }));
     expect(await screen.findByText(/已阻断：Astro 存在同路线冲突卡片/)).toBeTruthy();
     expect(screen.getByText(/run-99/)).toBeTruthy();
 
     // 2) 死线重载禁窗必须显式勾选 force_reload_ack 才解锁，且遇 unknown 后永久锁死重试
-    fireEvent.click(screen.getByRole("button", { name: /生成权威预览与冲突检查/ }));
+    fireEvent.click(screen.getByRole("button", { name: /仅预览 \/ 演练/ }));
     expect(await screen.findByText(/force_reload_ack/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /填入 SOL-SOL/ }));
     const createBtn = screen.getByRole("button", { name: /确认创建暂停态 Astro 卡/ }) as HTMLButtonElement;
@@ -683,7 +683,8 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     render(<TriagePage />);
     fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
     expect(await screen.findByText(/ASTRO_DRY_RUN_ONLY=true/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: /生成权威预览与冲突检查/ }));
+    expect((screen.getByRole("button", { name: /一键创建暂停卡/ }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /仅预览 \/ 演练/ }));
     await screen.findByText(/第二步：核对权威草案并二次确认/);
     fireEvent.click(screen.getByRole("button", { name: /填入 SOL-SOL/ }));
 
@@ -780,7 +781,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(ffRadio.disabled).toBe(true);
 
     // 触发预览后，在响应返回前清空开仓价差 -> 必立即作废且阻断按钮，迟到响应被丢弃
-    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+    const previewBtn = screen.getByRole("button", { name: /仅预览 \/ 演练/ }) as HTMLButtonElement;
     fireEvent.click(previewBtn);
     const openSpreadInput = screen.getByLabelText("开仓价差");
     fireEvent.change(openSpreadInput, { target: { value: "" } });
@@ -803,7 +804,8 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     fireEvent.click(screen.getByRole("button", { name: /填入 1000PEPE-PEPE/ }));
     fireEvent.click(screen.getByRole("button", { name: /确认原地更新暂停卡/ }));
     expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
-    expect((screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /仅预览 \/ 演练/ }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /一键创建暂停卡/ }) as HTMLButtonElement).disabled).toBe(true);
 
     // 切换到另一信号且后端返回 404：立即清空旧 SOLUSDT 研判单，防止对旧标的误操作
     fireEvent.click(screen.getByRole("button", { name: /关闭/ }));
@@ -885,7 +887,7 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     fireEvent.click(await screen.findByRole("button", { name: /预览原地更新暂停卡/ }));
     const maxTradeInput = await screen.findByLabelText("总仓位上限");
     const maxNotionalInput = screen.getByLabelText("单笔最大额");
-    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+    const previewBtn = screen.getByRole("button", { name: /仅预览 \/ 演练/ }) as HTMLButtonElement;
 
     fireEvent.change(maxNotionalInput, { target: { value: "800" } });
     expect(await screen.findByText("单笔最大额不能大于总仓位上限")).toBeTruthy();
@@ -1472,8 +1474,9 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     // unknown 锁必须保持完整，绝不能被同帧 preset effect 清空 previewDraft
     expect(await screen.findByText(/上笔提交状态未明 \(unknown\) — 已锁死防盲重试/)).toBeTruthy();
     expect(screen.queryByText(/已套用平衡点预设/)).toBeNull();
-    const previewBtn = screen.getByRole("button", { name: /生成权威预览与冲突检查/ }) as HTMLButtonElement;
+    const previewBtn = screen.getByRole("button", { name: /仅预览 \/ 演练/ }) as HTMLButtonElement;
     expect(previewBtn.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /一键创建暂停卡/ }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("rejects one-click equilibrium preset on TriagePage when deep-link unknown draft is preloaded", async () => {
@@ -2222,5 +2225,401 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     await waitFor(() => {
       expect(screen.queryByText(/Mexc 99%/)).toBeNull();
     });
+  });
+
+  it("ux-polish #1: disambiguates top-bar depth KPI for FUNDING_CARRY vs SPREAD_REVERSION with fallback", async () => {
+    // 1) FUNDING_CARRY: 主显盘口实深 (min_depth_usdt) + 次级灰标纯价差扣费 (max_positive_edge_usdt)
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        verdict: {
+          ...makeDossier().verdict,
+          strategy_type: "FUNDING_CARRY"
+        },
+        depth_ladder: {
+          ...makeDossier().depth_ladder,
+          buy_depth_usdt: 9200,
+          sell_depth_usdt: 6400,
+          min_depth_usdt: 6400,
+          max_positive_edge_usdt: 0
+        }
+      })
+    );
+    const first = render(<TriagePage />);
+    const fcKpi = await screen.findByTestId("triage-topbar-depth-kpi");
+    expect(fcKpi.textContent).toContain("盘口实深");
+    expect(fcKpi.textContent).toContain("6.4k U");
+    expect(fcKpi.textContent).toContain("纯价差扣费 0 U");
+    expect(fcKpi.textContent).not.toContain("正收益可做深度");
+    first.unmount();
+
+    // 2) FUNDING_CARRY 缺失 min_depth_usdt 时回退到 min(buy_depth_usdt, sell_depth_usdt)
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        verdict: {
+          ...makeDossier().verdict,
+          strategy_type: "FUNDING_CARRY"
+        },
+        depth_ladder: {
+          ...makeDossier().depth_ladder,
+          buy_depth_usdt: 8200,
+          sell_depth_usdt: 5100,
+          min_depth_usdt: null,
+          max_positive_edge_usdt: 300
+        }
+      })
+    );
+    const second = render(<TriagePage />);
+    const fbKpi = await screen.findByTestId("triage-topbar-depth-kpi");
+    expect(fbKpi.textContent).toContain("盘口实深");
+    expect(fbKpi.textContent).toContain("5.1k U");
+    expect(fbKpi.textContent).toContain("纯价差扣费 300 U");
+    second.unmount();
+
+    // 3) SPREAD_REVERSION: 维持主显「正收益可做深度」+ 次级灰标「实深」
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        verdict: {
+          ...makeDossier().verdict,
+          strategy_type: "SPREAD_REVERSION"
+        },
+        depth_ladder: {
+          ...makeDossier().depth_ladder,
+          min_depth_usdt: 6400,
+          max_positive_edge_usdt: 2000
+        }
+      })
+    );
+    render(<TriagePage />);
+    const srKpi = await screen.findByTestId("triage-topbar-depth-kpi");
+    expect(srKpi.textContent).toContain("正收益可做深度");
+    expect(srKpi.textContent).toContain("2.0k U");
+    expect(srKpi.textContent).toContain("实深 6.4k U");
+  });
+
+  it("ux-polish #2 & #3: aligns projected funding cashflow signs/sub-rates, restores 溢价指数 header & 原生/估 badges, and keeps spot leg clean", async () => {
+    // 1) 双合约：买(多) leg projected=-1.0% => 实收 +1.000%(绿) + 次行「费率 -1.000%」，exchange_premium => 原生；
+    //           卖(空) leg projected=-2.0% => 实付 -2.000%(红) + 次行「费率 -2.000%」，mark_index => 估
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        equilibrium_analysis: {
+          status: "ok",
+          target_rr: 2.0,
+          buy_leg_funding: {
+            exchange: "okx",
+            market_type: "future",
+            side: "long",
+            interval_hours: 4,
+            next_settlement_ms: NOW_MS + 14_000_000,
+            minutes_to_settlement: 233,
+            progress_ratio: 0.1,
+            reported_rate_pct: -0.622,
+            projected_current_rate_pct: -1.0,
+            steady_rate_pct: -1.0,
+            premium_index_pct: -14.38,
+            premium_source: "exchange_premium",
+            cap_pct: 1.0,
+            floor_pct: -1.0,
+            cap_source: "exchange",
+            formula_family: "with_rate_variable_interval",
+            current_locked: false,
+            twap_ramping_warning: false,
+            offhours_half_premium: false,
+            near_cap_squeeze: true,
+            interval_rebound_warning: false,
+            notional_weight: 1.0
+          },
+          sell_leg_funding: {
+            exchange: "binance",
+            market_type: "future",
+            side: "short",
+            interval_hours: 1,
+            next_settlement_ms: NOW_MS + 3_200_000,
+            minutes_to_settlement: 53,
+            progress_ratio: 0.1,
+            reported_rate_pct: -0.233,
+            projected_current_rate_pct: -2.0,
+            steady_rate_pct: -2.0,
+            premium_index_pct: -12.74,
+            premium_source: "approx_mark_index",
+            cap_pct: 2.0,
+            floor_pct: -2.0,
+            cap_source: "exchange",
+            formula_family: "with_rate_clamp",
+            current_locked: false,
+            twap_ramping_warning: true,
+            offhours_half_premium: false,
+            near_cap_squeeze: true,
+            interval_rebound_warning: false,
+            notional_weight: 1.0
+          }
+        },
+        regime_analysis: {
+          code: "PRICED_IN_FUNDING_TRAP",
+          label: "高溢价错配僵局",
+          direction_advice: "AVOID_BOTH",
+          confidence: "high",
+          headline: "测试双腿口径对齐",
+          reasons: [],
+          rule_change_active: false,
+          funding_rule_changes: [],
+          buy_leg: {
+            exchange: "okx",
+            market_type: "future",
+            premium_pct: -14.38,
+            premium_source: "exchange_premium",
+            premium_peak_60m_pct: -14.38,
+            raw_funding_rate_pct: -0.622,
+            effective_funding_rate_pct: -1.0,
+            interval_hours: 4,
+            minutes_to_settlement: 233,
+            cap_pct: 1.0,
+            floor_pct: -1.0,
+            is_capped: true,
+            cap_source: "exchange",
+            reset_suspected: false
+          },
+          sell_leg: {
+            exchange: "binance",
+            market_type: "future",
+            premium_pct: -12.74,
+            premium_source: "mark_index",
+            premium_peak_60m_pct: -12.74,
+            raw_funding_rate_pct: -0.233,
+            effective_funding_rate_pct: -2.0,
+            interval_hours: 1,
+            minutes_to_settlement: 53,
+            cap_pct: 2.0,
+            floor_pct: -2.0,
+            is_capped: true,
+            cap_source: "exchange",
+            reset_suspected: false
+          },
+          premium_gap_pct: 1.64,
+          premium_trend: "sustained_extreme",
+          spot_spread_pct: 0.1,
+          futures_minus_spot_basis_pct: 1.5,
+          interval_mismatch: "4h vs 1h",
+          hourly_net_funding_pct: -1.75,
+          expected_1h_net_funding_pct: -2.0,
+          expected_4h_net_funding_pct: -7.0,
+          expected_8h_net_funding_pct: -14.0,
+          ladder_funding_override_pct: null,
+          ladder_funding_label: "",
+          below_baseline_p50: false,
+          structural_high_p50: false
+        }
+      })
+    );
+
+    const first = render(<TriagePage />);
+    expect((await screen.findAllByText("预计结算 (实际收支)")).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("溢价指数 · 15m变化").length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText("较现货溢价 · 15m变化")).toBeNull();
+
+    const buyProj = screen.getByTestId("triage-proj-cell-buy");
+    const buyMainNum = within(buyProj).getByText("+1.000%");
+    expect(buyMainNum.style.color).toBe("rgb(16, 185, 129)");
+    expect(within(buyProj).getByText("打满 · 收息")).toBeTruthy();
+    expect(within(buyProj).getByText("费率 -1.000%")).toBeTruthy();
+
+    const sellProj = screen.getByTestId("triage-proj-cell-sell");
+    const sellMainNum = within(sellProj).getByText("-2.000%");
+    expect(sellMainNum.style.color).toBe("rgb(239, 68, 68)");
+    expect(within(sellProj).getByText("爬升 · 付息")).toBeTruthy();
+    expect(within(sellProj).getByText("费率 -2.000%")).toBeTruthy();
+
+    const buyPrem = screen.getByTestId("triage-prem-cell-buy");
+    expect(within(buyPrem).getByText("原生")).toBeTruthy();
+    const sellPrem = screen.getByTestId("triage-prem-cell-sell");
+    expect(within(sellPrem).getByText("估")).toBeTruthy();
+    first.unmount();
+
+    // 2) 现货腿保持「—」且不显示原生/估；合约平息（|cf|<=0.005）中性色；regLeg.premium_pct 缺失时来源跟随 eqLeg (peer_index_fallback => 估)
+    vi.mocked(getTriageDossier).mockResolvedValueOnce(
+      makeDossier({
+        route: {
+          ...makeDossier().route,
+          pair_type: "SF",
+          buy_market_type: "spot",
+          sell_market_type: "future"
+        },
+        equilibrium_analysis: {
+          status: "ok",
+          target_rr: 2.0,
+          buy_leg_funding: {
+            exchange: "binance",
+            market_type: "spot",
+            side: "long",
+            interval_hours: null,
+            next_settlement_ms: null,
+            minutes_to_settlement: null,
+            progress_ratio: 0,
+            reported_rate_pct: 0,
+            projected_current_rate_pct: 0,
+            steady_rate_pct: 0,
+            premium_index_pct: 0,
+            premium_source: "spot",
+            cap_pct: 0,
+            floor_pct: 0,
+            cap_source: "spot",
+            formula_family: "spot",
+            current_locked: true,
+            twap_ramping_warning: false,
+            offhours_half_premium: false,
+            near_cap_squeeze: false,
+            interval_rebound_warning: false,
+            notional_weight: 1
+          },
+          sell_leg_funding: {
+            exchange: "bybit",
+            market_type: "future",
+            side: "short",
+            interval_hours: 8,
+            next_settlement_ms: NOW_MS + 7_200_000,
+            minutes_to_settlement: 120,
+            progress_ratio: 0.5,
+            reported_rate_pct: 0.002,
+            projected_current_rate_pct: 0.002,
+            steady_rate_pct: 0.002,
+            premium_index_pct: 0.15,
+            premium_source: "peer_index_fallback",
+            cap_pct: 0.75,
+            floor_pct: -0.75,
+            cap_source: "exchange",
+            formula_family: "default",
+            current_locked: false,
+            twap_ramping_warning: false,
+            offhours_half_premium: false,
+            near_cap_squeeze: false,
+            interval_rebound_warning: false,
+            notional_weight: 1
+          }
+        },
+        regime_analysis: {
+          code: "NORMAL",
+          label: "走势平稳",
+          direction_advice: "CURRENT",
+          confidence: "medium",
+          headline: "现合测试",
+          reasons: [],
+          rule_change_active: false,
+          funding_rule_changes: [],
+          buy_leg: {
+            exchange: "binance",
+            market_type: "spot",
+            premium_pct: 0,
+            premium_source: "spot",
+            premium_peak_60m_pct: null,
+            raw_funding_rate_pct: 0,
+            effective_funding_rate_pct: 0,
+            interval_hours: null,
+            minutes_to_settlement: null,
+            cap_pct: null,
+            floor_pct: null,
+            is_capped: false,
+            cap_source: "none",
+            reset_suspected: false
+          },
+          sell_leg: {
+            exchange: "bybit",
+            market_type: "future",
+            premium_pct: null,
+            premium_source: "unavailable",
+            premium_peak_60m_pct: null,
+            raw_funding_rate_pct: 0.002,
+            effective_funding_rate_pct: 0.002,
+            interval_hours: 8,
+            minutes_to_settlement: 120,
+            cap_pct: 0.75,
+            floor_pct: -0.75,
+            is_capped: false,
+            cap_source: "exchange",
+            reset_suspected: false
+          },
+          premium_gap_pct: null,
+          premium_trend: "normal",
+          spot_spread_pct: 0,
+          futures_minus_spot_basis_pct: 0.15,
+          interval_mismatch: null,
+          hourly_net_funding_pct: 0,
+          expected_1h_net_funding_pct: 0,
+          expected_4h_net_funding_pct: 0,
+          expected_8h_net_funding_pct: 0.002,
+          ladder_funding_override_pct: null,
+          ladder_funding_label: "",
+          below_baseline_p50: false,
+          structural_high_p50: false
+        }
+      })
+    );
+
+    render(<TriagePage />);
+    expect(await screen.findByText("现货（无资费）")).toBeTruthy();
+    expect(screen.queryByTestId("triage-proj-cell-buy")).toBeNull();
+    const flatSellProj = screen.getByTestId("triage-proj-cell-sell");
+    const flatNum = within(flatSellProj).getByText("+0.002%");
+    expect(flatNum.style.color).toBe("");
+    expect(within(flatSellProj).getByText("平息")).toBeTruthy();
+    expect(within(flatSellProj).getByText("费率 +0.002%")).toBeTruthy();
+    const fallbackPrem = screen.getByTestId("triage-prem-cell-sell");
+    expect(within(fallbackPrem).getByText("估")).toBeTruthy();
+  });
+
+  it("ux-polish #4: creates paused card in one click on clean CREATE_PAUSED from TriagePage", async () => {
+    const cleanDossier = makeDossier({
+      astro_context: {
+        ...makeDossier().astro_context,
+        same_symbol_cards: [],
+        conflict_preview: {
+          action: "CREATE_PAUSED",
+          existing_card_id: null,
+          existing_card_name: null,
+          reason: "无同路线现存卡片，将新建暂停态卡片"
+        }
+      }
+    });
+    const cleanDraft = makePreviewDraft({
+      draft_id: "draft-oneclick-clean",
+      expected_action: "CREATE_PAUSED",
+      expected_card_id: null,
+      diff: [],
+      warnings: [],
+      in_reload_blackout: false,
+      conflict_reason: "无同路线现存卡片，将新建暂停态卡片"
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(cleanDossier);
+    vi.mocked(previewWebAstroDraft).mockResolvedValueOnce(cleanDraft);
+    vi.mocked(confirmWebAstroDraft).mockResolvedValueOnce({
+      ok: true,
+      dry_run: false,
+      action: "CREATE_PAUSED",
+      card_id: "ONECLICK88",
+      pair_type: "FR",
+      pair_name: "SOL-SOL",
+      buy_ex: "binance",
+      sell_ex: "bybit",
+      astro_section_hint: "位于 Astro 后台「FR（比率合约）」分区 · 暂停态",
+      message: "已安全创建暂停态 Astro 卡 SOL-SOL（ID: ONECLICK88）",
+      draft: { ...cleanDraft, status: "confirmed", expected_card_id: "ONECLICK88" }
+    });
+
+    render(<TriagePage />);
+    fireEvent.click(await screen.findByRole("button", { name: /预览并建暂停卡/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /一键创建暂停卡/ }));
+
+    expect(await screen.findByText("暂停态 Astro 卡已创建")).toBeTruthy();
+    expect(screen.getByText("ONECLICK88")).toBeTruthy();
+    expect(previewWebAstroDraft).toHaveBeenCalledTimes(1);
+    expect(confirmWebAstroDraft).toHaveBeenCalledTimes(1);
+    expect(confirmWebAstroDraft).toHaveBeenCalledWith(
+      "draft-oneclick-clean",
+      expect.objectContaining({
+        confirm_pair_name: "SOL-SOL",
+        expected_action: "CREATE_PAUSED",
+        dry_run: false,
+        force_reload_ack: false,
+        no_deadline_confirmed: false
+      })
+    );
   });
 });

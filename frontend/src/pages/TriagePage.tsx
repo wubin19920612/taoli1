@@ -1482,6 +1482,25 @@ export function TriagePage() {
       ? Math.max(0, dossier.route.close_spread_pct - dossier.route.open_spread_pct)
       : null;
 
+  const isFundingCarryStrategy = dossier?.verdict.strategy_type === "FUNDING_CARRY";
+  const actualBookDepthUsdt = useMemo(() => {
+    if (!dossier) return null;
+    const dl = dossier.depth_ladder;
+    if (isFiniteNum(dl.min_depth_usdt)) return dl.min_depth_usdt;
+    if (isFiniteNum(dl.buy_depth_usdt) && isFiniteNum(dl.sell_depth_usdt)) {
+      return Math.min(dl.buy_depth_usdt, dl.sell_depth_usdt);
+    }
+    const maxTierFilled = dl.tiers.reduce<number | null>((acc, tier) => {
+      if (!isFiniteNum(tier.buy_filled_usdt) || !isFiniteNum(tier.sell_filled_usdt)) return acc;
+      const filled = Math.min(tier.buy_filled_usdt, tier.sell_filled_usdt);
+      return acc === null ? filled : Math.max(acc, filled);
+    }, null);
+    if (maxTierFilled !== null) return maxTierFilled;
+    return dl.status === "ok" && isFiniteNum(dl.max_positive_edge_usdt) && dl.max_positive_edge_usdt > 0
+      ? dl.max_positive_edge_usdt
+      : null;
+  }, [dossier]);
+
   return (
     <div className="page triage-page">
       <header className="triage-topbar">
@@ -1867,9 +1886,35 @@ export function TriagePage() {
                       </strong>
                     </span>
                   </Tooltip>
-                  <span>
-                    正收益可做深度 <strong>{fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}</strong>
-                  </span>
+                  <Tooltip
+                    title={
+                      isFundingCarryStrategy
+                        ? "资费套利策略主显双腿前 20 档盘口较浅一侧的真实挂单深度（min_depth_usdt）；次级灰标「纯价差扣费」为不含未来资费收益时仅靠开仓价差扣费仍为正收益的最大深度（0 U 不代表盘口无深度）"
+                        : "按双腿前 20 档真实盘口逐档测算，扣除滑点、双边手续费与近期资费后净收益仍为正的最大可开仓深度；次级灰标「实深」为双腿前 20 档盘口较浅一侧的物理挂单深度"
+                    }
+                  >
+                    <span className="triage-depth-kpi" data-testid="triage-topbar-depth-kpi">
+                      {isFundingCarryStrategy ? (
+                        <>
+                          <span>盘口实深</span>
+                          <strong>{fmtUsd(actualBookDepthUsdt)}</strong>
+                          <span className="triage-kpi-sub-badge">
+                            纯价差扣费 {fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}
+                          </span>
+                          <QuestionCircleOutlined className="triage-kpi-help-icon" />
+                        </>
+                      ) : (
+                        <>
+                          <span>正收益可做深度</span>
+                          <strong>{fmtUsd(dossier.depth_ladder.max_positive_edge_usdt)}</strong>
+                          <span className="triage-kpi-sub-badge">
+                            实深 {fmtUsd(actualBookDepthUsdt)}
+                          </span>
+                          <QuestionCircleOutlined className="triage-kpi-help-icon" />
+                        </>
+                      )}
+                    </span>
+                  </Tooltip>
                   {dossier.astro_context.conflict_preview ? (
                     <Tag
                       color={
