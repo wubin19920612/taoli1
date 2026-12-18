@@ -248,6 +248,10 @@ class MobileCardControl:
                 self._unlock_generation += 1
                 self._windows.clear()
             status = await self.switch_status()
+        if not enabled:
+            web_ctrl = getattr(self.state, "web_astro_card_service", None)
+            if web_ctrl is not None:
+                await web_ctrl.force_readonly(source=f"mobile_kill:{source}")
         if changed:
             try:
                 await self.state.mobile_push.send_urgent(
