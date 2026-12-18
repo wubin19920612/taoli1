@@ -20,14 +20,92 @@ import unittest
 from unittest.mock import patch
 
 from round15_simulator import ProgramWorld
-from test_phase2_wp3 import VenueTape, finish, reserve, step
 from tools.crossex_exec import engine as engine_mod
 from tools.crossex_exec import ws_books as ws_mod
 from tools.crossex_exec._parse import FrozenDict, maker_prewal_release_enabled
 from tools.crossex_exec.background import SnapshotCache
 from tools.crossex_exec.storage import Store
+from tools.crossex_exec.transport import APIError
 from tools.crossex_exec.tests.test_ws_books import ack, deliver, feed_for, snapshot as ws_snapshot
 from tools.fill_sim.core import Book, dec
+
+
+class VenueTape:
+    """无 pytest 依赖的挂单双通道测试记录器（兼容 unittest / pytest）。"""
+
+    def __init__(self, world):
+        self.world = world
+        self.events = []
+        self.order = None
+        self.cancelled = self.bounce = self.reject = False
+        self.venue = world.venues[0]
+        self.place_original = self.venue.place
+        self.venue.place = self.place
+        self.detail_original = self.venue.detail
+        self.venue.detail = self.detail
+        self.venue.cancel = self.cancel
+        for venue in world.venues:
+            original = venue.fills
+            def fills(order, original=original):
+                self.events.append(('fills', order['cid']))
+                return original(order)
+            venue.fills = fills
+
+    def place(self, order, before_send):
+        if order.get('role') != 'maker_open':
+            return self.place_original(order, before_send)
+        before_send()
+        before_send.on_send()
+        self.order = order.copy()
+        self.events.append(('place', order['cid']))
+        if self.reject:
+            error = APIError('rejected')
+            error.post_only_cancelled = self.bounce
+            raise error
+        return order['cid']
+
+    def match(self, quantity):
+        row = dict(self.order, quantity=str(quantity))
+        if row['cid'] not in self.venue.orders:
+            self.place_original(row, lambda: None)
+        else:
+            data = self.venue.orders[row['cid']]
+            self.venue.quantity += dec(quantity)
+            data.update(filled=str(dec(data['filled']) + dec(quantity)), at=self.world.now)
+
+    def detail(self, order, deadline=None):
+        if order.get('role') != 'maker_open':
+            return self.detail_original(order, deadline)
+        self.events.append(('detail', order['cid']))
+        filled = self.venue.orders.get(order['cid'], {}).get('filled', '0')
+        return dict(oid=order['cid'], filled=filled, average_price='100', rejected=False,
+                    venue_state='CANCELLED' if self.cancelled or self.bounce else 'OPEN',
+                    terminal=self.cancelled or self.bounce, post_only_cancelled=self.bounce)
+
+    def cancel(self, order):
+        self.events.append(('cancel', order['cid']))
+        self.cancelled = True
+
+
+def reserve(world):
+    world.open()
+    pairs = list(world.store.iter_pairs())
+    assert pairs, list(world.store.db.execute('SELECT value FROM triggers'))
+    return pairs[-1]
+
+
+def step(world, pair, delay=.26):
+    world.now += delay
+    world.engine.step_maker()
+    return world.store.get_pair(pair['id'])
+
+
+def finish(world, pair):
+    for _ in range(14):
+        pair = step(world, pair)
+        if pair['maker_phase'] == 'DONE':
+            return pair
+    raise AssertionError(str((pair['maker_phase'], world.engine.stops.reasons)))
 
 
 @contextmanager

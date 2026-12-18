@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import patch
 
 from round15_simulator import ProgramWorld
-from test_phase2_wp3 import VenueTape, reserve
+from test_maker_prewal_release import VenueTape, reserve
 from tools.crossex_exec._parse import book_skew_diag_enabled, gate_lag_max_skew_ms
 from tools.crossex_exec.admission import AdmissionError
 from tools.crossex_exec.policy import Instrument
