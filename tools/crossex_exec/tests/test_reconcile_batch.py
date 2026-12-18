@@ -222,6 +222,10 @@ class TestReconcileBatch(unittest.TestCase):
                     def obs_margin_with_alert_and_other_thread(s):
                         orig_obs_margin(s)
                         eng.alert('isolated_position')
+                        # P2-1 核验：stops.add 在事务与锁内已同步生效，而外部 sink 尚未投递
+                        self.assertIn('isolated_position', eng.stops.reasons)
+                        if flag == '1':
+                            self.assertEqual([c for c in sink_calls if c[0] == 'isolated_position'], [])
                         # 在段 A 事务内启动旁路线程检验线程隔离（绝不访问 store.lock 以防阻塞，纯检验 TLS 与 property）
                         def probe():
                             other_thread_checks['buf'] = eng._current_alert_buffer()
@@ -325,6 +329,48 @@ class TestReconcileBatch(unittest.TestCase):
                         release_txn.set()
                         holder.join(timeout=2.0)
                     self.assertEqual(other_err, [])
+                finally:
+                    world.close()
+
+    def test_segment_a_equity_halt_and_stops_survive_later_exception_and_warn_delivered(self):
+        """Opus P1 + P2-2 回归：check_equity 触发权益击穿 + 外部负债告警后，段 A 后续步骤抛错不得压住 HALTING/StopLocks 与外部告警。"""
+        for flag in ('1', '0'):
+            with self.subTest(switch=flag), _batch_env(flag), TemporaryDirectory() as tmp:
+                world = ProgramWorld(path=Path(tmp) / 'halt_survive.db')
+                try:
+                    world.advance()
+                    eng = world.engine
+                    world.now += 5.0
+                    snap = eng.read_account_snapshot()
+                    eng.account_cache.publish(snap, world.now)
+                    pub_snap = eng.account_cache.read()
+
+                    ext_warn_calls = []
+                    orig_handle_warn = eng.limits._handle_external_liability_warning
+
+                    def track_warn(debts):
+                        ext_warn_calls.append(debts)
+                        return orig_handle_warn(debts)
+
+                    fake_debts = dict(
+                        external=[dict(route='crossex', exchange_type='HYPERLIQUID', coin='USDC',
+                                       liability='100', allowance_cap='400', source_field='liability')],
+                        blocking=[],
+                    )
+                    with patch.object(eng.limits, 'liabilities', return_value=fake_debts), \
+                            patch.object(eng.limits, '_handle_external_liability_warning', side_effect=track_warn), \
+                            patch('tools.crossex_exec.limits.require_program_proof',
+                                  return_value=dict(program_total='-200', snapshot_version=pub_snap['snapshot_version'])), \
+                            patch.object(eng, 'roll_daily_upnl', side_effect=RuntimeError('injected_upnl_crash')), \
+                            patch.object(eng, 'flatten_all') as mock_flatten:
+                        eng.reconcile(use_cached_snapshot=True)
+
+                    self.assertEqual(world.store.meta('state'), 'HALTING')
+                    self.assertEqual(world.store.meta('halt_reason'), 'account_equity_drop')
+                    self.assertIn('account_equity_drop', eng.stops.reasons)
+                    self.assertGreaterEqual(len(ext_warn_calls), 1)
+                    # enforce_account_protection 识别到 state=='HALTING' 后立即触发熔断平仓
+                    mock_flatten.assert_called_once_with('circuit_breaker')
                 finally:
                     world.close()
 

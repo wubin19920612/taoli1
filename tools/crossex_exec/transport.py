@@ -745,7 +745,11 @@ class Transport:
             self.admit(group, deadline)
             admitted = True
             try:
-                defer_serialize = ioc_send_shrink_enabled() and before_send is not None
+                if before_send is not None:
+                    _bs_shrink = getattr(before_send, 'shrink_enabled', None)
+                    defer_serialize = ioc_send_shrink_enabled() if _bs_shrink is None else bool(_bs_shrink)
+                else:
+                    defer_serialize = False
                 payload = None if defer_serialize else (
                     json.dumps(body, separators=(',',':'), ensure_ascii=True) if body is not None else ''
                 )

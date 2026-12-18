@@ -1483,15 +1483,16 @@ class Engine:
             raise RuntimeError('io_inside_reconcile_batch')
 
     def alert(self,reason,*,details=None,event_kind=None):
-        buf = self._current_alert_buffer()
-        if buf is not None:
-            buf.append(('alert', (reason,), dict(details=details, event_kind=event_kind)))
-            return
         tls = getattr(self, '_reconcile_batch_tls', None)
+        in_batch = tls is not None and getattr(tls, 'in_batch', False)
+        buf = getattr(tls, 'alert_buf', None) if tls is not None else None
         if (reconcile_batch_enabled()
-                and tls is not None and getattr(tls, 'in_batch', False)
+                and in_batch and buf is None
                 and getattr(getattr(self.store, 'db', None), 'in_transaction', False)):
             raise RuntimeError('io_inside_reconcile_batch')
+        rb_log = getattr(tls, 'rollback_alerts', None) if tls is not None else None
+        if rb_log is not None:
+            rb_log.append((reason, deepcopy(details), event_kind))
         with self._alert_lock:
             values=details or {}
             if reason in ('deployment_cap_exceeded', 'wave68_config_invalid'):
@@ -1895,8 +1896,10 @@ class Engine:
                 has_t_grant = pair.get('optw3_funding_grant') is not None
                 f_send_dec = self._check_funding(limits, pair['funding'], values=t_vals, now=now,
                                                  instruments=instruments, allow_favorable=has_t_grant, record_diag=False)
+                _exec_shrink = getattr(self.executor, '_active_pair_shrink', None)
+                shrink_on = ioc_send_shrink_enabled() if _exec_shrink is None else bool(_exec_shrink)
                 can_shrink = (
-                    ioc_send_shrink_enabled()
+                    shrink_on
                     and bool(self.executor.batch_sent())
                     and bool(config)
                     and pair.get('origin') != 'manual'
@@ -8907,10 +8910,17 @@ class Engine:
                 getattr(self, '_liability_clear_streak', _missing_attr),
                 getattr(self, 'last_reconcile', _missing_attr),
             )
+            saved_alert_dedup = (
+                deepcopy(getattr(self, '_halt_alerts', _missing_attr)),
+                getattr(self, '_last_alert_reason', _missing_attr),
+                deepcopy(getattr(self, '_last_alert_values', _missing_attr)),
+            )
             tls = self._alert_batch_tls()
             buf_a = []
+            seg_a_alerts = []
             prev_buf = getattr(tls, 'alert_buf', None)
             prev_in_batch = getattr(tls, 'in_batch', False)
+            prev_rb_alerts = getattr(tls, 'rollback_alerts', None)
             deferred_ext_warns = []
             action_a = None
             skip_rest = False
@@ -8938,91 +8948,118 @@ class Engine:
                                 risk_snap_skip = True
                     tls.alert_buf = buf_a
                     tls.in_batch = True
+                    tls.rollback_alerts = seg_a_alerts
                     defer_warn_ctx = (
                         self.limits._defer_external_liability_warnings()
                         if hasattr(self.limits, '_defer_external_liability_warnings')
                         else nullcontext(None)
                     )
-                    with defer_warn_ctx as _ext_warns, self.store.transaction():
-                        if _ext_warns is not None:
-                            deferred_ext_warns = _ext_warns
-                        if has_ext_records:
-                            if self.snapshot['snapshot_version'] == self.store.meta('account_snapshot_version'):
-                                skip_write = risk_snap_skip
-                                if not skip_write:
-                                    plain_snap = plain(self.snapshot)
-                                    if stage15_perf_fast_path_enabled() and meta_unhooked:
-                                        existing = self.store.meta_readonly('account_risk_snapshot')
-                                        if (isinstance(existing, Mapping)
-                                                and existing.get('snapshot_version') == self.snapshot['snapshot_version']
-                                                and existing.get('captured_at') == self.snapshot.get('captured_at')
-                                                and existing == plain_snap):
-                                            skip_write = True
+                    try:
+                        with defer_warn_ctx as _ext_warns, self.store.transaction():
+                            if _ext_warns is not None:
+                                deferred_ext_warns = _ext_warns
+                            if has_ext_records:
+                                if self.snapshot['snapshot_version'] == self.store.meta('account_snapshot_version'):
+                                    skip_write = risk_snap_skip
                                     if not skip_write:
-                                        self.store.set_meta('account_risk_snapshot', plain_snap)
-                                    if s3c_snap_ok:
-                                        snap_ver = self.snapshot['snapshot_version']
-                                        snap_cap = self.snapshot.get('captured_at')
-                                        def _on_risk_snap_commit(_obj=snap_id_obj, _ver=snap_ver, _cap=snap_cap):
-                                            mrev_after = self.store.meta_revision_only('account_risk_snapshot')
-                                            if mrev_after is not None and mrev_after[1]:
-                                                self._last_persisted_risk_snap_key = (
-                                                    id(self.store),
-                                                    mrev_after,
-                                                    id(_obj),
-                                                    _ver,
-                                                    _cap,
-                                                )
-                                                self._last_persisted_risk_snap_obj = _obj
-                                            else:
+                                        plain_snap = plain(self.snapshot)
+                                        if stage15_perf_fast_path_enabled() and meta_unhooked:
+                                            existing = self.store.meta_readonly('account_risk_snapshot')
+                                            if (isinstance(existing, Mapping)
+                                                    and existing.get('snapshot_version') == self.snapshot['snapshot_version']
+                                                    and existing.get('captured_at') == self.snapshot.get('captured_at')
+                                                    and existing == plain_snap):
+                                                skip_write = True
+                                        if not skip_write:
+                                            self.store.set_meta('account_risk_snapshot', plain_snap)
+                                        if s3c_snap_ok:
+                                            snap_ver = self.snapshot['snapshot_version']
+                                            snap_cap = self.snapshot.get('captured_at')
+                                            def _on_risk_snap_commit(_obj=snap_id_obj, _ver=snap_ver, _cap=snap_cap):
+                                                mrev_after = self.store.meta_revision_only('account_risk_snapshot')
+                                                if mrev_after is not None and mrev_after[1]:
+                                                    self._last_persisted_risk_snap_key = (
+                                                        id(self.store),
+                                                        mrev_after,
+                                                        id(_obj),
+                                                        _ver,
+                                                        _cap,
+                                                    )
+                                                    self._last_persisted_risk_snap_obj = _obj
+                                                else:
+                                                    self._last_persisted_risk_snap_key = None
+                                                    self._last_persisted_risk_snap_obj = None
+                                            def _on_risk_snap_rollback():
                                                 self._last_persisted_risk_snap_key = None
                                                 self._last_persisted_risk_snap_obj = None
-                                        def _on_risk_snap_rollback():
-                                            self._last_persisted_risk_snap_key = None
-                                            self._last_persisted_risk_snap_obj = None
-                                        self.store.register_commit_hook(_on_risk_snap_commit)
-                                        self.store.register_rollback_hook(_on_risk_snap_rollback)
-                        equity_halt = (
-                            self.limits.check_equity(self.snapshot, persist_unchanged=False)
-                            if fast_eq else self.limits.check_equity(self.snapshot)
-                        )
-                        self.roll_daily_upnl(self.snapshot, self.snapshot['captured_at'])
-                        self.observe_account_snapshot(self.snapshot, self.snapshot['captured_at'])
-                        self.observe_margin_modes(self.snapshot)
-                        if day(self.snapshot['captured_at']) != day(self.clock()):
-                            self.risk = 'STOP'
-                            if equity_halt:
-                                action_a = 'flatten'
-                            skip_rest = True
-                        elif (self.limits.program_scope and self.snapshot.get('program_contracts') !=
-                                [list(k) for k in sorted(program_contracts(self.store))]):
-                            self.risk = 'STOP'
-                            self.store.set_meta(
-                                'external_income',
-                                dict(verified=False, reason='external_refresh_pending', at=self.clock()),
+                                            self.store.register_commit_hook(_on_risk_snap_commit)
+                                            self.store.register_rollback_hook(_on_risk_snap_rollback)
+                            equity_halt = (
+                                self.limits.check_equity(self.snapshot, persist_unchanged=False)
+                                if fast_eq else self.limits.check_equity(self.snapshot)
                             )
-                            action_a = 'protect'
-                            skip_rest = True
-                        else:
-                            same = self.reconcile_positions(self.snapshot)
-                            self.last_reconcile = self.clock()
-            except Exception:
-                seg_a_err = True
-                for _attr, _val in zip(
-                    ('_account_fresh_at', '_account_fresh_streak', '_liability_clear_streak', 'last_reconcile'),
-                    saved_streaks,
-                ):
-                    if _val is not _missing_attr:
-                        setattr(self, _attr, _val)
-                raise
+                            self.roll_daily_upnl(self.snapshot, self.snapshot['captured_at'])
+                            self.observe_account_snapshot(self.snapshot, self.snapshot['captured_at'])
+                            self.observe_margin_modes(self.snapshot)
+                            if day(self.snapshot['captured_at']) != day(self.clock()):
+                                self.risk = 'STOP'
+                                if equity_halt:
+                                    action_a = 'flatten'
+                                skip_rest = True
+                            elif (self.limits.program_scope and self.snapshot.get('program_contracts') !=
+                                    [list(k) for k in sorted(program_contracts(self.store))]):
+                                self.risk = 'STOP'
+                                self.store.set_meta(
+                                    'external_income',
+                                    dict(verified=False, reason='external_refresh_pending', at=self.clock()),
+                                )
+                                action_a = 'protect'
+                                skip_rest = True
+                            else:
+                                same = self.reconcile_positions(self.snapshot)
+                                self.last_reconcile = self.clock()
+                    except Exception:
+                        seg_a_err = True
+                        for _attr, _val in zip(
+                            ('_account_fresh_at', '_account_fresh_streak', '_liability_clear_streak', 'last_reconcile'),
+                            saved_streaks,
+                        ):
+                            if _val is not _missing_attr:
+                                setattr(self, _attr, _val)
+                        for _attr, _val in zip(
+                            ('_halt_alerts', '_last_alert_reason', '_last_alert_values'),
+                            saved_alert_dedup,
+                        ):
+                            if _val is not _missing_attr:
+                                setattr(self, _attr, _val)
+                        if hasattr(self, 'stops') and hasattr(self.stops, 'dirty'):
+                            self.stops.dirty = True
+                        # 事务回滚后、仍在 executor.lock + store.lock 保护内补回已判定的权益熔断 HALTING 与 StopLocks，
+                        # 绝不允许后续步骤抛错压住主循环平仓或让等待锁的开仓线程抢跑。
+                        buf_a.clear()
+                        tls.rollback_alerts = None
+                        if equity_halt or seg_a_alerts:
+                            try:
+                                with self.store.transaction():
+                                    if equity_halt and self.store.meta('state') != 'HALTED':
+                                        self.store.set_meta('state', 'HALTING')
+                                        self.store.set_meta('halt_reason', 'account_equity_drop')
+                                    for _r, _d, _ek in seg_a_alerts:
+                                        self.alert(_r, details=_d, event_kind=_ek)
+                                    if equity_halt and hasattr(self, 'stops') and 'account_equity_drop' not in self.stops.reasons:
+                                        self.stops.add('account_equity_drop')
+                            except Exception:
+                                pass
+                        raise
             finally:
                 tls.alert_buf = prev_buf
                 tls.in_batch = prev_in_batch
+                tls.rollback_alerts = prev_rb_alerts
                 batch_a_ms = round((time.monotonic() - t_a0) * 1000.0, 2)
                 self._flush_alert_buffer(buf_a, suppress_errors=seg_a_err)
-            if not seg_a_err and deferred_ext_warns:
-                for _debts in deferred_ext_warns:
-                    self.limits._handle_external_liability_warning(_debts)
+                if deferred_ext_warns:
+                    for _debts in deferred_ext_warns:
+                        self.limits._handle_external_liability_warning(_debts)
             if action_a == 'flatten':
                 self.flatten_all('circuit_breaker')
             elif action_a == 'protect':

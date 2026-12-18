@@ -11,7 +11,12 @@ from .history import history, page_rows
 
 
 def _wrap_shrink_before_send(i, body, before_send):
-    if not ioc_send_shrink_enabled() or before_send is None:
+    if before_send is None:
+        return None
+    shrink_on = getattr(before_send, 'shrink_enabled', None)
+    if shrink_on is None:
+        shrink_on = ioc_send_shrink_enabled()
+    if not shrink_on:
         return before_send
     q0 = dec(i['quantity'])
     p0 = i['price']
@@ -33,6 +38,7 @@ def _wrap_shrink_before_send(i, body, before_send):
     on_send = getattr(before_send, 'on_send', None)
     if on_send is not None:
         _bs.on_send = on_send
+    _bs.shrink_enabled = True
     return _bs
 
 

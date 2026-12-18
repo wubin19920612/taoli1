@@ -823,6 +823,93 @@ class TestPairSendShrink(unittest.TestCase):
                 finally:
                     world.close()
 
+    def test_mid_pair_env_flip_keeps_wire_and_ledger_consistent(self):
+        """Opus P2-3 回归：pair 执行中途翻转 CROSSEX_IOC_SEND_SHRINK，全链路锁定入口快照，绝不出现报文与账本量不一致。"""
+        for start_flag, flip_to in (('0', '1'), ('1', '0')):
+            with self.subTest(start_flag=start_flag, flip_to=flip_to), _shrink_env(start_flag), TemporaryDirectory() as tmp:
+                world, depth_box = _setup_taker_world(
+                    tmp, prices=('10', '10.05'), init_depth='20', order_usd_max=100, depth_fraction=0.5,
+                )
+                try:
+                    captured = []
+
+                    def gate_resp(method, target, raw_text, hdrs):
+                        if method == 'POST' and target == '/api/v4/crossex/orders':
+                            body = json.loads(raw_text)
+                            return dict(order_id='g-flip-1', text=body['text'])
+                        if method == 'GET' and target.startswith('/api/v4/crossex/orders/'):
+                            last_post = next(c for c in reversed(captured) if c['venue'] == 'gate' and c['method'] == 'POST')
+                            q = last_post['body']['qty']
+                            return dict(order_id='g-flip-1', text=last_post['body']['text'],
+                                        symbol=last_post['body']['symbol'], state='FILLED',
+                                        executed_qty=q, executed_avg_price=last_post['body']['price'])
+                        if method == 'GET' and '/trades' in target:
+                            last_post = next(c for c in reversed(captured) if c['venue'] == 'gate' and c['method'] == 'POST')
+                            q = last_post['body']['qty']
+                            return [dict(order_id='g-flip-1', symbol=last_post['body']['symbol'],
+                                         transaction_id='gt-flip-1', qty=q, price=last_post['body']['price'],
+                                         fee='0', fee_coin='USDT', create_time=int(world.now * 1000))]
+                        raise AssertionError(f'unexpected gate {method} {target}')
+
+                    def bitget_resp(method, target, raw_text, hdrs):
+                        if method == 'POST' and target == '/api/v3/trade/place-order':
+                            body = json.loads(raw_text)
+                            return dict(code='00000', data=dict(orderId='b-flip-1', clientOid=body['clientOid']))
+                        if method == 'GET' and target.startswith('/api/v3/trade/order-info'):
+                            last_post = next(c for c in reversed(captured) if c['venue'] == 'bitget' and c['method'] == 'POST')
+                            q = last_post['body']['qty']
+                            return dict(code='00000', data=dict(
+                                orderId='b-flip-1', clientOid=last_post['body']['clientOid'],
+                                symbol=last_post['body']['symbol'], category='USDT-FUTURES',
+                                orderStatus='filled', cumExecQty=q, avgPrice=last_post['body']['price'],
+                            ))
+                        if method == 'GET' and target.startswith('/api/v3/trade/fills'):
+                            last_post = next(c for c in reversed(captured) if c['venue'] == 'bitget' and c['method'] == 'POST')
+                            q = last_post['body']['qty']
+                            return dict(code='00000', data=dict(list=[dict(
+                                orderId='b-flip-1', symbol=last_post['body']['symbol'],
+                                execId='bt-flip-1', execQty=q, execPrice=last_post['body']['price'],
+                                feeDetail=[dict(feeCoin='USDT', fee='0', deduction='no')],
+                                createdTime=int(world.now * 1000),
+                            )]))
+                        raise AssertionError(f'unexpected bitget {method} {target}')
+
+                    world.engine.executor.adapters = {
+                        'crossex': CrossEx(_make_transport('gate', captured, gate_resp)),
+                        'bitget': Bitget(_make_transport('bitget', captured, bitget_resp)),
+                    }
+                    orig_check_pair = world.engine._check_pair
+                    flipped = [False]
+
+                    def flip_inside_check_pair(intents):
+                        if not flipped[0]:
+                            flipped[0] = True
+                            os.environ['CROSSEX_IOC_SEND_SHRINK'] = flip_to
+                            depth_box[0] = dec('14')
+                            p = world.store.get_pair(intents[0]['pair_id'])
+                            p['last_books'] = [b.to_dict() for b in world.make_common_books()]
+                            world.store.pair(p)
+                        return orig_check_pair(intents)
+
+                    with patch.object(world.engine, '_check_pair', side_effect=flip_inside_check_pair):
+                        pair = _open_one(world, f't-flip-{start_flag}-{flip_to}')
+
+                    posts = [c for c in captured if c['method'] == 'POST']
+                    db_orders = {o['cid']: o for o in world.store.all_orders() if o['pair_id'] == pair['id']}
+                    if start_flag == '0':
+                        # 入口为 0，即使中途翻到 1 也全程按 0 拒单，零报文与账本分叉
+                        self.assertEqual(len(posts), 0)
+                        self.assertTrue(all(o['state'] == 'UNSENT' for o in db_orders.values()))
+                    else:
+                        # 入口为 1，即使中途翻到 0 也全程按 1 完成缩量，报文 qty 严格等于 DB SENT/TERMINAL quantity
+                        self.assertEqual(len(posts), 2)
+                        for post in posts:
+                            cid = post['body'].get('text') or post['body'].get('clientOid')
+                            self.assertEqual(post['body']['qty'], db_orders[cid]['quantity'])
+                            self.assertLess(dec(post['body']['qty']), dec(db_orders[cid]['intent_quantity']))
+                finally:
+                    world.close()
+
 
 if __name__ == '__main__':
     unittest.main()

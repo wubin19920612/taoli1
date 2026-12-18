@@ -49,6 +49,7 @@ class Executor:
         self._active_pair_timing = None
         self._cancel_unknown_state = {}
         self._pending_pair_resize = None
+        self._active_pair_shrink = None
 
     def order(self,cid):
         with self.lock:
@@ -166,6 +167,7 @@ class Executor:
         gate=None
         if self.live and intents and all(not i['reduce_only'] for i in intents):
             approved=threading.Event()
+            pair_shrink_enabled = ioc_send_shrink_enabled()
             # Both transports first finish rate limiting and connection setup.
             # The barrier action makes ONE shared decision; neither sender may
             # independently invalidate only its own leg after this decision.
@@ -180,6 +182,8 @@ class Executor:
                     timing['lock_wait_ms'] = round((t_auth_lock - t_auth_enter) * 1000, 2)
                     failure = None
                     self._pending_pair_resize = None
+                    prev_pair_shrink = getattr(self, '_active_pair_shrink', None)
+                    self._active_pair_shrink = pair_shrink_enabled
                     pending_resize = None
                     eff = intents
                     try:
@@ -197,7 +201,7 @@ class Executor:
                                 self._pending_pair_resize = None
                                 if cand_resize is not None:
                                     valid_resize = (
-                                        ioc_send_shrink_enabled()
+                                        pair_shrink_enabled
                                         and bool(self.batch_sent())
                                         and isinstance(cand_resize, dict)
                                         and cand_resize.get('pair_id') == intents[0]['pair_id']
@@ -299,8 +303,10 @@ class Executor:
                         approved.set()
                     finally:
                         self._pending_pair_resize = None
+                        self._active_pair_shrink = prev_pair_shrink
             gate=threading.Barrier(len(intents),action=authorize,timeout=max(3,self.confirm_timeout))
             gate.approved=approved
+            gate.shrink_enabled=pair_shrink_enabled
         with ExitStack() as cleanup:
             pool = self.pair_pool if gate else None
             if pool is None:
@@ -425,6 +431,7 @@ class Executor:
                 # Missing observations (including a crash) remain unknown.
                 i['sent_ms']=self.clock()*1000
             sent.on_send=on_send
+            sent.shrink_enabled = bool(getattr(send_gate, 'shrink_enabled', False)) if send_gate is not None else False
             try:
                 if self.check_order and not send_gate and authorize_send is None:
                     self.check_order(i)  # known breaches never reach adapter.place
