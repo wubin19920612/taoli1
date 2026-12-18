@@ -468,6 +468,31 @@ class TestMakerPrewalRelease(unittest.TestCase):
             finally:
                 world.close()
 
+    def test_post_sent_funding_mutation_with_unchanged_ws_token_rejects(self):
+        """WS BookToken 不变但 SENT 后 funding 临近结算时，O(1) 路径必须复核 funding 并撤单。"""
+        for flag in ('1', '0'):
+            with self.subTest(switch=flag), _prewal_env(flag), TemporaryDirectory() as tmp:
+                world, tape, _ = _build_desk(tmp, with_ws=True)
+                try:
+                    funding_rows = [dict(r) for r in world.market.funding(world.instruments)]
+                    world.engine._phase3_funding = lambda insts, **kw: [dict(r) for r in funding_rows]
+                    orig_save_order = world.store.save_order
+
+                    def mutate_funding_on_sent(order, kind=None):
+                        res = orig_save_order(order, kind)
+                        if kind == 'SENT' and order.get('role') == 'maker_open':
+                            funding_rows[1]['next'] = world.now + 60  # 跌破 1800s 结算保护窗
+                        return res
+
+                    with patch.object(world.store, 'save_order', side_effect=mutate_funding_on_sent):
+                        pair = reserve(world)
+
+                    self.assertEqual(pair['state'], 'SKIPPED')
+                    self.assertIsNone(tape.order)
+                    self.assertEqual(len(world.sends), 0)
+                finally:
+                    world.close()
+
     def test_execute_reserved_hedge_unchanged_under_both_switches(self):
         for flag in ('1', '0'):
             with self.subTest(switch=flag), _prewal_env(flag), TemporaryDirectory() as tmp:

@@ -213,6 +213,7 @@ class HardLimits:
         self._active_pairs_res_cache=None
         self._override_books=None
         self._override_intents_tls=threading.local()
+        self._defer_ext_warn_tls=threading.local()
         self.deploy_ceilings = deployment_ceilings(config)
         config=config or {}
         self.scope=config.get('CROSSEX_RISK_SCOPE','program')
@@ -457,52 +458,21 @@ class HardLimits:
         if new_halt is not None:
             self._last_equity_halt = new_halt
 
-    def _check_equity(self,snapshot,*,persist_unchanged=True,return_details=False):
-        meta = _read_meta(self.store)
-        equities=self.equities(snapshot)
-        baseline=meta('account_equity_baseline')
-        if baseline is None:
-            raise ValueError('account_baseline_missing')
-        snap_liabs=snapshot['liabilities']
-        snap_ver=snapshot.get('snapshot_version')
-        if persist_unchanged:
-            self.store.set_meta('account_equity_current',dict(equities))
-            self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
-            self._record_zero_usdc_liabilities(snapshot)
-            debts=self.liabilities(snapshot)
-            self.store.set_meta('liability_attribution',dict(copy.deepcopy(debts),snapshot_version=snap_ver,at=self.clock()))
-        else:
-            self._record_zero_usdc_liabilities(snapshot)
-            cur_eq=meta('account_equity_current',_MISSING)
-            cur_liab=meta('liabilities',_MISSING)
-            eq_changed=cur_eq!=equities
-            liab_changed=cur_liab!=snap_liabs
-            try:
-                debts=self.liabilities(snapshot)
-            except BaseException:
-                if eq_changed or liab_changed:
-                    with _commit_on_error(self.store):
-                        if eq_changed:
-                            self.store.set_meta('account_equity_current',dict(equities))
-                        if liab_changed:
-                            self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
-                raise
-            cur_attr=meta('liability_attribution',_MISSING)
-            expected_attr=dict(debts,snapshot_version=snap_ver)
-            attr_same=(isinstance(cur_attr,dict)
-                       and set(cur_attr.keys())==set(expected_attr.keys())|{'at'}
-                       and type(cur_attr.get('at')) in (int,float)
-                       and math.isfinite(cur_attr['at'])
-                       and all(cur_attr.get(k)==v for k,v in expected_attr.items()))
-            if eq_changed or liab_changed or not attr_same:
-                tx=self.store.transaction() if hasattr(self.store,'transaction') else nullcontext()
-                with tx:
-                    if eq_changed:
-                        self.store.set_meta('account_equity_current',dict(equities))
-                    if liab_changed:
-                        self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
-                    if not attr_same:
-                        self.store.set_meta('liability_attribution',dict(copy.deepcopy(expected_attr),at=self.clock()))
+    @contextmanager
+    def _defer_external_liability_warnings(self):
+        tls = getattr(self, '_defer_ext_warn_tls', None)
+        if tls is None:
+            tls = threading.local()
+            self._defer_ext_warn_tls = tls
+        prev = getattr(tls, 'sink', None)
+        deferred = []
+        tls.sink = deferred
+        try:
+            yield deferred
+        finally:
+            tls.sink = prev
+
+    def _handle_external_liability_warning(self, debts):
         try:
             previous,crossed=_external_liability_prior(self.store)
             if debts['external']:
@@ -549,6 +519,65 @@ class HardLimits:
                                                            error_kind=type(error).__name__))
             except Exception:
                 pass
+
+    def _check_equity(self,snapshot,*,persist_unchanged=True,return_details=False):
+        meta = _read_meta(self.store)
+        equities=self.equities(snapshot)
+        baseline=meta('account_equity_baseline')
+        if baseline is None:
+            raise ValueError('account_baseline_missing')
+        snap_liabs=snapshot['liabilities']
+        snap_ver=snapshot.get('snapshot_version')
+        if persist_unchanged:
+            self.store.set_meta('account_equity_current',dict(equities))
+            self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
+            self._record_zero_usdc_liabilities(snapshot)
+            debts=self.liabilities(snapshot)
+            self.store.set_meta('liability_attribution',dict(copy.deepcopy(debts),snapshot_version=snap_ver,at=self.clock()))
+        else:
+            self._record_zero_usdc_liabilities(snapshot)
+            cur_eq=meta('account_equity_current',_MISSING)
+            cur_liab=meta('liabilities',_MISSING)
+            eq_changed=cur_eq!=equities
+            liab_changed=cur_liab!=snap_liabs
+            try:
+                debts=self.liabilities(snapshot)
+            except BaseException:
+                if eq_changed or liab_changed:
+                    with _commit_on_error(self.store):
+                        if eq_changed:
+                            self.store.set_meta('account_equity_current',dict(equities))
+                        if liab_changed:
+                            self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
+                raise
+            cur_attr=meta('liability_attribution',_MISSING)
+            expected_attr=dict(debts,snapshot_version=snap_ver)
+            attr_same=(isinstance(cur_attr,dict)
+                       and set(cur_attr.keys())==set(expected_attr.keys())|{'at'}
+                       and type(cur_attr.get('at')) in (int,float)
+                       and math.isfinite(cur_attr['at'])
+                       and all(cur_attr.get(k)==v for k,v in expected_attr.items()))
+            if eq_changed or liab_changed or not attr_same:
+                tx=self.store.transaction() if hasattr(self.store,'transaction') else nullcontext()
+                with tx:
+                    if eq_changed:
+                        self.store.set_meta('account_equity_current',dict(equities))
+                    if liab_changed:
+                        self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
+                    if not attr_same:
+                        self.store.set_meta('liability_attribution',dict(copy.deepcopy(expected_attr),at=self.clock()))
+        defer_warn = getattr(getattr(self, '_defer_ext_warn_tls', None), 'sink', None)
+        if defer_warn is not None:
+            need_warn = bool(debts['external'])
+            if not need_warn:
+                try:
+                    need_warn = _read_meta(self.store)('external_liability_active', False) is True
+                except Exception:
+                    need_warn = True
+            if need_warn:
+                defer_warn.append(copy.deepcopy(debts))
+        else:
+            self._handle_external_liability_warning(debts)
         if debts['blocking']:
             tx=_commit_on_error(self.store,self._stops_owner()) if not persist_unchanged else nullcontext()
             with tx:

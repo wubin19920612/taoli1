@@ -109,7 +109,7 @@ from .market import (REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _TrackedCatal
                      _parse_instrument_oi, value_open_interests)
 from .prewarm import LIVE_FUNDING_TTL, Prewarmer
 from .sentinel import OpenGateSnapshot
-from .ws_books import BookToken
+from .ws_books import BookToken, WsBooks
 from .open_interest import check_gate_send_oi, is_oi_routed, record_oi_failure
 from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
 
@@ -1665,8 +1665,14 @@ class Engine:
     def _ws_snapshot(self, instruments, limits, epochs=None, *, build_books=True):
         if self.ws_books is None:
             raise AdmissionError('book_epoch')
-        reader = (self.ws_books.check_books if not build_books and hasattr(self.ws_books, 'check_books')
-                  else self.ws_books.read_books)
+        reader = (
+            self.ws_books.check_books
+            if (not build_books
+                and isinstance(self.ws_books, WsBooks)
+                and hasattr(self.ws_books, 'check_books')
+                and method_unhooked(self.ws_books, 'read_books', _ORIG_WS_BOOKS_READ_BOOKS))
+            else self.ws_books.read_books
+        )
         books, token = reader(instruments, self.clock(), max_age=float(limits.book_age_seconds),
                               max_skew_ms=float(limits.book_skew_ms))
         if books is None:
@@ -8884,16 +8890,18 @@ class Engine:
                 and isinstance(self.limits, HardLimits)
                 and method_unhooked(self.limits, 'check_equity', _ORIG_CHECK_EQUITY)
             )
+            _missing_attr = object()
             saved_streaks = (
-                self._account_fresh_at,
-                self._account_fresh_streak,
-                self._liability_clear_streak,
-                self.last_reconcile,
+                getattr(self, '_account_fresh_at', _missing_attr),
+                getattr(self, '_account_fresh_streak', _missing_attr),
+                getattr(self, '_liability_clear_streak', _missing_attr),
+                getattr(self, 'last_reconcile', _missing_attr),
             )
             tls = self._alert_batch_tls()
             buf_a = []
             prev_buf = getattr(tls, 'alert_buf', None)
             prev_in_batch = getattr(tls, 'in_batch', False)
+            deferred_ext_warns = []
             action_a = None
             skip_rest = False
             same = None
@@ -8920,7 +8928,14 @@ class Engine:
                                 risk_snap_skip = True
                     tls.alert_buf = buf_a
                     tls.in_batch = True
-                    with self.store.transaction():
+                    defer_warn_ctx = (
+                        self.limits._defer_external_liability_warnings()
+                        if hasattr(self.limits, '_defer_external_liability_warnings')
+                        else nullcontext(None)
+                    )
+                    with defer_warn_ctx as _ext_warns, self.store.transaction():
+                        if _ext_warns is not None:
+                            deferred_ext_warns = _ext_warns
                         if has_ext_records:
                             if self.snapshot['snapshot_version'] == self.store.meta('account_snapshot_version'):
                                 skip_write = risk_snap_skip
@@ -8983,18 +8998,21 @@ class Engine:
                             self.last_reconcile = self.clock()
             except Exception:
                 seg_a_err = True
-                (
-                    self._account_fresh_at,
-                    self._account_fresh_streak,
-                    self._liability_clear_streak,
-                    self.last_reconcile,
-                ) = saved_streaks
+                for _attr, _val in zip(
+                    ('_account_fresh_at', '_account_fresh_streak', '_liability_clear_streak', 'last_reconcile'),
+                    saved_streaks,
+                ):
+                    if _val is not _missing_attr:
+                        setattr(self, _attr, _val)
                 raise
             finally:
                 tls.alert_buf = prev_buf
                 tls.in_batch = prev_in_batch
                 batch_a_ms = round((time.monotonic() - t_a0) * 1000.0, 2)
                 self._flush_alert_buffer(buf_a, suppress_errors=seg_a_err)
+            if not seg_a_err and deferred_ext_warns:
+                for _debts in deferred_ext_warns:
+                    self.limits._handle_external_liability_warning(_debts)
             if action_a == 'flatten':
                 self.flatten_all('circuit_breaker')
             elif action_a == 'protect':
@@ -12761,13 +12779,25 @@ class Engine:
                                         and getattr(self, 'ws_session', None) == pre_ws_session
                                         and getattr(self, 'phase3_version', None) == pre_phase3_version
                                         and pair.get('ws_epochs') is not None):
-                                    _, post_token = self._ws_snapshot(
-                                        ws_legs_post,
-                                        self.opening_limits.restricted(values),
-                                        pair.get('ws_epochs'),
-                                        build_books=False,
+                                    lim_post = self.opening_limits.restricted(values)
+                                    allow_fav = pair.get('optw3_funding_grant') is not None
+                                    pre_read_funding = self._release_funding(
+                                        pair, instruments, lim_post, allow_favorable=allow_fav,
                                     )
-                                    token_same = (post_token == pre_token)
+                                    if pre_read_funding == pair['funding']:
+                                        _, post_token = self._ws_snapshot(
+                                            ws_legs_post,
+                                            lim_post,
+                                            pair.get('ws_epochs'),
+                                            build_books=False,
+                                        )
+                                        if post_token == pre_token:
+                                            # 读盘口期间若 funding 发生刷新/恶化，必须立即 fail-closed 撤单。
+                                            self._release_funding(
+                                                pair, instruments, lim_post,
+                                                expected=pair['funding'], allow_favorable=allow_fav,
+                                            )
+                                            token_same = True
                                 if not token_same:
                                     if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
                                         raise ValueError('open_gate_changed')
@@ -17029,6 +17059,7 @@ class Engine:
 
 
 _ORIG_EXECUTOR_ITER_ORDERS = Executor.iter_orders
+_ORIG_WS_BOOKS_READ_BOOKS = WsBooks.read_books
 _ORIG_ENGINE_CHECK_ORDER = Engine.check_order
 _ORIG_ENGINE_CHECK_SEND_SIZE = Engine.check_send_size
 _ORIG_ENGINE_MAKER_RELEASE = Engine._maker_release
