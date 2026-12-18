@@ -42,6 +42,7 @@ from ._parse import (
     book_skew_diag_enabled,
     check_funding_blacklist_row,
     decimal_context_key,
+    fast_income_readonly_enabled,
     fast_path_stats_snapshot,
     gate_lag_max_skew_ms,
     ioc_send_shrink_enabled,
@@ -49,6 +50,7 @@ from ._parse import (
     maker_prewal_release_enabled,
     method_unhooked,
     reconcile_batch_enabled,
+    record_fast_path,
     risk_decimal_context,
     send_latency_trim_enabled,
     stage1_perf_fast_path_enabled,
@@ -71,7 +73,7 @@ from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORI
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT,
-                      _ORIG_STORE_SAVE_ORDER, _ORIG_STORE_SET_META)
+                      _ORIG_STORE_SAVE_ORDER, _ORIG_STORE_SET_META, _clone_json_tree)
 from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
                            _ORIG_STORE_BASELINE_STATE, state_row)
 from .baseline_cache import WindowCache, arithmetic_context
@@ -196,6 +198,7 @@ from . import external_fx as external_fx_module
 from .external_fx import MAX_AGE, NATIVE_USD, require_fresh_fx
 from .quote_pricing import (DEFAULT_FX_DRIFT_BUFFER_BPS, entry_fx_buffer_bps,
                             entry_gross_bps, quote_usdt_bounds, require_trading_fx, trading_fx_band)
+from . import position_values as position_values_module
 from .position_values import key_currency, notional_values, value_snapshot, usd_value
 from . import program_risk as program_risk_module
 from .program_risk import (require_program_proof, program_notionals, _ORIG_REQUIRE_PROGRAM_PROOF,
@@ -6849,15 +6852,69 @@ class Engine:
         with self.store.lock:
             return self._require_external_income()
 
+    def _fast_income_readonly_guard_ok(self):
+        """S2 守卫：校验 account_cache 与外部收入证明函数链均未被 hook，返回 (ok, reason)。"""
+        if not fast_income_readonly_enabled():
+            return False, 'disabled'
+        cache = getattr(self, 'account_cache', None)
+        if not (isinstance(cache, SnapshotCache)
+                and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                and method_unhooked(cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)):
+            return False, 'cache_hooked'
+        if not (require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+                and program_risk_module.require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+                and program_notionals is limits_module._ORIG_PROGRAM_NOTIONALS
+                and program_risk_module.program_notionals is limits_module._ORIG_PROGRAM_NOTIONALS
+                and ProgramOwnership.split is limits_module._ORIG_PROGRAM_OWNERSHIP_SPLIT
+                and require_fresh_fx is _ORIG_REQUIRE_FRESH_FX
+                and external_fx_module.require_fresh_fx is _ORIG_REQUIRE_FRESH_FX
+                and notional_values is limits_module._ORIG_NOTIONAL_VALUES
+                and position_values_module.notional_values is limits_module._ORIG_NOTIONAL_VALUES):
+            return False, 'func_hooked'
+        return True, None
+
     def _require_external_income(self):
+        use_fast_ro = False
+        if fast_income_readonly_enabled():
+            use_fast_ro, fb_reason = self._fast_income_readonly_guard_ok()
+            if use_fast_ro:
+                record_fast_path('s2_income_ro', 'hit')
+            else:
+                record_fast_path('s2_income_ro', f'fallback.{fb_reason}')
         if self.limits.program_scope:
             try:
+                if use_fast_ro:
+                    snapshot = self.account_cache.read_readonly()
+                    require_program_proof(self.store, snapshot, self.clock(), readonly=True)
+                    notional_values(program_notionals(self.store, snapshot, self.clock()), self.clock())
+                    return
                 snapshot=self.account_cache.read()
                 require_program_proof(self.store,snapshot,self.clock())
                 notional_values(program_notionals(self.store,snapshot,self.clock()),self.clock())
                 return
             except (KeyError,TypeError,ValueError,ArithmeticError):
                 raise ExternalUnverifiable('external_income_unverifiable') from None
+        if use_fast_ro:
+            meta_ro = (
+                self.store.meta_readonly
+                if (isinstance(self.store, Store)
+                    and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                    and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY))
+                else self.store.meta
+            )
+            value = meta_ro('external_income', {})
+            snapshot = self.account_cache.read_readonly()
+            if (value.get('verified') is not True or value.get('revision') != meta_ro('external_attribution_revision', 0)
+                    or value.get('snapshot_version') != snapshot['snapshot_version']
+                    or value.get('equity_revision') != meta_ro('equity_baseline_revision', 0)
+                    or value.get('day') != day(self.clock()) or not 0 <= self.clock() - value.get('captured_at', 0) <= 10):
+                raise ExternalUnverifiable('external_income_unverifiable')
+            try:
+                require_fresh_fx(value.get('external_fx', {}), self.clock())
+                notional_values(snapshot, self.clock())
+            except (ValueError, KeyError, TypeError, ArithmeticError):
+                raise ExternalUnverifiable('external_income_unverifiable') from None
+            return
         value=self.store.meta('external_income',{})
         snapshot=self.account_cache.read()
         if (value.get('verified') is not True or value.get('revision')!=self.store.meta('external_attribution_revision',0)
@@ -12666,7 +12723,21 @@ class Engine:
                     epoch = self._current_pause_epoch()
                     if item and (epoch != item.pause_epoch or now >= item.expires_at):
                         raise ValueError('open_gate_changed')
-                    anchor = require_program_proof(self.store, self.account_cache.read(), now) if self.live else self.store.meta('external_income')
+                    used_fast_anchor = False
+                    if self.live:
+                        if fast_income_readonly_enabled():
+                            s2_ok, s2_reason = self._fast_income_readonly_guard_ok()
+                            if s2_ok:
+                                record_fast_path('s2_income_ro', 'hit')
+                                anchor = require_program_proof(self.store, self.account_cache.read_readonly(), now, readonly=True)
+                                used_fast_anchor = True
+                            else:
+                                record_fast_path('s2_income_ro', f'fallback.{s2_reason}')
+                                anchor = require_program_proof(self.store, self.account_cache.read(), now)
+                        else:
+                            anchor = require_program_proof(self.store, self.account_cache.read(), now)
+                    else:
+                        anchor = self.store.meta('external_income')
                     if instruments[0].spec.quote != instruments[1].spec.quote:
                         # 跨币种 maker 入场必原子持久化已核验的交易级 FX 证据，便于 /positions 与 /trades 重建入场价差。
                         if fill.get('fx_band') is not None:
@@ -12697,7 +12768,9 @@ class Engine:
                 if prewrite_err is None:
                     pair = dict(id=uuid.uuid4().hex, trigger_id=identity, base=base, state='OPENING', opened_at=now,
                                 entry_mode='maker_taker', maker_phase='POST_SENT', maker_reservation=reservation,
-                                certified_proof_anchor=deepcopy(anchor), expires_at=expires_at,
+                                certified_proof_anchor=(_clone_json_tree(anchor)
+                                                        if (used_fast_anchor and isinstance(anchor, (dict, FrozenDict)))
+                                                        else deepcopy(anchor)), expires_at=expires_at,
                                 watch_pause_epoch=epoch, baseline_at_open=quote['baseline_bps'], excess_at_open=quote['excess_bps'],
                                 open_book_skew_ms=float(book_skew_ms(books)), close_book_skew_ms=None, outlier_at_open=evidence,
                                 instruments=[i.dump() for i in instruments], fill=fill, funding=funding,
