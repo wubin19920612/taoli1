@@ -22,7 +22,8 @@ from .lighter_public import (LIGHTER_FUNDING_RATES_URL, LIGHTER_ORDER_BOOK_DETAI
                              parse_lighter_current_funding,
                              parse_lighter_funding_history, parse_lighter_order_book_details)
 from .market import (LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi, funding_window,
-                     history_url, lighter_funding_history_url, settled_history)
+                     history_url, lighter_funding_history_url, settled_history,
+                     strict_no_dup_json_context)
 from .open_interest import (
     BATCH_OI_URLS,
     BITGET_BATCH_OI_URL,
@@ -949,6 +950,7 @@ class Prewarmer:
                                 ratio = float(batch_qty / single_qty)
                                 if ratio > 10.0 or ratio < 0.1:
                                     lock_bitget_batch_oi_off()
+                                    self._purge_bitget_batch_oi_locked()
                                     record_fast_path('s10_bitget_batch_oi', 'live_sentinel_unit_mismatch_locked')
                                 elif abs(batch_qty - single_qty) / max(batch_qty, single_qty) > dec('0.03'):
                                     self._bitget_batch_blacklist.add(symbol)
@@ -1033,6 +1035,27 @@ class Prewarmer:
         self._notify_updated(notify_keys)
         return 30 if kind == 'funding' else 90
 
+    def _purge_bitget_batch_oi_locked(self):
+        """S10 live 哨兵检出量级错配锁死时，立即清除所有批量来源的 Bitget OI 条目并置单合约重拉。"""
+        purged = False
+        self._bitget_batch_cache.clear()
+        self._bitget_sentinel_due.clear()
+        for inst in self.instruments:
+            if inst.market.exchange != 'bitget':
+                continue
+            key = inst.market.key
+            val = self.oi.get(key)
+            # 批量来源 OI 存储格式为 [(wrapped_dict, at)]，单合约为 [raw_dict]
+            if isinstance(val, list) and len(val) == 1 and isinstance(val[0], tuple):
+                self.oi.pop(key, None)
+                self.oi_at.pop(key, None)
+                self._oi_valid_until.pop(key, None)
+                self.oi_versions[key] += 1
+                self.due[('bitget', 'oi', inst.market.raw_symbol)] = 0
+                purged = True
+        if purged:
+            self._publish_preflight_ver_snap_locked()
+
     def _fetch_bitget_batch_oi(self, members, expected_gens, clock):
         """S10 Bitget 批量 OI 抓取（90s 周期）：严格校验、shadow 24h 比对自动熔断、live 供数 + 哨兵抽检。"""
         mode = effective_bitget_batch_oi_mode()
@@ -1042,7 +1065,8 @@ class Prewarmer:
         if callable(fetch_raw):
             raw_data = fetch_raw('bitget', BITGET_BATCH_OI_URL)
         else:
-            raw_data = self.market.client.fetch('bitget', BITGET_BATCH_OI_URL)
+            with strict_no_dup_json_context():
+                raw_data = self.market.client.fetch('bitget', BITGET_BATCH_OI_URL)
         at = clock()
         with self.lock:
             active_members = {

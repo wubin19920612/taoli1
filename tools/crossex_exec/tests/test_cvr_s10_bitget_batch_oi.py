@@ -224,9 +224,13 @@ class TestS10BitgetBatchOI(unittest.TestCase):
         warmer = Prewarmer(market, SimpleNamespace(), insts)
         with patch.dict(os.environ, {'CROSSEX_BITGET_BATCH_OI': 'live'}):
             warmer._fetch(('bitget', 'oi', ''))
+            self.assertIn('bitget:ETHUSDT', warmer.oi)
             warmer._bitget_sentinel_due.add('BTCUSDT')
             warmer._fetch(('bitget', 'oi', 'BTCUSDT'))
             self.assertEqual(effective_bitget_batch_oi_mode(), '0')
+            # 错单位锁死后，未抽检到的其他批量来源 Bitget OI 必须立即清除并触发单合约重拉
+            self.assertNotIn('bitget:ETHUSDT', warmer.oi)
+            self.assertEqual(warmer.due.get(('bitget', 'oi', 'ETHUSDT')), 0)
 
 
 if __name__ == '__main__':

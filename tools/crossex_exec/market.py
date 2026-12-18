@@ -1,5 +1,6 @@
 """Public market data via fill-sim's bounded transport, parsers and send scheduler."""
 from collections import deque
+from contextlib import contextmanager
 from copy import deepcopy
 from email.utils import parsedate_to_datetime
 import http.client
@@ -10,7 +11,7 @@ import time
 import threading
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from ._parse import (bitget_batch_oi_mode, shared_public_ssl_context,
+from ._parse import (shared_public_ssl_context,
                      stage3c_perf_fast_path_enabled, stage3d_perf_fast_path_enabled)
 from tools.fill_sim.core import Market, dec
 from tools.fill_sim.exchanges import endpoint, parse_spec, parse_book, exact, check_response
@@ -23,7 +24,7 @@ from .policy import mapped_instrument
 from .baseline import BATCH_URLS, FRESH_SECONDS, parse_tickers, supported_base
 from .liquidity import VOLUME_URLS, parse_batch
 from .universe import Universe, category, alias, PRE_IPO_BASES, COMMODITY_BASES
-from .open_interest import (BITGET_BATCH_OI_URL, OIStaleError, _require_fresh, bybit_ticker_oi_url,
+from .open_interest import (OIStaleError, _require_fresh, bybit_ticker_oi_url,
                             decode_json_strict_no_dup, is_oi_routed, oi_urls, parse_oi,
                             record_oi_failure)
 from .external_fx import NATIVE_USD, spot_urls, parse_spot_quote, quote_band
@@ -99,10 +100,24 @@ def _dex_ssl_context():
     return shared_public_ssl_context()
 
 
+_STRICT_NO_DUP_TLS = threading.local()
+
+
+@contextmanager
+def strict_no_dup_json_context():
+    """仅由 S10 Bitget 批量 OI 拉取线程显式开启严格重复键 JSON 解析，绝不影响其他调用方（如 liquidity.VOLUME_URLS）。"""
+    prev = getattr(_STRICT_NO_DUP_TLS, 'enabled', False)
+    _STRICT_NO_DUP_TLS.enabled = True
+    try:
+        yield
+    finally:
+        _STRICT_NO_DUP_TLS.enabled = prev
+
+
 def _public_http_json(url, headers=None, timeout=3, total_timeout=8, clock=time.monotonic, resolver=None):
     """零触碰 fill_sim 的公有 HTTP/HTTPS JSON 拉取器：100% 复刻 fill_sim.network.get_json 契约，HTTPS 复用只读共享 SSLContext。"""
-    strict_bitget_oi = (url == BITGET_BATCH_OI_URL and bitget_batch_oi_mode() in ('shadow', 'live'))
-    if not stage3d_perf_fast_path_enabled() and not strict_bitget_oi:
+    strict_no_dup = bool(getattr(_STRICT_NO_DUP_TLS, 'enabled', False))
+    if not stage3d_perf_fast_path_enabled() and not strict_no_dup:
         return _fill_sim_get_json(url, headers=headers, timeout=timeout, total_timeout=total_timeout,
                                   clock=clock, resolver=resolver)
     parsed = urlsplit(url)
@@ -150,7 +165,7 @@ def _public_http_json(url, headers=None, timeout=3, total_timeout=8, clock=time.
             body.extend(chunk)
             if len(body) > 8 * 1024 * 1024:
                 raise ValueError('response_too_large')
-        result = decode_json_strict_no_dup(body) if strict_bitget_oi else json.loads(body)
+        result = decode_json_strict_no_dup(body) if strict_no_dup else json.loads(body)
         if clock() >= deadline:
             raise TimeoutError('request_deadline')
         return result
