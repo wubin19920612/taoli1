@@ -21,12 +21,15 @@ from .security import Credentials, REDACTOR, load_env
 from ._parse import (
     fast_io_lane_budget_enabled,
     method_unhooked,
+    prewarm_binance_gap_seconds,
+    prewarm_per_venue_concurrency_enabled,
     record_fast_path,
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
     ws_fifth_leg_enabled,
+    ws_prune_hopeless_enabled,
 )
 from .storage import (
     Store,
@@ -51,6 +54,7 @@ from .md_sentinel import SidecarSentinelProxy
 from .md_shadow import ShadowSentinelTee
 from .sentinel import Sentinel, SentinelPlan
 from .baseline import (
+    BATCH_URLS,
     INSTRUMENT_COOLDOWN_MISSING,
     active_instrument_cooldown_keys,
     normalize_stored_instrument_cooldowns,
@@ -1213,7 +1217,9 @@ class Phase3Coordinator:
         return mode in ('sentinel', 'full') or (mode == 'shadow' and not self._md_cfg['sentinel_tee'])
 
     def _notify_prewarm_rate_limit(self, venue, retry_after_s, *, until_mono=None):
-        """S9B 429/418 联锁：推高 Prewarmer venue_due 并在 binance 429/418 时退回 4/3s 30 分钟。"""
+        """S9B/S8 429/418 联锁：仅在 S9B 或 S8 开关启用时生效，关开关 100% 保持 2d7d2f5 原节奏。"""
+        if prewarm_binance_gap_seconds() is None and not prewarm_per_venue_concurrency_enabled():
+            return
         if not isinstance(venue, str) or not venue:
             return
         warmer = getattr(self, 'warmer', None) or getattr(getattr(self, 'engine', None), 'prewarmer', None)
@@ -1231,13 +1237,14 @@ class Phase3Coordinator:
 
     def _on_md_venue_rate_limit(self, msg):
         fio = self.fast_io
-        if not isinstance(msg, dict):
+        s9b_or_s8 = (prewarm_binance_gap_seconds() is not None or prewarm_per_venue_concurrency_enabled())
+        if (fio is None and not s9b_or_s8) or not isinstance(msg, dict):
             return
         venue = msg.get('venue')
         retry_s = msg.get('retry_after_s')
         until_ns = msg.get('until_mono_ns')
         until_mono = (until_ns * 1e-9) if type(until_ns) is int and until_ns > 0 else None
-        if isinstance(venue, str):
+        if s9b_or_s8 and isinstance(venue, str):
             self._notify_prewarm_rate_limit(venue, retry_s, until_mono=until_mono)
         if fio is None:
             return
@@ -1246,7 +1253,8 @@ class Phase3Coordinator:
             apply_fn(venue, retry_s, until_mono=until_mono)
 
     def _on_py_venue_rate_limit(self, venue, retry_after_s, http_status):
-        self._notify_prewarm_rate_limit(venue, retry_after_s)
+        if prewarm_binance_gap_seconds() is not None or prewarm_per_venue_concurrency_enabled():
+            self._notify_prewarm_rate_limit(venue, retry_after_s)
         link = self._md_link
         if link is not None and link.connected:
             link.send_venue_rate_limit(venue, retry_after_s, http_status)
@@ -1978,6 +1986,77 @@ class Phase3Coordinator:
             return more
         return False
 
+    def _build_catalog_ref_venues(self, catalog, eligible_groups):
+        """S11 权威参考场所视图：聚合完整 catalog + baseline_quotes 的 BATCH_URLS 场所（listed_equity 按 compatible_markets 过滤）；异常或目录不全一律返回 None（fail-closed 不剪枝）。"""
+        engine = self.engine
+        cat_errors = getattr(getattr(engine, 'market', None), 'catalog_errors', None)
+        if isinstance(cat_errors, dict) and any(ex in BATCH_URLS for ex in cat_errors):
+            return None
+        cat_cex_by_base = {}
+        if isinstance(catalog, dict):
+            for inst in catalog.values():
+                ex = inst.market.exchange
+                if ex not in BATCH_URLS:
+                    continue
+                b1 = getattr(inst, 'base', None)
+                if b1:
+                    cat_cex_by_base.setdefault(b1, set()).add(ex)
+                b2 = getattr(getattr(inst, 'spec', None), 'base', None)
+                if b2 and b2 != b1:
+                    cat_cex_by_base.setdefault(b2, set()).add(ex)
+        bl_venues_by_base = {}
+        bl = getattr(engine, 'baseline', None)
+        if bl is not None:
+            bl_store = getattr(bl, 'store', None)
+            try:
+                if bl_store is not None and hasattr(bl_store, 'lock') and hasattr(bl_store, 'db'):
+                    with bl_store.lock:
+                        rows = bl_store.db.execute(
+                            'SELECT DISTINCT base, exchange FROM baseline_quotes'
+                        ).fetchall()
+                    for b_base, b_ex in rows:
+                        if b_ex in BATCH_URLS:
+                            bl_venues_by_base.setdefault(b_base, set()).add(b_ex)
+                elif callable(getattr(bl, 'latest', None)):
+                    seen_bases = {group[0].base for _, group in eligible_groups if group}
+                    for b_base in seen_bases:
+                        snap = bl.latest(b_base)
+                        mids = snap.get('mids') if isinstance(snap, dict) else None
+                        if isinstance(mids, dict):
+                            for b_ex in mids:
+                                if b_ex in BATCH_URLS:
+                                    bl_venues_by_base.setdefault(b_base, set()).add(b_ex)
+            except Exception:
+                return None
+        universe = getattr(engine, 'universe', None)
+        ref_map = {}
+        for identity, group in eligible_groups:
+            if not group:
+                continue
+            is_listed_eq = False
+            if universe is not None and callable(getattr(universe, 'eligibility', None)):
+                try:
+                    is_listed_eq = (universe.eligibility(group[0])[0] == 'listed_equity')
+                except Exception:
+                    return None
+            if is_listed_eq:
+                try:
+                    compat = universe.compatible_markets(group)
+                    ref_map[identity] = frozenset(
+                        i.market.exchange for i in compat if i.market.exchange in BATCH_URLS
+                    )
+                except Exception:
+                    return None
+            else:
+                base = group[0].base
+                venues = set(cat_cex_by_base.get(base, ()))
+                venues.update(bl_venues_by_base.get(base, ()))
+                for i in group:
+                    if i.market.exchange in BATCH_URLS:
+                        venues.add(i.market.exchange)
+                ref_map[identity] = frozenset(venues)
+        return ref_map
+
     def _select(self):
         engine = self.engine
         self._w7_plan = None
@@ -2497,6 +2576,10 @@ class Phase3Coordinator:
             get_prio = getattr(self.engine, 'ws_fifth_leg_priority_ids', None)
             if callable(get_prio):
                 plan_extra.update(_supported_options(self.planner.plan, fifth_leg_priority_ids=get_prio(now)))
+        if ws_prune_hopeless_enabled():
+            cat_ref_map = self._build_catalog_ref_venues(catalog, eligible_groups)
+            if cat_ref_map is not None:
+                plan_extra.update(_supported_options(self.planner.plan, catalog_ref_venues=cat_ref_map))
         plan = self.planner.plan(
             eligible_groups,
             plan_quotes_arg,

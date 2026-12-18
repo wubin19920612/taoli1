@@ -4809,6 +4809,13 @@ class Engine:
             mode_c = optw3_mode('missing_leg_ref')
             # 三项异常开关全关时直接按原异常路径返回，零额外查询与诊断漂移。
             if mode_a == 'off' and mode_b == 'off' and mode_c == 'off':
+                if record_diag and shadow_replay_diag_enabled():
+                    self._record_shadow_replay_diag(
+                        'outlier_reject',
+                        instruments[0].base,
+                        {'reason': orig_err.reason, 'subreason': orig_err.subreason,
+                         'venues': list(venues), 'excess_bps': str(excess_bps)},
+                    )
                 raise orig_err
             if not self._optw3_cex_crypto_eligible(instruments):
                 if record_diag:
@@ -4831,6 +4838,13 @@ class Engine:
                 orig_err.subreason = sub
             if record_diag:
                 self._record_optw3_diag(f'outlier:{sub}')
+                if shadow_replay_diag_enabled():
+                    self._record_shadow_replay_diag(
+                        'outlier_reject',
+                        instruments[0].base,
+                        {'reason': orig_err.reason, 'subreason': sub,
+                         'venues': list(venues), 'excess_bps': str(excess_bps)},
+                    )
 
             base = instruments[0].base
             confirmed = self._optw3_confirmed_map()
@@ -6941,7 +6955,7 @@ class Engine:
                     pctx.check_program_notionals(self.store, snapshot, now)
                     return
                 except (KeyError,TypeError,ValueError,ArithmeticError):
-                    raise ValueError('external_income_unverifiable') from None
+                    raise ExternalUnverifiable('external_income_unverifiable') from None
             record_fast_path('s6_pair_read_ctx', f'fallback.income_{ctx_reason}')
         use_fast_ro = False
         if fast_income_readonly_enabled():
@@ -10904,6 +10918,25 @@ class Engine:
             counts = dict(getattr(self, '_shadow_replay_counts', {}) or {})
             samples = list(getattr(self, '_shadow_replay_samples', ()) or ())
         return {'enabled': shadow_replay_diag_enabled(), 'counts': counts, 'samples': samples}
+
+    def bitget_batch_shadow_summary(self) -> dict | None:
+        """只读返回 S10 Bitget 批量 OI 24h shadow 比对汇总（供运维验收 passed_24h）；未挂 prewarmer 时返回 None。"""
+        pw = getattr(self, 'prewarmer', None)
+        fn = getattr(pw, 'bitget_batch_shadow_summary', None) if pw is not None else None
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        return None
+
+    def cvr_observability_snapshot(self) -> dict:
+        """聚合只读运维观测快照：快路径命中率 + 主线③影子诊断 + S10 Bitget shadow 24h 汇总。"""
+        return {
+            'fast_path_stats': self.fast_path_stats(),
+            'shadow_replay_diag': self.shadow_replay_diag_snapshot(),
+            'bitget_batch_oi_shadow': self.bitget_batch_shadow_summary(),
+        }
 
     def _w7_adopt_eligible(self, pair):
         if (not pair or not isinstance(pair.get('leg_routes'), dict)

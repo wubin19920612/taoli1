@@ -24,7 +24,10 @@ from ._parse import (
     PlannerBaselineRow,
     coerce_nonneg_float,
     coerce_pos_float,
+    fast_exposure_delta_enabled,
     fast_exposure_rows_enabled,
+    fast_journal_fp_enabled,
+    fast_ownership_delta_enabled,
     fast_txn_meta_readonly_enabled,
     freeze_json_strict,
     has_fill_evidence,
@@ -240,11 +243,11 @@ class _NonExcludedOrdersCache:
     __slots__ = (
         'orders_rev', 'data_version', 'schema_version', 'temp_schema_version', 'rev_epoch',
         'rows_by_cid', 'max_rowid', 'total_bytes', 'snapshot', 'raw_snapshot',
-        'cache_gen', 'recent_deltas',
+        'cache_gen', 'recent_deltas', 'has_raw',
     )
 
     def __init__(self, orders_rev, data_version, schema_version, temp_schema_version, rev_epoch,
-                 rows_by_cid, max_rowid, total_bytes, cache_gen=0):
+                 rows_by_cid, max_rowid, total_bytes, cache_gen=0, has_raw=False):
         self.orders_rev = orders_rev
         self.data_version = data_version
         self.schema_version = schema_version
@@ -257,6 +260,16 @@ class _NonExcludedOrdersCache:
         self.raw_snapshot = None
         self.cache_gen = cache_gen
         self.recent_deltas = deque(maxlen=16)
+        self.has_raw = bool(has_raw)
+
+
+def _orders_cache_store_raw() -> bool:
+    """仅在 S3/S3B/S5 任一快路径启用时在非排除订单缓存中保留原始 JSON 字符串，关开关零额外内存开销。"""
+    return (
+        fast_exposure_rows_enabled()
+        or fast_exposure_delta_enabled()
+        or fast_ownership_delta_enabled()
+    )
 _EXPECTED_ORDERS_TRIGGER_SQL = {
     name: _normalize_trigger_sql(sql)
     for name, sql in {
@@ -4089,9 +4102,23 @@ class Store(PublicStore):
                     _fail_closed()
                     return
             cache = self._non_excluded_orders_cache
+            cvr_orders_on = (
+                fast_journal_fp_enabled()
+                or fast_exposure_delta_enabled()
+                or fast_ownership_delta_enabled()
+            )
+            if not cvr_orders_on and cache is None:
+                self._journal_fill_fp_seq += 1
+                self._journal_fill_fp_ctx = None
+                return
             cur_epoch = self._observe_orders_revs_locked(cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv)
             if cur_epoch is None:
-                _fail_closed()
+                if cvr_orders_on:
+                    _fail_closed()
+                else:
+                    self._non_excluded_orders_cache = None
+                    self._journal_fill_fp_seq += 1
+                    self._journal_fill_fp_ctx = None
                 return
             ctx4 = (cur_dv, cur_sv, cur_tsv, cur_epoch)
             _sync_fill_fp(rev_before, cur_rev, ctx4)
@@ -4106,6 +4133,7 @@ class Store(PublicStore):
                 self._non_excluded_orders_cache = None
                 return
             od = cache.rows_by_cid
+            keep_raw = cache.has_raw
             if not included:
                 old = od.pop(stored_cid, None)
                 if old is not None:
@@ -4115,8 +4143,9 @@ class Store(PublicStore):
                 cache.orders_rev = cur_rev
                 cache.snapshot = None
                 cache.raw_snapshot = None
-                changes = ((stored_cid, None, None, None),) if old is not None else ()
-                cache.recent_deltas.append((rev_before, cur_rev, ctx4, changes))
+                if keep_raw:
+                    changes = ((stored_cid, None, None, None),) if old is not None else ()
+                    cache.recent_deltas.append((rev_before, cur_rev, ctx4, changes))
                 return
             decoded = _safe_json_loads(encoded)
             if not isinstance(decoded, dict):
@@ -4129,7 +4158,9 @@ class Store(PublicStore):
             if not ok or not isinstance(cloned, FrozenDict):
                 self._non_excluded_orders_cache = None
                 return
-            new_bytes = len(stored_cid.encode('utf-8')) + len(encoded.encode('utf-8'))
+            val_len = len(encoded.encode('utf-8'))
+            new_bytes = len(stored_cid.encode('utf-8')) + (val_len * 2 if keep_raw else val_len)
+            stored_raw = encoded if keep_raw else None
             old = od.get(stored_cid)
             if old is not None:
                 if old[0] != rowid:
@@ -4139,25 +4170,27 @@ class Store(PublicStore):
                 if new_total > _NON_EXCLUDED_ORDERS_MAX_BYTES:
                     self._non_excluded_orders_cache = None
                     return
-                od[stored_cid] = (rowid, cloned, new_bytes, encoded)
+                od[stored_cid] = (rowid, cloned, new_bytes, stored_raw)
                 cache.total_bytes = new_total
                 cache.orders_rev = cur_rev
                 cache.snapshot = None
                 cache.raw_snapshot = None
-                cache.recent_deltas.append((rev_before, cur_rev, ctx4, ((stored_cid, rowid, encoded, cloned),)))
+                if keep_raw:
+                    cache.recent_deltas.append((rev_before, cur_rev, ctx4, ((stored_cid, rowid, encoded, cloned),)))
                 return
             if (not isinstance(rowid, int) or rowid <= cache.max_rowid
                     or len(od) + 1 > _NON_EXCLUDED_ORDERS_MAX_ROWS
                     or cache.total_bytes + new_bytes > _NON_EXCLUDED_ORDERS_MAX_BYTES):
                 self._non_excluded_orders_cache = None
                 return
-            od[stored_cid] = (rowid, cloned, new_bytes, encoded)
+            od[stored_cid] = (rowid, cloned, new_bytes, stored_raw)
             cache.max_rowid = rowid
             cache.total_bytes += new_bytes
             cache.orders_rev = cur_rev
             cache.snapshot = None
             cache.raw_snapshot = None
-            cache.recent_deltas.append((rev_before, cur_rev, ctx4, ((stored_cid, rowid, encoded, cloned),)))
+            if keep_raw:
+                cache.recent_deltas.append((rev_before, cur_rev, ctx4, ((stored_cid, rowid, encoded, cloned),)))
         except Exception:
             _fail_closed()
 
@@ -4245,9 +4278,23 @@ class Store(PublicStore):
                     _fail_closed()
                     return
             cache = self._non_excluded_orders_cache
+            cvr_orders_on = (
+                fast_journal_fp_enabled()
+                or fast_exposure_delta_enabled()
+                or fast_ownership_delta_enabled()
+            )
+            if not cvr_orders_on and cache is None:
+                self._journal_fill_fp_seq += 1
+                self._journal_fill_fp_ctx = None
+                return
             cur_epoch = self._observe_orders_revs_locked(cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv)
             if cur_epoch is None:
-                _fail_closed()
+                if cvr_orders_on:
+                    _fail_closed()
+                else:
+                    self._non_excluded_orders_cache = None
+                    self._journal_fill_fp_seq += 1
+                    self._journal_fill_fp_ctx = None
                 return
             _sync_fill_fp(ops[0][0], cur_rev, (cur_dv, cur_sv, cur_tsv, cur_epoch))
             if cache is None:
@@ -4261,6 +4308,7 @@ class Store(PublicStore):
                 self._non_excluded_orders_cache = None
                 return
             od = cache.rows_by_cid
+            keep_raw = cache.has_raw
             to_remove = []
             to_update = []
             to_insert = []
@@ -4280,17 +4328,20 @@ class Store(PublicStore):
                 if not ok or not isinstance(cloned, FrozenDict):
                     self._non_excluded_orders_cache = None
                     return
-                new_bytes = len(stored_cid.encode('utf-8')) + len(encoded.encode('utf-8'))
+                val_len = len(encoded.encode('utf-8'))
+                new_bytes = len(stored_cid.encode('utf-8')) + (val_len * 2 if keep_raw else val_len)
+                stored_raw = encoded if keep_raw else None
                 if stored_cid in od:
-                    to_update.append((stored_cid, rowid, cloned, new_bytes, encoded))
+                    to_update.append((stored_cid, rowid, cloned, new_bytes, stored_raw))
                 else:
-                    to_insert.append((stored_cid, rowid, cloned, new_bytes, encoded))
+                    to_insert.append((stored_cid, rowid, cloned, new_bytes, stored_raw))
             delta_changes = []
             for stored_cid in to_remove:
                 old = od.pop(stored_cid, None)
                 if old is not None:
                     cache.total_bytes -= old[2]
-                    delta_changes.append((stored_cid, None, None, None))
+                    if keep_raw:
+                        delta_changes.append((stored_cid, None, None, None))
             cache.max_rowid = next(reversed(od.values()))[0] if od else 0
             for stored_cid, rowid, cloned, new_bytes, raw_str in to_update:
                 old = od[stored_cid]
@@ -4303,7 +4354,8 @@ class Store(PublicStore):
                     return
                 od[stored_cid] = (rowid, cloned, new_bytes, raw_str)
                 cache.total_bytes = new_total
-                delta_changes.append((stored_cid, rowid, raw_str, cloned))
+                if keep_raw:
+                    delta_changes.append((stored_cid, rowid, raw_str, cloned))
             to_insert.sort(key=lambda item: item[1])
             for stored_cid, rowid, cloned, new_bytes, raw_str in to_insert:
                 if (rowid <= cache.max_rowid
@@ -4314,15 +4366,18 @@ class Store(PublicStore):
                 od[stored_cid] = (rowid, cloned, new_bytes, raw_str)
                 cache.max_rowid = rowid
                 cache.total_bytes += new_bytes
-                delta_changes.append((stored_cid, rowid, raw_str, cloned))
+                if keep_raw:
+                    delta_changes.append((stored_cid, rowid, raw_str, cloned))
             cache.orders_rev = cur_rev
             cache.snapshot = None
             cache.raw_snapshot = None
-            cache.recent_deltas.append((ops[0][0], cur_rev, (cur_dv, cur_sv, cur_tsv, cur_epoch), tuple(delta_changes)))
+            if keep_raw:
+                cache.recent_deltas.append((ops[0][0], cur_rev, (cur_dv, cur_sv, cur_tsv, cur_epoch), tuple(delta_changes)))
         except Exception:
             _fail_closed()
 
-    def _cached_non_excluded_orders_snapshot(self):
+    def _cached_non_excluded_orders_snapshot(self, *, require_raw=False):
+        store_raw = bool(require_raw) or _orders_cache_store_raw()
         with self.lock:
             self._ensure_not_poisoned()
             if self.closed:
@@ -4427,7 +4482,9 @@ class Store(PublicStore):
                     "SELECT count(*),"
                     " coalesce(sum(CASE WHEN cid IS NULL OR typeof(cid) != 'text' OR cid = '' OR typeof(value) != 'text'"
                     " THEN 1 ELSE 0 END), 0),"
-                    " coalesce(sum(length(CAST(coalesce(cid, '') AS BLOB)) + length(CAST(coalesce(value, '') AS BLOB))), 0) "
+                    " coalesce(sum(length(CAST(coalesce(cid, '') AS BLOB)) + "
+                    + ("2 * " if store_raw else "")
+                    + "length(CAST(coalesce(value, '') AS BLOB))), 0) "
                     "FROM main.orders WHERE rowid > 0 AND coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')"
                 ).fetchone()
                 if (pre is None or type(pre[0]) is not int or type(pre[1]) is not int or type(pre[2]) is not int
@@ -4459,7 +4516,8 @@ class Store(PublicStore):
                                     or not isinstance(raw, str)):
                                 over_limit = True
                                 break
-                            rb = len(db_cid.encode('utf-8')) + len(raw.encode('utf-8'))
+                            val_b = len(raw.encode('utf-8'))
+                            rb = len(db_cid.encode('utf-8')) + (val_b * 2 if store_raw else val_b)
                             raw_bytes_total += rb
                             if raw_bytes_total > _NON_EXCLUDED_ORDERS_MAX_BYTES:
                                 over_limit = True
@@ -4494,11 +4552,11 @@ class Store(PublicStore):
             cloned, ok = _validate_and_clone_json(decoded, freeze=True)
             if not ok or not isinstance(cloned, FrozenDict):
                 return None
-            od[db_cid] = (rowid, cloned, raw_bytes, raw)
+            od[db_cid] = (rowid, cloned, raw_bytes, raw if store_raw else None)
             max_rowid = rowid
             total_bytes += raw_bytes
         new_cache = _NonExcludedOrdersCache(
-            cur_rev, cur_dv, cur_sv, cur_tsv, cur_epoch, od, max_rowid, total_bytes
+            cur_rev, cur_dv, cur_sv, cur_tsv, cur_epoch, od, max_rowid, total_bytes, has_raw=store_raw
         )
         new_cache.snapshot = tuple(entry[1] for entry in od.values())
         with self.lock:
@@ -4576,14 +4634,17 @@ class Store(PublicStore):
                 and (prev_raw is None or _order_fp_excluded_raw(prev_raw))
                 and _order_fp_excluded_raw(encoded)
             )
-            fill_fp_harmless_pre = (
-                cid_is_valid_str
-                and triggers_ok
-                and standalone_eligible
-                and (prev_raw is None or _order_fill_fp_harmless_single(prev_raw))
-                and _order_fill_fp_harmless_single(encoded)
-            )
-            if not fill_fp_harmless_pre:
+            if fast_journal_fp_enabled():
+                fill_fp_harmless_pre = (
+                    cid_is_valid_str
+                    and triggers_ok
+                    and standalone_eligible
+                    and (prev_raw is None or _order_fill_fp_harmless_single(prev_raw))
+                    and _order_fill_fp_harmless_single(encoded)
+                )
+                if not fill_fp_harmless_pre:
+                    self._txn_fill_fp_harmless = False
+            else:
                 self._txn_fill_fp_harmless = False
             harmless = self._inst_cd_order_harmless(order)
             need_rev = harmless or fp_harmless_pre or standalone_eligible
@@ -4683,11 +4744,13 @@ class Store(PublicStore):
             self._ensure_not_poisoned()
             if self.closed:
                 return None, None
-            snap = self._cached_non_excluded_orders_snapshot()
+            if self._non_excluded_orders_cache is not None and not self._non_excluded_orders_cache.has_raw:
+                self._non_excluded_orders_cache = None
+            snap = self._cached_non_excluded_orders_snapshot(require_raw=True)
             if snap is None:
                 return None, None
             cache = self._non_excluded_orders_cache
-            if cache is None or cache.snapshot is not snap:
+            if cache is None or cache.snapshot is not snap or not cache.has_raw:
                 return None, None
             if cache.raw_snapshot is None:
                 cache.raw_snapshot = tuple((cid, entry[3]) for cid, entry in cache.rows_by_cid.items())
@@ -4711,11 +4774,13 @@ class Store(PublicStore):
             self._ensure_not_poisoned()
             if self.closed:
                 return None, None, None, None, None
-            snap = self._cached_non_excluded_orders_snapshot()
+            if self._non_excluded_orders_cache is not None and not self._non_excluded_orders_cache.has_raw:
+                self._non_excluded_orders_cache = None
+            snap = self._cached_non_excluded_orders_snapshot(require_raw=True)
             if snap is None:
                 return None, None, None, None, None
             cache = self._non_excluded_orders_cache
-            if cache is None or cache.snapshot is not snap:
+            if cache is None or cache.snapshot is not snap or not cache.has_raw:
                 return None, None, None, None, None
             cur_ver = (
                 cache.orders_rev,

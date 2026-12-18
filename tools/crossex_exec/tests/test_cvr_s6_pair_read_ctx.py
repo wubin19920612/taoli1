@@ -289,6 +289,21 @@ class TestS6FastPairReadCtx(unittest.TestCase):
             finally:
                 world.close()
 
+    def test_s6_income_unverifiable_raises_external_unverifiable(self):
+        """红队 P2：S6 路径下 _require_external_income 证明失败时必须与原路径一致抛出 ExternalUnverifiable（非 ValueError）。"""
+        from tools.crossex_exec.engine import ExternalUnverifiable
+        with _s6_env('1'), TemporaryDirectory() as tmp:
+            world = ProgramWorld(path=Path(tmp) / 's6_err.db')
+            try:
+                eng = world.engine
+                # 破坏 external_income 证明触发校验失败
+                world.store.set_meta('external_income', {'verified': False})
+                with eng._pair_read_context():
+                    with self.assertRaises(ExternalUnverifiable):
+                        eng._require_external_income()
+            finally:
+                world.close()
+
 
 if __name__ == '__main__':
     unittest.main()

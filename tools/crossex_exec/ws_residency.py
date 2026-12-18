@@ -1471,6 +1471,7 @@ class ResidencyPlanner:
         min_venues=MIN_VENUES,
         cex_only=True,
         fifth_leg_priority_ids=None,
+        catalog_ref_venues=None,
     ):
         self._prune_rotations(now)
         eligible_groups = tuple(eligible_groups)
@@ -1671,17 +1672,14 @@ class ResidencyPlanner:
 
         for identity, group in eligible_groups:
             hopeless_pure_cex = False
-            if prune_hopeless:
-                if cex_only:
-                    cat_ref_venues = {i.market.exchange for i in group if i.market.exchange not in DEX_VENUES}
-                else:
-                    cat_ref_venues = {
-                        i.market.exchange for i in group
-                        if (i.market.exchange not in DEX_VENUES)
-                        or (i.market.exchange in BATCH_URLS and not _leg_exchange_excluded(i, ex_excluded, exclude_all=exclude_all))
-                    }
-                if len(cat_ref_venues) < eff_min_venues:
-                    hopeless_pure_cex = True
+            if prune_hopeless and catalog_ref_venues is not None:
+                # 仅基于完整 catalog + baseline 参考场所集合（listed_equity 按 compatible_markets 过滤）判定无望纯 CEX 包；
+                # 缺少该 identity 的权威参考场所映射时一律 fail-closed 不剪枝，严守可开单集合不变。
+                ref_ex = catalog_ref_venues.get(identity)
+                if ref_ex is not None:
+                    cat_ref_venues = {ex for ex in ref_ex if ex in BATCH_URLS}
+                    if len(cat_ref_venues) < eff_min_venues:
+                        hopeless_pure_cex = True
             prev_res = self._resident_groups.get(identity)
             prev_keys = set(prev_res["keys"]) if prev_res is not None else set()
             if s3c_plan_fast:

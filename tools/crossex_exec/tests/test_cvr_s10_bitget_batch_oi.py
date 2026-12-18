@@ -206,6 +206,28 @@ class TestS10BitgetBatchOI(unittest.TestCase):
             jobs = [j for j, _ in warmer._jobs(now[0])]
             self.assertIn(('bitget', 'oi', '1000PEPEUSDT'), jobs)
 
+    def test_live_sentinel_unit_mismatch_locks_off_entire_batch(self):
+        """红队 P2：live 哨兵检出 >10x 量级错配（如计价单位漂移）时立即整批锁回 '0'，而非仅拉黑单个合约。"""
+        now = [1700000000.0]
+        insts = [_bg_inst('BTCUSDT'), _bg_inst('ETHUSDT')]
+
+        class _Client:
+            def fetch(self, ex, url):
+                if url == BITGET_BATCH_OI_URL:
+                    return _batch_oi_payload([
+                        {'symbol': 'BTCUSDT', 'holdingAmount': '5000000', 'ts': str(int(now[0] * 1000))},
+                        {'symbol': 'ETHUSDT', 'holdingAmount': '400000', 'ts': str(int(now[0] * 1000))},
+                    ], now[0])
+                return _single_oi_payload('BTCUSDT', '100', now[0])
+
+        market = SimpleNamespace(clock=lambda: now[0], client=_Client())
+        warmer = Prewarmer(market, SimpleNamespace(), insts)
+        with patch.dict(os.environ, {'CROSSEX_BITGET_BATCH_OI': 'live'}):
+            warmer._fetch(('bitget', 'oi', ''))
+            warmer._bitget_sentinel_due.add('BTCUSDT')
+            warmer._fetch(('bitget', 'oi', 'BTCUSDT'))
+            self.assertEqual(effective_bitget_batch_oi_mode(), '0')
+
 
 if __name__ == '__main__':
     unittest.main()

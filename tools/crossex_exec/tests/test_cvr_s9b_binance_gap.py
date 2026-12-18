@@ -116,6 +116,22 @@ class TestS9BBinancePrewarmGap(unittest.TestCase):
             b_check.finish('binance', now_chk + 1.0)
             self.assertAlmostEqual(b_check.venue_due['binance'], now_chk + 1.0 + 4 / 3, places=4)
 
+    def test_all_flags_off_preserves_baseline_no_prewarm_429_drift(self):
+        """红队红线①：当 S9B='0' 且 S8='0' 时，429 回调绝不触碰 Prewarmer budget，保持 2d7d2f5 零漂移。"""
+        with patch.dict(os.environ, {
+            'CROSSEX_PREWARM_BINANCE_GAP_S': '0',
+            'CROSSEX_PREWARM_PER_VENUE_CONCURRENCY': '0',
+        }):
+            budget = PublicBudget(global_gap=0.2)
+            coord = object.__new__(Phase3Coordinator)
+            coord.warmer = SimpleNamespace(budget=budget)
+            coord.engine = SimpleNamespace(prewarmer=coord.warmer)
+            coord.fast_io = None
+            coord._md_link = None
+            coord._on_md_venue_rate_limit({'venue': 'binance', 'retry_after_s': 30.0})
+            coord._on_py_venue_rate_limit('binance', 30.0, 429)
+            self.assertNotIn('binance', budget.venue_due)
+
 
 if __name__ == '__main__':
     unittest.main()

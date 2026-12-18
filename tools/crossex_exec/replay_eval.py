@@ -136,14 +136,15 @@ def filter_delta_records(records: list[dict], *, baseline_started_at: float | No
 
 
 def deduplicate_clusters_60s(records: list[dict]) -> list[dict]:
-    """按 60 秒同币去重成独立事件簇（保留同 (base, floor(ts/60)) 窗口内首次触发样本）。"""
-    seen: set[tuple[str, int]] = set()
+    """按 60 秒滑动窗口同币去重成独立事件簇（以每个簇首条触发时间为起点，60s 内同币后续样本归入同一簇）。"""
+    last_ts: dict[str, float] = {}
     clusters: list[dict] = []
     for rec in sorted(records, key=lambda r: (r['ts'], r['base'])):
-        ckey = (rec['base'], int(rec['ts'] // 60))
-        if ckey in seen:
+        base = rec['base']
+        prev = last_ts.get(base)
+        if prev is not None and (rec['ts'] - prev) < 60.0:
             continue
-        seen.add(ckey)
+        last_ts[base] = rec['ts']
         clusters.append(rec)
     return clusters
 
@@ -173,32 +174,51 @@ def compute_max_drawdown_usd(clusters: list[dict], default_notional: float) -> f
     return max_dd
 
 
-def _check_toxic_and_single_leg(clusters: list[dict], mode: str, spec: dict) -> tuple[bool, dict]:
-    n = len(clusters)
+def _check_toxic_and_single_leg(samples: list[dict], mode: str, spec: dict) -> tuple[bool, dict]:
+    """G4 单腿/毒流一票否决检验：在全量原始样本上执行，且缺失或非布尔关键字段一律 fail-closed 判不通过。"""
+    n = len(samples)
     if n == 0:
-        return False, {'reason': 'empty_clusters'}
+        return False, {'reason': 'empty_samples'}
     if mode == 'ioc':
-        adv_cnt = sum(1 for r in clusters if bool(r.get('adverse_break_5s', False)))
-        single_fail = sum(1 for r in clusters if bool(r.get('single_leg_failure', False)))
+        adv_cnt = 0
+        single_fail = 0
+        for r in samples:
+            adv = r.get('adverse_break_5s')
+            slf = r.get('single_leg_failure')
+            if type(adv) is not bool or type(slf) is not bool:
+                return False, {'reason': 'missing_or_invalid_ioc_g4_fields'}
+            if adv:
+                adv_cnt += 1
+            if slf:
+                single_fail += 1
         adv_rate = adv_cnt / n
         ok = (adv_rate <= spec['max_adverse_5s_rate'] and single_fail <= spec['max_single_leg_failures'])
         return ok, {
+            'samples_checked': n,
             'adverse_break_5s_rate': round(adv_rate, 6),
             'single_leg_failures': single_fail,
         }
     # maker
     markouts = []
-    for r in clusters:
+    eh_cnt = 0
+    stuck_cnt = 0
+    for r in samples:
         mv = r.get('markout_500ms_bps')
+        eh = r.get('emergency_hedge')
+        st = r.get('single_leg_stuck_gt3s')
         if mv is None or isinstance(mv, bool):
             return False, {'reason': 'missing_markout_500ms_bps'}
+        if type(eh) is not bool or type(st) is not bool:
+            return False, {'reason': 'missing_or_invalid_maker_g4_fields'}
         mf = float(mv)
         if not math.isfinite(mf):
             return False, {'reason': 'invalid_markout_500ms_bps'}
         markouts.append(mf)
+        if eh:
+            eh_cnt += 1
+        if st:
+            stuck_cnt += 1
     mean_markout = sum(markouts) / n
-    eh_cnt = sum(1 for r in clusters if bool(r.get('emergency_hedge', False)))
-    stuck_cnt = sum(1 for r in clusters if bool(r.get('single_leg_stuck_gt3s', False)))
     eh_rate = eh_cnt / n
     ok = (
         mean_markout >= spec['min_markout_500ms_bps']
@@ -206,6 +226,7 @@ def _check_toxic_and_single_leg(clusters: list[dict], mode: str, spec: dict) -> 
         and stuck_cnt <= spec['max_single_leg_stuck_gt3s']
     )
     return ok, {
+        'samples_checked': n,
         'mean_markout_500ms_bps': round(mean_markout, 4),
         'emergency_hedge_rate': round(eh_rate, 6),
         'single_leg_stuck_gt3s': stuck_cnt,
@@ -279,15 +300,17 @@ def evaluate_replay_gates(
         'bootstrap_iters': bootstrap_iters,
     }
 
-    # G4: 单腿 / 毒流
-    g4_ok, g4_detail = _check_toxic_and_single_leg(clusters, mode, spec)
+    # G4: 单腿 / 毒流（全量 delta_raw 严审，绝不因 60s 去重漏掉同簇内失败/毒流样本）
+    g4_ok, g4_detail = _check_toxic_and_single_leg(delta_raw, mode, spec)
     g4 = {'passed': g4_ok, **g4_detail}
 
-    # G5: 最大回撤 & 单笔 P99 尾部
-    max_dd = compute_max_drawdown_usd(clusters, order_usd_max) if n > 0 else float('inf')
+    # G5: 最大回撤 & 单笔 P99 尾部（全量 delta_raw 严审，绝不隐藏同簇内亏损与尾部回撤）
+    raw_bps_list = [r['net_bps'] for r in delta_raw]
+    n_raw = len(delta_raw)
+    max_dd = compute_max_drawdown_usd(delta_raw, order_usd_max) if n_raw > 0 else float('inf')
     max_dd_cap = spec['max_dd_multiplier'] * order_usd_max
-    p99_tail = percentile_lower_tail(bps_list, 0.01) if n > 0 else float('-inf')
-    g5_ok = (n > 0 and max_dd <= max_dd_cap and p99_tail >= spec['min_p99_tail_bps'])
+    p99_tail = percentile_lower_tail(raw_bps_list, 0.01) if n_raw > 0 else float('-inf')
+    g5_ok = (n_raw > 0 and max_dd <= max_dd_cap and p99_tail >= spec['min_p99_tail_bps'])
     g5 = {
         'passed': g5_ok,
         'max_drawdown_usd': round(max_dd, 4) if math.isfinite(max_dd) else None,
@@ -295,16 +318,22 @@ def evaluate_replay_gates(
         'p99_tail_bps': round(p99_tail, 4) if math.isfinite(p99_tail) else None,
     }
 
-    # G6: 样本外后 30% 时段全达标 + 参数 ±1 档不崩 + 任一币/所对子分桶净期望 >= -1 bps
-    oos_split = int(math.floor(n * 0.70))
-    oos = clusters[oos_split:] if n > 0 else []
-    if oos:
+    # G6: 样本外后 30% 时段全达标（按时间跨度切分）+ 参数 ±1 档不崩（fail-closed）+ 任一币/所对子分桶净期望 >= -1 bps
+    if n_raw >= 2 and delta_raw[-1]['ts'] > delta_raw[0]['ts']:
+        t_cut = delta_raw[0]['ts'] + 0.70 * (delta_raw[-1]['ts'] - delta_raw[0]['ts'])
+        oos = [r for r in clusters if r['ts'] >= t_cut]
+        oos_raw = [r for r in delta_raw if r['ts'] >= t_cut]
+    else:
+        oos = []
+        oos_raw = []
+    if oos and oos_raw:
         oos_n = len(oos)
         oos_bps = [r['net_bps'] for r in oos]
+        oos_raw_bps = [r['net_bps'] for r in oos_raw]
         oos_mean = sum(oos_bps) / oos_n
         oos_wr = sum(1 for x in oos_bps if x > 0.0) / oos_n
-        oos_g4_ok, _ = _check_toxic_and_single_leg(oos, mode, spec)
-        oos_tail = percentile_lower_tail(oos_bps, 0.01)
+        oos_g4_ok, _ = _check_toxic_and_single_leg(oos_raw, mode, spec)
+        oos_tail = percentile_lower_tail(oos_raw_bps, 0.01)
         oos_ok = (
             oos_mean >= spec['min_mean_bps']
             and oos_wr >= spec['min_win_rate']
@@ -333,28 +362,31 @@ def evaluate_replay_gates(
             worst_bucket = bk
     buckets_ok = bool(bucket_vals) and worst_bucket_mean >= spec['min_bucket_mean_bps']
 
-    # 参数 ±1 档敏感性不崩校验（若调用方提供 sensitivity_variants，每档均须净期望 > 0、胜率 > 0.50、单腿失败 == 0）
-    sens_ok = True
-    sens_report = {}
-    if sensitivity_variants is not None:
-        if not sensitivity_variants:
-            sens_ok = False
+    # 参数 ±1 档敏感性不崩校验（fail-closed：未提供或为空一律不通过；每档须净期望 > 0、胜率 > 0.50、全量 G4 通过）
+    sens_report: dict[str, dict] = {}
+    if not isinstance(sensitivity_variants, dict) or not sensitivity_variants:
+        sens_ok = False
+        sens_report = {'_error': {'passed': False, 'reason': 'missing_sensitivity_variants'}}
+    else:
+        sens_ok = True
         for vname, vrecords in sensitivity_variants.items():
-            vclusters = deduplicate_clusters_60s(filter_delta_records(vrecords, baseline_started_at=baseline_started_at))
+            vraw = filter_delta_records(vrecords, baseline_started_at=baseline_started_at)
+            vclusters = deduplicate_clusters_60s(vraw)
             vn = len(vclusters)
-            if vn == 0:
+            if vn == 0 or not vraw:
                 sens_ok = False
                 sens_report[vname] = {'passed': False, 'clusters': 0}
                 continue
             vmean = sum(r['net_bps'] for r in vclusters) / vn
             vwr = sum(1 for r in vclusters if r['net_bps'] > 0.0) / vn
-            vg4_ok, _ = _check_toxic_and_single_leg(vclusters, mode, spec)
+            vg4_ok, _ = _check_toxic_and_single_leg(vraw, mode, spec)
             vok = (vmean > 0.0 and vwr > 0.50 and vg4_ok)
             sens_report[vname] = {
                 'passed': vok,
                 'clusters': vn,
                 'mean_net_bps': round(vmean, 4),
                 'win_rate': round(vwr, 6),
+                'g4_passed': vg4_ok,
             }
             if not vok:
                 sens_ok = False
@@ -415,8 +447,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--baseline-started-at', type=float, default=None)
     parser.add_argument('--bootstrap-iters', type=int, default=10_000)
     parser.add_argument('--seed', type=int, default=20261218)
+    parser.add_argument('--sensitivity-variants', default=None, help='参数 ±1 档敏感性变体 JSON 文件（映射 variant_name -> records 列表，缺失则 G6 fail-closed）')
     args = parser.parse_args(argv)
     records = load_records(args.input)
+    variants = None
+    if args.sensitivity_variants:
+        raw_v = json.loads(Path(args.sensitivity_variants).read_text(encoding='utf-8'))
+        if isinstance(raw_v, dict):
+            variants = {str(k): v for k, v in raw_v.items() if isinstance(v, list)}
     report = evaluate_replay_gates(
         records,
         mode=args.mode,
@@ -424,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
         baseline_started_at=args.baseline_started_at,
         bootstrap_iters=args.bootstrap_iters,
         bootstrap_seed=args.seed,
+        sensitivity_variants=variants,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report['passed'] else 2

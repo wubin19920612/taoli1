@@ -73,12 +73,16 @@ class TestMainline3ReplayEvalAndShadowDiag(unittest.TestCase):
                 world.close()
 
     def test_delta_only_and_60s_cluster_dedup(self):
-        """仅考核原拒新放 Δ，且 60s 内同币多次重试去重为 1 个独立簇。"""
+        """仅考核原拒新放 Δ，且 60s 滑动窗口内同币多次重试（即使跨分钟边界）去重为 1 个独立簇。"""
         rows = [
-            {'ts': 1000.0, 'base': 'BTC', 'previously_rejected': False, 'newly_admitted': True, 'net_bps': 50.0},
-            {'ts': 1005.0, 'base': 'BTC', 'previously_rejected': True, 'newly_admitted': True, 'net_bps': 8.0},
-            {'ts': 1020.0, 'base': 'BTC', 'previously_rejected': True, 'newly_admitted': True, 'net_bps': 9.0},  # 同 60s 簇去重
-            {'ts': 1070.0, 'base': 'BTC', 'previously_rejected': True, 'newly_admitted': True, 'net_bps': 7.0},  # 新 60s 簇
+            {'ts': 1000.0, 'base': 'BTC', 'previously_rejected': False, 'newly_admitted': True, 'net_bps': 50.0,
+             'adverse_break_5s': False, 'single_leg_failure': False},
+            {'ts': 1019.0, 'base': 'BTC', 'previously_rejected': True, 'newly_admitted': True, 'net_bps': 8.0,
+             'adverse_break_5s': False, 'single_leg_failure': False},
+            {'ts': 1021.0, 'base': 'BTC', 'previously_rejected': True, 'newly_admitted': True, 'net_bps': 9.0,
+             'adverse_break_5s': False, 'single_leg_failure': False},  # 跨 1020 分钟边界仅差 2s，滑动 60s 归同簇
+            {'ts': 1085.0, 'base': 'BTC', 'previously_rejected': True, 'newly_admitted': True, 'net_bps': 7.0,
+             'adverse_break_5s': False, 'single_leg_failure': False},  # 距 1019 满 66s -> 新簇
         ]
         rep = evaluate_replay_gates(rows, mode='ioc', bootstrap_iters=200)
         self.assertEqual(rep['delta_records'], 3)
@@ -143,13 +147,54 @@ class TestMainline3ReplayEvalAndShadowDiag(unittest.TestCase):
         r_mk = evaluate_replay_gates(mk_ds, mode='maker', bootstrap_iters=500)
         self.assertIn('G4', r_mk['vetoed_by'])
 
+    def test_redteam_g4_g5_full_raw_and_g6_fail_closed_sensitivity_and_missing_fields(self):
+        """红队回归：同簇被去重样本的单腿失败/大亏必触发 G4/G5 否决；缺失 sensitivity_variants 或 G4 布尔字段必 fail-closed。"""
+        base_ds = _synth_passing_dataset(mode='ioc', n=320, n_bases=30, span_hours=80.0)
+        sens = {'minus1': base_ds, 'plus1': base_ds}
+
+        # 1) 未提供 sensitivity_variants -> G6 必须 fail-closed 否决
+        r_no_sens = evaluate_replay_gates(base_ds, mode='ioc', bootstrap_iters=500, sensitivity_variants=None)
+        self.assertFalse(r_no_sens['passed'])
+        self.assertIn('G6', r_no_sens['vetoed_by'])
+        self.assertFalse(r_no_sens['gates']['G6']['sensitivity_passed'])
+
+        # 2) 同簇 60s 内第二条被去重样本发生单腿失败 -> G4 必须抓到并否决（不能被去重藏匿）
+        dup_sl = list(base_ds)
+        first = dict(base_ds[10])
+        dup_sl.append(dict(first, ts=first['ts'] + 5.0, single_leg_failure=True))
+        r_dup_sl = evaluate_replay_gates(dup_sl, mode='ioc', bootstrap_iters=500, sensitivity_variants=sens)
+        self.assertIn('G4', r_dup_sl['vetoed_by'])
+        self.assertEqual(r_dup_sl['gates']['G4']['single_leg_failures'], 1)
+
+        # 3) 同簇 60s 内多条被去重样本产生巨额亏损 -> G5 MaxDD/P99 必须否决
+        dup_loss = list(base_ds)
+        for k in range(6):
+            dup_loss.append(dict(first, ts=first['ts'] + 1.0 + k, net_bps=-2500.0))
+        r_dup_dd = evaluate_replay_gates(dup_loss, mode='ioc', order_usd_max=15.0, bootstrap_iters=500, sensitivity_variants=sens)
+        self.assertIn('G5', r_dup_dd['vetoed_by'])
+
+        # 4) 缺失 G4 关键布尔字段 -> fail-closed
+        missing_f = [dict(r) for r in base_ds]
+        missing_f[0].pop('single_leg_failure', None)
+        r_miss = evaluate_replay_gates(missing_f, mode='ioc', bootstrap_iters=500, sensitivity_variants=sens)
+        self.assertIn('G4', r_miss['vetoed_by'])
+
     def test_cli_readonly_jsonl(self):
         ds = _synth_passing_dataset(mode='ioc', n=320, n_bases=30, span_hours=80.0)
         with TemporaryDirectory() as tmp:
             p = Path(tmp) / 'delta.jsonl'
             p.write_text('\n'.join(json.dumps(r) for r in ds), encoding='utf-8')
-            rc = replay_main(['--input', str(p), '--mode', 'ioc', '--order-usd-max', '15', '--bootstrap-iters', '1000'])
-            self.assertEqual(rc, 0)
+            # 不传 --sensitivity-variants 时 CLI 必须 fail-closed 返回 2
+            rc_fail = replay_main(['--input', str(p), '--mode', 'ioc', '--order-usd-max', '15', '--bootstrap-iters', '500'])
+            self.assertEqual(rc_fail, 2)
+            # 传入合法 --sensitivity-variants 时返回 0
+            vp = Path(tmp) / 'sens.json'
+            vp.write_text(json.dumps({'minus1': ds, 'plus1': ds}), encoding='utf-8')
+            rc_ok = replay_main([
+                '--input', str(p), '--mode', 'ioc', '--order-usd-max', '15',
+                '--bootstrap-iters', '1000', '--sensitivity-variants', str(vp),
+            ])
+            self.assertEqual(rc_ok, 0)
 
 
 if __name__ == '__main__':

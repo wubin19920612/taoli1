@@ -63,10 +63,22 @@ class TestS11WsPruneHopeless(unittest.TestCase):
         excluded = frozenset(('aster',))
         dex_live = frozenset(('hyperliquid',))
 
-        # 开关 '0'（基线）：2-CEX 和 2-CEX+aster 均会占槽
+        # 显式传入完整 catalog_ref_venues（每个 base 实际在 BATCH_URLS 中存在的参考场所；MNT 的 aster 在 BATCH_URLS 中但此处测试不含第 3 所的纯 2-CEX）
+        # TAKE: 仅 binance/bitget（<3 必败）；MNT: 仅 binance/bybit（无第 3 参考所，且 aster 不在参考或此处显式测试纯 2 所）；
+        # HYPE: live DEX（保留）；BTC/ETH: >=3 参考所（保留）。
+        cat_refs = {
+            'TAKE': frozenset(('binance', 'bitget')),
+            'MNT': frozenset(('binance', 'bybit')),
+            'HYPE': frozenset(('binance', 'okx')),
+            'BTC': frozenset(('binance', 'okx', 'bybit')),
+            'ETH': frozenset(('binance', 'okx', 'bybit', 'gate')),
+        }
+
+        # 开关 '0'（基线）：2-CEX 和 MNT 均会占槽
         with patch.dict(os.environ, {'CROSSEX_WS_PRUNE_HOPELESS': '0'}):
             p0 = ResidencyPlanner(capacity=64).plan(
-                groups, quotes, now=1000.0, excluded_exchanges=excluded, dex_live_exchanges=dex_live
+                groups, quotes, now=1000.0, excluded_exchanges=excluded, dex_live_exchanges=dex_live,
+                catalog_ref_venues=cat_refs,
             )
             ids0 = set(p0.classes.values())
             self.assertIn('TAKE', ids0)
@@ -75,7 +87,8 @@ class TestS11WsPruneHopeless(unittest.TestCase):
         # 开关 '1'（S11）：TAKE/MNT 必败包被彻底剔除，HYPE(live DEX)/BTC/ETH 全部保留
         with patch.dict(os.environ, {'CROSSEX_WS_PRUNE_HOPELESS': '1'}):
             p1 = ResidencyPlanner(capacity=64).plan(
-                groups, quotes, now=1000.0, excluded_exchanges=excluded, dex_live_exchanges=dex_live
+                groups, quotes, now=1000.0, excluded_exchanges=excluded, dex_live_exchanges=dex_live,
+                catalog_ref_venues=cat_refs,
             )
             ids1 = set(p1.classes.values())
             self.assertNotIn('TAKE', ids1)
@@ -109,6 +122,12 @@ class TestS11WsPruneHopeless(unittest.TestCase):
             self.assertIn('TAKE', set(plan0.classes.values()))
             self.assertIn('MNT', set(plan0.classes.values()))
 
+        cat_refs = {
+            'TAKE': frozenset(('binance', 'bitget')),
+            'MNT': frozenset(('binance', 'bybit')),
+            'BTC': frozenset(('binance', 'okx', 'bybit')),
+        }
+
         # 第 2 轮（S11='1'，仅过了 10s < 15m 锁包期）：
         # TAKE 有持仓被 pin -> Step 0 必须无条件豁免保留；MNT 无 pin -> 立即退役释槽
         with patch.dict(os.environ, {'CROSSEX_WS_PRUNE_HOPELESS': '1'}):
@@ -117,12 +136,39 @@ class TestS11WsPruneHopeless(unittest.TestCase):
                 pinned_keys=(take_bn.market.key, take_bg.market.key),
                 pinned_instruments={take_bn.market.key: take_bn, take_bg.market.key: take_bg},
                 now=1010.0,
+                catalog_ref_venues=cat_refs,
             )
             self.assertIn(take_bn.market.key, plan1.markets)
             self.assertIn(take_bg.market.key, plan1.markets)
             self.assertIn(take_bn.market.key, plan1.pinned_keys)
             self.assertNotIn('MNT', set(plan1.classes.values()))
             self.assertIn('BTC', set(plan1.classes.values()))
+
+    def test_third_venue_outside_eligible_group_and_missing_ref_map_never_pruned(self):
+        """红队反例：组内仅 2 个 eligible CEX，但第 3 所（如 okx/aster）存在于 catalog/baseline 参考中 -> 严禁剔除；缺少 catalog_ref_venues 时亦 fail-closed 不剪枝。"""
+        groups = [
+            ('FOO', (_mk_inst('FOO', 'binance'), _mk_inst('FOO', 'bybit'))),
+            ('BAR', (_mk_inst('BAR', 'binance'), _mk_inst('BAR', 'bitget'))),
+        ]
+        quotes = _mk_quotes(groups)
+
+        # 1) FOO 组内只有 2 个 CEX，但第 3 所 okx 在 baseline/catalog 中提供参考价 -> FOO 必须保留；BAR 仅 2 所 -> 剔除
+        with patch.dict(os.environ, {'CROSSEX_WS_PRUNE_HOPELESS': '1'}):
+            p = ResidencyPlanner(capacity=32).plan(
+                groups, quotes, now=1000.0,
+                catalog_ref_venues={
+                    'FOO': frozenset(('binance', 'bybit', 'okx')),
+                    'BAR': frozenset(('binance', 'bitget')),
+                },
+            )
+            ids = set(p.classes.values())
+            self.assertIn('FOO', ids)
+            self.assertNotIn('BAR', ids)
+
+        # 2) 未传 catalog_ref_venues（None）时必须 fail-closed，零剔除
+        with patch.dict(os.environ, {'CROSSEX_WS_PRUNE_HOPELESS': '1'}):
+            p_none = ResidencyPlanner(capacity=32).plan(groups, quotes, now=1000.0)
+            self.assertEqual(set(p_none.classes.values()), {'FOO', 'BAR'})
 
 
 if __name__ == '__main__':

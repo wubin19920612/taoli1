@@ -10,8 +10,8 @@ import time
 import threading
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from ._parse import (shared_public_ssl_context, stage3c_perf_fast_path_enabled,
-                     stage3d_perf_fast_path_enabled)
+from ._parse import (bitget_batch_oi_mode, shared_public_ssl_context,
+                     stage3c_perf_fast_path_enabled, stage3d_perf_fast_path_enabled)
 from tools.fill_sim.core import Market, dec
 from tools.fill_sim.exchanges import endpoint, parse_spec, parse_book, exact, check_response
 from tools.fill_sim.funding import funding_urls, parse_funding
@@ -23,8 +23,9 @@ from .policy import mapped_instrument
 from .baseline import BATCH_URLS, FRESH_SECONDS, parse_tickers, supported_base
 from .liquidity import VOLUME_URLS, parse_batch
 from .universe import Universe, category, alias, PRE_IPO_BASES, COMMODITY_BASES
-from .open_interest import (OIStaleError, _require_fresh, bybit_ticker_oi_url, is_oi_routed,
-                            oi_urls, parse_oi, record_oi_failure)
+from .open_interest import (BITGET_BATCH_OI_URL, OIStaleError, _require_fresh, bybit_ticker_oi_url,
+                            decode_json_strict_no_dup, is_oi_routed, oi_urls, parse_oi,
+                            record_oi_failure)
 from .external_fx import NATIVE_USD, spot_urls, parse_spot_quote, quote_band
 from .hl_public import (HL_INFO_URL, hl_catalog_instruments, hl_current_funding_snapshot,
                         hl_funding_history_payload, hl_l2_book_payload, hl_meta_and_ctxs_payload,
@@ -100,7 +101,8 @@ def _dex_ssl_context():
 
 def _public_http_json(url, headers=None, timeout=3, total_timeout=8, clock=time.monotonic, resolver=None):
     """零触碰 fill_sim 的公有 HTTP/HTTPS JSON 拉取器：100% 复刻 fill_sim.network.get_json 契约，HTTPS 复用只读共享 SSLContext。"""
-    if not stage3d_perf_fast_path_enabled():
+    strict_bitget_oi = (url == BITGET_BATCH_OI_URL and bitget_batch_oi_mode() in ('shadow', 'live'))
+    if not stage3d_perf_fast_path_enabled() and not strict_bitget_oi:
         return _fill_sim_get_json(url, headers=headers, timeout=timeout, total_timeout=total_timeout,
                                   clock=clock, resolver=resolver)
     parsed = urlsplit(url)
@@ -148,7 +150,7 @@ def _public_http_json(url, headers=None, timeout=3, total_timeout=8, clock=time.
             body.extend(chunk)
             if len(body) > 8 * 1024 * 1024:
                 raise ValueError('response_too_large')
-        result = json.loads(body)
+        result = decode_json_strict_no_dup(body) if strict_bitget_oi else json.loads(body)
         if clock() >= deadline:
             raise TimeoutError('request_deadline')
         return result

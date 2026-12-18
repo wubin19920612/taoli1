@@ -945,9 +945,17 @@ class Prewarmer:
                     if symbol in self._bitget_sentinel_due:
                         self._bitget_sentinel_due.discard(symbol)
                         if single_qty is not None and batch_qty is not None:
-                            if ((single_qty == 0) != (batch_qty == 0)) or (
-                                    max(single_qty, batch_qty) > 0
-                                    and abs(batch_qty - single_qty) / max(batch_qty, single_qty) > dec('0.03')):
+                            if single_qty > 0 and batch_qty > 0:
+                                ratio = float(batch_qty / single_qty)
+                                if ratio > 10.0 or ratio < 0.1:
+                                    lock_bitget_batch_oi_off()
+                                    record_fast_path('s10_bitget_batch_oi', 'live_sentinel_unit_mismatch_locked')
+                                elif abs(batch_qty - single_qty) / max(batch_qty, single_qty) > dec('0.03'):
+                                    self._bitget_batch_blacklist.add(symbol)
+                                    record_fast_path('s10_bitget_batch_oi', 'live_sentinel_blacklisted')
+                                else:
+                                    record_fast_path('s10_bitget_batch_oi', 'live_sentinel_ok')
+                            elif (single_qty == 0) != (batch_qty == 0):
                                 self._bitget_batch_blacklist.add(symbol)
                                 record_fast_path('s10_bitget_batch_oi', 'live_sentinel_blacklisted')
                             else:
@@ -1389,7 +1397,9 @@ class Prewarmer:
                     rem = self.market.lighter_breaker.status(self.market.clock()).get('remaining_s')
                     if isinstance(rem, (int, float)) and rem > 0:
                         delay = max(delay, float(rem))
-                if ex == 'binance' and _is_rate_limit_exception(exc):
+                if (ex == 'binance'
+                        and (prewarm_binance_gap_seconds() is not None or prewarm_per_venue_concurrency_enabled())
+                        and _is_rate_limit_exception(exc)):
                     self.budget.on_venue_rate_limit('binance', retry_after_s=delay, now=time.monotonic())
                 backoff = delay
             finally:
