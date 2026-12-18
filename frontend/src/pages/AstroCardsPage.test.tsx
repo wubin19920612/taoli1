@@ -23,6 +23,10 @@ import {
 import { getFeatures, getFloatingWatchSettings } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
+import {
+  buildTriageUrlForCard,
+  computeRealOpenSpreadPct,
+} from "../components/astro/AstroCardFormatters";
 import { astroCardsStore } from "../stores/astroCardsStore";
 import { AstroCardsPage } from "./AstroCardsPage";
 import { TriagePage } from "./TriagePage";
@@ -657,5 +661,197 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     fireEvent.click(funnelBtn);
     expect(await screen.findByText(/一屏研判推荐参数只读对比/)).toBeTruthy();
     expect(screen.getByText(/编辑参数 · BTC/)).toBeTruthy();
+  });
+
+  it("默认仿 Astro 卡片网格完整渲染 13 行结构、支持置顶排序、有持仓胶囊筛选与卡片/表格双视图切换", async () => {
+    const cardA = makeCard({
+      id: "c-xlu",
+      name: "XLU",
+      buy_ex: "bitget",
+      sell_ex: "gc-bybit",
+      holding: false,
+      open_auto: false,
+      close_auto: false,
+      open_condition_pct: null,
+      close_condition_pct: null,
+      funding_rate_a: 0,
+      funding_rate_b: -0.002,
+      funding_diff_pct: -0.002,
+      funding_interval_h_a: 8,
+      funding_interval_h_b: 1,
+      max_trade_usdt: 1500,
+      min_notional: 20,
+      max_notional: 30,
+    });
+    const cardB = makeCard({
+      id: "c-xle",
+      name: "XLE",
+      buy_ex: "gc-binance",
+      sell_ex: "gc-hl",
+      holding: true,
+      qty_a: 10,
+      qty_b: 10,
+      avg_open_a: 50,
+      avg_open_b: 50.25,
+      leg_a_notional: 500,
+      leg_b_notional: 502.5,
+      notional_usdt: 1002.5,
+      max_trade_usdt: 3000,
+      min_notional: 20,
+      max_notional: 50,
+      unrealized_usdt: 1.85,
+    });
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [cardA, cardB],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 500,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    expect(await screen.findByTestId("astro-card-c-xlu")).toBeTruthy();
+    expect(screen.getByTestId("astro-card-c-xle")).toBeTruthy();
+
+    // 校验 Astro 13 行关键中文标签与 1h 周期展示
+    for (const label of [
+      "交易所:",
+      "仓位价值(U):",
+      "开清条件:",
+      "实开实清:",
+      "开仓均价:",
+      "仓位数量:",
+      "仓位限额(U):",
+      "下单范围(U):",
+      "溢价指数:",
+      "实时费率:",
+      "费率结算:",
+      "实时MMR:",
+      "爆率/ADL:",
+    ]) {
+      expect(screen.getAllByText(label).length).toBeGreaterThanOrEqual(2);
+    }
+    expect(screen.getByText("1h")).toBeTruthy();
+    expect(screen.getByText("+1.85 U")).toBeTruthy();
+
+    // 置顶 XLE 后应排在第一位并持久化至 localStorage
+    fireEvent.click(screen.getByRole("button", { name: "置顶 XLE" }));
+    const cardsAfterPin = screen.getAllByTestId(/^astro-card-/);
+    expect(cardsAfterPin[0].getAttribute("data-testid")).toBe("astro-card-c-xle");
+    expect(JSON.parse(window.localStorage.getItem("taoli1:astro-cards-pinned.v1") || "[]")).toEqual(["c-xle"]);
+
+    // 点击「有持仓 (1)」快捷胶囊仅保留持仓卡
+    fireEvent.click(screen.getByRole("button", { name: /有持仓 \(1\)/ }));
+    expect(screen.queryByTestId("astro-card-c-xlu")).toBeNull();
+    expect(screen.getByTestId("astro-card-c-xle")).toBeTruthy();
+
+    // 切换至表格视图并校验偏好持久化
+    fireEvent.click(screen.getByText("表格"));
+    expect(window.localStorage.getItem("taoli1:astro-cards-view.v1")).toBe("table");
+    expect(screen.queryByTestId("astro-card-c-xle")).toBeNull();
+  });
+
+  it("卡片悬停快捷加减按钮仅打开预填后的编辑弹窗，绝不绕过预览确认直接裸写", async () => {
+    const card = makeCard({ id: "c-step", name: "GDX", max_trade_usdt: 3000 });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [card],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    await screen.findByTestId("astro-card-c-step");
+
+    fireEvent.click(screen.getByRole("button", { name: "调大仓位限额 GDX" }));
+    expect(await screen.findByText(/编辑参数 · GDX/)).toBeTruthy();
+    expect(commitWebAstroCard).not.toHaveBeenCalled();
+    expect(previewWebAstroCard).not.toHaveBeenCalled();
+  });
+
+  it("红队回归：开关并发点击严格互斥防弹窗目标偷换；实开价差对齐中点口径且比值卡缺倍率返回 null；bitgetr 别名正确映射", async () => {
+    // 1. 对称中点实开价差 & ratio_mode 缺倍率返回 null
+    const normalHolding = makeCard({
+      holding: true,
+      avg_open_a: 100,
+      avg_open_b: 102,
+      ratio_mode: false,
+    });
+    expect(computeRealOpenSpreadPct(normalHolding)).toBeCloseTo((2 / 101) * 100, 6);
+
+    const brokenRatio = makeCard({
+      holding: true,
+      avg_open_a: 100,
+      avg_open_b: 0.1,
+      ratio_mode: true,
+      effective_ratio_scale: null,
+    });
+    expect(computeRealOpenSpreadPct(brokenRatio)).toBeNull();
+
+    // 2. bitgetr -> bitget 映射
+    const bitgetrCard = makeCard({ buy_ex: "gc-bitgetr", sell_ex: "gc-hl", type: "SF" });
+    const url = buildTriageUrlForCard(bitgetrCard);
+    expect(url).toContain("buy_exchange=bitget");
+    expect(url).toContain("sell_exchange=hyperliquid");
+    expect(url).toContain("buy_market_type=spot");
+
+    // 3. 并发点击卡 A 与卡 B 开关时，第二笔在第一笔预览在途期间必须被互斥拦截
+    const cardA = makeCard({ id: "c-race-a", name: "AAA", status: false, disable_open: true });
+    const cardB = makeCard({ id: "c-race-b", name: "BBB", status: false, disable_open: true });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [cardA, cardB],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    let resolvePreviewA!: (v: WebAstroCardPreviewResponse) => void;
+    vi.mocked(previewWebAstroCard).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePreviewA = resolve;
+        })
+    );
+
+    render(<AstroCardsPage />);
+    await screen.findByTestId("astro-card-c-race-a");
+
+    fireEvent.click(screen.getByRole("switch", { name: "AAA-启用" }));
+    fireEvent.click(screen.getByRole("switch", { name: "BBB-启用" }));
+    expect(previewWebAstroCard).toHaveBeenCalledTimes(1);
+
+    resolvePreviewA({
+      card_id: "c-race-a",
+      card_name: "AAA",
+      kind: "control",
+      changed: true,
+      diff: [],
+      warnings: [],
+      risk_level: "L1",
+      risk_flag_codes: [],
+      risk_reasons: [],
+      summary_bullets: ["启用 AAA"],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: false,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-a.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card: cardA,
+    });
+    expect(await screen.findByText(/变更确认 · AAA/)).toBeTruthy();
   });
 });

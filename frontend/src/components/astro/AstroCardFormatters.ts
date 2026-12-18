@@ -131,3 +131,144 @@ export function cardConflictBucket(card: WebAstroCard): "paused_empty" | "active
   }
   return "active_or_holding";
 }
+
+/** 严格 HH:MM:SS 零补齐倒计时（对齐 Astro 原生「费率结算: 02:36:49 / 02:36:49」格式） */
+export function formatHmsCountdown(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "--";
+  const clamped = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = clamped % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+/** 从单腿 ISO 结算时间推导本地走表剩余秒数（无时间戳时可按需回退） */
+export function remainingSecondsFromIso(
+  iso: string | null | undefined,
+  nowMs: number,
+  fallbackSeconds?: number | null,
+  elapsedSinceFetchS = 0
+): number | null {
+  if (iso) {
+    const targetMs = Date.parse(iso);
+    if (Number.isFinite(targetMs)) {
+      return Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+    }
+  }
+  if (fallbackSeconds !== null && fallbackSeconds !== undefined && Number.isFinite(fallbackSeconds)) {
+    return Math.max(0, Math.floor(fallbackSeconds - elapsedSinceFetchS));
+  }
+  return null;
+}
+
+/** 价格自适应精度（空值/0 按 Astro 显示 0.0000，微小币种保留 5~6 位防截断） */
+export function formatAstroPrice(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val) || val === 0) return "0.0000";
+  const abs = Math.abs(val);
+  if (abs >= 1000) return val.toFixed(2);
+  if (abs >= 1) return val.toFixed(4);
+  if (abs >= 0.01) return val.toFixed(5);
+  return val.toFixed(6);
+}
+
+/** 数量自适应精度（0 按 Astro 显示 0.0000，非零去尾零保留最多 4 位） */
+export function formatAstroQty(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val) || val === 0) return "0.0000";
+  const abs = Math.abs(val);
+  if (abs >= 1000) return Number(val.toFixed(2)).toString();
+  return Number(val.toFixed(4)).toString();
+}
+
+/** 仓位价值 / 限额紧凑无单位数值（0 显示 0，非零整数或 1 位小数） */
+export function formatAstroAmount(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val) || Math.abs(val) < 1e-9) return "0";
+  if (Math.abs(val) >= 100) return String(Math.round(val));
+  return Number(val.toFixed(1)).toString();
+}
+
+/** 溢价指数紧凑数值（0 显 0，非零保留 4 位小数，缺省显 --） */
+export function formatAstroPremium(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "--";
+  if (Math.abs(val) < 1e-8) return "0";
+  return val.toFixed(4);
+}
+
+/** 资金费率紧凑数值（0 显 0，非零去多余尾零保留 3~4 位） */
+export function formatAstroFunding(val: number | null | undefined, signed = false): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return "--";
+  if (Math.abs(val) < 1e-7) return "0";
+  const rounded = Number(val.toFixed(4));
+  const str = Number(rounded.toFixed(3)) === rounded ? rounded.toFixed(3).replace(/0+$/, "").replace(/\.$/, "") : String(rounded);
+  return signed && rounded > 0 ? `+${str}` : str;
+}
+
+/** 仅按平均开仓价与卡片倍率推导有持仓时的实开价差（空仓或比值卡缺倍率返回 null，与后端 mobile_summary.spread_pct 对称中点口径一致） */
+export function computeRealOpenSpreadPct(card: WebAstroCard): number | null {
+  if (!card.holding) return null;
+  if (
+    card.avg_open_a === null ||
+    card.avg_open_b === null ||
+    !Number.isFinite(card.avg_open_a) ||
+    !Number.isFinite(card.avg_open_b) ||
+    card.avg_open_a <= 0 ||
+    card.avg_open_b <= 0
+  ) {
+    return null;
+  }
+  let effectiveB = card.avg_open_b;
+  if (card.ratio_mode) {
+    const scaleRaw = card.effective_ratio_scale ? Number(card.effective_ratio_scale) : Number.NaN;
+    if (!Number.isFinite(scaleRaw) || scaleRaw <= 0) {
+      return null;
+    }
+    effectiveB = card.avg_open_b * scaleRaw;
+  }
+  const mid = (card.avg_open_a + effectiveB) / 2;
+  if (!Number.isFinite(mid) || mid <= 0) return null;
+  return ((effectiveB - card.avg_open_a) / mid) * 100;
+}
+
+const TRIAGE_EXCHANGE_ALIASES: Record<string, string> = {
+  bn: "binance",
+  binance: "binance",
+  by: "bybit",
+  bybit: "bybit",
+  ok: "okx",
+  okx: "okx",
+  bg: "bitget",
+  bitget: "bitget",
+  bitgetr: "bitget",
+  gt: "gate",
+  gate: "gate",
+  gateio: "gate",
+  hl: "hyperliquid",
+  hyperliquid: "hyperliquid",
+  lighter: "lighter",
+  aster: "aster",
+};
+
+export function normalizeExchangeForTriage(rawEx: string | null | undefined): string {
+  const cleaned = (rawEx ?? "").trim().toLowerCase().replace(/^gc-/, "");
+  return TRIAGE_EXCHANGE_ALIASES[cleaned] ?? cleaned;
+}
+
+/** 生成跳往一屏研判（TriagePage）的深链 URL */
+export function buildTriageUrlForCard(card: WebAstroCard): string | null {
+  const symbol = card.symbol_a || card.symbol_b;
+  const buyEx = normalizeExchangeForTriage(card.buy_ex || card.venue_a);
+  const sellEx = normalizeExchangeForTriage(card.sell_ex || card.venue_b);
+  if (!symbol || !buyEx || !sellEx) return null;
+  const params = new URLSearchParams();
+  params.set("page", "triage");
+  params.set("symbol", symbol);
+  params.set("pair_type", (card.type || "FF").toUpperCase());
+  params.set("buy_exchange", buyEx);
+  params.set("buy_market_type", (card.type || "").toUpperCase() === "SF" ? "spot" : "future");
+  params.set("sell_exchange", sellEx);
+  params.set("sell_market_type", "future");
+  if (card.raw_symbol_a) params.set("buy_raw_symbol", card.raw_symbol_a);
+  if (card.raw_symbol_b) params.set("sell_raw_symbol", card.raw_symbol_b);
+  if (card.dex_a) params.set("buy_hl_dex", card.dex_a);
+  if (card.dex_b) params.set("sell_hl_dex", card.dex_b);
+  return `/?${params.toString()}`;
+}

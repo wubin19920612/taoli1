@@ -1,4 +1,5 @@
 import {
+  AppstoreOutlined,
   AuditOutlined,
   ControlOutlined,
   ExclamationCircleOutlined,
@@ -6,6 +7,7 @@ import {
   ReloadOutlined,
   SafetyOutlined,
   UnlockOutlined,
+  UnorderedListOutlined,
 } from "@ant-design/icons";
 import {
   Alert,
@@ -30,10 +32,12 @@ import {
   updateWebAstroSwitch,
   type WebAstroCard,
   type WebAstroCardCommitResponse,
+  type WebAstroCardParamChangesInput,
 } from "../api/astroCards";
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
+import { AstroCardsGrid } from "../components/astro/AstroCardsGrid";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { astroCardsStore, useAstroCardsStore } from "../stores/astroCardsStore";
 
@@ -47,6 +51,34 @@ type StateFilter =
   | "unresolved";
 
 type SortMode = "risk" | "state" | "venues";
+type ViewMode = "grid" | "table";
+
+const VIEW_STORAGE_KEY = "taoli1:astro-cards-view.v1";
+const PINNED_STORAGE_KEY = "taoli1:astro-cards-pinned.v1";
+
+function loadInitialViewMode(): ViewMode {
+  try {
+    const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
+    if (raw === "table" || raw === "grid") return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return "grid";
+}
+
+function loadPinnedIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(PINNED_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set();
+}
 
 export function AstroCardsPage() {
   const { token } = theme.useToken();
@@ -58,14 +90,48 @@ export function AstroCardsPage() {
   const [routeFilter, setRouteFilter] = useState<string>("all");
   const [exchangeFilter, setExchangeFilter] = useState<string | undefined>(undefined);
   const [sortMode, setSortMode] = useState<SortMode>("risk");
+  const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
+  const [pinnedIds, setPinnedIds] = useState<Set<string>>(loadPinnedIds);
   const [hideEmptyPaused, setHideEmptyPaused] = useState(false);
 
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
   const [editCard, setEditCard] = useState<WebAstroCard | null>(null);
+  const [editInitialPatch, setEditInitialPatch] = useState<Partial<WebAstroCardParamChangesInput> | null>(null);
   const [opsOpen, setOpsOpen] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
   const [enableSwitchModalOpen, setEnableSwitchModalOpen] = useState(false);
   const deepLinkAppliedRef = useRef(false);
+
+  const handleViewModeChange = (next: ViewMode) => {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem(VIEW_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleTogglePin = (cardId: string) => {
+    setPinnedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(cardId)) {
+        next.delete(cardId);
+      } else {
+        next.add(cardId);
+      }
+      try {
+        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const openEditModal = (card: WebAstroCard, patch: Partial<WebAstroCardParamChangesInput> | null = null) => {
+    setEditInitialPatch(patch);
+    setEditCard(card);
+  };
 
   // 支持 ?page=astro-cards&card_id=... 深链自动打开详情抽屉
   useEffect(() => {
@@ -95,17 +161,28 @@ export function AstroCardsPage() {
   const kpi = useMemo(() => {
     let holding = 0;
     let imbalance = 0;
+    let riskImbalance = 0;
     let runningLive = 0;
+    let openDisabled = 0;
+    let paused = 0;
     for (const c of snap.cards) {
       if (c.holding) holding += 1;
       if (c.leg_imbalance) imbalance += 1;
+      if (c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached") {
+        riskImbalance += 1;
+      }
       if (c.status && !c.disable_open) runningLive += 1;
+      else if (c.status && c.disable_open) openDisabled += 1;
+      else paused += 1;
     }
     return {
       total: snap.cards.length,
       holding,
       imbalance,
+      riskImbalance,
       runningLive,
+      openDisabled,
+      paused,
       unknown: snap.unknownCardIds.length,
     };
   }, [snap.cards, snap.unknownCardIds]);
@@ -168,8 +245,15 @@ export function AstroCardsPage() {
     } else if (sortMode === "venues") {
       sorted.sort((a, b) => `${a.venue_a}-${a.venue_b}`.localeCompare(`${b.venue_a}-${b.venue_b}`) || a.name.localeCompare(b.name));
     }
+    if (pinnedIds.size > 0) {
+      sorted.sort((a, b) => {
+        const pa = a.id && pinnedIds.has(a.id) ? 0 : 1;
+        const pb = b.id && pinnedIds.has(b.id) ? 0 : 1;
+        return pa - pb;
+      });
+    }
     return sorted;
-  }, [snap.cards, searchText, stateFilter, typeFilter, routeFilter, exchangeFilter, hideEmptyPaused, sortMode]);
+  }, [snap.cards, searchText, stateFilter, typeFilter, routeFilter, exchangeFilter, hideEmptyPaused, sortMode, pinnedIds]);
 
   const detailCard = useMemo(
     () => (detailCardId ? snap.cards.find((c) => c.id === detailCardId) ?? null : null),
@@ -349,28 +433,11 @@ export function AstroCardsPage() {
               <Input.Search
                 size="small"
                 allowClear
-                style={{ width: 230 }}
+                style={{ width: 220 }}
                 placeholder="搜卡名 / Symbol / 合约 / ID / 所"
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
               />
-              <Segmented
-                size="small"
-                value={stateFilter}
-                onChange={(v) => setStateFilter(v as StateFilter)}
-                options={[
-                  { label: "全部", value: "all" },
-                  { label: `持仓(${kpi.holding})`, value: "holding" },
-                  { label: "运行可开", value: "live_open" },
-                  { label: "禁开/仅平", value: "open_disabled" },
-                  { label: "暂停", value: "paused" },
-                  { label: "风险失衡", value: "risk_imbalance" },
-                  { label: `未决(${kpi.unknown})`, value: "unresolved" },
-                ]}
-              />
-            </Space>
-
-            <Space size={8} wrap>
               <Select
                 size="small"
                 style={{ width: 92 }}
@@ -398,11 +465,14 @@ export function AstroCardsPage() {
                 size="small"
                 allowClear
                 placeholder="筛选交易所"
-                style={{ width: 126 }}
+                style={{ width: 122 }}
                 value={exchangeFilter}
                 onChange={setExchangeFilter}
                 options={exchangeOptions}
               />
+            </Space>
+
+            <Space size={8} wrap>
               <Select
                 size="small"
                 style={{ width: 126 }}
@@ -425,19 +495,118 @@ export function AstroCardsPage() {
                   隐藏空仓暂停卡
                 </Typography.Text>
               </Space>
+              <Segmented
+                size="small"
+                aria-label="视图切换"
+                value={viewMode}
+                onChange={(v) => handleViewModeChange(v as ViewMode)}
+                options={[
+                  { value: "grid", label: "卡片", icon: <AppstoreOutlined /> },
+                  { value: "table", label: "表格", icon: <UnorderedListOutlined /> },
+                ]}
+              />
             </Space>
           </Space>
 
-          <AstroCardsTable
-            cards={filteredCards}
-            loading={snap.loading}
-            switchStatus={sw}
-            highlightCardId={detailCardId}
-            fetchedAtMs={snap.fetchedAtMs}
-            onEditCard={(card) => setEditCard(card)}
-            onInspectCard={(card) => setDetailCardId(card.id)}
-            onCardMutated={(card) => astroCardsStore.replaceCard(card)}
-          />
+          {/* Astro 同款轻量快捷状态筛选条（点击再点取消回全部） */}
+          <div
+            className="astro-quick-pills"
+            style={{
+              ["--ac-border" as string]: token.colorBorderSecondary,
+              ["--ac-pill-bg" as string]: token.colorFillQuaternary,
+              ["--ac-pill-active-bg" as string]: token.colorPrimaryBg,
+              ["--ac-text" as string]: token.colorText,
+              ["--ac-text-secondary" as string]: token.colorTextSecondary,
+              ["--ac-primary" as string]: token.colorPrimary,
+            }}
+          >
+            <button
+              type="button"
+              className={`astro-quick-pill ${stateFilter === "all" ? "astro-quick-pill--active" : ""}`}
+              onClick={() => setStateFilter("all")}
+            >
+              <span>全部 ({kpi.total})</span>
+            </button>
+            <button
+              type="button"
+              className={`astro-quick-pill ${stateFilter === "holding" ? "astro-quick-pill--active" : ""}`}
+              onClick={() => setStateFilter((prev) => (prev === "holding" ? "all" : "holding"))}
+            >
+              <span className="astro-pill-dot" style={{ background: "#22c55e" }} />
+              <span>有持仓 ({kpi.holding})</span>
+            </button>
+            <button
+              type="button"
+              className={`astro-quick-pill ${stateFilter === "live_open" ? "astro-quick-pill--active" : ""}`}
+              onClick={() => setStateFilter((prev) => (prev === "live_open" ? "all" : "live_open"))}
+            >
+              <span className="astro-pill-dot" style={{ background: "#16a34a" }} />
+              <span>运行可开 ({kpi.runningLive})</span>
+            </button>
+            <button
+              type="button"
+              className={`astro-quick-pill ${stateFilter === "open_disabled" ? "astro-quick-pill--active" : ""}`}
+              onClick={() => setStateFilter((prev) => (prev === "open_disabled" ? "all" : "open_disabled"))}
+            >
+              <span className="astro-pill-dot" style={{ background: "#1677ff" }} />
+              <span>禁开/仅平 ({kpi.openDisabled})</span>
+            </button>
+            <button
+              type="button"
+              className={`astro-quick-pill ${stateFilter === "paused" ? "astro-quick-pill--active" : ""}`}
+              onClick={() => setStateFilter((prev) => (prev === "paused" ? "all" : "paused"))}
+            >
+              <span className="astro-pill-dot" style={{ background: "#e26d75" }} />
+              <span>已暂停 ({kpi.paused})</span>
+            </button>
+            {kpi.riskImbalance > 0 || stateFilter === "risk_imbalance" ? (
+              <button
+                type="button"
+                className={`astro-quick-pill ${stateFilter === "risk_imbalance" ? "astro-quick-pill--active" : ""}`}
+                onClick={() => setStateFilter((prev) => (prev === "risk_imbalance" ? "all" : "risk_imbalance"))}
+              >
+                <span className="astro-pill-dot" style={{ background: "#ef4444" }} />
+                <span>风险失衡 ({kpi.riskImbalance})</span>
+              </button>
+            ) : null}
+            {kpi.unknown > 0 || stateFilter === "unresolved" ? (
+              <button
+                type="button"
+                className={`astro-quick-pill ${stateFilter === "unresolved" ? "astro-quick-pill--active" : ""}`}
+                onClick={() => setStateFilter((prev) => (prev === "unresolved" ? "all" : "unresolved"))}
+              >
+                <span className="astro-pill-dot" style={{ background: "#ef4444" }} />
+                <span>未决 ({kpi.unknown})</span>
+              </button>
+            ) : null}
+          </div>
+
+          {viewMode === "grid" ? (
+            <AstroCardsGrid
+              cards={filteredCards}
+              loading={snap.loading}
+              switchStatus={sw}
+              highlightCardId={detailCardId}
+              pinnedIds={pinnedIds}
+              fetchedAtMs={snap.fetchedAtMs}
+              onTogglePin={handleTogglePin}
+              onEditCard={(card, patch) => openEditModal(card, patch ?? null)}
+              onInspectCard={(card) => setDetailCardId(card.id)}
+              onCardMutated={(card) => astroCardsStore.replaceCard(card)}
+              onOpenOps={() => setOpsOpen(true)}
+            />
+          ) : (
+            <AstroCardsTable
+              cards={filteredCards}
+              loading={snap.loading}
+              switchStatus={sw}
+              highlightCardId={detailCardId}
+              fetchedAtMs={snap.fetchedAtMs}
+              onEditCard={(card) => openEditModal(card, null)}
+              onInspectCard={(card) => setDetailCardId(card.id)}
+              onCardMutated={(card) => astroCardsStore.replaceCard(card)}
+            />
+          )}
         </Space>
       </Card>
 
@@ -446,7 +615,7 @@ export function AstroCardsPage() {
         card={detailCard}
         switchStatus={sw}
         onClose={() => setDetailCardId(null)}
-        onEdit={(card) => setEditCard(card)}
+        onEdit={(card) => openEditModal(card, null)}
         onCardSynced={(card) => astroCardsStore.replaceCard(card)}
       />
 
@@ -455,7 +624,11 @@ export function AstroCardsPage() {
         card={editCard}
         liveCard={liveEditCard}
         switchStatus={sw}
-        onCancel={() => setEditCard(null)}
+        initialPatch={editInitialPatch}
+        onCancel={() => {
+          setEditCard(null);
+          setEditInitialPatch(null);
+        }}
         onCardSynced={(card) => astroCardsStore.replaceCard(card)}
         onCommitted={(res: WebAstroCardCommitResponse) => {
           if (res.card) astroCardsStore.replaceCard(res.card);
@@ -465,6 +638,7 @@ export function AstroCardsPage() {
             message.success("卡片参数已原地更新生效");
           }
           setEditCard(null);
+          setEditInitialPatch(null);
         }}
       />
 

@@ -20,6 +20,7 @@ interface AstroCardEditModalProps {
   liveCard?: WebAstroCard | null;
   switchStatus: WebAstroSwitchStatus | null;
   referenceParams?: RecommendedAstroParams | null;
+  initialPatch?: Partial<WebAstroCardParamChangesInput> | null;
   onCancel: () => void;
   onCommitted: (res: WebAstroCardCommitResponse) => void;
   onCardSynced?: (card: WebAstroCard) => void;
@@ -31,6 +32,7 @@ export function AstroCardEditModal({
   liveCard,
   switchStatus,
   referenceParams,
+  initialPatch,
   onCancel,
   onCommitted,
   onCardSynced,
@@ -52,27 +54,43 @@ export function AstroCardEditModal({
   const [confirmOpen, setConfirmOpen] = useState(false);
 
   const baseSnapshotRef = useRef<{ fp: string; holding: boolean } | null>(null);
+  const baseCardRef = useRef<WebAstroCard | null>(null);
 
-  const loadFromCard = (src: WebAstroCard) => {
-    setOpenAuto(src.open_auto);
-    setOpenPct(src.open_condition_pct);
-    setCloseAuto(src.close_auto);
-    setClosePct(src.close_condition_pct);
-    setMaxTradeUsdt(src.max_trade_usdt);
-    setMinNotional(src.min_notional);
-    setMaxNotional(src.max_notional);
-    setLeverage(src.leverage);
+  const loadFromCard = (src: WebAstroCard, patch?: Partial<WebAstroCardParamChangesInput> | null) => {
+    const nextOpen =
+      patch?.open_condition_pct !== undefined
+        ? patch.open_condition_pct
+        : src.open_auto
+          ? src.open_condition_pct
+          : "Infinity";
+    setOpenAuto(nextOpen !== "Infinity" && nextOpen !== "-Infinity");
+    setOpenPct(typeof nextOpen === "number" ? nextOpen : src.open_condition_pct);
+
+    const nextClose =
+      patch?.close_condition_pct !== undefined
+        ? patch.close_condition_pct
+        : src.close_auto
+          ? src.close_condition_pct
+          : "Infinity";
+    setCloseAuto(nextClose !== "Infinity" && nextClose !== "-Infinity");
+    setClosePct(typeof nextClose === "number" ? nextClose : src.close_condition_pct);
+
+    setMaxTradeUsdt(patch?.max_trade_usdt ?? src.max_trade_usdt);
+    setMinNotional(patch?.min_notional ?? src.min_notional);
+    setMaxNotional(patch?.max_notional ?? src.max_notional);
+    setLeverage(patch?.leverage ?? src.leverage);
     baseSnapshotRef.current = { fp: src.config_fingerprint, holding: src.holding };
+    baseCardRef.current = src;
     setLocalError(null);
   };
 
   useEffect(() => {
     if (open && card) {
-      loadFromCard(card);
+      loadFromCard(card, initialPatch);
       setPreviewRes(null);
       setConfirmOpen(false);
     }
-  }, [open, card?.id]);
+  }, [open, card?.id, initialPatch]);
 
   if (!card) return null;
 
@@ -87,9 +105,10 @@ export function AstroCardEditModal({
   const isDryRun = Boolean(switchStatus?.dry_run_only);
 
   const buildChanges = (): WebAstroCardParamChangesInput | null => {
+    const refCard = baseCardRef.current ?? card;
     const next: WebAstroCardParamChangesInput = {};
     // 开仓条件
-    const origOpen: ConditionInput | null = card.open_auto ? card.open_condition_pct : "Infinity";
+    const origOpen: ConditionInput | null = refCard.open_auto ? refCard.open_condition_pct : "Infinity";
     const targetOpen: ConditionInput | null = openAuto ? openPct : "Infinity";
     if (targetOpen === null) {
       setLocalError("请填写开仓条件百分比，或切换为「不自动」");
@@ -100,7 +119,7 @@ export function AstroCardEditModal({
     }
 
     // 清仓条件
-    const origClose: ConditionInput | null = card.close_auto ? card.close_condition_pct : "Infinity";
+    const origClose: ConditionInput | null = refCard.close_auto ? refCard.close_condition_pct : "Infinity";
     const targetClose: ConditionInput | null = closeAuto ? closePct : "Infinity";
     if (targetClose === null) {
       setLocalError("请填写清仓条件百分比，或切换为「不自动」");
@@ -110,16 +129,16 @@ export function AstroCardEditModal({
       next.close_condition_pct = targetClose;
     }
 
-    if (maxTradeUsdt !== null && maxTradeUsdt !== card.max_trade_usdt) {
+    if (maxTradeUsdt !== null && maxTradeUsdt !== refCard.max_trade_usdt) {
       next.max_trade_usdt = maxTradeUsdt;
     }
-    if (minNotional !== null && minNotional !== card.min_notional) {
+    if (minNotional !== null && minNotional !== refCard.min_notional) {
       next.min_notional = minNotional;
     }
-    if (maxNotional !== null && maxNotional !== card.max_notional) {
+    if (maxNotional !== null && maxNotional !== refCard.max_notional) {
       next.max_notional = maxNotional;
     }
-    if (leverage !== null && leverage !== card.leverage) {
+    if (leverage !== null && leverage !== refCard.leverage) {
       next.leverage = leverage;
     }
 
