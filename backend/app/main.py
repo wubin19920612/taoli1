@@ -1542,6 +1542,10 @@ def create_app(
             master_key=app_settings.account_credentials_master_key,
             dashboard_password=app_settings.dashboard_password,
         )
+        if getattr(app.state, "trade_availability_service", None) is not None:
+            app.state.trade_availability_service.account_connection_service = (
+                app.state.account_connection_service
+            )
         app.state.account_position_service.set_dynamic_provider_loader(
             app.state.account_connection_service.providers
         )

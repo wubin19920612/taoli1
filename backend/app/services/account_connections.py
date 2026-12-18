@@ -354,6 +354,57 @@ class AccountConnectionService:
             result.extend(self._provider_cache[connection.id][1])
         return result
 
+    async def list_readonly_credentials(
+        self,
+        exchange: str,
+    ) -> list[tuple[str, AccountConnectionSecretPayload]]:
+        """按健康度与现货偏好排序返回全部可用只读凭据，支持首条鉴权失败时回退下一健康连接（严禁暴露给日志或响应）。"""
+        if not self.storage_ready:
+            return []
+        target = exchange.strip().lower()
+        if not target:
+            return []
+        connections = [
+            item
+            for item in await self.repository.list()
+            if item.enabled and item.exchange.value.lower() == target
+        ]
+        if not connections:
+            return []
+        bad_states = {
+            AccountPositionAccountState.PERMISSION_DENIED,
+            AccountPositionAccountState.ERROR,
+        }
+        connections.sort(
+            key=lambda item: (
+                bool(item.include_spot),
+                item.last_test_state not in bad_states,
+                item.updated_at,
+            ),
+            reverse=True,
+        )
+        out: list[tuple[str, AccountConnectionSecretPayload]] = []
+        for item in connections:
+            try:
+                creds = self.cipher.decrypt(item.encrypted_credentials)
+            except AccountConnectionConfigurationError:
+                continue
+            if not creds.api_key or not creds.api_secret:
+                continue
+            if item.exchange in PASSPHRASE_EXCHANGES and not creds.passphrase:
+                continue
+            version_key = f"{item.id}:{item.updated_at.isoformat()}"
+            out.append((version_key, creds))
+        return out
+
+    async def get_readonly_credentials(
+        self,
+        exchange: str,
+    ) -> tuple[str, AccountConnectionSecretPayload] | None:
+        """按健康度与现货偏好选取首个可用只读凭据，仅用于进程内轻签名只读查询（严禁暴露给日志或响应）。"""
+        candidates = await self.list_readonly_credentials(exchange)
+        return candidates[0] if candidates else None
+
     async def test_saved(self, connection_id: str) -> AccountConnectionTestResult:
         self.ensure_storage_ready()
         connection = await self.repository.get(connection_id)

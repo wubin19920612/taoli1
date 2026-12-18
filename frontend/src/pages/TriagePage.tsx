@@ -67,6 +67,7 @@ import {
   type TriageMuteItem,
   type TriageOpenGateLeg,
   type TriageSignalItem,
+  type TriageSpotTransferVenue,
   type VenueAnchorEntry
 } from "../api/triage";
 import type {
@@ -100,6 +101,85 @@ const STRATEGY_COLOR: Record<string, string> = {
 
 const QUICK_MUTE_EXCHANGES = ["binance", "okx", "bybit", "bitget", "gate", "hyperliquid", "lighter"] as const;
 const INDEX_EXCHANGE_ORDER = ["binance", "okx", "bybit", "bitget", "gate"];
+const TRANSFER_EXCHANGE_LABEL: Record<string, string> = {
+  binance: "BN",
+  okx: "OKX",
+  bybit: "Bybit",
+  bitget: "Bitget",
+  gate: "Gate"
+};
+const TRANSFER_NOTICE_RE =
+  /(?:deposit|withdraw|充币|提币|充提|充值|提现).*(?:suspend|pause|halt|close|disable|maint|暂停|关闭|停止|维护)|(?:suspend|pause|halt|close|disable|maint|暂停|关闭|停止|维护).*(?:deposit|withdraw|充币|提币|充提|充值|提现)/i;
+
+function formatTransferSideShort(state: string): string {
+  if (state === "enabled") return "开";
+  if (state === "partial") return "部分";
+  if (state === "disabled") return "停";
+  return "?";
+}
+
+function classifySpotTransferVenue(venue: TriageSpotTransferVenue): {
+  tone: "ok" | "suspended" | "partial" | "warn" | "muted";
+  text: string;
+} {
+  if (venue.query_status === "no_spot") {
+    return { tone: "muted", text: "未上现货" };
+  }
+  if (venue.query_status === "needs_key") {
+    return { tone: "muted", text: "需只读Key" };
+  }
+  if (venue.query_status === "auth_error") {
+    return { tone: "warn", text: "Key失效" };
+  }
+  if (venue.query_status === "error") {
+    return { tone: "warn", text: "查询降级" };
+  }
+  const dep = venue.deposit_state;
+  const wd = venue.withdraw_state;
+  const text = `充${formatTransferSideShort(dep)} · 提${formatTransferSideShort(wd)}`;
+  // 与后端 any_suspended 严格对齐：未采集到现货行情的残壳不亮红底 suspended，避免与顶栏绿标左右互搏
+  if (!venue.has_spot_market && (dep === "disabled" || wd === "disabled")) {
+    return { tone: "muted", text };
+  }
+  if (dep === "disabled" || wd === "disabled") {
+    return { tone: "suspended", text };
+  }
+  if (dep === "partial" || wd === "partial") {
+    return { tone: "partial", text };
+  }
+  if (dep === "enabled" && wd === "enabled") {
+    return { tone: "ok", text };
+  }
+  return { tone: "muted", text };
+}
+
+function formatBoolTransferFlag(val: boolean | null): string {
+  if (val === true) return "开";
+  if (val === false) return "停";
+  return "?";
+}
+
+function buildSpotTransferTooltip(venue: TriageSpotTransferVenue, noticeTitle?: string): string {
+  const lines: string[] = [];
+  const exLabel = TRANSFER_EXCHANGE_LABEL[venue.exchange.toLowerCase()] || venue.exchange.toUpperCase();
+  lines.push(`${exLabel} · ${venue.asset}${venue.has_spot_market ? "（已上现货）" : "（未采集到现货行情）"}`);
+  if (venue.networks.length > 0) {
+    lines.push(`充开 ${venue.enabled_deposit_chains}/${venue.total_chains} 链 · 提开 ${venue.enabled_withdraw_chains}/${venue.total_chains} 链`);
+    for (const n of venue.networks.slice(0, 8)) {
+      lines.push(`• ${n.network}：充${formatBoolTransferFlag(n.deposit_enabled)} / 提${formatBoolTransferFlag(n.withdraw_enabled)}`);
+    }
+    if (venue.networks.length > 8) {
+      lines.push(`…共 ${venue.networks.length} 条链（可展开逐链明细查看全部）`);
+    }
+  }
+  if (venue.note) {
+    lines.push(venue.note);
+  }
+  if (noticeTitle) {
+    lines.push(`近24h公告参考：${noticeTitle}`);
+  }
+  return lines.join("\n");
+}
 
 function isFiniteNum(v: number | null | undefined): v is number {
   return typeof v === "number" && Number.isFinite(v);
@@ -409,6 +489,7 @@ export function TriagePage() {
   const [indexSnapshots, setIndexSnapshots] = useState<IndexComponentSnapshot[]>([]);
   const [indexChanges, setIndexChanges] = useState<IndexComponentChange[]>([]);
   const [indexCompOpen, setIndexCompOpen] = useState(false);
+  const [transferDetailsOpen, setTransferDetailsOpen] = useState(false);
 
   const signalsSeqRef = useRef(0);
   const signalsAbortRef = useRef<AbortController | null>(null);
@@ -1477,6 +1558,23 @@ export function TriagePage() {
     ? `${dossier.route.symbol}|${dossier.route.buy_exchange}|${dossier.route.buy_market_type}|${dossier.route.sell_exchange}|${dossier.route.sell_market_type}|${dossier.route.buy_hl_dex ?? ""}|${dossier.route.sell_hl_dex ?? ""}`
     : "";
 
+  useEffect(() => {
+    setTransferDetailsOpen(false);
+  }, [dossierRouteKey]);
+
+  const transferNoticeByExchange = useMemo(() => {
+    const out = new Map<string, string>();
+    const anns = dossier?.funding_and_events?.recent_announcements ?? [];
+    for (const ann of anns) {
+      const ex = (ann.exchange || "").trim().toLowerCase();
+      if (!ex || out.has(ex)) continue;
+      if (TRANSFER_NOTICE_RE.test(ann.title || "")) {
+        out.set(ex, ann.title);
+      }
+    }
+    return out;
+  }, [dossier?.funding_and_events?.recent_announcements]);
+
   const bookWidthPct =
     dossier && isFiniteNum(dossier.route.open_spread_pct) && isFiniteNum(dossier.route.close_spread_pct)
       ? Math.max(0, dossier.route.close_spread_pct - dossier.route.open_spread_pct)
@@ -2122,6 +2220,131 @@ export function TriagePage() {
                     scroll={{ y: 210, x: 480 }}
                     locale={{ emptyText: "暂无跨所实时报价" }}
                   />
+
+                  {dossier.spot_transfers && dossier.spot_transfers.venues.length > 0 ? (() => {
+                    const st = dossier.spot_transfers;
+                    const buyExLow = dossier.route.buy_exchange.toLowerCase();
+                    const sellExLow = dossier.route.sell_exchange.toLowerCase();
+                    const totalChainsCount = st.venues.reduce((acc, v) => acc + v.networks.length, 0);
+                    const hasAnyPartial = st.venues.some(
+                      (v) => v.query_status === "ok" && (v.deposit_state === "partial" || v.withdraw_state === "partial")
+                    );
+                    const hasAnyOkOpen = st.venues.some(
+                      (v) => v.query_status === "ok" && v.deposit_state === "enabled" && v.withdraw_state === "enabled"
+                    );
+                    const summaryTag = st.any_suspended
+                      ? { color: "red", text: "存在全链暂停" }
+                      : hasAnyPartial
+                        ? { color: "orange", text: "部分链暂停" }
+                        : st.status !== "ok"
+                          ? { color: "orange", text: "部分查询降级" }
+                          : hasAnyOkOpen
+                            ? { color: "green", text: "已核验所正常" }
+                            : { color: "default", text: "待配Key / 无现货" };
+                    return (
+                      <div
+                        className={`triage-transfer-box${st.any_suspended ? " has-suspended" : ""}`}
+                        data-testid="triage-spot-transfers-box"
+                      >
+                        <div className="triage-transfer-head">
+                          <Space size={6} wrap>
+                            <span className="triage-transfer-title">
+                              各所现货充提（{st.asset}）
+                            </span>
+                            <Tag color={summaryTag.color} style={{ marginInlineEnd: 0 }}>
+                              {summaryTag.text}
+                            </Tag>
+                          </Space>
+                          {totalChainsCount > 0 ? (
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ paddingInline: 0, height: "auto", fontSize: 12 }}
+                              data-testid="spot-transfer-details-btn"
+                              icon={transferDetailsOpen ? <CaretDownOutlined /> : <CaretRightOutlined />}
+                              onClick={() => setTransferDetailsOpen((v) => !v)}
+                            >
+                              逐链明细 ({totalChainsCount})
+                            </Button>
+                          ) : null}
+                        </div>
+
+                        <div className="triage-transfer-grid">
+                          {st.venues.map((venue) => {
+                            const exLow = venue.exchange.toLowerCase();
+                            const exLabel = TRANSFER_EXCHANGE_LABEL[exLow] || venue.exchange.toUpperCase();
+                            const isBuyLeg = exLow === buyExLow;
+                            const isSellLeg = exLow === sellExLow;
+                            const noticeTitle = venue.query_status === "needs_key"
+                              ? transferNoticeByExchange.get(exLow)
+                              : undefined;
+                            const badge = classifySpotTransferVenue(venue);
+                            return (
+                              <Tooltip
+                                key={exLow}
+                                title={
+                                  <span style={{ whiteSpace: "pre-line", fontSize: 12 }}>
+                                    {buildSpotTransferTooltip(venue, noticeTitle)}
+                                  </span>
+                                }
+                              >
+                                <div
+                                  className={`triage-transfer-chip is-${badge.tone}${isBuyLeg || isSellLeg ? " is-route-leg" : ""}`}
+                                  data-testid={`spot-transfer-venue-${exLow}`}
+                                >
+                                  <div className="triage-transfer-chip-top">
+                                    <strong>{exLabel}</strong>
+                                    <span className="triage-transfer-chip-flags">
+                                      {isBuyLeg ? <span className="triage-transfer-leg-tag is-buy">买</span> : null}
+                                      {isSellLeg ? <span className="triage-transfer-leg-tag is-sell">卖</span> : null}
+                                      {noticeTitle ? (
+                                        <span className="triage-transfer-notice-dot" title={noticeTitle}>
+                                          公告
+                                        </span>
+                                      ) : null}
+                                    </span>
+                                  </div>
+                                  <div className="triage-transfer-chip-status">{badge.text}</div>
+                                </div>
+                              </Tooltip>
+                            );
+                          })}
+                        </div>
+
+                        {transferDetailsOpen && totalChainsCount > 0 ? (
+                          <div className="triage-transfer-details triage-mono" data-testid="spot-transfer-details-panel">
+                            {st.venues
+                              .filter((v) => v.networks.length > 0)
+                              .map((venue) => {
+                                const exLow = venue.exchange.toLowerCase();
+                                const exLabel = TRANSFER_EXCHANGE_LABEL[exLow] || venue.exchange.toUpperCase();
+                                return (
+                                  <div key={exLow} className="triage-transfer-detail-group">
+                                    <div className="triage-transfer-detail-venue">
+                                      <strong>{exLabel}</strong> ({venue.asset})
+                                    </div>
+                                    <div className="triage-transfer-detail-chains">
+                                      {venue.networks.map((net, idx) => (
+                                        <span key={`${exLow}-${net.network}-${idx}`} className="triage-transfer-chain-pill">
+                                          <span className="triage-transfer-chain-name">{net.network}</span>
+                                          <span className={net.deposit_enabled === true ? "is-open" : net.deposit_enabled === false ? "is-off" : "is-unk"}>
+                                            充{formatBoolTransferFlag(net.deposit_enabled)}
+                                          </span>
+                                          <span>/</span>
+                                          <span className={net.withdraw_enabled === true ? "is-open" : net.withdraw_enabled === false ? "is-off" : "is-unk"}>
+                                            提{formatBoolTransferFlag(net.withdraw_enabled)}
+                                          </span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })() : null}
 
                   {latestIndexChange ? (
                     <div className="triage-comp-change-alert" data-testid="index-comp-change-alert">

@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import logging
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 from urllib.parse import quote
 
@@ -63,14 +68,35 @@ from app.services.index_components import (
     GateIndexComponentProvider,
     OKXIndexComponentProvider,
 )
+from app.services.pair_validation import same_asset_eligible
 from app.services.snapshot_store import SnapshotStore
 
 logger = logging.getLogger(__name__)
 
 AlertSender = Callable[[str], Awaitable[None]]
 CORE_EXCHANGES = ("binance", "okx", "bybit", "gate", "bitget")
+TRIAGE_TRANSFER_EXCHANGES = ("binance", "okx", "bybit", "bitget", "gate")
 EXCHANGE_ORDER = (*CORE_EXCHANGES, "hyperliquid", "aster", "lighter", "rh-lighter", "arcus")
 PUBLIC_TRANSFER_EXCHANGES = {"binance", "gate", "bitget"}
+_ASCII_ASSET_RE = re.compile(r"^[A-Z0-9._-]{1,32}$")
+_MULTIPLIER_PREFIX_RE = re.compile(r"^(?:1000000|100000|10000|1000|100|10|1M)(?=[A-Z]{2,})")
+_EXPLICIT_K_ALIAS_MAP: dict[str, str] = {
+    "KPEPE": "PEPE",
+    "KBONK": "BONK",
+    "KSHIB": "SHIB",
+    "KFLOKI": "FLOKI",
+    "KLUNC": "LUNC",
+    "KNEIRO": "NEIRO",
+    "KDOGS": "DOGS",
+}
+_TRANSFER_AUTH_BACKOFF_SECONDS = 60.0
+_BYBIT_AUTH_ERROR_CODES = {"10003", "10004", "10005", "10010", "33004"}
+
+
+class _HttpStatusError(RuntimeError):
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 INDEX_PROVIDER_CLASSES = {
     "binance": BinanceIndexComponentProvider,
     "okx": OKXIndexComponentProvider,
@@ -366,6 +392,55 @@ def _optional_bool(value: Any) -> bool | None:
     return None
 
 
+def _optional_tri_bool(value: Any) -> bool | None:
+    """三态开关解析（兼容 Bybit "1"/"0"、布尔与空串未知，严禁把 "" 误判为 False）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1"}:
+            return True
+        if normalized in {"false", "0"}:
+            return False
+    return None
+
+
+def _strip_spot_multiplier_base(raw_base: str) -> str:
+    """安全剥离合约倍率前缀（禁用泛型 ^K 防 KAVA→AVA 串台，K 前缀仅走显式白名单）。"""
+    cleaned = raw_base.strip().upper().split(":")[-1]
+    if cleaned in _EXPLICIT_K_ALIAS_MAP:
+        return _EXPLICIT_K_ALIAS_MAP[cleaned]
+    return _MULTIPLIER_PREFIX_RE.sub("", cleaned, count=1)
+
+
+def _extract_symbol_base_candidates(symbol: str) -> tuple[str, list[str]]:
+    """从交易对提取展示基币与按优先序排列的现货资产候选列表。"""
+    tail = symbol.strip().upper().split(":")[-1]
+    raw = tail.replace("_", "-").replace("/", "-")
+    if "-" in raw:
+        parts = [p for p in raw.split("-") if p and p != "SWAP"]
+        raw_base = parts[0] if parts else tail
+    else:
+        raw_base = tail
+        for quote_suffix in ("USDT", "USDC", "FDUSD", "BUSD", "USD"):
+            if raw_base.endswith(quote_suffix) and len(raw_base) > len(quote_suffix):
+                raw_base = raw_base[: -len(quote_suffix)]
+                break
+    stripped = _strip_spot_multiplier_base(raw_base)
+    candidates: list[str] = []
+    for item in (raw_base, stripped):
+        if item and item not in candidates:
+            candidates.append(item)
+    display_asset = stripped or raw_base
+    return display_asset, candidates
+
+
 def _transfer_state(
     networks: list[SpotTransferNetworkStatus],
     field_name: str,
@@ -435,6 +510,7 @@ class TradeAvailabilityService:
         *,
         max_entries: int = 128,
         retention_seconds: float = 120,
+        account_connection_service: Any | None = None,
     ) -> None:
         self.store = store
         self.adapters = {adapter.name.lower(): adapter for adapter in adapters}
@@ -444,6 +520,7 @@ class TradeAvailabilityService:
             if exchange in INDEX_PROVIDER_CLASSES
         }
         self.hyperliquid_service = hyperliquid_service
+        self.account_connection_service = account_connection_service
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(12.0, connect=5.0, read=10.0, write=5.0, pool=8.0),
             headers=DEFAULT_HEADERS,
@@ -457,6 +534,8 @@ class TradeAvailabilityService:
         self._cache_max_entries = max_entries
         self._cache_retention_seconds = retention_seconds
         self._cache_lock = asyncio.Lock()
+        self._in_flight: dict[str, asyncio.Task[Any]] = {}
+        self._auth_backoff_until: dict[tuple[str, str], float] = {}
 
     async def aclose(self) -> None:
         if self._owns_client and not self._client.is_closed:
@@ -497,12 +576,60 @@ class TradeAvailabilityService:
                     self._cache.move_to_end(key)
                     self._prune(stored_at)
                 return payload
+            except httpx.HTTPStatusError as exc:
+                last_error = exc
+                status_code = exc.response.status_code
+                if 400 <= status_code < 500 and status_code != 429:
+                    raise _HttpStatusError(
+                        status_code,
+                        f"HTTPStatusError: HTTP {status_code}",
+                    ) from None
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
             except (httpx.HTTPError, ValueError) as exc:
                 last_error = exc
                 if attempt == 0:
                     await asyncio.sleep(0.2)
         detail = f"{last_error.__class__.__name__}: {last_error}" if last_error else "unknown error"
         raise RuntimeError(detail) from last_error
+
+    async def _cached_single_flight(
+        self,
+        key: str,
+        *,
+        cache_seconds: float,
+        loader: Callable[[], Awaitable[Any]],
+    ) -> Any:
+        """带 asyncio.shield 的并发合并缓存：网络 I/O 期间绝不持 _cache_lock，单路超时取消不连坐共享任务。"""
+        now = datetime.now(UTC)
+        async with self._cache_lock:
+            cached = self._cache.get(key)
+            if cached and now - cached[0] < timedelta(seconds=cache_seconds):
+                self._cache.move_to_end(key)
+                return cached[2]
+            task = self._in_flight.get(key)
+            if task is None or task.done():
+                async def _run() -> Any:
+                    try:
+                        value = await loader()
+                        async with self._cache_lock:
+                            stored_at = datetime.now(UTC)
+                            expires_at = stored_at + timedelta(
+                                seconds=max(cache_seconds, self._cache_retention_seconds),
+                            )
+                            self._cache[key] = (stored_at, expires_at, value)
+                            self._cache.move_to_end(key)
+                            self._prune(stored_at)
+                        return value
+                    finally:
+                        async with self._cache_lock:
+                            if self._in_flight.get(key) is asyncio.current_task():
+                                self._in_flight.pop(key, None)
+
+                task = asyncio.create_task(_run())
+                task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+                self._in_flight[key] = task
+        return await asyncio.shield(task)
 
     def _prune(self, now: datetime) -> None:
         """Prune retention expiry, then LRU overflow; caller holds _cache_lock."""
@@ -1158,55 +1285,256 @@ class TradeAvailabilityService:
             return self._unknown_spot_transfer(market)
         return await handler(market)
 
-    async def _transfer_binance(self, market: MarketSnapshot) -> SpotTransferAvailability:
-        asset = _spot_asset(market)
-        payload = await self._get_json(
-            "https://www.binance.com/bapi/capital/v1/public/capital/getNetworkCoinAll",
-            cache_key="binance:spot:transfer-assets",
-            cache_seconds=60,
+    def _prune_auth_backoff(self, now_mono: float | None = None) -> None:
+        now_m = monotonic() if now_mono is None else now_mono
+        expired = [k for k, until in self._auth_backoff_until.items() if until <= now_m]
+        for k in expired:
+            self._auth_backoff_until.pop(k, None)
+
+    def _set_auth_backoff(self, exchange: str, ver_key: str) -> None:
+        now_m = monotonic()
+        self._prune_auth_backoff(now_m)
+        self._auth_backoff_until[(exchange, ver_key)] = now_m + _TRANSFER_AUTH_BACKOFF_SECONDS
+
+    async def _get_readonly_credential_candidates(
+        self,
+        exchange: str,
+    ) -> list[tuple[str, Any]]:
+        cred_service = self.account_connection_service
+        if cred_service is None:
+            return []
+        list_fn = getattr(cred_service, "list_readonly_credentials", None)
+        if callable(list_fn):
+            return list(await list_fn(exchange))
+        get_fn = getattr(cred_service, "get_readonly_credentials", None)
+        if callable(get_fn):
+            single = await get_fn(exchange)
+            return [single] if single is not None else []
+        return []
+
+    async def _fetch_public_json(self, url: str) -> Any:
+        """无缓存公开 GET（供 _cached_single_flight loader 直调，避免与 _get_json 同 key 双写 _cache）。"""
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = await self._client.get(url)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                if 400 <= status_code < 500 and status_code != 429:
+                    raise _HttpStatusError(status_code, f"HTTPStatusError: HTTP {status_code}") from None
+                last_error = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
+            except (httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
+        detail = f"{last_error.__class__.__name__}: {last_error}" if last_error else "unknown error"
+        raise RuntimeError(detail) from last_error
+
+    async def _fetch_signed_json(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+    ) -> tuple[int, Any]:
+        """执行带鉴权头的轻量只读 GET 请求；全异常强制剥离 request/headers，绝不向日志、栈帧或响应泄漏凭据。"""
+        try:
+            response = await self._client.get(url, headers=headers)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 涵盖 UnicodeEncodeError/InvalidURL/SSLError/RuntimeError，彻底剥离明文头
+            raise RuntimeError(f"TransferSignedRequestError: {type(exc).__name__}") from None
+        status_code = response.status_code
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001
+            payload = None
+        if status_code >= 500:
+            raise RuntimeError(f"HTTPStatusError: HTTP {status_code}") from None
+        return status_code, payload
+
+    async def _get_binance_transfer_map(
+        self,
+    ) -> dict[str, tuple[tuple[SpotTransferNetworkStatus, ...], bool | None, bool | None, bool | None]]:
+        """拉取并仅缓存精简后的 Binance 现货充提索引，立即释放数 MB 原始 JSON 保护 1.9G 内存。"""
+        async def _load() -> dict[
+            str, tuple[tuple[SpotTransferNetworkStatus, ...], bool | None, bool | None, bool | None]
+        ]:
+            last_error: Exception | None = None
+            payload: Any = None
+            url = "https://www.binance.com/bapi/capital/v1/public/capital/getNetworkCoinAll"
+            for attempt in range(2):
+                try:
+                    response = await self._client.get(url)
+                    response.raise_for_status()
+                    payload = response.json()
+                    break
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    if 400 <= status_code < 500 and status_code != 429:
+                        raise _HttpStatusError(status_code, f"HTTPStatusError: HTTP {status_code}") from None
+                    last_error = exc
+                    if attempt == 0:
+                        await asyncio.sleep(0.2)
+                except (httpx.HTTPError, ValueError) as exc:
+                    last_error = exc
+                    if attempt == 0:
+                        await asyncio.sleep(0.2)
+            else:
+                detail = f"{last_error.__class__.__name__}: {last_error}" if last_error else "unknown error"
+                raise RuntimeError(detail) from last_error
+
+            if not isinstance(payload, dict) or str(payload.get("code")) != "000000":
+                raise RuntimeError("Binance public asset service 返回异常")
+            compact: dict[
+                str, tuple[tuple[SpotTransferNetworkStatus, ...], bool | None, bool | None, bool | None]
+            ] = {}
+            for row in payload.get("data", []) if isinstance(payload.get("data"), list) else ():
+                if not isinstance(row, dict):
+                    continue
+                coin = str(row.get("coin") or "").strip().upper()
+                if not coin:
+                    continue
+                networks = tuple(
+                    SpotTransferNetworkStatus(
+                        network=str(item.get("networkDisplay") or item.get("network") or "UNKNOWN"),
+                        deposit_enabled=_optional_bool(item.get("depositEnable")),
+                        withdraw_enabled=_optional_bool(item.get("withdrawEnable")),
+                    )
+                    for item in (row.get("networkList") if isinstance(row.get("networkList"), list) else ())
+                    if isinstance(item, dict)
+                )
+                compact[coin] = (
+                    networks,
+                    _optional_bool(row.get("depositAllEnable")),
+                    _optional_bool(row.get("withdrawAllEnable")),
+                    _optional_bool(row.get("trading")),
+                )
+            return compact
+
+        return await self._cached_single_flight(
+            "binance:spot:transfer-assets",
+            cache_seconds=60.0,
+            loader=_load,
         )
-        if not isinstance(payload, dict) or str(payload.get("code")) != "000000":
-            raise RuntimeError("Binance public asset service 返回异常")
-        row = self._find(payload.get("data", []), "coin", asset)
-        if row is None:
-            return self._unknown_spot_transfer(
-                market,
-                note="Binance 公开币种列表未返回该现货资产",
+
+    async def _query_binance_asset(
+        self,
+        asset: str,
+        *,
+        has_spot_market: bool,
+    ) -> tuple[str, SpotTransferAvailability]:
+        asset_up = asset.strip().upper()
+        transfer_map = await self._get_binance_transfer_map()
+        entry = transfer_map.get(asset_up)
+        if entry is None:
+            status = "no_spot" if not has_spot_market else "ok"
+            note = (
+                "Binance 未上线该现货币种"
+                if not has_spot_market
+                else "Binance 公开币种列表未返回该现货资产"
             )
-        networks = [
-            SpotTransferNetworkStatus(
-                network=str(item.get("networkDisplay") or item.get("network") or "UNKNOWN"),
-                deposit_enabled=_optional_bool(item.get("depositEnable")),
-                withdraw_enabled=_optional_bool(item.get("withdrawEnable")),
+            return status, _spot_transfer_status(
+                asset=asset_up,
+                source="Binance public asset service",
+                networks=[],
+                publicly_queryable=True,
+                note=note,
             )
-            for item in row.get("networkList", [])
-            if isinstance(item, dict)
-        ]
+        networks_tuple, dep_all, wd_all, trading = entry
+        if trading is False and not has_spot_market:
+            return "no_spot", _spot_transfer_status(
+                asset=asset_up,
+                source="Binance public asset service",
+                networks=[],
+                publicly_queryable=True,
+                note="Binance 该资产当前未开启现货交易",
+            )
+        networks = list(networks_tuple)
         if not networks:
             networks = [
                 SpotTransferNetworkStatus(
                     network="全部网络",
-                    deposit_enabled=_optional_bool(row.get("depositAllEnable")),
-                    withdraw_enabled=_optional_bool(row.get("withdrawAllEnable")),
+                    deposit_enabled=dep_all,
+                    withdraw_enabled=wd_all,
                 )
             ]
-        return _spot_transfer_status(
-            asset=asset,
+        return "ok", _spot_transfer_status(
+            asset=asset_up,
             source="Binance public asset service",
             networks=networks,
+            publicly_queryable=True,
             note="按公开返回的逐链开关汇总；账户、地区和地址限制未核验",
             observed_at=datetime.now(UTC),
         )
 
-    async def _transfer_gate(self, market: MarketSnapshot) -> SpotTransferAvailability:
-        asset = _spot_asset(market)
-        payload = await self._get_json(
-            f"https://api.gateio.ws/api/v4/spot/currencies/{quote(asset)}",
-            cache_key=f"gate:spot:transfer:{asset}",
-            cache_seconds=60,
+    async def _query_gate_asset(
+        self,
+        asset: str,
+        *,
+        has_spot_market: bool,
+    ) -> tuple[str, SpotTransferAvailability]:
+        asset_up = asset.strip().upper()
+        if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
+            return "no_spot", _spot_transfer_status(
+                asset=asset_up,
+                source="Gate spot currencies",
+                networks=[],
+                publicly_queryable=True,
+                note="非标准现货资产名，跳过 Gate 充提查询",
+            )
+        encoded = quote(asset_up, safe="")
+        url = f"https://api.gateio.ws/api/v4/spot/currencies/{encoded}"
+
+        async def _load_gate() -> tuple[str, dict[str, Any] | None]:
+            try:
+                raw = await self._fetch_public_json(url)
+            except _HttpStatusError as exc:
+                if exc.status_code in {400, 404}:
+                    return "missing", None
+                raise
+            if not isinstance(raw, dict):
+                raise TypeError("Gate spot currencies 返回异常")
+            return "found", raw
+
+        kind, payload = await self._cached_single_flight(
+            f"gate:spot:transfer:{asset_up}",
+            cache_seconds=60.0,
+            loader=_load_gate,
         )
-        if not isinstance(payload, dict):
-            raise TypeError("Gate spot currencies 返回异常")
+        if kind == "missing" or payload is None:
+            if not has_spot_market:
+                return "no_spot", _spot_transfer_status(
+                    asset=asset_up,
+                    source="Gate spot currencies",
+                    networks=[],
+                    publicly_queryable=True,
+                    note="Gate 未上线该现货币种",
+                )
+            return "ok", _spot_transfer_status(
+                asset=asset_up,
+                source="Gate spot currencies",
+                networks=[],
+                publicly_queryable=True,
+                note="Gate 公开币种接口未返回该现货资产",
+            )
+        if (
+            not has_spot_market
+            and (
+                _optional_bool(payload.get("delisted")) is True
+                or _optional_bool(payload.get("trade_disabled")) is True
+            )
+        ):
+            return "no_spot", _spot_transfer_status(
+                asset=asset_up,
+                source="Gate spot currencies",
+                networks=[],
+                publicly_queryable=True,
+                note="Gate 该现货币种已下线或未开启现货交易",
+            )
         networks = [
             SpotTransferNetworkStatus(
                 network=str(item.get("name") or "UNKNOWN"),
@@ -1221,7 +1549,7 @@ class TradeAvailabilityService:
                     else not bool(_optional_bool(item.get("withdraw_disabled")))
                 ),
             )
-            for item in payload.get("chains", [])
+            for item in (payload.get("chains") if isinstance(payload.get("chains"), list) else ())
             if isinstance(item, dict)
         ]
         if not networks:
@@ -1234,28 +1562,54 @@ class TradeAvailabilityService:
                     withdraw_enabled=None if withdraw_disabled is None else not withdraw_disabled,
                 )
             ]
-        return _spot_transfer_status(
-            asset=asset,
+        return "ok", _spot_transfer_status(
+            asset=asset_up,
             source="Gate spot currencies",
             networks=networks,
+            publicly_queryable=True,
             note="按公开返回的逐链开关汇总；延迟提现仍按开放处理并需结合平台提示",
             observed_at=datetime.now(UTC),
         )
 
-    async def _transfer_bitget(self, market: MarketSnapshot) -> SpotTransferAvailability:
-        asset = _spot_asset(market)
-        payload = await self._get_json(
-            f"https://api.bitget.com/api/v2/spot/public/coins?coin={quote(asset)}",
-            cache_key=f"bitget:spot:transfer:{asset}",
-            cache_seconds=60,
+    async def _query_bitget_asset(
+        self,
+        asset: str,
+        *,
+        has_spot_market: bool,
+    ) -> tuple[str, SpotTransferAvailability]:
+        asset_up = asset.strip().upper()
+        if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
+            return "no_spot", _spot_transfer_status(
+                asset=asset_up,
+                source="Bitget spot public coins",
+                networks=[],
+                publicly_queryable=True,
+                note="非标准现货资产名，跳过 Bitget 充提查询",
+            )
+        encoded = quote(asset_up, safe="")
+        payload = await self._cached_single_flight(
+            f"bitget:spot:transfer:{asset_up}",
+            cache_seconds=60.0,
+            loader=lambda: self._fetch_public_json(
+                f"https://api.bitget.com/api/v2/spot/public/coins?coin={encoded}"
+            ),
         )
         if not isinstance(payload, dict) or str(payload.get("code")) != "00000":
             raise RuntimeError("Bitget spot public coins 返回异常")
-        row = self._find(payload.get("data", []), "coin", asset)
+        row = self._find(payload.get("data", []), "coin", asset_up)
         if row is None:
-            return self._unknown_spot_transfer(
-                market,
-                note="Bitget 公开币种列表未返回该现货资产",
+            status = "no_spot" if not has_spot_market else "ok"
+            note = (
+                "Bitget 未上线该现货币种"
+                if not has_spot_market
+                else "Bitget 公开币种列表未返回该现货资产"
+            )
+            return status, _spot_transfer_status(
+                asset=asset_up,
+                source="Bitget spot public coins",
+                networks=[],
+                publicly_queryable=True,
+                note=note,
             )
         networks = [
             SpotTransferNetworkStatus(
@@ -1263,16 +1617,498 @@ class TradeAvailabilityService:
                 deposit_enabled=_optional_bool(item.get("rechargeable")),
                 withdraw_enabled=_optional_bool(item.get("withdrawable")),
             )
-            for item in row.get("chains", [])
+            for item in (row.get("chains") if isinstance(row.get("chains"), list) else ())
             if isinstance(item, dict)
         ]
-        return _spot_transfer_status(
-            asset=asset,
+        return "ok", _spot_transfer_status(
+            asset=asset_up,
             source="Bitget spot public coins",
             networks=networks,
+            publicly_queryable=True,
             note="按公开返回的逐链 rechargeable / withdrawable 开关汇总",
             observed_at=datetime.now(UTC),
         )
+
+    async def _query_okx_asset(
+        self,
+        asset: str,
+        *,
+        has_spot_market: bool,
+    ) -> tuple[str, SpotTransferAvailability]:
+        asset_up = asset.strip().upper()
+        if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
+            return "no_spot", _spot_transfer_status(
+                asset=asset_up,
+                source="OKX asset currencies（需 API Key）",
+                networks=[],
+                publicly_queryable=False,
+                note="非标准现货资产名，跳过 OKX 充提查询",
+            )
+        cred_candidates = await self._get_readonly_credential_candidates("okx")
+        if not cred_candidates:
+            return "needs_key", _spot_transfer_status(
+                asset=asset_up,
+                source="OKX asset currencies（需 API Key）",
+                networks=[],
+                publicly_queryable=False,
+                note="官方充提币种接口需要 API Key；当前未接入账户凭据，不能公开核验",
+            )
+        now_m = monotonic()
+        self._prune_auth_backoff(now_m)
+        qs = f"ccy={quote(asset_up, safe='')}"
+        request_path = f"/api/v5/asset/currencies?{qs}"
+        url = f"https://www.okx.com{request_path}"
+
+        saw_auth_error = False
+        for ver_key, creds in cred_candidates:
+            backoff_key = ("okx", ver_key)
+            if now_m < self._auth_backoff_until.get(backoff_key, 0.0):
+                saw_auth_error = True
+                continue
+
+            async def _load_okx(
+                _creds: Any = creds,
+                _ver_key: str = ver_key,
+            ) -> tuple[str, list[SpotTransferNetworkStatus], str]:
+                ts = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                sign_raw = f"{ts}GET{request_path}".encode("utf-8")
+                sig = base64.b64encode(
+                    hmac.new(_creds.api_secret.encode("utf-8"), sign_raw, hashlib.sha256).digest()
+                ).decode("ascii")
+                headers = {
+                    "OK-ACCESS-KEY": _creds.api_key,
+                    "OK-ACCESS-SIGN": sig,
+                    "OK-ACCESS-TIMESTAMP": ts,
+                    "OK-ACCESS-PASSPHRASE": _creds.passphrase,
+                }
+                status_code, payload = await self._fetch_signed_json(url, headers=headers)
+                code = str(payload.get("code", "")) if isinstance(payload, dict) else ""
+                if status_code in {401, 403} or code.startswith("501"):
+                    self._set_auth_backoff("okx", _ver_key)
+                    raise PermissionError(f"OKX 鉴权失败 (code={code or status_code})")
+                if code == "51000":
+                    return "missing", [], "OKX 未返回该现货币种"
+                if status_code >= 400 or not isinstance(payload, dict) or code != "0":
+                    raise RuntimeError(f"OKX asset currencies 返回异常 (code={code or status_code})")
+                rows = payload.get("data")
+                if not isinstance(rows, list) or not rows:
+                    return "missing", [], "OKX 未返回该现货币种"
+                prefix = f"{asset_up}-"
+                networks: list[SpotTransferNetworkStatus] = []
+                for item in rows:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_chain = str(item.get("chain") or "UNKNOWN").strip()
+                    display_chain = (
+                        raw_chain[len(prefix):]
+                        if raw_chain.upper().startswith(prefix) and len(raw_chain) > len(prefix)
+                        else raw_chain
+                    )
+                    networks.append(
+                        SpotTransferNetworkStatus(
+                            network=display_chain or "UNKNOWN",
+                            deposit_enabled=_optional_bool(item.get("canDep")),
+                            withdraw_enabled=_optional_bool(item.get("canWd")),
+                        )
+                    )
+                return "found", networks, "按 OKX 只读 API 返回的逐链 canDep / canWd 开关汇总"
+
+            try:
+                kind, networks, note = await self._cached_single_flight(
+                    f"okx:spot:transfer:{ver_key}:{asset_up}",
+                    cache_seconds=60.0,
+                    loader=_load_okx,
+                )
+            except PermissionError:
+                saw_auth_error = True
+                continue
+            if kind == "missing":
+                status = "no_spot" if not has_spot_market else "ok"
+                return status, _spot_transfer_status(
+                    asset=asset_up,
+                    source="OKX asset currencies（只读 API）",
+                    networks=[],
+                    publicly_queryable=False,
+                    note="OKX 未上线该现货币种" if not has_spot_market else note,
+                )
+            return "ok", _spot_transfer_status(
+                asset=asset_up,
+                source="OKX asset currencies（只读 API）",
+                networks=networks,
+                publicly_queryable=False,
+                note=note,
+                observed_at=datetime.now(UTC),
+            )
+        return ("auth_error" if saw_auth_error else "needs_key"), _spot_transfer_status(
+            asset=asset_up,
+            source="OKX asset currencies（只读 API）",
+            networks=[],
+            publicly_queryable=False,
+            note="OKX 只读 API Key 鉴权或权限校验失败，请在「账户连接」核对 Key/Passphrase/IP 白名单",
+        )
+
+    async def _query_bybit_asset(
+        self,
+        asset: str,
+        *,
+        has_spot_market: bool,
+    ) -> tuple[str, SpotTransferAvailability]:
+        asset_up = asset.strip().upper()
+        if not _ASCII_ASSET_RE.fullmatch(asset_up) and not has_spot_market:
+            return "no_spot", _spot_transfer_status(
+                asset=asset_up,
+                source="Bybit coin info（需 API Key）",
+                networks=[],
+                publicly_queryable=False,
+                note="非标准现货资产名，跳过 Bybit 充提查询",
+            )
+        cred_candidates = await self._get_readonly_credential_candidates("bybit")
+        if not cred_candidates:
+            return "needs_key", _spot_transfer_status(
+                asset=asset_up,
+                source="Bybit coin info（需 API Key）",
+                networks=[],
+                publicly_queryable=False,
+                note="官方充提币种接口需要 API Key；当前未接入账户凭据，不能公开核验",
+            )
+        now_m = monotonic()
+        self._prune_auth_backoff(now_m)
+        qs = f"coin={quote(asset_up, safe='')}"
+        url = f"https://api.bybit.com/v5/asset/coin/query-info?{qs}"
+
+        saw_auth_error = False
+        for ver_key, creds in cred_candidates:
+            backoff_key = ("bybit", ver_key)
+            if now_m < self._auth_backoff_until.get(backoff_key, 0.0):
+                saw_auth_error = True
+                continue
+
+            async def _load_bybit(
+                _creds: Any = creds,
+                _ver_key: str = ver_key,
+            ) -> tuple[str, list[SpotTransferNetworkStatus], str]:
+                ts = str(int(datetime.now(UTC).timestamp() * 1000))
+                recv_window = "5000"
+                sign_raw = f"{ts}{_creds.api_key}{recv_window}{qs}".encode("utf-8")
+                sig = hmac.new(_creds.api_secret.encode("utf-8"), sign_raw, hashlib.sha256).hexdigest()
+                headers = {
+                    "X-BAPI-API-KEY": _creds.api_key,
+                    "X-BAPI-SIGN": sig,
+                    "X-BAPI-TIMESTAMP": ts,
+                    "X-BAPI-RECV-WINDOW": recv_window,
+                }
+                status_code, payload = await self._fetch_signed_json(url, headers=headers)
+                ret_code = str(payload.get("retCode", "")) if isinstance(payload, dict) else ""
+                if status_code in {401, 403} or ret_code in _BYBIT_AUTH_ERROR_CODES:
+                    self._set_auth_backoff("bybit", _ver_key)
+                    raise PermissionError(f"Bybit 鉴权失败 (retCode={ret_code or status_code})")
+                if ret_code == "10001":
+                    return "missing", [], "Bybit 未返回该现货币种"
+                if status_code >= 400 or not isinstance(payload, dict) or ret_code != "0":
+                    raise RuntimeError(f"Bybit coin info 返回异常 (retCode={ret_code or status_code})")
+                result_obj = payload.get("result")
+                rows = result_obj.get("rows") if isinstance(result_obj, dict) else None
+                row = self._find(rows, "coin", asset_up)
+                if row is None:
+                    return "missing", [], "Bybit 未返回该现货币种"
+                chains = row.get("chains") if isinstance(row.get("chains"), list) else ()
+                networks = [
+                    SpotTransferNetworkStatus(
+                        network=str(item.get("chainType") or item.get("chain") or "UNKNOWN"),
+                        deposit_enabled=_optional_tri_bool(item.get("chainDeposit")),
+                        withdraw_enabled=_optional_tri_bool(item.get("chainWithdraw")),
+                    )
+                    for item in chains
+                    if isinstance(item, dict)
+                ]
+                return "found", networks, "按 Bybit 只读 API 返回的逐链 chainDeposit / chainWithdraw 开关汇总"
+
+            try:
+                kind, networks, note = await self._cached_single_flight(
+                    f"bybit:spot:transfer:{ver_key}:{asset_up}",
+                    cache_seconds=60.0,
+                    loader=_load_bybit,
+                )
+            except PermissionError:
+                saw_auth_error = True
+                continue
+            if kind == "missing":
+                status = "no_spot" if not has_spot_market else "ok"
+                return status, _spot_transfer_status(
+                    asset=asset_up,
+                    source="Bybit coin info（只读 API）",
+                    networks=[],
+                    publicly_queryable=False,
+                    note="Bybit 未上线该现货币种" if not has_spot_market else note,
+                )
+            return "ok", _spot_transfer_status(
+                asset=asset_up,
+                source="Bybit coin info（只读 API）",
+                networks=networks,
+                publicly_queryable=False,
+                note=note,
+                observed_at=datetime.now(UTC),
+            )
+        return ("auth_error" if saw_auth_error else "needs_key"), _spot_transfer_status(
+            asset=asset_up,
+            source="Bybit coin info（只读 API）",
+            networks=[],
+            publicly_queryable=False,
+            note="Bybit 只读 API Key 鉴权或权限校验失败，请在「账户连接」核对 Key/IP 白名单",
+        )
+
+    async def _transfer_binance(self, market: MarketSnapshot) -> SpotTransferAvailability:
+        _, status_obj = await self._query_binance_asset(_spot_asset(market), has_spot_market=True)
+        return status_obj
+
+    async def _transfer_gate(self, market: MarketSnapshot) -> SpotTransferAvailability:
+        _, status_obj = await self._query_gate_asset(_spot_asset(market), has_spot_market=True)
+        return status_obj
+
+    async def _transfer_bitget(self, market: MarketSnapshot) -> SpotTransferAvailability:
+        _, status_obj = await self._query_bitget_asset(_spot_asset(market), has_spot_market=True)
+        return status_obj
+
+    async def _transfer_okx(self, market: MarketSnapshot) -> SpotTransferAvailability:
+        _, status_obj = await self._query_okx_asset(_spot_asset(market), has_spot_market=True)
+        return status_obj
+
+    async def _transfer_bybit(self, market: MarketSnapshot) -> SpotTransferAvailability:
+        _, status_obj = await self._query_bybit_asset(_spot_asset(market), has_spot_market=True)
+        return status_obj
+
+    @staticmethod
+    def _is_non_crypto_or_custom_dex(market: MarketSnapshot | None) -> bool:
+        if market is None:
+            return False
+        if getattr(market, "tradfi_underlying_type", None):
+            return True
+        dex = (getattr(market, "dex", None) or "").strip().lower()
+        return bool(dex and dex != "main")
+
+    def _resolve_venue_spot_candidates(
+        self,
+        *,
+        exchange: str,
+        symbol: str,
+        display_asset: str,
+        base_candidates: list[str],
+        all_markets: list[MarketSnapshot],
+        reference_market: MarketSnapshot | None,
+    ) -> tuple[bool, list[str]]:
+        """按交易所独立解析是否已上同源现货及待查币种候选列表（防 KAVA→AVA 串台与 TradFi/HIP-3 碰撞）。"""
+        ex_low = exchange.lower()
+        sym_up = symbol.strip().upper()
+        matched_spots: list[MarketSnapshot] = []
+        for m in all_markets:
+            if m.exchange.lower() != ex_low or m.market_type != MarketType.SPOT:
+                continue
+            spot_asset = _spot_asset(m)
+            if (
+                m.symbol.upper() != sym_up
+                and spot_asset not in base_candidates
+                and _strip_spot_multiplier_base(spot_asset) != display_asset
+            ):
+                continue
+            if reference_market is not None and not same_asset_eligible(reference_market, m):
+                continue
+            matched_spots.append(m)
+        if matched_spots:
+            matched_spots.sort(
+                key=lambda item: (
+                    item.quote.upper() == "USDT",
+                    item.symbol.upper() == sym_up,
+                    item.timestamp,
+                ),
+                reverse=True,
+            )
+            primary = _spot_asset(matched_spots[0])
+            cands = [primary]
+            for c in base_candidates:
+                if c not in cands:
+                    cands.append(c)
+            return True, cands
+        if self._is_non_crypto_or_custom_dex(reference_market):
+            return False, []
+        return False, list(base_candidates)
+
+    async def fetch_spot_transfers_summary(
+        self,
+        symbol: str,
+        *,
+        exchanges: tuple[str, ...] = TRIAGE_TRANSFER_EXCHANGES,
+        reference_market: MarketSnapshot | None = None,
+        per_exchange_timeout: float = 1.1,
+    ) -> dict[str, Any]:
+        """并发聚合多所现货逐链充提状态（供一屏研判跨所对照与停充提软提醒使用，单所超时/失败独立降级）。"""
+        now = datetime.now(UTC)
+        now_ms = int(now.timestamp() * 1000)
+        display_asset, base_candidates = _extract_symbol_base_candidates(symbol)
+        all_markets = self.store.get_all_markets()
+
+        query_handlers: dict[
+            str, Callable[..., Awaitable[tuple[str, SpotTransferAvailability]]]
+        ] = {
+            "binance": self._query_binance_asset,
+            "okx": self._query_okx_asset,
+            "bybit": self._query_bybit_asset,
+            "bitget": self._query_bitget_asset,
+            "gate": self._query_gate_asset,
+        }
+
+        async def _query_one(
+            exchange: str,
+            *,
+            has_spot: bool,
+            candidates: list[str],
+        ) -> dict[str, Any]:
+            ex_low = exchange.lower()
+            if not candidates:
+                return {
+                    "exchange": ex_low,
+                    "asset": display_asset,
+                    "has_spot_market": False,
+                    "query_status": "no_spot",
+                    "deposit_state": TransferAvailabilityState.UNKNOWN.value,
+                    "withdraw_state": TransferAvailabilityState.UNKNOWN.value,
+                    "enabled_deposit_chains": 0,
+                    "enabled_withdraw_chains": 0,
+                    "total_chains": 0,
+                    "networks": [],
+                    "source": f"{ex_low} spot check",
+                    "note": "该标的为非加密/专有 DEX 衍生品，该所无同源现货",
+                    "observed_at": None,
+                }
+            handler = query_handlers.get(ex_low)
+            if handler is None:
+                return {
+                    "exchange": ex_low,
+                    "asset": candidates[0],
+                    "has_spot_market": has_spot,
+                    "query_status": "error",
+                    "deposit_state": TransferAvailabilityState.UNKNOWN.value,
+                    "withdraw_state": TransferAvailabilityState.UNKNOWN.value,
+                    "enabled_deposit_chains": 0,
+                    "enabled_withdraw_chains": 0,
+                    "total_chains": 0,
+                    "networks": [],
+                    "source": f"{ex_low} spot",
+                    "note": "未实现该所充提查询器",
+                    "observed_at": None,
+                }
+            last_qstatus = "no_spot"
+            last_obj: SpotTransferAvailability | None = None
+            # P1-4：先统一按 has_spot_market=False 探测全部候选（避免首候选未命中钱包名时因 has_spot=True 提前 break/报错导致次候选沦为死代码）
+            for cand in candidates:
+                qstatus, obj = await handler(cand, has_spot_market=False)
+                last_qstatus, last_obj = qstatus, obj
+                if qstatus != "no_spot":
+                    break
+            if last_qstatus == "no_spot" and has_spot:
+                last_qstatus, last_obj = await handler(candidates[0], has_spot_market=True)
+            assert last_obj is not None
+            nets = list(last_obj.networks)
+            en_dep = sum(1 for n in nets if n.deposit_enabled is True)
+            en_wd = sum(1 for n in nets if n.withdraw_enabled is True)
+            return {
+                "exchange": ex_low,
+                "asset": last_obj.asset,
+                "has_spot_market": has_spot,
+                "query_status": last_qstatus,
+                "deposit_state": last_obj.deposit_state.value,
+                "withdraw_state": last_obj.withdraw_state.value,
+                "enabled_deposit_chains": en_dep,
+                "enabled_withdraw_chains": en_wd,
+                "total_chains": len(nets),
+                "networks": [
+                    {
+                        "network": n.network,
+                        "deposit_enabled": n.deposit_enabled,
+                        "withdraw_enabled": n.withdraw_enabled,
+                    }
+                    for n in nets
+                ],
+                "source": last_obj.source,
+                "note": last_obj.note,
+                "observed_at": last_obj.observed_at.isoformat() if last_obj.observed_at else None,
+            }
+
+        async def _guarded(exchange: str) -> dict[str, Any]:
+            ex_low = exchange.lower()
+            has_spot, candidates = self._resolve_venue_spot_candidates(
+                exchange=ex_low,
+                symbol=symbol,
+                display_asset=display_asset,
+                base_candidates=base_candidates,
+                all_markets=all_markets,
+                reference_market=reference_market,
+            )
+            fallback_asset = candidates[0] if candidates else display_asset
+            try:
+                return await asyncio.wait_for(
+                    _query_one(ex_low, has_spot=has_spot, candidates=candidates),
+                    timeout=max(0.2, per_exchange_timeout),
+                )
+            except TimeoutError:
+                return {
+                    "exchange": ex_low,
+                    "asset": fallback_asset,
+                    "has_spot_market": has_spot,
+                    "query_status": "error",
+                    "deposit_state": TransferAvailabilityState.UNKNOWN.value,
+                    "withdraw_state": TransferAvailabilityState.UNKNOWN.value,
+                    "enabled_deposit_chains": 0,
+                    "enabled_withdraw_chains": 0,
+                    "total_chains": 0,
+                    "networks": [],
+                    "source": f"{ex_low} spot transfer",
+                    "note": f"查询超时 ({per_exchange_timeout:.1f}s)",
+                    "observed_at": None,
+                }
+            except Exception as exc:  # noqa: BLE001 - 单所异常独立降级
+                return {
+                    "exchange": ex_low,
+                    "asset": fallback_asset,
+                    "has_spot_market": has_spot,
+                    "query_status": "error",
+                    "deposit_state": TransferAvailabilityState.UNKNOWN.value,
+                    "withdraw_state": TransferAvailabilityState.UNKNOWN.value,
+                    "enabled_deposit_chains": 0,
+                    "enabled_withdraw_chains": 0,
+                    "total_chains": 0,
+                    "networks": [],
+                    "source": f"{ex_low} spot transfer",
+                    "note": f"查询降级: {type(exc).__name__}",
+                    "observed_at": None,
+                }
+
+        venues = list(await asyncio.gather(*(_guarded(ex) for ex in exchanges)))
+        suspended_exchanges = [
+            v["exchange"]
+            for v in venues
+            if v["query_status"] == "ok"
+            and v["has_spot_market"] is True
+            and (
+                v["deposit_state"] == TransferAvailabilityState.DISABLED.value
+                or v["withdraw_state"] == TransferAvailabilityState.DISABLED.value
+            )
+        ]
+        err_count = sum(1 for v in venues if v["query_status"] == "error")
+        if err_count == 0:
+            overall_status = "ok"
+        elif err_count < len(venues):
+            overall_status = "degraded"
+        else:
+            overall_status = "unavailable"
+        return {
+            "status": overall_status,
+            "asset": display_asset,
+            "fetched_at_ms": now_ms,
+            "error": "" if err_count == 0 else f"{err_count} 家交易所充提查询降级",
+            "any_suspended": bool(suspended_exchanges),
+            "suspended_exchanges": suspended_exchanges,
+            "venues": venues,
+        }
 
     async def _public_market_info(self, market: MarketSnapshot) -> _PublicMarketInfo:
         exchange = market.exchange.lower()

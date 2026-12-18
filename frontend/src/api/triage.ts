@@ -563,6 +563,41 @@ export interface TriageOpenGateBlock {
   sell_leg: TriageOpenGateLeg;
 }
 
+export type TriageSpotTransferState = "enabled" | "partial" | "disabled" | "unknown";
+export type TriageSpotTransferQueryStatus = "ok" | "no_spot" | "needs_key" | "auth_error" | "error";
+
+export interface TriageSpotTransferNetwork {
+  network: string;
+  deposit_enabled: boolean | null;
+  withdraw_enabled: boolean | null;
+}
+
+export interface TriageSpotTransferVenue {
+  exchange: string;
+  asset: string;
+  has_spot_market: boolean;
+  query_status: TriageSpotTransferQueryStatus | string;
+  deposit_state: TriageSpotTransferState | string;
+  withdraw_state: TriageSpotTransferState | string;
+  enabled_deposit_chains: number;
+  enabled_withdraw_chains: number;
+  total_chains: number;
+  networks: TriageSpotTransferNetwork[];
+  source: string;
+  note: string;
+  observed_at: string | null;
+}
+
+export interface TriageSpotTransfersBlock {
+  status: TriageSectionStatus;
+  asset: string;
+  fetched_at_ms: number;
+  error: string;
+  any_suspended: boolean;
+  suspended_exchanges: string[];
+  venues: TriageSpotTransferVenue[];
+}
+
 export interface TriagePremiumSeriesPoint {
   ts_ms: number;
   buy_premium_pct: number | null;
@@ -618,6 +653,7 @@ export interface TriageDossierResponse {
   regime_analysis?: TriageRegimeAnalysis | null;
   premium_series_60m?: TriagePremiumSeries60m | null;
   open_gate?: TriageOpenGateBlock | null;
+  spot_transfers?: TriageSpotTransfersBlock | null;
   depth_ladder: TriageDepthBlock;
   venue_anchor: TriageVenueAnchorBlock;
   spread_history: TriageSpreadHistoryBlock;

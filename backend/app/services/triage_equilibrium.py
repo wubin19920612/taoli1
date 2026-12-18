@@ -437,23 +437,19 @@ def _formula_unclamped_steady_rate_pct(
     interval_hours: int,
     formula_type: str | None = None,
 ) -> float:
-    """按各交易所真实资金费率公式推算未封顶稳态费率（供周期内先加权平均、最后再按上下限封顶）。"""
+    """按各交易所实盘校验的真实资金费率公式推算未封顶稳态费率（供周期内先加权平均、最后再按上下限封顶）。"""
     ex = exchange.strip().lower()
-    if ex == "okx":
-        if (formula_type or "").strip().lower() == "norate":
-            # OKX noRate 不除以 8/N
-            return float(premium_pct)
-        # OKX withRate：括号内固定 8h 利率基准 0.01%，算完后整体除以 (8/N)
-        period_adj = 8.0 / max(1, interval_hours)
-        inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
-        return inner / period_adj
+    if ex == "okx" and (formula_type or "").strip().lower() == "norate":
+        # OKX noRate 不加基准利率且不除以 8/N
+        return float(premium_pct)
     if ex == "hyperliquid":
         # HL premium 与 0.01% 利率均为 8h 口径，按小时支付必须 /8
         inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
         return inner / 8.0
-    # Binance / Bybit / Bitget / Gate / 其他标准 CEX：仅利率项按周期缩放，溢价不缩放
-    interest = 0.01 * (max(1, interval_hours) / 8.0)
-    return premium_pct + _clamp(interest - premium_pct, -0.05, 0.05)
+    # Binance / Bybit / OKX(withRate) / Bitget / Gate 等标准 CEX：
+    # 括号内以 8h 基准利率 0.01% 与 ±0.05% 钳位计算后，整体按 (N / 8) 折算至结算周期
+    inner = premium_pct + _clamp(0.01 - premium_pct, -0.05, 0.05)
+    return inner * (max(1, interval_hours) / 8.0)
 
 
 def _formula_steady_rate_pct(
@@ -526,7 +522,9 @@ def project_leg_funding(
     rem_minutes = rem_seconds / 60.0
     interval_seconds = interval_hours * 3600.0
     alpha = _clamp(1.0 - rem_seconds / interval_seconds, 0.0, 1.0)
-    elapsed_weight = _clamp(alpha ** profile.progress_weight_power, 0.0, 1.0)
+    # Binance 1h 实盘接近均匀均值 (alpha^1)，4h/8h 及 Bybit/OKX 为线性递增加权 (alpha^2)
+    weight_power = 1.0 if (ex == "binance" and interval_hours == 1) else profile.progress_weight_power
+    elapsed_weight = _clamp(alpha ** weight_power, 0.0, 1.0)
 
     # 按所口径读取当前即将结算期的已报费率（Gate/OKX 绝不误用 next_rate 盖当期）
     if profile.prefer_next_rate_for_current and leg.funding_next_rate_pct is not None and isfinite(leg.funding_next_rate_pct):
@@ -628,11 +626,12 @@ def project_leg_funding(
 
     projected_cf = _cashflow_for_side(projected_current, side)
     reported_cf = _cashflow_for_side(reported, side) if reported is not None else projected_cf
-    # 当表面费率让人低估了至少 0.30% 逆风流血，触发周期初进度条预警
+    # 周期自适应爬升预警：1h 周期折算后单期流血低估 >= 0.10%（约 0.80%/8h）即亮警，4h/8h 维持 0.30%
+    twap_ramping_threshold = min(0.30, max(0.10, 0.075 * interval_hours))
     twap_ramping_warning = (
         not current_locked
         and reported is not None
-        and (reported_cf - projected_cf) >= 0.30
+        and (reported_cf - projected_cf) >= twap_ramping_threshold
         and projected_cf < 0
     )
     cap_mag = max(abs(cap_pct), abs(floor_pct), 0.1)
@@ -640,7 +639,7 @@ def project_leg_funding(
     interval_rebound_warning = (
         interval_hours == 1
         and projected_cf > 0
-        and abs(projected_current) >= 0.50
+        and abs(projected_current) >= 0.20
         and ex in {"binance", "bybit", "bitget"}
     )
 

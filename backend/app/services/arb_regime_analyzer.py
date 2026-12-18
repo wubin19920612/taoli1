@@ -818,14 +818,30 @@ def _evaluate_leg_state(
             reset_fallback = prev_fr
             eff_fr = prev_fr
         elif abs(prem) >= 0.80:
-            cap_bound = abs(floor_pct) if (prem < 0 and _is_finite_num(floor_pct) and abs(float(floor_pct)) > 0) else (
-                abs(cap_pct) if (prem > 0 and _is_finite_num(cap_pct) and abs(float(cap_pct)) > 0) else 1.0
+            from app.services.triage_equilibrium import _formula_steady_rate_pct
+
+            bound_floor = (
+                float(floor_pct)
+                if (_is_finite_num(floor_pct) and float(floor_pct) < 0)
+                else (-abs(float(cap_pct)) if (_is_finite_num(cap_pct) and float(cap_pct) > 0) else -1.0)
             )
-            reset_fallback = copysign(min(abs(prem) * 0.25, cap_bound), prem)
+            bound_cap = (
+                float(cap_pct)
+                if (_is_finite_num(cap_pct) and float(cap_pct) > 0)
+                else (abs(bound_floor) if bound_floor < 0 else 1.0)
+            )
+            reset_fallback = _formula_steady_rate_pct(
+                ex_low,
+                premium_pct=prem,
+                interval_hours=iv,
+                floor_pct=bound_floor,
+                cap_pct=bound_cap,
+                formula_type=market.funding_formula_type if market is not None else None,
+            )
             eff_fr = reset_fallback
 
     # 与平衡点引擎同源对齐：未命中 60m 重置记忆恢复时，周期初 TWAP 爬升段（如过整点 6m~24m 表面费率仍偏低但溢价极深）
-    # 对付息腿按物理有界凸组合 alpha*reported + (1-alpha)*steady_rate 保守折算（绝不超越稳态上限误杀大肉脉冲）
+    # 直接采用 project_leg_funding 同源终值推算（与平衡点卡 100% 一致，绝不重复手写不同幂次）
     if (
         not is_okx_next_period
         and not reset_suspected
@@ -833,10 +849,7 @@ def _evaluate_leg_state(
         and prem is not None
         and abs(prem) >= 0.50
     ):
-        from app.services.triage_equilibrium import (
-            _formula_unclamped_steady_rate_pct,
-            project_leg_funding,
-        )
+        from app.services.triage_equilibrium import project_leg_funding
 
         proj = project_leg_funding(
             market,
@@ -845,23 +858,7 @@ def _evaluate_leg_state(
             peer_index_median=spot_median_price,
         )
         if proj.twap_ramping_warning and proj.progress_ratio <= 0.40:
-            w = max(0.0, min(1.0, proj.progress_ratio))
-            base_rep = float(eff_fr) if eff_fr is not None else proj.steady_rate_pct
-            raw_steady = (
-                _formula_unclamped_steady_rate_pct(
-                    ex_low,
-                    premium_pct=proj.premium_index_pct,
-                    interval_hours=proj.interval_hours or iv,
-                    formula_type=market.funding_formula_type,
-                )
-                if proj.premium_index_pct is not None
-                else proj.steady_rate_pct
-            )
-            same_dir_or_near_zero = (base_rep * raw_steady >= 0) or (abs(base_rep) < 0.05)
-            blend_target = raw_steady if same_dir_or_near_zero else proj.steady_rate_pct
-            blended = w * base_rep + (1.0 - w) * blend_target
-            if proj.floor_pct is not None and proj.cap_pct is not None:
-                blended = min(max(blended, proj.floor_pct), proj.cap_pct)
+            blended = proj.projected_current_rate_pct
             cur_cf = (-eff_fr if side == "long" else eff_fr) if eff_fr is not None else 0.0
             blend_cf = -blended if side == "long" else blended
             if eff_fr is None or blend_cf < cur_cf:

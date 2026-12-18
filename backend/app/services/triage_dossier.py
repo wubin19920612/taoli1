@@ -307,6 +307,7 @@ class _DossierBaseEvidence:
     open_gate_dict: dict[str, Any] | None = None
     reverse_open_gate_block_reason: str = ""
     premium_series_60m: dict[str, Any] | None = None
+    spot_transfers_dict: dict[str, Any] | None = None
 
 
 class TriageDossierService:
@@ -641,6 +642,8 @@ class TriageDossierService:
             excluded_exchanges=ignored | self.excluded_signal_exchanges,
             now=now,
         )
+
+        initial_ladder_funding_override = regime.ladder_funding_override_pct
 
         # 4 路并发异步上游子任务（每路带独立超时，且整体受 2.5s 硬预算约束）
         async def _load_depth() -> tuple[str, NotionalLadderResult | None, str]:
@@ -997,12 +1000,99 @@ class TriageDossierService:
             except Exception as exc:  # noqa: BLE001
                 return "degraded", None, None, f"实时限价探针降级: {type(exc).__name__}"
 
+        async def _load_bybit_premium() -> dict[str, float]:
+            raw_targets: list[str] = []
+            for leg in (buy_leg, sell_leg, *peer_markets):
+                if (
+                    leg is not None
+                    and leg.exchange.lower() == "bybit"
+                    and leg.market_type == MarketType.FUTURE
+                    and leg.raw_symbol
+                ):
+                    sym_up = leg.raw_symbol.strip().upper()
+                    if sym_up and sym_up not in raw_targets:
+                        raw_targets.append(sym_up)
+                        if len(raw_targets) >= 4:
+                            break
+            if not raw_targets:
+                return {}
+            bybit_adapter = None
+            ta_svc = getattr(app_state, "trade_availability_service", None)
+            ta_adapters = getattr(ta_svc, "adapters", None)
+            if isinstance(ta_adapters, dict):
+                bybit_adapter = ta_adapters.get("bybit")
+            if bybit_adapter is None:
+                collector_adapters = getattr(getattr(app_state, "market_collector", None), "adapters", None)
+                if isinstance(collector_adapters, (list, tuple)):
+                    bybit_adapter = next(
+                        (a for a in collector_adapters if str(getattr(a, "name", "")).lower() == "bybit"),
+                        None,
+                    )
+            fetch_fn = getattr(bybit_adapter, "fetch_live_premium_index_pct", None)
+            if not callable(fetch_fn):
+                return {}
+            try:
+                vals = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(fetch_fn(sym, force_refresh=force_refresh, timeout_seconds=0.9) for sym in raw_targets),
+                        return_exceptions=True,
+                    ),
+                    timeout=1.1,
+                )
+            except TimeoutError:
+                return {}
+            except Exception:  # noqa: BLE001 - 单币 Bybit 原生溢价探针降级不影响主研判
+                return {}
+            out: dict[str, float] = {}
+            for sym, val in zip(raw_targets, vals, strict=True):
+                if isinstance(val, (int, float)) and isfinite(float(val)):
+                    out[sym] = float(val)
+            return out
+
+        async def _load_spot_transfers() -> dict[str, Any] | None:
+            ta_svc = getattr(app_state, "trade_availability_service", None)
+            fetch_summary = getattr(ta_svc, "fetch_spot_transfers_summary", None)
+            if not callable(fetch_summary):
+                return None
+            ref_market = buy_leg or sell_leg
+            try:
+                return await asyncio.wait_for(
+                    fetch_summary(
+                        spec.symbol,
+                        reference_market=ref_market,
+                        per_exchange_timeout=1.1,
+                    ),
+                    timeout=1.3,
+                )
+            except TimeoutError:
+                return {
+                    "status": "degraded",
+                    "asset": spec.symbol.upper().removesuffix("USDT"),
+                    "fetched_at_ms": now_ms,
+                    "error": "各所现货充提查询超时(1.3s)",
+                    "any_suspended": False,
+                    "suspended_exchanges": [],
+                    "venues": [],
+                }
+            except Exception as exc:  # noqa: BLE001 - 充提聚合降级绝不拖垮主研判
+                return {
+                    "status": "degraded",
+                    "asset": spec.symbol.upper().removesuffix("USDT"),
+                    "fetched_at_ms": now_ms,
+                    "error": f"各所现货充提查询降级: {type(exc).__name__}",
+                    "any_suspended": False,
+                    "suspended_exchanges": [],
+                    "venues": [],
+                }
+
         tasks = [
             asyncio.create_task(_load_depth()),
             asyncio.create_task(_load_history()),
             asyncio.create_task(_load_news()),
             asyncio.create_task(_load_astro()),
             asyncio.create_task(_load_open_gate()),
+            asyncio.create_task(_load_bybit_premium()),
+            asyncio.create_task(_load_spot_transfers()),
         ]
         done, pending = await asyncio.wait(tasks, timeout=self._total_budget)
         for p in pending:
@@ -1033,6 +1123,66 @@ class TriageDossierService:
         open_gate_probe_status, og_buy_probe, og_sell_probe, og_probe_err = _unpack(
             tasks[4], ("degraded", None, None, "超过研判总预算，已回退本地规则评估")
         )
+        bybit_live_prems: dict[str, float] = _unpack(tasks[5], {})
+        spot_transfers_dict: dict[str, Any] | None = _unpack(tasks[6], None)
+
+        # P0-2：将 Bybit 实时原生溢价同步注入局部腿与 peer_markets 副本，并重算纯内存 venue_anchor（<0.1ms），保证四处同源一致
+        bybit_prem_updated = False
+        if bybit_live_prems:
+            if (
+                buy_leg is not None
+                and buy_leg.exchange.lower() == "bybit"
+                and buy_leg.market_type == MarketType.FUTURE
+                and buy_leg.raw_symbol.upper() in bybit_live_prems
+            ):
+                buy_leg = buy_leg.model_copy(
+                    update={"premium_index_pct": bybit_live_prems[buy_leg.raw_symbol.upper()]}
+                )
+                bybit_prem_updated = True
+            if (
+                sell_leg is not None
+                and sell_leg.exchange.lower() == "bybit"
+                and sell_leg.market_type == MarketType.FUTURE
+                and sell_leg.raw_symbol.upper() in bybit_live_prems
+            ):
+                sell_leg = sell_leg.model_copy(
+                    update={"premium_index_pct": bybit_live_prems[sell_leg.raw_symbol.upper()]}
+                )
+                bybit_prem_updated = True
+            peer_updated = False
+            next_peers: list[MarketSnapshot] = []
+            for m in peer_markets:
+                if (
+                    m.exchange.lower() == "bybit"
+                    and m.market_type == MarketType.FUTURE
+                    and m.raw_symbol.upper() in bybit_live_prems
+                ):
+                    next_peers.append(
+                        m.model_copy(update={"premium_index_pct": bybit_live_prems[m.raw_symbol.upper()]})
+                    )
+                    peer_updated = True
+                else:
+                    next_peers.append(m)
+            if bybit_prem_updated or peer_updated:
+                peer_markets = tuple(next_peers)
+                bybit_prem_updated = True
+                anchor = build_venue_anchor(
+                    list(peer_markets),
+                    symbol=spec.symbol,
+                    buy_exchange=spec.buy_exchange,
+                    buy_market_type=spec.buy_market_type,
+                    sell_exchange=spec.sell_exchange,
+                    sell_market_type=spec.sell_market_type,
+                    buy_raw_symbol=buy_leg.raw_symbol if buy_leg else spec.buy_raw_symbol,
+                    sell_raw_symbol=sell_leg.raw_symbol if sell_leg else spec.sell_raw_symbol,
+                    buy_hl_dex=buy_leg.dex if buy_leg else spec.buy_hl_dex,
+                    sell_hl_dex=sell_leg.dex if sell_leg else spec.sell_hl_dex,
+                    now=now,
+                    ignored_exchanges=ignored,
+                    excluded_ref_exchanges=DEFAULT_EXCLUDED_REF_EXCHANGES | self.excluded_signal_exchanges,
+                    max_age_seconds=anchor_max_age,
+                    frozen_market_keys=frozen_keys,
+                )
 
         # 优先采用无截断轻 K 线历史 P50（或冷启动/基线缺失时回退历史库 P50），消除左截断内存基线与历史图/平衡点卡口径冲突
         hist_stats = hist_data.get("stats") or {}
@@ -1053,7 +1203,7 @@ class TriageDossierService:
             if (prefer_hist_p50 and opp is not None and effective_p50 is not None)
             else base_stats.delta_from_p50_pct
         )
-        if fr_idx is not None or prefer_hist_p50:
+        if bybit_prem_updated or fr_idx is not None or prefer_hist_p50:
             regime = analyze_arb_regime(
                 symbol=spec.symbol,
                 buy_exchange=spec.buy_exchange,
@@ -1072,8 +1222,15 @@ class TriageDossierService:
                 excluded_exchanges=ignored | self.excluded_signal_exchanges,
                 now=now,
             )
-            if ladder is not None and regime.ladder_funding_override_pct is not None:
-                ladder = _apply_funding_override(ladder, regime.ladder_funding_override_pct)
+            if ladder is not None:
+                if regime.ladder_funding_override_pct is not None:
+                    ladder = _apply_funding_override(ladder, regime.ladder_funding_override_pct)
+                elif initial_ladder_funding_override is not None and opp is not None:
+                    base_funding = current_cycle_funding_edge_pct(opp)
+                    ladder = _apply_funding_override(
+                        ladder,
+                        float(base_funding) if (base_funding is not None and isfinite(base_funding)) else 0.0,
+                    )
 
         # 区块 5：资金费率 + 近端结算净入账 + Event-Intel 上下文
         funding_block: dict[str, Any] = {
@@ -1433,6 +1590,42 @@ class TriageDossierService:
         if conflict_preview and conflict_preview["action"] == "BLOCKED_ACTIVE_OR_HOLDING":
             hard_flags.append({"code": "ASTRO_CONFLICT_CARD", "severity": "hard", "title": "Astro 存在同路线运行/持仓卡", "detail": conflict_preview["reason"]})
 
+        # 5 大主所现货全链停充/停提软提醒（严格要求 query_status=="ok" 且 has_spot_market=True，绝不进 hard_flags 阻断建暂停卡）
+        if isinstance(spot_transfers_dict, dict):
+            route_ex_set = {spec.buy_exchange.lower(), spec.sell_exchange.lower()}
+            route_susp_labels: list[str] = []
+            market_susp_labels: list[str] = []
+            for v in spot_transfers_dict.get("venues") or ():
+                if not isinstance(v, dict):
+                    continue
+                if v.get("query_status") != "ok" or v.get("has_spot_market") is not True:
+                    continue
+                dep_off = v.get("deposit_state") == "disabled"
+                wd_off = v.get("withdraw_state") == "disabled"
+                if not (dep_off or wd_off):
+                    continue
+                ex_name = str(v.get("exchange") or "").lower()
+                action_txt = "停充提" if (dep_off and wd_off) else ("停充" if dep_off else "停提")
+                label = f"{ex_name.upper()}({action_txt})"
+                if ex_name in route_ex_set:
+                    route_susp_labels.append(label)
+                else:
+                    market_susp_labels.append(label)
+            if route_susp_labels:
+                soft_warnings.append({
+                    "code": "SPOT_TRANSFER_SUSPENDED_ROUTE",
+                    "severity": "warning",
+                    "title": f"套利所现货全链暂停充提：{'、'.join(route_susp_labels)}",
+                    "detail": "当前套利参与所的该币种现货存在全链停充或停提，跨所搬砖受阻时易出现持续价差/假溢价，请人工复核风险（不阻断建暂停卡）",
+                })
+            if market_susp_labels:
+                soft_warnings.append({
+                    "code": "SPOT_TRANSFER_SUSPENDED_MARKET",
+                    "severity": "warning",
+                    "title": f"其他主所现货暂停充提：{'、'.join(market_susp_labels)}",
+                    "detail": "主流 CEX 存在该币种全链停充或停提，需留意现货流动性受阻引发的跨所溢价与指数分化",
+                })
+
         quote_age_ms = max(0, int((now - opp.last_seen_at).total_seconds() * 1000)) if opp else None
         if quote_age_ms is not None and quote_age_ms > 30_000:
             soft_warnings.append({
@@ -1533,6 +1726,7 @@ class TriageDossierService:
             open_gate_dict=open_gate_report.to_dict() if open_gate_report is not None else None,
             reverse_open_gate_block_reason=reverse_open_gate_block_reason,
             premium_series_60m=premium_series_60m,
+            spot_transfers_dict=spot_transfers_dict,
         )
 
     def _project_dossier(
@@ -1740,6 +1934,7 @@ class TriageDossierService:
             "regime_analysis": deepcopy(ev.regime_dict),
             "premium_series_60m": deepcopy(ev.premium_series_60m),
             "open_gate": deepcopy(ev.open_gate_dict),
+            "spot_transfers": deepcopy(ev.spot_transfers_dict),
             "depth_ladder": depth_block,
             "venue_anchor": {
                 "status": "ok" if ev.anchor_has_ladder else "unavailable",

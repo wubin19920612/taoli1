@@ -181,7 +181,8 @@ def test_project_leg_funding_blends_unclamped_then_clamps_and_exposes_prices_and
         now=now,
     )
     proj_mid = project_leg_funding(bn_mid, side="short", now=now)
-    assert -1.5 < proj_mid.projected_current_rate_pct < -0.5
+    # 按实盘 Binance 1h (÷8 + alpha^1)：0.10*(-0.30%) + 0.90*((-0.80%+0.05%)/8) = -0.114375%
+    assert -0.20 < proj_mid.projected_current_rate_pct < -0.08
 
     spot_leg = _mk_snap(
         "binance",
@@ -345,7 +346,22 @@ def test_rolling_pf_memory_premium_delta_15m_series_60m_and_regime_twap_clamp():
         memory=mem,
         now=now,
     )
-    assert regime.sell_leg.effective_funding_rate_pct == pytest.approx(-2.0, abs=1e-4)
+    # Binance 1h 实盘 ÷8 同源折算：0.10*(-0.20%) + 0.90*((-12.0%+0.05%)/8) = -1.364375%
+    assert regime.sell_leg.effective_funding_rate_pct == pytest.approx(-1.364375, abs=1e-4)
+    # 极端 -20% 溢价（稳态 -2.49375% 越界）仍按先加权后封顶打满至 -2.0%
+    bn_extreme = bn_sell.model_copy(update={"premium_index_pct": -20.0})
+    regime_extreme = analyze_arb_regime(
+        symbol="BARDUSDT",
+        buy_exchange="okx",
+        buy_market_type=MarketType.FUTURE,
+        sell_exchange="binance",
+        sell_market_type=MarketType.FUTURE,
+        markets=[okx_buy, bn_extreme],
+        opp=opp,
+        memory=mem,
+        now=now,
+    )
+    assert regime_extreme.sell_leg.effective_funding_rate_pct == pytest.approx(-2.0, abs=1e-4)
     assert regime.sell_leg.index_price == pytest.approx(0.16045, abs=1e-6)
     regime_dict = regime.to_dict()
     assert regime_dict["sell_leg"]["premium_delta_span_min"] == 15
@@ -564,9 +580,17 @@ def test_redteam_p1_opposite_sign_reported_vs_unclamped_premium_does_not_flip_si
         now=now,
     )
     proj = project_leg_funding(leg, side="long", now=now)
-    # Binance progress_weight_power=2 -> elapsed_weight = 0.90^2 = 0.81
-    # 异号时采用封顶稳态 (-1.0%) 混合：0.81 * (+1.0) + 0.19 * (-1.0) = +0.62%，绝不能被未封顶 -11.95% 反号打到 -1.00%
-    assert proj.projected_current_rate_pct == pytest.approx(0.62, abs=0.02)
+    # Binance 1h 使用均匀权重 alpha^1 = 0.90，异号采用封顶稳态 (-1.0%) 混合：0.90*(+1.0) + 0.10*(-1.0) = +0.80%
+    assert proj.projected_current_rate_pct == pytest.approx(0.80, abs=0.02)
+    # Binance 4h 使用线性递增加权 alpha^2 = 0.81：0.81*(+1.0) + 0.19*(-1.0) = +0.62%
+    leg_4h = leg.model_copy(
+        update={
+            "funding_interval_hours": 4,
+            "funding_next_time": now + timedelta(minutes=24),
+        }
+    )
+    proj_4h = project_leg_funding(leg_4h, side="long", now=now)
+    assert proj_4h.projected_current_rate_pct == pytest.approx(0.62, abs=0.02)
 
     # 同理验证 arb_regime_analyzer 周期初 TWAP 爬升异号不突破封顶稳态混合
     now_early = datetime(2026, 12, 17, 13, 18, 0, tzinfo=UTC)  # progress = 0.30 <= 0.40

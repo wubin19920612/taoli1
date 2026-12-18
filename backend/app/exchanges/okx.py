@@ -23,6 +23,9 @@ OKX_AUX_TIMEOUT_SECONDS = 3.0
 OKX_OI_REFRESH_SECONDS = 30.0
 OKX_OI_FAILURE_BACKOFF_SECONDS = 20.0
 OKX_OI_MAX_AGE_SECONDS = 600.0
+OKX_INDEX_REFRESH_SECONDS = 10.0
+OKX_INDEX_FAILURE_BACKOFF_SECONDS = 15.0
+OKX_INDEX_MAX_AGE_SECONDS = 60.0
 
 
 def okx_ticker_volume_24h_usdt(item: dict, market_type: MarketType) -> float | None:
@@ -58,6 +61,9 @@ class OKXAdapter(ExchangeAdapter):
         self._oi_usd_by_inst: dict[str, float] = {}
         self._oi_refreshed_at: float | None = None
         self._oi_retry_after: float = 0.0
+        self._index_price_by_inst: dict[str, float] = {}
+        self._index_refreshed_at: float | None = None
+        self._index_retry_after: float = 0.0
 
     def _cache_contract_multiplier(self, inst_id: str, value: float | None) -> float | None:
         if value is None or not math.isfinite(value) or value <= 0:
@@ -81,10 +87,11 @@ class OKXAdapter(ExchangeAdapter):
         return self._parse_tickers(payload.get("data", []), MarketType.SPOT)
 
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
-        payload, mark_prices, oi_usd_by_inst = await asyncio.gather(
+        payload, mark_prices, oi_usd_by_inst, index_prices = await asyncio.gather(
             self.get_json("https://www.okx.com/api/v5/market/tickers?instType=SWAP"),
             self._fetch_mark_prices(),
             self._fetch_open_interest_usd(),
+            self._fetch_index_prices(),
         )
         tickers = self._parse_tickers(payload.get("data", []), MarketType.FUTURE)
         funding_by_symbol, contract_multipliers = await asyncio.gather(
@@ -136,6 +143,10 @@ class OKXAdapter(ExchangeAdapter):
                         "funding_floor_pct": floor_pct,
                         "premium_index_pct": premium * 100 if premium is not None else None,
                         "mark_price": mark_prices.get(row.raw_symbol, row.mark_price),
+                        "index_price": index_prices.get(
+                            row.raw_symbol.upper().removesuffix("-SWAP"),
+                            row.index_price,
+                        ),
                         "funding_formula_type": formula_type,
                         "funding_method": method,
                         "contract_size_multiplier": (
@@ -214,6 +225,52 @@ class OKXAdapter(ExchangeAdapter):
         else:
             self._oi_retry_after = monotonic() + OKX_OI_FAILURE_BACKOFF_SECONDS
         return self._fresh_oi_map()
+
+    def _fresh_index_map(self, now_mono: float | None = None) -> dict[str, float]:
+        """仅返回未超 60s 有效期的现货指数价映射，上游故障时静默降级不污染报价。"""
+        if self._index_refreshed_at is None:
+            return {}
+        now_m = monotonic() if now_mono is None else now_mono
+        if (now_m - self._index_refreshed_at) > OKX_INDEX_MAX_AGE_SECONDS:
+            return {}
+        return self._index_price_by_inst
+
+    async def _fetch_index_prices(self) -> dict[str, float]:
+        now_mono = monotonic()
+        if now_mono < self._index_retry_after:
+            return self._fresh_index_map(now_mono)
+        if (
+            self._index_refreshed_at is not None
+            and (now_mono - self._index_refreshed_at) < OKX_INDEX_REFRESH_SECONDS
+        ):
+            return self._fresh_index_map(now_mono)
+        try:
+            payload = await asyncio.wait_for(
+                self.get_json("https://www.okx.com/api/v5/market/index-tickers?quoteCcy=USDT"),
+                timeout=OKX_AUX_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 指数价补拉失败设 15s 退避且绝不阻断主 ticker
+            self._index_retry_after = monotonic() + OKX_INDEX_FAILURE_BACKOFF_SECONDS
+            logger.debug("OKX index-tickers refresh skipped: %s", type(exc).__name__)
+            return self._fresh_index_map()
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        out: dict[str, float] = {}
+        for item in rows if isinstance(rows, list) else ():
+            if not isinstance(item, dict):
+                continue
+            inst_id = item.get("instId")
+            idx_px = parse_float(item.get("idxPx"))
+            if inst_id and idx_px is not None and math.isfinite(idx_px) and idx_px > 0:
+                out[str(inst_id).upper()] = idx_px
+        if out:
+            self._index_price_by_inst = out
+            self._index_refreshed_at = monotonic()
+            self._index_retry_after = 0.0
+        else:
+            self._index_retry_after = monotonic() + OKX_INDEX_FAILURE_BACKOFF_SECONDS
+        return self._fresh_index_map()
 
     async def _fetch_contract_multipliers(
         self,

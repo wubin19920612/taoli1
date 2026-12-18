@@ -30,20 +30,20 @@ class ExchangeFundingProfile:
 EXCHANGE_FUNDING_PROFILES: dict[str, ExchangeFundingProfile] = {
     "binance": ExchangeFundingProfile(
         family="with_rate_clamp",
-        reported_rate_semantics="PROGRESS_OR_TWAP",
+        reported_rate_semantics="SAMPLE_MEAN_TWAP",
         progress_weight_power=2.0,
         prefer_next_rate_for_current=False,
     ),
     "bitget": ExchangeFundingProfile(
         family="with_rate_clamp",
-        reported_rate_semantics="PROGRESS_OR_TWAP",
+        reported_rate_semantics="SAMPLE_MEAN_TWAP",
         progress_weight_power=1.0,
         prefer_next_rate_for_current=False,
     ),
     "bybit": ExchangeFundingProfile(
         family="bybit_premium_interest_clamp",
-        reported_rate_semantics="PROGRESS_OR_TWAP",
-        progress_weight_power=1.0,
+        reported_rate_semantics="SAMPLE_MEAN_TWAP",
+        progress_weight_power=2.0,
         prefer_next_rate_for_current=False,
     ),
     "okx": ExchangeFundingProfile(

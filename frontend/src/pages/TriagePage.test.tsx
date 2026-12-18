@@ -2622,4 +2622,211 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
       })
     );
   });
+
+  it("renders 5-CEX spot transfer matrix with independent red-beats-partial styling, notice badge, and chain drawer", async () => {
+    const dossierWithTransfers = makeDossier({
+      funding_and_events: {
+        ...makeDossier().funding_and_events,
+        recent_announcements: [
+          {
+            source: "announcement",
+            exchange: "okx",
+            title: "OKX 关于暂停 SOL 充值与提币服务的公告",
+            published_at: "2026-12-18T05:00:00Z"
+          }
+        ]
+      },
+      spot_transfers: {
+        status: "ok",
+        asset: "SOL",
+        fetched_at_ms: 1_797_572_800_000,
+        error: "",
+        any_suspended: true,
+        suspended_exchanges: ["gate"],
+        venues: [
+          {
+            exchange: "binance",
+            asset: "SOL",
+            has_spot_market: true,
+            query_status: "ok",
+            deposit_state: "enabled",
+            withdraw_state: "enabled",
+            enabled_deposit_chains: 2,
+            enabled_withdraw_chains: 2,
+            total_chains: 2,
+            networks: [
+              { network: "SOL", deposit_enabled: true, withdraw_enabled: true },
+              { network: "BSC", deposit_enabled: true, withdraw_enabled: true }
+            ],
+            source: "Binance public asset service",
+            note: "正常",
+            observed_at: "2026-12-18T05:40:00Z"
+          },
+          {
+            exchange: "okx",
+            asset: "SOL",
+            has_spot_market: true,
+            query_status: "needs_key",
+            deposit_state: "unknown",
+            withdraw_state: "unknown",
+            enabled_deposit_chains: 0,
+            enabled_withdraw_chains: 0,
+            total_chains: 0,
+            networks: [],
+            source: "OKX asset currencies（需 API Key）",
+            note: "未配只读 Key",
+            observed_at: null
+          },
+          {
+            exchange: "bybit",
+            asset: "SOL",
+            has_spot_market: false,
+            query_status: "no_spot",
+            deposit_state: "unknown",
+            withdraw_state: "unknown",
+            enabled_deposit_chains: 0,
+            enabled_withdraw_chains: 0,
+            total_chains: 0,
+            networks: [],
+            source: "Bybit coin info（只读 API）",
+            note: "未上线现货",
+            observed_at: null
+          },
+          {
+            exchange: "bitget",
+            asset: "SOL",
+            has_spot_market: true,
+            query_status: "ok",
+            deposit_state: "enabled",
+            withdraw_state: "partial",
+            enabled_deposit_chains: 2,
+            enabled_withdraw_chains: 1,
+            total_chains: 2,
+            networks: [
+              { network: "SOL", deposit_enabled: true, withdraw_enabled: true },
+              { network: "ERC20", deposit_enabled: true, withdraw_enabled: false }
+            ],
+            source: "Bitget spot public coins",
+            note: "部分链开",
+            observed_at: "2026-12-18T05:40:00Z"
+          },
+          {
+            exchange: "gate",
+            asset: "SOL",
+            has_spot_market: true,
+            query_status: "ok",
+            deposit_state: "disabled",
+            withdraw_state: "partial",
+            enabled_deposit_chains: 0,
+            enabled_withdraw_chains: 1,
+            total_chains: 2,
+            networks: [
+              { network: "SOL", deposit_enabled: false, withdraw_enabled: true },
+              { network: "ERC20", deposit_enabled: false, withdraw_enabled: false }
+            ],
+            source: "Gate spot currencies",
+            note: "全链停充",
+            observed_at: "2026-12-18T05:40:00Z"
+          }
+        ]
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(dossierWithTransfers);
+
+    render(<TriagePage />);
+    const box = await screen.findByTestId("triage-spot-transfers-box");
+    expect(within(box).getByText("各所现货充提（SOL）")).toBeTruthy();
+    expect(within(box).getByText("存在全链暂停")).toBeTruthy();
+
+    // BN 绿开（买腿）
+    const bnChip = screen.getByTestId("spot-transfer-venue-binance");
+    expect(bnChip.className).toContain("is-ok");
+    expect(bnChip.className).toContain("is-route-leg");
+    expect(within(bnChip).getByText("充开 · 提开")).toBeTruthy();
+
+    // OKX 需只读Key + 命中近24h公告参考徽标
+    const okxChip = screen.getByTestId("spot-transfer-venue-okx");
+    expect(within(okxChip).getByText("需只读Key")).toBeTruthy();
+    expect(within(okxChip).getByText("公告")).toBeTruthy();
+
+    // Bybit 未上现货
+    const bybitChip = screen.getByTestId("spot-transfer-venue-bybit");
+    expect(within(bybitChip).getByText("未上现货")).toBeTruthy();
+
+    // Bitget 部分链开（橙）
+    const bgChip = screen.getByTestId("spot-transfer-venue-bitget");
+    expect(bgChip.className).toContain("is-partial");
+    expect(within(bgChip).getByText("充开 · 提部分")).toBeTruthy();
+
+    // P2-1：Gate 充停 + 提部分 必须走红底 is-suspended（绝不被橙色 partial 盖掉）
+    const gateChip = screen.getByTestId("spot-transfer-venue-gate");
+    expect(gateChip.className).toContain("is-suspended");
+    expect(within(gateChip).getByText("充停 · 提部分")).toBeTruthy();
+
+    // 展开逐链明细
+    expect(screen.queryByTestId("spot-transfer-details-panel")).toBeNull();
+    fireEvent.click(screen.getByTestId("spot-transfer-details-btn"));
+    const details = screen.getByTestId("spot-transfer-details-panel");
+    expect(within(details).getAllByText("ERC20").length).toBeGreaterThanOrEqual(2);
+    expect(within(details).getAllByText("充停").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("omits spot transfer box cleanly when legacy dossier omits spot_transfers", async () => {
+    vi.mocked(getTriageDossier).mockResolvedValue(makeDossier({ spot_transfers: null }));
+    render(<TriagePage />);
+    expect(await screen.findByTestId("index-sub-btn")).toBeTruthy();
+    expect(screen.queryByTestId("triage-spot-transfers-box")).toBeNull();
+  });
+
+  it("redteam P2-2: does not highlight disabled non-spot shell venue in red when has_spot_market is false", async () => {
+    const dossierShell = makeDossier({
+      spot_transfers: {
+        status: "ok",
+        asset: "SOL",
+        fetched_at_ms: 1_797_572_800_000,
+        error: "",
+        any_suspended: false,
+        suspended_exchanges: [],
+        venues: [
+          {
+            exchange: "binance",
+            asset: "SOL",
+            has_spot_market: true,
+            query_status: "ok",
+            deposit_state: "enabled",
+            withdraw_state: "enabled",
+            enabled_deposit_chains: 1,
+            enabled_withdraw_chains: 1,
+            total_chains: 1,
+            networks: [{ network: "SOL", deposit_enabled: true, withdraw_enabled: true }],
+            source: "Binance",
+            note: "",
+            observed_at: "2026-12-18T06:00:00Z"
+          },
+          {
+            exchange: "gate",
+            asset: "SOL",
+            has_spot_market: false,
+            query_status: "ok",
+            deposit_state: "disabled",
+            withdraw_state: "disabled",
+            enabled_deposit_chains: 0,
+            enabled_withdraw_chains: 0,
+            total_chains: 1,
+            networks: [{ network: "SOL", deposit_enabled: false, withdraw_enabled: false }],
+            source: "Gate",
+            note: "残壳",
+            observed_at: "2026-12-18T06:00:00Z"
+          }
+        ]
+      }
+    });
+    vi.mocked(getTriageDossier).mockResolvedValue(dossierShell);
+    render(<TriagePage />);
+    const box = await screen.findByTestId("triage-spot-transfers-box");
+    expect(within(box).getByText("已核验所正常")).toBeTruthy();
+    const gateChip = screen.getByTestId("spot-transfer-venue-gate");
+    expect(gateChip.className).not.toContain("is-suspended");
+    expect(gateChip.className).toContain("is-muted");
+  });
 });

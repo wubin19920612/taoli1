@@ -259,6 +259,7 @@ SERVICE_PATHS = (
     "instrument_market_cap_service._market_cache", "instrument_market_cap_service._locks",
     "instrument_statistics_service._cache", "instrument_statistics_service._pending",
     "instrument_statistics_service._coverage", "trade_availability_service._cache",
+    "trade_availability_service._auth_backoff_until",
     "market_validation.registry.bindings", "market_identity_catalog.status",
     "market_validation.books", "market_validation.reviews", "market_validation.failures",
     "market_validation.review_attempted", "market_validation.tasks",
@@ -348,9 +349,11 @@ def build_census_targets(app_services: object) -> list[CensusTarget]:
 
     groups = (
         ("market_collector.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
-                                       "market_errors", "_collateral_names", "_open_rules")),
+                                       "market_errors", "_collateral_names", "_open_rules",
+                                       "_premium_cache", "_index_price_by_inst")),
         ("trade_availability_service.adapters", ("_markets", "_cached", "_rtoken_spot_symbols",
-                                                 "market_errors", "_collateral_names", "_open_rules")),
+                                                 "market_errors", "_collateral_names", "_open_rules",
+                                                 "_premium_cache", "_index_price_by_inst")),
         ("announcement_provider.providers", ("_localization._cache", "_localization._missing_until",
                                               "last_source_errors", "last_source_articles")),
     )

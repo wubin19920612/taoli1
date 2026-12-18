@@ -259,13 +259,14 @@ def test_bard_screenshot_three_cards_terminal_funding_and_reverse_verdict():
         now=now,
         target_rr=2.0,
     )
-    # 关键断言：绝不被表面 -0.233% 骗进去，终值应逼近 -2.0% 并触发进度条预警
-    assert eq_bn.sell_leg_funding.projected_current_rate_pct <= -1.90
+    # 关键断言：绝不被表面 -0.233% 骗进去，按实盘校验的 Binance 1h (÷8) 终值应落在 [-1.65%, -1.40%]（2026-12-16 09:00 实盘结算 -1.5123%）并触发进度条预警
+    assert -1.65 <= eq_bn.sell_leg_funding.projected_current_rate_pct <= -1.40
     assert eq_bn.sell_leg_funding.twap_ramping_warning is True
     assert eq_bn.buy_leg_funding.projected_current_rate_pct <= -0.95
     assert eq_bn.action_zone == "UNATTRACTIVE"
     assert eq_bn.current_reward_pct < 0
-    assert eq_bn.breakeven_open_pct > opp_bn.open_spread_pct + 1.0
+    # 按实盘 1h 资费 (~1.45%) 校准后保本线约 2.66%，仍显著高于实时价差 1.82% (+0.83%)
+    assert eq_bn.breakeven_open_pct > opp_bn.open_spread_pct + 0.70
     assert eq_bn.recommended_open_pct > opp_bn.open_spread_pct + 5.0
     # 快枪档因达上限 80%+ 挤兑风险与重刀逆风，必须降级禁一键带入
     scalp = next(p for p in eq_bn.presets if p.key == "PRE_SETTLEMENT_SCALP")
@@ -279,7 +280,7 @@ def test_bard_screenshot_three_cards_terminal_funding_and_reverse_verdict():
     assert rec_bn.close_spread_pct == round(eq_bn.expected_exit_pct, 4)
     assert rec_bn.open_spread_pct >= round(eq_bn.breakeven_open_pct + 0.15, 4)
 
-    # 2) 当正向价差收敛到 +0.60%（低基差入场），反手吃 4h 资费应明确判为 REVERSE_BETTER
+    # 2) 当正向价差收敛到 +0.60%（低基差入场）且 1h 深度负溢价触及 -2% 上限时，反手吃 4h 资费应明确判为 REVERSE_BETTER
     binance_tight = _mk_snap(
         "binance",
         bid=1.0060,
@@ -290,7 +291,7 @@ def test_bard_screenshot_three_cards_terminal_funding_and_reverse_verdict():
         funding_cap_pct=2.0,
         funding_floor_pct=-2.0,
         mark_price=1.0062,
-        index_price=1.0062 / (1.0 - 0.127445),
+        index_price=1.0062 / (1.0 - 0.35),
         now=now,
     )
     opp_tight = build_directional_opportunity(okx_leg, binance_tight, mode="FF", buy_fee_pct=0.05, sell_fee_pct=0.05)

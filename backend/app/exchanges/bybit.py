@@ -1,5 +1,8 @@
 import asyncio
+from collections import OrderedDict
 import logging
+import math
+import re
 from time import monotonic
 from urllib.parse import quote
 
@@ -21,6 +24,10 @@ BYBIT_OPEN_RULES_REFRESH_SECONDS = 60.0
 BYBIT_OPEN_RULES_TIMEOUT_SECONDS = 3.0
 BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS = 20.0
 BYBIT_OPEN_RULES_MAX_PAGES = 2
+BYBIT_PREMIUM_CACHE_TTL_SECONDS = 10.0
+BYBIT_PREMIUM_CACHE_MAX_ENTRIES = 128
+BYBIT_PREMIUM_UPSTREAM_TIMEOUT_SECONDS = 1.5
+_BYBIT_SYMBOL_RE = re.compile(r"^[A-Z0-9._-]{2,32}$")
 
 
 class BybitAdapter(ExchangeAdapter):
@@ -32,6 +39,8 @@ class BybitAdapter(ExchangeAdapter):
         self._open_rules_refreshed_at: float | None = None
         self._open_rules_retry_after: float = 0.0
         self._open_rules_refresh_seconds = max(open_rules_refresh_seconds, 0.0)
+        self._premium_cache: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._premium_inflight: dict[str, asyncio.Task[float | None]] = {}
 
     async def fetch_spot_tickers(self) -> list[MarketSnapshot]:
         payload = await self.get_json("https://api.bybit.com/v5/market/tickers?category=spot")
@@ -88,6 +97,69 @@ class BybitAdapter(ExchangeAdapter):
         except Exception as exc:  # noqa: BLE001 - 低频规则补拉失败设 20s 退避，严禁每拍拖慢主 ticker
             self._open_rules_retry_after = monotonic() + BYBIT_OPEN_RULES_FAILURE_BACKOFF_SECONDS
             logger.debug("Bybit open rules refresh skipped: %s", type(exc).__name__)
+
+    async def fetch_live_premium_index_pct(
+        self,
+        raw_symbol: str,
+        *,
+        force_refresh: bool = False,
+        timeout_seconds: float = 0.9,
+    ) -> float | None:
+        """按需单币查询 Bybit 原生实时溢价指数百分比（1m K 线最新收盘值 × 100），带 10s LRU 与 shield single-flight。"""
+        sym = (raw_symbol or "").strip().upper()
+        if not _BYBIT_SYMBOL_RE.fullmatch(sym):
+            return None
+        now_mono = monotonic()
+        if not force_refresh:
+            cached = self._premium_cache.get(sym)
+            if cached is not None and (now_mono - cached[0]) < BYBIT_PREMIUM_CACHE_TTL_SECONDS:
+                self._premium_cache.move_to_end(sym)
+                return cached[1]
+        task = self._premium_inflight.get(sym)
+        if task is None or task.done():
+            async def _fetch() -> float | None:
+                try:
+                    url = (
+                        "https://api.bybit.com/v5/market/premium-index-price-kline"
+                        f"?category=linear&symbol={quote(sym, safe='')}&interval=1&limit=1"
+                    )
+                    # 共享 single-flight 必须使用固定上游超时，严禁被首个短超时调用方连坐掐断
+                    upstream_timeout = max(BYBIT_PREMIUM_UPSTREAM_TIMEOUT_SECONDS, timeout_seconds)
+                    payload = await asyncio.wait_for(self.get_json(url), timeout=upstream_timeout)
+                    if not isinstance(payload, dict) or payload.get("retCode") not in (0, "0"):
+                        return None
+                    result = payload.get("result")
+                    rows = result.get("list") if isinstance(result, dict) else None
+                    if not isinstance(rows, list) or not rows or not isinstance(rows[0], (list, tuple)):
+                        return None
+                    row = rows[0]
+                    raw_val = parse_float(row[4]) if len(row) > 4 else (parse_float(row[1]) if len(row) > 1 else None)
+                    if raw_val is None or not math.isfinite(raw_val):
+                        return None
+                    pct = raw_val * 100.0
+                    if abs(pct) > 50.0:
+                        return None
+                    self._premium_cache[sym] = (monotonic(), pct)
+                    self._premium_cache.move_to_end(sym)
+                    while len(self._premium_cache) > BYBIT_PREMIUM_CACHE_MAX_ENTRIES:
+                        self._premium_cache.popitem(last=False)
+                    return pct
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 单币溢价探针失败静默回退 mark/index 估算
+                    logger.debug("Bybit live premium fetch skipped symbol=%s err=%s", sym, type(exc).__name__)
+                    return None
+                finally:
+                    if self._premium_inflight.get(sym) is asyncio.current_task():
+                        self._premium_inflight.pop(sym, None)
+
+            task = asyncio.create_task(_fetch())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            self._premium_inflight[sym] = task
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=max(0.2, timeout_seconds))
+        except TimeoutError:
+            return None
 
     async def fetch_order_book(
         self,
