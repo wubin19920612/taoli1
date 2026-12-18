@@ -65,6 +65,22 @@ _ORIG_RISK_SETTINGS = risk_settings
 _ORIG_REQUIRE_FRESH_FX = require_fresh_fx
 
 
+_ORIG_KEY_CURRENCY = key_currency
+_KEY_CURRENCY_FAST_CACHE = {}
+_KEY_CURRENCY_FAST_MAX = 2048
+
+
+def _fast_key_currency(key):
+    coin = _KEY_CURRENCY_FAST_CACHE.get(key)
+    if coin is not None:
+        return coin
+    coin = key_currency(key)
+    if len(_KEY_CURRENCY_FAST_CACHE) >= _KEY_CURRENCY_FAST_MAX:
+        _KEY_CURRENCY_FAST_CACHE.clear()
+    _KEY_CURRENCY_FAST_CACHE[key] = coin
+    return coin
+
+
 _PAIR_READ_CTX_TLS = threading.local()
 _PROOF_META_KEYS = (
     'external_income',
@@ -113,8 +129,8 @@ class PairReadCtx:
         'store', 'account_cache', 'clock',
         '_snap_key', '_snap_val',
         '_settings_key', '_settings_val',
-        '_proof_key', '_proof_val', '_proof_fx_now',
-        '_notionals_key', '_notionals_now', '_notionals_fx_coins',
+        '_proof_cache',
+        '_notionals_cache',
         '_equity_key', '_equity_res', '_equity_fx_now',
     )
 
@@ -126,12 +142,8 @@ class PairReadCtx:
         self._snap_val = None
         self._settings_key = None
         self._settings_val = None
-        self._proof_key = None
-        self._proof_val = None
-        self._proof_fx_now = None
-        self._notionals_key = None
-        self._notionals_now = None
-        self._notionals_fx_coins = ()
+        self._proof_cache = {}
+        self._notionals_cache = {}
         self._equity_key = None
         self._equity_res = None
         self._equity_fx_now = None
@@ -232,28 +244,29 @@ class PairReadCtx:
             record_fast_path('s6_pair_read_ctx', 'fallback.proof_unprobed')
             return require_program_proof(store, snapshot, now, readonly=readonly)
         pkey = (id(snapshot), snapshot.get('snapshot_version'), mver, jfp, day(now), decimal_context_key())
-        if self._proof_key == pkey and self._proof_val is not None:
-            cap_at = self._proof_val.get('captured_at', _MISSING)
+        cached = self._proof_cache.get(pkey)
+        if cached is not None:
+            proof_val, fx_now = cached
+            cap_at = proof_val.get('captured_at', _MISSING)
             if (cap_at is not _MISSING and not isinstance(cap_at, bool)
                     and 0 <= now - cap_at <= 10):
-                if now != self._proof_fx_now:
-                    require_fresh_fx(self._proof_val.get('external_fx', {}), now)
-                    self._proof_fx_now = now
+                if now != fx_now:
+                    require_fresh_fx(proof_val.get('external_fx', {}), now)
+                    self._proof_cache[pkey] = (proof_val, now)
                 record_fast_path('s6_pair_read_ctx', 'hit')
-                return self._proof_val if readonly else copy.deepcopy(self._proof_val)
+                return proof_val if readonly else copy.deepcopy(proof_val)
             # 跨过 10s TTL：直接走原函数按标准错误码拒单
-            self._proof_key = None
-            self._proof_val = None
+            self._proof_cache.pop(pkey, None)
             return require_program_proof(store, snapshot, now, readonly=readonly)
         proof = require_program_proof(store, snapshot, now, readonly=True)
-        self._proof_key = pkey
-        self._proof_val = proof
-        self._proof_fx_now = now
+        if len(self._proof_cache) >= 8:
+            self._proof_cache.clear()
+        self._proof_cache[pkey] = (proof, now)
         record_fast_path('s6_pair_read_ctx', 'miss')
         return proof if readonly else copy.deepcopy(proof)
 
-    def check_program_notionals(self, store, snapshot, now):
-        """版本核验后复用 _require_external_income 中的 program_notionals + notional_values 只读校验。"""
+    def get_program_notionals_and_values(self, store, snapshot, now):
+        """版本核验后复用 program_notionals + notional_values（供 _require_external_income 与 limits._exposure 共享）。"""
         if (store is not self.store
                 or program_notionals is not _ORIG_PROGRAM_NOTIONALS
                 or program_risk_module.program_notionals is not _ORIG_PROGRAM_NOTIONALS
@@ -263,37 +276,46 @@ class PairReadCtx:
                 or ownership_module.journal_positions is not _ORIG_JOURNAL_POSITIONS
                 or usd_value is not _ORIG_USD_VALUE
                 or position_values_module.usd_value is not _ORIG_USD_VALUE
+                or key_currency is not _ORIG_KEY_CURRENCY
+                or position_values_module.key_currency is not _ORIG_KEY_CURRENCY
                 or require_fresh_fx is not _ORIG_REQUIRE_FRESH_FX
                 or not orders_fast_guard_ok(store)):
             record_fast_path('s6_pair_read_ctx', 'fallback.notionals_hooked')
-            notional_values(program_notionals(store, snapshot, now), now)
-            return
+            pn = program_notionals(store, snapshot, now)
+            return pn, notional_values(pn, now), None
         ord_ver = store.orders_full_version()
         pver = self._probe_pairs()
         mver = self._probe_meta(_NOTIONALS_META_KEYS)
         if ord_ver is None or pver is None or mver is None:
             record_fast_path('s6_pair_read_ctx', 'fallback.notionals_unprobed')
-            notional_values(program_notionals(store, snapshot, now), now)
-            return
+            pn = program_notionals(store, snapshot, now)
+            return pn, notional_values(pn, now), None
         nkey = (id(snapshot), snapshot.get('snapshot_version'), ord_ver, pver, mver, decimal_context_key())
-        if self._notionals_key == nkey:
-            if now != self._notionals_now:
+        cached = self._notionals_cache.get(nkey)
+        if cached is not None:
+            pn, nv, coins, last_now = cached
+            if now != last_now:
                 fx_map = snapshot.get('external_fx', {})
-                for coin in self._notionals_fx_coins:
+                for coin in coins:
                     usd_value(dec(1), coin, fx_map, now, upper=True)
-                self._notionals_now = now
+                self._notionals_cache[nkey] = (pn, nv, coins, now)
             record_fast_path('s6_pair_read_ctx', 'hit')
-            return
+            return pn, nv, coins
         pn = program_notionals(store, snapshot, now)
-        notional_values(pn, now)
+        nv = notional_values(pn, now)
         coins = tuple(sorted({
-            key_currency(k) for k in pn.get('notionals', ())
-            if key_currency(k) not in NATIVE_USD
+            _fast_key_currency(k) for k in pn.get('notionals', ())
+            if _fast_key_currency(k) not in NATIVE_USD
         }))
-        self._notionals_key = nkey
-        self._notionals_now = now
-        self._notionals_fx_coins = coins
+        if len(self._notionals_cache) >= 8:
+            self._notionals_cache.clear()
+        self._notionals_cache[nkey] = (pn, nv, coins, now)
         record_fast_path('s6_pair_read_ctx', 'miss')
+        return pn, nv, coins
+
+    def check_program_notionals(self, store, snapshot, now):
+        """版本核验后复用 _require_external_income 中的 program_notionals + notional_values 只读校验。"""
+        self.get_program_notionals_and_values(store, snapshot, now)
 
     def equity_check_key(self, limits_obj, snapshot, now):
         """计算 HardLimits._check_equity(persist_unchanged=False, return_details=True) 洁净复用的版本键。"""
@@ -1572,7 +1594,7 @@ class HardLimits:
                                     if ref_ver == cur_ver_5 and ref_raw_rows is not None:
                                         ref_positions, ref_pending, ref_covered = {}, [], {}
                                         for _, r_raw in ref_raw_rows:
-                                            r_fields = _journal_exposure_impl(r_raw)
+                                            r_fields = exp_decode_s3b(r_raw)
                                             if r_fields is None:
                                                 continue
                                             r_k, r_d, r_u, r_p, r_pl, r_f, r_l, r_pid, r_leg, r_op, r_cid = r_fields
@@ -1731,17 +1753,50 @@ class HardLimits:
                     key = '|'.join((*route_symbol(pair['instruments'][leg]), side))
                     remainder = max(dec(0), quantity - covered.get((pair_id, leg), dec(0)))
                     pending += converted(key, remainder * upper)
-            view = program_notionals(self.store, snapshot, now) if self.program_scope else snapshot
-            if fx_sink is not None:
-                for k in (view.get('notionals') or ()):
-                    coin = key_currency(k)
-                    if coin not in NATIVE_USD:
-                        fx_sink.add(coin)
-            notionals = {k: dec(v) for k, v in notional_values(view, now).items()}
+            pctx_exp = active_pair_read_ctx(self.store)
+            if self.program_scope and pctx_exp is not None:
+                view, raw_nv, cached_coins = pctx_exp.get_program_notionals_and_values(self.store, snapshot, now)
+                if fx_sink is not None:
+                    if cached_coins is not None:
+                        fx_sink.update(cached_coins)
+                    else:
+                        for k in (view.get('notionals') or ()):
+                            coin = key_currency(k)
+                            if coin not in NATIVE_USD:
+                                fx_sink.add(coin)
+                notionals = {k: dec(v) for k, v in raw_nv.items()}
+            else:
+                view = program_notionals(self.store, snapshot, now) if self.program_scope else snapshot
+                if fx_sink is not None:
+                    for k in (view.get('notionals') or ()):
+                        coin = key_currency(k)
+                        if coin not in NATIVE_USD:
+                            fx_sink.add(coin)
+                notionals = {k: dec(v) for k, v in notional_values(view, now).items()}
             if any(v < 0 for v in notionals.values()):
                 raise ValueError('negative_notional')
-            for key, (qty, price) in positions.items():
-                notionals[key] = max(notionals.get(key, dec(0)), converted(key, max(qty, dec(0)) * price))
+            fast_zero_usd = (
+                (fast_exposure_delta_enabled() or pctx_exp is not None)
+                and key_currency is _ORIG_KEY_CURRENCY
+                and position_values_module.key_currency is _ORIG_KEY_CURRENCY
+                and usd_value is _ORIG_USD_VALUE
+                and position_values_module.usd_value is _ORIG_USD_VALUE
+            )
+            if fast_zero_usd:
+                for key, (qty, price) in positions.items():
+                    coin = _fast_key_currency(key)
+                    if qty <= zero and coin in NATIVE_USD:
+                        continue
+                    if fx_sink is not None and coin not in NATIVE_USD:
+                        fx_sink.add(coin)
+                    amt = (qty * price) if qty > zero else zero
+                    val = amt if coin in NATIVE_USD else usd_value(amt, coin, snapshot.get('external_fx', {}), now, upper=True)
+                    prev_v = notionals.get(key)
+                    if prev_v is None or val > prev_v:
+                        notionals[key] = val
+            else:
+                for key, (qty, price) in positions.items():
+                    notionals[key] = max(notionals.get(key, dec(0)), converted(key, max(qty, dec(0)) * price))
             # A slot is admission capacity only. Credit the owner's journaled
             # notional once, without introducing any position/ownership key.
             if slot and slot['owner_pair_id'] != (intent or {}).get('pair_id'):

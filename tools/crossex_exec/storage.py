@@ -1226,6 +1226,7 @@ class Store(PublicStore):
         self.lock, self._floor_state = _path_resources(path)
         self._ro_cache = {}
         self._ro_frozen_cache = {}
+        self._meta_probe_cache = {}
         self._baseline_planner_cache = None
         self._baseline_planner_cache_ver = None
         self._baseline_planner_cache_epoch = 0
@@ -1608,6 +1609,7 @@ class Store(PublicStore):
                     raise sqlite3.OperationalError('pending_audit_events_unflushed')
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
+            self._meta_probe_cache.clear()
             self._baseline_planner_cache = None
             self._baseline_planner_cache_ver = None
             self._txn_baseline_planner_ops = None
@@ -1637,6 +1639,9 @@ class Store(PublicStore):
         self._rollback_poisoned = True
         self._ro_cache.clear()
         self._ro_frozen_cache.clear()
+        self._txn_ro_frozen_memo.clear()
+        self._meta_probe_cache.clear()
+        self._journal_fill_fp_ctx = None
         self._baseline_planner_cache = None
         self._baseline_planner_cache_ver = None
         self._baseline_planner_cache_epoch = 0
@@ -1665,6 +1670,7 @@ class Store(PublicStore):
 
     def _safe_rollback_or_poison_locked(self):
         """统一回滚封装：ROLLBACK 异常或结束后仍处于事务中，立即隔离连接并向上传播。"""
+        self._meta_probe_cache.clear()
         if not self.db.in_transaction:
             return
         try:
@@ -2198,6 +2204,7 @@ class Store(PublicStore):
                     self._txn_order_ops_trim = False
                     self._non_excluded_orders_cache = None
                     self._txn_ro_frozen_memo.clear()
+                    self._meta_probe_cache.clear()
                     self._txn_fill_fp_harmless = False
                     raise
                 return
@@ -2233,6 +2240,7 @@ class Store(PublicStore):
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
                 self._txn_ro_frozen_memo.clear()
+                self._meta_probe_cache.clear()
                 self._baseline_planner_cache = None
                 self._baseline_planner_cache_ver = None
                 self._baseline_planner_cache_epoch += 1
@@ -2861,26 +2869,39 @@ class Store(PublicStore):
             if time.monotonic() < self._data_version_auth_denied_until:
                 return None
             self._data_version_auth_denied_until = 0.0
-        schema_key = self._meta_cache_schema_locked()
-        if schema_key is None:
-            return None
         try:
             row = self.db.execute(
                 'SELECT coalesce((SELECT rev FROM main.table_revision WHERE name=?), 0),'
-                ' (SELECT data_version FROM pragma_data_version)',
+                ' (SELECT data_version FROM pragma_data_version),'
+                ' (SELECT schema_version FROM pragma_schema_version)',
                 (name,),
             ).fetchone()
+            temp_row = self.db.execute('PRAGMA temp.schema_version').fetchone()
         except sqlite3.DatabaseError as err:
             if self._is_auth_denied_error(err):
                 self._data_version_auth_denied_until = time.monotonic() + 1.0
+            self._ro_cache.clear()
             return None
-        if row is None or len(row) != 2 or type(row[0]) is not int or type(row[1]) is not int:
+        if (row is None or len(row) != 3 or temp_row is None or len(temp_row) != 1):
+            self._ro_cache.clear()
             return None
-        rev, data_ver = row
+        rev, data_ver, sv = row
+        tsv = temp_row[0]
+        if (type(rev) is not int or type(data_ver) is not int
+                or type(sv) is not int or type(tsv) is not int):
+            self._ro_cache.clear()
+            return None
+        reuse_ok = (
+            send_latency_trim_enabled()
+            and stage1_perf_fast_path_enabled()
+            and self._trigger_cache_reuse_ok_locked()
+        )
+        if not self._orders_triggers_intact_locked(sv, tsv, allow_trusted_txn_cache=reuse_ok):
+            return None
         unaccounted = self.db.total_changes - self._accounted_total_changes
         if in_ro_snap and (data_ver != self._last_data_version or unaccounted != 0):
             return None
-        return (rev, data_ver, schema_key[0], schema_key[1], unaccounted)
+        return (rev, data_ver, sv, tsv, unaccounted)
 
     def orders_version(self):
         """返回基于 orders 表触发器的精确只读缓存版本；处于已写入未提交事务或已关闭时返回 None。"""
@@ -2996,30 +3017,60 @@ class Store(PublicStore):
                 if time.monotonic() < self._data_version_auth_denied_until:
                     return None
                 self._data_version_auth_denied_until = 0.0
-            schema_key = self._meta_cache_schema_locked()
-            if schema_key is None or not self._meta_triggers_intact_locked(*schema_key):
-                return None
             try:
-                dv_row = self.db.execute('SELECT data_version FROM pragma_data_version').fetchone()
+                probe_row = self.db.execute(
+                    'SELECT (SELECT data_version FROM pragma_data_version),'
+                    ' (SELECT schema_version FROM pragma_schema_version)'
+                ).fetchone()
+                temp_row = self.db.execute('PRAGMA temp.schema_version').fetchone()
             except sqlite3.DatabaseError as err:
                 if self._is_auth_denied_error(err):
                     self._data_version_auth_denied_until = time.monotonic() + 1.0
+                self._ro_cache.clear()
+                self._meta_probe_cache.clear()
                 return None
-            if dv_row is None or type(dv_row[0]) is not int:
+            if (probe_row is None or len(probe_row) != 2
+                    or temp_row is None or len(temp_row) != 1):
+                self._ro_cache.clear()
+                self._meta_probe_cache.clear()
                 return None
-            dv = dv_row[0]
+            dv, sv = probe_row
+            tsv = temp_row[0]
+            if type(dv) is not int or type(sv) is not int or type(tsv) is not int:
+                self._ro_cache.clear()
+                self._meta_probe_cache.clear()
+                return None
+            schema_key = (sv, tsv)
+            if not self._meta_triggers_intact_locked(sv, tsv):
+                self._meta_probe_cache.clear()
+                return None
             if in_ro_snap and dv != self._last_data_version:
                 return None
+            in_txn = bool(self.db.in_transaction)
+            cache_key = (
+                keys, dv, sv, tsv,
+                self._local_write_seq, self.db.total_changes, in_txn, in_ro_snap,
+            )
+            cached = self._meta_probe_cache.get(cache_key)
+            if cached is not None:
+                return (dv, schema_key, cached)
             ph = ','.join('?' for _ in keys)
-            rev_map = dict(self.db.execute(
+            rev_rows = self.db.execute(
                 f'SELECT key, rev FROM main.meta_revision WHERE key IN ({ph})', keys
-            ).fetchall())
-            exists_set = {
-                r[0] for r in self.db.execute(
-                    f'SELECT key FROM main.meta WHERE key IN ({ph})', keys
-                ).fetchall()
-            }
-            return (dv, schema_key, tuple((rev_map.get(k, 0), k in exists_set) for k in keys))
+            ).fetchall()
+            exists_rows = self.db.execute(
+                f'SELECT key FROM main.meta WHERE key IN ({ph})', keys
+            ).fetchall()
+            if (any(len(r) != 2 or type(r[0]) is not str or type(r[1]) is not int for r in rev_rows)
+                    or any(len(r) != 1 or type(r[0]) is not str for r in exists_rows)):
+                return None
+            rev_map = dict(rev_rows)
+            exists_set = {r[0] for r in exists_rows}
+            result_revs = tuple((rev_map.get(k, 0), k in exists_set) for k in keys)
+            if len(self._meta_probe_cache) >= 32:
+                self._meta_probe_cache.clear()
+            self._meta_probe_cache[cache_key] = result_revs
+            return (dv, schema_key, result_revs)
 
     def pairs_version_fast(self):
         """S6 pairs 表只读版本探针：在锁内校验 pairs 版本，写事务脏态/异常一律返回 None。"""

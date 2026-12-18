@@ -287,8 +287,10 @@ def _can_commit_ownership_delta(store, cur_ver, prev_state):
     db = getattr(store, 'db', None)
     if db is None:
         return False
-    clean_ctx = (not db.in_transaction) or (
-        hasattr(store, '_in_clean_read_snapshot') and store._in_clean_read_snapshot()
+    clean_ctx = (
+        (not db.in_transaction)
+        or (hasattr(store, '_in_clean_read_snapshot') and store._in_clean_read_snapshot())
+        or (hasattr(store, '_in_clean_prewrite_txn') and store._in_clean_prewrite_txn())
     )
     if not clean_ctx:
         return False
