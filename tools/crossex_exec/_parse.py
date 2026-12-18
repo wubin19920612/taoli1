@@ -91,6 +91,11 @@ def fast_journal_fp_enabled():
     return os.environ.get('CROSSEX_FAST_JOURNAL_FP', '0') != '0'
 
 
+def fast_ownership_delta_enabled():
+    """S5 _orders_crossex_identities_snapshot 与 _orders_contracts_snapshot 增量维护开关（默认 '0' 关闭；设 '1' 开启）。"""
+    return os.environ.get('CROSSEX_FAST_OWNERSHIP_DELTA', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

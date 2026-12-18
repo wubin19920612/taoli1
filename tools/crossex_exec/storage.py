@@ -4622,6 +4622,12 @@ class Store(PublicStore):
                         chain.extend(changes)
                         need_rev = ra
                         if need_rev == cur_ver[0]:
+                            # 按 cid 折叠跨版本区间内的中间态，仅保留最终态（避免已转 UNSENT 的历史脏态被下游误解码）
+                            if len(chain) > 1:
+                                by_cid = {}
+                                for item in chain:
+                                    by_cid[item[0]] = item
+                                chain = list(by_cid.values())
                             return cur_ver, cur_gen, tuple(chain), None, None
             rowid_raw_rows = tuple((cid, entry[0], entry[3]) for cid, entry in cache.rows_by_cid.items())
             return cur_ver, cur_gen, None, rowid_raw_rows, snap

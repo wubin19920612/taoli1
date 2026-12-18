@@ -119,7 +119,7 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_GATE_LAG_MAX_SKEW_MS',
                    'CROSSEX_FAST_TXN_META_READONLY', 'CROSSEX_FAST_INCOME_READONLY',
                    'CROSSEX_FAST_EXPOSURE_ROWS', 'CROSSEX_FAST_EXPOSURE_DELTA',
-                   'CROSSEX_FAST_JOURNAL_FP')
+                   'CROSSEX_FAST_JOURNAL_FP', 'CROSSEX_FAST_OWNERSHIP_DELTA')
     )
 
 

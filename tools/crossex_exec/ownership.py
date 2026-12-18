@@ -1,5 +1,6 @@
 """按持久化订单和活跃双腿预留认领原生合约。"""
 import os
+from collections import OrderedDict
 from contextlib import nullcontext
 from decimal import ROUND_FLOOR
 from weakref import WeakKeyDictionary
@@ -9,6 +10,7 @@ from . import cash_identity as cash_identity_module
 from ._parse import (
     decimal_context_key,
     fast_journal_fp_enabled,
+    fast_ownership_delta_enabled,
     method_unhooked,
     record_fast_path,
     risk_decimal_context,
@@ -35,6 +37,7 @@ from .storage import (
     _ORIG_STORE_META_READONLY,
     _ORIG_STORE_META_REVISION_ONLY,
     _ORIG_STORE_META_WITH_REVISION,
+    _ORIG_STORE_ORDERS_DELTA_SINCE,
     _ORIG_STORE_ORDERS_FULL_VERSION,
     _ORIG_STORE_ORDERS_VERSION,
     _ORIG_STORE_PAGES,
@@ -52,6 +55,8 @@ MAKER_ACTIVE_PHASES = MAKER_RESERVED_PHASES | frozenset(('REDUCING', 'SETTLING',
 _JOURNAL_POS_CACHE = WeakKeyDictionary()
 _ORDER_CONTRACTS_CACHE = WeakKeyDictionary()
 _ORDER_CROSSEX_IDS_CACHE = WeakKeyDictionary()
+_ORDER_CONTRACTS_DELTA_CACHE = WeakKeyDictionary()
+_ORDER_CROSSEX_IDS_DELTA_CACHE = WeakKeyDictionary()
 _RESERVED_CONTRACTS_CACHE = WeakKeyDictionary()
 _PROGRAM_CONTRACTS_CACHE = WeakKeyDictionary()
 _SPLIT_VERIFIED_CACHE = WeakKeyDictionary()
@@ -90,15 +95,262 @@ def _dual_orders_pairs_version(store):
         return (ord_ver, pairs_ver)
 
 
+def _od_put_by_rowid(od, cid, rowid, payload):
+    existing = od.get(cid)
+    if existing is not None:
+        if existing[0] == rowid:
+            od[cid] = (rowid, payload)
+            return
+        del od[cid]
+    if not od or rowid > next(reversed(od.values()))[0]:
+        od[cid] = (rowid, payload)
+        return
+    od[cid] = (rowid, payload)
+    items = sorted(od.items(), key=lambda kv: kv[1][0])
+    od.clear()
+    od.update(items)
+
+
+class _OrdersContractsDeltaState:
+    __slots__ = ('ver', 'cache_gen', 'store_db', 'rs_refcount', 'cid_to_rs', 'frozen_owned')
+
+    def __init__(self, ver, cache_gen, store_db, rs_refcount, cid_to_rs):
+        self.ver = ver
+        self.cache_gen = cache_gen
+        self.store_db = store_db
+        self.rs_refcount = rs_refcount
+        self.cid_to_rs = cid_to_rs
+        self.frozen_owned = frozenset(rs_refcount)
+
+    @classmethod
+    def build(cls, ver, cache_gen, store_db, rowid_raw_rows, snap):
+        rs_refcount = {}
+        cid_to_rs = {}
+        for (cid, _rowid, _raw), order in zip(rowid_raw_rows, snap):
+            rs = route_symbol(order['instrument'])
+            cid_to_rs[cid] = rs
+            rs_refcount[rs] = rs_refcount.get(rs, 0) + 1
+        return cls(ver, cache_gen, store_db, rs_refcount, cid_to_rs)
+
+    def apply_decoded(self, decoded_changes, new_ver, new_gen):
+        keys_changed = False
+        for cid, rs in decoded_changes:
+            old_rs = self.cid_to_rs.get(cid)
+            if rs is None:
+                if old_rs is not None:
+                    del self.cid_to_rs[cid]
+                    cnt = self.rs_refcount[old_rs] - 1
+                    if cnt <= 0:
+                        del self.rs_refcount[old_rs]
+                        keys_changed = True
+                    else:
+                        self.rs_refcount[old_rs] = cnt
+                continue
+            if old_rs == rs:
+                continue
+            if old_rs is not None:
+                cnt = self.rs_refcount[old_rs] - 1
+                if cnt <= 0:
+                    del self.rs_refcount[old_rs]
+                    keys_changed = True
+                else:
+                    self.rs_refcount[old_rs] = cnt
+            self.cid_to_rs[cid] = rs
+            prev_cnt = self.rs_refcount.get(rs, 0)
+            self.rs_refcount[rs] = prev_cnt + 1
+            if prev_cnt == 0:
+                keys_changed = True
+        if keys_changed:
+            self.frozen_owned = frozenset(self.rs_refcount)
+        self.ver = new_ver
+        self.cache_gen = new_gen
+
+
+class _OrdersCrossexIdsDeltaState:
+    __slots__ = (
+        'ver', 'cache_gen', 'store_db',
+        'rs_refcount', 'cid_to_rs_ident', 'rs_to_cids',
+        'frozen_owned', 'crossex_ids',
+    )
+
+    def __init__(self, ver, cache_gen, store_db, rs_refcount, cid_to_rs_ident, rs_to_cids, crossex_ids):
+        self.ver = ver
+        self.cache_gen = cache_gen
+        self.store_db = store_db
+        self.rs_refcount = rs_refcount
+        self.cid_to_rs_ident = cid_to_rs_ident
+        self.rs_to_cids = rs_to_cids
+        self.frozen_owned = frozenset(rs_refcount)
+        self.crossex_ids = crossex_ids
+
+    @classmethod
+    def build(cls, ver, cache_gen, store_db, rowid_raw_rows, snap):
+        pci = cash_identity_module.program_contract_identity
+        rs_refcount = {}
+        cid_to_rs_ident = {}
+        rs_to_cids = {}
+        crossex_ids = {}
+        seen_inst = {}
+        for (cid, rowid, _raw), order in zip(rowid_raw_rows, snap):
+            inst = order['instrument']
+            rs = route_symbol(inst)
+            ident = None
+            if rs[0] == 'crossex':
+                mkt = inst.get('market')
+                spec = inst.get('spec')
+                if isinstance(mkt, dict) and isinstance(spec, dict):
+                    raw_sym = mkt.get('raw_symbol', '')
+                    sym_v = inst.get('symbol')
+                    ex_v = mkt.get('exchange')
+                    mt_v = mkt.get('market_type')
+                    q_v = spec.get('quote')
+                    if (type(raw_sym) is str and type(sym_v) is str
+                            and type(ex_v) is str and type(mt_v) is str and type(q_v) is str):
+                        sig = (raw_sym, sym_v, ex_v, mt_v, q_v)
+                        ident = seen_inst.get(sig)
+                        if ident is None:
+                            ident = pci(inst)
+                            seen_inst[sig] = ident
+                if ident is None:
+                    ident = pci(inst)
+                od = rs_to_cids.get(rs)
+                if od is None:
+                    od = OrderedDict()
+                    rs_to_cids[rs] = od
+                od[cid] = (rowid, ident)
+                crossex_ids[rs] = ident
+            cid_to_rs_ident[cid] = (rs, ident)
+            rs_refcount[rs] = rs_refcount.get(rs, 0) + 1
+        return cls(ver, cache_gen, store_db, rs_refcount, cid_to_rs_ident, rs_to_cids, crossex_ids)
+
+    def apply_decoded(self, decoded_changes, new_ver, new_gen):
+        keys_changed = False
+        for cid, rowid, rs, ident in decoded_changes:
+            prev = self.cid_to_rs_ident.get(cid)
+            if rs is None:
+                if prev is not None:
+                    old_rs, _ = prev
+                    del self.cid_to_rs_ident[cid]
+                    cnt = self.rs_refcount[old_rs] - 1
+                    if cnt <= 0:
+                        del self.rs_refcount[old_rs]
+                        keys_changed = True
+                    else:
+                        self.rs_refcount[old_rs] = cnt
+                    if old_rs[0] == 'crossex':
+                        od = self.rs_to_cids.get(old_rs)
+                        if od is not None:
+                            od.pop(cid, None)
+                            if not od:
+                                del self.rs_to_cids[old_rs]
+                                self.crossex_ids.pop(old_rs, None)
+                            else:
+                                self.crossex_ids[old_rs] = next(reversed(od.values()))[1]
+                continue
+            if prev is not None and prev[0] != rs:
+                old_rs = prev[0]
+                cnt = self.rs_refcount[old_rs] - 1
+                if cnt <= 0:
+                    del self.rs_refcount[old_rs]
+                    keys_changed = True
+                else:
+                    self.rs_refcount[old_rs] = cnt
+                if old_rs[0] == 'crossex':
+                    od = self.rs_to_cids.get(old_rs)
+                    if od is not None:
+                        od.pop(cid, None)
+                        if not od:
+                            del self.rs_to_cids[old_rs]
+                            self.crossex_ids.pop(old_rs, None)
+                        else:
+                            self.crossex_ids[old_rs] = next(reversed(od.values()))[1]
+            if prev is None or prev[0] != rs:
+                prev_cnt = self.rs_refcount.get(rs, 0)
+                self.rs_refcount[rs] = prev_cnt + 1
+                if prev_cnt == 0:
+                    keys_changed = True
+            self.cid_to_rs_ident[cid] = (rs, ident)
+            if rs[0] == 'crossex':
+                od = self.rs_to_cids.get(rs)
+                if od is None:
+                    od = OrderedDict()
+                    self.rs_to_cids[rs] = od
+                _od_put_by_rowid(od, cid, rowid, ident)
+                self.crossex_ids[rs] = next(reversed(od.values()))[1]
+        if keys_changed:
+            self.frozen_owned = frozenset(self.rs_refcount)
+        self.ver = new_ver
+        self.cache_gen = new_gen
+
+
+def _can_commit_ownership_delta(store, cur_ver, prev_state):
+    db = getattr(store, 'db', None)
+    if db is None:
+        return False
+    clean_ctx = (not db.in_transaction) or (
+        hasattr(store, '_in_clean_read_snapshot') and store._in_clean_read_snapshot()
+    )
+    if not clean_ctx:
+        return False
+    if prev_state is not None:
+        if cur_ver[1] < prev_state.ver[1]:
+            return False
+        if prev_state.ver[1:] == cur_ver[1:] and cur_ver[0] < prev_state.ver[0]:
+            return False
+    return True
+
+
 def _orders_contracts_snapshot(store):
     """按订单版本缓存订单派生的程序合约集合（TRIM=1 走 orders_full_version + R2/R4 守卫；不调用 program_contract_identity，兼容历史/关闭订单）。"""
+    store_db = getattr(store, 'db', None)
+    if fast_ownership_delta_enabled():
+        if (orders_fast_guard_ok(store)
+                and method_unhooked(store, 'orders_delta_since', _ORIG_STORE_ORDERS_DELTA_SINCE)
+                and route_symbol is _ORIG_ROUTE_SYMBOL):
+            with store.lock:
+                try:
+                    prev_state = _ORDER_CONTRACTS_DELTA_CACHE.get(store)
+                except TypeError:
+                    prev_state = None
+                if prev_state is not None and prev_state.store_db is not store_db:
+                    prev_state = None
+                from_ver = prev_state.ver if prev_state is not None else None
+                from_gen = prev_state.cache_gen if prev_state is not None else None
+                cur_ver, cur_gen, deltas, rowid_raw_rows, snap = store.orders_delta_since(from_ver, from_gen)
+                if cur_ver is not None:
+                    can_commit = _can_commit_ownership_delta(store, cur_ver, prev_state)
+                    if deltas is not None and prev_state is not None:
+                        if not deltas:
+                            record_fast_path('s5_ownership_delta', 'hit')
+                            return prev_state.frozen_owned
+                        if can_commit:
+                            decoded = [
+                                (cid, None if (rowid is None or frozen_row is None) else route_symbol(frozen_row['instrument']))
+                                for cid, rowid, _raw, frozen_row in deltas
+                            ]
+                            prev_state.apply_decoded(decoded, cur_ver, cur_gen)
+                            record_fast_path('s5_ownership_delta', 'hit')
+                            return prev_state.frozen_owned
+                        record_fast_path('s5_ownership_delta', 'fallback.write_txn_delta')
+                    elif rowid_raw_rows is not None and snap is not None:
+                        new_state = _OrdersContractsDeltaState.build(cur_ver, cur_gen, store_db, rowid_raw_rows, snap)
+                        if can_commit:
+                            try:
+                                _ORDER_CONTRACTS_DELTA_CACHE[store] = new_state
+                            except TypeError:
+                                pass
+                        record_fast_path('s5_ownership_delta', 'rebuild')
+                        return new_state.frozen_owned
+                else:
+                    record_fast_path('s5_ownership_delta', 'fallback.cache_unavailable')
+        else:
+            record_fast_path('s5_ownership_delta', 'fallback.hooked')
     use_full = (
         send_latency_trim_enabled()
         and stage1_perf_fast_path_enabled()
         and orders_fast_guard_ok(store)
         and route_symbol is _ORIG_ROUTE_SYMBOL
     )
-    store_db = getattr(store, 'db', None)
     if use_full:
         ver = store.orders_full_version()
         ver_key = ('full', ver) if ver is not None else None
@@ -145,6 +397,56 @@ def _orders_contracts_snapshot(store):
 
 def _orders_crossex_identities_snapshot(store):
     """按订单版本缓存 crossex 订单合约身份（TRIM=1 走 orders_full_version + R2/R4 守卫），合并 ProgramOwnership.split 重复扫描。"""
+    store_db = getattr(store, 'db', None)
+    if fast_ownership_delta_enabled():
+        if (orders_fast_guard_ok(store)
+                and method_unhooked(store, 'orders_delta_since', _ORIG_STORE_ORDERS_DELTA_SINCE)
+                and route_symbol is _ORIG_ROUTE_SYMBOL
+                and cash_identity_module.program_contract_identity is _ORIG_PROGRAM_CONTRACT_IDENTITY):
+            with store.lock:
+                try:
+                    prev_state = _ORDER_CROSSEX_IDS_DELTA_CACHE.get(store)
+                except TypeError:
+                    prev_state = None
+                if prev_state is not None and prev_state.store_db is not store_db:
+                    prev_state = None
+                from_ver = prev_state.ver if prev_state is not None else None
+                from_gen = prev_state.cache_gen if prev_state is not None else None
+                cur_ver, cur_gen, deltas, rowid_raw_rows, snap = store.orders_delta_since(from_ver, from_gen)
+                if cur_ver is not None:
+                    can_commit = _can_commit_ownership_delta(store, cur_ver, prev_state)
+                    if deltas is not None and prev_state is not None:
+                        if not deltas:
+                            record_fast_path('s5_ownership_delta', 'hit')
+                            return prev_state.frozen_owned, dict(prev_state.crossex_ids)
+                        if can_commit:
+                            pci = cash_identity_module.program_contract_identity
+                            decoded = []
+                            for cid, rowid, _raw, frozen_row in deltas:
+                                if rowid is None or frozen_row is None:
+                                    decoded.append((cid, None, None, None))
+                                else:
+                                    inst = frozen_row['instrument']
+                                    rs = route_symbol(inst)
+                                    ident = pci(inst) if rs[0] == 'crossex' else None
+                                    decoded.append((cid, rowid, rs, ident))
+                            prev_state.apply_decoded(decoded, cur_ver, cur_gen)
+                            record_fast_path('s5_ownership_delta', 'hit')
+                            return prev_state.frozen_owned, dict(prev_state.crossex_ids)
+                        record_fast_path('s5_ownership_delta', 'fallback.write_txn_delta')
+                    elif rowid_raw_rows is not None and snap is not None:
+                        new_state = _OrdersCrossexIdsDeltaState.build(cur_ver, cur_gen, store_db, rowid_raw_rows, snap)
+                        if can_commit:
+                            try:
+                                _ORDER_CROSSEX_IDS_DELTA_CACHE[store] = new_state
+                            except TypeError:
+                                pass
+                        record_fast_path('s5_ownership_delta', 'rebuild')
+                        return new_state.frozen_owned, dict(new_state.crossex_ids)
+                else:
+                    record_fast_path('s5_ownership_delta', 'fallback.cache_unavailable')
+        else:
+            record_fast_path('s5_ownership_delta', 'fallback.hooked')
     use_full = (
         send_latency_trim_enabled()
         and stage1_perf_fast_path_enabled()
@@ -152,7 +454,6 @@ def _orders_crossex_identities_snapshot(store):
         and route_symbol is _ORIG_ROUTE_SYMBOL
         and cash_identity_module.program_contract_identity is _ORIG_PROGRAM_CONTRACT_IDENTITY
     )
-    store_db = getattr(store, 'db', None)
     if use_full:
         ver = store.orders_full_version()
         ver_key = ('full', ver) if ver is not None else None
