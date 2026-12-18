@@ -579,6 +579,7 @@ class LiteTransport:
 
             # 若无外部注入 wait_fn，使用 Condition.wait（释放 budget.lock 并支持 429/shutdown <1ms 唤醒）
             if self._wait_fn is None:
+                wall_abort = time.monotonic() + wait_s + 0.05
                 while True:
                     now = self._mono()
                     if self._closed or (cancelled and cancelled()) or now >= deadline:
@@ -600,7 +601,18 @@ class LiteTransport:
                     rem = release_at - now
                     if rem <= 0:
                         return True
-                    budget.cond.wait(timeout=min(_FG_WAIT_STEP_S, rem))
+                    wall_rem = wall_abort - time.monotonic()
+                    if wall_rem <= 0:
+                        # 兜底防冻结/静态假时钟活锁：超过有界等待墙钟上界仍未到点则立即退票并按限流返回
+                        budget.refill(now)
+                        budget.tokens = min(budget.rate, budget.tokens + weight)
+                        self._lane_count(fg_wait_refunded=1)
+                        record_fast_path('s7_fast_io_lane', 'fg_wait_wall_abort_refunded')
+                        self._count(rate_limited=1)
+                        if reason_box is not None:
+                            reason_box[0] = 'rate_limited'
+                        return False
+                    budget.cond.wait(timeout=min(_FG_WAIT_STEP_S, rem, wall_rem))
 
         # 自定义 wait_fn 路径（用于伪时钟长时仿真，锁外等待，每步回锁复检与退票）
         while True:

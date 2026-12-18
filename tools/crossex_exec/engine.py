@@ -1625,7 +1625,11 @@ class Engine:
         """S6 双腿/同门调用栈只读输入复用上下文（默认关闭时零开销返回 nullcontext）。"""
         if not fast_pair_read_ctx_enabled():
             return nullcontext()
-        return pair_read_context(self.store, self.account_cache, self.clock)
+        return pair_read_context(
+            getattr(self, 'store', None),
+            getattr(self, 'account_cache', None),
+            getattr(self, 'clock', time.time),
+        )
 
     def check_order(self,intent):
         if 'close_position_api' in intent and type(intent['close_position_api']) is not bool:
