@@ -239,10 +239,11 @@ class _NonExcludedOrdersCache:
     __slots__ = (
         'orders_rev', 'data_version', 'schema_version', 'temp_schema_version', 'rev_epoch',
         'rows_by_cid', 'max_rowid', 'total_bytes', 'snapshot', 'raw_snapshot',
+        'cache_gen', 'recent_deltas',
     )
 
     def __init__(self, orders_rev, data_version, schema_version, temp_schema_version, rev_epoch,
-                 rows_by_cid, max_rowid, total_bytes):
+                 rows_by_cid, max_rowid, total_bytes, cache_gen=0):
         self.orders_rev = orders_rev
         self.data_version = data_version
         self.schema_version = schema_version
@@ -253,6 +254,8 @@ class _NonExcludedOrdersCache:
         self.total_bytes = total_bytes
         self.snapshot = None
         self.raw_snapshot = None
+        self.cache_gen = cache_gen
+        self.recent_deltas = deque(maxlen=16)
 _EXPECTED_ORDERS_TRIGGER_SQL = {
     name: _normalize_trigger_sql(sql)
     for name, sql in {
@@ -1195,6 +1198,7 @@ class Store(PublicStore):
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
         self._non_excluded_orders_cache = None
+        self._orders_cache_gen = 0
         self._orders_triggers_schema_ver = None
         self._orders_triggers_main_intact = False
         self._orders_triggers_temp_ver = None
@@ -1594,6 +1598,7 @@ class Store(PublicStore):
         self._inst_cd_cache = None
         self._inst_cd_active_cache = None
         self._non_excluded_orders_cache = None
+        self._orders_cache_gen = 0
         self._orders_triggers_schema_ver = None
         self._orders_triggers_temp_ver = None
         self._orders_rev_epoch += 1
@@ -3881,6 +3886,7 @@ class Store(PublicStore):
                 self._non_excluded_orders_cache = None
                 return
             od = cache.rows_by_cid
+            ctx4 = (cur_dv, cur_sv, cur_tsv, cur_epoch)
             if not included:
                 old = od.pop(stored_cid, None)
                 if old is not None:
@@ -3890,6 +3896,8 @@ class Store(PublicStore):
                 cache.orders_rev = cur_rev
                 cache.snapshot = None
                 cache.raw_snapshot = None
+                changes = ((stored_cid, None, None, None),) if old is not None else ()
+                cache.recent_deltas.append((rev_before, cur_rev, ctx4, changes))
                 return
             decoded = _safe_json_loads(encoded)
             if not isinstance(decoded, dict):
@@ -3917,6 +3925,7 @@ class Store(PublicStore):
                 cache.orders_rev = cur_rev
                 cache.snapshot = None
                 cache.raw_snapshot = None
+                cache.recent_deltas.append((rev_before, cur_rev, ctx4, ((stored_cid, rowid, encoded, cloned),)))
                 return
             if (not isinstance(rowid, int) or rowid <= cache.max_rowid
                     or len(od) + 1 > _NON_EXCLUDED_ORDERS_MAX_ROWS
@@ -3929,6 +3938,7 @@ class Store(PublicStore):
             cache.orders_rev = cur_rev
             cache.snapshot = None
             cache.raw_snapshot = None
+            cache.recent_deltas.append((rev_before, cur_rev, ctx4, ((stored_cid, rowid, encoded, cloned),)))
         except Exception:
             _fail_closed()
 
@@ -4044,10 +4054,12 @@ class Store(PublicStore):
                     to_update.append((stored_cid, rowid, cloned, new_bytes, encoded))
                 else:
                     to_insert.append((stored_cid, rowid, cloned, new_bytes, encoded))
+            delta_changes = []
             for stored_cid in to_remove:
                 old = od.pop(stored_cid, None)
                 if old is not None:
                     cache.total_bytes -= old[2]
+                    delta_changes.append((stored_cid, None, None, None))
             cache.max_rowid = next(reversed(od.values()))[0] if od else 0
             for stored_cid, rowid, cloned, new_bytes, raw_str in to_update:
                 old = od[stored_cid]
@@ -4060,6 +4072,7 @@ class Store(PublicStore):
                     return
                 od[stored_cid] = (rowid, cloned, new_bytes, raw_str)
                 cache.total_bytes = new_total
+                delta_changes.append((stored_cid, rowid, raw_str, cloned))
             to_insert.sort(key=lambda item: item[1])
             for stored_cid, rowid, cloned, new_bytes, raw_str in to_insert:
                 if (rowid <= cache.max_rowid
@@ -4070,9 +4083,11 @@ class Store(PublicStore):
                 od[stored_cid] = (rowid, cloned, new_bytes, raw_str)
                 cache.max_rowid = rowid
                 cache.total_bytes += new_bytes
+                delta_changes.append((stored_cid, rowid, raw_str, cloned))
             cache.orders_rev = cur_rev
             cache.snapshot = None
             cache.raw_snapshot = None
+            cache.recent_deltas.append((ops[0][0], cur_rev, (cur_dv, cur_sv, cur_tsv, cur_epoch), tuple(delta_changes)))
         except Exception:
             _fail_closed()
 
@@ -4281,6 +4296,8 @@ class Store(PublicStore):
                                     and prev.temp_schema_version == now_tsv
                                     and prev.rev_epoch == now_epoch
                                     and now_rev < prev.orders_rev):
+                                self._orders_cache_gen += 1
+                                new_cache.cache_gen = self._orders_cache_gen
                                 self._non_excluded_orders_cache = new_cache
         return new_cache.snapshot
 
@@ -4441,6 +4458,50 @@ class Store(PublicStore):
                 cache.rev_epoch,
             )
             return ver, cache.raw_snapshot
+
+    def orders_delta_since(self, from_ver, from_cache_gen=None):
+        """S3B/S5 只读增量接口：返回 (cur_ver, cur_cache_gen, deltas_or_None, rowid_raw_rows_or_None, snap_or_None)。
+        - 命中同版本：deltas=()；
+        - 同代际连续差分链完整：deltas=tuple((cid, rowid_or_None, raw_or_None, frozen_or_None), ...)；
+        - 断链或冷启动：deltas=None 并返回 rowid_raw_rows 与 snap 供 S3 回落全量重建；
+        - 事务含未提交订单写/触发器异常/缓存不可用：返回全 None。
+        """
+        with self.lock:
+            self._ensure_not_poisoned()
+            if self.closed:
+                return None, None, None, None, None
+            snap = self._cached_non_excluded_orders_snapshot()
+            if snap is None:
+                return None, None, None, None, None
+            cache = self._non_excluded_orders_cache
+            if cache is None or cache.snapshot is not snap:
+                return None, None, None, None, None
+            cur_ver = (
+                cache.orders_rev,
+                cache.data_version,
+                cache.schema_version,
+                cache.temp_schema_version,
+                cache.rev_epoch,
+            )
+            cur_gen = cache.cache_gen
+            if from_ver == cur_ver and (from_cache_gen is None or from_cache_gen == cur_gen):
+                return cur_ver, cur_gen, (), None, None
+            if (from_ver is not None
+                    and (from_cache_gen is None or from_cache_gen == cur_gen)
+                    and from_ver[1:] == cur_ver[1:]
+                    and from_ver[0] < cur_ver[0]):
+                need_rev = from_ver[0]
+                chain = []
+                for rb, ra, ctx4, changes in cache.recent_deltas:
+                    if ctx4 != cur_ver[1:]:
+                        continue
+                    if rb == need_rev:
+                        chain.extend(changes)
+                        need_rev = ra
+                        if need_rev == cur_ver[0]:
+                            return cur_ver, cur_gen, tuple(chain), None, None
+            rowid_raw_rows = tuple((cid, entry[0], entry[3]) for cid, entry in cache.rows_by_cid.items())
+            return cur_ver, cur_gen, None, rowid_raw_rows, snap
 
     def exposure_rows(self, decode):
         if fast_exposure_rows_enabled():
@@ -5833,3 +5894,5 @@ _ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
 _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
 _ORIG_STORE_GET_OPEN_SLOT = Store.get_open_slot
+_ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS = Store.cached_exposure_raw_rows
+_ORIG_STORE_ORDERS_DELTA_SINCE = Store.orders_delta_since

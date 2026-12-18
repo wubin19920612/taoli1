@@ -81,6 +81,11 @@ def fast_exposure_rows_enabled():
     return os.environ.get('CROSSEX_FAST_EXPOSURE_ROWS', '0') != '0'
 
 
+def fast_exposure_delta_enabled():
+    """S3B 增量敞口折叠索引开关（默认 '0' 关闭；设 '1' 开启，配 S3 回落与 1/20 影子自降）。"""
+    return os.environ.get('CROSSEX_FAST_EXPOSURE_DELTA', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64
