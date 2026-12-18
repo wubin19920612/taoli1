@@ -86,6 +86,11 @@ def fast_exposure_delta_enabled():
     return os.environ.get('CROSSEX_FAST_EXPOSURE_DELTA', '0') != '0'
 
 
+def fast_journal_fp_enabled():
+    """S4 journal_positions 白名单 journal_fill_fp 开关（默认 '0' 关闭；设 '1' 开启，严禁 split/identities 复用）。"""
+    return os.environ.get('CROSSEX_FAST_JOURNAL_FP', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

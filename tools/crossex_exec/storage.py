@@ -27,6 +27,7 @@ from ._parse import (
     fast_exposure_rows_enabled,
     fast_txn_meta_readonly_enabled,
     freeze_json_strict,
+    has_fill_evidence,
     method_unhooked,
     record_fast_path,
     safe_json_loads as _safe_json_loads,
@@ -428,6 +429,57 @@ def _order_fp_excluded_raw(raw):
     except (ValueError, TypeError, ArithmeticError):
         return False
     return d.is_finite() and d == 0
+
+
+_JOURNAL_FILL_FP_HARMLESS_STATES = frozenset(('SHADOW', 'UNSENT', 'INTENT'))
+
+
+def _order_fill_fp_harmless_single(raw):
+    """S4 白名单：严格判定单条落库 JSON 对 journal_positions 绝对零影响（仅 SHADOW/UNSENT/INTENT、filled==0 且无成交证据）。"""
+    if not isinstance(raw, str):
+        return False
+    try:
+        obj = _strict_json_loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    state = obj.get('state')
+    if type(state) is not str or state not in _JOURNAL_FILL_FP_HARMLESS_STATES:
+        return False
+    if 'filled' not in obj:
+        return False
+    raw_filled = obj['filled']
+    if raw_filled is None or isinstance(raw_filled, (bool, dict, list)):
+        return False
+    if isinstance(raw_filled, float) and not math.isfinite(raw_filled):
+        return False
+    try:
+        d = dec(raw_filled)
+    except (ValueError, TypeError, ArithmeticError):
+        return False
+    if not (d.is_finite() and d == 0):
+        return False
+    if has_fill_evidence(obj):
+        return False
+    if state == 'INTENT':
+        inst = obj.get('instrument')
+        if not isinstance(inst, dict):
+            return False
+        mkt = inst.get('market')
+        if not isinstance(mkt, dict):
+            return False
+        if type(mkt.get('exchange')) is not str or type(inst.get('symbol')) is not str:
+            return False
+        if type(obj.get('position_side')) is not str:
+            return False
+        if 'pair_id' not in obj or type(obj.get('pair_id')) not in (str, int, type(None)):
+            return False
+        if type(obj.get('leg')) not in (int, str, type(None)):
+            return False
+        if type(obj.get('reduce_only')) is not bool:
+            return False
+    return True
 
 
 def _is_prunable_trigger_obj(obj, cutoff):
@@ -1209,6 +1261,10 @@ class Store(PublicStore):
         self._fp_harmless_hwm = 0
         self._expected_fp_harmless_rev = None
         self._txn_fp_harmless_inc = 0
+        self._journal_fill_fp_seq = 0
+        self._journal_fill_fp_ctx = None
+        self._txn_fill_fp_harmless = True
+        self._pending_commit_fill_harmless = False
         self._accounted_total_changes = 0
         self._txn_trusted_changes = 0
         self._trusted_write_depth = 0
@@ -2132,6 +2188,7 @@ class Store(PublicStore):
                     self._txn_order_ops_trim = False
                     self._non_excluded_orders_cache = None
                     self._txn_ro_frozen_memo.clear()
+                    self._txn_fill_fp_harmless = False
                 try:
                     yield
                 except BaseException:
@@ -2141,6 +2198,7 @@ class Store(PublicStore):
                     self._txn_order_ops_trim = False
                     self._non_excluded_orders_cache = None
                     self._txn_ro_frozen_memo.clear()
+                    self._txn_fill_fp_harmless = False
                     raise
                 return
             self._txn_baseline_dirty = False
@@ -2155,6 +2213,7 @@ class Store(PublicStore):
             self._txn_order_ops_trim = False
             self._txn_orders_cache_tainted = False
             self._txn_fp_harmless_inc = 0
+            self._txn_fill_fp_harmless = True
             self._txn_trusted_changes = 0
             self._txn_rollback_hooks = []
             self._txn_commit_hooks = []
@@ -2190,6 +2249,9 @@ class Store(PublicStore):
                 self._txn_order_ops.clear()
                 self._txn_order_ops_trim = False
                 self._txn_orders_cache_tainted = True
+                self._txn_fill_fp_harmless = False
+                self._journal_fill_fp_seq += 1
+                self._journal_fill_fp_ctx = None
                 self._orders_triggers_schema_ver = None
                 self._orders_triggers_temp_ver = None
                 was_baseline_dirty = self._txn_baseline_dirty
@@ -2278,6 +2340,7 @@ class Store(PublicStore):
                 order_ops_trim = self._txn_order_ops_trim
                 orders_tainted = self._txn_orders_cache_tainted
                 fp_inc = self._txn_fp_harmless_inc
+                txn_fill_harmless = self._txn_fill_fp_harmless
                 trusted_delta = self._txn_trusted_changes
                 txn_start_changes = self._txn_start_changes
                 self._txn_standalone_order_op = None
@@ -2285,6 +2348,7 @@ class Store(PublicStore):
                 self._txn_order_ops_trim = False
                 self._txn_orders_cache_tainted = False
                 self._txn_fp_harmless_inc = 0
+                self._txn_fill_fp_harmless = True
                 self._txn_trusted_changes = 0
                 self._txn_rollback_hooks = []
                 commit_hooks = list(self._txn_commit_hooks)
@@ -2330,13 +2394,24 @@ class Store(PublicStore):
                     if (standalone_op is not None or order_ops) and order_ops_trim != commit_trim:
                         orders_tainted = True
                     if commit_trim and order_ops and not orders_tainted and delta_ok:
-                        if len(order_ops) == 1:
-                            self._apply_standalone_order_cache_locked(order_ops[0], fp_inc)
-                        else:
-                            self._apply_order_ops_cache_locked(order_ops, fp_inc)
+                        self._pending_commit_fill_harmless = txn_fill_harmless
+                        try:
+                            if len(order_ops) == 1:
+                                self._apply_standalone_order_cache_locked(order_ops[0], fp_inc)
+                            else:
+                                self._apply_order_ops_cache_locked(order_ops, fp_inc)
+                        finally:
+                            self._pending_commit_fill_harmless = False
                     elif not commit_trim and standalone_op is not None and not orders_tainted and delta_ok:
-                        self._apply_standalone_order_cache_locked(standalone_op, fp_inc)
+                        self._pending_commit_fill_harmless = txn_fill_harmless
+                        try:
+                            self._apply_standalone_order_cache_locked(standalone_op, fp_inc)
+                        finally:
+                            self._pending_commit_fill_harmless = False
                     else:
+                        if orders_tainted or standalone_op is not None or order_ops or not delta_ok:
+                            self._journal_fill_fp_seq += 1
+                            self._journal_fill_fp_ctx = None
                         if orders_tainted or standalone_op is not None or order_ops:
                             self._non_excluded_orders_cache = None
                         if fp_inc:
@@ -2759,6 +2834,20 @@ class Store(PublicStore):
         """返回含完整 orders_rev 的 5 元组 (orders_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch)；零成交 INTENT/SENT 写入亦会立即递增。"""
         with self.lock:
             return self._orders_version_tuple_locked(subtract_fp_harmless=False)
+
+    def journal_fill_fp(self):
+        """S4 白名单指纹（仅作用于 journal_positions）：返回 (fill_fp_seq, data_ver, schema_ver, temp_schema_ver, rev_epoch) 或 None。"""
+        with self.lock:
+            full_ver = self._orders_version_tuple_locked(subtract_fp_harmless=False)
+            if full_ver is None:
+                return None
+            if self._journal_fill_fp_ctx == full_ver:
+                return (self._journal_fill_fp_seq, full_ver[1], full_ver[2], full_ver[3], full_ver[4])
+            if self._in_clean_read_snapshot():
+                return None
+            self._journal_fill_fp_seq += 1
+            self._journal_fill_fp_ctx = full_ver
+            return (self._journal_fill_fp_seq, full_ver[1], full_ver[2], full_ver[3], full_ver[4])
 
     def _table_cache_version_locked(self, name):
         """返回含 PRAGMA data_version 与未归账变更偏移的 5 元组 (rev, data_ver, schema_ver, temp_schema_ver, unaccounted)；不可安全缓存时返回 None。"""
@@ -3828,12 +3917,21 @@ class Store(PublicStore):
 
     def _apply_standalone_order_cache_locked(self, op, fp_inc=0):
         """在单笔 save_order（含嵌套 intent_commit）提交后复核主键回读与版本链，安全推进 fp_harmless 并 O(1) 增量更新订单缓存；任何失配立即保守失效。"""
+        fill_harmless = self._pending_commit_fill_harmless
         def _fail_closed():
             self._non_excluded_orders_cache = None
+            self._journal_fill_fp_seq += 1
+            self._journal_fill_fp_ctx = None
             if fp_inc:
                 self._expected_fp_harmless_rev = None
                 self._orders_rev_epoch += 1
                 self._rebaseline_fp_hwm_after_epoch_bump_locked()
+        def _sync_fill_fp(rev_before_v, cur_rev_v, ctx4_v):
+            if fill_harmless and self._journal_fill_fp_ctx == (rev_before_v, *ctx4_v):
+                self._journal_fill_fp_ctx = (cur_rev_v, *ctx4_v)
+            else:
+                self._journal_fill_fp_seq += 1
+                self._journal_fill_fp_ctx = None
         try:
             rev_before, rev_after, stored_cid, rowid, encoded, included, is_fp_harmless = op
             if self.closed or self._rollback_poisoned or self.db.in_transaction:
@@ -3874,10 +3972,14 @@ class Store(PublicStore):
                     return
             cache = self._non_excluded_orders_cache
             cur_epoch = self._observe_orders_revs_locked(cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv)
+            if cur_epoch is None:
+                _fail_closed()
+                return
+            ctx4 = (cur_dv, cur_sv, cur_tsv, cur_epoch)
+            _sync_fill_fp(rev_before, cur_rev, ctx4)
             if cache is None:
                 return
-            if (cur_epoch is None
-                    or self._non_excluded_orders_cache is not cache
+            if (self._non_excluded_orders_cache is not cache
                     or cache.orders_rev != rev_before
                     or cache.data_version != cur_dv
                     or cache.schema_version != cur_sv
@@ -3886,7 +3988,6 @@ class Store(PublicStore):
                 self._non_excluded_orders_cache = None
                 return
             od = cache.rows_by_cid
-            ctx4 = (cur_dv, cur_sv, cur_tsv, cur_epoch)
             if not included:
                 old = od.pop(stored_cid, None)
                 if old is not None:
@@ -3944,12 +4045,21 @@ class Store(PublicStore):
 
     def _apply_order_ops_cache_locked(self, ops, fp_inc=0):
         """在事务内多笔 save_order（含 save_orders）提交后复核连续版本链与单 SQL 主键回读，安全推进 fp_harmless 并增量更新订单缓存；任一步失配立即 fail-closed。"""
+        fill_harmless = self._pending_commit_fill_harmless
         def _fail_closed():
             self._non_excluded_orders_cache = None
+            self._journal_fill_fp_seq += 1
+            self._journal_fill_fp_ctx = None
             if fp_inc:
                 self._expected_fp_harmless_rev = None
                 self._orders_rev_epoch += 1
                 self._rebaseline_fp_hwm_after_epoch_bump_locked()
+        def _sync_fill_fp(rev_before_v, cur_rev_v, ctx4_v):
+            if fill_harmless and self._journal_fill_fp_ctx == (rev_before_v, *ctx4_v):
+                self._journal_fill_fp_ctx = (cur_rev_v, *ctx4_v)
+            else:
+                self._journal_fill_fp_seq += 1
+                self._journal_fill_fp_ctx = None
         try:
             if self.closed or self._rollback_poisoned or self.db.in_transaction or not ops:
                 _fail_closed()
@@ -4018,10 +4128,13 @@ class Store(PublicStore):
                     return
             cache = self._non_excluded_orders_cache
             cur_epoch = self._observe_orders_revs_locked(cur_rev, cur_fp_rev, cur_dv, cur_sv, cur_tsv)
+            if cur_epoch is None:
+                _fail_closed()
+                return
+            _sync_fill_fp(ops[0][0], cur_rev, (cur_dv, cur_sv, cur_tsv, cur_epoch))
             if cache is None:
                 return
-            if (cur_epoch is None
-                    or self._non_excluded_orders_cache is not cache
+            if (self._non_excluded_orders_cache is not cache
                     or cache.orders_rev != ops[0][0]
                     or cache.data_version != cur_dv
                     or cache.schema_version != cur_sv
@@ -4345,6 +4458,15 @@ class Store(PublicStore):
                 and (prev_raw is None or _order_fp_excluded_raw(prev_raw))
                 and _order_fp_excluded_raw(encoded)
             )
+            fill_fp_harmless_pre = (
+                cid_is_valid_str
+                and triggers_ok
+                and standalone_eligible
+                and (prev_raw is None or _order_fill_fp_harmless_single(prev_raw))
+                and _order_fill_fp_harmless_single(encoded)
+            )
+            if not fill_fp_harmless_pre:
+                self._txn_fill_fp_harmless = False
             harmless = self._inst_cd_order_harmless(order)
             need_rev = harmless or fp_harmless_pre or standalone_eligible
             rev_before = self._orders_rev_locked() if need_rev else None
@@ -4418,6 +4540,7 @@ class Store(PublicStore):
                     self._txn_standalone_order_op = op
             else:
                 self._txn_orders_cache_tainted = True
+                self._txn_fill_fp_harmless = False
                 self._txn_standalone_order_op = None
                 self._txn_order_ops.clear()
                 self._txn_order_ops_trim = False
@@ -5896,3 +6019,4 @@ _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
 _ORIG_STORE_GET_OPEN_SLOT = Store.get_open_slot
 _ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS = Store.cached_exposure_raw_rows
 _ORIG_STORE_ORDERS_DELTA_SINCE = Store.orders_delta_since
+_ORIG_STORE_JOURNAL_FILL_FP = Store.journal_fill_fp

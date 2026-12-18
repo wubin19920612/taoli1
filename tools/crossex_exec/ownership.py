@@ -8,7 +8,9 @@ from . import background as background_module
 from . import cash_identity as cash_identity_module
 from ._parse import (
     decimal_context_key,
+    fast_journal_fp_enabled,
     method_unhooked,
+    record_fast_path,
     risk_decimal_context,
     send_latency_trim_enabled,
     stage1_perf_fast_path_enabled,
@@ -27,6 +29,7 @@ from .storage import (
     _ORIG_STORE_ITER_ORDERS_IMPL,
     _ORIG_STORE_ITER_ORDERS_READONLY,
     _ORIG_STORE_ITER_PAIRS,
+    _ORIG_STORE_JOURNAL_FILL_FP,
     _ORIG_STORE_META,
     _ORIG_STORE_META_IF_CHANGED,
     _ORIG_STORE_META_READONLY,
@@ -356,7 +359,23 @@ def journal_positions(store, *, pair_id=None):
             and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
             and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
         )
-    if trim and use_full:
+    s4_on = pair_id is None and fast_journal_fp_enabled()
+    use_fill_fp = False
+    if s4_on:
+        if (orders_fast_guard_ok(store)
+                and method_unhooked(store, 'journal_fill_fp', _ORIG_STORE_JOURNAL_FILL_FP)
+                and route_symbol is _ORIG_ROUTE_SYMBOL):
+            use_fill_fp = True
+        else:
+            record_fast_path('s4_journal_fp', 'fallback.hooked')
+    if use_fill_fp:
+        ver = store.journal_fill_fp()
+        if ver is not None:
+            ver_tag = ('fill_fp', ver)
+        else:
+            record_fast_path('s4_journal_fp', 'fallback.fp_unavailable')
+            ver_tag = None
+    elif trim and use_full:
         ver = store.orders_full_version()
         ver_tag = ('full', ver) if ver is not None else None
     else:
@@ -383,6 +402,8 @@ def journal_positions(store, *, pair_id=None):
             except TypeError:
                 cached = None
             if cached is not None and cached[0] == cache_key and cached[1] is store_db:
+                if ver_tag[0] == 'fill_fp':
+                    record_fast_path('s4_journal_fp', 'hit')
                 return dict(cached[2])
         rows = (readonly_non_excluded_orders(store)
                 if pair_id is None
@@ -391,11 +412,12 @@ def journal_positions(store, *, pair_id=None):
         if cache_key is not None:
             try:
                 ver_kind = ver_tag[0]
-                lock_ctx = store.lock if (trim and isinstance(store, Store)) else nullcontext()
+                lock_ctx = store.lock if ((trim or ver_kind == 'fill_fp') and isinstance(store, Store)) else nullcontext()
                 with lock_ctx:
-                    if not (trim and getattr(store, '_read_snapshot_depth', 0) > 0) and getattr(store, 'db', None) is store_db:
+                    if not ((trim or ver_kind == 'fill_fp') and getattr(store, '_read_snapshot_depth', 0) > 0) and getattr(store, 'db', None) is store_db:
                         cur_ver = (
-                            _dual_orders_pairs_version(store) if ver_kind == 'dual'
+                            store.journal_fill_fp() if ver_kind == 'fill_fp'
+                            else _dual_orders_pairs_version(store) if ver_kind == 'dual'
                             else (store.orders_full_version() if ver_kind == 'full' else store.orders_version())
                         )
                         if cur_ver == ver:
@@ -403,7 +425,9 @@ def journal_positions(store, *, pair_id=None):
                             should_store = True
                             if prev_cached is not None and prev_cached[1] is store_db:
                                 prev_tag = prev_cached[0][0]
-                                if ver_kind == 'dual' and prev_tag[0] == 'dual' and prev_tag[1][0][1:] == ver[0][1:] and prev_tag[1][0][0] > ver[0][0]:
+                                if ver_kind == 'fill_fp' and prev_tag[0] == 'fill_fp' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
+                                    should_store = False
+                                elif ver_kind == 'dual' and prev_tag[0] == 'dual' and prev_tag[1][0][1:] == ver[0][1:] and prev_tag[1][0][0] > ver[0][0]:
                                     should_store = False
                                 elif ver_kind == 'full' and prev_tag[0] == 'full' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
                                     should_store = False
