@@ -128,7 +128,8 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_PREWARM_BINANCE_GAP_S',
                    'CROSSEX_BITGET_BATCH_OI',
                    'CROSSEX_WS_PRUNE_HOPELESS',
-                   'CROSSEX_WS_FIFTH_LEG', 'CROSSEX_WS_5TH_CEX_MAX_EXTRA')
+                   'CROSSEX_WS_FIFTH_LEG', 'CROSSEX_WS_5TH_CEX_MAX_EXTRA',
+                   'CROSSEX_SHADOW_REPLAY_DIAG')
     )
 
 

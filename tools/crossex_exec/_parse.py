@@ -161,6 +161,11 @@ def ws_fifth_cex_max_extra():
     return max(0, min(36, val))
 
 
+def shadow_replay_diag_enabled():
+    """主线③ 有界只读影子诊断开关（D8 默认 '0' 关闭；零判决影响，绝不放宽任何 live 门槛）。"""
+    return os.environ.get('CROSSEX_SHADOW_REPLAY_DIAG', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

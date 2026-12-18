@@ -55,6 +55,7 @@ from ._parse import (
     record_fast_path,
     risk_decimal_context,
     send_latency_trim_enabled,
+    shadow_replay_diag_enabled,
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
@@ -10861,6 +10862,44 @@ class Engine:
     @staticmethod
     def fast_path_stats() -> dict:
         return fast_path_stats_snapshot()
+
+    def _record_shadow_replay_diag(self, category: str, base: str, detail: dict | None = None):
+        """主线③ 有界只读影子诊断（CROSSEX_SHADOW_REPLAY_DIAG='1' 时记录纯内存样本，绝不影响 live 判决）。"""
+        if not shadow_replay_diag_enabled():
+            return
+        try:
+            lock = getattr(self, '_shadow_replay_lock', None)
+            if lock is None:
+                lock = self._shadow_replay_lock = threading.Lock()
+            with lock:
+                counts = getattr(self, '_shadow_replay_counts', None)
+                if counts is None:
+                    counts = self._shadow_replay_counts = {}
+                ring = getattr(self, '_shadow_replay_samples', None)
+                if ring is None:
+                    ring = self._shadow_replay_samples = deque(maxlen=512)
+                if category in counts:
+                    counts[category] += 1
+                elif len(counts) < 64:
+                    counts[category] = 1
+                else:
+                    counts['other'] = counts.get('other', 0) + 1
+                entry = {'at': round(float(self.clock()), 3), 'category': str(category), 'base': str(base)}
+                if isinstance(detail, dict):
+                    entry['detail'] = {k: detail[k] for k in list(detail)[:8]}
+                ring.append(entry)
+        except Exception:
+            pass
+
+    def shadow_replay_diag_snapshot(self) -> dict:
+        """只读返回主线③ 影子诊断计数与近期有界样本。"""
+        lock = getattr(self, '_shadow_replay_lock', None)
+        if lock is None:
+            return {'enabled': shadow_replay_diag_enabled(), 'counts': {}, 'samples': []}
+        with lock:
+            counts = dict(getattr(self, '_shadow_replay_counts', {}) or {})
+            samples = list(getattr(self, '_shadow_replay_samples', ()) or ())
+        return {'enabled': shadow_replay_diag_enabled(), 'counts': counts, 'samples': samples}
 
     def _w7_adopt_eligible(self, pair):
         if (not pair or not isinstance(pair.get('leg_routes'), dict)
