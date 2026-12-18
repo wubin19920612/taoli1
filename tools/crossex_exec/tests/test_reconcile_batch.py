@@ -297,6 +297,34 @@ class TestReconcileBatch(unittest.TestCase):
                     finally:
                         tls.in_batch = prev_in
                         tls.alert_buf = prev_buf
+
+                    # 4) 跨线程并发隔离：另一线程持有 store.transaction() 时，本线程调用 flatten_all 绝不误爆 tripwire
+                    entered = threading.Event()
+                    release_txn = threading.Event()
+                    other_err = []
+
+                    def hold_txn():
+                        try:
+                            with world.store.transaction():
+                                entered.set()
+                                release_txn.wait(timeout=2.0)
+                        except Exception as exc:
+                            other_err.append(exc)
+
+                    holder = threading.Thread(target=hold_txn)
+                    holder.start()
+                    self.assertTrue(entered.wait(timeout=2.0))
+                    try:
+                        t_release = threading.Timer(0.05, release_txn.set)
+                        t_release.start()
+                        try:
+                            eng.flatten_all('cross_thread_safe')
+                        finally:
+                            t_release.cancel()
+                    finally:
+                        release_txn.set()
+                        holder.join(timeout=2.0)
+                    self.assertEqual(other_err, [])
                 finally:
                     world.close()
 

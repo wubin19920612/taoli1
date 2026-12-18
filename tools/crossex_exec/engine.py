@@ -1469,7 +1469,17 @@ class Engine:
             raise err
 
     def _assert_not_in_reconcile_batch_txn(self):
-        if reconcile_batch_enabled() and getattr(getattr(self.store, 'db', None), 'in_transaction', False):
+        if not reconcile_batch_enabled():
+            return
+        db = getattr(self.store, 'db', None)
+        if not getattr(db, 'in_transaction', False):
+            return
+        lock = getattr(self.store, 'lock', None)
+        if lock is not None:
+            with lock:
+                if getattr(db, 'in_transaction', False):
+                    raise RuntimeError('io_inside_reconcile_batch')
+        else:
             raise RuntimeError('io_inside_reconcile_batch')
 
     def alert(self,reason,*,details=None,event_kind=None):
