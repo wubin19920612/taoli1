@@ -123,7 +123,8 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_FAST_EXPOSURE_ROWS', 'CROSSEX_FAST_EXPOSURE_DELTA',
                    'CROSSEX_FAST_JOURNAL_FP', 'CROSSEX_FAST_OWNERSHIP_DELTA',
                    'CROSSEX_FAST_PAIR_READ_CTX', 'CROSSEX_FAST_IO_LANE_BUDGET',
-                   'CROSSEX_PREWARM_PER_VENUE_CONCURRENCY')
+                   'CROSSEX_PREWARM_PER_VENUE_CONCURRENCY',
+                   'CROSSEX_PREWARM_BINANCE_GAP_S')
     )
 
 
@@ -1206,19 +1207,41 @@ class Phase3Coordinator:
         mode = self._md_cfg['mode']
         return mode in ('sentinel', 'full') or (mode == 'shadow' and not self._md_cfg['sentinel_tee'])
 
+    def _notify_prewarm_rate_limit(self, venue, retry_after_s, *, until_mono=None):
+        """S9B 429/418 联锁：推高 Prewarmer venue_due 并在 binance 429/418 时退回 4/3s 30 分钟。"""
+        if not isinstance(venue, str) or not venue:
+            return
+        warmer = getattr(self, 'warmer', None) or getattr(getattr(self, 'engine', None), 'prewarmer', None)
+        budget = getattr(warmer, 'budget', None) if warmer is not None else None
+        on_rl = getattr(budget, 'on_venue_rate_limit', None) if budget is not None else None
+        if callable(on_rl):
+            try:
+                on_rl(venue, retry_after_s, until_mono=until_mono)
+                return
+            except Exception:
+                pass
+        if venue == 'binance':
+            from .prewarm import notify_binance_rate_limit
+            notify_binance_rate_limit(retry_after_s=retry_after_s)
+
     def _on_md_venue_rate_limit(self, msg):
         fio = self.fast_io
-        if fio is None or not isinstance(msg, dict):
+        if not isinstance(msg, dict):
             return
         venue = msg.get('venue')
         retry_s = msg.get('retry_after_s')
         until_ns = msg.get('until_mono_ns')
         until_mono = (until_ns * 1e-9) if type(until_ns) is int and until_ns > 0 else None
+        if isinstance(venue, str):
+            self._notify_prewarm_rate_limit(venue, retry_s, until_mono=until_mono)
+        if fio is None:
+            return
         apply_fn = getattr(fio, 'apply_external_rate_limit', None)
         if callable(apply_fn) and isinstance(venue, str):
             apply_fn(venue, retry_s, until_mono=until_mono)
 
     def _on_py_venue_rate_limit(self, venue, retry_after_s, http_status):
+        self._notify_prewarm_rate_limit(venue, retry_after_s)
         link = self._md_link
         if link is not None and link.connected:
             link.send_venue_rate_limit(venue, retry_after_s, http_status)

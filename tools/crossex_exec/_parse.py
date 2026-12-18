@@ -111,6 +111,23 @@ def prewarm_per_venue_concurrency_enabled():
     return os.environ.get('CROSSEX_PREWARM_PER_VENUE_CONCURRENCY', '0') != '0'
 
 
+def prewarm_binance_gap_seconds():
+    """S9B Binance 预热单所间隔独立开关（D5 默认 '0' 关闭返回 None -> 沿用 4/3s；正数夹逼 [0.5, 2.0]）。"""
+    raw = os.environ.get('CROSSEX_PREWARM_BINANCE_GAP_S', '0')
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text == '0':
+        return None
+    try:
+        val = float(text)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return max(0.5, min(2.0, val))
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

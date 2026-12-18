@@ -8,6 +8,7 @@ import time
 from tools.fill_sim.core import dec
 from tools.fill_sim.funding import parse_funding
 from ._parse import (
+    prewarm_binance_gap_seconds,
     prewarm_per_venue_concurrency_enabled,
     record_fast_path,
     stage3c_perf_fast_path_enabled,
@@ -201,6 +202,48 @@ def _prewarm_global_gap_seconds() -> float:
     return val
 
 
+_BINANCE_RL_FALLBACK_LOCK = threading.Lock()
+_BINANCE_RL_FALLBACK_UNTIL = 0.0
+_BINANCE_RL_FALLBACK_DURATION_S = 1800.0
+
+
+def notify_binance_rate_limit(now=None, retry_after_s=0.0):
+    """S9B 进程级 binance 429/418 退避：任一端观测到后本进程内强制退回 4/3s 持续 30 分钟。"""
+    global _BINANCE_RL_FALLBACK_UNTIL
+    cur = time.monotonic() if now is None else float(now)
+    with _BINANCE_RL_FALLBACK_LOCK:
+        target = cur + _BINANCE_RL_FALLBACK_DURATION_S
+        if target > _BINANCE_RL_FALLBACK_UNTIL:
+            _BINANCE_RL_FALLBACK_UNTIL = target
+    record_fast_path('s9b_binance_gap', 'rl_fallback_triggered')
+    return target
+
+
+def reset_binance_rate_limit_fallback():
+    """仅用于测试：重置进程级 S9B 退避时间戳。"""
+    global _BINANCE_RL_FALLBACK_UNTIL
+    with _BINANCE_RL_FALLBACK_LOCK:
+        _BINANCE_RL_FALLBACK_UNTIL = 0.0
+
+
+def _is_rate_limit_exception(exc):
+    seen = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        code = getattr(cur, 'code', None)
+        if code in (429, 418):
+            return True
+        status = getattr(cur, 'status', None)
+        if status in (429, 418):
+            return True
+        msg = str(cur).lower()
+        if '429' in msg or '418' in msg or 'rate_limit' in msg or 'too many requests' in msg:
+            return True
+        cur = getattr(cur, '__cause__', None) or getattr(cur, '__context__', None)
+    return False
+
+
 class PublicBudget:
     def __init__(self, *, global_gap=None, max_concurrency=2):
         self.lock = threading.Lock()
@@ -209,10 +252,55 @@ class PublicBudget:
         self.max_concurrency = max(1, int(max_concurrency))
         self.global_due = 0
         self.venue_due = {}
+        self._binance_rl_fallback_until = 0.0
         if global_gap is not None and not isinstance(global_gap, bool) and isinstance(global_gap, (int, float)) and math.isfinite(global_gap) and 0.15 <= float(global_gap) <= 2.0:
             self.global_gap = float(global_gap)
         else:
             self.global_gap = _prewarm_global_gap_seconds()
+
+    def _venue_gap_locked(self, ex, now):
+        if ex != 'binance':
+            return 4 / 3
+        cfg_gap = prewarm_binance_gap_seconds()
+        if cfg_gap is None:
+            return 4 / 3
+        with _BINANCE_RL_FALLBACK_LOCK:
+            proc_until = _BINANCE_RL_FALLBACK_UNTIL
+        if now < max(self._binance_rl_fallback_until, proc_until):
+            record_fast_path('s9b_binance_gap', 'fallback.rl_30m')
+            return 4 / 3
+        record_fast_path('s9b_binance_gap', 'hit')
+        return cfg_gap
+
+    def on_venue_rate_limit(self, ex, retry_after_s=0.0, *, now=None, until_mono=None):
+        """S9B 三端 429/418 联锁：立即推高 venue_due，若为 binance 同步将本进程退回 4/3s 30 分钟。"""
+        if not isinstance(ex, str) or not ex:
+            return False
+        cur = time.monotonic() if now is None else float(now)
+        eff = 0.0
+        if retry_after_s is not None and not isinstance(retry_after_s, bool):
+            try:
+                r = float(retry_after_s)
+                if math.isfinite(r) and r > 0:
+                    eff = max(eff, min(60.0, r))
+            except (TypeError, ValueError):
+                pass
+        if until_mono is not None and not isinstance(until_mono, bool):
+            try:
+                u = float(until_mono)
+                if math.isfinite(u) and u > cur:
+                    eff = max(eff, min(60.0, u - cur))
+            except (TypeError, ValueError):
+                pass
+        with self.lock:
+            self.venue_due[ex] = max(self.venue_due.get(ex, 0), cur + max(4 / 3, eff))
+            if ex == 'binance':
+                self._binance_rl_fallback_until = max(
+                    self._binance_rl_fallback_until, cur + _BINANCE_RL_FALLBACK_DURATION_S
+                )
+        if ex == 'binance':
+            notify_binance_rate_limit(now=cur, retry_after_s=eff)
+        return True
 
     def due(self, ex):
         with self.lock:
@@ -238,13 +326,14 @@ class PublicBudget:
 
     def finish(self, ex, now, backoff=0):
         with self.lock:
+            base_gap = self._venue_gap_locked(ex, now)
             if prewarm_per_venue_concurrency_enabled() or self.venue_in_flight:
                 self.venue_in_flight.discard(ex)
-                self.venue_due[ex] = max(self.venue_due.get(ex, 0), now + max(4 / 3, backoff))
+                self.venue_due[ex] = max(self.venue_due.get(ex, 0), now + max(base_gap, backoff))
                 self.in_flight = bool(self.venue_in_flight)
                 return
             self.global_due = now + self.global_gap
-            self.venue_due[ex] = now + max(4 / 3, backoff)
+            self.venue_due[ex] = max(self.venue_due.get(ex, 0), now + max(base_gap, backoff))
             self.in_flight = False
 
 
@@ -1013,7 +1102,7 @@ class Prewarmer:
                 delay = self._fetch(job)
                 with self.lock:
                     self.errors[ex] = 0
-            except Exception:
+            except Exception as exc:
                 with self.lock:
                     self.errors[ex] = min(6, self.errors.get(ex, 0) + 1)
                     delay = 2 ** self.errors[ex]
@@ -1021,6 +1110,8 @@ class Prewarmer:
                     rem = self.market.lighter_breaker.status(self.market.clock()).get('remaining_s')
                     if isinstance(rem, (int, float)) and rem > 0:
                         delay = max(delay, float(rem))
+                if ex == 'binance' and _is_rate_limit_exception(exc):
+                    self.budget.on_venue_rate_limit('binance', retry_after_s=delay, now=time.monotonic())
                 backoff = delay
             finally:
                 fin_now = time.monotonic()
