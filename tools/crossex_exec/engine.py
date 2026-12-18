@@ -36,13 +36,15 @@ from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY, _ORIG_HARD_LIMITS_EQUITIES,
                      _ORIG_HARD_LIMITS_LIABILITIES, _ORIG_HARD_LIMITS_EXPOSURE,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
-                     _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
+                     _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE,
+                     active_pair_read_ctx, pair_read_context)
 from ._parse import (
     FrozenDict,
     book_skew_diag_enabled,
     check_funding_blacklist_row,
     decimal_context_key,
     fast_income_readonly_enabled,
+    fast_pair_read_ctx_enabled,
     fast_path_stats_snapshot,
     gate_lag_max_skew_ms,
     ioc_send_shrink_enabled,
@@ -1344,6 +1346,7 @@ class Engine:
         self.executor.checked_release_gate = self.check_release
         self.executor.pair_pool = self._ioc_pool
         self.executor.pair_risk_journal = lambda: self._risk_journal(False)
+        self.executor.pair_read_ctx = self._pair_read_context
         if hasattr(accounts, 'register_fee_change_callback'):
             accounts.register_fee_change_callback(self._on_fee_change)
         if hasattr(accounts, 'register_fee_delta_callback'):
@@ -1590,6 +1593,12 @@ class Engine:
         if refusal is not None:
             raise refusal
 
+    def _pair_read_context(self):
+        """S6 双腿/同门调用栈只读输入复用上下文（默认关闭时零开销返回 nullcontext）。"""
+        if not fast_pair_read_ctx_enabled():
+            return nullcontext()
+        return pair_read_context(self.store, self.account_cache, self.clock)
+
     def check_order(self,intent):
         if 'close_position_api' in intent and type(intent['close_position_api']) is not bool:
             raise ValueError('invalid_close_position_intent')
@@ -1599,12 +1608,20 @@ class Engine:
             self.external.check_order(intent)
             if not intent['reduce_only'] and self.limits.program_scope:
                 self.require_external_income()
-                if (send_latency_trim_enabled()
-                        and isinstance(self.account_cache, SnapshotCache)
-                        and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
-                        and method_unhooked(self.account_cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
-                        and isinstance(self.external, ProgramOwnership)
-                        and method_unhooked(self.external, 'split', limits_module._ORIG_PROGRAM_OWNERSHIP_SPLIT)):
+                pctx = active_pair_read_ctx(self.store)
+                ro_split_ok = (
+                    isinstance(self.account_cache, SnapshotCache)
+                    and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                    and method_unhooked(self.account_cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                    and isinstance(self.external, ProgramOwnership)
+                    and method_unhooked(self.external, 'split', limits_module._ORIG_PROGRAM_OWNERSHIP_SPLIT)
+                )
+                split_snap = None
+                if pctx is not None and ro_split_ok:
+                    split_snap = pctx.get_snapshot(self.account_cache)
+                if split_snap is not None:
+                    self.external.split(split_snap)
+                elif send_latency_trim_enabled() and ro_split_ok:
                     self.external.split(self.account_cache.read_readonly())
                 else:
                     self.external.split(self.account_cache.read())
@@ -1818,7 +1835,7 @@ class Engine:
     def check_pair(self,intents):
         # The API writer shares this path-scoped lock. One version/decision set
         # is observed at the shared admission linearization point for BOTH legs.
-        with self.executor.lock, self._risk_journal(False):
+        with self.executor.lock, self._risk_journal(False), self._pair_read_context():
             try:
                 return self._check_pair(intents)
             except ValueError as error:
@@ -2038,7 +2055,7 @@ class Engine:
                         if hasattr(self.limits, 'override_intents') else nullcontext()
                     )
                     try:
-                        with ov_ctx:
+                        with ov_ctx, self._pair_read_context():
                             for order in active_orders:
                                 self.check_order(order)
                     finally:
@@ -2062,8 +2079,9 @@ class Engine:
                 self.store.pair(pair)
                 # A retry may spend time waiting on the public limiter. Recheck
                 # original hard limits and final book age before releasing BOTH senders.
-                for order in orders:
-                    self.check_order(order)
+                with self._pair_read_context():
+                    for order in orders:
+                        self.check_order(order)
                 limits.books(pair['last_books'],self.clock(),send=True)
                 self._check_open_config(config)
                 self._check_watch_epoch(pair)
@@ -2084,7 +2102,7 @@ class Engine:
 
     def check_release(self,intents):
         """Final shared decision AFTER durable SENT; never fetch/refresh here."""
-        with self.executor.lock, self.store.lock:
+        with self.executor.lock, self.store.lock, self._pair_read_context():
             pair=self.store.get_pair(intents[0]['pair_id'])
             if pair is None or pair['state'] in ('CLOSED','SHADOW','SKIPPED'):
                 raise ValueError('opening_pair_missing')
@@ -6852,9 +6870,9 @@ class Engine:
         with self.store.lock:
             return self._require_external_income()
 
-    def _fast_income_readonly_guard_ok(self):
-        """S2 守卫：校验 account_cache 与外部收入证明函数链均未被 hook，返回 (ok, reason)。"""
-        if not fast_income_readonly_enabled():
+    def _fast_income_readonly_guard_ok(self, *, ignore_flag=False):
+        """S2/S6 守卫：校验 account_cache 与外部收入证明函数链均未被 hook，返回 (ok, reason)。"""
+        if not ignore_flag and not fast_income_readonly_enabled():
             return False, 'disabled'
         cache = getattr(self, 'account_cache', None)
         if not (isinstance(cache, SnapshotCache)
@@ -6874,6 +6892,21 @@ class Engine:
         return True, None
 
     def _require_external_income(self):
+        pctx = active_pair_read_ctx(self.store)
+        if pctx is not None and self.limits.program_scope:
+            ctx_ok, ctx_reason = self._fast_income_readonly_guard_ok(ignore_flag=True)
+            if ctx_ok:
+                try:
+                    snapshot = pctx.get_snapshot(self.account_cache)
+                    if snapshot is None:
+                        snapshot = self.account_cache.read_readonly()
+                    now = self.clock()
+                    pctx.get_program_proof(self.store, snapshot, now, readonly=True)
+                    pctx.check_program_notionals(self.store, snapshot, now)
+                    return
+                except (KeyError,TypeError,ValueError,ArithmeticError):
+                    raise ValueError('external_income_unverifiable') from None
+            record_fast_path('s6_pair_read_ctx', f'fallback.income_{ctx_reason}')
         use_fast_ro = False
         if fast_income_readonly_enabled():
             use_fast_ro, fb_reason = self._fast_income_readonly_guard_ok()
@@ -12710,7 +12743,7 @@ class Engine:
             prewrite_err = None
             t_enter = time.monotonic()
             t_locked = t_checked = None
-            with self.executor.lock, self.store.transaction():
+            with self.executor.lock, self.store.transaction(), self._pair_read_context():
                 t_locked = time.monotonic()
                 txn_start = getattr(getattr(self.store, 'db', None), 'total_changes', None)
                 try:
@@ -12725,7 +12758,14 @@ class Engine:
                         raise ValueError('open_gate_changed')
                     used_fast_anchor = False
                     if self.live:
-                        if fast_income_readonly_enabled():
+                        pctx_mk = active_pair_read_ctx(self.store)
+                        if pctx_mk is not None and self._fast_income_readonly_guard_ok(ignore_flag=True)[0]:
+                            snap_mk = pctx_mk.get_snapshot(self.account_cache)
+                            if snap_mk is None:
+                                snap_mk = self.account_cache.read_readonly()
+                            anchor = pctx_mk.get_program_proof(self.store, snap_mk, now, readonly=True)
+                            used_fast_anchor = True
+                        elif fast_income_readonly_enabled():
                             s2_ok, s2_reason = self._fast_income_readonly_guard_ok()
                             if s2_ok:
                                 record_fast_path('s2_income_ro', 'hit')
@@ -12821,16 +12861,17 @@ class Engine:
                     ver0 = (cache.version
                             if prewal_on and isinstance(cache, SnapshotCache)
                             else None)
-                    self.check_order(order)
-                    now_oi = self.clock()
-                    check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
-                    stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if is_oi_routed(inst.market)}
-                                | set(pair['sizing']['oi_legs_used'])
-                                if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
-                    if stale_oi:
-                        raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
-                    if not self._can_open({order['cid']}, reserved_pair=pair['id']):
-                        raise ValueError('open_gate_changed')
+                    with self._pair_read_context():
+                        self.check_order(order)
+                        now_oi = self.clock()
+                        check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
+                        stale_oi = [n for n in {idx for idx, inst in enumerate(instruments) if is_oi_routed(inst.market)}
+                                    | set(pair['sizing']['oi_legs_used'])
+                                    if not 0 <= dec(now_oi) - dec(pair['open_interests'][n]['at']) <= 300]
+                        if stale_oi:
+                            raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
+                        if not self._can_open({order['cid']}, reserved_pair=pair['id']):
+                            raise ValueError('open_gate_changed')
                     sentinel = pair.get('w7_source') == 'sentinel'
                     run_prewal = (
                         prewal_on

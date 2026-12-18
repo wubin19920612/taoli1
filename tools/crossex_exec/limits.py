@@ -15,8 +15,9 @@ from . import external_fx as external_fx_module
 from . import ownership as ownership_module
 from . import position_values as position_values_module
 from . import program_risk as program_risk_module
+from . import settings as settings_module
 from ._parse import (MISSING, decimal_context_key, fast_exposure_delta_enabled,
-                     fast_exposure_rows_enabled,
+                     fast_exposure_rows_enabled, fast_pair_read_ctx_enabled,
                      has_fill_evidence, method_unhooked, record_fast_path,
                      risk_decimal_context, send_latency_trim_enabled,
                      stage1_perf_fast_path_enabled, stage3d_perf_fast_path_enabled,
@@ -44,8 +45,11 @@ from .storage import (Store, _EXCLUDED_STATE_INDEXES,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_PAGES, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_READ_SNAPSHOT, _ORIG_STORE_SAVE_ORDER,
                       _ORIG_STORE_CACHED_META, _ORIG_STORE_META,
+                      _ORIG_STORE_META_REVISIONS_PROBE,
                       _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_IF_CHANGED,
-                      _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL,
+                      _ORIG_STORE_META_READONLY, _ORIG_STORE_PAIRS_VERSION_FAST,
+                      _ORIG_STORE_ACTIVE_PAIRS_RO, _ORIG_STORE_JOURNAL_FP_VERSION,
+                      _SUSPECT_DUP_STATE_SQL,
                       orders_fast_guard_ok)
 
 _ORIG_PROGRAM_OWNERSHIP_SPLIT = ProgramOwnership.split
@@ -57,6 +61,316 @@ _ORIG_DEBT_ATTRIBUTION = debt_attribution
 _ORIG_QUOTE_BAND = position_values_module.quote_band
 _ORIG_CHECKED_QUOTE = external_fx_module.checked_quote
 _ORIG_EXT_RECORDS_BUNDLE = ExternalRegistry._records_bundle
+_ORIG_RISK_SETTINGS = risk_settings
+_ORIG_REQUIRE_FRESH_FX = require_fresh_fx
+
+
+_PAIR_READ_CTX_TLS = threading.local()
+_PROOF_META_KEYS = (
+    'external_income',
+    'account_snapshot_version',
+    'account_snapshot_error',
+    'external_attribution_revision',
+    'equity_baseline_revision',
+    'program_funding_ownership',
+)
+_EQUITY_META_KEYS = (
+    'account_equity_baseline',
+    'account_equity_current',
+    'liabilities',
+    'liability_attribution',
+    'external_income',
+    'account_snapshot_version',
+    'account_snapshot_error',
+    'external_attribution_revision',
+    'equity_baseline_revision',
+    'program_funding_ownership',
+    'external_liability_active',
+    'external_liability_allowances',
+    'external_contracts',
+    'program_crash_claims',
+    'usdc_liability_zero_at',
+    'runtime_config',
+)
+_NOTIONALS_META_KEYS = ('program_crash_claims', 'external_contracts')
+
+
+def active_pair_read_ctx(store=None):
+    """返回当前线程激活的 S6 PairReadCtx（未启用或不匹配 store 时返回 None）。"""
+    ctx = getattr(_PAIR_READ_CTX_TLS, 'current', None)
+    if ctx is None:
+        return None
+    if store is not None and ctx.store is not store:
+        return None
+    if not fast_pair_read_ctx_enabled():
+        return None
+    return ctx
+
+
+class PairReadCtx:
+    """S6 线程/调用局域只读输入上下文（D4(b)）：只缓存经 µs 版本探针核验的纯只读输入，绝不跳过任何风控谓词。"""
+    __slots__ = (
+        'store', 'account_cache', 'clock',
+        '_snap_key', '_snap_val',
+        '_settings_key', '_settings_val',
+        '_proof_key', '_proof_val', '_proof_fx_now',
+        '_notionals_key', '_notionals_now', '_notionals_fx_coins',
+        '_equity_key', '_equity_res', '_equity_fx_now',
+    )
+
+    def __init__(self, store, account_cache, clock):
+        self.store = store
+        self.account_cache = account_cache
+        self.clock = clock
+        self._snap_key = None
+        self._snap_val = None
+        self._settings_key = None
+        self._settings_val = None
+        self._proof_key = None
+        self._proof_val = None
+        self._proof_fx_now = None
+        self._notionals_key = None
+        self._notionals_now = None
+        self._notionals_fx_coins = ()
+        self._equity_key = None
+        self._equity_res = None
+        self._equity_fx_now = None
+
+    def _probe_meta(self, keys):
+        store = self.store
+        if not (isinstance(store, Store)
+                and method_unhooked(store, 'meta_revisions_probe', _ORIG_STORE_META_REVISIONS_PROBE)):
+            return None
+        return store.meta_revisions_probe(keys)
+
+    def _probe_pairs(self):
+        store = self.store
+        if not (isinstance(store, Store)
+                and method_unhooked(store, 'pairs_version_fast', _ORIG_STORE_PAIRS_VERSION_FAST)
+                and method_unhooked(store, 'pairs', _ORIG_STORE_PAIRS)
+                and method_unhooked(store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+                and method_unhooked(store, 'active_pairs_ro', _ORIG_STORE_ACTIVE_PAIRS_RO)):
+            return None
+        return store.pairs_version_fast()
+
+    def get_snapshot(self, cache):
+        """版本核验后复用只读 SnapshotCache 快照；仍实时校验 10s TTL 与 account_snapshot_version 修订。"""
+        if (cache is not self.account_cache
+                or not isinstance(cache, SnapshotCache)
+                or os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') == '0'
+                or not method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                or not method_unhooked(cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)):
+            record_fast_path('s6_pair_read_ctx', 'fallback.snapshot_hooked')
+            return None
+        mver = self._probe_meta(('account_snapshot_version',)) if cache.store is self.store else None
+        if cache.store is not None and mver is None:
+            record_fast_path('s6_pair_read_ctx', 'fallback.snapshot_unprobed')
+            return None
+        with cache.lock:
+            tok = cache._publish_token
+            ver = cache.version
+            val = cache.value
+            at = cache.at
+            now = cache.clock()
+            if (tok is not None and val is not None and at is not None
+                    and 0 <= now - at <= 10
+                    and cache.is_published(val)):
+                skey = (id(cache), tok, ver, mver)
+                if self._snap_key == skey and self._snap_val is val:
+                    record_fast_path('s6_pair_read_ctx', 'hit')
+                    return self._snap_val
+        snap = cache.read_readonly()
+        with cache.lock:
+            if (cache._publish_token is not None and cache.is_published(snap)
+                    and (cache.store is None or cache.store is self.store)):
+                mver2 = self._probe_meta(('account_snapshot_version',)) if cache.store is self.store else None
+                if cache.store is None or mver2 is not None:
+                    self._snap_key = (id(cache), cache._publish_token, cache.version, mver2)
+                    self._snap_val = snap
+        record_fast_path('s6_pair_read_ctx', 'miss')
+        return snap
+
+    def get_risk_settings(self, store):
+        """版本核验后复用 risk_settings(store) 纯只读配置；pairs 或 runtime_config 变动立即失效。"""
+        if (store is not self.store
+                or risk_settings is not _ORIG_RISK_SETTINGS
+                or settings_module.risk_settings is not _ORIG_RISK_SETTINGS):
+            record_fast_path('s6_pair_read_ctx', 'fallback.settings_hooked')
+            return risk_settings(store)
+        pver = self._probe_pairs()
+        mver = self._probe_meta(('runtime_config',))
+        if pver is None or mver is None:
+            record_fast_path('s6_pair_read_ctx', 'fallback.settings_unprobed')
+            return risk_settings(store)
+        skey = (pver, mver)
+        if self._settings_key == skey and self._settings_val is not None:
+            record_fast_path('s6_pair_read_ctx', 'hit')
+            return dict(self._settings_val)
+        res = risk_settings(store)
+        self._settings_key = skey
+        self._settings_val = dict(res)
+        record_fast_path('s6_pair_read_ctx', 'miss')
+        return dict(res)
+
+    def get_program_proof(self, store, snapshot, now, *, readonly=True):
+        """版本核验后复用 require_program_proof 只读结果；仍实时校验 captured_at 10s TTL 与 FX 新鲜度。"""
+        if (store is not self.store
+                or require_program_proof is not _ORIG_REQUIRE_PROGRAM_PROOF
+                or program_risk_module.require_program_proof is not _ORIG_REQUIRE_PROGRAM_PROOF
+                or require_fresh_fx is not _ORIG_REQUIRE_FRESH_FX
+                or external_fx_module.require_fresh_fx is not _ORIG_REQUIRE_FRESH_FX
+                or external_fx_module.quote_band is not _ORIG_QUOTE_BAND
+                or external_fx_module.checked_quote is not _ORIG_CHECKED_QUOTE
+                or program_risk_module.journal_fingerprint is not program_risk_module._ORIG_JOURNAL_FINGERPRINT
+                or not orders_fast_guard_ok(store)
+                or not method_unhooked(store, 'journal_fp_version', _ORIG_STORE_JOURNAL_FP_VERSION)):
+            record_fast_path('s6_pair_read_ctx', 'fallback.proof_hooked')
+            return require_program_proof(store, snapshot, now, readonly=readonly)
+        mver = self._probe_meta(_PROOF_META_KEYS)
+        jfp = store.journal_fp_version()
+        if mver is None or jfp is None:
+            record_fast_path('s6_pair_read_ctx', 'fallback.proof_unprobed')
+            return require_program_proof(store, snapshot, now, readonly=readonly)
+        pkey = (id(snapshot), snapshot.get('snapshot_version'), mver, jfp, day(now), decimal_context_key())
+        if self._proof_key == pkey and self._proof_val is not None:
+            cap_at = self._proof_val.get('captured_at', _MISSING)
+            if (cap_at is not _MISSING and not isinstance(cap_at, bool)
+                    and 0 <= now - cap_at <= 10):
+                if now != self._proof_fx_now:
+                    require_fresh_fx(self._proof_val.get('external_fx', {}), now)
+                    self._proof_fx_now = now
+                record_fast_path('s6_pair_read_ctx', 'hit')
+                return self._proof_val if readonly else copy.deepcopy(self._proof_val)
+            # 跨过 10s TTL：直接走原函数按标准错误码拒单
+            self._proof_key = None
+            self._proof_val = None
+            return require_program_proof(store, snapshot, now, readonly=readonly)
+        proof = require_program_proof(store, snapshot, now, readonly=True)
+        self._proof_key = pkey
+        self._proof_val = proof
+        self._proof_fx_now = now
+        record_fast_path('s6_pair_read_ctx', 'miss')
+        return proof if readonly else copy.deepcopy(proof)
+
+    def check_program_notionals(self, store, snapshot, now):
+        """版本核验后复用 _require_external_income 中的 program_notionals + notional_values 只读校验。"""
+        if (store is not self.store
+                or program_notionals is not _ORIG_PROGRAM_NOTIONALS
+                or program_risk_module.program_notionals is not _ORIG_PROGRAM_NOTIONALS
+                or notional_values is not _ORIG_NOTIONAL_VALUES
+                or position_values_module.notional_values is not _ORIG_NOTIONAL_VALUES
+                or ProgramOwnership.split is not _ORIG_PROGRAM_OWNERSHIP_SPLIT
+                or ownership_module.journal_positions is not _ORIG_JOURNAL_POSITIONS
+                or usd_value is not _ORIG_USD_VALUE
+                or position_values_module.usd_value is not _ORIG_USD_VALUE
+                or require_fresh_fx is not _ORIG_REQUIRE_FRESH_FX
+                or not orders_fast_guard_ok(store)):
+            record_fast_path('s6_pair_read_ctx', 'fallback.notionals_hooked')
+            notional_values(program_notionals(store, snapshot, now), now)
+            return
+        ord_ver = store.orders_full_version()
+        pver = self._probe_pairs()
+        mver = self._probe_meta(_NOTIONALS_META_KEYS)
+        if ord_ver is None or pver is None or mver is None:
+            record_fast_path('s6_pair_read_ctx', 'fallback.notionals_unprobed')
+            notional_values(program_notionals(store, snapshot, now), now)
+            return
+        nkey = (id(snapshot), snapshot.get('snapshot_version'), ord_ver, pver, mver, decimal_context_key())
+        if self._notionals_key == nkey:
+            if now != self._notionals_now:
+                fx_map = snapshot.get('external_fx', {})
+                for coin in self._notionals_fx_coins:
+                    usd_value(dec(1), coin, fx_map, now, upper=True)
+                self._notionals_now = now
+            record_fast_path('s6_pair_read_ctx', 'hit')
+            return
+        pn = program_notionals(store, snapshot, now)
+        notional_values(pn, now)
+        coins = tuple(sorted({
+            key_currency(k) for k in pn.get('notionals', ())
+            if key_currency(k) not in NATIVE_USD
+        }))
+        self._notionals_key = nkey
+        self._notionals_now = now
+        self._notionals_fx_coins = coins
+        record_fast_path('s6_pair_read_ctx', 'miss')
+
+    def equity_check_key(self, limits_obj, snapshot, now):
+        """计算 HardLimits._check_equity(persist_unchanged=False, return_details=True) 洁净复用的版本键。"""
+        store = self.store
+        if (limits_obj.store is not store
+                or not method_unhooked(limits_obj, 'equities', _ORIG_HARD_LIMITS_EQUITIES)
+                or not method_unhooked(limits_obj, 'liabilities', _ORIG_HARD_LIMITS_LIABILITIES)
+                or not method_unhooked(limits_obj, 'check_equity', _ORIG_HARD_LIMITS_CHECK_EQUITY)
+                or not method_unhooked(limits_obj, '_check_equity', _ORIG_HARD_LIMITS__CHECK_EQUITY)
+                or not method_unhooked(limits_obj, '_record_zero_usdc_liabilities', _ORIG_HARD_LIMITS_RECORD_ZERO_USDC)
+                or not method_unhooked(limits_obj, '_handle_external_liability_warning', _ORIG_HARD_LIMITS_HANDLE_EXT_WARN)
+                or risk_settings is not _ORIG_RISK_SETTINGS
+                or settings_module.risk_settings is not _ORIG_RISK_SETTINGS
+                or require_program_proof is not _ORIG_REQUIRE_PROGRAM_PROOF
+                or program_risk_module.require_program_proof is not _ORIG_REQUIRE_PROGRAM_PROOF
+                or debt_attribution is not _ORIG_DEBT_ATTRIBUTION
+                or require_fresh_fx is not _ORIG_REQUIRE_FRESH_FX
+                or not orders_fast_guard_ok(store)
+                or not method_unhooked(store, 'journal_fp_version', _ORIG_STORE_JOURNAL_FP_VERSION)):
+            return None
+        mver = self._probe_meta(_EQUITY_META_KEYS)
+        ord_ver = store.orders_full_version()
+        pver = self._probe_pairs()
+        jfp = store.journal_fp_version()
+        if mver is None or ord_ver is None or pver is None or jfp is None:
+            return None
+        return (
+            id(limits_obj), limits_obj.program_scope, limits_obj.drop,
+            id(snapshot), snapshot.get('snapshot_version'),
+            mver, ord_ver, pver, jfp, day(now), decimal_context_key(),
+        )
+
+    def lookup_clean_equity(self, ekey, now):
+        if ekey is None or self._equity_key != ekey or self._equity_res is None:
+            return None
+        breached, debts, loss = self._equity_res
+        if loss is not None:
+            cap_at = loss.get('captured_at', _MISSING)
+            if cap_at is _MISSING or isinstance(cap_at, bool) or not (0 <= now - cap_at <= 10):
+                self._equity_key = None
+                self._equity_res = None
+                return None
+            if now != self._equity_fx_now:
+                try:
+                    require_fresh_fx(loss.get('external_fx', {}), now)
+                except Exception:
+                    self._equity_key = None
+                    self._equity_res = None
+                    return None
+                self._equity_fx_now = now
+        record_fast_path('s6_pair_read_ctx', 'hit')
+        return (breached, copy.deepcopy(debts), loss)
+
+    def store_clean_equity(self, ekey, res, now):
+        if ekey is None:
+            return
+        self._equity_key = ekey
+        self._equity_res = (res[0], copy.deepcopy(res[1]), res[2])
+        self._equity_fx_now = now
+
+
+@contextmanager
+def pair_read_context(store, account_cache, clock):
+    """S6 上下文管理器：在单次双腿/同门调用栈内启用版本核验的 PairReadCtx；支持嵌套复用，退出自动释放。"""
+    if not fast_pair_read_ctx_enabled() or not isinstance(store, Store):
+        yield None
+        return
+    prev = getattr(_PAIR_READ_CTX_TLS, 'current', None)
+    if prev is not None and prev.store is store and prev.account_cache is account_cache:
+        yield prev
+        return
+    ctx = PairReadCtx(store, account_cache, clock)
+    _PAIR_READ_CTX_TLS.current = ctx
+    try:
+        yield ctx
+    finally:
+        _PAIR_READ_CTX_TLS.current = prev
 
 
 def _read_meta(store, *, fallback=None):
@@ -713,6 +1027,14 @@ class HardLimits:
                 pass
 
     def _check_equity(self,snapshot,*,persist_unchanged=True,return_details=False):
+        pctx = active_pair_read_ctx(self.store) if (not persist_unchanged and return_details) else None
+        ekey = None
+        if pctx is not None:
+            now0 = self.clock()
+            ekey = pctx.equity_check_key(self, snapshot, now0)
+            cached_eq = pctx.lookup_clean_equity(ekey, now0)
+            if cached_eq is not None:
+                return cached_eq
         meta = _read_meta(self.store)
         equities=self.equities(snapshot)
         baseline=meta('account_equity_baseline')
@@ -720,7 +1042,9 @@ class HardLimits:
             raise ValueError('account_baseline_missing')
         snap_liabs=snapshot['liabilities']
         snap_ver=snapshot.get('snapshot_version')
+        wrote_meta = False
         if persist_unchanged:
+            wrote_meta = True
             self.store.set_meta('account_equity_current',dict(equities))
             self.store.set_meta('liabilities',copy.deepcopy(snap_liabs))
             self._record_zero_usdc_liabilities(snapshot)
@@ -750,6 +1074,7 @@ class HardLimits:
                        and math.isfinite(cur_attr['at'])
                        and all(cur_attr.get(k)==v for k,v in expected_attr.items()))
             if eq_changed or liab_changed or not attr_same:
+                wrote_meta = True
                 tx=self.store.transaction() if hasattr(self.store,'transaction') else nullcontext()
                 with tx:
                     if eq_changed:
@@ -780,11 +1105,14 @@ class HardLimits:
                         self.store.event('ACCOUNT_LIABILITY',{'assets':copy.deepcopy(snap_liabs)})
                     self.stops.add('account_liability')
         with risk_decimal_context(rounding=ROUND_CEILING):
-            threshold=min(self.drop,MAX_EQUITY_DROP_USD,dec(risk_settings(self.store)['max_equity_drop_usd']))
+            rs = pctx.get_risk_settings(self.store) if pctx is not None else risk_settings(self.store)
+            threshold=min(self.drop,MAX_EQUITY_DROP_USD,dec(rs['max_equity_drop_usd']))
             loss=None
             if self.program_scope:
                 try:
-                    if (require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+                    if pctx is not None:
+                        loss = pctx.get_program_proof(self.store, snapshot, self.clock(), readonly=True)
+                    elif (require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
                             and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'):
                         loss=require_program_proof(self.store,snapshot,self.clock(),readonly=True)
                     else:
@@ -801,6 +1129,12 @@ class HardLimits:
             # close an in-flight pair recursively from inside a send callback.
             self._persist_equity_halt(snapshot, breached, equities=equities, baseline=baseline,
                                       loss=loss, persist_unchanged=persist_unchanged)
+        elif (pctx is not None and ekey is not None and not wrote_meta
+                and not debts['blocking'] and not debts['external']
+                and defer_warn is None and meta('external_liability_active', False) is not True):
+            now_end = self.clock()
+            if pctx.equity_check_key(self, snapshot, now_end) == ekey:
+                pctx.store_clean_equity(ekey, (False, debts, loss), now_end)
         return (bool(breached), debts, loss) if return_details else bool(breached)
 
     def exposure(self,snapshot,intent=None):
@@ -1465,16 +1799,23 @@ class HardLimits:
             return
         with self.lock:
             self._sync_store_caches()
+            pctx = active_pair_read_ctx(self.store)
             owner = getattr(self.snapshot, '__self__', None)
-            if (send_latency_trim_enabled()
-                    and isinstance(owner, SnapshotCache)
-                    and getattr(self.snapshot, '__func__', None) is _ORIG_SNAPSHOT_CACHE_READ
-                    and method_unhooked(owner, 'read', _ORIG_SNAPSHOT_CACHE_READ)
-                    and method_unhooked(owner, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
-                    and self._check_order_readonly_snap_guards_ok()):
-                snapshot = owner.read_readonly()
-            else:
-                snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
+            ro_snap_ok = (
+                isinstance(owner, SnapshotCache)
+                and getattr(self.snapshot, '__func__', None) is _ORIG_SNAPSHOT_CACHE_READ
+                and method_unhooked(owner, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                and method_unhooked(owner, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                and self._check_order_readonly_snap_guards_ok()
+            )
+            snapshot = None
+            if pctx is not None and ro_snap_ok:
+                snapshot = pctx.get_snapshot(owner)
+            if snapshot is None:
+                if send_latency_trim_enabled() and ro_snap_ok:
+                    snapshot = owner.read_readonly()
+                else:
+                    snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
             reserved = intent.get('role') == 'hedge_open' and intent.get('reserved_hedge_authorized') is True
             pair=self.store.get_pair(intent['pair_id']) or {}
             stops_owner = self._stops_owner()
@@ -1532,7 +1873,7 @@ class HardLimits:
                                 raise ValueError('account_baseline_missing')
                         else:
                             equities = self.equities(snapshot)
-                            settings = risk_settings(self.store)
+                            settings = pctx.get_risk_settings(self.store) if pctx is not None else risk_settings(self.store)
                             threshold = min(self.drop, MAX_EQUITY_DROP_USD, dec(settings['max_equity_drop_usd']))
                             breached_venues = [v for v in equities if dec(baseline[v]) - dec(equities[v]) >= threshold]
                             if breached_venues:
@@ -1693,8 +2034,12 @@ class HardLimits:
                         else:
                             proof = None
                             if (is_program_scope or maker) and not reserved:
-                                proof = require_program_proof(self.store, snapshot, self.clock())
-                                settings = risk_settings(self.store) if settings is None else settings
+                                if pctx is not None:
+                                    proof = pctx.get_program_proof(self.store, snapshot, self.clock(), readonly=True)
+                                    settings = pctx.get_risk_settings(self.store) if settings is None else settings
+                                else:
+                                    proof = require_program_proof(self.store, snapshot, self.clock())
+                                    settings = risk_settings(self.store) if settings is None else settings
                             # 所有账本读取结束后再统一取时，复核账户快照 10s TTL、证明/锚点/资费窗口与全部使用币种 FX 新鲜度。
                             now_after = self.clock()
                             for coin in used_fx_coins:
@@ -2019,4 +2364,6 @@ _ORIG_HARD_LIMITS_EXPOSURE_READONLY = HardLimits.exposure_readonly
 _ORIG_HARD_LIMITS__EXPOSURE = HardLimits._exposure
 _ORIG_HARD_LIMITS_LIABILITIES = _ORIG_LIABILITIES = HardLimits.liabilities
 _ORIG_HARD_LIMITS_EXPOSURE = _ORIG_EXPOSURE = HardLimits.exposure
+_ORIG_HARD_LIMITS_RECORD_ZERO_USDC = HardLimits._record_zero_usdc_liabilities
+_ORIG_HARD_LIMITS_HANDLE_EXT_WARN = HardLimits._handle_external_liability_warning
 _ORIG_CHECK_ORDER = HardLimits.check_order

@@ -96,6 +96,11 @@ def fast_ownership_delta_enabled():
     return os.environ.get('CROSSEX_FAST_OWNERSHIP_DELTA', '0') != '0'
 
 
+def fast_pair_read_ctx_enabled():
+    """S6 双腿/同调用栈 PairReadCtx 只读输入复用开关（默认 '0' 关闭；设 '1' 开启，绝不跳过任何风控谓词）。"""
+    return os.environ.get('CROSSEX_FAST_PAIR_READ_CTX', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

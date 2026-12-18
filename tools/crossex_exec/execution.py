@@ -42,6 +42,7 @@ class Executor:
         self.checked_pair_gate = self.checked_release_gate = self.checked_order_gate = None
         self.batch_sent = lambda: False
         self.pair_risk_journal = None
+        self.pair_read_ctx = None
         self.pair_pool = None
         self.pending_writes={}
         self.owned={}
@@ -152,7 +153,9 @@ class Executor:
                 self.store.save_orders(fresh,'INTENT')
         if self.live and self.check_order and all(self.order(i['cid'])['state']=='INTENT' for i in intents):
             try:
-                with self.lock, self.pair_risk_journal() if self.pair_risk_journal else nullcontext():
+                with (self.lock,
+                      self.pair_risk_journal() if self.pair_risk_journal else nullcontext(),
+                      self.pair_read_ctx() if self.pair_read_ctx else nullcontext()):
                     for i in intents:
                         self.check_order(i)
             except Exception:
@@ -177,7 +180,8 @@ class Executor:
                 # Match save/flush/recover: executor lock precedes journal lock.
                 t_auth_enter = time.monotonic()
                 timing['authorize_enter_ms'] = round((t_auth_enter - t0) * 1000, 2)
-                with self.lock, self.store.lock:
+                with (self.lock, self.store.lock,
+                      self.pair_read_ctx() if self.pair_read_ctx else nullcontext()):
                     t_auth_lock = time.monotonic()
                     timing['lock_wait_ms'] = round((t_auth_lock - t_auth_enter) * 1000, 2)
                     failure = None

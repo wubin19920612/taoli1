@@ -2960,6 +2960,73 @@ class Store(PublicStore):
                 self._review_reads[cache_key] = version
             return version
 
+    def meta_revisions_probe(self, keys):
+        """S6 批量只读 meta 版本探针：单次校验 data_version/schema/triggers/txn 洁净性并批量返回 (rev, exists)。"""
+        if not keys:
+            return None
+        if any(k in PUBLIC_KEYS for k in keys):
+            return None
+        if (not method_unhooked(self, 'meta', _ORIG_STORE_META)
+                or not method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                or not method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                or not method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                or not method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                or not method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+                or not method_unhooked(self, 'meta_revisions_probe', _ORIG_STORE_META_REVISIONS_PROBE)):
+            return None
+        with self.lock:
+            self._ensure_not_poisoned()
+            if self.closed or self._rollback_poisoned:
+                return None
+            in_ro_snap = self._in_clean_read_snapshot()
+            clean_ro = (not self.db.in_transaction) or in_ro_snap
+            clean_txn = (
+                self._in_store_txn
+                and self.db.in_transaction
+                and self._trusted_write_depth == 0
+                and self._txn_start_changes == self._accounted_total_changes
+                and (self.db.total_changes - self._txn_start_changes == self._txn_trusted_changes)
+                and not any(k in self._txn_meta_dirty for k in keys)
+            )
+            if not (clean_ro or clean_txn):
+                return None
+            if clean_ro and self.db.total_changes != self._accounted_total_changes:
+                return None
+            if self._data_version_auth_denied_until:
+                if time.monotonic() < self._data_version_auth_denied_until:
+                    return None
+                self._data_version_auth_denied_until = 0.0
+            schema_key = self._meta_cache_schema_locked()
+            if schema_key is None or not self._meta_triggers_intact_locked(*schema_key):
+                return None
+            try:
+                dv_row = self.db.execute('SELECT data_version FROM pragma_data_version').fetchone()
+            except sqlite3.DatabaseError as err:
+                if self._is_auth_denied_error(err):
+                    self._data_version_auth_denied_until = time.monotonic() + 1.0
+                return None
+            if dv_row is None or type(dv_row[0]) is not int:
+                return None
+            dv = dv_row[0]
+            if in_ro_snap and dv != self._last_data_version:
+                return None
+            ph = ','.join('?' for _ in keys)
+            rev_map = dict(self.db.execute(
+                f'SELECT key, rev FROM main.meta_revision WHERE key IN ({ph})', keys
+            ).fetchall())
+            exists_set = {
+                r[0] for r in self.db.execute(
+                    f'SELECT key FROM main.meta WHERE key IN ({ph})', keys
+                ).fetchall()
+            }
+            return (dv, schema_key, tuple((rev_map.get(k, 0), k in exists_set) for k in keys))
+
+    def pairs_version_fast(self):
+        """S6 pairs 表只读版本探针：在锁内校验 pairs 版本，写事务脏态/异常一律返回 None。"""
+        with self.lock:
+            self._ensure_not_poisoned()
+            return self._table_cache_version_locked('pairs')
+
     def meta_if_changed(self, key, known_rev, default=None):
         """Return a detached value only when the caller's revision is obsolete."""
         if key in PUBLIC_KEYS or not method_unhooked(self, 'meta', _ORIG_STORE_META):
@@ -6026,3 +6093,5 @@ _ORIG_STORE_GET_OPEN_SLOT = Store.get_open_slot
 _ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS = Store.cached_exposure_raw_rows
 _ORIG_STORE_ORDERS_DELTA_SINCE = Store.orders_delta_since
 _ORIG_STORE_JOURNAL_FILL_FP = Store.journal_fill_fp
+_ORIG_STORE_META_REVISIONS_PROBE = Store.meta_revisions_probe
+_ORIG_STORE_PAIRS_VERSION_FAST = Store.pairs_version_fast
