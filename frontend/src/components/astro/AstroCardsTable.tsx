@@ -1,0 +1,593 @@
+import { EditOutlined, ExclamationCircleOutlined, EyeOutlined, SyncOutlined } from "@ant-design/icons";
+import { Button, Popconfirm, Progress, Space, Switch, Table, Tag, Tooltip, Typography, message, theme } from "antd";
+import type { ColumnsType } from "antd/es/table";
+import { useEffect, useState } from "react";
+
+import {
+  commitWebAstroCard,
+  createIdempotencyKey,
+  previewWebAstroCard,
+  reconcileWebAstroOp,
+  type CardToggleField,
+  type WebAstroCard,
+  type WebAstroCardCommitResponse,
+  type WebAstroCardPreviewResponse,
+  type WebAstroCardToggleInput,
+  type WebAstroSwitchStatus,
+} from "../../api/astroCards";
+import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
+import {
+  adlLevelMeta,
+  formatCompactNum,
+  formatCountdown,
+  formatPct,
+  formatUsdt,
+  isL0Toggle,
+  liqLevelColor,
+  premiumSourceLabel,
+  stateTagMeta,
+  toggleFieldLabel,
+} from "./AstroCardFormatters";
+
+interface AstroCardsTableProps {
+  cards: WebAstroCard[];
+  loading?: boolean;
+  compact?: boolean;
+  switchStatus: WebAstroSwitchStatus | null;
+  highlightCardId?: string | null;
+  writeDisabledReason?: string | null;
+  fetchedAtMs?: number | null;
+  onEditCard: (card: WebAstroCard) => void;
+  onInspectCard: (card: WebAstroCard) => void;
+  onCardMutated: (card: WebAstroCard, meta?: { previousCard?: WebAstroCard; warning?: string | null }) => void;
+  onModalActiveChange?: (active: boolean) => void;
+}
+
+export function AstroCardsTable({
+  cards,
+  loading = false,
+  compact = false,
+  switchStatus,
+  highlightCardId,
+  writeDisabledReason,
+  fetchedAtMs,
+  onEditCard,
+  onInspectCard,
+  onCardMutated,
+  onModalActiveChange,
+}: AstroCardsTableProps) {
+  const { token } = theme.useToken();
+  const [tickNowMs, setTickNowMs] = useState<number>(() => Date.now());
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [togglePreview, setTogglePreview] = useState<WebAstroCardPreviewResponse | null>(null);
+  const [togglePayload, setTogglePayload] = useState<WebAstroCardToggleInput | undefined>(undefined);
+  const [toggleSourceCard, setToggleSourceCard] = useState<WebAstroCard | null>(null);
+
+  // 全局单定时器本地走表倒计时（1s 仅更新本表轻量文本，零网络请求）
+  useEffect(() => {
+    const id = window.setInterval(() => setTickNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    onModalActiveChange?.(togglePreview !== null);
+  }, [togglePreview, onModalActiveChange]);
+
+  const effectiveWritable = Boolean(switchStatus?.effective) && !writeDisabledReason;
+  const previewOnlyDryRun = Boolean(switchStatus?.dry_run_only) && !switchStatus?.effective && !writeDisabledReason;
+  const disabledReason = writeDisabledReason || switchStatus?.reason || "当前为只读模式";
+
+  const elapsedSinceFetchS =
+    fetchedAtMs !== null && fetchedAtMs !== undefined
+      ? Math.max(0, Math.floor((tickNowMs - fetchedAtMs) / 1000))
+      : 0;
+
+  const handleL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
+    if (!card.id) return;
+    const key = `${card.id}:${field}`;
+    setBusyKey(key);
+    try {
+      const currentVal = field === "status" ? card.status : field === "disableOpen" ? card.disable_open : card.disable_close;
+      const res = await commitWebAstroCard(card.id, {
+        kind: "control",
+        idempotency_key: createIdempotencyKey("l0"),
+        toggle: { field, value: nextValue },
+        expected_value: currentVal,
+      });
+      if (res.warning) {
+        message.warning(res.warning, 6);
+      } else {
+        message.success(`${card.name}：${toggleFieldLabel(field)} 已更新`);
+      }
+      if (res.card) {
+        onCardMutated(res.card, { previousCard: card, warning: res.warning });
+      }
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : "快捷刹车提交失败");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleNonL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
+    if (!card.id) return;
+    const key = `${card.id}:${field}`;
+    setBusyKey(key);
+    try {
+      const toggle: WebAstroCardToggleInput = { field, value: nextValue };
+      const prev = await previewWebAstroCard(card.id, { kind: "control", toggle });
+      if (!prev.changed) {
+        message.info("远端开关状态已与目标一致");
+        onCardMutated(prev.card, { previousCard: card });
+        return;
+      }
+      setToggleSourceCard(card);
+      setTogglePayload(toggle);
+      setTogglePreview(prev);
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : "预览开关变更失败");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleReconcile = async (card: WebAstroCard) => {
+    if (!card.unresolved_op_id) return;
+    const key = `rec:${card.id}`;
+    setBusyKey(key);
+    try {
+      const res = await reconcileWebAstroOp(card.unresolved_op_id);
+      message.info(`对账结果（${res.status}）：${res.message}`);
+      if (res.card) {
+        onCardMutated(res.card, { previousCard: card });
+      }
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : "只读对账失败");
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const renderSwitchControl = (
+    card: WebAstroCard,
+    field: CardToggleField,
+    checked: boolean,
+    shortLabel: string
+  ) => {
+    const nextValue = !checked;
+    const isL0 = isL0Toggle(card, field, nextValue);
+    // 存在 unknown 未决操作时，仅允许 L0 禁开穿透，其余开关禁用并引导对账
+    const blockedByUnknown = card.has_unresolved_op && !isL0;
+    const canInteract = (effectiveWritable || (previewOnlyDryRun && !isL0)) && !blockedByUnknown && Boolean(card.id);
+    const tip = blockedByUnknown
+      ? "本卡存在未决操作，请先点击「同步对账」（仅 L0 禁开刹车可用）"
+      : !canInteract
+        ? disabledReason
+        : isL0
+          ? `L0 快捷刹车：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`
+          : `点击进入差异预览与分级确认：${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}`;
+
+    const sw = (
+      <Switch
+        size="small"
+        aria-label={`${card.name}-${shortLabel}`}
+        checked={checked}
+        loading={busyKey === `${card.id}:${field}`}
+        disabled={!canInteract}
+        onChange={() => {
+          if (!isL0) {
+            void handleNonL0Toggle(card, field, nextValue);
+          }
+        }}
+      />
+    );
+
+    return (
+      <Tooltip title={tip}>
+        <Space size={4} style={{ display: "inline-flex", alignItems: "center" }}>
+          <Typography.Text type="secondary" style={{ fontSize: 11, minWidth: 24 }}>
+            {shortLabel}
+          </Typography.Text>
+          {isL0 && canInteract ? (
+            <Popconfirm
+              title={`确认立即执行 L0 刹车：${card.name} ${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}？`}
+              okText="立即刹车"
+              cancelText="取消"
+              onConfirm={() => void handleL0Toggle(card, field, nextValue)}
+            >
+              <span>{sw}</span>
+            </Popconfirm>
+          ) : (
+            sw
+          )}
+        </Space>
+      </Tooltip>
+    );
+  };
+
+  const fullColumns: ColumnsType<WebAstroCard> = [
+    {
+      title: "卡片 / 路由",
+      key: "identity",
+      width: compact ? 180 : 210,
+      fixed: compact ? undefined : "left",
+      render: (_, card) => {
+        const st = stateTagMeta(card.state);
+        return (
+          <Space direction="vertical" size={2}>
+            <Space size={4} wrap>
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0, height: "auto", fontWeight: 600 }}
+                onClick={() => onInspectCard(card)}
+              >
+                {card.name || "(未命名)"}
+              </Button>
+              <Tag style={{ margin: 0 }}>{card.type}</Tag>
+              <Tag color={st.color} style={{ margin: 0 }}>
+                {st.label}
+              </Tag>
+            </Space>
+            <Space size={4} wrap>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                {card.venue_a} → {card.venue_b}
+              </Typography.Text>
+              {card.route_variant === "gc" ? (
+                <Tag color="purple" style={{ margin: 0, fontSize: 10 }}>
+                  GC
+                </Tag>
+              ) : null}
+              {card.dex_a && card.dex_a !== "main" ? (
+                <Tag color="geekblue" style={{ margin: 0, fontSize: 10 }}>
+                  A:{card.dex_a}
+                </Tag>
+              ) : null}
+              {card.dex_b && card.dex_b !== "main" ? (
+                <Tag color="geekblue" style={{ margin: 0, fontSize: 10 }}>
+                  B:{card.dex_b}
+                </Tag>
+              ) : null}
+            </Space>
+            {card.has_unresolved_op || card.leg_imbalance || card.stale ? (
+              <Space size={4} wrap>
+                {card.has_unresolved_op ? (
+                  <Tag icon={<ExclamationCircleOutlined />} color="error" style={{ margin: 0, fontSize: 10 }}>
+                    未决需对账
+                  </Tag>
+                ) : null}
+                {card.leg_imbalance ? (
+                  <Tag color="red" style={{ margin: 0, fontSize: 10 }}>
+                    单腿失衡
+                  </Tag>
+                ) : null}
+                {card.stale ? (
+                  <Tooltip title={card.metric_error || "行情快照已过期"}>
+                    <Tag color="warning" style={{ margin: 0, fontSize: 10 }}>
+                      行情旧
+                    </Tag>
+                  </Tooltip>
+                ) : null}
+              </Space>
+            ) : null}
+          </Space>
+        );
+      },
+    },
+    {
+      title: "三开关控制",
+      key: "switches",
+      width: 112,
+      render: (_, card) => (
+        <Space direction="vertical" size={2}>
+          {renderSwitchControl(card, "status", card.status, "启用")}
+          {renderSwitchControl(card, "disableOpen", card.disable_open, "禁开")}
+          {renderSwitchControl(card, "disableClose", card.disable_close, "禁平")}
+        </Space>
+      ),
+    },
+    {
+      title: "仓位 / 均价 / 占用率",
+      key: "position",
+      width: compact ? 175 : 200,
+      render: (_, card) => (
+        <Space direction="vertical" size={2} style={{ width: "100%" }}>
+          <Space size={6} wrap>
+            <Typography.Text strong={card.holding}>
+              {card.holding ? formatUsdt(card.notional_usdt, 1) : "空仓"}
+            </Typography.Text>
+            {card.unrealized_usdt !== null ? (
+              <Typography.Text
+                style={{
+                  fontSize: 12,
+                  color: card.unrealized_usdt >= 0 ? token.colorSuccess : token.colorError,
+                }}
+              >
+                浮盈 {card.unrealized_usdt >= 0 ? "+" : ""}
+                {card.unrealized_usdt.toFixed(2)} U
+              </Typography.Text>
+            ) : null}
+          </Space>
+          {card.holding ? (
+            <>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                A: {formatCompactNum(card.qty_a, 3)} @ {formatCompactNum(card.avg_open_a, 4)} ({formatUsdt(card.leg_a_notional, 0)})
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                B: {formatCompactNum(card.qty_b, 3)} @ {formatCompactNum(card.avg_open_b, 4)} ({formatUsdt(card.leg_b_notional, 0)})
+              </Typography.Text>
+            </>
+          ) : null}
+          {card.utilization_pct !== null ? (
+            <Tooltip title="单腿口径占用率 = max(买腿成本名义, 卖腿成本名义) / 总仓位上限">
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Progress
+                  percent={Math.min(100, Math.round(card.utilization_pct))}
+                  size="small"
+                  showInfo={false}
+                  style={{ width: 70, margin: 0 }}
+                  strokeColor={card.utilization_pct >= 90 ? token.colorError : token.colorPrimary}
+                />
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  {card.utilization_pct.toFixed(0)}% (单腿)
+                </Typography.Text>
+              </div>
+            </Tooltip>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: "开清条件 vs 实开实清",
+      key: "spreads",
+      width: compact ? 165 : 185,
+      render: (_, card) => (
+        <Space direction="vertical" size={2}>
+          <Tooltip
+            title={
+              card.ratio_mode
+                ? `比值卡换算链：基准 ${card.regression_value ?? "—"} / 倍率 ${card.rate_multiply ?? "1"} / 原始开=${card.raw_open_position ?? "—"} 清=${card.raw_close_position ?? "—"}`
+                : `原始值：开=${card.raw_open_position ?? "—"} / 清=${card.raw_close_position ?? "—"}`
+            }
+          >
+            <div style={{ fontSize: 12 }}>
+              条件：<strong>{card.open_auto ? formatPct(card.open_condition_pct) : "不自动"}</strong> /{" "}
+              <strong>{card.close_auto ? formatPct(card.close_condition_pct) : "不自动"}</strong>
+            </div>
+          </Tooltip>
+          <div style={{ fontSize: 12 }}>
+            实盘：
+            <Typography.Text
+              style={{
+                color:
+                  card.gap_to_open !== null && card.gap_to_open >= 0
+                    ? token.colorSuccess
+                    : undefined,
+              }}
+            >
+              {formatPct(card.open_spread_now)}
+            </Typography.Text>{" "}
+            / {formatPct(card.close_spread_now)}
+          </div>
+          {card.gap_to_open !== null || card.gap_to_close !== null ? (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              距开 {formatPct(card.gap_to_open, 2, true)} · 距清 {formatPct(card.gap_to_close, 2, true)}
+            </Typography.Text>
+          ) : null}
+        </Space>
+      ),
+    },
+    {
+      title: "上限 / 单笔 / 杠杆",
+      key: "limits",
+      width: 150,
+      render: (_, card) => (
+        <Space direction="vertical" size={2}>
+          <div style={{ fontSize: 12 }}>
+            总上限：<strong>{formatUsdt(card.max_trade_usdt, 0)}</strong>
+          </div>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            单笔：{formatCompactNum(card.min_notional, 0)}~{formatCompactNum(card.max_notional, 0)} U
+          </Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            杠杆：{card.leverage ?? "—"}x
+          </Typography.Text>
+        </Space>
+      ),
+    },
+    ...(!compact
+      ? [
+          {
+            title: "溢价指数",
+            key: "premium",
+            width: 125,
+            render: (_: unknown, card: WebAstroCard) => (
+              <Space direction="vertical" size={2}>
+                <Tooltip title={`A腿来源：${premiumSourceLabel(card.premium_source_a)}`}>
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    A: {formatPct(card.premium_pct_a, 3, true)}
+                  </Typography.Text>
+                </Tooltip>
+                <Tooltip title={`B腿来源：${premiumSourceLabel(card.premium_source_b)}`}>
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    B: {formatPct(card.premium_pct_b, 3, true)}
+                  </Typography.Text>
+                </Tooltip>
+              </Space>
+            ),
+          },
+        ]
+      : []),
+    {
+      title: "费率 / 倒计时",
+      key: "funding",
+      width: compact ? 135 : 150,
+      render: (_, card) => {
+        const liveCountdown =
+          card.next_settlement_in_s !== null
+            ? Math.max(0, card.next_settlement_in_s - elapsedSinceFetchS)
+            : null;
+        return (
+          <Space direction="vertical" size={2}>
+            <div style={{ fontSize: 12 }}>
+              净差：
+              <Typography.Text
+                strong
+                style={{
+                  color:
+                    card.funding_diff_pct === null
+                      ? undefined
+                      : card.funding_diff_pct >= 0
+                        ? token.colorSuccess
+                        : token.colorError,
+                }}
+              >
+                {formatPct(card.funding_diff_pct, 3, true)}
+              </Typography.Text>
+            </div>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              A {formatPct(card.funding_rate_a, 3, true)}({card.funding_interval_h_a ?? "—"}h) / B{" "}
+              {formatPct(card.funding_rate_b, 3, true)}({card.funding_interval_h_b ?? "—"}h)
+            </Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              结算：{formatCountdown(liveCountdown)}
+            </Typography.Text>
+          </Space>
+        );
+      },
+    },
+    {
+      title: "强平(估) / ADL 代理",
+      key: "risk",
+      width: compact ? 155 : 175,
+      render: (_, card) => {
+        const liqColor = liqLevelColor(card.risk.liq_level);
+        const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
+        return (
+          <Space direction="vertical" size={2}>
+            <Tooltip title={card.risk.liq_note}>
+              <div>
+                {card.risk.worst_liq_dist_pct === null ? (
+                  <Typography.Text type="secondary" italic style={{ fontSize: 12 }}>
+                    — (理论估)
+                  </Typography.Text>
+                ) : card.risk.worst_liq_dist_pct <= 0 ? (
+                  <Tag color="red" style={{ margin: 0 }}>
+                    理论已穿透，请核对交易所
+                  </Tag>
+                ) : (
+                  <Typography.Text
+                    italic
+                    type={liqColor ? undefined : "secondary"}
+                    style={{
+                      fontSize: 12,
+                      color:
+                        liqColor === "red"
+                          ? token.colorError
+                          : liqColor === "orange"
+                            ? token.colorWarning
+                            : undefined,
+                    }}
+                  >
+                    ≈ {card.risk.worst_liq_dist_pct.toFixed(1)}% (理论估)
+                  </Typography.Text>
+                )}
+              </div>
+            </Tooltip>
+            <Tooltip
+              title={`${card.risk.adl_proxy_note}${card.risk.adl_proxy_drivers.length ? ` 驱动：${card.risk.adl_proxy_drivers.join("、")}` : ""}`}
+            >
+              <Space size={4}>
+                <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                  ADL代理
+                </Typography.Text>
+                <Tag color={adlMeta.color} style={{ margin: 0, fontSize: 10 }}>
+                  {adlMeta.label}
+                  {card.risk.adl_proxy_score !== null ? ` ${card.risk.adl_proxy_score.toFixed(0)}` : ""}
+                </Tag>
+              </Space>
+            </Tooltip>
+          </Space>
+        );
+      },
+    },
+    {
+      title: "操作",
+      key: "actions",
+      width: compact ? 132 : 148,
+      fixed: compact ? undefined : "right",
+      render: (_, card) => (
+        <Space size={4} wrap>
+          {card.has_unresolved_op && card.unresolved_op_id ? (
+            <Button
+              size="small"
+              danger
+              icon={<SyncOutlined />}
+              loading={busyKey === `rec:${card.id}`}
+              onClick={() => void handleReconcile(card)}
+            >
+              同步对账
+            </Button>
+          ) : (
+            <Tooltip title={effectiveWritable || previewOnlyDryRun ? "修改卡片参数" : disabledReason}>
+              <Button
+                size="small"
+                type="primary"
+                ghost
+                icon={<EditOutlined />}
+                disabled={(!effectiveWritable && !previewOnlyDryRun) || !card.id}
+                onClick={() => onEditCard(card)}
+              >
+                改参数
+              </Button>
+            </Tooltip>
+          )}
+          <Button size="small" icon={<EyeOutlined />} onClick={() => onInspectCard(card)} aria-label={`详情-${card.name}`} />
+        </Space>
+      ),
+    },
+  ];
+
+  return (
+    <>
+      <Table
+        size="small"
+        loading={loading}
+        pagination={compact ? false : { pageSize: 30, showSizeChanger: true, pageSizeOptions: [20, 30, 50, 100] }}
+        scroll={{ x: compact ? 1050 : 1450 }}
+        rowKey={(c) => c.id || `${c.name}-${c.type}-${c.buy_ex}-${c.sell_ex}`}
+        rowClassName={(c) =>
+          highlightCardId && c.id === highlightCardId ? "astro-card-row-highlight" : ""
+        }
+        columns={fullColumns}
+        dataSource={cards}
+      />
+
+      <AstroCardConfirmModal
+        open={togglePreview !== null}
+        preview={togglePreview}
+        toggle={togglePayload}
+        onCancel={() => {
+          setTogglePreview(null);
+          setTogglePayload(undefined);
+          setToggleSourceCard(null);
+        }}
+        onPreviewReplaced={(next) => setTogglePreview(next)}
+        onCardSynced={(synced) => onCardMutated(synced, { previousCard: toggleSourceCard ?? undefined })}
+        onSuccess={(res: WebAstroCardCommitResponse) => {
+          if (res.warning) {
+            message.warning(res.warning, 6);
+          } else {
+            message.success(`${togglePreview?.card_name ?? "卡片"} 开关已更新`);
+          }
+          if (res.card) {
+            onCardMutated(res.card, { previousCard: toggleSourceCard ?? undefined, warning: res.warning });
+          }
+          setTogglePreview(null);
+          setTogglePayload(undefined);
+          setToggleSourceCard(null);
+        }}
+      />
+    </>
+  );
+}

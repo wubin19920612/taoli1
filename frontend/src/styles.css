@@ -8304,3 +8304,12 @@ html.taoli-theme-dark ::-webkit-scrollbar-track {
     background: #16223a;
   }
 }
+
+/* Astro 卡片管控：新建/定位卡片高亮行（兼容暗夜/低调/原配色） */
+.astro-card-row-highlight > td {
+  background: rgba(16, 185, 129, 0.12) !important;
+}
+
+.app-shell-dark .astro-card-row-highlight > td {
+  background: rgba(16, 185, 129, 0.18) !important;
+}

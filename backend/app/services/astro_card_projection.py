@@ -1,0 +1,486 @@
+"""Web Astro 卡片只读投影层（单请求纯内存计算，零额外 HTTP，零 ccxt）。
+
+复用 mobile_summary.py 的底层行情解析与价差纯函数，并扩展：
+- 双腿成本/现价名义拆分与单腿口径占用率
+- 溢价指数与来源分级
+- 实时费率、净小时费率与最近结算倒计时
+- 多/空方向逐仓理论强平缓冲估算（显式标「理论估」）
+- 市场级 ADL 启发式代理（代入卡面杠杆，显式标「市场代理」）
+"""
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from math import isfinite
+from time import monotonic
+from types import SimpleNamespace
+from typing import Any
+
+from app.api.routes_instruments import _market_age_seconds, _risk_settings
+from app.models.funding_arbitrage import FundingArbitrageSettings
+from app.models.market import MarketSnapshot, MarketType
+from app.models.web_astro_cards import (
+    AdlLevel,
+    LiqLevel,
+    PremiumSource,
+    WebAstroCard,
+    WebAstroCardRiskMetrics,
+)
+from app.services.astro_card_core import config_fingerprint, is_infinity_raw
+from app.services.astro_thresholds import effective_ratio_scale
+from app.services.funding_arbitrage import _adl_level, _adl_risk_score
+from app.services.mobile_summary import (
+    EXCHANGE_LABELS,
+    _card_leg_dex,
+    card_amounts,
+    condition,
+    difference,
+    executable_price,
+    legs_for,
+    market_lookup,
+    number,
+    positive,
+    ratio_mode,
+    spread_pct,
+    text_field,
+)
+
+
+def build_market_lookup_from_state(app_state: Any, risk_settings: Any):
+    """无需 FastAPI Request 即可构造与 mobile_summary 完全同源的行情查找函数。"""
+    store = getattr(app_state, "snapshot_store", None)
+    if store is None:
+        return lambda _leg: []
+    fake_request = SimpleNamespace(app=SimpleNamespace(state=app_state))
+    return market_lookup(fake_request, risk_settings)
+
+
+async def load_risk_settings_from_state(app_state: Any):
+    fake_request = SimpleNamespace(app=SimpleNamespace(state=app_state))
+    return await _risk_settings(fake_request)
+
+
+def _premium_metric(market: MarketSnapshot | None) -> tuple[float | None, PremiumSource]:
+    if market is None:
+        return None, "missing"
+    if market.market_type == MarketType.SPOT:
+        return 0.0, "spot_zero"
+    if market.premium_index_pct is not None and isfinite(market.premium_index_pct):
+        return round(float(market.premium_index_pct), 4), "native"
+    mark = positive(market.mark_price)
+    index = positive(market.index_price)
+    if mark is not None and index is not None:
+        return round((mark - index) / index * 100.0, 4), "mark_index_calc"
+    return None, "missing"
+
+
+def _hourly_funding_pct(market: MarketSnapshot | None) -> float | None:
+    if market is None:
+        return None
+    if market.market_type == MarketType.SPOT:
+        return 0.0
+    rate = market.funding_rate_pct
+    interval = market.funding_interval_hours
+    if rate is None or not isfinite(rate) or interval is None or interval <= 0:
+        return None
+    return float(rate) / float(interval)
+
+
+def _mark_price(market: MarketSnapshot | None, fallback_side: str) -> float | None:
+    if market is None:
+        return None
+    val = positive(market.mark_price)
+    if val is not None:
+        return val
+    return executable_price(market, fallback_side)
+
+
+def _build_risk_metrics(
+    *,
+    holding: bool,
+    leverage: int | None,
+    qty_a: float,
+    qty_b: float,
+    avg_a: float | None,
+    avg_b: float | None,
+    mark_a: float | None,
+    mark_b: float | None,
+    leg_a_is_future: bool,
+    leg_b_is_future: bool,
+    market_a: MarketSnapshot | None,
+    market_b: MarketSnapshot | None,
+    open_now: float | None,
+    close_now: float | None,
+    funding_diff: float | None,
+    est_mmr_pct: float,
+) -> WebAstroCardRiskMetrics:
+    mmr = est_mmr_pct / 100.0
+    liq_px_a = liq_px_b = None
+    liq_dist_a = liq_dist_b = None
+    usage_a = usage_b = None
+
+    if holding and leverage is not None and leverage >= 1:
+        denom = max(1.0 / float(leverage) - mmr, 1e-6)
+        # 腿 A：做多（买入腿）
+        if leg_a_is_future and qty_a > 0 and avg_a is not None and mark_a is not None:
+            liq_px_a = max(0.0, avg_a * (1.0 - 1.0 / float(leverage) + mmr))
+            liq_dist_a = round((mark_a - liq_px_a) / mark_a * 100.0, 2)
+            adverse_a = max(0.0, (avg_a - mark_a) / avg_a)
+            usage_a = round(min(999.0, max(0.0, adverse_a / denom * 100.0)), 1)
+        # 腿 B：做空（卖出腿）
+        if leg_b_is_future and qty_b > 0 and avg_b is not None and mark_b is not None:
+            liq_px_b = avg_b * (1.0 + 1.0 / float(leverage) - mmr)
+            liq_dist_b = round((liq_px_b - mark_b) / mark_b * 100.0, 2)
+            adverse_b = max(0.0, (mark_b - avg_b) / avg_b)
+            usage_b = round(min(999.0, max(0.0, adverse_b / denom * 100.0)), 1)
+
+    dists = [d for d in (liq_dist_a, liq_dist_b) if d is not None]
+    worst_liq = min(dists) if dists else None
+    liq_level: LiqLevel = "unknown"
+    if worst_liq is not None:
+        if worst_liq <= 0:
+            liq_level = "breached"
+        elif worst_liq < 5.0:
+            liq_level = "danger"
+        elif worst_liq < 15.0:
+            liq_level = "warn"
+        else:
+            liq_level = "safe"
+
+    # ADL 市场级代理：调用 funding_arbitrage._adl_risk_score/_adl_level，显式代入卡面杠杆
+    adl_score: float | None = None
+    adl_level: AdlLevel = "UNKNOWN"
+    adl_drivers: list[str] = []
+    if market_a is not None and market_b is not None:
+        eff_lev = leverage if (leverage is not None and leverage >= 1) else 1
+        fa_settings = FundingArbitrageSettings(leverage=eff_lev)
+        basis_width = (
+            abs(close_now - open_now)
+            if (open_now is not None and close_now is not None)
+            else 0.0
+        )
+        vols = [
+            v
+            for v in (positive(market_a.volume_24h_usdt), positive(market_b.volume_24h_usdt))
+            if v is not None
+        ]
+        min_vol = min(vols) if vols else None
+        score_raw = _adl_risk_score(
+            funding_diff,
+            basis_width,
+            min_vol,
+            market_a,
+            market_b,
+            fa_settings,
+        )
+        adl_score = round(float(score_raw), 1)
+        adl_level = _adl_level(score_raw, fa_settings)
+        # 输出人类可读驱动因子
+        if eff_lev >= 5:
+            adl_drivers.append(f"卡面杠杆 {eff_lev}x")
+        if basis_width >= 1.0:
+            adl_drivers.append(f"基差宽 {basis_width:.2f}%")
+        if funding_diff is not None and abs(funding_diff) >= 0.2:
+            adl_drivers.append(f"费率差 {funding_diff:+.3f}%")
+        if min_vol is None or min_vol < fa_settings.min_volume_24h_usdt:
+            adl_drivers.append("24h 成交额偏低")
+        for label, mkt in (("买腿", market_a), ("卖腿", market_b)):
+            mp, ip = positive(mkt.mark_price), positive(mkt.index_price)
+            if mp is not None and ip is not None:
+                dev = abs(mp - ip) / ip * 100.0
+                if dev >= 0.5:
+                    adl_drivers.append(f"{label}标指偏离 {dev:.2f}%")
+
+    liq_note = (
+        f"按单腿逐仓理论估算（假设 MMR≈{est_mmr_pct:.2f}%，不含资金费累计与阶梯 MMR）；"
+        "全仓或 gc-* 跨所账户受同账户其他仓位盈亏共享影响，真实强平价可能更高或更低，请以交易所实盘为准。"
+    )
+    return WebAstroCardRiskMetrics(
+        is_estimate=True,
+        mmr_assumption_pct=est_mmr_pct,
+        liq_px_a=round(liq_px_a, 8) if liq_px_a is not None else None,
+        liq_px_b=round(liq_px_b, 8) if liq_px_b is not None else None,
+        liq_dist_pct_a=liq_dist_a,
+        liq_dist_pct_b=liq_dist_b,
+        est_margin_usage_pct_a=usage_a,
+        est_margin_usage_pct_b=usage_b,
+        worst_liq_dist_pct=worst_liq,
+        liq_level=liq_level,
+        liq_note=liq_note,
+        adl_proxy_scope="market",
+        adl_proxy_score=adl_score,
+        adl_proxy_level=adl_level,
+        adl_proxy_drivers=adl_drivers,
+    )
+
+
+def project_web_astro_card(
+    pair: dict[str, Any],
+    lookup,
+    *,
+    now: datetime | None = None,
+    stale_after: float = 120.0,
+    est_mmr_pct: float = 1.0,
+    cache_age_ms: int | None = None,
+    unresolved_op_id: str | None = None,
+) -> WebAstroCard:
+    """将单张 Astro pair 与当前内存快照投影为完整 WebAstroCard。"""
+    current_now = now or datetime.now(UTC)
+    legs = legs_for(pair)
+    markets: list[MarketSnapshot | None] = []
+    fallback_markets: list[MarketSnapshot | None] = []
+    ages: list[float | None] = []
+    error = "" if legs else "无法从卡片名称识别两腿标的"
+    missing_fields: list[str] = []
+
+    for leg in legs:
+        candidates = [(row, _market_age_seconds(row, current_now)) for row in lookup(leg)]
+        selected = next(((row, age) for row, age in candidates if age <= stale_after), None)
+        markets.append(selected[0] if selected else None)
+        fallback_markets.append(candidates[0][0] if candidates else None)
+        ages.append(selected[1] if selected else min((age for _, age in candidates), default=None))
+        if not selected and not error:
+            venue = EXCHANGE_LABELS.get(leg.exchange, leg.exchange)
+            mtype = "现货" if leg.market_type == MarketType.SPOT else "永续"
+            error = f"未找到 {venue} {mtype}实时行情"
+
+    a, b = (markets[0], markets[1]) if len(markets) == 2 else (None, None)
+    fb_a, fb_b = (fallback_markets[0], fallback_markets[1]) if len(fallback_markets) == 2 else (None, None)
+
+    buy_ex = text_field(pair, "buyEx")
+    sell_ex = text_field(pair, "sellEx")
+    route_variant = (
+        "gc"
+        if buy_ex.strip().lower().startswith("gc-") or sell_ex.strip().lower().startswith("gc-")
+        else "native"
+    )
+    venue_a = EXCHANGE_LABELS.get(legs[0].exchange, buy_ex) if legs else buy_ex
+    venue_b = EXCHANGE_LABELS.get(legs[1].exchange, sell_ex) if len(legs) >= 2 else sell_ex
+
+    qty_a = abs(number(pair.get("aExPosition")) or 0.0)
+    qty_b = abs(number(pair.get("bExPosition")) or 0.0)
+    avg_a = positive(pair.get("avgOpenAExPrice"))
+    avg_b = positive(pair.get("avgOpenBExPrice"))
+    holding = bool(qty_a or qty_b)
+    leg_a_notional = qty_a * avg_a if avg_a is not None else None
+    leg_b_notional = qty_b * avg_b if avg_b is not None else None
+    notional = (leg_a_notional or 0.0) + (leg_b_notional or 0.0)
+    leg_imbalance = holding and (
+        not qty_a
+        or not qty_b
+        or (
+            leg_a_notional is not None
+            and leg_b_notional is not None
+            and abs(leg_a_notional - leg_b_notional) > 0.2 * max(leg_a_notional, leg_b_notional)
+        )
+    )
+
+    mark_a = _mark_price(a, "bid")
+    mark_b = _mark_price(b, "ask")
+    leg_a_mark_notional = qty_a * mark_a if (qty_a > 0 and mark_a is not None) else None
+    leg_b_mark_notional = qty_b * mark_b if (qty_b > 0 and mark_b is not None) else None
+
+    amounts = card_amounts(pair)
+    max_trade = amounts.get("max_trade_usdt")
+    max_single_leg_cost = max(leg_a_notional or 0.0, leg_b_notional or 0.0)
+    utilization_pct: float | None = None
+    if max_trade is not None and max_trade > 0:
+        utilization_pct = round(max_single_leg_cost / max_trade * 100.0, 2)
+
+    open_now = close_now = unrealized = None
+    scale_dec = effective_ratio_scale(pair)
+    if a and b:
+        buy_open, sell_open = executable_price(a, "ask"), executable_price(b, "bid")
+        buy_close, sell_close = executable_price(a, "bid"), executable_price(b, "ask")
+        if None in (buy_open, sell_open, buy_close, sell_close):
+            error = "实时行情缺少有效买卖价"
+            missing_fields.append("spread")
+        else:
+            if scale_dec is not None:
+                scale = 1.0
+                if ratio_mode(pair):
+                    scale = (
+                        float(scale_dec)
+                        * (positive(a.symbol_alias_price_multiplier) or 1.0)
+                        / (positive(b.symbol_alias_price_multiplier) or 1.0)
+                    )
+                open_now = round(spread_pct(buy_open, sell_open * scale), 4)
+                close_now = round(spread_pct(buy_close, sell_close * scale), 4)
+            if holding and (not qty_a or avg_a is not None) and (not qty_b or avg_b is not None):
+                fee_rate = (0.002, 0.0013, 0.0005)[
+                    sum(leg.exchange == "hyperliquid" for leg in legs)
+                ]
+                unrealized = round(
+                    (buy_close - (avg_a or 0.0)) * qty_a
+                    + ((avg_b or 0.0) - sell_close) * qty_b
+                    - notional * fee_rate,
+                    4,
+                )
+    else:
+        missing_fields.append("market_snapshot")
+
+    if scale_dec is None:
+        error = "卡片倍率配置异常"
+
+    enabled = bool(pair.get("status"))
+    disable_open = bool(pair.get("disableOpen"))
+    disable_close = bool(pair.get("disableClose"))
+    state: Any = "running"
+    if not enabled:
+        state = "paused"
+    elif disable_close:
+        state = "close_disabled"
+    elif disable_open:
+        state = "open_disabled"
+
+    raw_open = pair.get("openPosition")
+    raw_close = pair.get("closePosition")
+    open_cond = None if is_infinity_raw(raw_open) else condition(pair, "openPosition")
+    close_cond = None if is_infinity_raw(raw_close) else condition(pair, "closePosition")
+    open_auto = open_cond is not None and abs(open_cond) < 100
+    close_auto = close_cond is not None and abs(close_cond) < 100
+
+    prem_a, prem_src_a = _premium_metric(a)
+    prem_b, prem_src_b = _premium_metric(b)
+    if prem_src_a == "missing" or prem_src_b == "missing":
+        missing_fields.append("premium_index")
+
+    funding_a = a.funding_rate_pct if a else None
+    funding_b = b.funding_rate_pct if b else None
+    cost_a = 0.0 if a and a.market_type == MarketType.SPOT else funding_a
+    income_b = 0.0 if b and b.market_type == MarketType.SPOT else funding_b
+    funding_diff = difference(income_b, cost_a)
+    if funding_diff is not None:
+        funding_diff = round(funding_diff, 5)
+
+    hourly_a = _hourly_funding_pct(a)
+    hourly_b = _hourly_funding_pct(b)
+    net_hourly = round(hourly_b - hourly_a, 6) if (hourly_a is not None and hourly_b is not None) else None
+
+    next_at_a = a.funding_next_time if a else None
+    next_at_b = b.funding_next_time if b else None
+    settlement_candidates: list[int] = []
+    for dt in (next_at_a, next_at_b):
+        if dt is not None:
+            dt_utc = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+            delta = int((dt_utc - current_now).total_seconds())
+            if delta >= 0:
+                settlement_candidates.append(delta)
+    next_settlement_in_s = min(settlement_candidates) if settlement_candidates else None
+
+    snapshot_age_s = max(ages) if ages and None not in ages else None
+    stale = bool(error) or (snapshot_age_s is not None and snapshot_age_s > stale_after)
+
+    risk = _build_risk_metrics(
+        holding=holding,
+        leverage=amounts.get("leverage"),
+        qty_a=qty_a,
+        qty_b=qty_b,
+        avg_a=avg_a,
+        avg_b=avg_b,
+        mark_a=mark_a,
+        mark_b=mark_b,
+        leg_a_is_future=(legs[0].market_type == MarketType.FUTURE) if legs else False,
+        leg_b_is_future=(legs[1].market_type == MarketType.FUTURE) if len(legs) >= 2 else False,
+        market_a=a,
+        market_b=b,
+        open_now=open_now,
+        close_now=close_now,
+        funding_diff=funding_diff,
+        est_mmr_pct=est_mmr_pct,
+    )
+
+    realized = (
+        number(pair.get("realizedProfit"))
+        if positive(pair.get("avgCloseAExPrice")) and positive(pair.get("avgCloseBExPrice"))
+        else None
+    )
+
+    return WebAstroCard(
+        id=text_field(pair, "id", None),
+        name=text_field(pair, "name"),
+        type=text_field(pair, "type", "FF"),
+        buy_ex=buy_ex,
+        sell_ex=sell_ex,
+        venue_a=venue_a,
+        venue_b=venue_b,
+        route_variant=route_variant,
+        symbol_a=legs[0].symbol if legs else None,
+        symbol_b=legs[1].symbol if len(legs) >= 2 else None,
+        raw_symbol_a=a.raw_symbol if a else None,
+        raw_symbol_b=b.raw_symbol if b else None,
+        dex_a=_card_leg_dex(legs[0], a, fb_a) if legs else None,
+        dex_b=_card_leg_dex(legs[1], b, fb_b) if len(legs) >= 2 else None,
+        status=enabled,
+        disable_open=disable_open,
+        disable_close=disable_close,
+        state=state,
+        holding=holding,
+        leg_imbalance=leg_imbalance,
+        open_condition_pct=round(open_cond, 4) if open_cond is not None else None,
+        close_condition_pct=round(close_cond, 4) if close_cond is not None else None,
+        open_auto=open_auto,
+        close_auto=close_auto,
+        raw_open_position=None if raw_open is None else str(raw_open),
+        raw_close_position=None if raw_close is None else str(raw_close),
+        ratio_mode=ratio_mode(pair),
+        regression_value=None if pair.get("regressionValue") is None else str(pair.get("regressionValue")),
+        rate_multiply=None if pair.get("rateMultiply") is None else str(pair.get("rateMultiply")),
+        effective_ratio_scale=str(scale_dec) if scale_dec is not None else None,
+        open_spread_now=open_now,
+        close_spread_now=close_now,
+        gap_to_open=round(difference(open_now, open_cond), 4)
+        if (open_auto and open_now is not None and open_cond is not None)
+        else None,
+        gap_to_close=round(difference(close_cond, close_now), 4)
+        if (close_auto and close_now is not None and close_cond is not None)
+        else None,
+        qty_a=qty_a,
+        qty_b=qty_b,
+        avg_open_a=avg_a,
+        avg_open_b=avg_b,
+        mark_price_a=mark_a,
+        mark_price_b=mark_b,
+        leg_a_notional=round(leg_a_notional, 2) if leg_a_notional is not None else None,
+        leg_b_notional=round(leg_b_notional, 2) if leg_b_notional is not None else None,
+        leg_a_mark_notional=round(leg_a_mark_notional, 2) if leg_a_mark_notional is not None else None,
+        leg_b_mark_notional=round(leg_b_mark_notional, 2) if leg_b_mark_notional is not None else None,
+        notional_usdt=round(notional, 2),
+        utilization_pct=utilization_pct,
+        max_trade_usdt=max_trade,
+        min_notional=amounts.get("min_notional"),
+        max_notional=amounts.get("max_notional"),
+        leverage=amounts.get("leverage"),
+        unrealized_usdt=unrealized,
+        astro_profit=number(pair.get("profit")),
+        realized_profit=realized,
+        premium_pct_a=prem_a,
+        premium_pct_b=prem_b,
+        premium_source_a=prem_src_a,
+        premium_source_b=prem_src_b,
+        funding_rate_a=funding_a,
+        funding_rate_b=funding_b,
+        funding_diff_pct=funding_diff,
+        funding_interval_h_a=a.funding_interval_hours if a else None,
+        funding_interval_h_b=b.funding_interval_hours if b else None,
+        net_funding_hourly_pct=net_hourly,
+        next_funding_at_a=next_at_a,
+        next_funding_at_b=next_at_b,
+        next_settlement_in_s=next_settlement_in_s,
+        risk=risk,
+        config_fingerprint=config_fingerprint(pair),
+        has_unresolved_op=bool(unresolved_op_id),
+        unresolved_op_id=unresolved_op_id,
+        snapshot_age_s=round(snapshot_age_s, 1) if snapshot_age_s is not None else None,
+        cache_age_ms=cache_age_ms,
+        stale=stale,
+        metric_error=error,
+        missing_fields=missing_fields,
+    )
+
+
+def compute_pairs_cache_age_ms(astro_client: Any) -> int | None:
+    cached_at = getattr(astro_client, "_pairs_cached_at", None)
+    cache_val = getattr(astro_client, "_pairs_cache", None)
+    if cache_val is None or not isinstance(cached_at, (int, float)) or cached_at <= 0:
+        return None
+    return max(0, int((monotonic() - float(cached_at)) * 1000))

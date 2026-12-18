@@ -1,4 +1,5 @@
 import { sessionFetch } from "./auth";
+import type { WebAstroCard, WebAstroSwitchStatus } from "./astroCards";
 import { ApiError } from "./client";
 import type { MarketType } from "./types";
 
@@ -518,6 +519,7 @@ export interface AstroExistingCardBrief {
   closePosition?: string | number | null;
   aExPosition?: string | number | null;
   bExPosition?: string | number | null;
+  web_card?: WebAstroCard | null;
 }
 
 export interface AstroConflictPreview {
@@ -534,6 +536,7 @@ export interface TriageAstroContextBlock {
   same_symbol_cards: AstroExistingCardBrief[];
   conflict_preview: AstroConflictPreview | null;
   recommended_params: RecommendedAstroParams | null;
+  web_control_switch?: WebAstroSwitchStatus | null;
 }
 
 export interface TriageOpenGateLeg {

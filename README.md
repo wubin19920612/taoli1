@@ -176,6 +176,10 @@ positions use local percent divided by 100. `FR` positions use the equivalent pr
 `(200 + spread_pct) / (200 - spread_pct)`, with `regressionValue=1`, `rateMultiply=1`, and the
 matching `aHlDex`/`bHlDex` field for Hyperliquid perp DEX markets.
 
+### Web / Desktop Astro 卡片管控
+
+支持在网页与桌面端「Astro 卡片」菜单页及一屏研判底部原地查看、修改参数并控制 Astro 卡片（默认全只读，需显式配置 `WEB_ASTRO_CARD_CONTROL_ENABLED=true`、关闭 `ASTRO_DRY_RUN_ONLY` 并在界面开启运行时开关；从网页开启实盘开仓还需 `WEB_ASTRO_ALLOW_ENABLE_LIVE=true`）。完整配置项、并发防呆、审计对账与灰度指南见 `docs/web-astro-card-control.md`。
+
 ## 安全边界
 
 这个项目只做监控和提醒，不接入私有交易接口，不做自动下单，不提供绕过监管或开户入金规避方案。告警结果只是信号，实际交易前需要人工确认盘口深度、提现/转账限制、合约规则、资金费率结算时间和交易所风控。

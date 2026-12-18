@@ -471,7 +471,8 @@ class TriageDossierService:
             if last_force is not None and (now_mono - last_force) < _FORCE_REFRESH_COOLDOWN_SECONDS:
                 cached = self._cache.get(cache_key)
                 if cached is not None:
-                    return self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
+                    dossier = self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
+                    return await self._attach_web_card_live_state(dossier, app_state)
             self._last_force_refresh[cache_key] = now_mono
             self._last_force_refresh.move_to_end(cache_key)
             while len(self._last_force_refresh) > _DOSSIER_CACHE_MAX_ENTRIES:
@@ -480,11 +481,13 @@ class TriageDossierService:
             cached = self._cache.get(cache_key)
             if cached is not None and (now_mono - cached[0]) < self._cache_ttl:
                 self._cache.move_to_end(cache_key)
-                return self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
+                dossier = self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
+                return await self._attach_web_card_live_state(dossier, app_state)
             existing_flight = self._in_flight.get(cache_key)
             if existing_flight is not None and not existing_flight.done():
                 evidence = await asyncio.shield(existing_flight)
-                return self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+                dossier = self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+                return await self._attach_web_card_live_state(dossier, app_state)
 
         async def _run_assemble() -> _DossierBaseEvidence:
             async with self._sem:
@@ -505,7 +508,8 @@ class TriageDossierService:
 
         if force_refresh:
             evidence = await _run_assemble()
-            return self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+            dossier = self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+            return await self._attach_web_card_live_state(dossier, app_state)
 
         task = asyncio.create_task(_run_assemble())
         task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
@@ -515,7 +519,39 @@ class TriageDossierService:
         finally:
             if self._in_flight.get(cache_key) is task:
                 self._in_flight.pop(cache_key, None)
-        return self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+        dossier = self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
+        return await self._attach_web_card_live_state(dossier, app_state)
+
+    async def _attach_web_card_live_state(self, dossier: dict[str, Any], app_state: Any) -> dict[str, Any]:
+        """在 dossier 返回前注入实时 Web 写开关状态与未决操作标记（避免缓存陈旧）。"""
+        astro_ctx = dossier.get("astro_context")
+        if not isinstance(astro_ctx, dict):
+            return dossier
+        web_svc = getattr(app_state, "web_astro_card_service", None)
+        if web_svc is None:
+            astro_ctx.setdefault("web_control_switch", None)
+            return dossier
+        try:
+            sw = await web_svc.switch_status()
+            astro_ctx["web_control_switch"] = sw.model_dump(mode="json")
+        except Exception:  # noqa: BLE001
+            astro_ctx.setdefault("web_control_switch", None)
+        cards = astro_ctx.get("same_symbol_cards")
+        if isinstance(cards, list) and cards:
+            try:
+                unresolved = await web_svc._unresolved_ops_by_card()
+                for item in cards:
+                    if not isinstance(item, dict):
+                        continue
+                    wc = item.get("web_card")
+                    cid = str(item.get("id") or "")
+                    if isinstance(wc, dict) and cid:
+                        uop = unresolved.get(cid)
+                        wc["has_unresolved_op"] = bool(uop)
+                        wc["unresolved_op_id"] = uop
+            except Exception:  # noqa: BLE001
+                pass
+        return dossier
 
     async def _assemble_evidence(
         self,
@@ -1369,8 +1405,28 @@ class TriageDossierService:
                     "existing_card_name": res_conf.existing_card.get("name") if res_conf.existing_card else None,
                     "reason": res_conf.reason,
                 }
+                from app.services.astro_card_projection import (
+                    build_market_lookup_from_state,
+                    compute_pairs_cache_age_ms,
+                    project_web_astro_card,
+                )
+
+                web_lookup = None
+                est_mmr_pct = float(getattr(getattr(app_state, "settings", None), "web_astro_est_mmr_pct", 1.0) or 1.0)
+                stale_after_s = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
+                cache_age_ms = compute_pairs_cache_age_ms(getattr(app_state, "astro_client", None))
                 for card in astro_pairs:
                     if _same_logical_pair_identity(card, probe_pair, eq_bases):
+                        if web_lookup is None:
+                            web_lookup = build_market_lookup_from_state(app_state, risk_settings)
+                        web_card_dict = project_web_astro_card(
+                            card,
+                            web_lookup,
+                            now=now,
+                            stale_after=stale_after_s,
+                            est_mmr_pct=est_mmr_pct,
+                            cache_age_ms=cache_age_ms,
+                        ).model_dump(mode="json")
                         same_symbol_cards.append({
                             "id": card.get("id"),
                             "name": card.get("name"),
@@ -1384,6 +1440,7 @@ class TriageDossierService:
                             "closePosition": card.get("closePosition"),
                             "aExPosition": card.get("aExPosition"),
                             "bExPosition": card.get("bExPosition"),
+                            "web_card": web_card_dict,
                         })
 
         # 区块 1 之前：用同次 depth20 顶档价（降级回退快照）完成正向与反手方向性开仓门禁最终核算

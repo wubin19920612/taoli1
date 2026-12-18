@@ -77,10 +77,19 @@ import type {
   IndexComponentSnapshot,
   IndexComponentWatchItem
 } from "../api/types";
+import type {
+  WebAstroCard,
+  WebAstroCardCommitResponse,
+} from "../api/astroCards";
+import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
+import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
+import { cardConflictBucket } from "../components/astro/AstroCardFormatters";
+import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { AstroDraftDrawer } from "../components/triage/AstroDraftDrawer";
 import { TriageEquilibriumCard } from "../components/triage/TriageEquilibriumCard";
 import { TriageSpreadChart } from "../components/triage/TriageSpreadChart";
 import { marketTypeText } from "../constants/marketLabels";
+import { astroCardsStore } from "../stores/astroCardsStore";
 import { startAdaptivePoll } from "../utils/pageVisibility";
 import "./TriagePage.css";
 
@@ -503,6 +512,17 @@ export function TriagePage() {
   const indexSubBusyRef = useRef(false);
   const indexCompSeqRef = useRef(0);
   const currentWatchSymbolRef = useRef("");
+  const existingCardsSectionRef = useRef<HTMLDivElement | null>(null);
+  const [mutatedCardsOverlay, setMutatedCardsOverlay] = useState<Record<string, WebAstroCard>>({});
+  const [inlineEditCard, setInlineEditCard] = useState<WebAstroCard | null>(null);
+  const [inlineEditShowRefParams, setInlineEditShowRefParams] = useState(false);
+  const [inlineDetailCardId, setInlineDetailCardId] = useState<string | null>(null);
+  const [inlineToggleModalActive, setInlineToggleModalActive] = useState(false);
+  const inlineCardModalActive = inlineEditCard !== null || inlineToggleModalActive;
+
+  useEffect(() => {
+    setMutatedCardsOverlay({});
+  }, [dossier?.generated_at_ms]);
 
   const loadSignals = useCallback(async (opts: { silent?: boolean; skipMutes?: boolean } = {}) => {
     const seq = ++signalsSeqRef.current;
@@ -766,9 +786,9 @@ export function TriagePage() {
     };
   }, [activeQuery, hours, loadDossier]);
 
-  // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单抽屉打开时自动暂停）
+  // 可选详情页 10s 自动刷新（默认关闭；页面隐藏零唤醒、失焦降频 30s；建卡/黑名单抽屉或原地改卡弹窗打开时自动暂停）
   useEffect(() => {
-    if (!dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen) return;
+    if (!dossierAutoRefresh || !activeQuery || drawerOpen || mutesDrawerOpen || inlineCardModalActive) return;
     const stop = startAdaptivePoll(
       () => {
         if (dossierInFlightRef.current) return;
@@ -781,7 +801,7 @@ export function TriagePage() {
     return () => {
       stop();
     };
-  }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, hours, loadDossier]);
+  }, [dossierAutoRefresh, activeQuery, drawerOpen, mutesDrawerOpen, inlineCardModalActive, hours, loadDossier]);
 
   // P1-4：切换反手或同币多所路线时构造纯路由查询，显式清空 signal_id / draft_id / selectedDraft 防止被旧信号劫持
   const selectPureRoute = useCallback((target: TriageEquilibriumReverseTarget) => {
@@ -1374,9 +1394,70 @@ export function TriagePage() {
   const primaryCtaDisabled = Boolean(
     !dossier
     || dossierLoading
+    || inlineCardModalActive
     || (!hasPreloadedDraft
       && (conflictAction === "BLOCKED_ACTIVE_OR_HOLDING" || !recommended?.can_create_paused))
   );
+
+  const inlineWebCards = useMemo<WebAstroCard[]>(() => {
+    const raw = dossier?.astro_context.same_symbol_cards ?? [];
+    const projected: WebAstroCard[] = [];
+    for (const item of raw) {
+      const cid = item.id ?? null;
+      const card = (cid && mutatedCardsOverlay[cid]) || item.web_card || null;
+      if (card) projected.push(card);
+    }
+    return projected;
+  }, [dossier?.astro_context.same_symbol_cards, mutatedCardsOverlay]);
+
+  const inlineWebCardsAvailable =
+    (dossier?.astro_context.same_symbol_cards.length ?? 0) > 0
+    && inlineWebCards.length === (dossier?.astro_context.same_symbol_cards.length ?? 0);
+
+  const inlineDetailCard = useMemo(
+    () => (inlineDetailCardId ? inlineWebCards.find((c) => c.id === inlineDetailCardId) ?? null : null),
+    [inlineDetailCardId, inlineWebCards]
+  );
+
+  const liveInlineEditCard = useMemo(
+    () => (inlineEditCard?.id ? inlineWebCards.find((c) => c.id === inlineEditCard.id) ?? inlineEditCard : inlineEditCard),
+    [inlineEditCard, inlineWebCards]
+  );
+
+  const conflictTargetWebCard = useMemo(() => {
+    const targetId = dossier?.astro_context.conflict_preview?.existing_card_id;
+    if (targetId) {
+      const exact = inlineWebCards.find((c) => c.id === targetId);
+      if (exact) return exact;
+    }
+    return inlineWebCards[0] ?? null;
+  }, [dossier?.astro_context.conflict_preview?.existing_card_id, inlineWebCards]);
+
+  const handleInlineCardMutated = useCallback(
+    (nextCard: WebAstroCard, meta?: { previousCard?: WebAstroCard; warning?: string | null }) => {
+      if (nextCard.id) {
+        setMutatedCardsOverlay((prev) => ({ ...prev, [nextCard.id!]: nextCard }));
+      }
+      if (astroCardsStore.hasSubscribers() || astroCardsStore.getSnapshot().fetchedAtMs !== null) {
+        astroCardsStore.replaceCard(nextCard);
+      }
+      const bucketChanged =
+        meta?.previousCard !== undefined
+        && cardConflictBucket(meta.previousCard) !== cardConflictBucket(nextCard);
+      if (bucketChanged && activeQueryRef.current) {
+        void loadDossier(activeQueryRef.current, { forceRefresh: true, silent: true });
+      }
+    },
+    [loadDossier]
+  );
+
+  const openAstroCardsPage = useCallback((cardId?: string | null) => {
+    const url = new URL("/", window.location.origin);
+    url.searchParams.set("page", "astro-cards");
+    if (cardId) url.searchParams.set("card_id", cardId);
+    window.history.pushState({}, "", `${url.pathname}${url.search}`);
+    window.dispatchEvent(new Event("taoli1:navigate"));
+  }, []);
   const primaryCtaLabel = selectedDraft?.source === "event_intel_hmac"
     ? "审阅静态暂停卡草案"
     : hasPreloadedDraft
@@ -2014,17 +2095,34 @@ export function TriagePage() {
                     </span>
                   </Tooltip>
                   {dossier.astro_context.conflict_preview ? (
-                    <Tag
-                      color={
-                        conflictAction === "BLOCKED_ACTIVE_OR_HOLDING"
-                          ? "red"
-                          : conflictAction === "UPDATE_PAUSED_EMPTY"
-                            ? "geekblue"
-                            : "green"
-                      }
-                    >
-                      Astro：{dossier.astro_context.conflict_preview.reason}
-                    </Tag>
+                    <Space size={6} wrap>
+                      <Tag
+                        color={
+                          conflictAction === "BLOCKED_ACTIVE_OR_HOLDING"
+                            ? "red"
+                            : conflictAction === "UPDATE_PAUSED_EMPTY"
+                              ? "geekblue"
+                              : "green"
+                        }
+                      >
+                        Astro：{dossier.astro_context.conflict_preview.reason}
+                      </Tag>
+                      {conflictAction === "BLOCKED_ACTIVE_OR_HOLDING" && conflictTargetWebCard ? (
+                        <Button
+                          size="small"
+                          type="primary"
+                          ghost
+                          disabled={drawerOpen}
+                          onClick={() => {
+                            existingCardsSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+                            setInlineEditShowRefParams(true);
+                            setInlineEditCard(conflictTargetWebCard);
+                          }}
+                        >
+                          原地编辑该现存卡
+                        </Button>
+                      ) : null}
+                    </Space>
                   ) : null}
                 </div>
 
@@ -2642,6 +2740,7 @@ export function TriagePage() {
               </div>
 
               {/* 区块 5：Astro 现存卡片态势 */}
+              <div ref={existingCardsSectionRef}>
               <Card
                 className="triage-block-card"
                 size="small"
@@ -2651,15 +2750,25 @@ export function TriagePage() {
                     <Tag color={dossier.astro_context.status === "ok" ? "green" : "orange"}>
                       {dossier.astro_context.status === "ok" ? "在线" : "状态降级"}
                     </Tag>
+                    {dossier.astro_context.web_control_switch ? (
+                      <Tag color={dossier.astro_context.web_control_switch.effective ? "success" : "default"}>
+                        {dossier.astro_context.web_control_switch.effective ? "原地可写" : "只读"}
+                      </Tag>
+                    ) : null}
                     {recommended?.disable_close ? (
                       <Tag color="orange">已禁清（占位值，不触发自动平仓）</Tag>
                     ) : null}
                   </Space>
                 }
                 extra={
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    点击顶栏「{primaryCtaLabel}」自行定参
-                  </Typography.Text>
+                  <Space size={8}>
+                    <Button size="small" type="link" style={{ padding: 0 }} onClick={() => openAstroCardsPage()}>
+                      前往 Astro 卡片管理页
+                    </Button>
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      点击顶栏「{primaryCtaLabel}」自行定参
+                    </Typography.Text>
+                  </Space>
                 }
               >
                 {dossier.astro_context.status !== "ok" ? (
@@ -2674,6 +2783,22 @@ export function TriagePage() {
                   <Typography.Text type="secondary" style={{ fontSize: 12 }}>
                     远端暂无同标的运行中或暂停卡片
                   </Typography.Text>
+                ) : inlineWebCardsAvailable ? (
+                  <AstroCardsTable
+                    compact
+                    cards={inlineWebCards}
+                    switchStatus={dossier.astro_context.web_control_switch ?? null}
+                    highlightCardId={lastConfirmedCardId}
+                    fetchedAtMs={dossier.astro_context.fetched_at_ms}
+                    writeDisabledReason={drawerOpen ? "建卡草案抽屉打开期间暂停现存卡写入，请先关闭抽屉" : null}
+                    onEditCard={(card) => {
+                      setInlineEditShowRefParams(false);
+                      setInlineEditCard(card);
+                    }}
+                    onInspectCard={(card) => setInlineDetailCardId(card.id)}
+                    onCardMutated={handleInlineCardMutated}
+                    onModalActiveChange={setInlineToggleModalActive}
+                  />
                 ) : (
                   <Table
                     size="small"
@@ -2684,6 +2809,7 @@ export function TriagePage() {
                   />
                 )}
               </Card>
+              </div>
             </>
           )}
         </main>
@@ -2847,6 +2973,48 @@ export function TriagePage() {
           )}
         </Space>
       </Drawer>
+
+      <AstroCardDetailDrawer
+        open={inlineDetailCard !== null}
+        card={inlineDetailCard}
+        switchStatus={dossier?.astro_context.web_control_switch ?? null}
+        writeDisabledReason={drawerOpen ? "建卡草案抽屉打开期间暂停现存卡写入，请先关闭抽屉" : null}
+        onClose={() => setInlineDetailCardId(null)}
+        onEdit={(card) => {
+          setInlineDetailCardId(null);
+          setInlineEditShowRefParams(false);
+          setInlineEditCard(card);
+        }}
+        onCardSynced={(synced) => handleInlineCardMutated(synced)}
+      />
+
+      <AstroCardEditModal
+        open={inlineEditCard !== null}
+        card={inlineEditCard}
+        liveCard={liveInlineEditCard}
+        switchStatus={dossier?.astro_context.web_control_switch ?? null}
+        referenceParams={inlineEditShowRefParams ? recommended : null}
+        onCancel={() => {
+          setInlineEditCard(null);
+          setInlineEditShowRefParams(false);
+        }}
+        onCardSynced={(synced) => handleInlineCardMutated(synced, { previousCard: inlineEditCard ?? undefined })}
+        onCommitted={(res: WebAstroCardCommitResponse) => {
+          if (res.card) {
+            handleInlineCardMutated(res.card, {
+              previousCard: inlineEditCard ?? undefined,
+              warning: res.warning,
+            });
+          }
+          if (res.warning) {
+            message.warning(res.warning, 6);
+          } else {
+            message.success("现存卡参数已原地更新生效");
+          }
+          setInlineEditCard(null);
+          setInlineEditShowRefParams(false);
+        }}
+      />
 
       <AstroDraftDrawer
         open={drawerOpen}

@@ -154,6 +154,15 @@ async def require_dashboard_password(request: Request) -> None:
                 raise HTTPException(401, "Invalid draft ingest token")
         await require_authentication(request, allow_development_bypass=False, use_initial_session=True)
         return
+    # Web Astro 卡片管控路由族：全接口（含只读）强制完整登录会话，拒绝静态 X-API-Token 与开发免登。
+    if request.url.path == "/api/astro/cards" or request.url.path.startswith("/api/astro/cards/"):
+        await require_authentication(
+            request,
+            session_only=True,
+            allow_development_bypass=False,
+            use_initial_session=True,
+        )
+        return
     await require_authentication(request, use_initial_session=True)
 
 

@@ -53,6 +53,7 @@ from app.api import (
     routes_mobile_pair,
     routes_trade_availability,
     routes_triage,
+    routes_web_astro_cards,
     stream,
 )
 from app.core.config import Settings, get_settings
@@ -81,6 +82,7 @@ from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
 from app.exchanges.gate import GateAdapter
 from app.services.gate_bbo_runtime import GateBboRuntime
 from app.services.astro_card_attempts import AstroCardAttemptRepository
+from app.services.web_astro_cards import WebAstroCardService
 from app.db.ah_close_anchor_repo import AhCloseAnchorRepository
 from app.db.bn_offhours_funding_repo import BnOffhoursFundingRepository
 from app.db.market_identity_repository import MarketIdentityRepository
@@ -1368,6 +1370,12 @@ def create_app(
             await drafts_db.execute("PRAGMA busy_timeout=10000")
         app.state.astro_draft_store = AstroDraftStore(db=drafts_db)
         await app.state.astro_draft_store.initialize_from_db()
+        app.state.web_astro_card_service = WebAstroCardService(
+            drafts_db,
+            app.state,
+            db_lock=app.state.astro_draft_store._db_lock,
+        )
+        await app.state.web_astro_card_service.initialize()
         app.state.event_intel_context = EventIntelContextReader(
             app_settings.event_intel_export_dir,
             stale_seconds=app_settings.event_intel_stale_seconds,
@@ -2180,6 +2188,7 @@ def create_app(
         app.state.astro_client, app_settings, hl_gc_catalog=app.state.astro_hl_gc_catalog,
     )
     app.state.astro_preadd_service = None
+    app.state.web_astro_card_service = None
     app.state.service_controller = DockerServiceController(
         ServiceControlConfig(
             enabled=app_settings.service_control_enabled,
@@ -2243,6 +2252,7 @@ def create_app(
         routes_account_connections.router,
         routes_account_positions.router,
         routes_astro.router,
+        routes_web_astro_cards.router,
         routes_arb_mvp.router,
         routes_live_exec.router,
         routes_opportunities.router,

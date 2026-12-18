@@ -1,0 +1,309 @@
+import { ReloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Descriptions, Divider, Drawer, Space, Table, Tag, Tooltip, Typography } from "antd";
+import type { ColumnsType } from "antd/es/table";
+import { useEffect, useState } from "react";
+
+import {
+  fetchWebAstroCardDetail,
+  fetchWebAstroOps,
+  reconcileWebAstroOp,
+  type WebAstroCard,
+  type WebAstroCardOpRecord,
+  type WebAstroSwitchStatus,
+} from "../../api/astroCards";
+import {
+  adlLevelMeta,
+  formatCompactNum,
+  formatCountdown,
+  formatPct,
+  formatUsdt,
+  liqLevelColor,
+  premiumSourceLabel,
+  stateTagMeta,
+} from "./AstroCardFormatters";
+
+interface AstroCardDetailDrawerProps {
+  open: boolean;
+  card: WebAstroCard | null;
+  switchStatus: WebAstroSwitchStatus | null;
+  writeDisabledReason?: string | null;
+  onClose: () => void;
+  onEdit: (card: WebAstroCard) => void;
+  onCardSynced?: (card: WebAstroCard) => void;
+}
+
+export function AstroCardDetailDrawer({
+  open,
+  card,
+  switchStatus,
+  writeDisabledReason,
+  onClose,
+  onEdit,
+  onCardSynced,
+}: AstroCardDetailDrawerProps) {
+  const [freshLoading, setFreshLoading] = useState(false);
+  const [ops, setOps] = useState<WebAstroCardOpRecord[]>([]);
+  const [opsLoading, setOpsLoading] = useState(false);
+  const [reconcilingId, setReconcilingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const loadCardOps = async (cardId: string) => {
+    setOpsLoading(true);
+    try {
+      const res = await fetchWebAstroOps({ card_id: cardId, limit: 20 });
+      setOps(res.ops);
+    } catch {
+      setOps([]);
+    } finally {
+      setOpsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open && card?.id) {
+      setNotice(null);
+      setErrorMsg(null);
+      void loadCardOps(card.id);
+    }
+  }, [open, card?.id]);
+
+  if (!card) return null;
+
+  const stMeta = stateTagMeta(card.state);
+  const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
+
+  const handleFreshRefresh = async () => {
+    if (!card.id) return;
+    setFreshLoading(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await fetchWebAstroCardDetail(card.id, { fresh: true });
+      onCardSynced?.(res.card);
+      setNotice("已从 Astro 获取最新无缓存快照");
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "强制刷新失败");
+    } finally {
+      setFreshLoading(false);
+    }
+  };
+
+  const handleReconcile = async (opId: string) => {
+    setReconcilingId(opId);
+    setErrorMsg(null);
+    try {
+      const res = await reconcileWebAstroOp(opId);
+      setNotice(`对账结果（${res.status}）：${res.message}`);
+      if (res.card) onCardSynced?.(res.card);
+      if (card.id) await loadCardOps(card.id);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "对账失败");
+    } finally {
+      setReconcilingId(null);
+    }
+  };
+
+  const opCols: ColumnsType<WebAstroCardOpRecord> = [
+    {
+      title: "时间",
+      dataIndex: "created_at_ms",
+      width: 140,
+      render: (ms: number) => new Date(ms).toLocaleString(),
+    },
+    { title: "级别", dataIndex: "risk_level", width: 64, render: (v: string) => <Tag>{v}</Tag> },
+    {
+      title: "状态",
+      dataIndex: "status",
+      width: 110,
+      render: (s: string) => (
+        <Tag color={s === "confirmed" || s === "confirmed_by_recheck" ? "green" : s === "unknown" ? "red" : "orange"}>
+          {s}
+        </Tag>
+      ),
+    },
+    {
+      title: "变更/说明",
+      key: "msg",
+      render: (_, row) => (
+        <Space direction="vertical" size={2}>
+          {row.diff.map((d, idx) => (
+            <span key={idx} style={{ fontSize: 12 }}>
+              {String(d.label ?? d.field ?? "")}: {String(d.before ?? "")} → {String(d.after ?? "")}
+            </span>
+          ))}
+          {row.message ? <Typography.Text type="secondary" style={{ fontSize: 12 }}>{row.message}</Typography.Text> : null}
+        </Space>
+      ),
+    },
+    {
+      title: "对账",
+      key: "act",
+      width: 90,
+      render: (_, row) =>
+        row.status === "unknown" || row.status === "submitting" ? (
+          <Button
+            size="small"
+            danger
+            loading={reconcilingId === row.id}
+            onClick={() => void handleReconcile(row.id)}
+          >
+            同步对账
+          </Button>
+        ) : null,
+    },
+  ];
+
+  const canEdit = Boolean(switchStatus?.effective || switchStatus?.dry_run_only) && !writeDisabledReason && !card.has_unresolved_op;
+
+  return (
+    <Drawer
+      open={open}
+      onClose={onClose}
+      width={680}
+      title={
+        <Space size={8} wrap>
+          <span>{card.name}</span>
+          <Tag>{card.type}</Tag>
+          <Tag color={stMeta.color}>{stMeta.label}</Tag>
+          <Tag color={card.route_variant === "gc" ? "purple" : "default"}>
+            {card.route_variant === "gc" ? "GC 跨所共享" : "原生路由"}
+          </Tag>
+        </Space>
+      }
+      extra={
+        <Space>
+          <Button size="small" icon={<ReloadOutlined />} loading={freshLoading} onClick={() => void handleFreshRefresh()}>
+            强制实时查
+          </Button>
+          <Tooltip title={writeDisabledReason || (card.has_unresolved_op ? "存在未决操作，请先同步对账" : switchStatus?.reason || "")}>
+            <Button size="small" type="primary" disabled={!canEdit} onClick={() => onEdit(card)}>
+              编辑参数
+            </Button>
+          </Tooltip>
+        </Space>
+      }
+    >
+      <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        {card.has_unresolved_op && card.unresolved_op_id ? (
+          <Alert
+            type="error"
+            showIcon
+            message="该卡片存在结果未明的写操作（unknown），常规修改已暂停"
+            action={
+              <Button
+                size="small"
+                danger
+                loading={reconcilingId === card.unresolved_op_id}
+                onClick={() => void handleReconcile(card.unresolved_op_id!)}
+              >
+                立即同步对账
+              </Button>
+            }
+          />
+        ) : null}
+
+        {notice ? <Alert type="success" showIcon message={notice} /> : null}
+        {errorMsg ? <Alert type="error" showIcon message={errorMsg} /> : null}
+
+        <Descriptions size="small" bordered column={2}>
+          <Descriptions.Item label="卡片 ID">{card.id ?? "—"}</Descriptions.Item>
+          <Descriptions.Item label="配置指纹">{card.config_fingerprint.slice(0, 12)}</Descriptions.Item>
+          <Descriptions.Item label="买入腿 (A)">
+            {card.venue_a} ({card.buy_ex}) {card.dex_a ? `· HL:${card.dex_a}` : ""}
+          </Descriptions.Item>
+          <Descriptions.Item label="卖出腿 (B)">
+            {card.venue_b} ({card.sell_ex}) {card.dex_b ? `· HL:${card.dex_b}` : ""}
+          </Descriptions.Item>
+          <Descriptions.Item label="开仓条件 / 实开">
+            {card.open_auto ? formatPct(card.open_condition_pct) : "不自动"} / {formatPct(card.open_spread_now)}
+          </Descriptions.Item>
+          <Descriptions.Item label="清仓条件 / 实清">
+            {card.close_auto ? formatPct(card.close_condition_pct) : "不自动"} / {formatPct(card.close_spread_now)}
+          </Descriptions.Item>
+          {card.ratio_mode ? (
+            <Descriptions.Item label="比值换算链" span={2}>
+              基准 regressionValue={card.regression_value ?? "—"} ｜ 倍率 rateMultiply={card.rate_multiply ?? "1"} ｜
+              有效缩放 scale={card.effective_ratio_scale ?? "—"} ｜ 原始开/清={card.raw_open_position ?? "—"} /{" "}
+              {card.raw_close_position ?? "—"}
+            </Descriptions.Item>
+          ) : null}
+          <Descriptions.Item label="总仓位上限 (U)">{formatUsdt(card.max_trade_usdt, 0)}</Descriptions.Item>
+          <Descriptions.Item label="单笔下单范围 (U)">
+            {formatCompactNum(card.min_notional, 2)} ~ {formatCompactNum(card.max_notional, 2)} U（杠杆 {card.leverage ?? "—"}x）
+          </Descriptions.Item>
+          <Descriptions.Item label="买腿持仓/均价">
+            量 {formatCompactNum(card.qty_a, 4)} · 均 {formatCompactNum(card.avg_open_a, 6)} · 成本 {formatUsdt(card.leg_a_notional)} / 现价 {formatUsdt(card.leg_a_mark_notional)}
+          </Descriptions.Item>
+          <Descriptions.Item label="卖腿持仓/均价">
+            量 {formatCompactNum(card.qty_b, 4)} · 均 {formatCompactNum(card.avg_open_b, 6)} · 成本 {formatUsdt(card.leg_b_notional)} / 现价 {formatUsdt(card.leg_b_mark_notional)}
+          </Descriptions.Item>
+          <Descriptions.Item label="占用率（单腿口径）">
+            {formatPct(card.utilization_pct, 1)} {card.leg_imbalance ? <Tag color="red">单腿失衡</Tag> : null}
+          </Descriptions.Item>
+          <Descriptions.Item label="未实现 / Astro 盈亏">
+            {formatUsdt(card.unrealized_usdt, 2)} / {formatUsdt(card.astro_profit, 2)}
+          </Descriptions.Item>
+          <Descriptions.Item label="溢价指数 (A / B)">
+            {formatPct(card.premium_pct_a, 3, true)} ({premiumSourceLabel(card.premium_source_a)}) /{" "}
+            {formatPct(card.premium_pct_b, 3, true)} ({premiumSourceLabel(card.premium_source_b)})
+          </Descriptions.Item>
+          <Descriptions.Item label="费率差 / 最近结算">
+            {formatPct(card.funding_diff_pct, 4, true)}（净时 {formatPct(card.net_funding_hourly_pct, 4, true)}）· 倒计时{" "}
+            {formatCountdown(card.next_settlement_in_s)}
+          </Descriptions.Item>
+          <Descriptions.Item label="理论强平缓冲（估）" span={2}>
+            <Space direction="vertical" size={2}>
+              <Space wrap>
+                <Typography.Text type="secondary" italic>
+                  最紧腿：{card.risk.worst_liq_dist_pct !== null ? `≈ ${card.risk.worst_liq_dist_pct.toFixed(1)}%（理论估）` : "—（空仓或现货）"}
+                </Typography.Text>
+                {liqLevelColor(card.risk.liq_level) ? (
+                  <Tag color={liqLevelColor(card.risk.liq_level)}>{card.risk.liq_level}</Tag>
+                ) : null}
+                {card.risk.liq_dist_pct_a !== null ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    A腿估强平距 {card.risk.liq_dist_pct_a.toFixed(1)}% (占用 {card.risk.est_margin_usage_pct_a?.toFixed(0)}%)
+                  </Typography.Text>
+                ) : null}
+                {card.risk.liq_dist_pct_b !== null ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    B腿估强平距 {card.risk.liq_dist_pct_b.toFixed(1)}% (占用 {card.risk.est_margin_usage_pct_b?.toFixed(0)}%)
+                  </Typography.Text>
+                ) : null}
+              </Space>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                {card.risk.liq_note}
+              </Typography.Text>
+            </Space>
+          </Descriptions.Item>
+          <Descriptions.Item label="ADL 市场代理" span={2}>
+            <Space direction="vertical" size={2}>
+              <Space wrap>
+                <Tag color={adlMeta.color}>
+                  {adlMeta.label} {card.risk.adl_proxy_score !== null ? `(${card.risk.adl_proxy_score})` : ""}
+                </Tag>
+                {card.risk.adl_proxy_drivers.map((d, i) => (
+                  <Tag key={i}>{d}</Tag>
+                ))}
+              </Space>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                {card.risk.adl_proxy_note}
+              </Typography.Text>
+            </Space>
+          </Descriptions.Item>
+        </Descriptions>
+
+        <Divider style={{ margin: "8px 0" }}>本卡最近审计记录</Divider>
+        <Table
+          size="small"
+          loading={opsLoading}
+          pagination={false}
+          rowKey={(r) => r.id}
+          columns={opCols}
+          dataSource={ops}
+        />
+      </Space>
+    </Drawer>
+  );
+}

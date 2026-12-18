@@ -1,0 +1,645 @@
+"""Web Astro 卡片纯函数核心：Web 权威标签、编解码、范围校验、全配置指纹与 L0–L3 风险分级。
+
+独立于 mobile_card_control.py（零改动 Android 历史反向标签与契约）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+import hashlib
+from math import isfinite
+from typing import Any
+
+from fastapi import HTTPException
+
+from app.models.web_astro_cards import (
+    CardRiskLevel,
+    CardToggleField,
+    WebAstroCard,
+    WebAstroCardParamChangesInput,
+    WebAstroCardToggleInput,
+    WebAstroDiffItem,
+)
+from app.services.astro_thresholds import (
+    parse_positive_decimal,
+    parse_rate_multiply,
+    position_to_pct,
+)
+from app.services.mobile_summary import (
+    _compact_number,
+    condition,
+    decimal_number,
+    number,
+    positive,
+    ratio_mode,
+)
+
+# 权威 Web 语义标签（与 astro_drafts.py / semi_param_recommender.py 对齐）
+WEB_PARAM_LABELS: dict[str, str] = {
+    "open_condition_pct": "开仓条件",
+    "close_condition_pct": "清仓条件",
+    "max_trade_usdt": "总仓位上限(U)",
+    "min_notional": "单笔最小下单额(U)",
+    "max_notional": "单笔最大下单额(U)",
+    "leverage": "杠杆倍数",
+}
+
+WEB_TOGGLE_LABELS: dict[CardToggleField, str] = {
+    "status": "总开关(启用卡片)",
+    "disableOpen": "禁止开仓",
+    "disableClose": "禁止平仓",
+}
+
+CONDITION_FIELDS: dict[str, str] = {
+    "open_condition_pct": "openPosition",
+    "close_condition_pct": "closePosition",
+}
+
+AMOUNT_FIELDS: dict[str, str] = {
+    "max_trade_usdt": "maxTradeUSDT",
+    "min_notional": "minNotional",
+    "max_notional": "maxNotional",
+}
+
+PARAM_FIELDS: dict[str, str] = {
+    **CONDITION_FIELDS,
+    **AMOUNT_FIELDS,
+    "leverage": "leverage",
+}
+
+CONDITION_TOLERANCE = Decimal("0.0001")
+
+# 纳入 config_fingerprint 的完整配置与身份字段（不含持仓/盈亏等高频运行时字段）
+_FINGERPRINT_STR_FIELDS = (
+    "id",
+    "name",
+    "type",
+    "buyEx",
+    "sellEx",
+    "aHlDex",
+    "bHlDex",
+    "rateMultiply",
+)
+_FINGERPRINT_BOOL_FIELDS = ("status", "disableOpen", "disableClose")
+_FINGERPRINT_NUM_FIELDS = (
+    "openPosition",
+    "closePosition",
+    "regressionValue",
+    "maxTradeUSDT",
+    "leverage",
+    "minNotional",
+    "maxNotional",
+)
+
+RISK_ORDER: dict[CardRiskLevel, int] = {"L0": 0, "L1": 1, "L2": 2, "L3": 3}
+
+
+def _canonical_num_token(value: Any) -> str:
+    if value is None or value == "":
+        return "null"
+    if isinstance(value, bool):
+        return "invalid"
+    if isinstance(value, str):
+        stripped = value.strip()
+        low = stripped.lower()
+        if low in ("infinity", "+infinity", "inf", "+inf"):
+            return "Infinity"
+        if low in ("-infinity", "-inf"):
+            return "-Infinity"
+    if isinstance(value, (int, float)):
+        if value == float("inf"):
+            return "Infinity"
+        if value == float("-inf"):
+            return "-Infinity"
+    dec = decimal_number(value)
+    if dec is not None:
+        return _compact_number(dec)
+    return f"raw:{str(value).strip()}"
+
+
+def is_infinity_raw(value: Any) -> bool:
+    return _canonical_num_token(value) in ("Infinity", "-Infinity")
+
+
+def config_fingerprint(pair: dict[str, Any]) -> str:
+    """计算覆盖全部卡片身份、三开关与参数的稳定 32 位指纹（不含实时持仓/盈亏）。"""
+    parts: list[str] = []
+    for key in _FINGERPRINT_STR_FIELDS:
+        raw = pair.get(key)
+        text = raw.strip() if isinstance(raw, str) else ""
+        parts.append(f"{key}={text}")
+    for key in _FINGERPRINT_BOOL_FIELDS:
+        parts.append(f"{key}={'1' if bool(pair.get(key)) else '0'}")
+    for key in _FINGERPRINT_NUM_FIELDS:
+        parts.append(f"{key}={_canonical_num_token(pair.get(key))}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def pair_holding_and_imbalance(pair: dict[str, Any]) -> tuple[bool, bool, float]:
+    """与 mobile_summary.py 同源的持仓/单腿失衡判定；返回 (holding, leg_imbalance, total_cost_notional)。"""
+    qty_a = abs(number(pair.get("aExPosition")) or 0.0)
+    qty_b = abs(number(pair.get("bExPosition")) or 0.0)
+    avg_a = positive(pair.get("avgOpenAExPrice"))
+    avg_b = positive(pair.get("avgOpenBExPrice"))
+    holding = bool(qty_a or qty_b)
+    leg_a = qty_a * avg_a if avg_a is not None else None
+    leg_b = qty_b * avg_b if avg_b is not None else None
+    notional = (leg_a or 0.0) + (leg_b or 0.0)
+    leg_imbalance = holding and (
+        not qty_a
+        or not qty_b
+        or (
+            leg_a is not None
+            and leg_b is not None
+            and abs(leg_a - leg_b) > 0.2 * max(leg_a, leg_b)
+        )
+    )
+    return holding, leg_imbalance, notional
+
+
+def is_live_switches_open(pair: dict[str, Any]) -> bool:
+    """开关层面是否处于启用且未禁开状态。"""
+    return bool(pair.get("status")) and not bool(pair.get("disableOpen"))
+
+
+def is_live_openable(pair: dict[str, Any]) -> bool:
+    """卡片当前是否处于实际允许自动新开仓的实盘态（开关可开 且 开仓条件为有限有效阈值）。"""
+    if not is_live_switches_open(pair):
+        return False
+    raw_open = pair.get("openPosition")
+    if is_infinity_raw(raw_open):
+        return False
+    pct = condition(pair, "openPosition")
+    return pct is not None and abs(pct) < 100
+
+
+def is_l0_brake(
+    pair: dict[str, Any],
+    kind: str,
+    toggle: WebAstroCardToggleInput | None,
+) -> bool:
+    """判定是否为 L0 降风险刹车通道：单卡禁开，或空仓卡关闭总开关。"""
+    if kind != "control" or toggle is None:
+        return False
+    if toggle.field == "disableOpen" and not bool(pair.get("disableOpen")) and toggle.value is True:
+        return True
+    if toggle.field == "status" and bool(pair.get("status")) and toggle.value is False:
+        holding, _, _ = pair_holding_and_imbalance(pair)
+        return not holding
+    return False
+
+
+def _format_pct_display(val: float | None, raw: Any = None) -> str:
+    if is_infinity_raw(raw):
+        return "不自动"
+    if val is None or not isfinite(val) or abs(val) >= 100:
+        return "不自动"
+    whole, frac = f"{val:.4f}".split(".")
+    frac_trimmed = frac.rstrip("0").ljust(2, "0")
+    return f"{whole}.{frac_trimmed}%"
+
+
+def _format_amount_display(val: Any) -> str:
+    dec = decimal_number(val)
+    if dec is None:
+        return "未设置"
+    return _compact_number(dec)
+
+
+def _condition_matches(current: float | None, target: float) -> bool:
+    if current is None or not isfinite(current):
+        return False
+    return abs(Decimal(str(current)) - Decimal(str(target))) <= CONDITION_TOLERANCE
+
+
+def encode_web_param(pair: dict[str, Any], key: str, value: Any, max_leverage: int) -> str:
+    """将 Web 输入参数按 Astro 权威公式编码为字符串。"""
+    label = WEB_PARAM_LABELS[key]
+    if key in CONDITION_FIELDS:
+        if isinstance(value, str):
+            norm = _canonical_num_token(value)
+            if norm in ("Infinity", "-Infinity"):
+                return norm
+            raise HTTPException(422, f"{label}格式无效")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+            raise HTTPException(422, f"{label}必须是有限数值或选择「不自动」")
+        if not -50.0 <= float(value) <= 50.0:
+            raise HTTPException(422, f"{label}必须在 -50% 至 50% 之间")
+        pct = Decimal(str(value))
+        if ratio_mode(pair):
+            ref = parse_positive_decimal(pair.get("regressionValue"))
+            if ref is None:
+                raise HTTPException(422, f"比值卡缺少有效回归基准，无法修改{label}")
+            mult = parse_rate_multiply(pair.get("rateMultiply"))
+            if mult is None:
+                raise HTTPException(422, f"比值卡倍率配置无效，无法修改{label}")
+            raw = ref * (Decimal(200) - pct) / (Decimal(200) + pct) / mult
+        else:
+            raw = pct / Decimal(100)
+        encoded = _compact_number(raw)
+        field = CONDITION_FIELDS[key]
+        roundtrip = condition(dict(pair, **{field: encoded}), field)
+        if not _condition_matches(roundtrip, float(value)):
+            raise HTTPException(422, f"{label}换算往返误差超限，已拒绝写入")
+        return encoded
+
+    if key == "leverage":
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= max_leverage:
+            raise HTTPException(422, f"{label}必须是 1 至 {max_leverage} 的整数")
+        return str(value)
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        raise HTTPException(422, f"{label}必须是有限数字")
+    if float(value) <= 0:
+        raise HTTPException(422, f"{label}必须大于 0")
+    return _compact_number(value)
+
+
+def validate_web_final_params(updated: dict[str, Any]) -> list[str]:
+    """校验合并后的最终卡片参数，返回温和提醒列表（违规直接抛 422）。"""
+    warnings: list[str] = []
+    open_raw = updated.get("openPosition")
+    close_raw = updated.get("closePosition")
+    open_pct = None if is_infinity_raw(open_raw) else condition(updated, "openPosition")
+    close_pct = None if is_infinity_raw(close_raw) else condition(updated, "closePosition")
+    if (
+        open_pct is not None
+        and abs(open_pct) < 100
+        and close_pct is not None
+        and abs(close_pct) < 100
+        and open_pct <= close_pct
+    ):
+        raise HTTPException(422, "开仓条件必须大于清仓条件")
+
+    amounts = {k: decimal_number(updated.get(f)) for k, f in AMOUNT_FIELDS.items()}
+    for key, val in amounts.items():
+        if val is not None and val <= 0:
+            raise HTTPException(422, f"{WEB_PARAM_LABELS[key]}必须大于 0")
+
+    cap = amounts["max_trade_usdt"]
+    min_n = amounts["min_notional"]
+    max_n = amounts["max_notional"]
+    if min_n is not None and max_n is not None and min_n > max_n:
+        raise HTTPException(
+            422,
+            f"{WEB_PARAM_LABELS['min_notional']}不能大于{WEB_PARAM_LABELS['max_notional']}",
+        )
+    if min_n is not None and cap is not None and min_n > cap:
+        raise HTTPException(
+            422,
+            f"{WEB_PARAM_LABELS['min_notional']}不能大于{WEB_PARAM_LABELS['max_trade_usdt']}",
+        )
+    if max_n is not None and cap is not None and max_n > cap:
+        warnings.append(
+            f"{WEB_PARAM_LABELS['max_notional']}({ _compact_number(max_n) }) 大于 "
+            f"{WEB_PARAM_LABELS['max_trade_usdt']}({ _compact_number(cap) })，"
+            "Astro 执行时将按剩余可用仓位上限自动截断。"
+        )
+    return warnings
+
+
+def _extract_changes_dict(changes: WebAstroCardParamChangesInput | None) -> dict[str, Any]:
+    if changes is None:
+        return {}
+    selected: dict[str, Any] = {}
+    for field_name in changes.model_fields_set:
+        val = getattr(changes, field_name)
+        if val is not None:
+            selected[field_name] = val
+    return selected
+
+
+def prepare_web_mutation(
+    pair: dict[str, Any],
+    kind: str,
+    *,
+    toggle: WebAstroCardToggleInput | None = None,
+    changes: WebAstroCardParamChangesInput | None = None,
+    max_leverage: int = 10,
+) -> tuple[dict[str, Any], list[WebAstroDiffItem], list[str]]:
+    """构造仅修改目标字段的完整 updated pair（保留 id 及全部原字段与存量 Infinity）。"""
+    updated = dict(pair)
+    diff: list[WebAstroDiffItem] = []
+    warnings: list[str] = []
+
+    if kind == "control":
+        if toggle is None:
+            raise HTTPException(422, "控制操作缺少目标开关")
+        cur_val = bool(pair.get(toggle.field))
+        if cur_val != toggle.value:
+            updated[toggle.field] = toggle.value
+            direction: Any = "enable" if toggle.value else "disable"
+            if toggle.field == "disableOpen":
+                direction = "tighten" if toggle.value else "loosen"
+            elif toggle.field == "disableClose":
+                direction = "loosen" if toggle.value else "tighten"
+            diff.append(
+                WebAstroDiffItem(
+                    field=toggle.field,
+                    astro_key=toggle.field,
+                    label=WEB_TOGGLE_LABELS[toggle.field],
+                    before="开启" if cur_val else "关闭",
+                    after="开启" if toggle.value else "关闭",
+                    raw_before=str(cur_val).lower(),
+                    raw_after=str(toggle.value).lower(),
+                    direction=direction,
+                )
+            )
+        return updated, diff, warnings
+
+    if kind != "params":
+        raise HTTPException(422, "不支持的操作类型")
+
+    req_changes = _extract_changes_dict(changes)
+    if not req_changes:
+        raise HTTPException(422, "未提供任何待修改参数")
+
+    for key, value in req_changes.items():
+        astro_key = PARAM_FIELDS[key]
+        raw_before_val = pair.get(astro_key)
+        raw_before_str = None if raw_before_val is None else str(raw_before_val)
+        encoded = encode_web_param(pair, key, value, max_leverage)
+
+        if key in CONDITION_FIELDS:
+            cur_is_inf = is_infinity_raw(raw_before_val)
+            new_is_inf = encoded in ("Infinity", "-Infinity")
+            cur_pct = None if cur_is_inf else condition(pair, astro_key)
+            if cur_is_inf and new_is_inf and _canonical_num_token(raw_before_val) == encoded:
+                continue
+            if not cur_is_inf and not new_is_inf and _condition_matches(cur_pct, float(value)):
+                continue
+            updated[astro_key] = encoded
+            new_pct = None if new_is_inf else float(value)
+            direction = "neutral"
+            if key == "open_condition_pct":
+                if new_is_inf:
+                    direction = "tighten"
+                elif cur_is_inf:
+                    direction = "loosen"
+                elif cur_pct is not None and new_pct is not None:
+                    direction = "tighten" if new_pct > cur_pct else "loosen"
+            elif key == "close_condition_pct":
+                if new_is_inf:
+                    direction = "loosen"
+                elif cur_is_inf:
+                    direction = "tighten"
+                elif cur_pct is not None and new_pct is not None:
+                    direction = "tighten" if new_pct > cur_pct else "loosen"
+            diff.append(
+                WebAstroDiffItem(
+                    field=key,
+                    astro_key=astro_key,
+                    label=WEB_PARAM_LABELS[key],
+                    before=_format_pct_display(cur_pct, raw_before_val),
+                    after=_format_pct_display(new_pct, encoded),
+                    raw_before=raw_before_str,
+                    raw_after=encoded,
+                    unit="%",
+                    direction=direction,
+                )
+            )
+        else:
+            cur_dec = decimal_number(raw_before_val)
+            new_dec = Decimal(encoded)
+            if cur_dec is not None and cur_dec == new_dec:
+                continue
+            updated[astro_key] = encoded
+            ratio_mult: float | None = None
+            direction = "neutral"
+            if cur_dec is not None and cur_dec > 0:
+                ratio_mult = round(float(new_dec / cur_dec), 3)
+                direction = "loosen" if new_dec > cur_dec else "tighten"
+            unit = "倍" if key == "leverage" else "U"
+            diff.append(
+                WebAstroDiffItem(
+                    field=key,
+                    astro_key=astro_key,
+                    label=WEB_PARAM_LABELS[key],
+                    before=_format_amount_display(raw_before_val),
+                    after=encoded,
+                    raw_before=raw_before_str,
+                    raw_after=encoded,
+                    ratio_multiplier=ratio_mult,
+                    unit=unit,
+                    direction=direction,
+                )
+            )
+
+    warnings = validate_web_final_params(updated)
+    return updated, diff, warnings
+
+
+@dataclass(frozen=True)
+class RiskEvaluation:
+    risk_level: CardRiskLevel
+    risk_flag_codes: tuple[str, ...]
+    risk_reasons: tuple[str, ...]
+    summary_bullets: tuple[str, ...]
+    immediate_exec_warning: str | None
+    cooldown_seconds: int
+    requires_ack: bool
+    requires_card_name: bool
+    requires_immediate_exec_ack: bool
+    allow_enable_live_blocked: bool
+    is_l0_brake: bool
+
+
+def evaluate_web_risk(
+    pair: dict[str, Any],
+    updated: dict[str, Any],
+    projected_card: WebAstroCard,
+    kind: str,
+    diff: list[WebAstroDiffItem],
+    *,
+    toggle: WebAstroCardToggleInput | None = None,
+    large_cap_usdt: float = 5000.0,
+    allow_enable_live: bool = False,
+) -> RiskEvaluation:
+    """服务端权威风险分级（L0–L3），输出稳定排序的 risk_flag_codes 供 preview_token 签名。"""
+    holding, leg_imbalance, notional = pair_holding_and_imbalance(pair)
+    was_live_switches = is_live_switches_open(pair)
+    will_live_switches = is_live_switches_open(updated)
+    was_live = is_live_openable(pair)
+    will_live = is_live_openable(updated)
+    l0 = is_l0_brake(pair, kind, toggle)
+
+    flags: set[str] = set()
+    reasons: list[str] = []
+    bullets: list[str] = []
+    level: CardRiskLevel = "L0" if l0 else "L1"
+
+    def elevate(target: CardRiskLevel, code: str, reason: str) -> None:
+        nonlocal level
+        flags.add(code)
+        if reason not in reasons:
+            reasons.append(reason)
+        if RISK_ORDER[target] > RISK_ORDER[level]:
+            level = target
+
+    if holding:
+        flags.add("HOLDING")
+        bullets.append(f"⚠ 影响当前持仓（成本名义约 {notional:.1f} U）")
+    if leg_imbalance:
+        flags.add("LEG_IMBALANCE")
+        bullets.append("⚠ 当前存在单腿失衡，请谨慎核对两腿持仓")
+
+    # 1. 进入可开仓实盘态：无论通过开关切入，还是将 openPosition 从「不自动(Infinity)」改为有限阈值
+    entering_live = ((not was_live) and will_live) or ((not was_live_switches) and will_live_switches)
+    allow_enable_live_blocked = False
+    if entering_live:
+        elevate("L3", "ENTER_LIVE_OPEN", "本操作将使卡片进入「运行且允许自动开仓」实盘态")
+        bullets.append("▶ 将允许自动新开仓")
+        if not allow_enable_live:
+            allow_enable_live_blocked = True
+            flags.add("ENABLE_LIVE_BLOCKED")
+            reasons.append("当前未开启 WEB_ASTRO_ALLOW_ENABLE_LIVE 子开关，禁止从网页开启实盘开仓")
+
+    # 2. 开关专项评估
+    if kind == "control" and toggle is not None and diff:
+        if toggle.field == "status" and toggle.value is False and holding:
+            elevate(
+                "L3",
+                "HOLDING_STOP_CARD",
+                "卡片当前有持仓，关闭总开关会同时停止自动平仓；如仅需停止加仓请优先开启「禁止开仓」",
+            )
+            bullets.append("⏸ 将停止自动平仓（含持仓风险）")
+        elif toggle.field == "disableClose" and toggle.value is True:
+            if holding:
+                elevate(
+                    "L3",
+                    "HOLDING_DISABLE_CLOSE",
+                    "卡片当前有持仓，开启「禁止平仓」将阻止自动平仓；如仅需停止加仓请优先改用「禁止开仓」",
+                )
+            else:
+                flags.add("DISABLE_CLOSE_EMPTY")
+            bullets.append("⏸ 将停止自动平仓")
+        elif toggle.field == "disableOpen" and toggle.value is True:
+            flags.add("L0_BRAKE_DISABLE_OPEN")
+            bullets.append("🛡 仅禁止新开仓，不影响既有持仓自动平仓")
+        elif toggle.field == "status" and toggle.value is False and not holding:
+            flags.add("L0_BRAKE_STOP_EMPTY")
+            bullets.append("🛡 空仓卡片停用")
+
+    # 3. 参数变更专项评估
+    has_scale_or_loosen = False
+    has_reduce_risk_only = bool(diff) and kind == "params"
+    for item in diff:
+        if item.direction != "tighten":
+            has_reduce_risk_only = False
+        if item.field in ("max_trade_usdt", "min_notional", "max_notional"):
+            new_dec = decimal_number(item.raw_after)
+            old_dec = decimal_number(item.raw_before)
+            is_increase = old_dec is None or (new_dec is not None and new_dec > old_dec)
+            if is_increase:
+                has_scale_or_loosen = True
+                if item.ratio_multiplier is not None and item.ratio_multiplier >= 3.0:
+                    elevate("L3", "CAP_SCALE_3X", f"{item.label}放大达到 {item.ratio_multiplier:.2f}x（≥3x）")
+                if new_dec is not None and float(new_dec) > large_cap_usdt:
+                    elevate(
+                        "L3",
+                        "CAP_OVER_LARGE",
+                        f"{item.label}新值 {item.after} U 超过大额警戒线 {large_cap_usdt:.0f} U",
+                    )
+        elif item.field == "leverage":
+            new_dec = decimal_number(item.raw_after)
+            old_dec = decimal_number(item.raw_before)
+            if old_dec is None or (new_dec is not None and new_dec > old_dec):
+                has_scale_or_loosen = True
+                elevate("L3", "LEVERAGE_UP", f"杠杆上调至 {item.after}x，强平缓冲缩小")
+        elif item.field == "open_condition_pct":
+            if item.raw_after in ("Infinity", "-Infinity"):
+                flags.add("SET_OPEN_INFINITY")
+                bullets.append("🛡 开仓条件设为「不自动」")
+            else:
+                new_open = condition(updated, "openPosition")
+                if item.direction == "loosen":
+                    has_scale_or_loosen = True
+                if new_open is not None and new_open < 0:
+                    elevate("L3", "OPEN_COND_NEGATIVE", f"开仓条件为负值（{new_open:.2f}%），存在负价差直接吃单风险")
+        elif item.field == "close_condition_pct":
+            if item.raw_after in ("Infinity", "-Infinity"):
+                has_scale_or_loosen = True
+                flags.add("SET_CLOSE_INFINITY")
+                bullets.append("⏸ 清仓条件设为「不自动」")
+                if holding:
+                    elevate("L3", "HOLDING_DISABLE_CLOSE", "有持仓时将清仓条件设为「不自动」会阻止自动平仓")
+            elif item.direction == "loosen":
+                has_scale_or_loosen = True
+
+    if kind == "params" and diff:
+        if holding:
+            if has_reduce_risk_only:
+                elevate("L1", "HOLDING_REDUCE_RISK", "有持仓卡降风险调参（收紧/缩额/降杠杆），需复核差异与 2 秒冷却")
+            else:
+                elevate("L3", "HOLDING_WIDEN_OR_SCALE", "有持仓卡涉及放宽/放大类参数变更，强制 L3 确认")
+        elif will_live:
+            if has_scale_or_loosen:
+                elevate("L3", "RUNNING_LOOSEN_OR_SCALE", "运行可开仓态卡片放宽开仓条件或放大额度")
+            else:
+                elevate("L2", "RUNNING_TIGHTEN", "卡片处于运行可开仓态，收紧类参数修改需确认运行态")
+
+    # 4. 低理论强平缓冲（<5%）叠加任何放大/放宽 → L3
+    worst_liq = projected_card.risk.worst_liq_dist_pct
+    if worst_liq is not None and worst_liq < 5.0 and (has_scale_or_loosen or entering_live):
+        elevate(
+            "L3",
+            "LOW_LIQ_BUFFER_SCALE",
+            f"当前理论强平缓冲仅 {worst_liq:.2f}%（<5%），禁止低门槛放大或开启新仓",
+        )
+
+    # 5. 立即成交预警：变更后处于可开仓态，且当前实开价差 >= 新开仓条件
+    immediate_warning: str | None = None
+    new_open_raw = updated.get("openPosition")
+    new_open_pct = None if is_infinity_raw(new_open_raw) else condition(updated, "openPosition")
+    if (
+        will_live
+        and new_open_pct is not None
+        and abs(new_open_pct) < 100
+        and projected_card.open_spread_now is not None
+        and projected_card.open_spread_now >= new_open_pct
+    ):
+        immediate_warning = (
+            f"⚡ 立即成交预警：当前实开价差 {projected_card.open_spread_now:.2f}% "
+            f"已 ≥ 目标开仓条件 {new_open_pct:.2f}%，提交后 Astro 可能立即下实盘单！"
+        )
+        elevate("L3", "IMMEDIATE_EXEC", immediate_warning)
+        bullets.append("⚡ 满足立即开仓条件，可能即时成交")
+
+    # 若 maxNotional > maxTradeUSDT 也写入只读标记但不升级风险
+    cap_d = decimal_number(updated.get("maxTradeUSDT"))
+    max_n_d = decimal_number(updated.get("maxNotional"))
+    if cap_d is not None and max_n_d is not None and max_n_d > cap_d:
+        flags.add("MAX_NOTIONAL_GT_CAP")
+
+    cooldown = 0
+    if level == "L3":
+        cooldown = 5
+    elif level == "L2":
+        cooldown = 2
+    elif level == "L1" and holding:
+        cooldown = 2
+
+    return RiskEvaluation(
+        risk_level=level,
+        risk_flag_codes=tuple(sorted(flags)),
+        risk_reasons=tuple(reasons),
+        summary_bullets=tuple(bullets),
+        immediate_exec_warning=immediate_warning,
+        cooldown_seconds=cooldown,
+        requires_ack=(level == "L2"),
+        requires_card_name=(level == "L3"),
+        requires_immediate_exec_ack=(immediate_warning is not None),
+        allow_enable_live_blocked=allow_enable_live_blocked,
+        is_l0_brake=l0,
+    )
+
+
+def compute_diff_hash(kind: str, toggle: WebAstroCardToggleInput | None, changes: WebAstroCardParamChangesInput | None) -> str:
+    """对前端意图载荷做规范化哈希，绑定到 preview_token 防止预览与提交错位。"""
+    parts = [f"kind={kind}"]
+    if kind == "control" and toggle is not None:
+        parts.append(f"toggle={toggle.field}:{'1' if toggle.value else '0'}")
+    elif kind == "params":
+        for key, value in sorted(_extract_changes_dict(changes).items()):
+            parts.append(f"{key}={_canonical_num_token(value)}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]

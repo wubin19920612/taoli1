@@ -1,0 +1,198 @@
+import { useEffect, useSyncExternalStore } from "react";
+
+import {
+  fetchWebAstroCards,
+  type WebAstroCard,
+  type WebAstroSwitchStatus,
+} from "../api/astroCards";
+import { startAdaptivePoll } from "../utils/pageVisibility";
+
+export interface AstroCardsStoreSnapshot {
+  cards: WebAstroCard[];
+  totalCount: number;
+  fetchedAtMs: number | null;
+  cacheAgeMs: number | null;
+  switchStatus: WebAstroSwitchStatus | null;
+  unknownCardIds: string[];
+  loading: boolean;
+  refreshing: boolean;
+  error: string | null;
+  consecutiveFailures: number;
+}
+
+const INITIAL_SNAPSHOT: AstroCardsStoreSnapshot = {
+  cards: [],
+  totalCount: 0,
+  fetchedAtMs: null,
+  cacheAgeMs: null,
+  switchStatus: null,
+  unknownCardIds: [],
+  loading: false,
+  refreshing: false,
+  error: null,
+  consecutiveFailures: 0,
+};
+
+type Listener = () => void;
+
+class AstroCardsStore {
+  private snapshot: AstroCardsStoreSnapshot = { ...INITIAL_SNAPSHOT };
+  private listeners = new Set<Listener>();
+  private pollSubscribers = 0;
+  private stopPoll: (() => void) | null = null;
+  private inflight: Promise<void> | null = null;
+  private nextAllowedAtMs = 0;
+
+  getSnapshot = (): AstroCardsStoreSnapshot => this.snapshot;
+
+  subscribe = (listener: Listener): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  private emit(partial: Partial<AstroCardsStoreSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...partial };
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+
+  hasSubscribers(): boolean {
+    return this.listeners.size > 0;
+  }
+
+  refresh = async (options?: { silent?: boolean; force?: boolean }): Promise<void> => {
+    if (this.inflight) {
+      return this.inflight;
+    }
+    const now = Date.now();
+    if (!options?.force && now < this.nextAllowedAtMs) {
+      return;
+    }
+    const isInitial = this.snapshot.fetchedAtMs === null;
+    if (!options?.silent) {
+      this.emit({ loading: isInitial, refreshing: !isInitial, error: null });
+    } else {
+      this.emit({ refreshing: true });
+    }
+    this.inflight = fetchWebAstroCards()
+      .then((res) => {
+        this.nextAllowedAtMs = 0;
+        this.emit({
+          cards: res.cards,
+          totalCount: res.total_count,
+          fetchedAtMs: res.fetched_at_ms,
+          cacheAgeMs: res.cache_age_ms,
+          switchStatus: res.switch,
+          unknownCardIds: res.unknown_card_ids,
+          loading: false,
+          refreshing: false,
+          error: null,
+          consecutiveFailures: 0,
+        });
+      })
+      .catch((err: unknown) => {
+        const failures = this.snapshot.consecutiveFailures + 1;
+        // 连续失败指数退避（最多 40s），避免服务端抖动时反复打爆请求
+        const backoffMs = Math.min(40_000, 10_000 * Math.pow(2, Math.min(2, failures - 1)));
+        this.nextAllowedAtMs = Date.now() + backoffMs;
+        const msg = err instanceof Error ? err.message : "加载 Astro 卡片列表失败";
+        this.emit({
+          loading: false,
+          refreshing: false,
+          error: msg,
+          consecutiveFailures: failures,
+        });
+      })
+      .finally(() => {
+        this.inflight = null;
+      });
+    return this.inflight;
+  };
+
+  replaceCard = (nextCard: WebAstroCard): void => {
+    if (!nextCard.id) return;
+    const exists = this.snapshot.cards.some((c) => c.id === nextCard.id);
+    const nextCards = exists
+      ? this.snapshot.cards.map((c) => (c.id === nextCard.id ? nextCard : c))
+      : [nextCard, ...this.snapshot.cards];
+    const nextUnknown = new Set(this.snapshot.unknownCardIds);
+    if (nextCard.has_unresolved_op) {
+      nextUnknown.add(nextCard.id);
+    } else {
+      nextUnknown.delete(nextCard.id);
+    }
+    this.emit({
+      cards: nextCards,
+      totalCount: exists ? this.snapshot.totalCount : this.snapshot.totalCount + 1,
+      unknownCardIds: Array.from(nextUnknown),
+    });
+  };
+
+  applyConflictCard = (conflictCard: WebAstroCard): void => {
+    this.replaceCard(conflictCard);
+  };
+
+  setSwitchStatus = (sw: WebAstroSwitchStatus): void => {
+    this.emit({ switchStatus: sw });
+  };
+
+  retainPolling(): () => void {
+    this.pollSubscribers += 1;
+    if (this.pollSubscribers === 1) {
+      void this.refresh({ force: true });
+      this.stopPoll = startAdaptivePoll(
+        () => {
+          void this.refresh({ silent: true });
+        },
+        {
+          activeMs: 10_000,
+          blurredMs: 30_000,
+          focusCatchupMinAgeMs: 10_000,
+          refreshOnVisible: true,
+        }
+      );
+    }
+    return () => {
+      this.pollSubscribers = Math.max(0, this.pollSubscribers - 1);
+      if (this.pollSubscribers === 0 && this.stopPoll) {
+        this.stopPoll();
+        this.stopPoll = null;
+      }
+    };
+  }
+
+  resetForTest(): void {
+    if (this.stopPoll) {
+      this.stopPoll();
+      this.stopPoll = null;
+    }
+    this.pollSubscribers = 0;
+    this.inflight = null;
+    this.nextAllowedAtMs = 0;
+    this.snapshot = { ...INITIAL_SNAPSHOT };
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+}
+
+export const astroCardsStore = new AstroCardsStore();
+
+export function useAstroCardsStore(options?: { autoPoll?: boolean }): AstroCardsStoreSnapshot {
+  const autoPoll = options?.autoPoll ?? false;
+  const snapshot = useSyncExternalStore(
+    astroCardsStore.subscribe,
+    astroCardsStore.getSnapshot,
+    astroCardsStore.getSnapshot
+  );
+
+  useEffect(() => {
+    if (!autoPoll) return undefined;
+    return astroCardsStore.retainPolling();
+  }, [autoPoll]);
+
+  return snapshot;
+}

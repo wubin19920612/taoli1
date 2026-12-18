@@ -277,6 +277,9 @@ SERVICE_PATHS = (
     "multi_exchange_premium_monitor.status",
     "exchange_open_gate._rules", "exchange_open_gate._probe_cache",
     "service_controller._tasks",
+    "web_astro_card_service._rate_windows",
+    "astro_alert_service._pair_locks",
+    "astro_client._pairs_cache",
 
 )
 

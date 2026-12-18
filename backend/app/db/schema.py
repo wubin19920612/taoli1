@@ -1025,6 +1025,44 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
           ON astro_drafts(created_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_astro_drafts_status_updated
           ON astro_drafts(status, updated_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS web_astro_control_switch (
+          singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+          enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+          changed_at REAL NOT NULL DEFAULT 0,
+          changed_by TEXT NOT NULL DEFAULT ''
+        );
+        INSERT OR IGNORE INTO web_astro_control_switch(singleton, enabled, changed_at, changed_by)
+          VALUES (1, 0, 0, 'init');
+
+        CREATE TABLE IF NOT EXISTS astro_card_ops (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          source TEXT NOT NULL CHECK(source IN ('web','web_l0','mobile_kill')),
+          session_hash_prefix TEXT NOT NULL DEFAULT '',
+          client_ip TEXT NOT NULL DEFAULT '',
+          browser_label TEXT NOT NULL DEFAULT '',
+          card_id TEXT NOT NULL DEFAULT '',
+          card_name TEXT NOT NULL DEFAULT '',
+          pair_type TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL CHECK(kind IN ('control','params','switch','reconcile')),
+          risk_level TEXT NOT NULL DEFAULT 'L0',
+          risk_flag_codes TEXT NOT NULL DEFAULT '[]',
+          holding_at_write INTEGER NOT NULL DEFAULT 0,
+          diff_json TEXT NOT NULL DEFAULT '[]',
+          diff_hash TEXT NOT NULL DEFAULT '',
+          before_fp TEXT NOT NULL DEFAULT '',
+          after_fp TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL CHECK(status IN ('submitting','confirmed','confirmed_by_recheck','failed','unknown','not_applied','diverged')),
+          error_code TEXT NOT NULL DEFAULT '',
+          message TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_astro_card_ops_card_status
+          ON astro_card_ops(card_id, status);
+        CREATE INDEX IF NOT EXISTS idx_astro_card_ops_created
+          ON astro_card_ops(created_at_ms DESC);
         """
     )
     await _ensure_opportunity_history_columns(db)

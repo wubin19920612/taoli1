@@ -1,0 +1,225 @@
+"""Web / Desktop Astro 卡片观看、参数修改与控制 API（/api/astro/cards*）。
+
+安全边界：
+- 所有接口（含只读）强制 session_only=True 完整登录会话（拒绝静态 X-API-Token、dev bypass 与 mobile_readonly）。
+- 所有写接口强制同源意图头（X-Taoli-Intent: astro-card-write）、application/json 及同源 Origin/Sec-Fetch-Site 校验。
+"""
+from __future__ import annotations
+
+from urllib.parse import urlparse
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+
+from app.core.security import client_ip, require_authentication
+from app.models.web_astro_cards import (
+    WebAstroCardCommitRequest,
+    WebAstroCardCommitResponse,
+    WebAstroCardDetailResponse,
+    WebAstroCardOpsResponse,
+    WebAstroCardPreviewRequest,
+    WebAstroCardPreviewResponse,
+    WebAstroCardReconcileResponse,
+    WebAstroCardsListResponse,
+    WebAstroSwitchStatus,
+    WebAstroSwitchUpdateRequest,
+)
+from app.services.web_astro_cards import WebAstroCardService, WebAstroConflictError
+
+
+async def require_web_full_session(request: Request) -> str:
+    await require_authentication(
+        request,
+        session_only=True,
+        allow_development_bypass=False,
+        use_initial_session=True,
+    )
+    session_hash = getattr(request.state, "auth_session_hash", None)
+    if not isinstance(session_hash, str) or not session_hash.strip():
+        raise HTTPException(401, "需要有效完整登录会话")
+    return session_hash
+
+
+def _verify_same_origin_intent(request: Request) -> None:
+    intent = (request.headers.get("x-taoli-intent") or "").strip()
+    if intent != "astro-card-write":
+        raise HTTPException(403, "缺少或无效的写操作意图头（X-Taoli-Intent）")
+
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(403, "写操作仅接受 application/json 请求体")
+
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        raise HTTPException(403, "禁止跨站调用实盘卡片控制接口")
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin and origin.lower() != "null":
+        parsed_origin = urlparse(origin)
+        origin_host = (parsed_origin.netloc or "").strip().lower()
+        allowed_hosts = {
+            h.strip().lower()
+            for h in (
+                request.headers.get("host") or "",
+                request.headers.get("x-forwarded-host") or "",
+                request.url.netloc or "",
+            )
+            if h and h.strip()
+        }
+        if not origin_host or origin_host not in allowed_hosts:
+            raise HTTPException(403, "Origin 与服务 Host 不一致，已拦截跨源写请求")
+    elif origin.lower() == "null":
+        raise HTTPException(403, "禁止来自 null Origin 的写请求")
+
+
+def _browser_label(request: Request) -> str:
+    ua = (request.headers.get("user-agent") or "").strip()
+    if not ua:
+        return "web"
+    low = ua.lower()
+    if "taoli1-desktop" in low or "tauri" in low or "electron" in low:
+        return "taoli1-desktop"
+    if "edg/" in low:
+        return "Edge"
+    if "chrome/" in low:
+        return "Chrome"
+    if "firefox/" in low:
+        return "Firefox"
+    if "safari/" in low:
+        return "Safari"
+    return ua[:40]
+
+
+def _service(request: Request) -> WebAstroCardService:
+    svc = getattr(request.app.state, "web_astro_card_service", None)
+    if svc is None:
+        raise HTTPException(503, "Web Astro 卡片控制服务未初始化")
+    return svc
+
+
+def _conflict_response(exc: WebAstroConflictError) -> JSONResponse:
+    body: dict[str, object] = {
+        "detail": exc.detail,
+        "code": exc.code,
+    }
+    if exc.op_id is not None:
+        body["op_id"] = exc.op_id
+    if exc.card is not None:
+        body["card"] = exc.card.model_dump(mode="json")
+    return JSONResponse(status_code=exc.status_code, content=body)
+
+
+router = APIRouter(
+    prefix="/astro/cards",
+    tags=["web-astro-cards"],
+    dependencies=[Depends(require_web_full_session)],
+)
+
+
+@router.get("", response_model=WebAstroCardsListResponse)
+async def list_web_astro_cards(
+    request: Request,
+    q: str | None = Query(default=None, max_length=120),
+    exchange: str | None = Query(default=None, max_length=40),
+    state: str | None = Query(default=None, max_length=32),
+    pair_type: str | None = Query(default=None, alias="type", max_length=16),
+    route: str | None = Query(default=None, max_length=16),
+):
+    return await _service(request).list_cards(
+        q=q,
+        exchange=exchange,
+        state=state,
+        pair_type=pair_type,
+        route=route,
+    )
+
+
+@router.get("/switch", response_model=WebAstroSwitchStatus)
+async def get_web_astro_switch(request: Request):
+    return await _service(request).switch_status()
+
+
+@router.put(
+    "/switch",
+    response_model=WebAstroSwitchStatus,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def update_web_astro_switch(
+    request: Request,
+    body: WebAstroSwitchUpdateRequest,
+    session_hash: str = Depends(require_web_full_session),
+):
+    return await _service(request).set_runtime_switch(
+        body.enabled,
+        source="web",
+        session_hash=session_hash,
+        client_ip=client_ip(request),
+        browser_label=_browser_label(request),
+        confirm=body.confirm,
+    )
+
+
+@router.get("/ops", response_model=WebAstroCardOpsResponse)
+async def list_web_astro_ops(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    card_id: str | None = Query(default=None, max_length=128),
+    status: str | None = Query(default=None, max_length=32),
+):
+    return await _service(request).list_ops(limit=limit, card_id=card_id, status=status)
+
+
+@router.post(
+    "/ops/{op_id}/reconcile",
+    response_model=WebAstroCardReconcileResponse,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def reconcile_web_astro_op(
+    request: Request,
+    op_id: str,
+    session_hash: str = Depends(require_web_full_session),
+):
+    return await _service(request).reconcile_op(op_id, session_hash=session_hash)
+
+
+@router.get("/{card_id}", response_model=WebAstroCardDetailResponse)
+async def get_web_astro_card(
+    request: Request,
+    card_id: str,
+    fresh: bool = Query(default=False),
+    session_hash: str = Depends(require_web_full_session),
+):
+    return await _service(request).get_card(card_id, fresh=fresh, session_hash=session_hash)
+
+
+@router.post("/{card_id}/preview", response_model=WebAstroCardPreviewResponse)
+async def preview_web_astro_card(
+    request: Request,
+    card_id: str,
+    body: WebAstroCardPreviewRequest,
+    session_hash: str = Depends(require_web_full_session),
+):
+    return await _service(request).preview(card_id, body, session_hash=session_hash)
+
+
+@router.post(
+    "/{card_id}/commit",
+    response_model=WebAstroCardCommitResponse,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def commit_web_astro_card(
+    request: Request,
+    card_id: str,
+    body: WebAstroCardCommitRequest,
+    session_hash: str = Depends(require_web_full_session),
+):
+    try:
+        return await _service(request).commit(
+            card_id,
+            body,
+            session_hash=session_hash,
+            client_ip=client_ip(request),
+            browser_label=_browser_label(request),
+        )
+    except WebAstroConflictError as exc:
+        return _conflict_response(exc)

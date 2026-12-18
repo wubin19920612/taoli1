@@ -4,6 +4,7 @@ import {
   ArrowUpOutlined,
   BgColorsOutlined,
   ClockCircleOutlined,
+  ControlOutlined,
   DashboardOutlined,
   EyeInvisibleOutlined,
   FundProjectionScreenOutlined,
@@ -51,6 +52,7 @@ type PageKey =
   | "live-exec"
   | "dashboard"
   | "triage"
+  | "astro-cards"
   | "funding"
   | "options-put"
   | "instrument"
@@ -77,6 +79,9 @@ const lazyPages: Record<PageKey, LazyPage> = {
   ),
   triage: lazy(() =>
     import("../pages/TriagePage").then((module) => ({ default: module.TriagePage }))
+  ),
+  "astro-cards": lazy(() =>
+    import("../pages/AstroCardsPage").then((module) => ({ default: module.AstroCardsPage }))
   ),
   funding: lazy(() =>
     import("../pages/FundingArbitragePage").then((module) => ({
@@ -137,6 +142,7 @@ const standaloneFloatingWatchParam = "floating_watch";
 const defaultNavigationItems: NavigationItem[] = [
   { key: "dashboard", icon: <DashboardOutlined />, label: "实时机会" },
   { key: "triage", icon: <RadarChartOutlined />, label: "半自动研判" },
+  { key: "astro-cards", icon: <ControlOutlined />, label: "Astro 卡片" },
   { key: "funding", icon: <FundProjectionScreenOutlined />, label: "资金费率套利" },
   { key: "options-put", icon: <LineChartOutlined />, label: "期权雷达" },
   { key: "instrument", icon: <SearchOutlined />, label: "标的查询" },
@@ -279,6 +285,9 @@ function normalizeNavigationOrder(value: unknown): PageKey[] {
   if (known.includes("dashboard") && !known.includes("triage")) {
     known.splice(known.indexOf("dashboard") + 1, 0, "triage");
   }
+  if (known.includes("triage") && !known.includes("astro-cards")) {
+    known.splice(known.indexOf("triage") + 1, 0, "astro-cards");
+  }
   return [...known, ...defaultNavigationOrder.filter((key) => !known.includes(key))];
 }
 
@@ -367,14 +376,22 @@ export function AppShell() {
     () => window.localStorage.getItem(floatingWatchVisibleStorageKey) === "1"
   );
   const CurrentPage = useMemo(() => lazyPages[page], [page]);
+  const quietMode = appearanceMode === "quiet";
+  const darkMode = appearanceMode === "dark";
   const navigationItems = useMemo(
     () => navigationOrder
       .filter((key) => !disabledFeatures.includes(pageFeatures[key]!))
-      .map((key) => navigationItemsByKey.get(key)).filter((item): item is NavigationItem => Boolean(item)),
-    [navigationOrder, disabledFeatures]
+      .map((key) => {
+        const item = navigationItemsByKey.get(key);
+        if (!item) return undefined;
+        if (quietMode && key === "astro-cards") {
+          return { ...item, label: "卡片配置" };
+        }
+        return item;
+      })
+      .filter((item): item is NavigationItem => Boolean(item)),
+    [navigationOrder, disabledFeatures, quietMode]
   );
-  const quietMode = appearanceMode === "quiet";
-  const darkMode = appearanceMode === "dark";
   const pageFeature = pageFeatures[page];
   const pageDisabled = pageFeature !== undefined && disabledFeatures.includes(pageFeature);
 

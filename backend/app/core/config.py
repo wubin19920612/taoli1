@@ -113,6 +113,11 @@ class Settings:
     astro_dry_run_only: bool = True
     mobile_card_control_enabled: bool = False
     mobile_max_leverage: int = 10
+    web_astro_card_control_enabled: bool = False
+    web_astro_allow_enable_live: bool = False
+    web_astro_max_leverage: int = 0
+    web_astro_large_cap_usdt: float = 5000.0
+    web_astro_est_mmr_pct: float = 1.0
     astro_alert_auto_create: bool = False
     astro_manual_card_create: bool = False
     astro_default_max_trade_usdt: float = 10.0
@@ -263,6 +268,26 @@ class Settings:
         hits = self.bn_offhours_funding_confirm_hits
         if type(hits) is not int or not 1 <= hits <= 10:
             raise ValueError("bn_offhours_funding_confirm_hits must be an integer between 1 and 10")
+        if type(self.web_astro_max_leverage) is not int or not 0 <= self.web_astro_max_leverage <= 100:
+            raise ValueError("WEB_ASTRO_MAX_LEVERAGE must be an integer between 0 and 100")
+        if (
+            isinstance(self.web_astro_large_cap_usdt, bool)
+            or not isinstance(self.web_astro_large_cap_usdt, (int, float))
+            or not math.isfinite(self.web_astro_large_cap_usdt)
+            or self.web_astro_large_cap_usdt <= 0
+        ):
+            raise ValueError("WEB_ASTRO_LARGE_CAP_USDT must be finite and positive")
+        if (
+            isinstance(self.web_astro_est_mmr_pct, bool)
+            or not isinstance(self.web_astro_est_mmr_pct, (int, float))
+            or not math.isfinite(self.web_astro_est_mmr_pct)
+            or not 0 < self.web_astro_est_mmr_pct < 50
+        ):
+            raise ValueError("WEB_ASTRO_EST_MMR_PCT must be finite and 0 < x < 50")
+
+    @property
+    def effective_web_astro_max_leverage(self) -> int:
+        return self.web_astro_max_leverage if self.web_astro_max_leverage > 0 else self.mobile_max_leverage
 
     @property
     def bn_offhours_funding_config(self) -> "BnOffhoursFundingConfig":
@@ -512,6 +537,11 @@ def get_settings() -> Settings:
         astro_dry_run_only=bool_env("ASTRO_DRY_RUN_ONLY", True),
         mobile_card_control_enabled=bool_env("MOBILE_CARD_CONTROL_ENABLED", False),
         mobile_max_leverage=int(os.getenv("MOBILE_MAX_LEVERAGE", "10")),
+        web_astro_card_control_enabled=bool_env("WEB_ASTRO_CARD_CONTROL_ENABLED", False),
+        web_astro_allow_enable_live=bool_env("WEB_ASTRO_ALLOW_ENABLE_LIVE", False),
+        web_astro_max_leverage=int(os.getenv("WEB_ASTRO_MAX_LEVERAGE", "0")),
+        web_astro_large_cap_usdt=float(os.getenv("WEB_ASTRO_LARGE_CAP_USDT", "5000")),
+        web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "1.0")),
         astro_alert_auto_create=bool_env("ASTRO_ALERT_AUTO_CREATE", False),
         astro_manual_card_create=bool_env("ASTRO_MANUAL_CARD_CREATE", False),
         astro_default_max_trade_usdt=float(os.getenv("ASTRO_DEFAULT_MAX_TRADE_USDT", "10")),

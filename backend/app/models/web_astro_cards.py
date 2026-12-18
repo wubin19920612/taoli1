@@ -1,0 +1,327 @@
+"""Web / Desktop Astro 卡片观看、修改与控制面严格数据模型。"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+CardToggleField = Literal["status", "disableOpen", "disableClose"]
+CardRiskLevel = Literal["L0", "L1", "L2", "L3"]
+CardState = Literal["running", "open_disabled", "close_disabled", "paused"]
+PremiumSource = Literal["native", "mark_index_calc", "spot_zero", "missing"]
+LiqLevel = Literal["safe", "warn", "danger", "breached", "unknown"]
+AdlLevel = Literal["LOW", "MEDIUM", "HIGH", "BLOCKED", "UNKNOWN"]
+OpStatus = Literal[
+    "submitting",
+    "confirmed",
+    "confirmed_by_recheck",
+    "failed",
+    "unknown",
+    "not_applied",
+    "diverged",
+]
+OpKind = Literal["control", "params", "switch", "reconcile"]
+OpSource = Literal["web", "web_l0", "mobile_kill"]
+ConditionInput = float | Literal["Infinity", "-Infinity"]
+
+
+class WebAstroCardRiskMetrics(BaseModel):
+    """强平缓冲（逐仓理论估算）与市场级 ADL 启发式代理，显式标注诚实边界。"""
+
+    is_estimate: Literal[True] = True
+    mmr_assumption_pct: float = 1.0
+    liq_px_a: float | None = None
+    liq_px_b: float | None = None
+    liq_dist_pct_a: float | None = None
+    liq_dist_pct_b: float | None = None
+    est_margin_usage_pct_a: float | None = None
+    est_margin_usage_pct_b: float | None = None
+    worst_liq_dist_pct: float | None = None
+    liq_level: LiqLevel = "unknown"
+    liq_note: str = (
+        "按单腿逐仓理论估算（假设 MMR≈1%，不含资金费累计与阶梯 MMR）；"
+        "全仓或 gc-* 跨所账户受同账户其他仓位盈亏共享影响，真实强平价可能更高或更低，请以交易所实盘为准。"
+    )
+    adl_proxy_scope: Literal["market"] = "market"
+    adl_proxy_score: float | None = None
+    adl_proxy_level: AdlLevel = "UNKNOWN"
+    adl_proxy_drivers: list[str] = Field(default_factory=list)
+    adl_proxy_note: str = "市场级被减仓风险启发式（代入卡面杠杆），非交易所账户实际 ADL 队列档位。"
+
+
+class WebAstroCard(BaseModel):
+    """Web / Desktop Astro 卡片完整投影模型。"""
+
+    id: str | None = None
+    name: str = ""
+    type: str = "FF"
+    buy_ex: str = ""
+    sell_ex: str = ""
+    venue_a: str = ""
+    venue_b: str = ""
+    route_variant: Literal["gc", "native"] = "native"
+    symbol_a: str | None = None
+    symbol_b: str | None = None
+    raw_symbol_a: str | None = None
+    raw_symbol_b: str | None = None
+    dex_a: str | None = None
+    dex_b: str | None = None
+
+    # 开关与状态
+    status: bool = False
+    disable_open: bool = False
+    disable_close: bool = False
+    state: CardState = "paused"
+    holding: bool = False
+    leg_imbalance: bool = False
+
+    # 开清条件与原始编码（含比值换算元数据）
+    open_condition_pct: float | None = None
+    close_condition_pct: float | None = None
+    open_auto: bool = False
+    close_auto: bool = False
+    raw_open_position: str | None = None
+    raw_close_position: str | None = None
+    ratio_mode: bool = False
+    regression_value: str | None = None
+    rate_multiply: str | None = None
+    effective_ratio_scale: str | None = None
+
+    # 实开实清与触发距离
+    open_spread_now: float | None = None
+    close_spread_now: float | None = None
+    gap_to_open: float | None = None
+    gap_to_close: float | None = None
+
+    # 仓位、均价、双腿成本与现价名义、占用率
+    qty_a: float = 0.0
+    qty_b: float = 0.0
+    avg_open_a: float | None = None
+    avg_open_b: float | None = None
+    mark_price_a: float | None = None
+    mark_price_b: float | None = None
+    leg_a_notional: float | None = None
+    leg_b_notional: float | None = None
+    leg_a_mark_notional: float | None = None
+    leg_b_mark_notional: float | None = None
+    notional_usdt: float = 0.0
+    utilization_pct: float | None = None
+
+    # 额度与杠杆（Web 权威语义：maxTradeUSDT=总仓位上限, min/maxNotional=单笔下单范围）
+    max_trade_usdt: float | None = None
+    min_notional: float | None = None
+    max_notional: float | None = None
+    leverage: int | None = None
+
+    # 盈亏
+    unrealized_usdt: float | None = None
+    astro_profit: float | None = None
+    realized_profit: float | None = None
+
+    # 溢价指数
+    premium_pct_a: float | None = None
+    premium_pct_b: float | None = None
+    premium_source_a: PremiumSource = "missing"
+    premium_source_b: PremiumSource = "missing"
+
+    # 实时费率与倒计时
+    funding_rate_a: float | None = None
+    funding_rate_b: float | None = None
+    funding_diff_pct: float | None = None
+    funding_interval_h_a: int | None = None
+    funding_interval_h_b: int | None = None
+    net_funding_hourly_pct: float | None = None
+    next_funding_at_a: datetime | None = None
+    next_funding_at_b: datetime | None = None
+    next_settlement_in_s: int | None = None
+
+    # 风险与并发状态
+    risk: WebAstroCardRiskMetrics = Field(default_factory=WebAstroCardRiskMetrics)
+    config_fingerprint: str = ""
+    has_unresolved_op: bool = False
+    unresolved_op_id: str | None = None
+
+    # 数据质量
+    snapshot_age_s: float | None = None
+    cache_age_ms: int | None = None
+    stale: bool = False
+    metric_error: str = ""
+    missing_fields: list[str] = Field(default_factory=list)
+
+
+class WebAstroSwitchStatus(BaseModel):
+    effective: bool
+    env_enabled: bool
+    runtime_enabled: bool
+    dry_run_only: bool
+    single_worker_ok: bool
+    allow_enable_live: bool
+    max_leverage: int
+    large_cap_usdt: float
+    est_mmr_pct: float
+    changed_at: float | None = None
+    changed_by: str = ""
+    write_generation: int = 0
+    reason: str = ""
+
+
+class WebAstroCardsListResponse(BaseModel):
+    cards: list[WebAstroCard]
+    total_count: int
+    filtered_count: int
+    fetched_at_ms: int
+    cache_age_ms: int | None = None
+    switch: WebAstroSwitchStatus
+    unknown_card_ids: list[str] = Field(default_factory=list)
+
+
+class WebAstroCardDetailResponse(BaseModel):
+    card: WebAstroCard
+    fetched_at_ms: int
+    fresh: bool = False
+    switch: WebAstroSwitchStatus
+
+
+class WebAstroCardToggleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field: CardToggleField
+    value: bool
+
+
+class WebAstroCardParamChangesInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    open_condition_pct: ConditionInput | None = None
+    close_condition_pct: ConditionInput | None = None
+    max_trade_usdt: float | None = None
+    min_notional: float | None = None
+    max_notional: float | None = None
+    leverage: int | None = None
+
+    @field_validator("open_condition_pct", "close_condition_pct", mode="before")
+    @classmethod
+    def _reject_bool_condition(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("条件参数不能为布尔值")
+        return value
+
+    @field_validator("max_trade_usdt", "min_notional", "max_notional", "leverage", mode="before")
+    @classmethod
+    def _reject_bool_number(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("数值参数不能为布尔值")
+        return value
+
+
+class WebAstroDiffItem(BaseModel):
+    field: str
+    astro_key: str
+    label: str
+    before: str
+    after: str
+    raw_before: str | None = None
+    raw_after: str | None = None
+    ratio_multiplier: float | None = None
+    unit: str = ""
+    direction: Literal["tighten", "loosen", "neutral", "enable", "disable"] = "neutral"
+
+
+class WebAstroCardPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["control", "params"]
+    toggle: WebAstroCardToggleInput | None = None
+    changes: WebAstroCardParamChangesInput | None = None
+
+
+class WebAstroCardPreviewResponse(BaseModel):
+    card_id: str
+    card_name: str
+    kind: Literal["control", "params"]
+    changed: bool
+    diff: list[WebAstroDiffItem] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    risk_level: CardRiskLevel
+    risk_flag_codes: list[str] = Field(default_factory=list)
+    risk_reasons: list[str] = Field(default_factory=list)
+    summary_bullets: list[str] = Field(default_factory=list)
+    immediate_exec_warning: str | None = None
+    cooldown_seconds: int = 0
+    requires_ack: bool = False
+    requires_card_name: bool = False
+    requires_immediate_exec_ack: bool = False
+    allow_enable_live_blocked: bool = False
+    is_l0_brake: bool = False
+    preview_token: str | None = None
+    token_issued_at_ms: int | None = None
+    token_expires_at_ms: int | None = None
+    card: WebAstroCard
+
+
+class WebAstroCardCommitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["control", "params"]
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    preview_token: str | None = Field(default=None, max_length=2048)
+    toggle: WebAstroCardToggleInput | None = None
+    expected_value: bool | None = None
+    changes: WebAstroCardParamChangesInput | None = None
+    confirm_card_name: str | None = Field(default=None, max_length=160)
+    confirm_ack: bool = False
+    immediate_exec_ack: bool = False
+
+
+class WebAstroCardCommitResponse(BaseModel):
+    ok: bool = True
+    replayed: bool = False
+    op_id: str
+    status: OpStatus
+    warning: str | None = None
+    card: WebAstroCard | None = None
+
+
+class WebAstroCardOpRecord(BaseModel):
+    id: str
+    idempotency_key: str
+    created_at_ms: int
+    updated_at_ms: int
+    source: OpSource
+    session_hash_prefix: str
+    client_ip: str
+    browser_label: str
+    card_id: str
+    card_name: str
+    pair_type: str
+    kind: OpKind
+    risk_level: str
+    risk_flag_codes: list[str] = Field(default_factory=list)
+    holding_at_write: bool
+    diff: list[dict] = Field(default_factory=list)
+    before_fp: str
+    after_fp: str
+    status: OpStatus
+    error_code: str = ""
+    message: str = ""
+
+
+class WebAstroCardOpsResponse(BaseModel):
+    ops: list[WebAstroCardOpRecord]
+    total_returned: int
+
+
+class WebAstroCardReconcileResponse(BaseModel):
+    op_id: str
+    card_id: str
+    status: Literal["confirmed", "not_applied", "diverged"]
+    message: str
+    card: WebAstroCard | None = None
+
+
+class WebAstroSwitchUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    confirm: bool = False
