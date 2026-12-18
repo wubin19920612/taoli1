@@ -12091,6 +12091,36 @@ class Engine:
                         raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
                     if not self._can_open({order['cid']}, reserved_pair=pair['id']):
                         raise ValueError('open_gate_changed')
+                    sentinel = pair.get('w7_source') == 'sentinel'
+                    run_prewal = (
+                        prewal_on
+                        and method_unhooked(self, '_maker_release', _ORIG_ENGINE_MAKER_RELEASE)
+                    )
+                    pre_used_books = None
+                    pre_prepared = None
+                    pre_token = None
+                    pre_ws_session = None
+                    pre_phase3_version = None
+                    if run_prewal:
+                        try:
+                            if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                raise ValueError('open_gate_changed')
+                            rel_opts = {'baseline_hint': baseline_hint} if baseline_hint is not None else {}
+                            tok_box = []
+                            pre_used_books = self._maker_release(
+                                pair, order, instruments, books, _token_out=tok_box, **rel_opts
+                            )
+                            if tok_box:
+                                pre_token = tok_box[0]
+                                pre_ws_session = getattr(self, 'ws_session', None)
+                                pre_phase3_version = getattr(self, 'phase3_version', None)
+                            if sentinel:
+                                pre_prepared = self._w7_final_gate_prepare(pair, pre_used_books, values, posting=True)
+                        except Exception as error:
+                            maker_reject['stage'] = 'release'
+                            maker_reject['reason'] = _reject_reason(error)
+                            maker_reject['prewal'] = True
+                            raise
                     def release():
                         t_rel = time.monotonic()
                         try:
@@ -12108,16 +12138,16 @@ class Engine:
                                 if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
                                     raise ValueError('open_gate_changed')
                                 self.limits.check_order(order)
-                                sentinel = pair.get('w7_source') == 'sentinel'
-                                if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                sentinel_off = pair.get('w7_source') == 'sentinel'
+                                if sentinel_off or getattr(getattr(self, 'settings', None), 'ceilings', None):
                                     self._check_open_config(config)
                                 prepared = None
-                                if sentinel:
+                                if sentinel_off:
                                     prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
                                 final_now = self.clock()
                                 if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
                                     raise ValueError('open_gate_changed')
-                                if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
+                                if sentinel_off and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
                                     raise ValueError('account_snapshot_stale')
                                 if isinstance(snap_post, dict) and 'captured_at' in snap_post:
                                     cap_at = snap_post.get('captured_at')
@@ -12141,52 +12171,107 @@ class Engine:
                                 return
                             cache = getattr(self, 'account_cache', None)
                             limits_obj = getattr(self, 'limits', None)
-                            dedup_check_order = (
-                                ver0 is not None
-                                and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
-                                and isinstance(limits_obj, HardLimits)
-                                and method_unhooked(limits_obj, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
-                                and isinstance(cache, SnapshotCache)
-                                and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
-                                and getattr(limits_obj.snapshot, '__self__', None) is cache
-                                and cache.version == ver0
-                            )
-                            if not dedup_check_order:
-                                self.check_order(order)
-                            if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
-                                raise ValueError('open_gate_changed')
-                            rel_opts = ({'baseline_hint': baseline_hint}
-                                        if baseline_hint is not None
-                                        and 'baseline_hint' in inspect.signature(self._maker_release).parameters
-                                        else {})
-                            used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
                             use_ro_snap = (
                                 isinstance(cache, SnapshotCache)
                                 and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
                                 and method_unhooked(cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
                             )
-                            if use_ro_snap:
-                                with cache.lock:
-                                    snap_post = cache.read_readonly()
-                                    cap_at_post = (
-                                        snap_post['captured_at']
-                                        if isinstance(snap_post, Mapping) and 'captured_at' in snap_post
-                                        else cache.at
+                            if run_prewal:
+                                if use_ro_snap:
+                                    with cache.lock:
+                                        snap_post = cache.read_readonly()
+                                        cap_at_post = (
+                                            snap_post['captured_at']
+                                            if isinstance(snap_post, Mapping) and 'captured_at' in snap_post
+                                            else cache.at
+                                        )
+                                else:
+                                    snap_post = self.account_cache.read()
+                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                    raise ValueError('open_gate_changed')
+                                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                self._check_watch_epoch(pair)
+                                if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                    self._check_open_config(config)
+                                used_books = pre_used_books
+                                prepared = pre_prepared
+                                ws_legs_post = self._ws_legs_for(pair, instruments)
+                                token_same = False
+                                if (pre_token is not None
+                                        and len(ws_legs_post) == len(instruments)
+                                        and self._runtime_current()
+                                        and getattr(self, 'ws_session', None) == pre_ws_session
+                                        and getattr(self, 'phase3_version', None) == pre_phase3_version
+                                        and pair.get('ws_epochs') is not None):
+                                    _, post_token = self._ws_snapshot(
+                                        ws_legs_post,
+                                        self.opening_limits.restricted(values),
+                                        pair.get('ws_epochs'),
+                                        build_books=False,
                                     )
+                                    token_same = (post_token == pre_token)
+                                if not token_same:
+                                    if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                        raise ValueError('open_gate_changed')
+                                    rel_opts = {'baseline_hint': baseline_hint} if baseline_hint is not None else {}
+                                    used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
+                                    if sentinel:
+                                        prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
+                                dedup_check_order = (
+                                    ver0 is not None
+                                    and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+                                    and isinstance(limits_obj, HardLimits)
+                                    and method_unhooked(limits_obj, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+                                    and isinstance(cache, SnapshotCache)
+                                    and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                    and getattr(limits_obj.snapshot, '__self__', None) is cache
+                                    and cache.version == ver0
+                                )
+                                if not dedup_check_order:
+                                    self.check_order(order)
+                                    self.limits.check_order(order)
                             else:
-                                snap_post = self.account_cache.read()
-                            if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
-                                raise ValueError('open_gate_changed')
-                            if not dedup_check_order:
-                                self.limits.check_order(order)
-                            elif cache.version != ver0:
-                                self.check_order(order)
-                            sentinel = pair.get('w7_source') == 'sentinel'
-                            if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
-                                self._check_open_config(config)
-                            prepared = None
-                            if sentinel:
-                                prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
+                                dedup_check_order = (
+                                    ver0 is not None
+                                    and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+                                    and isinstance(limits_obj, HardLimits)
+                                    and method_unhooked(limits_obj, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+                                    and isinstance(cache, SnapshotCache)
+                                    and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                    and getattr(limits_obj.snapshot, '__self__', None) is cache
+                                    and cache.version == ver0
+                                )
+                                if not dedup_check_order:
+                                    self.check_order(order)
+                                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                rel_opts = ({'baseline_hint': baseline_hint}
+                                            if baseline_hint is not None
+                                            and 'baseline_hint' in inspect.signature(self._maker_release).parameters
+                                            else {})
+                                used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
+                                if use_ro_snap:
+                                    with cache.lock:
+                                        snap_post = cache.read_readonly()
+                                        cap_at_post = (
+                                            snap_post['captured_at']
+                                            if isinstance(snap_post, Mapping) and 'captured_at' in snap_post
+                                            else cache.at
+                                        )
+                                else:
+                                    snap_post = self.account_cache.read()
+                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                    raise ValueError('open_gate_changed')
+                                if not dedup_check_order:
+                                    self.limits.check_order(order)
+                                elif cache.version != ver0:
+                                    self.check_order(order)
+                                if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                    self._check_open_config(config)
+                                prepared = None
+                                if sentinel:
+                                    prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
                             final_now = self.clock()
                             if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
                                 raise ValueError('open_gate_changed')
@@ -12240,6 +12325,8 @@ class Engine:
             if order['state'] == 'UNSENT':
                 stage = maker_reject.get('stage', 'send')
                 _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_release_rejected' if stage == 'release' else 'maker_send_rejected')
+                if maker_reject.get('prewal'):
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_release_prewal_rejected')
                 try:
                     reason = maker_reject.get('reason', order.get('reason', 'unknown'))
                     _inc_bounded(getattr(self, '_ws_maker_unsent_reasons', None), f'{stage}:{reason}')
@@ -12292,7 +12379,7 @@ class Engine:
             raise ValueError('open_gate_changed')
         return tightened
 
-    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None, baseline_hint=None):
+    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None, baseline_hint=None, _token_out=None):
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
         reservation = pair['maker_reservation']
@@ -12321,8 +12408,17 @@ class Engine:
             causal_retry_active, causal_wm = self._active_hedge_retry_watermark(
                 pair, instruments[reservation['hedge_leg']])
         if posting:
-            latest = self._ws_pair_books(pair, instruments, limits,
-                                         hedge_leg=None, allow_favorable=allow_fav_release)
+            if (_token_out is not None
+                    and method_unhooked(self, '_ws_pair_books', _ORIG_ENGINE_WS_PAIR_BOOKS)
+                    and method_unhooked(self, '_ws_pair_books_with_token', _ORIG_ENGINE_WS_PAIR_BOOKS_WITH_TOKEN)):
+                latest, tok = self._ws_pair_books_with_token(
+                    pair, instruments, limits,
+                    hedge_leg=None, allow_favorable=allow_fav_release)
+                if tok is not None and len(tok.epochs) == len(instruments):
+                    _token_out.append(tok)
+            else:
+                latest = self._ws_pair_books(pair, instruments, limits,
+                                             hedge_leg=None, allow_favorable=allow_fav_release)
         else:
             h_leg = reservation['hedge_leg']
             ws_release_err = None
@@ -16370,6 +16466,9 @@ class Engine:
 
 _ORIG_EXECUTOR_ITER_ORDERS = Executor.iter_orders
 _ORIG_ENGINE_CHECK_ORDER = Engine.check_order
+_ORIG_ENGINE_MAKER_RELEASE = Engine._maker_release
+_ORIG_ENGINE_WS_PAIR_BOOKS = Engine._ws_pair_books
+_ORIG_ENGINE_WS_PAIR_BOOKS_WITH_TOKEN = Engine._ws_pair_books_with_token
 _ORIG_ENGINE_CHECK_NEW_RISK = Engine.check_new_risk
 _ORIG_ENGINE_REVIEW_PROGRAM_PROOF = Engine._review_program_proof
 _ORIG_ENGINE_PHASE3_FUNDING = Engine._phase3_funding
