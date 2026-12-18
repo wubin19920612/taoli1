@@ -13,9 +13,11 @@ from . import ownership as ownership_module
 from . import position_values as position_values_module
 from . import program_risk as program_risk_module
 from ._parse import (MISSING, decimal_context_key, has_fill_evidence, method_unhooked,
-                     risk_decimal_context, stage3d_perf_fast_path_enabled, strict_json_eq,
-                     validate_pair_books_sides)
-from .background import _PublishedSnapshotProof
+                     risk_decimal_context, send_latency_trim_enabled,
+                     stage1_perf_fast_path_enabled, stage3d_perf_fast_path_enabled,
+                     strict_json_eq, validate_pair_books_sides)
+from .background import (SnapshotCache, _ORIG_SNAPSHOT_CACHE_READ,
+                         _ORIG_SNAPSHOT_CACHE_READ_READONLY, _PublishedSnapshotProof)
 from .external_fx import MAX_AGE, NATIVE_USD, require_fresh_fx
 from .stops import StopLocks
 from .settings import deployment_ceiling_breaches, deployment_ceilings, risk_settings
@@ -33,13 +35,15 @@ from .storage import (Store, _EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_PAGES, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_READ_SNAPSHOT, _ORIG_STORE_CACHED_META, _ORIG_STORE_META,
                       _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_IF_CHANGED,
-                      _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL)
+                      _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL,
+                      orders_fast_guard_ok)
 
 _ORIG_PROGRAM_OWNERSHIP_SPLIT = ProgramOwnership.split
 _ORIG_JOURNAL_POSITIONS = ownership_module.journal_positions
 _ORIG_NOTIONAL_VALUES = notional_values
 _ORIG_USD_VALUE = usd_value
 _ORIG_PROGRAM_NOTIONALS = program_notionals
+_ORIG_DEBT_ATTRIBUTION = debt_attribution
 _ORIG_QUOTE_BAND = position_values_module.quote_band
 _ORIG_CHECKED_QUOTE = external_fx_module.checked_quote
 _ORIG_EXT_RECORDS_BUNDLE = ExternalRegistry._records_bundle
@@ -73,12 +77,45 @@ def _no_dup_pairs(pairs):
     return out
 
 
-@lru_cache(maxsize=512)
-def _journal_exposure(raw):
+def _journal_exposure_impl(raw):
     order = json.loads(raw, object_pairs_hook=_no_dup_pairs, parse_float=str)
     if order.get('state') in ('SHADOW', 'UNSENT'):
         return None
     return _exposure_fields(order)
+
+
+_journal_exposure_base = lru_cache(maxsize=512)(_journal_exposure_impl)
+_journal_exposure_wide = lru_cache(maxsize=4608)(_journal_exposure_impl)
+
+
+class _JournalExposureDispatcher:
+    """按 CROSSEX_SEND_LATENCY_TRIM 动态切换 512 / 4608 两档 LRU（保持 parse_float=str 与重复键拒绝语义不变）。"""
+    __slots__ = ()
+
+    def __call__(self, raw):
+        if send_latency_trim_enabled():
+            return _journal_exposure_wide(raw)
+        return _journal_exposure_base(raw)
+
+    def cache_info(self):
+        if send_latency_trim_enabled():
+            return _journal_exposure_wide.cache_info()
+        return _journal_exposure_base.cache_info()
+
+    def cache_clear(self):
+        _journal_exposure_base.cache_clear()
+        _journal_exposure_wide.cache_clear()
+
+
+_journal_exposure = _JournalExposureDispatcher()
+_ORIG_JOURNAL_EXPOSURE = _journal_exposure
+
+
+def _active_journal_exposure():
+    """在 702 行循环外一次性解析当前生效的 C 级 LRU 句柄（若 _journal_exposure 被 hook 则原样透传）。"""
+    if _journal_exposure is not _ORIG_JOURNAL_EXPOSURE:
+        return _journal_exposure
+    return _journal_exposure_wide if send_latency_trim_enabled() else _journal_exposure_base
 
 
 MAX_LEG_USD = dec('150')
@@ -245,15 +282,31 @@ class HardLimits:
 
     def _usdc_max_order_ms(self):
         """单趟统计各白名单 USDC 域最新非影子订单毫秒戳，按 (exchange, quote) 隔离损坏时间戳，绝不因单市场坏数据阻塞另一市场锚点推进。"""
-        ver = (self.store.orders_version()
-               if hasattr(self.store, 'orders_version')
-               and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-               else None)
-        if ver is not None and self._usdc_order_ms_cache is not None and self._usdc_order_ms_cache[0] == ver:
-            return self._usdc_order_ms_cache[1], self._usdc_order_ms_cache[2]
+        trim_on = send_latency_trim_enabled()
+        if trim_on:
+            self._sync_store_caches()
+        use_full = (
+            trim_on
+            and stage1_perf_fast_path_enabled()
+            and orders_fast_guard_ok(self.store)
+        )
+        if use_full:
+            ver = self.store.orders_full_version()
+            ver_key = ('full', ver) if ver is not None else None
+        else:
+            ver = (self.store.orders_version()
+                   if hasattr(self.store, 'orders_version')
+                   and method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                   else None)
+            ver_key = ('ord', ver) if ver is not None else None
+        if ver_key is not None and self._usdc_order_ms_cache is not None and self._usdc_order_ms_cache[0] == ver_key:
+            return dict(self._usdc_order_ms_cache[1]), self._usdc_order_ms_cache[2]
         max_ms = {}
         bad_groups = set()
-        for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
+        rows = (self.store.iter_orders_readonly(exclude_states=('SHADOW', 'UNSENT'))
+                if use_full
+                else self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+        for o in rows:
             try:
                 grp = (o['instrument']['market']['exchange'].upper(), o['instrument'].get('spec', {}).get('quote'))
             except Exception:
@@ -268,8 +321,20 @@ class HardLimits:
             if prev_ts is None or ts > prev_ts:
                 max_ms[grp] = ts
         frozen_bad = frozenset(bad_groups)
-        if ver is not None and self.store.orders_version() == ver:
-            self._usdc_order_ms_cache = (ver, max_ms, frozen_bad)
+        if ver_key is not None:
+            if use_full:
+                with self.store.lock:
+                    if (getattr(self.store, '_read_snapshot_depth', 0) == 0
+                            and self.store.orders_full_version() == ver):
+                        prev = self._usdc_order_ms_cache
+                        should_store = True
+                        if (prev is not None and prev[0][0] == 'full'
+                                and prev[0][1][1:] == ver[1:] and prev[0][1][0] > ver[0]):
+                            should_store = False
+                        if should_store:
+                            self._usdc_order_ms_cache = (ver_key, dict(max_ms), frozen_bad)
+            elif self.store.orders_version() == ver:
+                self._usdc_order_ms_cache = (ver_key, dict(max_ms), frozen_bad)
         return max_ms, frozen_bad
 
     def _record_zero_usdc_liabilities(self, snapshot):
@@ -868,7 +933,8 @@ class HardLimits:
                     orders = _iter_overridden()
                 else:
                     if use_exposure_rows:
-                        orders = (row for row in self.store.exposure_rows(_journal_exposure) if row is not None)
+                        exp_decode = _active_journal_exposure()
+                        orders = (row for row in self.store.exposure_rows(exp_decode) if row is not None)
                     else:
                         orders = map(_exposure_fields, self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
                 positions, pending_items, covered = {}, [], {}
@@ -975,6 +1041,26 @@ class HardLimits:
                 self._exposure_full_cache = (full_key, snapshot, now_d, source_times, result)
             return result
 
+    def _check_order_readonly_snap_guards_ok(self):
+        from . import maker as maker_module
+        return (
+            method_unhooked(self, 'check_equity', _ORIG_CHECK_EQUITY)
+            and method_unhooked(self, '_check_equity', _ORIG_HARD_LIMITS__CHECK_EQUITY)
+            and method_unhooked(self, 'equities', _ORIG_HARD_LIMITS_EQUITIES)
+            and method_unhooked(self, 'liabilities', _ORIG_LIABILITIES)
+            and method_unhooked(self, 'exposure', _ORIG_EXPOSURE)
+            and method_unhooked(self, '_exposure', _ORIG_HARD_LIMITS__EXPOSURE)
+            and maker_module.authorize_reserved_hedge is maker_module._ORIG_AUTHORIZE_RESERVED_HEDGE
+            and maker_module._verify_reserved_hedge_in_snapshot is maker_module._ORIG_VERIFY_RESERVED_HEDGE_IN_SNAPSHOT
+            and debt_attribution is _ORIG_DEBT_ATTRIBUTION
+            and program_risk_module.debt_attribution is _ORIG_DEBT_ATTRIBUTION
+            and program_notionals is _ORIG_PROGRAM_NOTIONALS
+            and program_risk_module.program_notionals is _ORIG_PROGRAM_NOTIONALS
+            and require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+            and program_risk_module.require_program_proof is _ORIG_REQUIRE_PROGRAM_PROOF
+            and ProgramOwnership.split is _ORIG_PROGRAM_OWNERSHIP_SPLIT
+        )
+
     def check_order(self,intent,*,books=None):
         self._sync_store_caches()
         # Closing intents do not require risk-read availability or notional room.
@@ -982,7 +1068,16 @@ class HardLimits:
             return
         with self.lock:
             self._sync_store_caches()
-            snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
+            owner = getattr(self.snapshot, '__self__', None)
+            if (send_latency_trim_enabled()
+                    and isinstance(owner, SnapshotCache)
+                    and getattr(self.snapshot, '__func__', None) is _ORIG_SNAPSHOT_CACHE_READ
+                    and method_unhooked(owner, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                    and method_unhooked(owner, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                    and self._check_order_readonly_snap_guards_ok()):
+                snapshot = owner.read_readonly()
+            else:
+                snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
             reserved = intent.get('role') == 'hedge_open' and intent.get('reserved_hedge_authorized') is True
             pair=self.store.get_pair(intent['pair_id']) or {}
             stops_owner = self._stops_owner()
@@ -1290,13 +1385,14 @@ class HardLimits:
             self._ensure_table_states_clean('orders', ('SHADOW', 'UNSENT'))
             self._ensure_table_states_clean('pairs', ('CLOSED', 'SHADOW', 'SKIPPED'))
             other_orders = []
+            exp_decode = _active_journal_exposure()
             for row_cid, raw_val in db.execute(
                 "SELECT cid, value FROM orders "
                 "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') AND cid != ? "
                 "ORDER BY cid",
                 (exclude_cid,),
             ).fetchall():
-                if _journal_exposure(raw_val) is None:
+                if exp_decode(raw_val) is None:
                     continue
                 other_orders.append((row_cid, raw_val))
             active_pairs = []

@@ -8,6 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tools.fill_sim.core import Book, Market, dec
+from tools.crossex_exec._parse import send_latency_trim_enabled, stage1_perf_fast_path_enabled
 from tools.crossex_exec.accounts import Accounts
 from tools.crossex_exec.adapters import Bitget, CrossEx
 from tools.crossex_exec.admission import AdmissionError, OpeningLimits
@@ -371,11 +372,19 @@ class Wave67HotpathCachesTest(unittest.TestCase):
             store.save_order(_sample_order('ok-1', state='INTENT', filled='0', pair_id='p-ok'), 'INTENT')
             self.assertIsNone(store._non_excluded_orders_cache)
 
-            # 5) 批量 save_orders() 保持既有保守失效契约
+            # 5) 批量 save_orders() 开关感知（TRIM=0 保持既有保守失效契约；TRIM=1 增量合入且等价冷重建）
             _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
             self.assertIsNotNone(store._non_excluded_orders_cache)
             store.save_orders([_sample_order('batch-ord', state='INTENT', filled='0', pair_id='p-batch')])
-            self.assertIsNone(store._non_excluded_orders_cache)
+            if send_latency_trim_enabled() and stage1_perf_fast_path_enabled():
+                self.assertIsNotNone(store._non_excluded_orders_cache)
+                inc_rows = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertIn('batch-ord', {r['cid'] for r in inc_rows})
+                store._non_excluded_orders_cache = None
+                cold_rows = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                self.assertEqual(inc_rows, cold_rows)
+            else:
+                self.assertIsNone(store._non_excluded_orders_cache)
 
             # 6) _non_excluded_orders_cache 未预热时，嵌套 intent_commit 仍安全保活 journal_fp_version
             fp_cold = journal_fingerprint(store)

@@ -4,10 +4,14 @@ from contextlib import nullcontext
 from decimal import ROUND_FLOOR
 from weakref import WeakKeyDictionary
 from tools.fill_sim.core import dec
+from . import background as background_module
+from . import cash_identity as cash_identity_module
 from ._parse import (
     decimal_context_key,
     method_unhooked,
     risk_decimal_context,
+    send_latency_trim_enabled,
+    stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
 )
@@ -16,6 +20,7 @@ from .accounts import remote_positions
 from .position_values import position_identity
 from .storage import (
     Store,
+    _ORIG_STORE_ACTIVE_PAIRS_RO,
     _ORIG_STORE_CACHED_META,
     _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
     _ORIG_STORE_ITER_ORDERS,
@@ -23,15 +28,18 @@ from .storage import (
     _ORIG_STORE_ITER_ORDERS_READONLY,
     _ORIG_STORE_ITER_PAIRS,
     _ORIG_STORE_META,
+    _ORIG_STORE_META_IF_CHANGED,
     _ORIG_STORE_META_READONLY,
     _ORIG_STORE_META_REVISION_ONLY,
     _ORIG_STORE_META_WITH_REVISION,
     _ORIG_STORE_ORDERS_FULL_VERSION,
     _ORIG_STORE_ORDERS_VERSION,
     _ORIG_STORE_PAGES,
+    _ORIG_STORE_PAIRS,
     _ORIG_STORE_READ_META_REVISION,
     _ORIG_STORE_SAVE_ORDER,
     _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED,
+    orders_fast_guard_ok,
     readonly_non_excluded_orders,
 )
 
@@ -43,6 +51,13 @@ _ORDER_CONTRACTS_CACHE = WeakKeyDictionary()
 _ORDER_CROSSEX_IDS_CACHE = WeakKeyDictionary()
 _RESERVED_CONTRACTS_CACHE = WeakKeyDictionary()
 _PROGRAM_CONTRACTS_CACHE = WeakKeyDictionary()
+_SPLIT_VERIFIED_CACHE = WeakKeyDictionary()
+
+_ORIG_EXT_RECORDS_BUNDLE = ExternalRegistry._records_bundle
+_ORIG_REMOTE_POSITIONS = remote_positions
+_ORIG_POSITION_IDENTITY = position_identity
+_ORIG_PROGRAM_CONTRACT_IDENTITY = cash_identity_module.program_contract_identity
+_ORIG_ROUTE_SYMBOL = route_symbol
 
 
 def _dual_orders_pairs_version(store):
@@ -73,64 +88,136 @@ def _dual_orders_pairs_version(store):
 
 
 def _orders_contracts_snapshot(store):
-    """在 store.lock 下按 orders_version 缓存订单派生的程序合约集合（不调用 program_contract_identity，兼容历史/关闭订单）。"""
-    ro_ok = (not isinstance(store, Store)
-             or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
-    ver = (store.orders_version()
-           if hasattr(store, 'orders_version')
-           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-           and ro_ok
-           else None)
-    if ver is not None:
+    """按订单版本缓存订单派生的程序合约集合（TRIM=1 走 orders_full_version + R2/R4 守卫；不调用 program_contract_identity，兼容历史/关闭订单）。"""
+    use_full = (
+        send_latency_trim_enabled()
+        and stage1_perf_fast_path_enabled()
+        and orders_fast_guard_ok(store)
+        and route_symbol is _ORIG_ROUTE_SYMBOL
+    )
+    store_db = getattr(store, 'db', None)
+    if use_full:
+        ver = store.orders_full_version()
+        ver_key = ('full', ver) if ver is not None else None
+    else:
+        ro_ok = (not isinstance(store, Store)
+                 or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
+        ver = (store.orders_version()
+               if hasattr(store, 'orders_version')
+               and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+               and ro_ok
+               else None)
+        ver_key = ('ord', ver) if ver is not None else None
+    if ver_key is not None:
         try:
             cached = _ORDER_CONTRACTS_CACHE.get(store)
         except TypeError:
             cached = None
-        if cached is not None and cached[0] == ver:
-            return cached[1]
+        if cached is not None and cached[0] == ver_key and cached[1] is store_db:
+            return cached[2]
     frozen_owned = frozenset(
         route_symbol(order['instrument'])
         for order in readonly_non_excluded_orders(store)
     )
-    if ver is not None:
+    if ver_key is not None:
         try:
-            if store.orders_version() == ver:
-                _ORDER_CONTRACTS_CACHE[store] = (ver, frozen_owned)
+            if use_full:
+                with store.lock:
+                    if (getattr(store, '_read_snapshot_depth', 0) == 0
+                            and getattr(store, 'db', None) is store_db
+                            and store.orders_full_version() == ver):
+                        prev = _ORDER_CONTRACTS_CACHE.get(store)
+                        should_store = True
+                        if (prev is not None and prev[1] is store_db and prev[0][0] == 'full'
+                                and prev[0][1][1:] == ver[1:] and prev[0][1][0] > ver[0]):
+                            should_store = False
+                        if should_store:
+                            _ORDER_CONTRACTS_CACHE[store] = (ver_key, store_db, frozen_owned)
+            elif getattr(store, 'db', None) is store_db and store.orders_version() == ver:
+                _ORDER_CONTRACTS_CACHE[store] = (ver_key, store_db, frozen_owned)
         except TypeError:
             pass
     return frozen_owned
 
 
 def _orders_crossex_identities_snapshot(store):
-    """在 store.lock 下按 orders_version 缓存 crossex 订单合约身份，合并 ProgramOwnership.split 重复扫描。"""
-    ro_ok = (not isinstance(store, Store)
-             or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
-    ver = (store.orders_version()
-           if hasattr(store, 'orders_version')
-           and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-           and ro_ok
-           else None)
-    if ver is not None:
+    """按订单版本缓存 crossex 订单合约身份（TRIM=1 走 orders_full_version + R2/R4 守卫），合并 ProgramOwnership.split 重复扫描。"""
+    use_full = (
+        send_latency_trim_enabled()
+        and stage1_perf_fast_path_enabled()
+        and orders_fast_guard_ok(store)
+        and route_symbol is _ORIG_ROUTE_SYMBOL
+        and cash_identity_module.program_contract_identity is _ORIG_PROGRAM_CONTRACT_IDENTITY
+    )
+    store_db = getattr(store, 'db', None)
+    if use_full:
+        ver = store.orders_full_version()
+        ver_key = ('full', ver) if ver is not None else None
+    else:
+        ro_ok = (not isinstance(store, Store)
+                 or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
+        ver = (store.orders_version()
+               if hasattr(store, 'orders_version')
+               and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+               and ro_ok
+               else None)
+        ver_key = ('ord', ver) if ver is not None else None
+    if ver_key is not None:
         try:
             cached = _ORDER_CROSSEX_IDS_CACHE.get(store)
         except TypeError:
             cached = None
-        if cached is not None and cached[0] == ver:
-            return cached[1], cached[2]
-    from .cash_identity import program_contract_identity
+        if cached is not None and cached[0] == ver_key and cached[1] is store_db:
+            return cached[2], cached[3]
+    program_contract_identity = cash_identity_module.program_contract_identity
     owned_orders = set()
     crossex_ids = {}
+    seen_inst = {} if use_full else None
     for order in readonly_non_excluded_orders(store):
-        rs = route_symbol(order['instrument'])
+        inst = order['instrument']
+        rs = route_symbol(inst)
         owned_orders.add(rs)
         if rs[0] == 'crossex':
-            crossex_ids[rs] = program_contract_identity(order['instrument'])
+            if seen_inst is not None:
+                mkt = inst.get('market')
+                spec = inst.get('spec')
+                if isinstance(mkt, dict) and isinstance(spec, dict):
+                    raw_sym = mkt.get('raw_symbol', '')
+                    sym_v = inst.get('symbol')
+                    ex_v = mkt.get('exchange')
+                    mt_v = mkt.get('market_type')
+                    q_v = spec.get('quote')
+                    if (type(raw_sym) is str and type(sym_v) is str
+                            and type(ex_v) is str and type(mt_v) is str and type(q_v) is str):
+                        sig = (raw_sym, sym_v, ex_v, mt_v, q_v)
+                        cached_ident = seen_inst.get(sig)
+                        if cached_ident is not None:
+                            crossex_ids[rs] = cached_ident
+                            continue
+                        ident = program_contract_identity(inst)
+                        seen_inst[sig] = ident
+                        crossex_ids[rs] = ident
+                        continue
+            crossex_ids[rs] = program_contract_identity(inst)
     frozen_owned = frozenset(owned_orders)
-    if ver is not None:
+    if ver_key is not None:
         try:
-            if store.orders_version() == ver:
-                _ORDER_CROSSEX_IDS_CACHE[store] = (ver, frozen_owned, crossex_ids)
-                _ORDER_CONTRACTS_CACHE[store] = (ver, frozen_owned)
+            if use_full:
+                with store.lock:
+                    if (getattr(store, '_read_snapshot_depth', 0) == 0
+                            and getattr(store, 'db', None) is store_db
+                            and store.orders_full_version() == ver):
+                        prev_ids = _ORDER_CROSSEX_IDS_CACHE.get(store)
+                        if not (prev_ids is not None and prev_ids[1] is store_db and prev_ids[0][0] == 'full'
+                                and prev_ids[0][1][1:] == ver[1:] and prev_ids[0][1][0] > ver[0]):
+                            _ORDER_CROSSEX_IDS_CACHE[store] = (ver_key, store_db, frozen_owned, crossex_ids)
+                        prev_c = _ORDER_CONTRACTS_CACHE.get(store)
+                        if not (prev_c is not None and prev_c[1] is store_db and prev_c[0][0] == 'full'
+                                and prev_c[0][1][1:] == ver[1:] and prev_c[0][1][0] > ver[0]):
+                            _ORDER_CONTRACTS_CACHE[store] = (ver_key, store_db, frozen_owned)
+            elif getattr(store, 'db', None) is store_db and store.orders_version() == ver:
+                _ORDER_CROSSEX_IDS_CACHE[store] = (ver_key, store_db, frozen_owned, crossex_ids)
+                _ORDER_CONTRACTS_CACHE[store] = (ver_key, store_db, frozen_owned)
         except TypeError:
             pass
     return frozen_owned, crossex_ids
@@ -247,33 +334,47 @@ def _journal_positions_from_rows(rows):
 def journal_positions(store, *, pair_id=None):
     ro_ok = (not isinstance(store, Store)
              or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
-    use_full = (
-        pair_id is None
-        and stage15_perf_fast_path_enabled()
-        and isinstance(store, Store)
-        and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-        and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
-        and ro_ok
-        and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
-        and method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
-        and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
-        and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
-    )
-    s3c_dual = pair_id is None and stage3c_perf_fast_path_enabled() and isinstance(store, Store)
-    dual_ver = _dual_orders_pairs_version(store) if s3c_dual else None
-    if dual_ver is not None:
-        ver = dual_ver
-        ver_tag = ('dual', dual_ver)
-    elif use_full:
+    trim = send_latency_trim_enabled() and stage1_perf_fast_path_enabled()
+    store_db = getattr(store, 'db', None)
+    if trim:
+        use_full = (
+            pair_id is None
+            and stage15_perf_fast_path_enabled()
+            and orders_fast_guard_ok(store)
+            and route_symbol is _ORIG_ROUTE_SYMBOL
+        )
+    else:
+        use_full = (
+            pair_id is None
+            and stage15_perf_fast_path_enabled()
+            and isinstance(store, Store)
+            and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+            and method_unhooked(store, '_iter_orders_impl', _ORIG_STORE_ITER_ORDERS_IMPL)
+            and ro_ok
+            and method_unhooked(store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)
+            and method_unhooked(store, '_pages', _ORIG_STORE_PAGES)
+            and method_unhooked(store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+            and method_unhooked(store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
+        )
+    if trim and use_full:
         ver = store.orders_full_version()
         ver_tag = ('full', ver) if ver is not None else None
     else:
-        ver = (store.orders_version()
-               if pair_id is None and hasattr(store, 'orders_version')
-               and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
-               and ro_ok
-               else None)
-        ver_tag = ('ord', ver) if ver is not None else None
+        s3c_dual = pair_id is None and stage3c_perf_fast_path_enabled() and isinstance(store, Store)
+        dual_ver = _dual_orders_pairs_version(store) if s3c_dual else None
+        if dual_ver is not None:
+            ver = dual_ver
+            ver_tag = ('dual', dual_ver)
+        elif use_full:
+            ver = store.orders_full_version()
+            ver_tag = ('full', ver) if ver is not None else None
+        else:
+            ver = (store.orders_version()
+                   if pair_id is None and hasattr(store, 'orders_version')
+                   and method_unhooked(store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                   and ro_ok
+                   else None)
+            ver_tag = ('ord', ver) if ver is not None else None
     with risk_decimal_context(rounding=ROUND_FLOOR):
         cache_key = (ver_tag, decimal_context_key()) if ver_tag is not None else None
         if cache_key is not None:
@@ -281,8 +382,8 @@ def journal_positions(store, *, pair_id=None):
                 cached = _JOURNAL_POS_CACHE.get(store)
             except TypeError:
                 cached = None
-            if cached is not None and cached[0] == cache_key:
-                return dict(cached[1])
+            if cached is not None and cached[0] == cache_key and cached[1] is store_db:
+                return dict(cached[2])
         rows = (readonly_non_excluded_orders(store)
                 if pair_id is None
                 else store.iter_orders(exclude_states=('SHADOW', 'UNSENT'), pair_id=pair_id))
@@ -290,59 +391,129 @@ def journal_positions(store, *, pair_id=None):
         if cache_key is not None:
             try:
                 ver_kind = ver_tag[0]
-                cur_ver = (
-                    _dual_orders_pairs_version(store) if ver_kind == 'dual'
-                    else (store.orders_full_version() if ver_kind == 'full' else store.orders_version())
-                )
-                if cur_ver == ver:
-                    prev_cached = _JOURNAL_POS_CACHE.get(store)
-                    should_store = True
-                    if prev_cached is not None:
-                        prev_tag = prev_cached[0][0]
-                        if ver_kind == 'dual' and prev_tag[0] == 'dual' and prev_tag[1][0][1:] == ver[0][1:] and prev_tag[1][0][0] > ver[0][0]:
-                            should_store = False
-                        elif ver_kind == 'full' and prev_tag[0] == 'full' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
-                            should_store = False
-                        elif ver_kind == 'ord' and prev_tag[0] == 'ord' and type(prev_tag[1]) is int and type(ver) is int and prev_tag[1] > ver:
-                            should_store = False
-                    if should_store:
-                        _JOURNAL_POS_CACHE[store] = (cache_key, out)
+                lock_ctx = store.lock if (trim and isinstance(store, Store)) else nullcontext()
+                with lock_ctx:
+                    if not (trim and getattr(store, '_read_snapshot_depth', 0) > 0) and getattr(store, 'db', None) is store_db:
+                        cur_ver = (
+                            _dual_orders_pairs_version(store) if ver_kind == 'dual'
+                            else (store.orders_full_version() if ver_kind == 'full' else store.orders_version())
+                        )
+                        if cur_ver == ver:
+                            prev_cached = _JOURNAL_POS_CACHE.get(store)
+                            should_store = True
+                            if prev_cached is not None and prev_cached[1] is store_db:
+                                prev_tag = prev_cached[0][0]
+                                if ver_kind == 'dual' and prev_tag[0] == 'dual' and prev_tag[1][0][1:] == ver[0][1:] and prev_tag[1][0][0] > ver[0][0]:
+                                    should_store = False
+                                elif ver_kind == 'full' and prev_tag[0] == 'full' and prev_tag[1][1:] == ver[1:] and prev_tag[1][0] > ver[0]:
+                                    should_store = False
+                                elif ver_kind == 'ord' and prev_tag[0] == 'ord' and type(prev_tag[1]) is int and type(ver) is int and prev_tag[1] > ver:
+                                    should_store = False
+                            if should_store:
+                                _JOURNAL_POS_CACHE[store] = (cache_key, store_db, out)
             except TypeError:
                 pass
         return dict(out)
 
 
+_ORIG_JOURNAL_POSITIONS = journal_positions
+_ORIG_RESERVED_CONTRACTS = reserved_contracts
+_ORIG_ORDERS_CROSSEX_IDS_SNAPSHOT = _orders_crossex_identities_snapshot
+
+
+def _verify_split_inputs(snapshot, positions, identities, ext_rows, owned):
+    """校验远程 raw_positions 与本地持仓/身份及外仓禁止集合无重叠；任何失配抛 ExternalUnverifiable。"""
+    raw = snapshot.get('raw_positions')
+    if raw is not None:
+        if remote_positions(raw['crossex'], raw['bitget']) != {k: dec(v) for k, v in positions.items()}:
+            raise ExternalUnverifiable('external_identity_unverifiable')
+        for route, rows in raw.items():
+            for row in rows:
+                try:
+                    position_identity(route, row['symbol'], row, expected=identities.get((route, row['symbol'])))
+                except ValueError:
+                    raise ExternalUnverifiable('external_identity_unverifiable') from None
+    # Retain manual tombstones; impossible overlap must never relabel
+    # durable program exposure as external.
+    for record in ext_rows.values():
+        identity = record['identity']
+        if (identity['route'], identity['symbol']) in owned:
+            raise ExternalUnverifiable('program_ownership')
+
+
 class ProgramOwnership(ExternalRegistry):
+    def _split_memo_guard_ok(self, snapshot):
+        store = self.store
+        return (
+            send_latency_trim_enabled()
+            and stage1_perf_fast_path_enabled()
+            and background_module.latest_published(store) is snapshot
+            and orders_fast_guard_ok(store)
+            and method_unhooked(store, 'meta', _ORIG_STORE_META)
+            and method_unhooked(store, 'cached_meta', _ORIG_STORE_CACHED_META)
+            and method_unhooked(store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+            and method_unhooked(store, 'meta_revision_only', _ORIG_STORE_META_REVISION_ONLY)
+            and method_unhooked(store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+            and method_unhooked(store, 'meta_if_changed', _ORIG_STORE_META_IF_CHANGED)
+            and method_unhooked(store, 'iter_pairs', _ORIG_STORE_ITER_PAIRS)
+            and method_unhooked(store, 'pairs', _ORIG_STORE_PAIRS)
+            and method_unhooked(store, 'active_pairs_ro', _ORIG_STORE_ACTIVE_PAIRS_RO)
+            and method_unhooked(store, '_table_cache_version_locked', _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED)
+            and method_unhooked(self, 'records', _ORIG_EXT_RECORDS)
+            and method_unhooked(self, '_records_bundle', _ORIG_EXT_RECORDS_BUNDLE)
+            and ExternalRegistry._records_bundle is _ORIG_EXT_RECORDS_BUNDLE
+            and remote_positions is _ORIG_REMOTE_POSITIONS
+            and position_identity is _ORIG_POSITION_IDENTITY
+            and cash_identity_module.program_contract_identity is _ORIG_PROGRAM_CONTRACT_IDENTITY
+            and reserved_contracts is _ORIG_RESERVED_CONTRACTS
+            and _orders_crossex_identities_snapshot is _ORIG_ORDERS_CROSSEX_IDS_SNAPSHOT
+            and route_symbol is _ORIG_ROUTE_SYMBOL
+        )
+
     def split(self,snapshot,*,pnl=True):
         with self.store.lock:
-            meta = getattr(self.store, 'cached_meta', self.store.meta)
-            claims = {tuple(k) for k in meta('program_crash_claims', [])}
-            owned_orders, crossex_ids = _orders_crossex_identities_snapshot(self.store)
-            owned = claims | reserved_contracts(self.store) | set(owned_orders)
+            store_db = getattr(self.store, 'db', None)
+            memo_key = None
+            memo_hit = False
+            ord_ver = None
+            owned = None
             positions = snapshot['positions']
-            if method_unhooked(self, 'records', _ORIG_EXT_RECORDS):
-                _, ext_rows, _ = self._records_bundle()
+            if self._split_memo_guard_ok(snapshot):
+                records_rev, ext_rows, _ = self._records_bundle()
+                snap_ver = snapshot.get('snapshot_version')
+                ord_ver = self.store.orders_full_version()
+                pairs_ver = self.store._table_cache_version_locked('pairs')
+                claims_rev = self.store.meta_revision_only('program_crash_claims')
+                if (snap_ver is not None and ord_ver is not None and pairs_ver is not None
+                        and claims_rev is not None and records_rev is not None):
+                    memo_key = (
+                        id(snapshot), snap_ver, ord_ver, pairs_ver,
+                        claims_rev, records_rev, decimal_context_key(),
+                    )
+                    try:
+                        cached = _SPLIT_VERIFIED_CACHE.get(self.store)
+                    except TypeError:
+                        cached = None
+                    if (cached is not None and cached[0] == memo_key
+                            and cached[1] is snapshot and cached[2] is store_db):
+                        owned = cached[3]
+                        memo_hit = True
             else:
-                ext_rows = self.records()
-            identities={(r['identity']['route'],r['identity']['symbol']):r['identity']
-                        for r in ext_rows.values()}
-            identities.update(crossex_ids)
-            raw = snapshot.get('raw_positions')
-            if raw is not None:
-                if remote_positions(raw['crossex'],raw['bitget'])!={k:dec(v) for k,v in positions.items()}:
-                    raise ExternalUnverifiable('external_identity_unverifiable')
-                for route,rows in raw.items():
-                    for row in rows:
-                        try:
-                            position_identity(route,row['symbol'],row,expected=identities.get((route,row['symbol'])))
-                        except ValueError:
-                            raise ExternalUnverifiable('external_identity_unverifiable') from None
-            # Retain manual tombstones; impossible overlap must never relabel
-            # durable program exposure as external.
-            for record in ext_rows.values():
-                identity = record['identity']
-                if (identity['route'],identity['symbol']) in owned:
-                    raise ExternalUnverifiable('program_ownership')
+                ext_rows = None
+            if not memo_hit:
+                meta = getattr(self.store, 'cached_meta', self.store.meta)
+                claims = {tuple(k) for k in meta('program_crash_claims', [])}
+                owned_orders, crossex_ids = _orders_crossex_identities_snapshot(self.store)
+                owned = claims | reserved_contracts(self.store) | set(owned_orders)
+                if ext_rows is None:
+                    if method_unhooked(self, 'records', _ORIG_EXT_RECORDS):
+                        _, ext_rows, _ = self._records_bundle()
+                    else:
+                        ext_rows = self.records()
+                identities = {(r['identity']['route'], r['identity']['symbol']): r['identity']
+                              for r in ext_rows.values()}
+                identities.update(crossex_ids)
+                _verify_split_inputs(snapshot, positions, identities, ext_rows, owned)
             external = {k:q for k,q in positions.items() if tuple(k.split('|')[:2]) not in owned}
             result = dict(snapshot,positions={k:q for k,q in positions.items() if k not in external},
                           external_positions=external,ownership_mode='local_order_history')
@@ -358,6 +529,20 @@ class ProgramOwnership(ExternalRegistry):
                 result.update(upnl_by_position=program,upnl=upnl,
                     external_upnl_by_position={k:floating.get(k) for k in external},
                     external_upnl=None)  # observation only; never a risk input
+            if (memo_key is not None and not memo_hit
+                    and getattr(self.store, '_read_snapshot_depth', 0) == 0
+                    and getattr(self.store, 'db', None) is store_db
+                    and background_module.latest_published(self.store) is snapshot):
+                try:
+                    prev = _SPLIT_VERIFIED_CACHE.get(self.store)
+                    should_store = True
+                    if (prev is not None and prev[2] is store_db
+                            and prev[0][2][1:] == ord_ver[1:] and prev[0][2][0] > ord_ver[0]):
+                        should_store = False
+                    if should_store:
+                        _SPLIT_VERIFIED_CACHE[self.store] = (memo_key, snapshot, store_db, frozenset(owned))
+                except TypeError:
+                    pass
             return result
 
     def check_order(self,order):

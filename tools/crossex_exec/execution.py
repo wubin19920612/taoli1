@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from tools.fill_sim.core import dec
-from ._parse import NONTERMINAL
+from ._parse import NONTERMINAL, send_latency_trim_enabled
 from .adapters import _extract_venue_rejection, validate_intent
 from .transport import APIError, Transport, try_reserve_batch
 from .stops import StopLocks
@@ -46,6 +46,7 @@ class Executor:
         self.pending_writes={}
         self.owned={}
         self.last_pair_timing = None
+        self._active_pair_timing = None
         self._cancel_unknown_state = {}
 
     def order(self,cid):
@@ -118,6 +119,7 @@ class Executor:
     def _execute_pair(self, intents):
         t0 = time.monotonic()
         timing = {}
+        rebuilds_start = getattr(self.store, '_orders_cache_rebuilds', 0)
         # Validation, CID idempotency check, and BOTH intent records/events are one atomic preparation.
         with self.lock:
             fresh=[]
@@ -203,20 +205,25 @@ class Executor:
                         )
                     )
                     if self.check_release:
-                        self.check_release(intents)
-                        if fallback_order:
-                            t_before = self.clock()
-                            for i in intents:
-                                self.check_order(i)
-                            # 无论时钟是否推进，fallback check_order 都可能写入停机/平仓状态或拉长发单窗口，
-                            # 放行前必须复检最终放行门禁（若 check_release 被观测包装且时钟未动则直调原门禁避免重复计数）。
-                            if (self.checked_release_gate is not None
-                                    and self.check_release != self.checked_release_gate):
-                                self.checked_release_gate(intents)
-                                if self.clock() != t_before:
+                        prev_timing = getattr(self, '_active_pair_timing', None)
+                        self._active_pair_timing = timing
+                        try:
+                            self.check_release(intents)
+                            if fallback_order:
+                                t_before = self.clock()
+                                for i in intents:
+                                    self.check_order(i)
+                                # 无论时钟是否推进，fallback check_order 都可能写入停机/平仓状态或拉长发单窗口，
+                                # 放行前必须复检最终放行门禁（若 check_release 被观测包装且时钟未动则直调原门禁避免重复计数）。
+                                if (self.checked_release_gate is not None
+                                        and self.check_release != self.checked_release_gate):
+                                    self.checked_release_gate(intents)
+                                    if self.clock() != t_before:
+                                        self.check_release(intents)
+                                else:
                                     self.check_release(intents)
-                            else:
-                                self.check_release(intents)
+                        finally:
+                            self._active_pair_timing = prev_timing
                     else:
                         if fallback_order:
                             for i in intents:
@@ -256,6 +263,10 @@ class Executor:
             dispatched=[f.result() for f in jobs]
             if gate:
                 timing['dispatch_ms'] = round((time.monotonic() - t0) * 1000, 2)
+                if send_latency_trim_enabled():
+                    timing['orders_cache_rebuilds'] = max(
+                        0, getattr(self.store, '_orders_cache_rebuilds', 0) - rebuilds_start
+                    )
                 self.last_pair_timing = dict(pair_id=intents[0]['pair_id'], **timing)
             # Both admitted sends finish before a confirmation failure can latch
             # unknown_order. A slow dispatch must not race its peer's recovery.

@@ -6,10 +6,16 @@ from decimal import Decimal, MAX_EMAX, MIN_EMIN, ROUND_CEILING, ROUND_FLOOR, ROU
 import json
 import os
 from typing import TypedDict
+from weakref import WeakKeyDictionary
 
 from tools.fill_sim.core import common_step, day, dec, walk
-from ._parse import (MISSING, check_funding_blacklist_row, has_fill_evidence, method_unhooked,
-                     risk_decimal_context, strict_json_eq, strict_object)
+from ._parse import (MISSING, check_funding_blacklist_row, decimal_context_key,
+                     has_fill_evidence, method_unhooked, risk_decimal_context,
+                     send_latency_trim_enabled, stage1_perf_fast_path_enabled,
+                     strict_json_eq, strict_object)
+from . import external as external_module
+from . import ownership as ownership_module
+from . import program_risk as program_risk_module
 from .admission import AdmissionError, OpeningLimits, book_dict, book_time
 from .optw3_policy import (check_favorable_reverse_liquidity, is_optw3_cex_usdt_crypto_instruments,
                            valid_favorable_grant)
@@ -30,7 +36,45 @@ from .program_risk import journal_fingerprint, require_program_proof
 from .settlement_policy import open_buffer_seconds
 from .settings import check_dex_open_switches, risk_settings, volume_floor
 from .sizing import size_plan
-from .storage import _ORIG_STORE_ITER_ORDERS
+from .storage import (
+    _ORIG_STORE_ITER_ORDERS,
+    _ORIG_STORE_JOURNAL_FP_VERSION,
+    orders_fast_guard_ok,
+)
+
+
+_OTHER_POS_CACHE = WeakKeyDictionary()
+_OTHER_FP_CACHE = WeakKeyDictionary()
+_ORIG_EXT_DIGEST = external_module.digest
+_ORIG_ROUTE_SYMBOL = route_symbol
+
+
+def _store_other_pos_cache(store, store_db, key, positions):
+    try:
+        with store.lock:
+            if (getattr(store, '_read_snapshot_depth', 0) == 0
+                    and getattr(store, 'db', None) is store_db
+                    and store.orders_full_version() == key[0]):
+                prev = _OTHER_POS_CACHE.get(store)
+                if not (prev is not None and prev[1] is store_db
+                        and prev[0][0][1:] == key[0][1:] and prev[0][0][0] > key[0][0]):
+                    _OTHER_POS_CACHE[store] = (key, store_db, dict(positions))
+    except TypeError:
+        pass
+
+
+def _store_other_fp_cache(store, store_db, key, fp_value):
+    try:
+        with store.lock:
+            if (getattr(store, '_read_snapshot_depth', 0) == 0
+                    and getattr(store, 'db', None) is store_db
+                    and store.journal_fp_version() == key[0]):
+                prev = _OTHER_FP_CACHE.get(store)
+                if not (prev is not None and prev[1] is store_db
+                        and prev[0][0][1:] == key[0][1:] and prev[0][0][0] > key[0][0]):
+                    _OTHER_FP_CACHE[store] = (key, store_db, fp_value)
+    except TypeError:
+        pass
 
 
 def _inc_bounded(counter, key, limit=32):
@@ -1494,7 +1538,7 @@ def _terminal_entries(store, pair, intent, reservation):
     return rows
 
 
-def _hedge_terms(store, pair, intent, snapshot, now, *, used_fx_coins=None):
+def _hedge_terms(store, pair, intent, snapshot, now, *, used_fx_coins=None, _pending_cache=None):
     validate_intent(intent)
     reservation = pair['maker_reservation']
     h = reservation['hedge_leg']
@@ -1532,8 +1576,47 @@ def _hedge_terms(store, pair, intent, snapshot, now, *, used_fx_coins=None):
         raise ValueError('invalid_open_fee')
     # 盈利价差不增加停损空间，手续费使用冻结的卖盘估值上界或保护买价。
     fee = qty * max(price, dec(reservation['reserved_upper_price'][h])) * rate
-    others = [o for o in store.iter_orders(exclude_states=('SHADOW', 'UNSENT')) if o['pair_id'] != pair['id']]
-    other_positions = journal_positions(_OrderView(others))
+    ord_fast = (
+        send_latency_trim_enabled()
+        and stage1_perf_fast_path_enabled()
+        and orders_fast_guard_ok(store)
+    )
+    if ord_fast:
+        others = [o for o in store.iter_orders_readonly(exclude_states=('SHADOW', 'UNSENT'))
+                  if o['pair_id'] != pair['id']]
+    else:
+        others = [o for o in store.iter_orders(exclude_states=('SHADOW', 'UNSENT'))
+                  if o['pair_id'] != pair['id']]
+    pos_memo_ok = (
+        ord_fast
+        and journal_positions is ownership_module._ORIG_JOURNAL_POSITIONS
+        and ownership_module.journal_positions is ownership_module._ORIG_JOURNAL_POSITIONS
+        and _OrderView is _ORIG_ORDER_VIEW
+        and route_symbol is _ORIG_ROUTE_SYMBOL
+        and ownership_module.route_symbol is _ORIG_ROUTE_SYMBOL
+        and external_module.digest is _ORIG_EXT_DIGEST
+    )
+    other_positions = None
+    pos_key = None
+    pos_store_db = None
+    if pos_memo_ok:
+        pos_store_db = getattr(store, 'db', None)
+        ord_ver = store.orders_full_version()
+        if ord_ver is not None:
+            pos_key = (ord_ver, pair['id'], decimal_context_key())
+            try:
+                cached = _OTHER_POS_CACHE.get(store)
+            except TypeError:
+                cached = None
+            if cached is not None and cached[0] == pos_key and cached[1] is pos_store_db:
+                other_positions = dict(cached[2])
+    if other_positions is None:
+        other_positions = journal_positions(_OrderView(others))
+        if pos_key is not None:
+            if getattr(store, '_read_snapshot_depth', 0) == 0:
+                _store_other_pos_cache(store, pos_store_db, pos_key, other_positions)
+            elif _pending_cache is not None:
+                _pending_cache.append(('pos', pos_store_db, pos_key, dict(other_positions)))
     if any(dec(snapshot['positions'].get(k, 0)) < q for k, q in other_positions.items()):
         raise ValueError('program_position_mismatch')
     marks = _pair_marks(rows, snapshot, other_positions)
@@ -1647,6 +1730,9 @@ class _OrderView:
         return (o for o in self.orders if o['state'] not in exclude_states)
 
 
+_ORIG_ORDER_VIEW = _OrderView
+
+
 def _check_anchor_funding(store, snapshot, anchor, orders, now, *, used_fx_coins=None):
     """刷新会推进归属观测版本；逐项核对已认证资费是否仍可沿用。"""
     raw_ownership = store.meta('program_funding_ownership', _MISSING)
@@ -1728,7 +1814,7 @@ def _active_pairs_min_next_funding(store, now):
     return min_next
 
 
-def _anchor_basis(store, snapshot, pair, rows, others, marks, now, *, used_fx_coins=None):
+def _anchor_basis(store, snapshot, pair, rows, others, marks, now, *, used_fx_coins=None, _pending_cache=None):
     pending = store.meta('external_income', {})
     anchor = pair.get('certified_proof_anchor')
     if not isinstance(pending, dict) or not isinstance(anchor, dict):
@@ -1761,7 +1847,39 @@ def _anchor_basis(store, snapshot, pair, rows, others, marks, now, *, used_fx_co
     # 锚点所用 FX 证据亦须在当前时点保持新鲜。
     require_fresh_fx(anchor.get('external_fx', {}), now)
     # 锚点是新父单预留前的完整证书。其他交易对出现成交或未决委托就不能沿用该证书。
-    if (journal_fingerprint(_OrderView(others)) != anchor['program_journal']
+    fp_memo_ok = (
+        send_latency_trim_enabled()
+        and stage1_perf_fast_path_enabled()
+        and orders_fast_guard_ok(store)
+        and method_unhooked(store, 'journal_fp_version', _ORIG_STORE_JOURNAL_FP_VERSION)
+        and journal_fingerprint is program_risk_module._ORIG_JOURNAL_FINGERPRINT
+        and program_risk_module.journal_fingerprint is program_risk_module._ORIG_JOURNAL_FINGERPRINT
+        and external_module.digest is _ORIG_EXT_DIGEST
+        and _OrderView is _ORIG_ORDER_VIEW
+        and route_symbol is _ORIG_ROUTE_SYMBOL
+    )
+    others_fp = None
+    fp_key = None
+    fp_store_db = None
+    if fp_memo_ok:
+        fp_store_db = getattr(store, 'db', None)
+        fp_ver = store.journal_fp_version()
+        if fp_ver is not None:
+            fp_key = (fp_ver, pair['id'])
+            try:
+                cached_fp = _OTHER_FP_CACHE.get(store)
+            except TypeError:
+                cached_fp = None
+            if cached_fp is not None and cached_fp[0] == fp_key and cached_fp[1] is fp_store_db:
+                others_fp = cached_fp[2]
+    if others_fp is None:
+        others_fp = journal_fingerprint(_OrderView(others))
+        if fp_key is not None:
+            if getattr(store, '_read_snapshot_depth', 0) == 0:
+                _store_other_fp_cache(store, fp_store_db, fp_key, others_fp)
+            elif _pending_cache is not None:
+                _pending_cache.append(('fp', fp_store_db, fp_key, others_fp))
+    if (others_fp != anchor['program_journal']
             or any(o['state'] not in ('TERMINAL', 'REJECTED') or o.get('accounting_pending') for o in others)
             or any(dec(o['created_at']) < dec(anchor['captured_at']) for o in rows)):
         raise ValueError('reserved_hedge_anchor_invalid')
@@ -1790,7 +1908,7 @@ def _anchor_basis(store, snapshot, pair, rows, others, marks, now, *, used_fx_co
 
 
 def _verify_reserved_hedge_in_snapshot(store, limits, snapshot, pair, hedge_intent, now, *,
-                                       stop_active=False, debts=None, used_fx_coins=None):
+                                       stop_active=False, debts=None, used_fx_coins=None, _pending_cache=None):
     """在调用方已持有的 store.lock 与只读 MVCC 快照内完成预留对冲的全部只读风控核验（零写库）。"""
     meta = getattr(store, 'cached_meta', store.meta)
     if stop_active or meta('state') in ('HALTING', 'HALTED') or meta('flatten_requested'):
@@ -1819,7 +1937,8 @@ def _verify_reserved_hedge_in_snapshot(store, limits, snapshot, pair, hedge_inte
                 or any(not isinstance(row, dict) or row.get('history_ok') is not True for row in cur_funding)):
             raise ValueError('reserved_hedge_funding_unverifiable')
         rows, gap, worst, others, marks = _hedge_terms(
-            store, current, hedge_intent, snapshot, now, used_fx_coins=used_fx_coins)
+            store, current, hedge_intent, snapshot, now,
+            used_fx_coins=used_fx_coins, _pending_cache=_pending_cache)
         min_next_funding = None
         try:
             proof = require_program_proof(store, snapshot, now)
@@ -1827,7 +1946,8 @@ def _verify_reserved_hedge_in_snapshot(store, limits, snapshot, pair, hedge_inte
             if str(error) != 'external_income_unverifiable':
                 raise
             proof, delta, evidence, min_next_funding = _anchor_basis(
-                store, snapshot, current, rows, others, marks, now, used_fx_coins=used_fx_coins)
+                store, snapshot, current, rows, others, marks, now,
+                used_fx_coins=used_fx_coins, _pending_cache=_pending_cache)
             path = 'anchor'
         else:
             path, delta, evidence = 'current', dec(0), {}
@@ -1910,7 +2030,13 @@ def authorize_reserved_hedge(store, limits, snapshot, pair, hedge_intent, now, *
             if (type(version) is not int or version != store.meta('account_snapshot_version')
                     or store.meta('account_snapshot_error') or not 0 <= dec(now) - dec(snapshot['captured_at']) <= 10):
                 raise ValueError('account_snapshot_stale')
-            if limits.check_equity(snapshot):
+            from . import limits as limits_module
+            if (send_latency_trim_enabled()
+                    and method_unhooked(limits, 'check_equity', limits_module._ORIG_CHECK_EQUITY)):
+                equity_breached = limits.check_equity(snapshot, persist_unchanged=False)
+            else:
+                equity_breached = limits.check_equity(snapshot)
+            if equity_breached:
                 raise ValueError('account_equity_halt')
             margins = snapshot['margins']
             if any(m is not None and dec(m) < 2 for m in margins):
@@ -1918,10 +2044,32 @@ def authorize_reserved_hedge(store, limits, snapshot, pair, hedge_intent, now, *
             if len(margins) != 2 or any(m is None or dec(m) < 3 for m in margins):
                 raise ValueError('margin_open_limit')
             snap_ctx = store.read_snapshot() if hasattr(store, 'read_snapshot') else nullcontext()
+            use_pending = (
+                send_latency_trim_enabled()
+                and _verify_reserved_hedge_in_snapshot is _ORIG_VERIFY_RESERVED_HEDGE_IN_SNAPSHOT
+            )
+            if (use_pending
+                    and stage1_perf_fast_path_enabled()
+                    and orders_fast_guard_ok(store)
+                    and getattr(store, '_read_snapshot_depth', 0) == 0):
+                # 进入只读快照前同步一次 HWM/temp_schema_version（避免 StopLocks 建临时表后快照内失缓）。
+                store.orders_full_version()
+            pending_cache = [] if use_pending else None
             with risk_decimal_context(rounding=ROUND_CEILING), snap_ctx:
-                permit, _, _, _ = _verify_reserved_hedge_in_snapshot(
-                    store, limits, snapshot, current, hedge_intent, now, stop_active=stop_active)
-                return permit
+                if use_pending:
+                    permit, _, _, _ = _verify_reserved_hedge_in_snapshot(
+                        store, limits, snapshot, current, hedge_intent, now,
+                        stop_active=stop_active, _pending_cache=pending_cache)
+                else:
+                    permit, _, _, _ = _verify_reserved_hedge_in_snapshot(
+                        store, limits, snapshot, current, hedge_intent, now, stop_active=stop_active)
+            if pending_cache:
+                for kind, p_db, p_key, p_val in pending_cache:
+                    if kind == 'pos':
+                        _store_other_pos_cache(store, p_db, p_key, p_val)
+                    else:
+                        _store_other_fp_cache(store, p_db, p_key, p_val)
+            return permit
         except (KeyError, TypeError, IndexError, ArithmeticError) as error:
             raise ValueError('reserved_hedge_unverifiable') from error
 
@@ -1929,3 +2077,5 @@ def authorize_reserved_hedge(store, limits, snapshot, pair, hedge_intent, now, *
 _ORIG_QUOTE_MAKER = quote_maker
 _ORIG_CHECK_OPEN_TICK_BPS = check_open_tick_bps
 _ORIG_MAX_OPEN_TICK_BPS = max_open_tick_bps
+_ORIG_AUTHORIZE_RESERVED_HEDGE = authorize_reserved_hedge
+_ORIG_VERIFY_RESERVED_HEDGE_IN_SNAPSHOT = _verify_reserved_hedge_in_snapshot

@@ -42,6 +42,7 @@ from ._parse import (
     decimal_context_key,
     method_unhooked,
     risk_decimal_context,
+    send_latency_trim_enabled,
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
@@ -112,6 +113,21 @@ _ORIG_STORE_MAPPING_SNAPSHOT = Store.mapping_snapshot
 _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
 _ORIG_WINDOW_CACHE_GET = WindowCache.get
 _ORIG_ACCOUNTS_FEE_SNAPSHOT_BUNDLE = Accounts.fee_snapshot_bundle
+_RELEASE_STABLE_EPS_S = 0.010
+
+
+def _w7_max_book_age_s(base_cap_s):
+    """解析只收紧不放宽的 CROSSEX_W7_MAX_BOOK_AGE_MS（合法域 [50, 1000]；非法或越界回退 base_cap_s）。"""
+    raw = os.environ.get('CROSSEX_W7_MAX_BOOK_AGE_MS')
+    if raw is None or not raw.strip():
+        return base_cap_s
+    try:
+        val = float(raw.strip())
+    except (ValueError, TypeError, OverflowError):
+        return base_cap_s
+    if not math.isfinite(val) or val < 50.0 or val > 1000.0:
+        return base_cap_s
+    return min(base_cap_s, val / 1000.0)
 
 
 def _is_program_snapshot_superseded_value_error(exc):
@@ -1424,7 +1440,15 @@ class Engine:
             self.external.check_order(intent)
             if not intent['reduce_only'] and self.limits.program_scope:
                 self.require_external_income()
-                self.external.split(self.account_cache.read())
+                if (send_latency_trim_enabled()
+                        and isinstance(self.account_cache, SnapshotCache)
+                        and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                        and method_unhooked(self.account_cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                        and isinstance(self.external, ProgramOwnership)
+                        and method_unhooked(self.external, 'split', limits_module._ORIG_PROGRAM_OWNERSHIP_SPLIT)):
+                    self.external.split(self.account_cache.read_readonly())
+                else:
+                    self.external.split(self.account_cache.read())
             self.limits.check_order(intent)
 
     def _runtime_current(self):
@@ -1914,7 +1938,9 @@ class Engine:
                 has_cold_grant = pair.get('optw3_funding_grant') is not None
                 if self.phase3_mode >= 1:
                     pair['funding'] = self._release_funding(pair, instruments, limits, allow_favorable=has_cold_grant)
+                release_passes = 0
                 for attempt in range(4):
+                    release_passes += 1
                     now = self.clock()
                     if 'watch_expires_at' in pair and now >= pair['watch_expires_at']:
                         raise ValueError('open_gate_changed')
@@ -1934,8 +1960,17 @@ class Engine:
                     else:
                         self.check_send_size(pair, ordered, instruments, stage='release', now=now,
                                              available=available)
-                    if self.clock() == now or attempt == 3:
+                    now_after_pass = self.clock()
+                    if (now_after_pass == now or attempt == 3
+                            or (send_latency_trim_enabled()
+                                and attempt >= 1
+                                and 0 <= now_after_pass - now <= _RELEASE_STABLE_EPS_S)):
                         break
+                if send_latency_trim_enabled():
+                    self._last_release_passes = release_passes
+                    active_timing = getattr(getattr(self, 'executor', None), '_active_pair_timing', None)
+                    if isinstance(active_timing, dict):
+                        active_timing['release_passes'] = release_passes
                 if self.phase3_mode >= 1:
                     self._release_funding(pair, instruments, limits, expected=pair['funding'],
                                           allow_favorable=has_cold_grant)
@@ -2155,7 +2190,15 @@ class Engine:
         return True
 
     def _send_room(self, config, orders):
-        snapshot = self.account_cache.read()
+        if (send_latency_trim_enabled()
+                and isinstance(self.account_cache, SnapshotCache)
+                and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                and method_unhooked(self.account_cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                and method_unhooked(self.limits, 'exposure', _ORIG_HARD_LIMITS_EXPOSURE)
+                and method_unhooked(self.limits, '_exposure', _ORIG_HARD_LIMITS__EXPOSURE)):
+            snapshot = self.account_cache.read_readonly()
+        else:
+            snapshot = self.account_cache.read()
         now = self.clock()
         fx = snapshot.get('external_fx', {})
         snap_ctx = self.store.read_snapshot() if hasattr(self.store, 'read_snapshot') else nullcontext()
@@ -10461,7 +10504,22 @@ class Engine:
             if not self._w7_funding_equivalent(fresh_funding, funding):
                 raise AdmissionError('funding_unavailable')
             self._require_w7_release_funding(funding, final_now)
-        self._w7_check_book_times(bundle, min(float(limits.book_age_seconds), 1.), final_now, time.monotonic())
+        base_age = min(float(limits.book_age_seconds), 1.)
+        trim_w7 = send_latency_trim_enabled()
+        max_age = _w7_max_book_age_s(base_age) if trim_w7 else base_age
+        mono_now = time.monotonic()
+        self._w7_check_book_times(bundle, max_age, final_now, mono_now)
+        if trim_w7:
+            age_s = max(
+                (mono_now - t for t in (bundle.recv_mono or ())
+                 if type(t) in (int, float) and math.isfinite(t) and t > 0),
+                default=0.0,
+            )
+            age_ms = max(0, int(round(age_s * 1000.0)))
+            self._last_w7_book_age_ms = age_ms
+            active_timing = getattr(getattr(self, 'executor', None), '_active_pair_timing', None)
+            if isinstance(active_timing, dict):
+                active_timing['w7_book_age_ms'] = age_ms
         limits.books(books, final_now, send=True)
 
     def _check_w7_shadow_risk_readonly(self, values):
