@@ -19,6 +19,7 @@ from tools.crossex_exec import accounts as accounts_mod
 from tools.crossex_exec import baseline as baseline_mod
 from tools.crossex_exec import engine as engine_mod
 from tools.crossex_exec import storage as storage_mod
+from tools.crossex_exec._parse import send_latency_trim_enabled, stage1_perf_fast_path_enabled
 from tools.crossex_exec.accounts import Accounts, BitgetLeverageSkipped, _LeverageAttempt
 from tools.crossex_exec.adapters import Bitget
 from tools.crossex_exec.admission import AdmissionError
@@ -1973,11 +1974,19 @@ class TestWave65SpeedupAndAdversarial(unittest.TestCase):
                 self.assertIsNone(store._non_excluded_orders_cache)
                 store.db.execute("DELETE FROM orders WHERE cid IS NULL")
 
-                # 5) 嵌套 save_orders() 立即失效，外部连接写入立即失效，read_snapshot 命中缓存
+                # 5) 嵌套 save_orders() 开关感知（TRIM=0 失效，TRIM=1 增量合入且等价冷重建），外部连接写入立即失效，read_snapshot 命中缓存
                 _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
                 self.assertIsNotNone(store._non_excluded_orders_cache)
                 store.save_orders([self._sample_order('batch-1', state='INTENT', filled='0', pair_id='p-b1')])
-                self.assertIsNone(store._non_excluded_orders_cache)
+                if send_latency_trim_enabled() and stage1_perf_fast_path_enabled():
+                    self.assertIsNotNone(store._non_excluded_orders_cache)
+                    inc_rows = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                    self.assertIn('batch-1', {r['cid'] for r in inc_rows})
+                    store._non_excluded_orders_cache = None
+                    cold_rows = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
+                    self.assertEqual(inc_rows, cold_rows)
+                else:
+                    self.assertIsNone(store._non_excluded_orders_cache)
                 _ = list(store.iter_orders(exclude_states=('SHADOW', 'UNSENT')))
                 self.assertIsNotNone(store._non_excluded_orders_cache)
 

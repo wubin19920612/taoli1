@@ -36,6 +36,11 @@ def stage3d_perf_fast_path_enabled():
     return stage3_perf_fast_path_enabled() and os.environ.get('CROSSEX_STAGE3D_PERF_FAST_PATH', '1') != '0'
 
 
+def send_latency_trim_enabled():
+    """发单门禁延迟专项总闸：每次调用动态读取；'0' 时 100% 退回 0231fc9。"""
+    return os.environ.get('CROSSEX_SEND_LATENCY_TRIM', '1') != '0'
+
+
 _SHARED_PUBLIC_SSL_ENTRY = None
 _SHARED_PUBLIC_SSL_LOCK = threading.Lock()
 _ORIG_SSL_CREATE_DEFAULT_CONTEXT = ssl.create_default_context

@@ -1,5 +1,6 @@
 """Bounded daemon refreshers; opening workers only consume an immutable cache."""
 import copy
+from decimal import Decimal
 import logging
 import os
 import re
@@ -7,7 +8,40 @@ import threading
 import time
 import weakref
 
-from ._parse import FrozenDict, freeze_json_strict
+from ._parse import FrozenDict, FrozenList, freeze_json_strict, send_latency_trim_enabled
+
+
+_LATEST_PUBLISHED = weakref.WeakKeyDictionary()
+_THAW_SCALARS = (type(None), bool, int, float, str, bytes, Decimal)
+
+
+def latest_published(store):
+    """返回指定 Store 最近一次成功冻结发布的账户快照对象（无或 store.db 已变更时返回 None）。"""
+    if store is None:
+        return None
+    try:
+        entry = _LATEST_PUBLISHED.get(store)
+    except TypeError:
+        return None
+    if entry is None or entry[0] is not getattr(store, 'db', None):
+        return None
+    return entry[1]
+
+
+def _thaw(value):
+    """将已冻结 JSON 树等价还原为独立可变容器（与 FrozenDict.__deepcopy__ 逐节点类型一致）。"""
+    kind = type(value)
+    if kind in _THAW_SCALARS:
+        return value
+    if kind is FrozenDict:
+        return {k: _thaw(v) for k, v in value.items()}
+    if kind is FrozenList:
+        return [_thaw(v) for v in value]
+    if kind is tuple:
+        return tuple(_thaw(v) for v in value)
+    if kind is frozenset:
+        return frozenset(_thaw(v) for v in value)
+    return copy.deepcopy(value)
 
 
 def exception_location(error):
@@ -117,6 +151,14 @@ class SnapshotCache:
             self._published_value = frozen
             self._published_owner = (self.store, getattr(self.store, 'db', None)) if frozen is not None else None
             self._publish_token = object() if frozen is not None else None
+            if self.store is not None:
+                try:
+                    if frozen is not None:
+                        _LATEST_PUBLISHED[self.store] = (getattr(self.store, 'db', None), frozen)
+                    else:
+                        _LATEST_PUBLISHED.pop(self.store, None)
+                except TypeError:
+                    pass
             self.at, self.version = at, version
 
     def invalidate(self):
@@ -125,6 +167,11 @@ class SnapshotCache:
             self._published_value=None
             self._published_owner = None
             self._publish_token = None
+            if self.store is not None:
+                try:
+                    _LATEST_PUBLISHED.pop(self.store, None)
+                except TypeError:
+                    pass
             if self.store:
                 with self.store.transaction():
                     self.store.set_meta('account_snapshot_error',dict(at=self.clock(),reason='account_snapshot_unavailable'))
@@ -143,6 +190,12 @@ class SnapshotCache:
     def read(self):
         with self.lock:
             self._validate_locked()
+            if (send_latency_trim_enabled()
+                    and self.value is self._published_value
+                    and type(self.value) is FrozenDict):
+                res = _thaw(self.value)
+                res['captured_at'] = self.at
+                return res
             return dict(copy.deepcopy(self.value),captured_at=self.at)
 
     def read_readonly(self):
