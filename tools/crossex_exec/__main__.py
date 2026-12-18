@@ -116,7 +116,8 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_MAKER_PREWAL_RELEASE', 'CROSSEX_RECONCILE_BATCH',
                    'CROSSEX_BOOK_SKEW_DIAG', 'CROSSEX_IOC_PAD_SHARE',
                    'CROSSEX_IOC_PAD_MAX_LEG_BPS', 'CROSSEX_IOC_SHRINK_MAX_FRAC',
-                   'CROSSEX_GATE_LAG_MAX_SKEW_MS')
+                   'CROSSEX_GATE_LAG_MAX_SKEW_MS',
+                   'CROSSEX_FAST_TXN_META_READONLY')
     )
 
 

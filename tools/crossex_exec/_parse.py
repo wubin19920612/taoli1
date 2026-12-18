@@ -66,6 +66,11 @@ def book_skew_diag_enabled():
     return os.environ.get('CROSSEX_BOOK_SKEW_DIAG', '1') != '0'
 
 
+def fast_txn_meta_readonly_enabled():
+    """S1 事务内只读 meta 冻结缓存与私有 memo 复用开关（默认 '0' 关闭；设 '1' 开启）。"""
+    return os.environ.get('CROSSEX_FAST_TXN_META_READONLY', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

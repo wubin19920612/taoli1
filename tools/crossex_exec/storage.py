@@ -24,8 +24,10 @@ from ._parse import (
     PlannerBaselineRow,
     coerce_nonneg_float,
     coerce_pos_float,
+    fast_txn_meta_readonly_enabled,
     freeze_json_strict,
     method_unhooked,
+    record_fast_path,
     safe_json_loads as _safe_json_loads,
     send_latency_trim_enabled,
     stage1_perf_fast_path_enabled,
@@ -1216,6 +1218,7 @@ class Store(PublicStore):
         self._prune_triggers_after_rowid = 0
         self._txn_baseline_dirty = False
         self._txn_meta_dirty = set()
+        self._txn_ro_frozen_memo = {}
         self._txn_start_changes = 0
         self._txn_proof_obj = None
         self._txn_proof_seq = None
@@ -2121,6 +2124,7 @@ class Store(PublicStore):
                     self._txn_order_ops.clear()
                     self._txn_order_ops_trim = False
                     self._non_excluded_orders_cache = None
+                    self._txn_ro_frozen_memo.clear()
                 try:
                     yield
                 except BaseException:
@@ -2129,10 +2133,12 @@ class Store(PublicStore):
                     self._txn_order_ops.clear()
                     self._txn_order_ops_trim = False
                     self._non_excluded_orders_cache = None
+                    self._txn_ro_frozen_memo.clear()
                     raise
                 return
             self._txn_baseline_dirty = False
             self._txn_meta_dirty = set()
+            self._txn_ro_frozen_memo = {}
             self._txn_start_changes = self.db.total_changes
             proofs_obj = self._no_future_after
             self._txn_proof_obj = proofs_obj
@@ -2160,6 +2166,7 @@ class Store(PublicStore):
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
+                self._txn_ro_frozen_memo.clear()
                 self._baseline_planner_cache = None
                 self._baseline_planner_cache_ver = None
                 self._baseline_planner_cache_epoch += 1
@@ -2249,6 +2256,7 @@ class Store(PublicStore):
                 self._in_store_txn = False
                 self._txn_baseline_dirty = False
                 self._txn_meta_dirty = set()
+                self._txn_ro_frozen_memo.clear()
                 if not committed:
                     self._active_pairs_cache = None
                     self._hint_rollback_seq += 1
@@ -2862,11 +2870,112 @@ class Store(PublicStore):
             return None, self.meta(key, default), True
         return self._read_meta_revision(key, known_rev, default)
 
+    def _meta_triggers_intact_locked(self, schema_ver, temp_schema_ver):
+        """校验 meta/main/TEMP 触发器与同名遮蔽完整性（供 S1 事务内只读 meta 复用调用）。"""
+        reuse_ok = self._trigger_cache_reuse_ok_locked()
+        return self._orders_triggers_intact_locked(
+            schema_ver, temp_schema_ver, allow_trusted_txn_cache=reuse_ok
+        )
+
+    def _can_reuse_meta_in_txn_locked(self, key, copy_value):
+        """S1 守卫：判定写事务内是否可安全复用已冻结只读 meta 或事务私有 memo，返回 (ok, reason)。"""
+        if copy_value:
+            return False, 'copy_value'
+        if not fast_txn_meta_readonly_enabled():
+            return False, 'disabled'
+        if self.closed or self._rollback_poisoned:
+            return False, 'closed_or_poisoned'
+        if not self._in_store_txn:
+            return False, 'not_store_txn'
+        if key in PUBLIC_KEYS:
+            return False, 'public_key'
+        if key in self._txn_meta_dirty:
+            return False, 'meta_dirty'
+        if not (method_unhooked(self, 'meta', _ORIG_STORE_META)
+                and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
+            return False, 'hooked'
+        if self._txn_start_changes != self._accounted_total_changes:
+            self._txn_ro_frozen_memo.clear()
+            return False, 'unaccounted_prior'
+        clean_prewrite = self._in_clean_prewrite_txn()
+        if not (clean_prewrite or (
+                self._trusted_write_depth == 0
+                and (self.db.total_changes - self._txn_start_changes) == self._txn_trusted_changes)):
+            self._txn_ro_frozen_memo.clear()
+            return False, 'untrusted_txn_write'
+        schema_key = self._meta_cache_schema_locked()
+        if schema_key is None or not self._meta_triggers_intact_locked(*schema_key):
+            self._txn_ro_frozen_memo.clear()
+            return False, 'triggers_unverified'
+        return True, None
+
     def _read_meta_revision(self, key, known_rev, default, *, copy_value=True):
         with self.lock:
             self._ensure_not_poisoned()
             in_ro_snap = self._in_clean_read_snapshot()
             if self.db.in_transaction and not in_ro_snap:
+                if not copy_value and fast_txn_meta_readonly_enabled():
+                    can_reuse, fb_reason = self._can_reuse_meta_in_txn_locked(key, copy_value)
+                    if can_reuse:
+                        denied_until = self._data_version_auth_denied_until
+                        if denied_until and time.monotonic() < denied_until:
+                            record_fast_path('s1_txn_meta', 'fallback.pragma_denied')
+                        else:
+                            if denied_until:
+                                self._data_version_auth_denied_until = 0.0
+                            probe = None
+                            try:
+                                probe = self.db.execute(
+                                    'SELECT coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0),'
+                                    ' (SELECT 1 FROM main.meta WHERE key=?),'
+                                    ' (SELECT data_version FROM pragma_data_version)',
+                                    (key, key),
+                                ).fetchone()
+                            except sqlite3.DatabaseError as err:
+                                if self._is_auth_denied_error(err):
+                                    self._data_version_auth_denied_until = time.monotonic() + 1.0
+                                probe = None
+                            if (probe is not None and len(probe) == 3
+                                    and type(probe[0]) is int and type(probe[2]) is int):
+                                version = (probe[0], probe[1] is not None)
+                                data_ver = probe[2]
+                                if not version[1]:
+                                    self._txn_ro_frozen_memo[key] = ((version, data_ver), _META_MISSING)
+                                    record_fast_path('s1_txn_meta', 'hit')
+                                    return None, default, True
+                                if data_ver == self._last_data_version:
+                                    cached_view = self._ro_frozen_cache.get((key, _RAW_META_CACHE))
+                                    if cached_view is not None and cached_view[0] == version:
+                                        record_fast_path('s1_txn_meta', 'hit')
+                                        return None, cached_view[1], True
+                                memo_entry = self._txn_ro_frozen_memo.get(key)
+                                if memo_entry is not None and memo_entry[0] == (version, data_ver):
+                                    record_fast_path('s1_txn_meta', 'hit')
+                                    return None, (default if memo_entry[1] is _META_MISSING else memo_entry[1]), True
+                                row = self.db.execute('SELECT value FROM main.meta WHERE key=?', (key,)).fetchone()
+                                if row is None:
+                                    self._txn_ro_frozen_memo[key] = ((version, data_ver), _META_MISSING)
+                                    record_fast_path('s1_txn_meta', 'hit')
+                                    return None, default, True
+                                val = json.loads(row[0])
+                                if val is not None and type(val) not in _IMMUTABLE_SCALAR_TYPES:
+                                    frozen = freeze_json_strict(val)
+                                    if frozen is not None:
+                                        val = frozen
+                                if (val is None or type(val) in _IMMUTABLE_SCALAR_TYPES
+                                        or type(val) in (FrozenDict, FrozenList)):
+                                    self._txn_ro_frozen_memo[key] = ((version, data_ver), val)
+                                    record_fast_path('s1_txn_meta', 'hit')
+                                else:
+                                    record_fast_path('s1_txn_meta', 'fallback.unfreezable')
+                                return None, val, True
+                            record_fast_path('s1_txn_meta', 'fallback.probe_failed')
+                    else:
+                        record_fast_path('s1_txn_meta', f'fallback.{fb_reason}')
                 row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
                 val = json.loads(row[0]) if row else default
                 if not copy_value and row and val is not None and type(val) not in _IMMUTABLE_SCALAR_TYPES:
@@ -3056,6 +3165,7 @@ class Store(PublicStore):
             raise sqlite3.OperationalError('transaction_rollback_failed')
         if self.db.in_transaction:
             self._txn_meta_dirty.add(key)
+            self._txn_ro_frozen_memo.pop(key, None)
         self._invalidate_review_on_write_locked()
         with self._trusted_write_locked():
             self.db.execute('INSERT INTO main.meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,encode(value)))
@@ -3067,6 +3177,8 @@ class Store(PublicStore):
             self._record_floor_changes_locked({None})
         for cache_key in [entry for entry in self._ro_cache if entry[0] == key]:
             del self._ro_cache[cache_key]
+        for cache_key in [entry for entry in self._ro_frozen_cache if entry[0] == key]:
+            del self._ro_frozen_cache[cache_key]
 
     @staticmethod
     def _planner_entry_from_row(row):
