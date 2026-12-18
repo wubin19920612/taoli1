@@ -1,9 +1,29 @@
 """Documented public OI; unsupported or unverifiable responses stay missing."""
+import json
 import math
 from urllib.parse import urlencode
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.exchanges import check_response, exact
+
+
+def _no_dup_pairs(pairs):
+    """严格 JSON object_pairs_hook：任一层级出现重复键一律抛 ValueError('duplicate_json_key')。"""
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError('duplicate_json_key')
+        obj[k] = v
+    return obj
+
+
+def decode_json_strict_no_dup(raw):
+    """若输入为 bytes/bytearray/str，强制使用 _no_dup_pairs 解码；已解析对象原样返回。"""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode('utf-8')
+    if isinstance(raw, str):
+        return json.loads(raw, object_pairs_hook=_no_dup_pairs)
+    return raw
 
 
 class OIStaleError(ValueError):
@@ -17,6 +37,91 @@ BATCH_OI_URLS = {
     'bybit': 'https://api.bybit.com/v5/market/tickers?category=linear',
     'okx': 'https://www.okx.com/api/v5/public/open-interest?instType=SWAP',
 }
+
+# S10 Bitget 批量 OI 路由（由 CROSSEX_BITGET_BATCH_OI 控制，不并入默认 BATCH_OI_URLS 避免影响基线）
+BITGET_BATCH_OI_URL = 'https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES'
+
+
+def _strict_nonneg_decimal_str(raw):
+    """仅接受非负有限十进制字符串（拒绝 bool/int/float/下划线/NaN/Inf/负值）。"""
+    if type(raw) is not str:
+        raise ValueError('oi_unit_unverified')
+    text = raw.strip()
+    if not text or '_' in text:
+        raise ValueError('oi_unit_unverified')
+    try:
+        val = dec(text)
+    except Exception:
+        raise ValueError('oi_unit_unverified') from None
+    if not val.is_finite() or val < 0:
+        raise ValueError('oi_unit_unverified')
+    return val
+
+
+def _clamp_bitget_batch_ts(row, top_data, received_at):
+    """双向时钟夹逼：abs(server_at - recv_at) <= 90 且 at = min(server_at, recv_at)。"""
+    if received_at is None or isinstance(received_at, bool):
+        raise ValueError('oi_missing')
+    raw_ts = row.get('ts')
+    if raw_ts is None:
+        raw_ts = top_data.get('requestTime') if isinstance(top_data, dict) else None
+    if raw_ts is None or isinstance(raw_ts, bool):
+        raise ValueError('oi_missing')
+    try:
+        server_at = dec(raw_ts) / 1000
+        recv_at = dec(received_at)
+    except Exception:
+        raise ValueError('oi_missing') from None
+    if not server_at.is_finite() or not recv_at.is_finite() or server_at <= 0 or recv_at <= 0:
+        raise ValueError('oi_missing')
+    skew = abs(server_at - recv_at)
+    if skew > 90:
+        raise OIStaleError('oi_missing', skew)
+    return min(server_at, recv_at)
+
+
+def parse_bitget_batch_oi_payload(raw_or_data, symbols, received_at):
+    """解析并校验 Bitget 批量 tickers OI 响应：
+    - 整批异常（重复 JSON 键、code!='00000'、data 非 list 等）直接抛 ValueError 触发全回落；
+    - 单符号重复/字段非法/时钟越界仅该符号跳过（由调用方回落逐合约抓取）。
+    返回 (valid_map, bad_symbols)，valid_map: {symbol: (wrapped_data, qty_dec, clamped_at_dec)}。
+    """
+    data = decode_json_strict_no_dup(raw_or_data)
+    if not isinstance(data, dict) or str(data.get('code')) != '00000':
+        raise ValueError('oi_batch_malformed')
+    rows = data.get('data')
+    if not isinstance(rows, list):
+        raise ValueError('oi_batch_malformed')
+    selected = {}
+    bad_symbols = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError('oi_batch_malformed')
+        sym = row.get('symbol')
+        if type(sym) is not str or not sym:
+            continue
+        if sym in symbols:
+            if sym in selected:
+                selected[sym] = None
+                bad_symbols.add(sym)
+            else:
+                selected[sym] = row
+    valid = {}
+    for sym, row in selected.items():
+        if row is None:
+            continue
+        try:
+            qty = _strict_nonneg_decimal_str(row.get('holdingAmount'))
+            clamped_at = _clamp_bitget_batch_ts(row, data, received_at)
+            wrapped = {
+                'code': '00000',
+                'requestTime': data.get('requestTime'),
+                'data': [row],
+            }
+            valid[sym] = (wrapped, qty, clamped_at)
+        except (ValueError, KeyError, TypeError, ArithmeticError, OIStaleError):
+            bad_symbols.add(sym)
+    return valid, bad_symbols
 
 
 def split_public_batch(ex, data, field, symbols):
@@ -141,12 +246,24 @@ def parse_oi(market, payloads, price, now, *, contract_size=None, received_at=No
         evidence = dict(quantity=str(quantity), mark_price=str(mark_price), mark_at=str(mark_at), quote='USDT')
     elif ex == 'bitget':
         check_response(ex, data)
-        if not isinstance(data.get('data'), dict):
+        if isinstance(data.get('data'), dict):
+            row = exact(data['data']['openInterestList'], 'symbol', raw)
+            value = dec(row['size'])*price
+            at, unit = dec(data['data']['ts'])/1000, 'base'
+            evidence = dict(quantity=row['size'], price=str(price), quote='USDT')
+        elif isinstance(data.get('data'), list):
+            # S10 Bitget 批量 tickers OI：严格校验唯一 symbol、非负十进制字符串 holdingAmount 与双向 ±90s 时钟夹逼
+            rows = data['data']
+            if len(rows) != 1 or not isinstance(rows[0], dict):
+                raise ValueError('oi_v2_shape_required')
+            row = exact(rows, 'symbol', raw)
+            qty = _strict_nonneg_decimal_str(row.get('holdingAmount'))
+            at = _clamp_bitget_batch_ts(row, data, received_at)
+            value, unit = qty * price, 'base'
+            source = BITGET_BATCH_OI_URL
+            evidence = dict(quantity=row['holdingAmount'], price=str(price), quote='USDT', batch='tickers')
+        else:
             raise ValueError('oi_v2_shape_required')
-        row = exact(data['data']['openInterestList'], 'symbol', raw)
-        value = dec(row['size'])*price
-        at, unit = dec(data['data']['ts'])/1000, 'base'
-        evidence = dict(quantity=row['size'], price=str(price), quote='USDT')
     elif ex == 'bybit':
         check_response(ex, data)
         result = data['result']

@@ -1699,7 +1699,7 @@ def _parse_instrument_oi(instrument, payloads, price, now, *, expected_market_id
         spec = getattr(instrument, 'spec', None)
         return parse_oi(market, [tickers], price, now, received_at=received_at,
                         contract_size=getattr(spec, 'contract_size', None))
-    if market.exchange == 'bybit' and isinstance(payloads[0], tuple):
+    if market.exchange in ('bybit', 'bitget') and isinstance(payloads[0], tuple):
         if len(payloads) != 1:
             raise ValueError('oi_ambiguous')
         ticker_data, received_at = payloads[0]

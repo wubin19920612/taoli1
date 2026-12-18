@@ -1,13 +1,15 @@
 """WS 热依赖。公有请求单线程逐次准入，私有只读和温连接维护独立运行。"""
-from collections import defaultdict
+from collections import defaultdict, deque
 import math
 import os
+import statistics
 import threading
 import time
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.funding import parse_funding
 from ._parse import (
+    bitget_batch_oi_mode,
     prewarm_binance_gap_seconds,
     prewarm_per_venue_concurrency_enabled,
     record_fast_path,
@@ -21,7 +23,14 @@ from .lighter_public import (LIGHTER_FUNDING_RATES_URL, LIGHTER_ORDER_BOOK_DETAI
                              parse_lighter_funding_history, parse_lighter_order_book_details)
 from .market import (LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi, funding_window,
                      history_url, lighter_funding_history_url, settled_history)
-from .open_interest import BATCH_OI_URLS, is_oi_routed, oi_urls, split_public_batch
+from .open_interest import (
+    BATCH_OI_URLS,
+    BITGET_BATCH_OI_URL,
+    is_oi_routed,
+    oi_urls,
+    parse_bitget_batch_oi_payload,
+    split_public_batch,
+)
 
 
 FUNDING_URLS = {
@@ -127,15 +136,24 @@ def _oi_semantic(raw, inst=None):
                     return ('bn', raw_sym, qty, mp)
             return object()
         if ex == 'bitget':
-            if len(raw) == 1 and isinstance(raw[0], dict):
-                data = raw[0]
-                if str(data.get('code')) == '00000' and isinstance(data.get('data'), dict):
-                    rows = [r for r in (data['data'].get('openInterestList') or ())
-                            if isinstance(r, dict) and r.get('symbol') == raw_sym]
-                    if len(rows) == 1:
-                        size = _safe_oi_dec(rows[0].get('size'))
-                        if size is not None and size >= 0:
-                            return ('bg', raw_sym, size)
+            if len(raw) == 1:
+                item = raw[0]
+                is_tup = isinstance(item, tuple) and len(item) == 2
+                data = item[0] if is_tup else item
+                if isinstance(data, dict) and str(data.get('code')) == '00000':
+                    if not is_tup and isinstance(data.get('data'), dict):
+                        rows = [r for r in (data['data'].get('openInterestList') or ())
+                                if isinstance(r, dict) and r.get('symbol') == raw_sym]
+                        if len(rows) == 1:
+                            size = _safe_oi_dec(rows[0].get('size'))
+                            if size is not None and size >= 0:
+                                return ('bg', raw_sym, size, False)
+                    elif is_tup and isinstance(data.get('data'), list) and len(data['data']) == 1:
+                        row = data['data'][0]
+                        if isinstance(row, dict) and row.get('symbol') == raw_sym and type(row.get('holdingAmount')) is str:
+                            size = _safe_oi_dec(row.get('holdingAmount'))
+                            if size is not None and size >= 0:
+                                return ('bg', raw_sym, size, True)
             return object()
         if ex == 'bybit':
             if len(raw) == 1:
@@ -224,6 +242,50 @@ def reset_binance_rate_limit_fallback():
     global _BINANCE_RL_FALLBACK_UNTIL
     with _BINANCE_RL_FALLBACK_LOCK:
         _BINANCE_RL_FALLBACK_UNTIL = 0.0
+
+
+_BITGET_BATCH_LOCK = threading.Lock()
+_BITGET_BATCH_LOCKED_OFF = False
+
+
+def effective_bitget_batch_oi_mode():
+    """返回 S10 生效模式：若进程内触发单位错配熔断，强制锁回 '0'。"""
+    with _BITGET_BATCH_LOCK:
+        if _BITGET_BATCH_LOCKED_OFF:
+            return '0'
+    return bitget_batch_oi_mode()
+
+
+def lock_bitget_batch_oi_off():
+    """疑似单位错配时，本进程内永久锁回 '0'（重启前不再启用批量 OI）。"""
+    global _BITGET_BATCH_LOCKED_OFF
+    with _BITGET_BATCH_LOCK:
+        _BITGET_BATCH_LOCKED_OFF = True
+    record_fast_path('s10_bitget_batch_oi', 'unit_mismatch_locked_off')
+
+
+def reset_bitget_batch_oi_state():
+    """仅用于测试：重置进程级 S10 单位错配锁回标志。"""
+    global _BITGET_BATCH_LOCKED_OFF
+    with _BITGET_BATCH_LOCK:
+        _BITGET_BATCH_LOCKED_OFF = False
+
+
+def _extract_bitget_single_oi_size(raw_entry, raw_sym):
+    """从单合约 Bitget OI 缓存条目中提取 size Decimal，非单合约格式返回 None。"""
+    if not isinstance(raw_entry, (list, tuple)) or len(raw_entry) != 1:
+        return None
+    data = raw_entry[0]
+    if not isinstance(data, dict) or str(data.get('code')) != '00000':
+        return None
+    inner = data.get('data')
+    if not isinstance(inner, dict):
+        return None
+    rows = [r for r in (inner.get('openInterestList') or ())
+            if isinstance(r, dict) and r.get('symbol') == raw_sym]
+    if len(rows) != 1:
+        return None
+    return _safe_oi_dec(rows[0].get('size'))
 
 
 def _is_rate_limit_exception(exc):
@@ -405,6 +467,15 @@ class Prewarmer:
         self.hot = {}
         self.due, self.errors = {}, {}
         self._active_jobs = set()
+        self._bitget_batch_blacklist = set()
+        self._bitget_sentinel_due = set()
+        self._bitget_batch_cache = {}
+        self._bitget_batch_rounds = 0
+        self._bitget_sentinel_cursor = 0
+        self._bitget_shadow_started_at = None
+        self._bitget_shadow_samples = 0
+        self._bitget_shadow_within_3pct = 0
+        self._bitget_shadow_ratios = deque(maxlen=2048)
         self._private_gen = 0
         self._fee_diag = dict(total=0, taker_covered=0, maker_covered=0,
                               taker_missing=0, maker_missing=0, maker_retry_streak=0)
@@ -612,6 +683,11 @@ class Prewarmer:
                 for raw in list(self.marks):
                     if raw not in new_groups.get('binance', {}) or raw in reset_binance_raws:
                         del self.marks[raw]
+                cur_bg = new_groups.get('bitget', {})
+                for raw in list(self._bitget_batch_cache):
+                    if raw not in cur_bg:
+                        del self._bitget_batch_cache[raw]
+                self._bitget_sentinel_due.intersection_update(cur_bg)
                 for job in list(self.due):
                     ex, kind, sym = job
                     if ex not in new_groups:
@@ -680,7 +756,62 @@ class Prewarmer:
             raise ValueError('oi_missing')
         return result
 
+    def bitget_batch_shadow_summary(self, now=None):
+        """返回 S10 shadow 24h 比对汇总统计（只读快照）。"""
+        cur = self.market.clock() if now is None else float(now)
+        with self.lock:
+            ratios = list(self._bitget_shadow_ratios)
+            started = self._bitget_shadow_started_at
+            samples = self._bitget_shadow_samples
+            within = self._bitget_shadow_within_3pct
+            blacklist = sorted(self._bitget_batch_blacklist)
+        med = statistics.median(ratios) if ratios else None
+        within_rate = (within / samples) if samples > 0 else 0.0
+        elapsed_s = (cur - started) if started is not None else 0.0
+        with _BITGET_BATCH_LOCK:
+            locked_off = _BITGET_BATCH_LOCKED_OFF
+        passed_24h = (
+            not locked_off
+            and started is not None
+            and elapsed_s >= 86400.0
+            and samples >= 1
+            and med is not None
+            and 0.98 <= med <= 1.02
+            and within_rate >= 0.95
+        )
+        return {
+            'mode': effective_bitget_batch_oi_mode(),
+            'locked_off': locked_off,
+            'samples': samples,
+            'within_3pct': within,
+            'within_3pct_rate': round(within_rate, 6),
+            'median_ratio': None if med is None else round(med, 6),
+            'elapsed_s': round(max(0.0, elapsed_s), 2),
+            'passed_24h': passed_24h,
+            'blacklist': blacklist,
+        }
+
+    def _record_bitget_shadow_compare_locked(self, batch_qty, single_qty, now):
+        if self._bitget_shadow_started_at is None:
+            self._bitget_shadow_started_at = now
+        if batch_qty == 0 and single_qty == 0:
+            self._bitget_shadow_samples += 1
+            self._bitget_shadow_within_3pct += 1
+            self._bitget_shadow_ratios.append(1.0)
+            return None
+        if single_qty <= 0 or batch_qty <= 0:
+            self._bitget_shadow_samples += 1
+            return None
+        ratio = float(batch_qty / single_qty)
+        rel_diff = abs(batch_qty - single_qty) / max(batch_qty, single_qty)
+        self._bitget_shadow_samples += 1
+        if rel_diff <= dec('0.03'):
+            self._bitget_shadow_within_3pct += 1
+        self._bitget_shadow_ratios.append(ratio)
+        return ratio
+
     def _jobs(self, now):
+        bg_mode = effective_bitget_batch_oi_mode()
         with self.lock:
             hot = dict(self.hot)
             groups = {ex: dict(members) for ex, members in self.groups.items()}
@@ -689,6 +820,8 @@ class Prewarmer:
                             if k in self.current and h[0] <= now < min(h[1], self.current[k]['next'] - 5)}
             oi_keys = {k for k in self.oi
                        if k not in self.oi_at or 0 <= now - self.oi_at[k] < 240}
+            bg_blacklist = set(self._bitget_batch_blacklist)
+            bg_sentinel = set(self._bitget_sentinel_due)
         lighter_breaker = getattr(self.market, 'lighter_breaker', None)
         lighter_open = bool(lighter_breaker is not None and lighter_breaker.is_open(now))
         for ex, members in groups.items():
@@ -699,7 +832,12 @@ class Prewarmer:
             yield (ex, 'funding', ''), -1
             if (ex in BATCH_OI_URLS and ex != 'bybit') or ex == 'lighter':
                 yield (ex, 'oi', ''), 0
-            interleave = prewarm_per_venue_concurrency_enabled() and ex in ('binance', 'bitget')
+            elif ex == 'bitget' and bg_mode in ('shadow', 'live'):
+                yield ('bitget', 'oi', ''), 0
+            interleave = (
+                prewarm_per_venue_concurrency_enabled()
+                and (ex == 'binance' or (ex == 'bitget' and bg_mode != 'live'))
+            )
             for idx, (raw, inst) in enumerate(members.items()):
                 key = inst.market.key
                 is_hot = now - hot.get(key, -1e20) < 120
@@ -712,7 +850,7 @@ class Prewarmer:
                         # 缺失资金费历史优先于周期性 OI 刷新（热点缺失 1 / 冷门缺失 2 / 热点刷新 3 / 冷门刷新 4）。
                         hist_rank = (1 if is_hot else 2) if missing_hist else (3 if is_hot else 4)
                     yield (ex, 'history', raw), hist_rank
-                if ex in ('binance', 'bitget'):
+                if ex == 'binance':
                     if interleave and missing_oi:
                         # S8 成对交错：紧跟同合约缺失 history 后立拉 oi，首个合约就绪由 ~68s 降至 ~3s。
                         oi_rank = (1.0 if is_hot else 2.0) + idx * 1e-4 + 0.5e-4
@@ -720,6 +858,18 @@ class Prewarmer:
                         # 热点缺失或临期 OI 保持 rank=1（高于冷门历史 2）；冷门常规 OI 降至 rank=5，为资金费历史腾出预算。
                         oi_rank = (1 if is_hot else 3) if missing_oi else (3 if is_hot else 5)
                     yield (ex, 'oi', raw), oi_rank
+                elif ex == 'bitget':
+                    if bg_mode == 'live':
+                        # live 模式下仅对缺失、黑名单或哨兵抽检合约派发逐合约 OI
+                        if missing_oi or raw in bg_blacklist or raw in bg_sentinel:
+                            oi_rank = 1 if (is_hot or raw in bg_sentinel) else (3 if missing_oi else 5)
+                            yield ('bitget', 'oi', raw), oi_rank
+                    else:
+                        if interleave and missing_oi:
+                            oi_rank = (1.0 if is_hot else 2.0) + idx * 1e-4 + 0.5e-4
+                        else:
+                            oi_rank = (1 if is_hot else 3) if missing_oi else (3 if is_hot else 5)
+                        yield ('bitget', 'oi', raw), oi_rank
 
     def _fetch(self, job):
         ex, kind, symbol = job
@@ -735,6 +885,8 @@ class Prewarmer:
             return self._fetch_hl(kind, symbol, inst, members, expected_gens, expected_sym_gen, clock)
         if ex == 'lighter':
             return self._fetch_lighter(kind, symbol, inst, members, expected_gens, expected_sym_gen, clock)
+        if ex == 'bitget' and kind == 'oi' and not symbol:
+            return self._fetch_bitget_batch_oi(members, expected_gens, clock)
         if kind == 'history':
             url = history_url(inst.market, clock())
         elif kind == 'info':
@@ -786,6 +938,24 @@ class Prewarmer:
                 changed = self._replace_oi_locked(
                     inst.market.key, {inst.market.key: raw}, {inst.market.key: oi_stamp}, at=at)
                 is_hot = at - self.hot.get(inst.market.key, -1e20) < 120
+                # S10 单合约完成时：如属 live 哨兵或 shadow 模式，与批量缓存比对校验
+                if ex == 'bitget':
+                    single_qty = _extract_bitget_single_oi_size(raw, symbol)
+                    batch_qty = self._bitget_batch_cache.get(symbol)
+                    if symbol in self._bitget_sentinel_due:
+                        self._bitget_sentinel_due.discard(symbol)
+                        if single_qty is not None and batch_qty is not None:
+                            if ((single_qty == 0) != (batch_qty == 0)) or (
+                                    max(single_qty, batch_qty) > 0
+                                    and abs(batch_qty - single_qty) / max(batch_qty, single_qty) > dec('0.03')):
+                                self._bitget_batch_blacklist.add(symbol)
+                                record_fast_path('s10_bitget_batch_oi', 'live_sentinel_blacklisted')
+                            else:
+                                record_fast_path('s10_bitget_batch_oi', 'live_sentinel_ok')
+                    elif effective_bitget_batch_oi_mode() == 'shadow' and single_qty is not None and batch_qty is not None:
+                        ratio = self._record_bitget_shadow_compare_locked(batch_qty, single_qty, at)
+                        if ratio is not None and (ratio > 10.0 or ratio < 0.1):
+                            lock_bitget_batch_oi_off()
             if changed:
                 self._notify_updated({inst.market.key})
             # OI 有效 TTL 为 300s，冷门合约拉长至 180s（热点 120s），为资金费历史腾出公有预算。
@@ -854,6 +1024,116 @@ class Prewarmer:
         notify_keys = changed_keys if stage3c_perf_fast_path_enabled() else ((current.keys() | interests.keys()) & same_gen_keys)
         self._notify_updated(notify_keys)
         return 30 if kind == 'funding' else 90
+
+    def _fetch_bitget_batch_oi(self, members, expected_gens, clock):
+        """S10 Bitget 批量 OI 抓取（90s 周期）：严格校验、shadow 24h 比对自动熔断、live 供数 + 哨兵抽检。"""
+        mode = effective_bitget_batch_oi_mode()
+        if mode not in ('shadow', 'live'):
+            return 90
+        fetch_raw = getattr(self.market.client, 'fetch_raw', None)
+        if callable(fetch_raw):
+            raw_data = fetch_raw('bitget', BITGET_BATCH_OI_URL)
+        else:
+            raw_data = self.market.client.fetch('bitget', BITGET_BATCH_OI_URL)
+        at = clock()
+        with self.lock:
+            active_members = {
+                raw: inst for raw, inst in members.items()
+                if expected_gens.get(inst.market.key) is not None
+                and self._active_gen.get(inst.market.key) == expected_gens[inst.market.key]
+            }
+        if not active_members:
+            return 90
+        try:
+            valid_map, bad_symbols = parse_bitget_batch_oi_payload(raw_data, active_members, at)
+        except Exception:
+            record_fast_path('s10_bitget_batch_oi', 'fallback.batch_malformed')
+            return 90
+        if bad_symbols:
+            record_fast_path('s10_bitget_batch_oi', 'fallback.partial_symbol_invalid')
+
+        if mode == 'shadow':
+            round_ratios = []
+            mismatch_detected = False
+            with self.lock:
+                for raw, (_wrapped, batch_qty, _clamped_at) in valid_map.items():
+                    self._bitget_batch_cache[raw] = batch_qty
+                    inst = active_members.get(raw)
+                    if inst is None:
+                        continue
+                    single_qty = _extract_bitget_single_oi_size(self.oi.get(inst.market.key), raw)
+                    if single_qty is not None:
+                        r = self._record_bitget_shadow_compare_locked(batch_qty, single_qty, at)
+                        if r is not None:
+                            round_ratios.append(r)
+                            if r > 10.0 or r < 0.1:
+                                mismatch_detected = True
+                if len(round_ratios) >= 3:
+                    rmed = statistics.median(round_ratios)
+                    if rmed > 2.0 or rmed < 0.5:
+                        mismatch_detected = True
+            if mismatch_detected:
+                lock_bitget_batch_oi_off()
+            else:
+                record_fast_path('s10_bitget_batch_oi', 'shadow_ok')
+            return 90
+
+        # mode == 'live'
+        interests, interest_stamps = {}, {}
+        with self.lock:
+            blacklist = set(self._bitget_batch_blacklist)
+        for raw, (wrapped, batch_qty, _clamped_at) in valid_map.items():
+            if raw in blacklist:
+                continue
+            inst = active_members[raw]
+            payload = [(wrapped, at)]
+            try:
+                parsed = _parse_instrument_oi(inst, payload, None, at)
+                interests[inst.market.key] = payload
+                interest_stamps[inst.market.key] = _oi_timestamp(parsed, at)
+            except OI_DATA_ERRORS:
+                pass
+        changed_keys = set()
+        with self.lock:
+            self._snap_defer += 1
+            try:
+                same_gen_keys = {
+                    k for k, gen in expected_gens.items()
+                    if gen is not None and self._active_gen.get(k) == gen
+                }
+                for raw, (_wrapped, batch_qty, _clamped_at) in valid_map.items():
+                    self._bitget_batch_cache[raw] = batch_qty
+                for raw, inst in active_members.items():
+                    key = inst.market.key
+                    if key not in same_gen_keys or raw in self._bitget_batch_blacklist:
+                        continue
+                    if key in interests:
+                        if self._replace_oi_locked(key, interests, interest_stamps, at=at):
+                            changed_keys.add(key)
+                # 哨兵抽检：首轮 3 个（必含 1000* 合约），后续每轮 1 个
+                eligible_syms = sorted(s for s in valid_map if s not in self._bitget_batch_blacklist)
+                if eligible_syms:
+                    picked = []
+                    if self._bitget_batch_rounds == 0:
+                        k1000 = [s for s in eligible_syms if s.startswith('1000')]
+                        others = [s for s in eligible_syms if not s.startswith('1000')]
+                        picked = (k1000 + others)[:3]
+                    else:
+                        idx = self._bitget_sentinel_cursor % len(eligible_syms)
+                        picked = [eligible_syms[idx]]
+                        self._bitget_sentinel_cursor += 1
+                    for sym in picked:
+                        self._bitget_sentinel_due.add(sym)
+                        self.due[('bitget', 'oi', sym)] = 0
+                self._bitget_batch_rounds += 1
+            finally:
+                self._snap_defer -= 1
+                if self._snap_defer == 0:
+                    self._publish_preflight_ver_snap_locked()
+        notify_keys = changed_keys if stage3c_perf_fast_path_enabled() else (interests.keys() & same_gen_keys)
+        self._notify_updated(notify_keys)
+        record_fast_path('s10_bitget_batch_oi', 'live_ok')
+        return 90
 
     def _fetch_hl(self, kind, symbol, inst, members, expected_gens, expected_sym_gen, clock):
         if kind == 'history':
@@ -1061,7 +1341,6 @@ class Prewarmer:
         notify_keys = changed_keys if stage3c_perf_fast_path_enabled() else ((current.keys() | interests.keys()) & same_gen_keys)
         self._notify_updated(notify_keys)
         return 30 if kind == 'funding' else 90
-
     def _public_loop(self):
         while not self.stop_event.is_set():
             now = time.monotonic()

@@ -128,6 +128,17 @@ def prewarm_binance_gap_seconds():
     return max(0.5, min(2.0, val))
 
 
+def bitget_batch_oi_mode():
+    """S10 Bitget 批量 OI 模式开关（D6 默认 '0'；仅合法值 '0'|'shadow'|'live'，非法值回退 '0'）。"""
+    raw = os.environ.get('CROSSEX_BITGET_BATCH_OI', '0')
+    if raw is None:
+        return '0'
+    mode = raw.strip().lower()
+    if mode in ('0', 'shadow', 'live'):
+        return mode
+    return '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64
