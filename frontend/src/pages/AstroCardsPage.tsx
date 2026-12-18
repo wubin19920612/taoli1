@@ -440,7 +440,7 @@ export function AstroCardsPage() {
               />
               <Select
                 size="small"
-                style={{ width: 92 }}
+                style={{ width: 106 }}
                 value={typeFilter}
                 onChange={setTypeFilter}
                 options={[
