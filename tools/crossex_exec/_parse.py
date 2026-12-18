@@ -106,6 +106,11 @@ def fast_io_lane_budget_enabled():
     return os.environ.get('CROSSEX_FAST_IO_LANE_BUDGET', '0') != '0'
 
 
+def prewarm_per_venue_concurrency_enabled():
+    """S8 Prewarmer 跨所并发上限 2（同所 <=1、单所 4/3s 不变）+ 缺失 history/oi 成对交错排优开关（默认 '0'）。"""
+    return os.environ.get('CROSSEX_PREWARM_PER_VENUE_CONCURRENCY', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

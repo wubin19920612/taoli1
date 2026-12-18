@@ -7,7 +7,11 @@ import time
 
 from tools.fill_sim.core import dec
 from tools.fill_sim.funding import parse_funding
-from ._parse import stage3c_perf_fast_path_enabled
+from ._parse import (
+    prewarm_per_venue_concurrency_enabled,
+    record_fast_path,
+    stage3c_perf_fast_path_enabled,
+)
 from .hl_public import (hl_current_funding_snapshot, hl_funding_history_payload,
                         hl_meta_and_ctxs_payload, hl_open_interest_record,
                         parse_hl_funding_history, parse_hl_meta_and_ctxs)
@@ -198,9 +202,11 @@ def _prewarm_global_gap_seconds() -> float:
 
 
 class PublicBudget:
-    def __init__(self, *, global_gap=None):
+    def __init__(self, *, global_gap=None, max_concurrency=2):
         self.lock = threading.Lock()
         self.in_flight = False
+        self.venue_in_flight = set()
+        self.max_concurrency = max(1, int(max_concurrency))
         self.global_due = 0
         self.venue_due = {}
         if global_gap is not None and not isinstance(global_gap, bool) and isinstance(global_gap, (int, float)) and math.isfinite(global_gap) and 0.15 <= float(global_gap) <= 2.0:
@@ -214,6 +220,17 @@ class PublicBudget:
 
     def try_start(self, ex, now):
         with self.lock:
+            if prewarm_per_venue_concurrency_enabled():
+                if (ex in self.venue_in_flight
+                        or len(self.venue_in_flight) >= self.max_concurrency
+                        or now < max(self.global_due, self.venue_due.get(ex, 0))):
+                    return False
+                self.venue_in_flight.add(ex)
+                self.in_flight = True
+                # S8: global_gap 作为启动间隔 [0.15, 2.0]，在 try_start 时推进
+                self.global_due = now + self.global_gap
+                record_fast_path('s8_prewarm_conc', 'start')
+                return True
             if self.in_flight or now < max(self.global_due, self.venue_due.get(ex, 0)):
                 return False
             self.in_flight = True
@@ -221,6 +238,11 @@ class PublicBudget:
 
     def finish(self, ex, now, backoff=0):
         with self.lock:
+            if prewarm_per_venue_concurrency_enabled() or self.venue_in_flight:
+                self.venue_in_flight.discard(ex)
+                self.venue_due[ex] = max(self.venue_due.get(ex, 0), now + max(4 / 3, backoff))
+                self.in_flight = bool(self.venue_in_flight)
+                return
             self.global_due = now + self.global_gap
             self.venue_due[ex] = now + max(4 / 3, backoff)
             self.in_flight = False
@@ -293,6 +315,7 @@ class Prewarmer:
         self._preflight_ver_snap = (0, {}, {}, dict(self._active_gen))
         self.hot = {}
         self.due, self.errors = {}, {}
+        self._active_jobs = set()
         self._private_gen = 0
         self._fee_diag = dict(total=0, taker_covered=0, maker_covered=0,
                               taker_missing=0, maker_missing=0, maker_retry_streak=0)
@@ -587,16 +610,26 @@ class Prewarmer:
             yield (ex, 'funding', ''), -1
             if (ex in BATCH_OI_URLS and ex != 'bybit') or ex == 'lighter':
                 yield (ex, 'oi', ''), 0
-            for raw, inst in members.items():
+            interleave = prewarm_per_venue_concurrency_enabled() and ex in ('binance', 'bitget')
+            for idx, (raw, inst) in enumerate(members.items()):
                 key = inst.market.key
                 is_hot = now - hot.get(key, -1e20) < 120
+                missing_hist = key not in history_keys
+                missing_oi = key not in oi_keys
                 if key in current_keys:
-                    # 缺失资金费历史优先于周期性 OI 刷新（热点缺失 1 / 冷门缺失 2 / 热点刷新 3 / 冷门刷新 4）。
-                    hist_rank = (1 if is_hot else 2) if key not in history_keys else (3 if is_hot else 4)
+                    if interleave and missing_hist:
+                        hist_rank = (1.0 if is_hot else 2.0) + idx * 1e-4
+                    else:
+                        # 缺失资金费历史优先于周期性 OI 刷新（热点缺失 1 / 冷门缺失 2 / 热点刷新 3 / 冷门刷新 4）。
+                        hist_rank = (1 if is_hot else 2) if missing_hist else (3 if is_hot else 4)
                     yield (ex, 'history', raw), hist_rank
                 if ex in ('binance', 'bitget'):
-                    # 热点缺失或临期 OI 保持 rank=1（高于冷门历史 2）；冷门常规 OI 降至 rank=5，为资金费历史腾出预算。
-                    oi_rank = (1 if is_hot else 3) if key not in oi_keys else (3 if is_hot else 5)
+                    if interleave and missing_oi:
+                        # S8 成对交错：紧跟同合约缺失 history 后立拉 oi，首个合约就绪由 ~68s 降至 ~3s。
+                        oi_rank = (1.0 if is_hot else 2.0) + idx * 1e-4 + 0.5e-4
+                    else:
+                        # 热点缺失或临期 OI 保持 rank=1（高于冷门历史 2）；冷门常规 OI 降至 rank=5，为资金费历史腾出预算。
+                        oi_rank = (1 if is_hot else 3) if missing_oi else (3 if is_hot else 5)
                     yield (ex, 'oi', raw), oi_rank
 
     def _fetch(self, job):
@@ -943,31 +976,58 @@ class Prewarmer:
     def _public_loop(self):
         while not self.stop_event.is_set():
             now = time.monotonic()
-            ready = [(rank, self.due.get(job, 0), job) for job, rank in self._jobs(self.market.clock())
-                     if now >= max(self.due.get(job, 0), self.budget.due(job[0]))]
+            with self.lock:
+                due_snap = dict(self.due)
+                active_snap = set(self._active_jobs)
+            ready = [(rank, due_snap.get(job, 0), job) for job, rank in self._jobs(self.market.clock())
+                     if job not in active_snap and now >= max(due_snap.get(job, 0), self.budget.due(job[0]))]
             if not ready:
                 self.stop_event.wait(.1)
                 continue
-            _, _, job = min(ready)
-            ex = job[0]
-            if not self.budget.try_start(ex, now):
-                self.stop_event.wait(.1)
+            chosen = None
+            if prewarm_per_venue_concurrency_enabled():
+                ready.sort()
+                for _, _, cand in ready:
+                    with self.lock:
+                        if cand in self._active_jobs:
+                            continue
+                        if not self.budget.try_start(cand[0], time.monotonic()):
+                            continue
+                        self._active_jobs.add(cand)
+                        chosen = cand
+                        break
+            else:
+                _, _, cand = min(ready)
+                if self.budget.try_start(cand[0], now):
+                    with self.lock:
+                        self._active_jobs.add(cand)
+                    chosen = cand
+            if chosen is None:
+                self.stop_event.wait(.05 if prewarm_per_venue_concurrency_enabled() else .1)
                 continue
+            job = chosen
+            ex = job[0]
             backoff = 0
+            delay = 5
             try:
                 delay = self._fetch(job)
-                self.errors[ex] = 0
+                with self.lock:
+                    self.errors[ex] = 0
             except Exception:
-                self.errors[ex] = min(6, self.errors.get(ex, 0) + 1)
-                delay = 2 ** self.errors[ex]
+                with self.lock:
+                    self.errors[ex] = min(6, self.errors.get(ex, 0) + 1)
+                    delay = 2 ** self.errors[ex]
                 if ex == 'lighter' and getattr(self.market, 'lighter_breaker', None) is not None:
                     rem = self.market.lighter_breaker.status(self.market.clock()).get('remaining_s')
                     if isinstance(rem, (int, float)) and rem > 0:
                         delay = max(delay, float(rem))
                 backoff = delay
             finally:
-                self.budget.finish(ex, time.monotonic(), backoff)
-            self.due[job] = time.monotonic() + delay
+                fin_now = time.monotonic()
+                self.budget.finish(ex, fin_now, backoff)
+                with self.lock:
+                    self._active_jobs.discard(job)
+                    self.due[job] = fin_now + delay
 
     def _private_loop(self):
         due = {}
@@ -1047,7 +1107,18 @@ class Prewarmer:
                 self.stop_event.wait(2)
 
     def start(self):
-        for target, name in ((self._public_loop, 'exec-prewarm'), (self._private_loop, 'exec-prewarm-private')):
+        if prewarm_per_venue_concurrency_enabled():
+            targets = (
+                (self._public_loop, 'exec-prewarm-1'),
+                (self._public_loop, 'exec-prewarm-2'),
+                (self._private_loop, 'exec-prewarm-private'),
+            )
+        else:
+            targets = (
+                (self._public_loop, 'exec-prewarm'),
+                (self._private_loop, 'exec-prewarm-private'),
+            )
+        for target, name in targets:
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self.threads.append(thread)
