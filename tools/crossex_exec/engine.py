@@ -4793,10 +4793,10 @@ class Engine:
                                                 raise orig_err
                                         elif record_diag:
                                             self._record_optw3_diag('excluded_ref_prune:ws_sync_incomplete')
-                                            self._record_ws_fifth_leg_priority(base)
+                                            self._record_ws_fifth_leg_priority(instruments[0].base)
                                     elif record_diag:
                                         self._record_optw3_diag('excluded_ref_prune:ws_sync_incomplete')
-                                        self._record_ws_fifth_leg_priority(base)
+                                        self._record_ws_fifth_leg_priority(instruments[0].base)
                 if bound_variant == 'excluded_ref_pruned':
                     raise orig_err
 
