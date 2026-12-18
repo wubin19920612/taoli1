@@ -6087,11 +6087,16 @@ class Engine:
                 if depth_band_bps > 3:
                     sizing['depth_band_bps'] = str(depth_band_bps)
                 fx_kwargs = {} if fx_band is None else dict(fx_band=fx_band, fx_drift_buffer_bps=fx_buf_raw)
+                pad_cap_kwargs = _supported_options(
+                    review,
+                    max_leg_usd=min(dec(150), self.limits.leg, dec(values['order_usd_max'])),
+                    max_total_usd=available,
+                )
                 fill=review(common,books,fees,funding,turnovers,now,baseline_bps=effective,
                             quantity=sizing['quantity'],
                             min_turnover=tuple(volume_floor(i.market.exchange, values) for i in instruments),
                             min_excess_bps=min_net,min_target_net_bps=min_target,
-                            convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs)
+                            convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs,**pad_cap_kwargs)
                 if fill.get('limit_guard_shadow_reject'):
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'taker_limit_guard_shadow_reject')
                 fill.update(sizing=sizing,open_interests=interests)
