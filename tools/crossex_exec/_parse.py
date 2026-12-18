@@ -101,6 +101,11 @@ def fast_pair_read_ctx_enabled():
     return os.environ.get('CROSSEX_FAST_PAIR_READ_CTX', '0') != '0'
 
 
+def fast_io_lane_budget_enabled():
+    """S7 FastIO 单桶后台保留水位让路 + 前台有界等待可取消退票开关（默认 '0' 关闭；设 '1' 开启，速率/burst/429 联锁不变）。"""
+    return os.environ.get('CROSSEX_FAST_IO_LANE_BUDGET', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

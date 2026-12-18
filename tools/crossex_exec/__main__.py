@@ -19,7 +19,9 @@ from time import perf_counter
 import uuid
 from .security import Credentials, REDACTOR, load_env
 from ._parse import (
+    fast_io_lane_budget_enabled,
     method_unhooked,
+    record_fast_path,
     stage1_perf_fast_path_enabled,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
@@ -120,7 +122,7 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_FAST_TXN_META_READONLY', 'CROSSEX_FAST_INCOME_READONLY',
                    'CROSSEX_FAST_EXPOSURE_ROWS', 'CROSSEX_FAST_EXPOSURE_DELTA',
                    'CROSSEX_FAST_JOURNAL_FP', 'CROSSEX_FAST_OWNERSHIP_DELTA',
-                   'CROSSEX_FAST_PAIR_READ_CTX')
+                   'CROSSEX_FAST_PAIR_READ_CTX', 'CROSSEX_FAST_IO_LANE_BUDGET')
     )
 
 
@@ -1330,10 +1332,12 @@ class Phase3Coordinator:
     _W7_PREPARE_COLD_BUDGET_S = 1.20
 
     def _new_w7_fast_io(self):
+        has_fg = lambda: bool(self._w7_pending)
         if self._md_cfg['mode'] == 'off':
             return FastIO(self.engine.market,
                           max_workers=self._W7_FAST_IO_WORKERS,
-                          max_pending=self._W7_FAST_IO_PENDING)
+                          max_pending=self._W7_FAST_IO_PENDING,
+                          has_pending_fg=has_fg)
         self._ensure_md_link()
         return FastIO(
             self.engine.market,
@@ -1342,6 +1346,7 @@ class Phase3Coordinator:
             enable_ticker_pool=not self._md_uses_sidecar_sentinel(),
             rate_overrides=PYTHON_SPLIT_RATES if self._md_uses_split_rates() else None,
             on_rate_limit=self._on_py_venue_rate_limit,
+            has_pending_fg=has_fg,
         )
 
     def _ensure_w7_io(self):
@@ -1429,6 +1434,9 @@ class Phase3Coordinator:
         future.add_done_callback(lambda _: self.hub.notify('sentinel'))
 
     def _warm_w7(self, allow_candidates):
+        if fast_io_lane_budget_enabled() and self._w7_pending:
+            record_fast_path('s7_fast_io_lane', 'warm_w7_yield')
+            return
         now = time.monotonic()
         if (self.mem_gate != 'normal' or self._w7_pool is None or now < self._w7_next_warm
                 or self._w7_warming is not None and not self._w7_warming.done()):

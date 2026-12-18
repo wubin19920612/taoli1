@@ -17,7 +17,12 @@ from urllib.parse import quote, urlencode, urlsplit
 import zlib
 
 from tools.fill_sim.core import Book
-from ._parse import shared_public_ssl_context, stage3d_perf_fast_path_enabled
+from ._parse import (
+    fast_io_lane_budget_enabled,
+    record_fast_path,
+    shared_public_ssl_context,
+    stage3d_perf_fast_path_enabled,
+)
 from .baseline import BATCH_URLS
 from .market import (ColdReads, LIVE_FUNDING_TTL, OI_DATA_ERRORS, _parse_instrument_oi,
                      _parse_retry_after_seconds, check_response, parse_execution_book)
@@ -48,11 +53,25 @@ def depth20_url(market):
     return 'https://' + _HOSTS[ex] + _DEPTH[ex].format(quote(market.raw_symbol, safe=''))
 
 
+# S7 后台（warm/ticker）单桶保留水位：前台突发优先，绝不改动 _RATES / PYTHON_SPLIT_RATES 上限。
+_BG_RESERVE_FLOOR = dict(binance=8.0, okx=2.5, bybit=2.5, gate=2.5, bitget=2.5)
+_FG_WAIT_STEP_S = 0.020
+
+
 class _Budget:
     def __init__(self, rate):
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
         self.rate = self.tokens = rate
         self.updated = self.rate_limited_until = 0
+
+    def refill(self, now):
+        dt = now - self.updated
+        if dt > 0:
+            self.tokens = min(self.rate, self.tokens + dt * self.rate)
+            self.updated = now
+        elif self.updated == 0:
+            self.updated = now
 
     def admit(self, now, weight):
         self.tokens = min(self.rate, self.tokens + (now - self.updated) * self.rate)
@@ -178,13 +197,15 @@ class LiteTransport:
 
     def __init__(self, opener=None, *, transport_fn=None, mono=time.monotonic, clock=time.time,
                  max_workers=6, max_pending=8, enable_ticker_pool=True, rate_overrides=None,
-                 on_rate_limit=None):
+                 on_rate_limit=None, has_pending_fg=None, wait_fn=None):
         if (type(max_workers) is not int or type(max_pending) is not int
                 or max_workers < 1 or max_pending < 1):
             raise ValueError('invalid_pool_limits')
         self._open = transport_fn or opener
         self._mono, self._clock = mono, clock
         self._on_rate_limit = on_rate_limit
+        self._has_pending_fg = has_pending_fg
+        self._wait_fn = wait_fn
         # 仅在阶段 2 Sidecar 启用（注入切分速率或 429/418 联锁回调）时将 HTTP 418 归入 60s 退避，
         # 确保 CROSSEX_MD_SIDECAR_MODE=off 100% 保持 4b329d3 基线语义零漂移。
         self._handle_418_as_rate_limit = bool(rate_overrides is not None or on_rate_limit is not None)
@@ -210,6 +231,7 @@ class LiteTransport:
         self._lock = threading.Lock()
         self._metrics = dict(requests=0, errors=0, rate_limited=0, circuit_open=0, bytes_read=0,
                              payload_too_large=0, queue_full=0)
+        self._lane_metrics = dict(warm_yielded=0, fg_waited=0, fg_wait_refunded=0)
         self._external_rate_limits = 0
         self._pending_sem = threading.BoundedSemaphore(max_pending)
         self._closed = False
@@ -230,6 +252,10 @@ class LiteTransport:
         self._on_rate_limit = callback
         if callback is not None:
             self._handle_418_as_rate_limit = True
+
+    def set_pending_fg_probe(self, probe):
+        """注册前台待处理准备任务探测函数（S7 用于后台泳道立即让路）。"""
+        self._has_pending_fg = probe
 
     def apply_external_rate_limit(self, ex, retry_after_s, *, until_mono=None):
         """接收对端（Rust）传来的 429/418 联锁通知：仅收紧本地退避且绝不回传，杜绝乒乓回路。"""
@@ -257,6 +283,7 @@ class LiteTransport:
         target = now + eff
         with slot.budget.lock:
             slot.budget.rate_limited_until = max(slot.budget.rate_limited_until, target)
+            slot.budget.cond.notify_all()
         with self._lock:
             self._external_rate_limits += 1
         return True
@@ -286,9 +313,19 @@ class LiteTransport:
             for name, delta in changes.items():
                 self._metrics[name] += delta
 
+    def _lane_count(self, **changes):
+        with self._lock:
+            for name, delta in changes.items():
+                self._lane_metrics[name] += delta
+
     def snapshot_metrics(self):
         with self._lock:
             return dict(self._metrics)
+
+    def lane_metrics(self):
+        """返回 S7 泳道让路/前台等待/退票统计（独立于 snapshot_metrics 原 7 键契约）。"""
+        with self._lock:
+            return dict(self._lane_metrics)
 
     def _remaining(self, deadline):
         left = deadline - self._mono()
@@ -379,16 +416,18 @@ class LiteTransport:
     def get(self, ex, path, params=None, *, weight=1, deadline_mono, lane=None):
         if lane in (None, 'hot'):
             return self._get(ex, path, params, weight, deadline_mono,
-                             slots=self._slots, pool=self.pool, permits=self._pending_sem, worker_lane='hot')
+                             slots=self._slots, pool=self.pool, permits=self._pending_sem,
+                             worker_lane='hot', req_lane='hot')
         if lane == 'cold':
             return self._get(ex, path, params, weight, deadline_mono,
-                             slots=self._cold_slots, pool=self.pool, permits=self._pending_sem, worker_lane='hot')
+                             slots=self._cold_slots, pool=self.pool, permits=self._pending_sem,
+                             worker_lane='hot', req_lane='cold')
         if lane == 'ticker':
             if self._ticker_pool is None:
                 return None
             return self._get(ex, path, params, weight, deadline_mono,
                              slots=self._ticker_slots, pool=self._ticker_pool, permits=self._ticker_sem,
-                             worker_lane='ticker')
+                             worker_lane='ticker', req_lane='ticker')
         raise ValueError('unknown_lane')
 
     def get_maint(self, ex, path, params=None, *, weight=1, deadline_mono):
@@ -401,7 +440,8 @@ class LiteTransport:
                     self._metrics['queue_full'] += 1
             return None
         try:
-            return self._get(ex, path, params, weight, deadline_mono, slots=self._maint_slots, direct=True)
+            return self._get(ex, path, params, weight, deadline_mono,
+                             slots=self._maint_slots, direct=True, req_lane='maint')
         finally:
             self._maint_sem.release()
 
@@ -416,12 +456,12 @@ class LiteTransport:
             return None
         try:
             return self._get(ex, path, params, weight, deadline_mono,
-                             slots=self._warm_slots, direct=True, cancelled=cancelled)
+                             slots=self._warm_slots, direct=True, cancelled=cancelled, req_lane='warm')
         finally:
             self._warm_sem.release()
 
     def _get(self, ex, path, params, weight, deadline_mono, *, slots, direct=False,
-             pool=None, permits=None, worker_lane='hot', cancelled=None):
+             pool=None, permits=None, worker_lane='hot', cancelled=None, req_lane='hot'):
         if ex not in self._slots or self._closed or (cancelled and cancelled()) or not math.isfinite(weight) or weight <= 0:
             return None
         url = 'https://' + _HOSTS[ex] + path if path.startswith('/') else path
@@ -447,7 +487,7 @@ class LiteTransport:
         try:
             self._remaining(deadline_mono)
             if direct or getattr(self._local, 'lane', None) == worker_lane:
-                data = self._request(*args, reason_box=reason_box)
+                data = self._request(*args, reason_box=reason_box, req_lane=req_lane)
                 self._local.last_fail_reason = reason_box[0]
                 return data
             def queued_request():
@@ -455,7 +495,7 @@ class LiteTransport:
                 with self._lock:
                     if failed:
                         return None
-                return self._request(*args, reason_box=reason_box)
+                return self._request(*args, reason_box=reason_box, req_lane=req_lane)
 
             future = self._submit_to(pool or self.pool, permits or self._pending_sem, queued_request)
             if future is None:
@@ -471,7 +511,123 @@ class LiteTransport:
             fail()
             return None
 
-    def _request(self, ex, slot, url, weight, deadline, fail, cancelled=None, *, reason_box=None):
+    def _admit_with_lane_budget(self, ex, slot, budget, weight, deadline, fail, cancelled, reason_box, req_lane):
+        """S7 单桶共享 + 后台保留水位让路 + 前台可取消有界等待与退票；速率/突发上限与基线完全一致。"""
+        is_bg = req_lane in ('warm', 'ticker')
+        if is_bg:
+            probe = self._has_pending_fg
+            if callable(probe):
+                try:
+                    if probe():
+                        self._lane_count(warm_yielded=1)
+                        record_fast_path('s7_fast_io_lane', 'bg_yield_pending_fg')
+                        if reason_box is not None:
+                            reason_box[0] = 'warm_yielded'
+                        return False
+                except Exception:
+                    pass
+            floor = min(_BG_RESERVE_FLOOR.get(ex, 2.5), budget.rate)
+            with budget.lock:
+                now = self._mono()
+                if now < max(budget.rate_limited_until, slot.blocked_until):
+                    self._count(circuit_open=1)
+                    if reason_box is not None:
+                        reason_box[0] = 'circuit_open'
+                    return False
+                budget.refill(now)
+                if budget.tokens - weight < floor:
+                    self._lane_count(warm_yielded=1)
+                    record_fast_path('s7_fast_io_lane', 'bg_yield_floor')
+                    if reason_box is not None:
+                        reason_box[0] = 'warm_yielded'
+                    return False
+                budget.tokens -= weight
+                record_fast_path('s7_fast_io_lane', 'bg_admit')
+                return True
+
+        # 前台泳道（hot / cold / maint）：有界预扣等待，锁外/Condition 分段可取消，中止立即退票。
+        release_at = None
+        with budget.lock:
+            now = self._mono()
+            if now < max(budget.rate_limited_until, slot.blocked_until):
+                self._count(circuit_open=1)
+                if reason_box is not None:
+                    reason_box[0] = 'circuit_open'
+                return False
+            budget.refill(now)
+            if budget.tokens >= weight:
+                budget.tokens -= weight
+                record_fast_path('s7_fast_io_lane', 'fg_immediate')
+                return True
+            max_wait = (
+                min(0.12, deadline - now - 0.18)
+                if req_lane == 'hot'
+                else min(0.28, deadline - now - 0.22)
+            )
+            deficit = weight - budget.tokens
+            wait_s = deficit / budget.rate
+            if max_wait <= 0 or wait_s > max_wait or (budget.tokens - weight) < (-max_wait * budget.rate - 1e-12):
+                self._count(rate_limited=1)
+                record_fast_path('s7_fast_io_lane', 'fg_over_budget')
+                if reason_box is not None:
+                    reason_box[0] = 'rate_limited'
+                return False
+            budget.tokens -= weight
+            release_at = now + wait_s
+            self._lane_count(fg_waited=1)
+            record_fast_path('s7_fast_io_lane', f'fg_wait.{req_lane}')
+
+            # 若无外部注入 wait_fn，使用 Condition.wait（释放 budget.lock 并支持 429/shutdown <1ms 唤醒）
+            if self._wait_fn is None:
+                while True:
+                    now = self._mono()
+                    if self._closed or (cancelled and cancelled()) or now >= deadline:
+                        budget.refill(now)
+                        budget.tokens = min(budget.rate, budget.tokens + weight)
+                        self._lane_count(fg_wait_refunded=1)
+                        record_fast_path('s7_fast_io_lane', 'fg_wait_refunded')
+                        fail()
+                        return False
+                    if now < max(budget.rate_limited_until, slot.blocked_until):
+                        budget.refill(now)
+                        budget.tokens = min(budget.rate, budget.tokens + weight)
+                        self._lane_count(fg_wait_refunded=1)
+                        record_fast_path('s7_fast_io_lane', 'fg_wait_refunded_429')
+                        self._count(circuit_open=1)
+                        if reason_box is not None:
+                            reason_box[0] = 'circuit_open'
+                        return False
+                    rem = release_at - now
+                    if rem <= 0:
+                        return True
+                    budget.cond.wait(timeout=min(_FG_WAIT_STEP_S, rem))
+
+        # 自定义 wait_fn 路径（用于伪时钟长时仿真，锁外等待，每步回锁复检与退票）
+        while True:
+            with budget.lock:
+                now = self._mono()
+                if self._closed or (cancelled and cancelled()) or now >= deadline:
+                    budget.refill(now)
+                    budget.tokens = min(budget.rate, budget.tokens + weight)
+                    self._lane_count(fg_wait_refunded=1)
+                    record_fast_path('s7_fast_io_lane', 'fg_wait_refunded')
+                    fail()
+                    return False
+                if now < max(budget.rate_limited_until, slot.blocked_until):
+                    budget.refill(now)
+                    budget.tokens = min(budget.rate, budget.tokens + weight)
+                    self._lane_count(fg_wait_refunded=1)
+                    record_fast_path('s7_fast_io_lane', 'fg_wait_refunded_429')
+                    self._count(circuit_open=1)
+                    if reason_box is not None:
+                        reason_box[0] = 'circuit_open'
+                    return False
+                rem = release_at - now
+                if rem <= 0:
+                    return True
+            self._wait_fn(min(_FG_WAIT_STEP_S, rem))
+
+    def _request(self, ex, slot, url, weight, deadline, fail, cancelled=None, *, reason_box=None, req_lane='hot'):
         left = deadline - self._mono()
         if left <= 0 or not slot.lock.acquire(timeout=left):
             fail()
@@ -486,18 +642,24 @@ class LiteTransport:
                 if self._closed or (cancelled and cancelled()) or self._mono() >= deadline:
                     fail()
                     return None
-                with budget.lock:
-                    now = self._mono()
-                    if now < max(budget.rate_limited_until, slot.blocked_until):
-                        self._count(circuit_open=1)
-                        if reason_box is not None:
-                            reason_box[0] = 'circuit_open'
+                if fast_io_lane_budget_enabled():
+                    if not self._admit_with_lane_budget(
+                        ex, slot, budget, weight, deadline, fail, cancelled, reason_box, req_lane
+                    ):
                         return None
-                    if not budget.admit(now, weight):
-                        self._count(rate_limited=1)
-                        if reason_box is not None:
-                            reason_box[0] = 'rate_limited'
-                        return None
+                else:
+                    with budget.lock:
+                        now = self._mono()
+                        if now < max(budget.rate_limited_until, slot.blocked_until):
+                            self._count(circuit_open=1)
+                            if reason_box is not None:
+                                reason_box[0] = 'circuit_open'
+                            return None
+                        if not budget.admit(now, weight):
+                            self._count(rate_limited=1)
+                            if reason_box is not None:
+                                reason_box[0] = 'rate_limited'
+                            return None
                 self._count(requests=1)
                 reused = slot.conn is not None and slot.conn.sock is not None
                 try:
@@ -523,6 +685,7 @@ class LiteTransport:
                 wait_s = min(60., retry or default_wait)
                 with budget.lock:
                     budget.rate_limited_until = max(budget.rate_limited_until, self._mono() + wait_s)
+                    budget.cond.notify_all()
                 cb = self._on_rate_limit
                 if callable(cb):
                     try:
@@ -566,6 +729,9 @@ class LiteTransport:
     def begin_close(self):
         with self._lock:
             self._closed = True
+        for slot in self._slots.values():
+            with slot.budget.lock:
+                slot.budget.cond.notify_all()
         self.pool.shutdown(wait=False, cancel_futures=True)
         if self._ticker_pool is not None:
             self._ticker_pool.shutdown(wait=False, cancel_futures=True)
@@ -631,7 +797,7 @@ class FastBundle:
 class FastIO:
     def __init__(self, market, transport=None, *, opener=None, transport_fn=None,
                  max_workers=6, max_pending=8, mono=None, enable_ticker_pool=True,
-                 rate_overrides=None, on_rate_limit=None):
+                 rate_overrides=None, on_rate_limit=None, has_pending_fg=None):
         self.market = market
         self.transport = transport or LiteTransport(
             opener, transport_fn=transport_fn,
@@ -640,6 +806,7 @@ class FastIO:
             enable_ticker_pool=enable_ticker_pool,
             rate_overrides=rate_overrides,
             on_rate_limit=on_rate_limit,
+            has_pending_fg=has_pending_fg,
         )
         self._pool = (self.transport.pool if isinstance(self.transport, LiteTransport)
                       else ThreadPoolExecutor(max_workers=2, thread_name_prefix='exec-fast'))
@@ -1451,6 +1618,11 @@ class FastIO:
         if isinstance(self.transport, LiteTransport):
             return self.transport.apply_external_rate_limit(ex, retry_after_s, until_mono=until_mono)
         return False
+
+    def lane_metrics(self):
+        if isinstance(self.transport, LiteTransport):
+            return self.transport.lane_metrics()
+        return {}
 
     def snapshot_metrics(self):
         with self._lock:
