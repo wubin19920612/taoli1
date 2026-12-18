@@ -32,6 +32,7 @@ from .manual_open_policy import fmt_decimal
 from .inventory import leg_inventory, replay_pair_cashflows
 from . import limits as limits_module
 from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
+                     _ORIG_CHECK_ORDER as _ORIG_HARD_LIMITS_CHECK_ORDER,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY, _ORIG_HARD_LIMITS_EQUITIES,
                      _ORIG_HARD_LIMITS_LIABILITIES, _ORIG_HARD_LIMITS_EXPOSURE,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
@@ -40,6 +41,7 @@ from ._parse import (
     FrozenDict,
     check_funding_blacklist_row,
     decimal_context_key,
+    maker_prewal_release_enabled,
     method_unhooked,
     risk_decimal_context,
     send_latency_trim_enabled,
@@ -12065,6 +12067,7 @@ class Engine:
             _reject_reason = self._sanitize_reject_reason
             def authorize(order):
                 t_auth = time.monotonic()
+                prewal_on = maker_prewal_release_enabled()
                 try:
                     current = self.store.get_pair(pair['id']) or {}
                     if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
@@ -12074,6 +12077,10 @@ class Engine:
                     self.check_send_config(pair, instruments)
                     self._check_instrument_cooldowns(instruments, allow_replay=False)
                     self.check_cached_volumes(instruments, values)
+                    cache = getattr(self, 'account_cache', None)
+                    ver0 = (cache.version
+                            if prewal_on and isinstance(cache, SnapshotCache)
+                            else None)
                     self.check_order(order)
                     now_oi = self.clock()
                     check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
@@ -12087,7 +12094,65 @@ class Engine:
                     def release():
                         t_rel = time.monotonic()
                         try:
-                            self.check_order(order)
+                            if not prewal_on:
+                                self.check_order(order)
+                                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                rel_opts = ({'baseline_hint': baseline_hint}
+                                            if baseline_hint is not None
+                                            and 'baseline_hint' in inspect.signature(self._maker_release).parameters
+                                            else {})
+                                used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
+                                # _maker_release 读盘/费率后复核账户快照 10s TTL、停机状态、订单限额，并在退出 SQLite 快照后纯内存复核最终时钟下的所有截止线。
+                                snap_post = self.account_cache.read()
+                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                    raise ValueError('open_gate_changed')
+                                self.limits.check_order(order)
+                                sentinel = pair.get('w7_source') == 'sentinel'
+                                if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                    self._check_open_config(config)
+                                prepared = None
+                                if sentinel:
+                                    prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
+                                final_now = self.clock()
+                                if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
+                                    raise ValueError('account_snapshot_stale')
+                                if isinstance(snap_post, dict) and 'captured_at' in snap_post:
+                                    cap_at = snap_post.get('captured_at')
+                                    if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
+                                        raise ValueError('account_snapshot_stale')
+                                if hasattr(self.limits, 'recheck_open_ttl'):
+                                    self.limits.recheck_open_ttl(order['cid'], final_now)
+                                if any(row.get('history_ok') is not True
+                                       or not (0 <= dec(final_now) - dec(row['captured_at']) < dec(self._funding_ttl))
+                                       or dec(row['next']) - dec(final_now) < open_buffer_seconds(row)
+                                       for row in pair['funding']):
+                                    raise ValueError('open_gate_changed')
+                                if pair.get('optw3_funding_grant') is not None and not favorable_settlement_horizon_ok(
+                                        pair['funding'], final_now, values.get('funding_stress_seconds')):
+                                    raise ValueError('open_gate_changed')
+                                self.opening_limits.restricted(pair['config_at_open']['values']).books(
+                                    used_books, final_now, send=True
+                                )
+                                if prepared is not None:
+                                    self._w7_final_gate_memory(pair, used_books, values, *prepared, final_now, posting=True)
+                                return
+                            cache = getattr(self, 'account_cache', None)
+                            limits_obj = getattr(self, 'limits', None)
+                            dedup_check_order = (
+                                ver0 is not None
+                                and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+                                and isinstance(limits_obj, HardLimits)
+                                and method_unhooked(limits_obj, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+                                and isinstance(cache, SnapshotCache)
+                                and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                and getattr(limits_obj.snapshot, '__self__', None) is cache
+                                and cache.version == ver0
+                            )
+                            if not dedup_check_order:
+                                self.check_order(order)
                             if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
                                 raise ValueError('open_gate_changed')
                             rel_opts = ({'baseline_hint': baseline_hint}
@@ -12095,11 +12160,27 @@ class Engine:
                                         and 'baseline_hint' in inspect.signature(self._maker_release).parameters
                                         else {})
                             used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
-                            # _maker_release 读盘/费率后复核账户快照 10s TTL、停机状态、订单限额，并在退出 SQLite 快照后纯内存复核最终时钟下的所有截止线。
-                            snap_post = self.account_cache.read()
+                            use_ro_snap = (
+                                isinstance(cache, SnapshotCache)
+                                and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                and method_unhooked(cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                            )
+                            if use_ro_snap:
+                                with cache.lock:
+                                    snap_post = cache.read_readonly()
+                                    cap_at_post = (
+                                        snap_post['captured_at']
+                                        if isinstance(snap_post, Mapping) and 'captured_at' in snap_post
+                                        else cache.at
+                                    )
+                            else:
+                                snap_post = self.account_cache.read()
                             if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
                                 raise ValueError('open_gate_changed')
-                            self.limits.check_order(order)
+                            if not dedup_check_order:
+                                self.limits.check_order(order)
+                            elif cache.version != ver0:
+                                self.check_order(order)
                             sentinel = pair.get('w7_source') == 'sentinel'
                             if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
                                 self._check_open_config(config)
@@ -12109,12 +12190,16 @@ class Engine:
                             final_now = self.clock()
                             if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
                                 raise ValueError('open_gate_changed')
-                            if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
-                                raise ValueError('account_snapshot_stale')
-                            if isinstance(snap_post, dict) and 'captured_at' in snap_post:
-                                cap_at = snap_post.get('captured_at')
-                                if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
+                            if use_ro_snap:
+                                if cap_at_post is None or isinstance(cap_at_post, bool) or not (0 <= dec(final_now) - dec(cap_at_post) <= 10):
                                     raise ValueError('account_snapshot_stale')
+                            else:
+                                if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
+                                    raise ValueError('account_snapshot_stale')
+                                if isinstance(snap_post, dict) and 'captured_at' in snap_post:
+                                    cap_at = snap_post.get('captured_at')
+                                    if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
+                                        raise ValueError('account_snapshot_stale')
                             if hasattr(self.limits, 'recheck_open_ttl'):
                                 self.limits.recheck_open_ttl(order['cid'], final_now)
                             if any(row.get('history_ok') is not True
@@ -16284,6 +16369,7 @@ class Engine:
 
 
 _ORIG_EXECUTOR_ITER_ORDERS = Executor.iter_orders
+_ORIG_ENGINE_CHECK_ORDER = Engine.check_order
 _ORIG_ENGINE_CHECK_NEW_RISK = Engine.check_new_risk
 _ORIG_ENGINE_REVIEW_PROGRAM_PROOF = Engine._review_program_proof
 _ORIG_ENGINE_PHASE3_FUNDING = Engine._phase3_funding
