@@ -39,8 +39,10 @@ from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
 from ._parse import (
     FrozenDict,
+    book_skew_diag_enabled,
     check_funding_blacklist_row,
     decimal_context_key,
+    gate_lag_max_skew_ms,
     maker_prewal_release_enabled,
     method_unhooked,
     reconcile_batch_enabled,
@@ -76,8 +78,8 @@ from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECOND
                        _round_ready, instrument_cooldown_active, normalize_stored_instrument_cooldowns, pair_key,
                        pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
-                        SKIP_REASONS, REVIEW_SKIP_REASONS, check_open_excluded_exchanges, exec_trigger_reason,
-                        open_excluded_exchanges)
+                        book_time, SKIP_REASONS, REVIEW_SKIP_REASONS, check_open_excluded_exchanges,
+                        exec_trigger_reason, open_excluded_exchanges)
 from .optw3_policy import (
     RATIO_GUARD_HIGH,
     RATIO_GUARD_LOW,
@@ -1255,6 +1257,8 @@ class Engine:
         self._last_history_prune=0.0
         self._alert_sink=alert_sink
         self._reconcile_batch_tls=threading.local()
+        self._book_skew_diag = Counter()
+        self._book_skew_diag_lock = threading.Lock()
         self._last_alert_reason=None
         self._last_alert_values=None
         self._halt_alerts={}
@@ -1386,6 +1390,81 @@ class Engine:
             except Exception:
                 if not suppress_errors:
                     raise
+
+    @staticmethod
+    def _classify_book_skew(instruments, books):
+        """分类开仓盘口时间差：(direction, bucket, skew_ms)；纯只读零 DB 写。"""
+        try:
+            if len(instruments) != 2 or len(books) != 2 or any(b is None for b in books):
+                return None, None, None
+            bt0 = book_time(books[0])
+            bt1 = book_time(books[1])
+            skew_ms = abs(bt0 - bt1) * 1000
+            if not skew_ms.is_finite():
+                return None, None, None
+            def _ex(inst):
+                if isinstance(inst, dict):
+                    mkt = inst.get('market')
+                    return mkt.get('exchange') if isinstance(mkt, dict) else inst.get('exchange')
+                return getattr(getattr(inst, 'market', None), 'exchange', None)
+            ex0, ex1 = _ex(instruments[0]), _ex(instruments[1])
+            if ex0 == 'gate' and ex1 != 'gate':
+                direction = 'gate_lag' if (bt1 - bt0) * 1000 > 5 else 'gate_lead_or_sync'
+            elif ex1 == 'gate' and ex0 != 'gate':
+                direction = 'gate_lag' if (bt0 - bt1) * 1000 > 5 else 'gate_lead_or_sync'
+            else:
+                direction = 'non_gate'
+            if skew_ms < 20:
+                bucket = '<20'
+            elif skew_ms < 50:
+                bucket = '20-50'
+            elif skew_ms < 100:
+                bucket = '50-100'
+            else:
+                bucket = '>=100'
+            return direction, bucket, skew_ms
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return None, None, None
+
+    def _record_book_skew_diag(self, mode, instruments, books, outcome):
+        if not book_skew_diag_enabled():
+            return
+        if mode not in ('taker', 'maker') or outcome not in ('review_pass', 'adverse_or_limit_reject', 'dispatched_ok'):
+            return
+        direction, bucket, _ = self._classify_book_skew(instruments, books)
+        if direction is None or bucket is None:
+            return
+        lock = getattr(self, '_book_skew_diag_lock', None)
+        counts = getattr(self, '_book_skew_diag', None)
+        if counts is None:
+            counts = Counter()
+            self._book_skew_diag = counts
+        key = (mode, direction, bucket, outcome)
+        if lock is not None:
+            with lock:
+                counts[key] += 1
+        else:
+            counts[key] += 1
+
+    def book_skew_diag_snapshot(self):
+        lock = getattr(self, '_book_skew_diag_lock', None)
+        counts = getattr(self, '_book_skew_diag', None)
+        if counts is None:
+            return {}
+        if lock is not None:
+            with lock:
+                return dict(counts)
+        return dict(counts)
+
+    def _check_gate_lag_skew(self, instruments, books, *, send=False):
+        limit_ms = gate_lag_max_skew_ms()
+        if limit_ms is None:
+            return
+        direction, _, skew_ms = self._classify_book_skew(instruments, books)
+        if direction == 'gate_lag' and skew_ms is not None and skew_ms > limit_ms:
+            err = AdmissionError('book_skew', send=send)
+            err.skew_direction = 'gate_lag'
+            raise err
 
     def _assert_not_in_reconcile_batch_txn(self):
         if reconcile_batch_enabled() and getattr(getattr(self.store, 'db', None), 'in_transaction', False):
@@ -1780,6 +1859,8 @@ class Engine:
                 self._ws_pair_books(pair, instruments, limits,
                                     allow_favorable=(pair.get('optw3_funding_grant') is not None))
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
+                if pair.get('origin') != 'manual':
+                    self._check_gate_lag_skew(instruments, pair['last_books'], send=True)
                 maker.check_open_tick_bps(instruments, pair['last_books'])
                 if config:
                     books = [Book(**book) for book in pair['last_books']]
@@ -1796,7 +1877,12 @@ class Engine:
                 has_t_grant = pair.get('optw3_funding_grant') is not None
                 f_send_dec = self._check_funding(limits, pair['funding'], values=t_vals, now=now,
                                                  instruments=instruments, allow_favorable=has_t_grant, record_diag=False)
-                self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                try:
+                    self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                except ValueError as size_err:
+                    if str(size_err) in ('send_size_changed', 'size_too_small', 'send_spread_or_limit_changed', 'review_rejected'):
+                        self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
+                    raise
                 if has_t_grant or (f_send_dec is not None and f_send_dec.used_favorable):
                     if not check_favorable_reverse_liquidity(pair['last_books'], pair['fill']['quantity']):
                         self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
@@ -1811,7 +1897,12 @@ class Engine:
                 )
                 if fx_band is not None:
                     sr_opts['fx_band'] = fx_band
-                pricing = send_review(pair, orders, fees, now, **sr_opts)
+                try:
+                    pricing = send_review(pair, orders, fees, now, **sr_opts)
+                except ValueError as sr_err:
+                    if str(sr_err) in ('send_spread_or_limit_changed', 'send_size_changed', 'review_rejected', 'size_too_small'):
+                        self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
+                    raise
                 evidence = self._check_outlier(limits, instruments, pair['last_books'],
                                                self.reference_snapshot(instruments),
                                                pricing['excess_bps'], self.clock(), fx_band=fx_band,
@@ -1855,6 +1946,8 @@ class Engine:
                     options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
                     pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
                     continue
+                if error.reason == 'book_skew':
+                    self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
                 if error.reason != 'oi_missing':  # check_pair journals both kinds of OI rejection with leg details.
                     self.store.skip(pair.get('trigger_id','pair:'+pair['id']),error.reason,
                                     stage='send',pair_id=pair['id'])
@@ -5884,6 +5977,7 @@ class Engine:
             checkpoint='after_fetch'
             try:
                 limits.books(books,self.clock())
+                self._check_gate_lag_skew(instruments, books, send=False)
                 check_mapping_ratio(common,books)
                 self.universe.check_identity_prices(instruments,books)
                 maker.check_open_tick_bps(instruments, books)
@@ -6016,6 +6110,7 @@ class Engine:
                                                **(dict(sentinel_bundle=sentinel_bundle) if sentinel_bundle is not None else {}))
                 checkpoint='final'
                 limits.books(books,self.clock())
+                self._check_gate_lag_skew(instruments, books, send=False)
                 if first_book_timing is not None:
                     try:
                         self.store.event('BOOK_RETRY',{'book_timing':first_book_timing})
@@ -12136,6 +12231,7 @@ class Engine:
         open_aster_bucket = self._aster_bucket(instruments, turnovers)
         if open_aster_bucket is not None:
             self.aster_volume_buckets['attempted:' + open_aster_bucket] += 1
+        self._record_book_skew_diag('taker', instruments, books, 'review_pass')
         return pair
 
     def _execute_taker_open(self, pair, context, open_stack, *, item=None, ws_legs=(), claim=False):
@@ -12198,6 +12294,8 @@ class Engine:
         self._record_ws_write(pair, results)
         # The shared gate may have refreshed and committed the opening snapshot.
         pair=self.store.get_pair(pair['id'])
+        if any(o['state'] not in ('UNSENT', 'SHADOW') for o in results):
+            self._record_book_skew_diag('taker', pair['instruments'], pair['last_books'], 'dispatched_ok')
         if (item is not None or ws_legs or sentinel) and len(results) == 2 and all(o['state'] == 'UNSENT' for o in results):
             self.store.skip(identity, pair.get('release_rejection', pair.get('send_rejection', 'open_gate_changed')),
                             stage='release' if 'release_rejection' in pair else 'send', pair_id=pair['id'],
@@ -12383,6 +12481,7 @@ class Engine:
                     maker_aster_bucket = self._aster_bucket(instruments, turnovers)
                     if maker_aster_bucket is not None:
                         self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
+                    self._record_book_skew_diag('maker', instruments, books, 'review_pass')
                     intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
                                   role='maker_open', time_in_force='POC')
                     pair['maker_cid'] = intent['cid']
@@ -12667,6 +12766,8 @@ class Engine:
                 try:
                     reason = maker_reject.get('reason', order.get('reason', 'unknown'))
                     _inc_bounded(getattr(self, '_ws_maker_unsent_reasons', None), f'{stage}:{reason}')
+                    if reason in ('maker_adverse_book', 'maker_would_cross', 'book_skew', 'maker_hedge_depth'):
+                        self._record_book_skew_diag('maker', instruments, pair['last_books'], 'adverse_or_limit_reject')
                 except Exception:
                     pass
             elif order['state'] == 'REJECTED':
@@ -12679,12 +12780,15 @@ class Engine:
                 pair.update(exit_reason='post_only_rejected' if order.get('post_only_cancelled') else 'maker_rejected',
                             closed_at=self.clock())
         elif order['state'] == 'ACK':
+            self._record_book_skew_diag('maker', instruments, pair['last_books'], 'dispatched_ok')
             pair.update(maker_phase='RESTING', last_hedge_book_at=self.clock())
             _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_resting')
             self._maker_resting_at = (pair['id'], pair['last_hedge_book_at'])
             self._reset_stale_order_gen(pair)
             self._register_resting(pair, initial=True)
         else:
+            if order['state'] in ('TERMINAL', 'UNKNOWN'):
+                self._record_book_skew_diag('maker', instruments, pair['last_books'], 'dispatched_ok')
             pair['maker_phase'] = 'RECOVERY'
             self.alert('unknown_order')
         with self.store.lock:
@@ -12907,6 +13011,7 @@ class Engine:
                         raise AdmissionError('not_single_venue_outlier')
                 pair['outlier_at_release'] = release_ev
             limits.books(books, self.clock(), send=True)
+            self._check_gate_lag_skew(instruments, books, send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
         self._release_funding(pair, instruments, limits, expected=pair['funding'],
