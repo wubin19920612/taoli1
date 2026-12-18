@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from tools.fill_sim.core import dec
-from ._parse import NONTERMINAL, send_latency_trim_enabled
+from ._parse import NONTERMINAL, ioc_send_shrink_enabled, send_latency_trim_enabled
 from .adapters import _extract_venue_rejection, validate_intent
 from .transport import APIError, Transport, try_reserve_batch
 from .stops import StopLocks
@@ -48,6 +48,8 @@ class Executor:
         self.last_pair_timing = None
         self._active_pair_timing = None
         self._cancel_unknown_state = {}
+        self._pending_pair_resize = None
+        self._active_pair_shrink = None
 
     def order(self,cid):
         with self.lock:
@@ -109,9 +111,19 @@ class Executor:
 
     @staticmethod
     def _assert_same_intent(existing, i):
-        fields = ('pair_id', 'leg', 'instrument', 'side', 'position_side', 'quantity', 'price',
+        fields = ('pair_id', 'leg', 'instrument', 'side', 'position_side', 'price',
                   'reduce_only', 'role')
-        if (any(existing.get(k) != i.get(k) for k in fields)
+        qty_ok = existing.get('quantity') == i.get('quantity')
+        if not qty_ok and ioc_send_shrink_enabled():
+            try:
+                if (existing.get('state') not in (None, 'INTENT')
+                        and existing.get('intent_quantity') == i.get('quantity')
+                        and 0 < dec(existing['quantity']) < dec(i['quantity'])):
+                    qty_ok = True
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                qty_ok = False
+        if (not qty_ok
+                or any(existing.get(k) != i.get(k) for k in fields)
                 or existing.get('time_in_force', 'IOC') != i.get('time_in_force', 'IOC')
                 or bool(existing.get('close_position_api')) != bool(i.get('close_position_api'))):
             raise ValueError('cid_intent_mismatch')
@@ -155,6 +167,7 @@ class Executor:
         gate=None
         if self.live and intents and all(not i['reduce_only'] for i in intents):
             approved=threading.Event()
+            pair_shrink_enabled = ioc_send_shrink_enabled()
             # Both transports first finish rate limiting and connection setup.
             # The barrier action makes ONE shared decision; neither sender may
             # independently invalidate only its own leg after this decision.
@@ -168,75 +181,132 @@ class Executor:
                     t_auth_lock = time.monotonic()
                     timing['lock_wait_ms'] = round((t_auth_lock - t_auth_enter) * 1000, 2)
                     failure = None
-                    with self.store.transaction() if self.batch_sent() else nullcontext():
-                        try:
-                            for i in intents:
-                                self.external.check_order(i)
-                            if self.check_order and (self.checked_order_gate != self.check_order
-                                    or self.checked_pair_gate is None or self.check_pair != self.checked_pair_gate):
+                    self._pending_pair_resize = None
+                    prev_pair_shrink = getattr(self, '_active_pair_shrink', None)
+                    self._active_pair_shrink = pair_shrink_enabled
+                    pending_resize = None
+                    eff = intents
+                    try:
+                        with self.store.transaction() if self.batch_sent() else nullcontext():
+                            try:
                                 for i in intents:
-                                    self.check_order(i)
-                            if self.check_pair:
-                                self.check_pair(intents)
-                            if not (self.batch_can_open(intents) if self.batch_can_open else self.can_open()):
-                                raise APIError('rejected')
-                        except Exception as error:
-                            # Commit preflight stop locks. A failed SENT insert always rolls back both legs.
-                            failure = error
-                        timing['check_pair_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
-                        if failure is None:
-                            sent_at = self.clock() * 1000
-                            sent_rows = [dict(self.order(i['cid']), state='SENT', sent_persisted_ms=sent_at)
-                                         for i in intents]
-                            self.store.save_orders(sent_rows, 'SENT')
-                    timing['sent_commit_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
-                    if failure is not None:
-                        raise failure
-                    committed_ms = self.clock() * 1000
-                    t_rel_start = time.monotonic()
-                    # FULL commits may take longer than the entire book-age budget.
-                    # No sender is released until BOTH durable writes and the final
-                    # shared hard-risk/age checks succeed. No retry after this point.
-                    fallback_order = bool(
-                        self.check_order and (
-                            self.checked_order_gate != self.check_order
-                            or self.checked_release_gate is None
-                            or self.check_release != self.checked_release_gate
-                        )
-                    )
-                    if self.check_release:
-                        prev_timing = getattr(self, '_active_pair_timing', None)
-                        self._active_pair_timing = timing
-                        try:
-                            self.check_release(intents)
-                            if fallback_order:
-                                t_before = self.clock()
-                                for i in intents:
-                                    self.check_order(i)
-                                # 无论时钟是否推进，fallback check_order 都可能写入停机/平仓状态或拉长发单窗口，
-                                # 放行前必须复检最终放行门禁（若 check_release 被观测包装且时钟未动则直调原门禁避免重复计数）。
-                                if (self.checked_release_gate is not None
-                                        and self.check_release != self.checked_release_gate):
-                                    self.checked_release_gate(intents)
-                                    if self.clock() != t_before:
-                                        self.check_release(intents)
+                                    self.external.check_order(i)
+                                if self.check_order and (self.checked_order_gate != self.check_order
+                                        or self.checked_pair_gate is None or self.check_pair != self.checked_pair_gate):
+                                    for i in intents:
+                                        self.check_order(i)
+                                if self.check_pair:
+                                    self.check_pair(intents)
+                                cand_resize = self._pending_pair_resize
+                                self._pending_pair_resize = None
+                                if cand_resize is not None:
+                                    valid_resize = (
+                                        pair_shrink_enabled
+                                        and bool(self.batch_sent())
+                                        and isinstance(cand_resize, dict)
+                                        and cand_resize.get('pair_id') == intents[0]['pair_id']
+                                        and isinstance(cand_resize.get('pair'), dict)
+                                        and isinstance(cand_resize.get('qty'), dict)
+                                        and set(cand_resize['qty']) == {i['cid'] for i in intents}
+                                    )
+                                    if valid_resize:
+                                        try:
+                                            valid_resize = all(
+                                                isinstance(cand_resize['qty'][i['cid']], str)
+                                                and dec(cand_resize['qty'][i['cid']]).is_finite()
+                                                and 0 < dec(cand_resize['qty'][i['cid']]) < dec(i['quantity'])
+                                                for i in intents
+                                            )
+                                        except (KeyError, TypeError, ValueError, ArithmeticError):
+                                            valid_resize = False
+                                    if not valid_resize:
+                                        raise ValueError('invalid_pair_resize')
+                                    pending_resize = cand_resize
+                                    eff = [
+                                        dict(i, quantity=pending_resize['qty'][i['cid']],
+                                             intent_quantity=i['quantity'])
+                                        for i in intents
+                                    ]
+                                if not (self.batch_can_open(eff) if self.batch_can_open else self.can_open()):
+                                    raise APIError('rejected')
+                            except Exception as error:
+                                # Commit preflight stop locks. A failed SENT insert always rolls back both legs.
+                                pending_resize = None
+                                eff = intents
+                                failure = error
+                            timing['check_pair_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
+                            if failure is None:
+                                sent_at = self.clock() * 1000
+                                if pending_resize is not None:
+                                    self.store.pair(pending_resize['pair'])
+                                    sent_rows = [
+                                        dict(self.order(i['cid']),
+                                             quantity=pending_resize['qty'][i['cid']],
+                                             intent_quantity=i['quantity'],
+                                             state='SENT', sent_persisted_ms=sent_at)
+                                        for i in intents
+                                    ]
                                 else:
-                                    self.check_release(intents)
-                        finally:
-                            self._active_pair_timing = prev_timing
-                    else:
-                        if fallback_order:
-                            for i in intents:
-                                self.check_order(i)
-                        if not self.can_open():
-                            raise APIError('rejected')
-                    timing['release_ms'] = round((time.monotonic() - t_rel_start) * 1000, 2)
-                    released_ms = self.clock() * 1000
-                    gate.sent_rows = {row['cid']: dict(row, sent_committed_ms=committed_ms, released_ms=released_ms)
-                                      for row in sent_rows}
-                    approved.set()
+                                    sent_rows = [dict(self.order(i['cid']), state='SENT', sent_persisted_ms=sent_at)
+                                                 for i in intents]
+                                self.store.save_orders(sent_rows, 'SENT')
+                        if failure is None and pending_resize is not None:
+                            timing['send_shrink'] = {
+                                'from': pending_resize['orig_qty'],
+                                'to': pending_resize['new_qty'],
+                            }
+                        timing['sent_commit_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
+                        if failure is not None:
+                            raise failure
+                        committed_ms = self.clock() * 1000
+                        t_rel_start = time.monotonic()
+                        # FULL commits may take longer than the entire book-age budget.
+                        # No sender is released until BOTH durable writes and the final
+                        # shared hard-risk/age checks succeed. No retry after this point.
+                        fallback_order = bool(
+                            self.check_order and (
+                                self.checked_order_gate != self.check_order
+                                or self.checked_release_gate is None
+                                or self.check_release != self.checked_release_gate
+                            )
+                        )
+                        if self.check_release:
+                            prev_timing = getattr(self, '_active_pair_timing', None)
+                            self._active_pair_timing = timing
+                            try:
+                                self.check_release(eff)
+                                if fallback_order:
+                                    t_before = self.clock()
+                                    for i in eff:
+                                        self.check_order(i)
+                                    # 无论时钟是否推进，fallback check_order 都可能写入停机/平仓状态或拉长发单窗口，
+                                    # 放行前必须复检最终放行门禁（若 check_release 被观测包装且时钟未动则直调原门禁避免重复计数）。
+                                    if (self.checked_release_gate is not None
+                                            and self.check_release != self.checked_release_gate):
+                                        self.checked_release_gate(eff)
+                                        if self.clock() != t_before:
+                                            self.check_release(eff)
+                                    else:
+                                        self.check_release(eff)
+                            finally:
+                                self._active_pair_timing = prev_timing
+                        else:
+                            if fallback_order:
+                                for i in eff:
+                                    self.check_order(i)
+                            if not self.can_open():
+                                raise APIError('rejected')
+                        timing['release_ms'] = round((time.monotonic() - t_rel_start) * 1000, 2)
+                        released_ms = self.clock() * 1000
+                        gate.sent_rows = {row['cid']: dict(row, sent_committed_ms=committed_ms, released_ms=released_ms)
+                                          for row in sent_rows}
+                        approved.set()
+                    finally:
+                        self._pending_pair_resize = None
+                        self._active_pair_shrink = prev_pair_shrink
             gate=threading.Barrier(len(intents),action=authorize,timeout=max(3,self.confirm_timeout))
             gate.approved=approved
+            gate.shrink_enabled=pair_shrink_enabled
         with ExitStack() as cleanup:
             pool = self.pair_pool if gate else None
             if pool is None:
@@ -361,6 +431,7 @@ class Executor:
                 # Missing observations (including a crash) remain unknown.
                 i['sent_ms']=self.clock()*1000
             sent.on_send=on_send
+            sent.shrink_enabled = bool(getattr(send_gate, 'shrink_enabled', False)) if send_gate is not None else False
             try:
                 if self.check_order and not send_gate and authorize_send is None:
                     self.check_order(i)  # known breaches never reach adapter.place

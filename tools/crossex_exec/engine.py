@@ -20,11 +20,11 @@ from decimal import Decimal, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CE
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient
-from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
+from tools.fill_sim.core import Book, Market, common_step, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, isolated_margin_coverage,
                        local_positions, position_attributes, record_leverage_outcome, remote_positions)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
-from .adapters import Bitget, CrossEx
+from .adapters import Bitget, CrossEx, validate_intent
 from .execution import Executor, NONTERMINAL
 from . import maker, manual_open_policy, settings as exec_settings
 from .manual_open import _catalog, _digest as catalog_digest
@@ -32,15 +32,22 @@ from .manual_open_policy import fmt_decimal
 from .inventory import leg_inventory, replay_pair_cashflows
 from . import limits as limits_module
 from .limits import (HardLimits, DEFAULT_VAR, MAX_TOTAL_USD, _ORIG_CHECK_EQUITY,
+                     _ORIG_CHECK_ORDER as _ORIG_HARD_LIMITS_CHECK_ORDER,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY, _ORIG_HARD_LIMITS_EQUITIES,
                      _ORIG_HARD_LIMITS_LIABILITIES, _ORIG_HARD_LIMITS_EXPOSURE,
                      _ORIG_HARD_LIMITS_CHECK_EQUITY_DETAILS, _ORIG_HARD_LIMITS__CHECK_EQUITY,
                      _ORIG_HARD_LIMITS_EXPOSURE_READONLY, _ORIG_HARD_LIMITS__EXPOSURE)
 from ._parse import (
     FrozenDict,
+    book_skew_diag_enabled,
     check_funding_blacklist_row,
     decimal_context_key,
+    gate_lag_max_skew_ms,
+    ioc_send_shrink_enabled,
+    ioc_shrink_max_frac,
+    maker_prewal_release_enabled,
     method_unhooked,
+    reconcile_batch_enabled,
     risk_decimal_context,
     send_latency_trim_enabled,
     stage1_perf_fast_path_enabled,
@@ -73,8 +80,8 @@ from .baseline import (BATCH_URLS, FRESH_SECONDS, RECHECK_SECONDS, WINDOW_SECOND
                        _round_ready, instrument_cooldown_active, normalize_stored_instrument_cooldowns, pair_key,
                        pair_key_v2, supported_base)
 from .admission import (OpeningLimits, AdmissionError, BOOK_RETRIES, MAX_FUNDING_DIFF_BPS_H, book_skew_ms,
-                        SKIP_REASONS, REVIEW_SKIP_REASONS, check_open_excluded_exchanges, exec_trigger_reason,
-                        open_excluded_exchanges)
+                        book_time, SKIP_REASONS, REVIEW_SKIP_REASONS, check_open_excluded_exchanges,
+                        exec_trigger_reason, open_excluded_exchanges)
 from .optw3_policy import (
     RATIO_GUARD_HIGH,
     RATIO_GUARD_LOW,
@@ -102,7 +109,7 @@ from .market import (REST_FUNDING_TTL, MarketData, OI_DATA_ERRORS, _TrackedCatal
                      _parse_instrument_oi, value_open_interests)
 from .prewarm import LIVE_FUNDING_TTL, Prewarmer
 from .sentinel import OpenGateSnapshot
-from .ws_books import BookToken
+from .ws_books import BookToken, WsBooks
 from .open_interest import check_gate_send_oi, is_oi_routed, record_oi_failure
 from .universe import COMMODITY_BASES, PRE_IPO_BASES, Universe, alias, check_mapping_ratio, validate_resolved_market
 
@@ -1250,7 +1257,10 @@ class Engine:
         self.snapshot=None
         self.last_accounting_retry=0
         self._last_history_prune=0.0
-        self.alert_sink=alert_sink
+        self._alert_sink=alert_sink
+        self._reconcile_batch_tls=threading.local()
+        self._book_skew_diag = Counter()
+        self._book_skew_diag_lock = threading.Lock()
         self._last_alert_reason=None
         self._last_alert_values=None
         self._halt_alerts={}
@@ -1337,7 +1347,152 @@ class Engine:
         if hasattr(accounts, 'register_bitget_settings_callback'):
             accounts.register_bitget_settings_callback(self._on_bitget_settings_ready)
 
+    def _alert_batch_tls(self):
+        tls = getattr(self, '_reconcile_batch_tls', None)
+        if tls is None:
+            tls = threading.local()
+            self._reconcile_batch_tls = tls
+        return tls
+
+    def _current_alert_buffer(self):
+        tls = getattr(self, '_reconcile_batch_tls', None)
+        return getattr(tls, 'alert_buf', None) if tls is not None else None
+
+    @property
+    def alert_sink(self):
+        sink = getattr(self, '_alert_sink', None)
+        if sink is None:
+            return None
+        buf = self._current_alert_buffer()
+        if buf is not None:
+            def _buffered_sink(reason):
+                buf.append(('sink', (reason,), {}))
+            return _buffered_sink
+        return sink
+
+    @alert_sink.setter
+    def alert_sink(self, value):
+        self._alert_sink = value
+
+    def _flush_alert_buffer(self, items, *, suppress_errors=False):
+        for kind, args, kwargs in items:
+            try:
+                if kind == 'alert':
+                    self.alert(*args, **kwargs)
+                elif kind == 'sink':
+                    sink = getattr(self, '_alert_sink', None)
+                    if sink is not None:
+                        try:
+                            sink(*args, **kwargs)
+                        except Exception:
+                            try:
+                                self.store.event('ALERT_SINK_FAILED', {'reason': args[0] if args else 'unknown'})
+                            except Exception:
+                                pass
+            except Exception:
+                if not suppress_errors:
+                    raise
+
+    @staticmethod
+    def _classify_book_skew(instruments, books):
+        """分类开仓盘口时间差：(direction, bucket, skew_ms)；纯只读零 DB 写。"""
+        try:
+            if len(instruments) != 2 or len(books) != 2 or any(b is None for b in books):
+                return None, None, None
+            bt0 = book_time(books[0])
+            bt1 = book_time(books[1])
+            skew_ms = abs(bt0 - bt1) * 1000
+            if not skew_ms.is_finite():
+                return None, None, None
+            def _ex(inst):
+                if isinstance(inst, dict):
+                    mkt = inst.get('market')
+                    return mkt.get('exchange') if isinstance(mkt, dict) else inst.get('exchange')
+                return getattr(getattr(inst, 'market', None), 'exchange', None)
+            ex0, ex1 = _ex(instruments[0]), _ex(instruments[1])
+            if ex0 == 'gate' and ex1 != 'gate':
+                direction = 'gate_lag' if (bt1 - bt0) * 1000 > 5 else 'gate_lead_or_sync'
+            elif ex1 == 'gate' and ex0 != 'gate':
+                direction = 'gate_lag' if (bt0 - bt1) * 1000 > 5 else 'gate_lead_or_sync'
+            else:
+                direction = 'non_gate'
+            if skew_ms < 20:
+                bucket = '<20'
+            elif skew_ms < 50:
+                bucket = '20-50'
+            elif skew_ms < 100:
+                bucket = '50-100'
+            else:
+                bucket = '>=100'
+            return direction, bucket, skew_ms
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return None, None, None
+
+    def _record_book_skew_diag(self, mode, instruments, books, outcome):
+        if not book_skew_diag_enabled():
+            return
+        if mode not in ('taker', 'maker') or outcome not in ('review_pass', 'adverse_or_limit_reject', 'dispatched_ok'):
+            return
+        direction, bucket, _ = self._classify_book_skew(instruments, books)
+        if direction is None or bucket is None:
+            return
+        lock = getattr(self, '_book_skew_diag_lock', None)
+        counts = getattr(self, '_book_skew_diag', None)
+        if counts is None:
+            counts = Counter()
+            self._book_skew_diag = counts
+        key = (mode, direction, bucket, outcome)
+        if lock is not None:
+            with lock:
+                counts[key] += 1
+        else:
+            counts[key] += 1
+
+    def book_skew_diag_snapshot(self):
+        lock = getattr(self, '_book_skew_diag_lock', None)
+        counts = getattr(self, '_book_skew_diag', None)
+        if counts is None:
+            return {}
+        if lock is not None:
+            with lock:
+                return dict(counts)
+        return dict(counts)
+
+    def _check_gate_lag_skew(self, instruments, books, *, send=False):
+        limit_ms = gate_lag_max_skew_ms()
+        if limit_ms is None:
+            return
+        direction, _, skew_ms = self._classify_book_skew(instruments, books)
+        if direction == 'gate_lag' and skew_ms is not None and skew_ms > limit_ms:
+            err = AdmissionError('book_skew', send=send)
+            err.skew_direction = 'gate_lag'
+            raise err
+
+    def _assert_not_in_reconcile_batch_txn(self):
+        if not reconcile_batch_enabled():
+            return
+        db = getattr(self.store, 'db', None)
+        if not getattr(db, 'in_transaction', False):
+            return
+        lock = getattr(self.store, 'lock', None)
+        if lock is not None:
+            with lock:
+                if getattr(db, 'in_transaction', False):
+                    raise RuntimeError('io_inside_reconcile_batch')
+        else:
+            raise RuntimeError('io_inside_reconcile_batch')
+
     def alert(self,reason,*,details=None,event_kind=None):
+        tls = getattr(self, '_reconcile_batch_tls', None)
+        in_batch = tls is not None and getattr(tls, 'in_batch', False)
+        buf = getattr(tls, 'alert_buf', None) if tls is not None else None
+        if (reconcile_batch_enabled()
+                and in_batch and buf is None
+                and getattr(getattr(self.store, 'db', None), 'in_transaction', False)):
+            raise RuntimeError('io_inside_reconcile_batch')
+        rb_log = getattr(tls, 'rollback_alerts', None) if tls is not None else None
+        if rb_log is not None:
+            rb_log.append((reason, deepcopy(details), event_kind))
         with self._alert_lock:
             values=details or {}
             if reason in ('deployment_cap_exceeded', 'wave68_config_invalid'):
@@ -1521,8 +1676,14 @@ class Engine:
     def _ws_snapshot(self, instruments, limits, epochs=None, *, build_books=True):
         if self.ws_books is None:
             raise AdmissionError('book_epoch')
-        reader = (self.ws_books.check_books if not build_books and hasattr(self.ws_books, 'check_books')
-                  else self.ws_books.read_books)
+        reader = (
+            self.ws_books.check_books
+            if (not build_books
+                and isinstance(self.ws_books, WsBooks)
+                and hasattr(self.ws_books, 'check_books')
+                and method_unhooked(self.ws_books, 'read_books', _ORIG_WS_BOOKS_READ_BOOKS))
+            else self.ws_books.read_books
+        )
         books, token = reader(instruments, self.clock(), max_age=float(limits.book_age_seconds),
                               max_skew_ms=float(limits.book_skew_ms))
         if books is None:
@@ -1717,6 +1878,8 @@ class Engine:
                 self._ws_pair_books(pair, instruments, limits,
                                     allow_favorable=(pair.get('optw3_funding_grant') is not None))
                 skew=limits.books(pair['last_books'],self.clock(),send=True)
+                if pair.get('origin') != 'manual':
+                    self._check_gate_lag_skew(instruments, pair['last_books'], send=True)
                 maker.check_open_tick_bps(instruments, pair['last_books'])
                 if config:
                     books = [Book(**book) for book in pair['last_books']]
@@ -1733,9 +1896,82 @@ class Engine:
                 has_t_grant = pair.get('optw3_funding_grant') is not None
                 f_send_dec = self._check_funding(limits, pair['funding'], values=t_vals, now=now,
                                                  instruments=instruments, allow_favorable=has_t_grant, record_diag=False)
-                self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                _exec_shrink = getattr(self.executor, '_active_pair_shrink', None)
+                shrink_on = ioc_send_shrink_enabled() if _exec_shrink is None else bool(_exec_shrink)
+                can_shrink = (
+                    shrink_on
+                    and bool(self.executor.batch_sent())
+                    and bool(config)
+                    and pair.get('origin') != 'manual'
+                    and not (pair.get('sizing') or {}).get('send_resized_from')
+                    and not any('intent_quantity' in o for o in orders)
+                    and method_unhooked(self, 'check_send_size', _ORIG_ENGINE_CHECK_SEND_SIZE)
+                )
+                shrink_meta = None
+                active_orders = orders
+                try:
+                    if can_shrink:
+                        available = self._send_room(config, orders)
+                        raw_books = pair.get('last_books')
+                        validate_pair_books_sides(raw_books)
+                        common_books = [Book(**b) for b in raw_books]
+                        plan = self._send_plan(pair, instruments, common_books, available, now,
+                                               stage='send', fees=fees)
+                        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+                            q0_common = dec(orders[0]['quantity']) * instruments[0].multiplier
+                            q1_common = dec(orders[1]['quantity']) * instruments[1].multiplier
+                            plan_qty = dec(plan['quantity'])
+                            if q0_common > plan_qty or q1_common > plan_qty:
+                                if q0_common != q1_common:
+                                    raise ValueError('send_size_changed')
+                                q_orig = q0_common
+                                common_insts = [i.common() for i in instruments]
+                                c_step = common_step(*(c.spec.qty_step for c in common_insts))
+                                q_new = (plan_qty / c_step).to_integral_value(rounding=ROUND_FLOOR) * c_step
+                                max_frac = ioc_shrink_max_frac()
+                                if (q_new <= 0 or q_new >= q_orig or q_new > plan_qty
+                                        or q_new < q_orig * (dec(1) - max_frac)):
+                                    raise ValueError('send_size_changed')
+                                native_qty_strs = []
+                                for o, inst in zip(orders, instruments):
+                                    m = inst.multiplier
+                                    q_n = q_new / m
+                                    native_step = dec(inst.spec.qty_step)
+                                    if (q_n <= 0 or q_n >= dec(o['quantity'])
+                                            or q_n * m != q_new
+                                            or native_step <= 0
+                                            or q_n % native_step != 0
+                                            or ((q_n / native_step).to_integral_value(rounding=ROUND_FLOOR) * native_step) != q_n
+                                            or q_n < dec(inst.spec.min_qty)
+                                            or (inst.spec.max_qty is not None and q_n > dec(inst.spec.max_qty))
+                                            or q_n * dec(o['price']) < dec(inst.spec.min_notional)):
+                                        raise ValueError('send_size_changed')
+                                    q_str = fmt_decimal(q_n)
+                                    if dec(q_str) != q_n or dec(q_str) * m != q_new:
+                                        raise ValueError('send_size_changed')
+                                    native_qty_strs.append(q_str)
+                                if (dec(native_qty_strs[0]) * instruments[0].multiplier
+                                        != dec(native_qty_strs[1]) * instruments[1].multiplier):
+                                    raise ValueError('send_size_changed')
+                                cand_orders = [
+                                    dict(o, quantity=q_str, intent_quantity=o['quantity'])
+                                    for o, q_str in zip(orders, native_qty_strs)
+                                ]
+                                for c in cand_orders:
+                                    validate_intent(c)
+                                active_orders = cand_orders
+                                shrink_meta = dict(orig_qty=str(q_orig), new_qty=str(q_new))
+                        self.check_send_size(pair, active_orders, instruments, fees=fees, now=now,
+                                             available=available, _precomputed_plan=plan)
+                    else:
+                        self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                except ValueError as size_err:
+                    if str(size_err) in ('send_size_changed', 'size_too_small', 'send_spread_or_limit_changed', 'review_rejected'):
+                        self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
+                    raise
                 if has_t_grant or (f_send_dec is not None and f_send_dec.used_favorable):
-                    if not check_favorable_reverse_liquidity(pair['last_books'], pair['fill']['quantity']):
+                    active_qty = shrink_meta['new_qty'] if shrink_meta is not None else pair['fill']['quantity']
+                    if not check_favorable_reverse_liquidity(pair['last_books'], active_qty):
                         self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
                         raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
                     if not favorable_settlement_horizon_ok(
@@ -1748,7 +1984,12 @@ class Engine:
                 )
                 if fx_band is not None:
                     sr_opts['fx_band'] = fx_band
-                pricing = send_review(pair, orders, fees, now, **sr_opts)
+                try:
+                    pricing = send_review(pair, active_orders, fees, now, **sr_opts)
+                except ValueError as sr_err:
+                    if str(sr_err) in ('send_spread_or_limit_changed', 'send_size_changed', 'review_rejected', 'size_too_small'):
+                        self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
+                    raise
                 evidence = self._check_outlier(limits, instruments, pair['last_books'],
                                                self.reference_snapshot(instruments),
                                                pricing['excess_bps'], self.clock(), fx_band=fx_band,
@@ -1772,6 +2013,44 @@ class Engine:
                                 or evidence.get('outlier_exchange') != prior_outlier):
                             raise AdmissionError('not_single_venue_outlier')
                         pair['ws_sync_3v_bound_outlier'] = prior_outlier
+                if shrink_meta is not None:
+                    resized_pair = deepcopy(pair)
+                    resized_pair.update(open_book_skew_ms=float(skew), outlier_at_open=evidence,
+                                        excess_at_open=pricing['excess_bps'])
+                    resized_pair['fill'].update(pricing, quantity=shrink_meta['new_qty'],
+                                                baseline_bps=str(resized_pair['baseline_at_open']))
+                    resized_pair['last_good'] = [b['received_at'] for b in resized_pair['last_books']]
+                    sizing_copy = dict(resized_pair.get('sizing') or {})
+                    sizing_copy['send_resized_from'] = shrink_meta['orig_qty']
+                    sizing_copy['quantity'] = shrink_meta['new_qty']
+                    resized_pair['sizing'] = sizing_copy
+                    # 缩量不提前写 store.pair：由 execution.authorize 与 SENT 在同一事务内原子提交。
+                    has_ov_books = hasattr(self.limits, '_override_books')
+                    prev_ov_books = getattr(self.limits, '_override_books', None) if has_ov_books else None
+                    if has_ov_books:
+                        self.limits._override_books = (resized_pair['id'], resized_pair['last_books'])
+                    ov_ctx = (
+                        self.limits.override_intents(resized_pair['id'], {c['cid']: c for c in active_orders})
+                        if hasattr(self.limits, 'override_intents') else nullcontext()
+                    )
+                    try:
+                        with ov_ctx:
+                            for order in active_orders:
+                                self.check_order(order)
+                    finally:
+                        if has_ov_books:
+                            self.limits._override_books = prev_ov_books
+                    limits.books(resized_pair['last_books'], self.clock(), send=True)
+                    self._check_open_config(config)
+                    self._check_watch_epoch(resized_pair)
+                    self.executor._pending_pair_resize = dict(
+                        pair_id=resized_pair['id'],
+                        pair=resized_pair,
+                        qty={c['cid']: c['quantity'] for c in active_orders},
+                        orig_qty=shrink_meta['orig_qty'],
+                        new_qty=shrink_meta['new_qty'],
+                    )
+                    return
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
                             excess_at_open=pricing['excess_bps'])
                 pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
@@ -1792,6 +2071,8 @@ class Engine:
                     options = {'timeout_seconds': 0.75} if 'watch_expires_at' in pair else {}
                     pair['last_books']=[b.to_dict() if b else None for b in self.fetch_opening_books(instruments, **options)]
                     continue
+                if error.reason == 'book_skew':
+                    self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
                 if error.reason != 'oi_missing':  # check_pair journals both kinds of OI rejection with leg details.
                     self.store.skip(pair.get('trigger_id','pair:'+pair['id']),error.reason,
                                     stage='send',pair_id=pair['id'])
@@ -2220,7 +2501,55 @@ class Engine:
             room = cap - self.limits.exposure(snapshot) + own
         return max(dec(0), room)
 
-    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None):
+    def _send_plan(self, pair, instruments, common_books, available, now, *, stage='send', fees=None):
+        config = pair.get('config_at_open')
+        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+            # Journal books use common units; ratio validation expects native prices.
+            check_mapping_ratio(instruments, [Book([[str(dec(b.bids[0][0]) * i.multiplier), '1']],
+                [[str(dec(b.asks[0][0]) * i.multiplier), '1']], b.received_at, b.exchange_at)
+                for i, b in zip(instruments, common_books)])
+            common = [i.common() for i in instruments]
+            interests = pair['open_interests']
+            for idx, inst in enumerate(instruments):
+                if inst.market.exchange == 'lighter':
+                    expected_mid = self._expected_oi_market_id(inst)
+                    rec_ev = (interests[idx] or {}).get('evidence') if idx < len(interests) and isinstance(interests[idx], dict) else None
+                    if expected_mid < 0 or not isinstance(rec_ev, dict) or rec_ev.get('market_id') != expected_mid:
+                        raise oi_missing_error(instruments, [idx], stage, 'lighter_oi_routing_changed')
+            check_gate_send_oi(instruments, interests, now, stage, bounded_oi_failures)
+            # 旧计划使用原有的 3 bp。新计划在发送和放行时按当前成本及盘口复算，且不得扩大原预算带宽。
+            band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
+            if band > 3:
+                prices = _taker_top_prices(common_books)
+                fx_band = self._trading_fx_band(instruments, now)
+                fx_buf = entry_fx_buffer_bps(
+                    instruments[0].spec.quote, instruments[1].spec.quote,
+                    config['values'].get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS),
+                )
+                excess = entry_gross_bps(
+                    instruments[0].spec.quote, instruments[1].spec.quote,
+                    prices[0], prices[1], fx_band=fx_band, now=now,
+                ) - dec(pair['baseline_at_open'])
+                if fees is None:
+                    fees = self.fees_for(instruments, now)
+                fee_bps = 2 * sum(map(dec, fees)) * 10000
+                bq, sq = instruments[0].spec.quote, instruments[1].spec.quote
+                cross_bounds = (
+                    (quote_usdt_bounds(bq, fx_band, now=now), quote_usdt_bounds(sq, fx_band, now=now))
+                    if bq != sq else None
+                )
+                current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now,
+                                                    fx_buf=fx_buf, pricing_bounds=cross_bounds)
+                band = min(band, current_band)
+            plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
+                                   depth_band_bps=band)
+            missing = [n for n, i in enumerate(instruments) if is_oi_routed(i.market) and n not in plan['oi_legs_used']]
+            if missing:
+                raise oi_missing_error(instruments, missing, stage, 'not_used_by_sizing')
+            return plan
+
+    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None,
+                        _precomputed_plan=None):
         config=pair.get('config_at_open')
         if pair.get('origin') == 'manual':
             return self._manual_guard(pair, orders, instruments)
@@ -2236,47 +2565,9 @@ class Engine:
         common_books=[Book(**b) for b in raw_books]
         with risk_decimal_context(rounding=ROUND_HALF_EVEN):
             if config:
-                # Journal books use common units; ratio validation expects native prices.
-                check_mapping_ratio(instruments,[Book([[str(dec(b.bids[0][0])*i.multiplier),'1']],
-                    [[str(dec(b.asks[0][0])*i.multiplier),'1']],b.received_at,b.exchange_at) for i,b in zip(instruments,common_books)])
-                common=[i.common() for i in instruments]
-                interests = pair['open_interests']
-                for idx, inst in enumerate(instruments):
-                    if inst.market.exchange == 'lighter':
-                        expected_mid = self._expected_oi_market_id(inst)
-                        rec_ev = (interests[idx] or {}).get('evidence') if idx < len(interests) and isinstance(interests[idx], dict) else None
-                        if expected_mid < 0 or not isinstance(rec_ev, dict) or rec_ev.get('market_id') != expected_mid:
-                            raise oi_missing_error(instruments, [idx], stage, 'lighter_oi_routing_changed')
-                check_gate_send_oi(instruments,interests,now,stage,bounded_oi_failures)
-                # 旧计划使用原有的 3 bp。新计划在发送和放行时按当前成本及盘口复算，且不得扩大原预算带宽。
-                band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
-                if band > 3:
-                    prices = _taker_top_prices(common_books)
-                    fx_band = self._trading_fx_band(instruments, now)
-                    fx_buf = entry_fx_buffer_bps(
-                        instruments[0].spec.quote, instruments[1].spec.quote,
-                        config['values'].get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS),
-                    )
-                    excess = entry_gross_bps(
-                        instruments[0].spec.quote, instruments[1].spec.quote,
-                        prices[0], prices[1], fx_band=fx_band, now=now,
-                    ) - dec(pair['baseline_at_open'])
-                    if fees is None:
-                        fees = self.fees_for(instruments, now)
-                    fee_bps = 2 * sum(map(dec, fees)) * 10000
-                    bq, sq = instruments[0].spec.quote, instruments[1].spec.quote
-                    cross_bounds = (
-                        (quote_usdt_bounds(bq, fx_band, now=now), quote_usdt_bounds(sq, fx_band, now=now))
-                        if bq != sq else None
-                    )
-                    current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now,
-                                                        fx_buf=fx_buf, pricing_bounds=cross_bounds)
-                    band = min(band, current_band)
-                plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
-                                       depth_band_bps=band)
-                missing = [n for n, i in enumerate(instruments) if is_oi_routed(i.market) and n not in plan['oi_legs_used']]
-                if missing:
-                    raise oi_missing_error(instruments, missing, stage, 'not_used_by_sizing')
+                plan = (_precomputed_plan if _precomputed_plan is not None
+                        else self._send_plan(pair, instruments, common_books, available, now,
+                                             stage=stage, fees=fees))
                 if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
                     raise ValueError('send_size_changed')
             # 无论是否存在 config_at_open，均在高安全精度下按卖盘买档可执行名义额复核 150/600 USD 硬上限。
@@ -5821,6 +6112,7 @@ class Engine:
             checkpoint='after_fetch'
             try:
                 limits.books(books,self.clock())
+                self._check_gate_lag_skew(instruments, books, send=False)
                 check_mapping_ratio(common,books)
                 self.universe.check_identity_prices(instruments,books)
                 maker.check_open_tick_bps(instruments, books)
@@ -5930,11 +6222,16 @@ class Engine:
                 if depth_band_bps > 3:
                     sizing['depth_band_bps'] = str(depth_band_bps)
                 fx_kwargs = {} if fx_band is None else dict(fx_band=fx_band, fx_drift_buffer_bps=fx_buf_raw)
+                pad_cap_kwargs = _supported_options(
+                    review,
+                    max_leg_usd=min(dec(150), self.limits.leg, dec(values['order_usd_max'])),
+                    max_total_usd=available,
+                )
                 fill=review(common,books,fees,funding,turnovers,now,baseline_bps=effective,
                             quantity=sizing['quantity'],
                             min_turnover=tuple(volume_floor(i.market.exchange, values) for i in instruments),
                             min_excess_bps=min_net,min_target_net_bps=min_target,
-                            convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs)
+                            convergence_fraction=frac,funding_stress_seconds=stress,**fx_kwargs,**pad_cap_kwargs)
                 if fill.get('limit_guard_shadow_reject'):
                     _inc_bounded(getattr(self, '_ws_funnel', None), 'taker_limit_guard_shadow_reject')
                 fill.update(sizing=sizing,open_interests=interests)
@@ -5953,6 +6250,7 @@ class Engine:
                                                **(dict(sentinel_bundle=sentinel_bundle) if sentinel_bundle is not None else {}))
                 checkpoint='final'
                 limits.books(books,self.clock())
+                self._check_gate_lag_skew(instruments, books, send=False)
                 if first_book_timing is not None:
                     try:
                         self.store.event('BOOK_RETRY',{'book_timing':first_book_timing})
@@ -8374,18 +8672,206 @@ class Engine:
         return True
 
     def reconcile(self, *, use_cached_snapshot=False):
+        if not reconcile_batch_enabled():
+            try:
+                # On startup/tests a direct read seeds the cache. Once running, account
+                # I/O belongs to its own worker; risk reads cannot block position tracking.
+                if self.workers or use_cached_snapshot:
+                    self.snapshot=self.account_cache.read()
+                else:
+                    started=self.clock()
+                    self.snapshot=self.read_account_snapshot()
+                    self.account_cache.publish(self.snapshot,started)
+                    if _p4b_enabled():
+                        self.sync_bus_fx()
+                    self.snapshot=self.account_cache.read()
+                snap_id_obj = self.snapshot
+                if (stage3c_perf_fast_path_enabled()
+                        and isinstance(self.account_cache, SnapshotCache)
+                        and method_unhooked(self.account_cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)):
+                    with self.account_cache.lock:
+                        pub_val = self.account_cache._published_value
+                        pub_tok = self.account_cache._publish_token
+                        if (pub_val is not None and pub_tok is not None
+                                and self.account_cache.is_published(pub_val)
+                                and pub_val.get('snapshot_version') == self.snapshot.get('snapshot_version')
+                                and pub_val.get('captured_at') == self.snapshot.get('captured_at')):
+                            snap_id_obj = pub_tok
+                if self.external.records():
+                    with self.store.lock:
+                        if self.snapshot['snapshot_version']==self.store.meta('account_snapshot_version'):
+                            meta_unhooked = (
+                                isinstance(self.store, Store)
+                                and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                                and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                                and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                            )
+                            s3c_snap_ok = (
+                                stage3c_perf_fast_path_enabled()
+                                and meta_unhooked
+                                and method_unhooked(self.store, 'set_meta', _ORIG_STORE_SET_META)
+                                and method_unhooked(self.store, 'meta_revision_only', _ORIG_STORE_META_REVISION_ONLY)
+                                and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+                                and not self.store.db.in_transaction
+                            )
+                            skip_write = False
+                            if s3c_snap_ok:
+                                mrev = self.store.meta_revision_only('account_risk_snapshot')
+                                if mrev is not None and mrev[1]:
+                                    snap_key = (
+                                        id(self.store),
+                                        mrev,
+                                        id(snap_id_obj),
+                                        self.snapshot['snapshot_version'],
+                                        self.snapshot.get('captured_at'),
+                                    )
+                                    if (self._last_persisted_risk_snap_obj is snap_id_obj
+                                            and self._last_persisted_risk_snap_key == snap_key):
+                                        skip_write = True
+                            if not skip_write:
+                                plain_snap = plain(self.snapshot)
+                                if stage15_perf_fast_path_enabled() and meta_unhooked:
+                                    existing = self.store.meta_readonly('account_risk_snapshot')
+                                    if (isinstance(existing, Mapping)
+                                            and existing.get('snapshot_version') == self.snapshot['snapshot_version']
+                                            and existing.get('captured_at') == self.snapshot.get('captured_at')
+                                            and existing == plain_snap):
+                                        skip_write = True
+                                if not skip_write:
+                                    self.store.set_meta('account_risk_snapshot', plain_snap)
+                                if s3c_snap_ok:
+                                    mrev_after = self.store.meta_revision_only('account_risk_snapshot')
+                                    if mrev_after is not None and mrev_after[1]:
+                                        self._last_persisted_risk_snap_key = (
+                                            id(self.store),
+                                            mrev_after,
+                                            id(snap_id_obj),
+                                            self.snapshot['snapshot_version'],
+                                            self.snapshot.get('captured_at'),
+                                        )
+                                        self._last_persisted_risk_snap_obj = snap_id_obj
+                                    else:
+                                        self._last_persisted_risk_snap_key = None
+                                        self._last_persisted_risk_snap_obj = None
+                fast_eq = (
+                    stage15_perf_fast_path_enabled()
+                    and isinstance(self.limits, HardLimits)
+                    and method_unhooked(self.limits, 'check_equity', _ORIG_CHECK_EQUITY)
+                )
+                equity_halt = (
+                    self.limits.check_equity(self.snapshot, persist_unchanged=False)
+                    if fast_eq else self.limits.check_equity(self.snapshot)
+                )
+                self.roll_daily_upnl(self.snapshot,self.snapshot['captured_at'])
+                self.observe_account_snapshot(self.snapshot,self.snapshot['captured_at'])
+                self.observe_margin_modes(self.snapshot)
+                if day(self.snapshot['captured_at'])!=day(self.clock()):
+                    self.risk='STOP'
+                    if equity_halt:
+                        self.flatten_all('circuit_breaker')
+                    return
+                if (self.limits.program_scope and self.snapshot.get('program_contracts') !=
+                        [list(k) for k in sorted(program_contracts(self.store))]):
+                    self.risk = 'STOP'
+                    self.store.set_meta('external_income', dict(verified=False, reason='external_refresh_pending', at=self.clock()))
+                    self.enforce_account_protection()
+                    return
+                same=self.reconcile_positions(self.snapshot)
+                self.last_reconcile=self.clock()
+                income=None
+                if self.limits.program_scope:
+                    projection=self.external.split(self.snapshot)
+                    income=self._evaluate_program_snapshot(self.snapshot,projection)
+                    equity_halt = (
+                        self.limits.check_equity(self.snapshot, persist_unchanged=False)
+                        if fast_eq else self.limits.check_equity(self.snapshot)
+                    )
+                    self.stops.recovered('external_identity_unverifiable','EXTERNAL_IDENTITY_RECOVERED',
+                        dict(captured_at=self.snapshot['captured_at']))
+                    self.stops.recovered('external_income_unverifiable','EXTERNAL_INCOME_RECOVERED',
+                        dict(captured_at=self.snapshot['captured_at']))
+                    for reason in ('external_baseline_unverifiable','history_coverage','program_income_unverifiable'):
+                        self.stops.recovered(reason,'PROGRAM_ACCOUNTING_RECOVERED',
+                            dict(captured_at=self.snapshot['captured_at']))
+                daily,total=self.totals()
+                if same is True:
+                    from .recovery import recover_observed_stops
+                    recover_observed_stops(self,self.snapshot,income)
+                    if self.limits.program_scope:
+                        self.require_external_income()  # read-only retries can expire the original proof
+                current_day=day(self.clock())
+                if self.store.meta('daily_loss_day') not in (None,current_day):
+                    self.store.set_meta('daily_loss_day',None)
+                    self.stops.discard('daily_loss')
+                # Legacy dedicated-account mode retains account equity deltas.
+                # Program mode uses only the certified journal/funding/mark values.
+                equity=self.snapshot.get('equity')
+                if equity is not None:
+                    baseline=self.store.meta('equity_baseline')
+                    if baseline is None:
+                        if next(self.store.iter_orders(),None) is not None:
+                            raise ValueError('equity_baseline_missing_with_history')
+                        baseline=str(equity)
+                        self.store.set_meta('equity_baseline',baseline)
+                    current_day=day(self.clock())
+                    daily_base=self.store.meta('daily_equity')
+                    if not daily_base or daily_base['day']!=current_day:
+                        daily_base=dict(day=current_day,equity=str(equity))
+                        self.store.set_meta('daily_equity',daily_base)
+                    if not self.limits.program_scope:
+                        total=min(total,dec(equity)-dec(baseline))
+                        daily=min(daily,dec(equity)-dec(daily_base['equity']))
+                settings=self.risk_settings()
+                self._record_account_loss(self.snapshot,daily,total)
+                self.risk=self._reconciled_risk(self.snapshot,daily,total,same,settings)
+                if daily<=-dec(settings['daily_loss_stop_usd']):
+                    self.store.set_meta('daily_loss_day',current_day)
+                    self.alert('daily_loss')
+                if self.store.meta('daily_loss_day')==current_day and self.risk=='RUN':
+                    self.risk='STOP'
+                if self.limits.program_scope and income is not None:
+                    self._record_publish_to_certify(self.snapshot.get('snapshot_version'))
+                self.store.event('RECONCILE',dict(matched=same,margins=self.snapshot['margins'],daily=str(daily),total=str(total),risk=self.risk))
+                if (total<=-dec(settings['total_loss_stop_usd']) or equity_halt) and self.store.meta('state')!='HALTED':
+                    self.store.set_meta('state','HALTING')
+                    if not equity_halt:
+                        self.store.set_meta('halt_reason','total_loss')
+                if self.risk in ('HALTED','FLATTEN') or self.store.meta('state')=='HALTING':
+                    self.flatten_all('circuit_breaker')
+            except DailyBaselinePending:
+                self.risk='STOP'
+            except ExternalUnverifiable as error:
+                self.risk='STOP'
+                reason=('program_income_unverifiable' if isinstance(self.external_accounting,ProgramAccounting)
+                        else 'external_identity_unverifiable' if str(error) in ('external_identity_unverifiable','external_catalog_unavailable')
+                        else 'external_income_unverifiable')
+                details={}
+                if self.snapshot.get('activity',{}).get('failure'):
+                    details['activity_failure']=self.snapshot['activity']['failure']
+                if getattr(error,'diagnostic',None):
+                    details['income_failure']=error.diagnostic
+                self.store.set_meta('external_income',dict(verified=False,reason=str(error),at=self.clock(),**details))
+                self.store.set_meta('external_failed_snapshot',plain(self.snapshot))
+                self.alert(reason,details=details)
+                self.enforce_account_protection()
+            except Exception as error:
+                self.risk='STOP'
+                self._account_fresh_streak=self._liability_clear_streak=0
+                self.preserve_account_failure(error)
+                self.alert('account_snapshot_unavailable')
+                self.enforce_account_protection()
+            return
+        # CROSSEX_RECONCILE_BATCH='1': 稳态三段合批（段 A + evaluate() 原事务 + 段 B），线程隔离告警缓冲 + 事务内 I/O Tripwire。
         try:
-            # On startup/tests a direct read seeds the cache. Once running, account
-            # I/O belongs to its own worker; risk reads cannot block position tracking.
             if self.workers or use_cached_snapshot:
-                self.snapshot=self.account_cache.read()
+                self.snapshot = self.account_cache.read()
             else:
-                started=self.clock()
-                self.snapshot=self.read_account_snapshot()
-                self.account_cache.publish(self.snapshot,started)
+                started = self.clock()
+                self.snapshot = self.read_account_snapshot()
+                self.account_cache.publish(self.snapshot, started)
                 if _p4b_enabled():
                     self.sync_bus_fx()
-                self.snapshot=self.account_cache.read()
+                self.snapshot = self.account_cache.read()
             snap_id_obj = self.snapshot
             if (stage3c_perf_fast_path_enabled()
                     and isinstance(self.account_cache, SnapshotCache)
@@ -8398,172 +8884,321 @@ class Engine:
                             and pub_val.get('snapshot_version') == self.snapshot.get('snapshot_version')
                             and pub_val.get('captured_at') == self.snapshot.get('captured_at')):
                         snap_id_obj = pub_tok
-            if self.external.records():
-                with self.store.lock:
-                    if self.snapshot['snapshot_version']==self.store.meta('account_snapshot_version'):
-                        meta_unhooked = (
-                            isinstance(self.store, Store)
-                            and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
-                            and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
-                            and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
-                        )
-                        s3c_snap_ok = (
-                            stage3c_perf_fast_path_enabled()
-                            and meta_unhooked
-                            and method_unhooked(self.store, 'set_meta', _ORIG_STORE_SET_META)
-                            and method_unhooked(self.store, 'meta_revision_only', _ORIG_STORE_META_REVISION_ONLY)
-                            and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
-                            and not self.store.db.in_transaction
-                        )
-                        skip_write = False
-                        if s3c_snap_ok:
-                            mrev = self.store.meta_revision_only('account_risk_snapshot')
-                            if mrev is not None and mrev[1]:
-                                snap_key = (
-                                    id(self.store),
-                                    mrev,
-                                    id(snap_id_obj),
-                                    self.snapshot['snapshot_version'],
-                                    self.snapshot.get('captured_at'),
-                                )
-                                if (self._last_persisted_risk_snap_obj is snap_id_obj
-                                        and self._last_persisted_risk_snap_key == snap_key):
-                                    skip_write = True
-                        if not skip_write:
-                            plain_snap = plain(self.snapshot)
-                            if stage15_perf_fast_path_enabled() and meta_unhooked:
-                                existing = self.store.meta_readonly('account_risk_snapshot')
-                                if (isinstance(existing, Mapping)
-                                        and existing.get('snapshot_version') == self.snapshot['snapshot_version']
-                                        and existing.get('captured_at') == self.snapshot.get('captured_at')
-                                        and existing == plain_snap):
-                                    skip_write = True
-                            if not skip_write:
-                                self.store.set_meta('account_risk_snapshot', plain_snap)
-                            if s3c_snap_ok:
-                                mrev_after = self.store.meta_revision_only('account_risk_snapshot')
-                                if mrev_after is not None and mrev_after[1]:
-                                    self._last_persisted_risk_snap_key = (
-                                        id(self.store),
-                                        mrev_after,
-                                        id(snap_id_obj),
-                                        self.snapshot['snapshot_version'],
-                                        self.snapshot.get('captured_at'),
-                                    )
-                                    self._last_persisted_risk_snap_obj = snap_id_obj
-                                else:
-                                    self._last_persisted_risk_snap_key = None
-                                    self._last_persisted_risk_snap_obj = None
+            meta_unhooked = (
+                isinstance(self.store, Store)
+                and method_unhooked(self.store, 'meta', _ORIG_STORE_META)
+                and method_unhooked(self.store, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                and method_unhooked(self.store, 'meta_readonly', _ORIG_STORE_META_READONLY)
+            )
+            s3c_snap_ok = (
+                stage3c_perf_fast_path_enabled()
+                and meta_unhooked
+                and method_unhooked(self.store, 'set_meta', _ORIG_STORE_SET_META)
+                and method_unhooked(self.store, 'meta_revision_only', _ORIG_STORE_META_REVISION_ONLY)
+                and method_unhooked(self.store, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)
+                and not getattr(getattr(self.store, 'db', None), 'in_transaction', False)
+            )
             fast_eq = (
                 stage15_perf_fast_path_enabled()
                 and isinstance(self.limits, HardLimits)
                 and method_unhooked(self.limits, 'check_equity', _ORIG_CHECK_EQUITY)
             )
-            equity_halt = (
-                self.limits.check_equity(self.snapshot, persist_unchanged=False)
-                if fast_eq else self.limits.check_equity(self.snapshot)
+            _missing_attr = object()
+            saved_streaks = (
+                getattr(self, '_account_fresh_at', _missing_attr),
+                getattr(self, '_account_fresh_streak', _missing_attr),
+                getattr(self, '_liability_clear_streak', _missing_attr),
+                getattr(self, 'last_reconcile', _missing_attr),
             )
-            self.roll_daily_upnl(self.snapshot,self.snapshot['captured_at'])
-            self.observe_account_snapshot(self.snapshot,self.snapshot['captured_at'])
-            self.observe_margin_modes(self.snapshot)
-            if day(self.snapshot['captured_at'])!=day(self.clock()):
-                self.risk='STOP'
-                if equity_halt:
-                    self.flatten_all('circuit_breaker')
-                return
-            if (self.limits.program_scope and self.snapshot.get('program_contracts') !=
-                    [list(k) for k in sorted(program_contracts(self.store))]):
-                self.risk = 'STOP'
-                self.store.set_meta('external_income', dict(verified=False, reason='external_refresh_pending', at=self.clock()))
+            saved_alert_dedup = (
+                deepcopy(getattr(self, '_halt_alerts', _missing_attr)),
+                getattr(self, '_last_alert_reason', _missing_attr),
+                deepcopy(getattr(self, '_last_alert_values', _missing_attr)),
+            )
+            tls = self._alert_batch_tls()
+            buf_a = []
+            seg_a_alerts = []
+            prev_buf = getattr(tls, 'alert_buf', None)
+            prev_in_batch = getattr(tls, 'in_batch', False)
+            prev_rb_alerts = getattr(tls, 'rollback_alerts', None)
+            deferred_ext_warns = []
+            action_a = None
+            skip_rest = False
+            same = None
+            equity_halt = False
+            seg_a_err = False
+            t_a0 = time.monotonic()
+            try:
+                # 严守 executor.lock -> store.lock 锁序（reconcile_positions 会访问 executor.iter_orders/_latest_fill_observation）
+                with self.executor.lock, self.store.lock:
+                    has_ext_records = bool(self.external.records())
+                    risk_snap_skip = False
+                    if s3c_snap_ok and has_ext_records:
+                        mrev_before = self.store.meta_revision_only('account_risk_snapshot')
+                        if mrev_before is not None and mrev_before[1]:
+                            snap_key = (
+                                id(self.store),
+                                mrev_before,
+                                id(snap_id_obj),
+                                self.snapshot['snapshot_version'],
+                                self.snapshot.get('captured_at'),
+                            )
+                            if (self._last_persisted_risk_snap_obj is snap_id_obj
+                                    and self._last_persisted_risk_snap_key == snap_key):
+                                risk_snap_skip = True
+                    tls.alert_buf = buf_a
+                    tls.in_batch = True
+                    tls.rollback_alerts = seg_a_alerts
+                    defer_warn_ctx = (
+                        self.limits._defer_external_liability_warnings()
+                        if hasattr(self.limits, '_defer_external_liability_warnings')
+                        else nullcontext(None)
+                    )
+                    try:
+                        with defer_warn_ctx as _ext_warns, self.store.transaction():
+                            if _ext_warns is not None:
+                                deferred_ext_warns = _ext_warns
+                            if has_ext_records:
+                                if self.snapshot['snapshot_version'] == self.store.meta('account_snapshot_version'):
+                                    skip_write = risk_snap_skip
+                                    if not skip_write:
+                                        plain_snap = plain(self.snapshot)
+                                        if stage15_perf_fast_path_enabled() and meta_unhooked:
+                                            existing = self.store.meta_readonly('account_risk_snapshot')
+                                            if (isinstance(existing, Mapping)
+                                                    and existing.get('snapshot_version') == self.snapshot['snapshot_version']
+                                                    and existing.get('captured_at') == self.snapshot.get('captured_at')
+                                                    and existing == plain_snap):
+                                                skip_write = True
+                                        if not skip_write:
+                                            self.store.set_meta('account_risk_snapshot', plain_snap)
+                                        if s3c_snap_ok:
+                                            snap_ver = self.snapshot['snapshot_version']
+                                            snap_cap = self.snapshot.get('captured_at')
+                                            def _on_risk_snap_commit(_obj=snap_id_obj, _ver=snap_ver, _cap=snap_cap):
+                                                mrev_after = self.store.meta_revision_only('account_risk_snapshot')
+                                                if mrev_after is not None and mrev_after[1]:
+                                                    self._last_persisted_risk_snap_key = (
+                                                        id(self.store),
+                                                        mrev_after,
+                                                        id(_obj),
+                                                        _ver,
+                                                        _cap,
+                                                    )
+                                                    self._last_persisted_risk_snap_obj = _obj
+                                                else:
+                                                    self._last_persisted_risk_snap_key = None
+                                                    self._last_persisted_risk_snap_obj = None
+                                            def _on_risk_snap_rollback():
+                                                self._last_persisted_risk_snap_key = None
+                                                self._last_persisted_risk_snap_obj = None
+                                            self.store.register_commit_hook(_on_risk_snap_commit)
+                                            self.store.register_rollback_hook(_on_risk_snap_rollback)
+                            equity_halt = (
+                                self.limits.check_equity(self.snapshot, persist_unchanged=False)
+                                if fast_eq else self.limits.check_equity(self.snapshot)
+                            )
+                            self.roll_daily_upnl(self.snapshot, self.snapshot['captured_at'])
+                            self.observe_account_snapshot(self.snapshot, self.snapshot['captured_at'])
+                            self.observe_margin_modes(self.snapshot)
+                            if day(self.snapshot['captured_at']) != day(self.clock()):
+                                self.risk = 'STOP'
+                                if equity_halt:
+                                    action_a = 'flatten'
+                                skip_rest = True
+                            elif (self.limits.program_scope and self.snapshot.get('program_contracts') !=
+                                    [list(k) for k in sorted(program_contracts(self.store))]):
+                                self.risk = 'STOP'
+                                self.store.set_meta(
+                                    'external_income',
+                                    dict(verified=False, reason='external_refresh_pending', at=self.clock()),
+                                )
+                                action_a = 'protect'
+                                skip_rest = True
+                            else:
+                                same = self.reconcile_positions(self.snapshot)
+                                self.last_reconcile = self.clock()
+                    except Exception:
+                        seg_a_err = True
+                        for _attr, _val in zip(
+                            ('_account_fresh_at', '_account_fresh_streak', '_liability_clear_streak', 'last_reconcile'),
+                            saved_streaks,
+                        ):
+                            if _val is not _missing_attr:
+                                setattr(self, _attr, _val)
+                        for _attr, _val in zip(
+                            ('_halt_alerts', '_last_alert_reason', '_last_alert_values'),
+                            saved_alert_dedup,
+                        ):
+                            if _val is not _missing_attr:
+                                setattr(self, _attr, _val)
+                        if hasattr(self, 'stops') and hasattr(self.stops, 'dirty'):
+                            self.stops.dirty = True
+                        # 事务回滚后、仍在 executor.lock + store.lock 保护内补回已判定的权益熔断 HALTING 与 StopLocks，
+                        # 绝不允许后续步骤抛错压住主循环平仓或让等待锁的开仓线程抢跑。
+                        buf_a.clear()
+                        tls.rollback_alerts = None
+                        if equity_halt or seg_a_alerts:
+                            try:
+                                with self.store.transaction():
+                                    if equity_halt and self.store.meta('state') != 'HALTED':
+                                        self.store.set_meta('state', 'HALTING')
+                                        self.store.set_meta('halt_reason', 'account_equity_drop')
+                                    for _r, _d, _ek in seg_a_alerts:
+                                        self.alert(_r, details=_d, event_kind=_ek)
+                                    if equity_halt and hasattr(self, 'stops') and 'account_equity_drop' not in self.stops.reasons:
+                                        self.stops.add('account_equity_drop')
+                            except Exception as restore_err:
+                                try:
+                                    self.store.event(
+                                        'SEG_A_HALT_RESTORE_FAILED',
+                                        dict(error_kind=type(restore_err).__name__),
+                                    )
+                                except Exception:
+                                    pass
+                        raise
+            finally:
+                tls.alert_buf = prev_buf
+                tls.in_batch = prev_in_batch
+                tls.rollback_alerts = prev_rb_alerts
+                batch_a_ms = round((time.monotonic() - t_a0) * 1000.0, 2)
+                self._flush_alert_buffer(buf_a, suppress_errors=seg_a_err)
+                if deferred_ext_warns:
+                    for _debts in deferred_ext_warns:
+                        if seg_a_err:
+                            try:
+                                self.limits._handle_external_liability_warning(_debts)
+                            except Exception as warn_err:
+                                try:
+                                    self.store.event(
+                                        'EXT_WARN_DEFER_FAILED',
+                                        dict(error_kind=type(warn_err).__name__),
+                                    )
+                                except Exception:
+                                    pass
+                        else:
+                            self.limits._handle_external_liability_warning(_debts)
+            if action_a == 'flatten':
+                self.flatten_all('circuit_breaker')
+            elif action_a == 'protect':
                 self.enforce_account_protection()
+            if skip_rest:
                 return
-            same=self.reconcile_positions(self.snapshot)
-            self.last_reconcile=self.clock()
-            income=None
+            income = None
+            deferred_proj = None
             if self.limits.program_scope:
-                projection=self.external.split(self.snapshot)
-                income=self._evaluate_program_snapshot(self.snapshot,projection)
+                projection = self.external.split(self.snapshot)
+                if method_unhooked(self, '_evaluate_program_snapshot', _ORIG_ENGINE_EVALUATE_PROGRAM_SNAPSHOT):
+                    income, deferred_proj = self._evaluate_program_snapshot(
+                        self.snapshot, projection, defer_projection=True,
+                    )
+                else:
+                    income = self._evaluate_program_snapshot(self.snapshot, projection)
                 equity_halt = (
                     self.limits.check_equity(self.snapshot, persist_unchanged=False)
                     if fast_eq else self.limits.check_equity(self.snapshot)
                 )
-                self.stops.recovered('external_identity_unverifiable','EXTERNAL_IDENTITY_RECOVERED',
+                self.stops.recovered('external_identity_unverifiable', 'EXTERNAL_IDENTITY_RECOVERED',
                     dict(captured_at=self.snapshot['captured_at']))
-                self.stops.recovered('external_income_unverifiable','EXTERNAL_INCOME_RECOVERED',
+                self.stops.recovered('external_income_unverifiable', 'EXTERNAL_INCOME_RECOVERED',
                     dict(captured_at=self.snapshot['captured_at']))
-                for reason in ('external_baseline_unverifiable','history_coverage','program_income_unverifiable'):
-                    self.stops.recovered(reason,'PROGRAM_ACCOUNTING_RECOVERED',
+                for reason in ('external_baseline_unverifiable', 'history_coverage', 'program_income_unverifiable'):
+                    self.stops.recovered(reason, 'PROGRAM_ACCOUNTING_RECOVERED',
                         dict(captured_at=self.snapshot['captured_at']))
-            daily,total=self.totals()
+            daily, total = self.totals()
             if same is True:
+                self._assert_not_in_reconcile_batch_txn()
                 from .recovery import recover_observed_stops
-                recover_observed_stops(self,self.snapshot,income)
+                recover_observed_stops(self, self.snapshot, income)
                 if self.limits.program_scope:
                     self.require_external_income()  # read-only retries can expire the original proof
-            current_day=day(self.clock())
-            if self.store.meta('daily_loss_day') not in (None,current_day):
-                self.store.set_meta('daily_loss_day',None)
-                self.stops.discard('daily_loss')
-            # Legacy dedicated-account mode retains account equity deltas.
-            # Program mode uses only the certified journal/funding/mark values.
-            equity=self.snapshot.get('equity')
-            if equity is not None:
-                baseline=self.store.meta('equity_baseline')
-                if baseline is None:
-                    if next(self.store.iter_orders(),None) is not None:
-                        raise ValueError('equity_baseline_missing_with_history')
-                    baseline=str(equity)
-                    self.store.set_meta('equity_baseline',baseline)
-                current_day=day(self.clock())
-                daily_base=self.store.meta('daily_equity')
-                if not daily_base or daily_base['day']!=current_day:
-                    daily_base=dict(day=current_day,equity=str(equity))
-                    self.store.set_meta('daily_equity',daily_base)
-                if not self.limits.program_scope:
-                    total=min(total,dec(equity)-dec(baseline))
-                    daily=min(daily,dec(equity)-dec(daily_base['equity']))
-            settings=self.risk_settings()
-            self._record_account_loss(self.snapshot,daily,total)
-            self.risk=self._reconciled_risk(self.snapshot,daily,total,same,settings)
-            if daily<=-dec(settings['daily_loss_stop_usd']):
-                self.store.set_meta('daily_loss_day',current_day)
-                self.alert('daily_loss')
-            if self.store.meta('daily_loss_day')==current_day and self.risk=='RUN':
-                self.risk='STOP'
-            if self.limits.program_scope and income is not None:
-                self._record_publish_to_certify(self.snapshot.get('snapshot_version'))
-            self.store.event('RECONCILE',dict(matched=same,margins=self.snapshot['margins'],daily=str(daily),total=str(total),risk=self.risk))
-            if (total<=-dec(settings['total_loss_stop_usd']) or equity_halt) and self.store.meta('state')!='HALTED':
-                self.store.set_meta('state','HALTING')
-                if not equity_halt:
-                    self.store.set_meta('halt_reason','total_loss')
-            if self.risk in ('HALTED','FLATTEN') or self.store.meta('state')=='HALTING':
+            buf_b = []
+            need_flatten = False
+            seg_b_err = False
+            t_b0 = time.monotonic()
+            try:
+                tls.alert_buf = buf_b
+                tls.in_batch = True
+                with self.store.transaction():
+                    if deferred_proj is not None:
+                        self.store.set_meta('program_projection', deferred_proj)
+                    current_day = day(self.clock())
+                    if self.store.meta('daily_loss_day') not in (None, current_day):
+                        self.store.set_meta('daily_loss_day', None)
+                        self.stops.discard('daily_loss')
+                    equity = self.snapshot.get('equity')
+                    if equity is not None:
+                        baseline = self.store.meta('equity_baseline')
+                        if baseline is None:
+                            if next(self.store.iter_orders(), None) is not None:
+                                raise ValueError('equity_baseline_missing_with_history')
+                            baseline = str(equity)
+                            self.store.set_meta('equity_baseline', baseline)
+                        current_day = day(self.clock())
+                        daily_base = self.store.meta('daily_equity')
+                        if not daily_base or daily_base['day'] != current_day:
+                            daily_base = dict(day=current_day, equity=str(equity))
+                            self.store.set_meta('daily_equity', daily_base)
+                        if not self.limits.program_scope:
+                            total = min(total, dec(equity) - dec(baseline))
+                            daily = min(daily, dec(equity) - dec(daily_base['equity']))
+                    settings = self.risk_settings()
+                    self._record_account_loss(self.snapshot, daily, total)
+                    self.risk = self._reconciled_risk(self.snapshot, daily, total, same, settings)
+                    if daily <= -dec(settings['daily_loss_stop_usd']):
+                        self.store.set_meta('daily_loss_day', current_day)
+                        self.alert('daily_loss')
+                    if self.store.meta('daily_loss_day') == current_day and self.risk == 'RUN':
+                        self.risk = 'STOP'
+                    if self.limits.program_scope and income is not None:
+                        self._record_publish_to_certify(self.snapshot.get('snapshot_version'))
+                    batch_b_ms = round((time.monotonic() - t_b0) * 1000.0, 2)
+                    self.store.event(
+                        'RECONCILE',
+                        dict(matched=same, margins=self.snapshot['margins'], daily=str(daily),
+                             total=str(total), risk=self.risk,
+                             batch_ms={'a': batch_a_ms, 'b': batch_b_ms}),
+                    )
+                    if (total <= -dec(settings['total_loss_stop_usd']) or equity_halt) and self.store.meta('state') != 'HALTED':
+                        self.store.set_meta('state', 'HALTING')
+                        if not equity_halt:
+                            self.store.set_meta('halt_reason', 'total_loss')
+                    need_flatten = self.risk in ('HALTED', 'FLATTEN') or self.store.meta('state') == 'HALTING'
+            except Exception:
+                seg_b_err = True
+                raise
+            finally:
+                tls.alert_buf = prev_buf
+                tls.in_batch = prev_in_batch
+                self._flush_alert_buffer(buf_b, suppress_errors=seg_b_err)
+            if need_flatten:
                 self.flatten_all('circuit_breaker')
         except DailyBaselinePending:
-            self.risk='STOP'
+            self.risk = 'STOP'
         except ExternalUnverifiable as error:
-            self.risk='STOP'
-            reason=('program_income_unverifiable' if isinstance(self.external_accounting,ProgramAccounting)
-                    else 'external_identity_unverifiable' if str(error) in ('external_identity_unverifiable','external_catalog_unavailable')
-                    else 'external_income_unverifiable')
-            details={}
-            if self.snapshot.get('activity',{}).get('failure'):
-                details['activity_failure']=self.snapshot['activity']['failure']
-            if getattr(error,'diagnostic',None):
-                details['income_failure']=error.diagnostic
-            self.store.set_meta('external_income',dict(verified=False,reason=str(error),at=self.clock(),**details))
-            self.store.set_meta('external_failed_snapshot',plain(self.snapshot))
-            self.alert(reason,details=details)
+            self.risk = 'STOP'
+            reason = ('program_income_unverifiable' if isinstance(self.external_accounting, ProgramAccounting)
+                      else 'external_identity_unverifiable' if str(error) in ('external_identity_unverifiable', 'external_catalog_unavailable')
+                      else 'external_income_unverifiable')
+            details = {}
+            if self.snapshot.get('activity', {}).get('failure'):
+                details['activity_failure'] = self.snapshot['activity']['failure']
+            if getattr(error, 'diagnostic', None):
+                details['income_failure'] = error.diagnostic
+            self.store.set_meta('external_income', dict(verified=False, reason=str(error), at=self.clock(), **details))
+            self.store.set_meta('external_failed_snapshot', plain(self.snapshot))
+            self.alert(reason, details=details)
             self.enforce_account_protection()
         except Exception as error:
-            self.risk='STOP'
-            self._account_fresh_streak=self._liability_clear_streak=0
+            self.risk = 'STOP'
+            self._account_fresh_streak = self._liability_clear_streak = 0
             self.preserve_account_failure(error)
             self.alert('account_snapshot_unavailable')
             self.enforce_account_protection()
 
     def enforce_account_protection(self):
         """Attribution/read failure must never suppress full-account hard exits."""
+        self._assert_not_in_reconcile_batch_txn()
         snapshot=self.snapshot or {}
         if not snapshot:
             return
@@ -8603,15 +9238,18 @@ class Engine:
             single_failures=self.store.meta('single_failures',0),rejected=rejected,attempted=recent,reconciled=same,
             daily_limit=settings['daily_loss_stop_usd'],total_limit=settings['total_loss_stop_usd'])
 
-    def _evaluate_program_snapshot(self, snapshot, projection):
+    def _evaluate_program_snapshot(self, snapshot, projection, *, defer_projection=False):
         preserve_ctx = (
             self.store.preserve_proofs_on_empty_abort(_is_program_snapshot_superseded_value_error)
             if hasattr(self.store, 'preserve_proofs_on_empty_abort') else nullcontext()
         )
         with preserve_ctx:
             proof = self.external_accounting.evaluate(snapshot, projection)
-        self.store.set_meta('program_projection', plain({k: projection[k] for k in
-            ('positions', 'upnl', 'upnl_by_position', 'external_positions', 'captured_at')}))
+        proj_val = plain({k: projection[k] for k in
+            ('positions', 'upnl', 'upnl_by_position', 'external_positions', 'captured_at')})
+        if defer_projection:
+            return proof, proj_val
+        self.store.set_meta('program_projection', proj_val)
         return proof
 
     def _record_account_loss(self, snapshot, daily, total):
@@ -11797,6 +12435,7 @@ class Engine:
         open_aster_bucket = self._aster_bucket(instruments, turnovers)
         if open_aster_bucket is not None:
             self.aster_volume_buckets['attempted:' + open_aster_bucket] += 1
+        self._record_book_skew_diag('taker', instruments, books, 'review_pass')
         return pair
 
     def _execute_taker_open(self, pair, context, open_stack, *, item=None, ws_legs=(), claim=False):
@@ -11859,6 +12498,8 @@ class Engine:
         self._record_ws_write(pair, results)
         # The shared gate may have refreshed and committed the opening snapshot.
         pair=self.store.get_pair(pair['id'])
+        if any(o['state'] not in ('UNSENT', 'SHADOW') for o in results):
+            self._record_book_skew_diag('taker', pair['instruments'], pair['last_books'], 'dispatched_ok')
         if (item is not None or ws_legs or sentinel) and len(results) == 2 and all(o['state'] == 'UNSENT' for o in results):
             self.store.skip(identity, pair.get('release_rejection', pair.get('send_rejection', 'open_gate_changed')),
                             stage='release' if 'release_rejection' in pair else 'send', pair_id=pair['id'],
@@ -12044,6 +12685,7 @@ class Engine:
                     maker_aster_bucket = self._aster_bucket(instruments, turnovers)
                     if maker_aster_bucket is not None:
                         self.aster_volume_buckets['attempted:' + maker_aster_bucket] += 1
+                    self._record_book_skew_diag('maker', instruments, books, 'review_pass')
                     intent = dict(self.new_intent(pair, leg, quote['quantity'], quote['maker_price'], False),
                                   role='maker_open', time_in_force='POC')
                     pair['maker_cid'] = intent['cid']
@@ -12065,6 +12707,7 @@ class Engine:
             _reject_reason = self._sanitize_reject_reason
             def authorize(order):
                 t_auth = time.monotonic()
+                prewal_on = maker_prewal_release_enabled()
                 try:
                     current = self.store.get_pair(pair['id']) or {}
                     if (current.get('maker_phase') != 'POST_SENT' or current.get('state') != 'OPENING'
@@ -12074,6 +12717,10 @@ class Engine:
                     self.check_send_config(pair, instruments)
                     self._check_instrument_cooldowns(instruments, allow_replay=False)
                     self.check_cached_volumes(instruments, values)
+                    cache = getattr(self, 'account_cache', None)
+                    ver0 = (cache.version
+                            if prewal_on and isinstance(cache, SnapshotCache)
+                            else None)
                     self.check_order(order)
                     now_oi = self.clock()
                     check_gate_send_oi(instruments, pair['open_interests'], now_oi, 'send', bounded_oi_failures)
@@ -12084,37 +12731,212 @@ class Engine:
                         raise oi_missing_error(instruments, sorted(stale_oi), 'send', 'not_used_by_sizing')
                     if not self._can_open({order['cid']}, reserved_pair=pair['id']):
                         raise ValueError('open_gate_changed')
+                    sentinel = pair.get('w7_source') == 'sentinel'
+                    run_prewal = (
+                        prewal_on
+                        and method_unhooked(self, '_maker_release', _ORIG_ENGINE_MAKER_RELEASE)
+                    )
+                    pre_used_books = None
+                    pre_prepared = None
+                    pre_token = None
+                    pre_ws_session = None
+                    pre_phase3_version = None
+                    if run_prewal:
+                        try:
+                            if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                raise ValueError('open_gate_changed')
+                            rel_opts = {'baseline_hint': baseline_hint} if baseline_hint is not None else {}
+                            tok_box = []
+                            pre_used_books = self._maker_release(
+                                pair, order, instruments, books, _token_out=tok_box, **rel_opts
+                            )
+                            if tok_box:
+                                pre_token = tok_box[0]
+                                pre_ws_session = getattr(self, 'ws_session', None)
+                                pre_phase3_version = getattr(self, 'phase3_version', None)
+                            if sentinel:
+                                pre_prepared = self._w7_final_gate_prepare(pair, pre_used_books, values, posting=True)
+                        except Exception as error:
+                            maker_reject['stage'] = 'release'
+                            maker_reject['reason'] = _reject_reason(error)
+                            maker_reject['prewal'] = True
+                            raise
                     def release():
                         t_rel = time.monotonic()
                         try:
-                            self.check_order(order)
-                            if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
-                                raise ValueError('open_gate_changed')
-                            rel_opts = ({'baseline_hint': baseline_hint}
-                                        if baseline_hint is not None
-                                        and 'baseline_hint' in inspect.signature(self._maker_release).parameters
-                                        else {})
-                            used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
-                            # _maker_release 读盘/费率后复核账户快照 10s TTL、停机状态、订单限额，并在退出 SQLite 快照后纯内存复核最终时钟下的所有截止线。
-                            snap_post = self.account_cache.read()
-                            if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
-                                raise ValueError('open_gate_changed')
-                            self.limits.check_order(order)
-                            sentinel = pair.get('w7_source') == 'sentinel'
-                            if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
-                                self._check_open_config(config)
-                            prepared = None
-                            if sentinel:
-                                prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
+                            if not prewal_on:
+                                self.check_order(order)
+                                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                rel_opts = ({'baseline_hint': baseline_hint}
+                                            if baseline_hint is not None
+                                            and 'baseline_hint' in inspect.signature(self._maker_release).parameters
+                                            else {})
+                                used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
+                                # _maker_release 读盘/费率后复核账户快照 10s TTL、停机状态、订单限额，并在退出 SQLite 快照后纯内存复核最终时钟下的所有截止线。
+                                snap_post = self.account_cache.read()
+                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                    raise ValueError('open_gate_changed')
+                                self.limits.check_order(order)
+                                sentinel_off = pair.get('w7_source') == 'sentinel'
+                                if sentinel_off or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                    self._check_open_config(config)
+                                prepared = None
+                                if sentinel_off:
+                                    prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
+                                final_now = self.clock()
+                                if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                if sentinel_off and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
+                                    raise ValueError('account_snapshot_stale')
+                                if isinstance(snap_post, dict) and 'captured_at' in snap_post:
+                                    cap_at = snap_post.get('captured_at')
+                                    if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
+                                        raise ValueError('account_snapshot_stale')
+                                if hasattr(self.limits, 'recheck_open_ttl'):
+                                    self.limits.recheck_open_ttl(order['cid'], final_now)
+                                if any(row.get('history_ok') is not True
+                                       or not (0 <= dec(final_now) - dec(row['captured_at']) < dec(self._funding_ttl))
+                                       or dec(row['next']) - dec(final_now) < open_buffer_seconds(row)
+                                       for row in pair['funding']):
+                                    raise ValueError('open_gate_changed')
+                                if pair.get('optw3_funding_grant') is not None and not favorable_settlement_horizon_ok(
+                                        pair['funding'], final_now, values.get('funding_stress_seconds')):
+                                    raise ValueError('open_gate_changed')
+                                self.opening_limits.restricted(pair['config_at_open']['values']).books(
+                                    used_books, final_now, send=True
+                                )
+                                if prepared is not None:
+                                    self._w7_final_gate_memory(pair, used_books, values, *prepared, final_now, posting=True)
+                                return
+                            cache = getattr(self, 'account_cache', None)
+                            limits_obj = getattr(self, 'limits', None)
+                            use_ro_snap = (
+                                isinstance(cache, SnapshotCache)
+                                and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                and method_unhooked(cache, 'read_readonly', _ORIG_SNAPSHOT_CACHE_READ_READONLY)
+                            )
+                            if run_prewal:
+                                if use_ro_snap:
+                                    with cache.lock:
+                                        snap_post = cache.read_readonly()
+                                        cap_at_post = (
+                                            snap_post['captured_at']
+                                            if isinstance(snap_post, Mapping) and 'captured_at' in snap_post
+                                            else cache.at
+                                        )
+                                else:
+                                    snap_post = self.account_cache.read()
+                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                    raise ValueError('open_gate_changed')
+                                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                self._check_watch_epoch(pair)
+                                if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                    self._check_open_config(config)
+                                used_books = pre_used_books
+                                prepared = pre_prepared
+                                ws_legs_post = self._ws_legs_for(pair, instruments)
+                                token_same = False
+                                if (pre_token is not None
+                                        and len(ws_legs_post) == len(instruments)
+                                        and self._runtime_current()
+                                        and getattr(self, 'ws_session', None) == pre_ws_session
+                                        and getattr(self, 'phase3_version', None) == pre_phase3_version
+                                        and pair.get('ws_epochs') is not None):
+                                    lim_post = self.opening_limits.restricted(values)
+                                    allow_fav = pair.get('optw3_funding_grant') is not None
+                                    pre_read_funding = self._release_funding(
+                                        pair, instruments, lim_post, allow_favorable=allow_fav,
+                                    )
+                                    if pre_read_funding == pair['funding']:
+                                        _, post_token = self._ws_snapshot(
+                                            ws_legs_post,
+                                            lim_post,
+                                            pair.get('ws_epochs'),
+                                            build_books=False,
+                                        )
+                                        if post_token == pre_token:
+                                            # 读盘口期间若 funding 发生刷新/恶化，必须立即 fail-closed 撤单。
+                                            self._release_funding(
+                                                pair, instruments, lim_post,
+                                                expected=pair['funding'], allow_favorable=allow_fav,
+                                            )
+                                            token_same = True
+                                if not token_same:
+                                    if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                        raise ValueError('open_gate_changed')
+                                    rel_opts = {'baseline_hint': baseline_hint} if baseline_hint is not None else {}
+                                    used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
+                                    if sentinel:
+                                        prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
+                                dedup_check_order = (
+                                    ver0 is not None
+                                    and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+                                    and isinstance(limits_obj, HardLimits)
+                                    and method_unhooked(limits_obj, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+                                    and isinstance(cache, SnapshotCache)
+                                    and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                    and getattr(limits_obj.snapshot, '__self__', None) is cache
+                                    and cache.version == ver0
+                                )
+                                if not dedup_check_order:
+                                    self.check_order(order)
+                                    self.limits.check_order(order)
+                            else:
+                                dedup_check_order = (
+                                    ver0 is not None
+                                    and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+                                    and isinstance(limits_obj, HardLimits)
+                                    and method_unhooked(limits_obj, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+                                    and isinstance(cache, SnapshotCache)
+                                    and method_unhooked(cache, 'read', _ORIG_SNAPSHOT_CACHE_READ)
+                                    and getattr(limits_obj.snapshot, '__self__', None) is cache
+                                    and cache.version == ver0
+                                )
+                                if not dedup_check_order:
+                                    self.check_order(order)
+                                if self.clock() >= pair['expires_at'] or item and self.clock() >= item.expires_at:
+                                    raise ValueError('open_gate_changed')
+                                rel_opts = ({'baseline_hint': baseline_hint}
+                                            if baseline_hint is not None
+                                            and 'baseline_hint' in inspect.signature(self._maker_release).parameters
+                                            else {})
+                                used_books = self._maker_release(pair, order, instruments, books, **rel_opts)
+                                if use_ro_snap:
+                                    with cache.lock:
+                                        snap_post = cache.read_readonly()
+                                        cap_at_post = (
+                                            snap_post['captured_at']
+                                            if isinstance(snap_post, Mapping) and 'captured_at' in snap_post
+                                            else cache.at
+                                        )
+                                else:
+                                    snap_post = self.account_cache.read()
+                                if self.store.meta('account_snapshot_error') or self.stops or self._maker_stopped(pair):
+                                    raise ValueError('open_gate_changed')
+                                if not dedup_check_order:
+                                    self.limits.check_order(order)
+                                elif cache.version != ver0:
+                                    self.check_order(order)
+                                if sentinel or getattr(getattr(self, 'settings', None), 'ceilings', None):
+                                    self._check_open_config(config)
+                                prepared = None
+                                if sentinel:
+                                    prepared = self._w7_final_gate_prepare(pair, used_books, values, posting=True)
                             final_now = self.clock()
                             if final_now >= pair['expires_at'] or item and final_now >= item.expires_at:
                                 raise ValueError('open_gate_changed')
-                            if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
-                                raise ValueError('account_snapshot_stale')
-                            if isinstance(snap_post, dict) and 'captured_at' in snap_post:
-                                cap_at = snap_post.get('captured_at')
-                                if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
+                            if use_ro_snap:
+                                if cap_at_post is None or isinstance(cap_at_post, bool) or not (0 <= dec(final_now) - dec(cap_at_post) <= 10):
                                     raise ValueError('account_snapshot_stale')
+                            else:
+                                if sentinel and (not isinstance(snap_post, dict) or 'captured_at' not in snap_post):
+                                    raise ValueError('account_snapshot_stale')
+                                if isinstance(snap_post, dict) and 'captured_at' in snap_post:
+                                    cap_at = snap_post.get('captured_at')
+                                    if cap_at is None or isinstance(cap_at, bool) or not (0 <= dec(final_now) - dec(cap_at) <= 10):
+                                        raise ValueError('account_snapshot_stale')
                             if hasattr(self.limits, 'recheck_open_ttl'):
                                 self.limits.recheck_open_ttl(order['cid'], final_now)
                             if any(row.get('history_ok') is not True
@@ -12155,9 +12977,13 @@ class Engine:
             if order['state'] == 'UNSENT':
                 stage = maker_reject.get('stage', 'send')
                 _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_release_rejected' if stage == 'release' else 'maker_send_rejected')
+                if maker_reject.get('prewal'):
+                    _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_release_prewal_rejected')
                 try:
                     reason = maker_reject.get('reason', order.get('reason', 'unknown'))
                     _inc_bounded(getattr(self, '_ws_maker_unsent_reasons', None), f'{stage}:{reason}')
+                    if reason in ('maker_adverse_book', 'maker_would_cross', 'book_skew', 'maker_hedge_depth'):
+                        self._record_book_skew_diag('maker', instruments, pair['last_books'], 'adverse_or_limit_reject')
                 except Exception:
                     pass
             elif order['state'] == 'REJECTED':
@@ -12170,12 +12996,15 @@ class Engine:
                 pair.update(exit_reason='post_only_rejected' if order.get('post_only_cancelled') else 'maker_rejected',
                             closed_at=self.clock())
         elif order['state'] == 'ACK':
+            self._record_book_skew_diag('maker', instruments, pair['last_books'], 'dispatched_ok')
             pair.update(maker_phase='RESTING', last_hedge_book_at=self.clock())
             _inc_bounded(getattr(self, '_ws_funnel', None), 'maker_resting')
             self._maker_resting_at = (pair['id'], pair['last_hedge_book_at'])
             self._reset_stale_order_gen(pair)
             self._register_resting(pair, initial=True)
         else:
+            if order['state'] in ('TERMINAL', 'UNKNOWN'):
+                self._record_book_skew_diag('maker', instruments, pair['last_books'], 'dispatched_ok')
             pair['maker_phase'] = 'RECOVERY'
             self.alert('unknown_order')
         with self.store.lock:
@@ -12207,7 +13036,7 @@ class Engine:
             raise ValueError('open_gate_changed')
         return tightened
 
-    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None, baseline_hint=None):
+    def _maker_release(self, pair, order, instruments, books, *, live_rest_meta=None, baseline_hint=None, _token_out=None):
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
         reservation = pair['maker_reservation']
@@ -12236,8 +13065,17 @@ class Engine:
             causal_retry_active, causal_wm = self._active_hedge_retry_watermark(
                 pair, instruments[reservation['hedge_leg']])
         if posting:
-            latest = self._ws_pair_books(pair, instruments, limits,
-                                         hedge_leg=None, allow_favorable=allow_fav_release)
+            if (_token_out is not None
+                    and method_unhooked(self, '_ws_pair_books', _ORIG_ENGINE_WS_PAIR_BOOKS)
+                    and method_unhooked(self, '_ws_pair_books_with_token', _ORIG_ENGINE_WS_PAIR_BOOKS_WITH_TOKEN)):
+                latest, tok = self._ws_pair_books_with_token(
+                    pair, instruments, limits,
+                    hedge_leg=None, allow_favorable=allow_fav_release)
+                if tok is not None and len(tok.epochs) == len(instruments):
+                    _token_out.append(tok)
+            else:
+                latest = self._ws_pair_books(pair, instruments, limits,
+                                             hedge_leg=None, allow_favorable=allow_fav_release)
         else:
             h_leg = reservation['hedge_leg']
             ws_release_err = None
@@ -12389,6 +13227,7 @@ class Engine:
                         raise AdmissionError('not_single_venue_outlier')
                 pair['outlier_at_release'] = release_ev
             limits.books(books, self.clock(), send=True)
+            self._check_gate_lag_skew(instruments, books, send=True)
         if self._maker_stopped(pair):
             raise ValueError('open_gate_changed')
         self._release_funding(pair, instruments, limits, expected=pair['funding'],
@@ -16045,6 +16884,7 @@ class Engine:
             self.alert('exit_pricing_unavailable')
 
     def flatten_all(self,reason):
+        self._assert_not_in_reconcile_batch_txn()
         halting=self.store.meta('state')=='HALTING'
         if (halting and self.clock()<self.next_halt and reason!='shutdown' and
                 not any(p.get('maker_position_wait') and not p.get('next_close') for p in self.store.iter_pairs(active=True))):
@@ -16284,6 +17124,13 @@ class Engine:
 
 
 _ORIG_EXECUTOR_ITER_ORDERS = Executor.iter_orders
+_ORIG_WS_BOOKS_READ_BOOKS = WsBooks.read_books
+_ORIG_ENGINE_CHECK_ORDER = Engine.check_order
+_ORIG_ENGINE_CHECK_SEND_SIZE = Engine.check_send_size
+_ORIG_ENGINE_MAKER_RELEASE = Engine._maker_release
+_ORIG_ENGINE_WS_PAIR_BOOKS = Engine._ws_pair_books
+_ORIG_ENGINE_WS_PAIR_BOOKS_WITH_TOKEN = Engine._ws_pair_books_with_token
+_ORIG_ENGINE_EVALUATE_PROGRAM_SNAPSHOT = Engine._evaluate_program_snapshot
 _ORIG_ENGINE_CHECK_NEW_RISK = Engine.check_new_risk
 _ORIG_ENGINE_REVIEW_PROGRAM_PROOF = Engine._review_program_proof
 _ORIG_ENGINE_PHASE3_FUNDING = Engine._phase3_funding

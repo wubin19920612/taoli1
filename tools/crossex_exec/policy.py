@@ -4,7 +4,14 @@ from enum import Enum
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
 import os
 from tools.fill_sim.core import Book, Market, Spec, common_step, opening, dec, walk
-from ._parse import check_funding_blacklist_row, risk_decimal_context, validate_pair_books_sides
+from ._parse import (
+    check_funding_blacklist_row,
+    ioc_adaptive_pad_enabled,
+    ioc_pad_max_leg_bps,
+    ioc_pad_share,
+    risk_decimal_context,
+    validate_pair_books_sides,
+)
 from .baseline import supported_base
 from .external_fx import NATIVE_USD
 from .inventory import leg_inventory
@@ -369,11 +376,123 @@ def taker_limit_guard_mode() -> str:
     return _checked_limit_guard_mode(os.getenv('CROSSEX_OPTW2_TAKER_LIMIT_GUARD_MODE', 'shadow'))
 
 
+def _adaptive_grid_bounds(deepest, side, bps=3, max_slippage_bps=50):
+    d = dec(deepest)
+    cap_bps = max(dec(bps), dec(max_slippage_bps))
+    if side == 'buy':
+        return dict(min_price=d, max_price=d * (1 + cap_bps / 10000))
+    return dict(min_price=max(dec('1e-18'), d * (1 - cap_bps / 10000)), max_price=d)
+
+
+def adaptive_taker_limits(
+    instruments, fills, quantity, *,
+    baseline, frac, fee_bps, funding, now, funding_stress_seconds,
+    fx_band, fx_buf, cross_bounds, usdt_uppers, sell_walk_hi,
+    net, target_net, min_excess_bps, min_target_net_bps,
+    min_limit_target_net_bps,
+    max_leg_usd=None, max_total_usd=None,
+    pad_share=None, max_leg_bps=None,
+):
+    """纯 Decimal 计算主线①a INTENT 阶段双腿自适应保护限价垫及 λ 阶梯投影。
+
+    输入均为 review() 共同单位量（无倍率换算）。返回 (prices, [b0_eff, b1_eff])。
+    """
+    with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+        share = ioc_pad_share() if pad_share is None else max(dec(0), min(dec('0.5'), dec(pad_share)))
+        lmax = ioc_pad_max_leg_bps() if max_leg_bps is None else max(dec(3), min(dec(25), dec(max_leg_bps)))
+        bq, sq = instruments[0].spec.quote, instruments[1].spec.quote
+        d0, d1 = fills[0]['deepest'], fills[1]['deepest']
+        e_surplus = max(
+            dec(0),
+            min(net - dec(min_excess_bps), (target_net - dec(min_target_net_bps)) / frac),
+        )
+        excess_deep = entry_gross_bps(bq, sq, d0, d1, fx_band=fx_band, now=now) - baseline
+        fc_deep = _review_funding_cost(
+            funding, now, funding_stress_seconds,
+            [dict(notional=str(quantity * dec(d0))), dict(notional=str(quantity * dec(d1)))],
+            pricing_bounds=cross_bounds,
+        )
+        floor = dec(min_limit_target_net_bps) + dec(2)
+        s_guard = max(dec(0), (excess_deep * frac - fee_bps - fc_deep - fx_buf - floor) / frac)
+        total_pad = min(dec(2) * lmax, max(dec(6), min(dec(6) + share * e_surplus, s_guard)))
+        b_target = total_pad / dec(2)
+
+        eff_leg_cap = dec(150)
+        if max_leg_usd is not None and not isinstance(max_leg_usd, bool):
+            d_leg = dec(max_leg_usd)
+            if d_leg.is_finite() and d_leg > 0:
+                eff_leg_cap = min(eff_leg_cap, d_leg)
+        eff_total_cap = None
+        if max_total_usd is not None and not isinstance(max_total_usd, bool):
+            d_tot = dec(max_total_usd)
+            if d_tot.is_finite() and d_tot >= 0:
+                eff_total_cap = d_tot
+
+        lambdas = (dec('1'), dec('0.5'), dec('0.25'), dec('0')) if b_target > dec(3) else (dec('0'),)
+        for lam in lambdas:
+            if lam == 0:
+                with risk_decimal_context(rounding=ROUND_CEILING):
+                    base_prices = [
+                        limit_price(
+                            f['deepest'], side, i.tick,
+                            grid=i.price_grid() if getattr(i, 'price_grid_kind', None) else None,
+                        )
+                        for f, side, i in zip(fills, ('buy', 'sell'), instruments)
+                    ]
+                return base_prices, [dec(3), dec(3)]
+
+            b_eff = dec(3) + lam * (b_target - dec(3))
+            with risk_decimal_context(rounding=ROUND_CEILING):
+                try:
+                    cand_prices = []
+                    for f, side, inst in zip(fills, ('buy', 'sell'), instruments):
+                        grid = inst.price_grid() if getattr(inst, 'price_grid_kind', None) else None
+                        bounds = _adaptive_grid_bounds(f['deepest'], side, bps=b_eff) if grid is not None else {}
+                        cand_prices.append(
+                            limit_price(f['deepest'], side, inst.tick, bps=b_eff, grid=grid, **bounds)
+                        )
+                except (ValueError, ArithmeticError):
+                    continue
+                if any(inst.spec.max_qty is not None and quantity > dec(inst.spec.max_qty) for inst in instruments):
+                    continue
+                buy_usd = quantity * dec(cand_prices[0]) * usdt_uppers[0]
+                sell_notional_lim = quantity * dec(cand_prices[1])
+                sell_usd_lim = sell_notional_lim * usdt_uppers[1]
+                sell_exec_usd = max(dec(sell_walk_hi['notional']), sell_notional_lim) * usdt_uppers[1]
+                if buy_usd > eff_leg_cap or sell_usd_lim > eff_leg_cap or sell_exec_usd > eff_leg_cap:
+                    continue
+                if eff_total_cap is not None and buy_usd + sell_exec_usd > eff_total_cap:
+                    continue
+                if any(quantity < dec(inst.spec.min_qty) or quantity * dec(p) < dec(inst.spec.min_notional)
+                       for inst, p in zip(instruments, cand_prices)):
+                    continue
+            gross_lim = entry_gross_bps(bq, sq, cand_prices[0], cand_prices[1], fx_band=fx_band, now=now)
+            excess_lim = gross_lim - baseline
+            lim_fills = [dict(notional=str(quantity * dec(p))) for p in cand_prices]
+            fc_lim = _review_funding_cost(
+                funding, now, funding_stress_seconds, lim_fills, pricing_bounds=cross_bounds,
+            )
+            target_net_lim = excess_lim * frac - fee_bps - fc_lim - fx_buf
+            if target_net_lim > floor:
+                return cand_prices, [b_eff, b_eff]
+        # 理论不可达（λ=0 必返回）；兜底退回基线 3bps
+        with risk_decimal_context(rounding=ROUND_CEILING):
+            base_prices = [
+                limit_price(
+                    f['deepest'], side, i.tick,
+                    grid=i.price_grid() if getattr(i, 'price_grid_kind', None) else None,
+                )
+                for f, side, i in zip(fills, ('buy', 'sell'), instruments)
+            ]
+        return base_prices, [dec(3), dec(3)]
+
+
 def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=None,
            quantity=None, min_turnover=1000000, min_excess_bps=15, min_target_net_bps=5,
            convergence_fraction='0.5', funding_stress_seconds=None,
            fx_band=None, fx_drift_buffer_bps=DEFAULT_FX_DRIFT_BUFFER_BPS,
-           limit_guard_mode=None, min_limit_target_net_bps=0):
+           limit_guard_mode=None, min_limit_target_net_bps=0,
+           max_leg_usd=None, max_total_usd=None):
     mode = taker_limit_guard_mode() if limit_guard_mode is None else _checked_limit_guard_mode(limit_guard_mode)
     if len(instruments)!=2 or len(books)!=2 or len(funding)!=2 or len(fees)!=2:
         raise ValueError('two_legs_required')
@@ -449,10 +568,13 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
                 raise ValueError('review_rejected')
             quantity = result['quantity']
         quantity = dec(quantity)
+        taker_pads = None
+        adaptive_on = ioc_adaptive_pad_enabled()
         with risk_decimal_context(rounding=ROUND_CEILING):
-            prices=[limit_price(f['deepest'],side,i.tick,
-                                grid=i.price_grid() if getattr(i,'price_grid_kind',None) else None)
-                    for f,side,i in zip(fills,('buy','sell'),instruments)]
+            if not adaptive_on:
+                prices=[limit_price(f['deepest'],side,i.tick,
+                                    grid=i.price_grid() if getattr(i,'price_grid_kind',None) else None)
+                        for f,side,i in zip(fills,('buy','sell'),instruments)]
             # 异币腿按含 FX 不确定度缓冲的保守 USD 上界核算单腿 150 USD 硬上限（与 send_review / HardLimits 一致）；min_notional 按原生币种核验。
             usdt_uppers = []
             for i in instruments:
@@ -463,6 +585,18 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
                     vfx = require_trading_fx(fx_band, now, coin=q)
                     usdt_uppers.append(max(dec(vfx['ask_max']), dec(vfx['upper'])))
             sell_walk_hi = walk(books[1].bids, quantity=quantity)
+            if adaptive_on:
+                prices, taker_pads = adaptive_taker_limits(
+                    instruments, fills, quantity,
+                    baseline=baseline, frac=frac, fee_bps=fee_bps,
+                    funding=funding, now=now, funding_stress_seconds=funding_stress_seconds,
+                    fx_band=fx_band, fx_buf=fx_buf, cross_bounds=cross_bounds,
+                    usdt_uppers=usdt_uppers, sell_walk_hi=sell_walk_hi,
+                    net=net, target_net=target_net,
+                    min_excess_bps=min_excess_bps, min_target_net_bps=min_target_net_bps,
+                    min_limit_target_net_bps=min_limit_target_net_bps,
+                    max_leg_usd=max_leg_usd, max_total_usd=max_total_usd,
+                )
             sell_exec_usd = max(dec(sell_walk_hi['notional']), quantity * dec(prices[1])) * usdt_uppers[1]
             if (any((i.spec.max_qty is not None and quantity>dec(i.spec.max_qty)) or quantity*dec(p)*u>150
                     for i,p,u in zip(instruments,prices,usdt_uppers))
@@ -490,6 +624,8 @@ def review(instruments, books, fees, funding, turnovers, now, *, baseline_bps=No
                       target_net_bps=str(target_net), target_spread_bps=str(baseline + excess * (1-frac)),
                       convergence_fraction=str(frac),
                       baseline_bps=str(baseline),excess_bps=str(excess),funding_cost_bps=str(funding_cost),limits=prices)
+        if taker_pads is not None:
+            result['taker_pad_bps'] = [str(taker_pads[0]), str(taker_pads[1])]
         if fx_buf > 0:
             result['fx_drift_buffer_bps'] = str(fx_buf)
         if fx_band is not None and instruments[0].spec.quote != instruments[1].spec.quote:
