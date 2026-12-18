@@ -24,6 +24,7 @@ from ._parse import (
     PlannerBaselineRow,
     coerce_nonneg_float,
     coerce_pos_float,
+    fast_exposure_rows_enabled,
     fast_txn_meta_readonly_enabled,
     freeze_json_strict,
     method_unhooked,
@@ -237,7 +238,7 @@ class _NonExcludedOrdersCache:
     """有界非排除订单（state NOT IN SHADOW/UNSENT）增量缓存，严格按 rowid > 0 升序维护。"""
     __slots__ = (
         'orders_rev', 'data_version', 'schema_version', 'temp_schema_version', 'rev_epoch',
-        'rows_by_cid', 'max_rowid', 'total_bytes', 'snapshot',
+        'rows_by_cid', 'max_rowid', 'total_bytes', 'snapshot', 'raw_snapshot',
     )
 
     def __init__(self, orders_rev, data_version, schema_version, temp_schema_version, rev_epoch,
@@ -251,6 +252,7 @@ class _NonExcludedOrdersCache:
         self.max_rowid = max_rowid
         self.total_bytes = total_bytes
         self.snapshot = None
+        self.raw_snapshot = None
 _EXPECTED_ORDERS_TRIGGER_SQL = {
     name: _normalize_trigger_sql(sql)
     for name, sql in {
@@ -3887,6 +3889,7 @@ class Store(PublicStore):
                         cache.max_rowid = next(reversed(od.values()))[0] if od else 0
                 cache.orders_rev = cur_rev
                 cache.snapshot = None
+                cache.raw_snapshot = None
                 return
             decoded = _safe_json_loads(encoded)
             if not isinstance(decoded, dict):
@@ -3909,21 +3912,23 @@ class Store(PublicStore):
                 if new_total > _NON_EXCLUDED_ORDERS_MAX_BYTES:
                     self._non_excluded_orders_cache = None
                     return
-                od[stored_cid] = (rowid, cloned, new_bytes)
+                od[stored_cid] = (rowid, cloned, new_bytes, encoded)
                 cache.total_bytes = new_total
                 cache.orders_rev = cur_rev
                 cache.snapshot = None
+                cache.raw_snapshot = None
                 return
             if (not isinstance(rowid, int) or rowid <= cache.max_rowid
                     or len(od) + 1 > _NON_EXCLUDED_ORDERS_MAX_ROWS
                     or cache.total_bytes + new_bytes > _NON_EXCLUDED_ORDERS_MAX_BYTES):
                 self._non_excluded_orders_cache = None
                 return
-            od[stored_cid] = (rowid, cloned, new_bytes)
+            od[stored_cid] = (rowid, cloned, new_bytes, encoded)
             cache.max_rowid = rowid
             cache.total_bytes += new_bytes
             cache.orders_rev = cur_rev
             cache.snapshot = None
+            cache.raw_snapshot = None
         except Exception:
             _fail_closed()
 
@@ -4036,15 +4041,15 @@ class Store(PublicStore):
                     return
                 new_bytes = len(stored_cid.encode('utf-8')) + len(encoded.encode('utf-8'))
                 if stored_cid in od:
-                    to_update.append((stored_cid, rowid, cloned, new_bytes))
+                    to_update.append((stored_cid, rowid, cloned, new_bytes, encoded))
                 else:
-                    to_insert.append((stored_cid, rowid, cloned, new_bytes))
+                    to_insert.append((stored_cid, rowid, cloned, new_bytes, encoded))
             for stored_cid in to_remove:
                 old = od.pop(stored_cid, None)
                 if old is not None:
                     cache.total_bytes -= old[2]
             cache.max_rowid = next(reversed(od.values()))[0] if od else 0
-            for stored_cid, rowid, cloned, new_bytes in to_update:
+            for stored_cid, rowid, cloned, new_bytes, raw_str in to_update:
                 old = od[stored_cid]
                 if old[0] != rowid:
                     self._non_excluded_orders_cache = None
@@ -4053,20 +4058,21 @@ class Store(PublicStore):
                 if new_total > _NON_EXCLUDED_ORDERS_MAX_BYTES:
                     self._non_excluded_orders_cache = None
                     return
-                od[stored_cid] = (rowid, cloned, new_bytes)
+                od[stored_cid] = (rowid, cloned, new_bytes, raw_str)
                 cache.total_bytes = new_total
             to_insert.sort(key=lambda item: item[1])
-            for stored_cid, rowid, cloned, new_bytes in to_insert:
+            for stored_cid, rowid, cloned, new_bytes, raw_str in to_insert:
                 if (rowid <= cache.max_rowid
                         or len(od) + 1 > _NON_EXCLUDED_ORDERS_MAX_ROWS
                         or cache.total_bytes + new_bytes > _NON_EXCLUDED_ORDERS_MAX_BYTES):
                     self._non_excluded_orders_cache = None
                     return
-                od[stored_cid] = (rowid, cloned, new_bytes)
+                od[stored_cid] = (rowid, cloned, new_bytes, raw_str)
                 cache.max_rowid = rowid
                 cache.total_bytes += new_bytes
             cache.orders_rev = cur_rev
             cache.snapshot = None
+            cache.raw_snapshot = None
         except Exception:
             _fail_closed()
 
@@ -4242,7 +4248,7 @@ class Store(PublicStore):
             cloned, ok = _validate_and_clone_json(decoded, freeze=True)
             if not ok or not isinstance(cloned, FrozenDict):
                 return None
-            od[db_cid] = (rowid, cloned, raw_bytes)
+            od[db_cid] = (rowid, cloned, raw_bytes, raw)
             max_rowid = rowid
             total_bytes += raw_bytes
         new_cache = _NonExcludedOrdersCache(
@@ -4413,9 +4419,49 @@ class Store(PublicStore):
             for order in orders:
                 self.save_order(order, kind)
 
+    def cached_exposure_raw_rows(self):
+        """S3 只读接口：在 5 元组版本与缓存一致且无未提交订单写时返回 (ver_5tuple, ((cid, raw_str), ...))，否则 (None, None)。"""
+        with self.lock:
+            self._ensure_not_poisoned()
+            if self.closed:
+                return None, None
+            snap = self._cached_non_excluded_orders_snapshot()
+            if snap is None:
+                return None, None
+            cache = self._non_excluded_orders_cache
+            if cache is None or cache.snapshot is not snap:
+                return None, None
+            if cache.raw_snapshot is None:
+                cache.raw_snapshot = tuple((cid, entry[3]) for cid, entry in cache.rows_by_cid.items())
+            ver = (
+                cache.orders_rev,
+                cache.data_version,
+                cache.schema_version,
+                cache.temp_schema_version,
+                cache.rev_epoch,
+            )
+            return ver, cache.raw_snapshot
+
     def exposure_rows(self, decode):
-        return self._pages('orders', "coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')",
-                           (), 128, decode)
+        if fast_exposure_rows_enabled():
+            if (method_unhooked(self, 'exposure_rows', _ORIG_STORE_EXPOSURE_ROWS)
+                    and method_unhooked(self, '_pages', _ORIG_STORE_PAGES)
+                    and method_unhooked(self, 'save_order', _ORIG_STORE_SAVE_ORDER)
+                    and method_unhooked(self, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
+                    and method_unhooked(self, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)):
+                ver, raw_rows = self.cached_exposure_raw_rows()
+                if ver is not None and raw_rows is not None:
+                    record_fast_path('s3_exposure_rows', 'hit')
+                    for _, raw in raw_rows:
+                        yield decode(raw)
+                    return
+                record_fast_path('s3_exposure_rows', 'fallback.cache_unavailable')
+            else:
+                record_fast_path('s3_exposure_rows', 'fallback.hooked')
+        yield from self._pages(
+            'orders', "coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT')",
+            (), 128, decode,
+        )
 
     def _pages(self, table, where, params, page_size, decode=None, *, active_pairs=False):
         if decode is None:

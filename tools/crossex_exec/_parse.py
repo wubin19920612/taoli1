@@ -76,6 +76,11 @@ def fast_income_readonly_enabled():
     return os.environ.get('CROSSEX_FAST_INCOME_READONLY', '0') != '0'
 
 
+def fast_exposure_rows_enabled():
+    """S3 内存非排除订单缓存直供 exposure_rows 与覆写分支开关（默认 '0' 关闭；设 '1' 开启）。"""
+    return os.environ.get('CROSSEX_FAST_EXPOSURE_ROWS', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64

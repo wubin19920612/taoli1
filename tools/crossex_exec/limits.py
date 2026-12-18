@@ -13,7 +13,8 @@ from . import external_fx as external_fx_module
 from . import ownership as ownership_module
 from . import position_values as position_values_module
 from . import program_risk as program_risk_module
-from ._parse import (MISSING, decimal_context_key, has_fill_evidence, method_unhooked,
+from ._parse import (MISSING, decimal_context_key, fast_exposure_rows_enabled,
+                     has_fill_evidence, method_unhooked, record_fast_path,
                      risk_decimal_context, send_latency_trim_enabled,
                      stage1_perf_fast_path_enabled, stage3d_perf_fast_path_enabled,
                      strict_json_eq, validate_pair_books_sides)
@@ -29,12 +30,15 @@ from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS, _ORIG_REQUIRE_PROGRAM_
                            valid_order_timestamp_ms)
 from .external import ExternalRegistry, _ORIG_EXT_RECORDS, route_symbol
 from .ownership import MAKER_RESERVED_PHASES, ProgramOwnership
-from .storage import (Store, _EXCLUDED_STATE_INDEXES, _ORIG_STORE_EXPOSURE_ROWS,
+from .storage import (Store, _EXCLUDED_STATE_INDEXES,
+                      _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
+                      _ORIG_STORE_EXPOSURE_ROWS,
                       _ORIG_STORE_GET_OPEN_SLOT, _ORIG_STORE_ITER_ORDERS,
                       _ORIG_STORE_ITER_ORDERS_READONLY, _ORIG_STORE_ITER_PAIRS,
                       _ORIG_STORE_ORDER, _ORIG_STORE_ORDERS_VERSION,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_PAGES, _ORIG_STORE_PAIRS,
-                      _ORIG_STORE_READ_SNAPSHOT, _ORIG_STORE_CACHED_META, _ORIG_STORE_META,
+                      _ORIG_STORE_READ_SNAPSHOT, _ORIG_STORE_SAVE_ORDER,
+                      _ORIG_STORE_CACHED_META, _ORIG_STORE_META,
                       _ORIG_STORE_META_WITH_REVISION, _ORIG_STORE_META_IF_CHANGED,
                       _ORIG_STORE_META_READONLY, _SUSPECT_DUP_STATE_SQL,
                       orders_fast_guard_ok)
@@ -977,6 +981,29 @@ class HardLimits:
                     db = getattr(self.store, 'db', None)
                     def _iter_overridden():
                         if db is not None and unhooked_iter_orders and intent_ov is None:
+                            if fast_exposure_rows_enabled():
+                                if (isinstance(self.store, Store)
+                                        and unhooked_exp_rows
+                                        and method_unhooked(self.store, '_pages', _ORIG_STORE_PAGES)
+                                        and method_unhooked(self.store, 'save_order', _ORIG_STORE_SAVE_ORDER)
+                                        and method_unhooked(self.store, '_cached_non_excluded_orders_snapshot', _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS)):
+                                    ver_s3, raw_rows_s3 = self.store.cached_exposure_raw_rows()
+                                    if ver_s3 is not None and raw_rows_s3 is not None:
+                                        record_fast_path('s3_exposure_rows', 'hit')
+                                        for row_cid, raw_val in raw_rows_s3:
+                                            o = json.loads(raw_val, object_pairs_hook=_no_dup_pairs, parse_float=str)
+                                            if o.get('state') in ('SHADOW', 'UNSENT'):
+                                                continue
+                                            ov = price_overrides.get(row_cid)
+                                            if ov is None:
+                                                ov = price_overrides.get(o.get('cid'))
+                                            if ov is not None:
+                                                o = dict(o, price=str(max(dec(o['price']), ov)))
+                                            yield _exposure_fields(o)
+                                        return
+                                    record_fast_path('s3_exposure_rows', 'fallback.override_cache_unavailable')
+                                else:
+                                    record_fast_path('s3_exposure_rows', 'fallback.override_hooked')
                             rows = db.execute(
                                 "SELECT cid, value FROM orders "
                                 "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') "
