@@ -26,6 +26,7 @@ from ._parse import (
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
+    ws_fifth_leg_enabled,
 )
 from .storage import (
     Store,
@@ -126,7 +127,8 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_PREWARM_PER_VENUE_CONCURRENCY',
                    'CROSSEX_PREWARM_BINANCE_GAP_S',
                    'CROSSEX_BITGET_BATCH_OI',
-                   'CROSSEX_WS_PRUNE_HOPELESS')
+                   'CROSSEX_WS_PRUNE_HOPELESS',
+                   'CROSSEX_WS_FIFTH_LEG', 'CROSSEX_WS_5TH_CEX_MAX_EXTRA')
     )
 
 
@@ -2490,6 +2492,10 @@ class Phase3Coordinator:
             if (plan_quotes is not None and method_unhooked(self.planner, 'plan', _ORIG_PLAN))
             else quotes
         )
+        if ws_fifth_leg_enabled():
+            get_prio = getattr(self.engine, 'ws_fifth_leg_priority_ids', None)
+            if callable(get_prio):
+                plan_extra.update(_supported_options(self.planner.plan, fifth_leg_priority_ids=get_prio(now)))
         plan = self.planner.plan(
             eligible_groups,
             plan_quotes_arg,

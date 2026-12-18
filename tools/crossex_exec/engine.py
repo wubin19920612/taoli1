@@ -61,6 +61,7 @@ from ._parse import (
     stage3c_perf_fast_path_enabled,
     stage3d_perf_fast_path_enabled,
     validate_pair_books_sides,
+    ws_fifth_leg_enabled,
 )
 from .background import (SnapshotCache, PeriodicWorker, ACCOUNT_FAILURE_REASONS,
                          account_failure_details, exception_details, _ORIG_SNAPSHOT_CACHE_READ,
@@ -1592,6 +1593,32 @@ class Engine:
                 tls.depth = depth
         if refusal is not None:
             raise refusal
+
+    def _record_ws_fifth_leg_priority(self, base):
+        """S12 轻量记录近期命中 ws_sync 缺腿的 base（纯内存有界 256，TTL 1800s，零判决影响）。"""
+        if not ws_fifth_leg_enabled() or not isinstance(base, str) or not base:
+            return
+        try:
+            tbl = getattr(self, '_ws_fifth_leg_prio', None)
+            if tbl is None:
+                tbl = self._ws_fifth_leg_prio = OrderedDict()
+            now = self.clock()
+            tbl[base] = now
+            tbl.move_to_end(base)
+            while len(tbl) > 256:
+                tbl.popitem(last=False)
+        except Exception:
+            pass
+
+    def ws_fifth_leg_priority_ids(self, now=None):
+        """返回 S12 近期命中 ws_sync_unrefreshed_outlier_peer / ws_sync_incomplete 的优先补腿组集合。"""
+        tbl = getattr(self, '_ws_fifth_leg_prio', None)
+        if not tbl:
+            return frozenset()
+        cur = self.clock() if now is None else float(now)
+        cutoff = cur - 1800.0
+        out = [b for b, ts in list(tbl.items()) if ts >= cutoff]
+        return frozenset(out)
 
     def _pair_read_context(self):
         """S6 双腿/同门调用栈只读输入复用上下文（默认关闭时零开销返回 nullcontext）。"""
@@ -4765,8 +4792,10 @@ class Engine:
                                                 raise orig_err
                                         elif record_diag:
                                             self._record_optw3_diag('excluded_ref_prune:ws_sync_incomplete')
+                                            self._record_ws_fifth_leg_priority(base)
                                     elif record_diag:
                                         self._record_optw3_diag('excluded_ref_prune:ws_sync_incomplete')
+                                        self._record_ws_fifth_leg_priority(base)
                 if bound_variant == 'excluded_ref_pruned':
                     raise orig_err
 
@@ -4968,6 +4997,8 @@ class Engine:
                         if (sentinel_bundle is None and record_diag and mode_a == 'live' and not a2_authoritative_reject
                                 and bound_path != 'a2_sync_3v'
                                 and sync_sub in ('ws_sync_unrefreshed_outlier_peer', 'ws_sync_too_few_live_peers')):
+                            if sync_sub == 'ws_sync_unrefreshed_outlier_peer':
+                                self._record_ws_fifth_leg_priority(base)
                             self._maybe_prefetch_ws_sync_peers(
                                 base, venues, mids, sync_ctx['peer_mids'], limits, confirmed,
                             )

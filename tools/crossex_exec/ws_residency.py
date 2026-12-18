@@ -14,6 +14,8 @@ from ._parse import (
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
+    ws_fifth_cex_max_extra,
+    ws_fifth_leg_enabled,
     ws_prune_hopeless_enabled,
 )
 from .admission import MIN_VENUES, OPEN_EXCLUDED_EXCHANGE_ALLOWLIST
@@ -38,6 +40,7 @@ MAX_DEX_PEERS = 2
 MIN_DEX_PEERS = 2
 MAX_DEX_PEERS_CAP = 4
 MAX_CEX_LEGS = 4
+MAX_FIFTH_CEX_PER_ROUND = 5
 DEFAULT_DEX_QUOTA_PCT = 35
 MAX_DEX_QUOTA_PCT = 50
 RESIDENT_TICK_HYSTERESIS = 1.10
@@ -1426,6 +1429,7 @@ class ResidencyPlanner:
         self._resident_groups = {}     # identity -> {'entered_at', 'bucket', 'keys', 'is_dex', 'is_shadow_dex'}
         self._live_extras = {}         # identity -> market_key（已旁路挂载的 live DEX 腿，支持 Stage A->B 无缝晋升与余槽增挂）
         self._shadow_extras = {}       # identity -> market_key（已旁路挂载的影子 DEX 腿，供有余槽时跨轮稳态保留）
+        self._fifth_cex_extras = {}    # identity -> market_key（S12 Stage B 余槽补齐的第 5 条 CEX 腿）
         self._challenger_streaks = {}  # identity -> (streak: int, keys: tuple, is_shadow: bool)
         self._rotations = []           # timestamps of non-pinned evictions
         self._last_seen_in_ws = {}     # identity -> float
@@ -1434,6 +1438,7 @@ class ResidencyPlanner:
         self._resident_groups.clear()
         self._live_extras.clear()
         self._shadow_extras.clear()
+        self._fifth_cex_extras.clear()
         self._challenger_streaks.clear()
         self._rotations.clear()
         self._last_seen_in_ws.clear()
@@ -1465,6 +1470,7 @@ class ResidencyPlanner:
         inst_keys_hint=None,
         min_venues=MIN_VENUES,
         cex_only=True,
+        fifth_leg_priority_ids=None,
     ):
         self._prune_rotations(now)
         eligible_groups = tuple(eligible_groups)
@@ -1631,6 +1637,7 @@ class ResidencyPlanner:
             self._challenger_streaks = {}
             self._live_extras = {}
             self._shadow_extras = {}
+            self._fifth_cex_extras = {}
             for ident in self._resident_groups:
                 self._last_seen_in_ws[ident] = now
             self._resident_groups = {}
@@ -1655,9 +1662,11 @@ class ResidencyPlanner:
         cex_challengers = []   # (identity, pack, score, False, False)
         cex_fallback_challengers = []  # 同币 live DEX 包的纯主流 CEX 候补（不污染默认 35% 下的纯 DEX has_cex 语义）
         group_shadow_dex = {}  # identity -> 严格达标的非活 DEX 腿列表（供余槽旁路挂载，覆盖原驻留与新入场 live CEX）
+        group_strict_cex = {}  # identity -> 严格达标的 CEX 腿列表（供 S12 Stage B 余槽补齐第 5 腿）
         eligible_identities = set()
         retired_residents = set()
         prune_hopeless = ws_prune_hopeless_enabled()
+        fifth_leg_on = ws_fifth_leg_enabled()
         eff_min_venues = max(2, int(min_venues)) if isinstance(min_venues, int) and not isinstance(min_venues, bool) else MIN_VENUES
 
         for identity, group in eligible_groups:
@@ -1742,6 +1751,10 @@ class ResidencyPlanner:
                 )
                 if s_dex:
                     group_shadow_dex[identity] = s_dex
+            if fifth_leg_on:
+                s_cex = tuple(i for i in strict_group if i.market.exchange not in DEX_VENUES)
+                if len(s_cex) > MAX_CEX_LEGS:
+                    group_strict_cex[identity] = s_cex
             if prev_res is not None and len(prev_res["keys"]) >= 2:
                 group_by_key = {(inst_keys[id(i)] if s3c_plan_fast else i.market.key): i for i in filtered_group}
                 is_dex = bool(prev_res.get("is_dex"))
@@ -2398,6 +2411,82 @@ class ResidencyPlanner:
 
         if rotations_left > 0 and live_remaining:
             _run_step3(live_remaining, live_free_pool=live_remaining)
+
+        # S12 Stage B：全部 Stage A 核心包选定后、shadow_dex 之前，仅利用剩余空槽为 is_dex=False 4 腿活跃组补第 5 条 CEX 腿。
+        # 严格守恒 len(markets) <= min(self.capacity, MAX_SLOTS)、单轮新增 <=5、总计 <= CROSSEX_WS_5TH_CEX_MAX_EXTRA (<=36)；
+        # 无空槽即 no-op，绝不改写 Stage A 核心包的 keys（维持 MAX_CEX_LEGS=4）。
+        prev_fifth_extras = self._fifth_cex_extras
+        new_fifth_extras = {}
+        if fifth_leg_on:
+            max_extra_cap = ws_fifth_cex_max_extra()
+            slot_cap = min(self.capacity, MAX_SLOTS)
+            prio_set = frozenset(fifth_leg_priority_ids) if fifth_leg_priority_ids else frozenset()
+            if max_extra_cap > 0 and group_strict_cex:
+                fifth_candidates = []
+                for ident, _, keys, is_dex, is_shadow in chosen_entries:
+                    if is_dex or is_shadow:
+                        continue
+                    cex_pool = group_strict_cex.get(ident)
+                    if not cex_pool:
+                        continue
+                    core_cex = tuple(
+                        markets[k] for k in keys
+                        if k in markets and markets[k].market.exchange not in DEX_VENUES
+                    )
+                    if len(core_cex) != MAX_CEX_LEGS:
+                        continue
+                    core_exchanges = {c.market.exchange for c in core_cex}
+                    prev_k = prev_fifth_extras.get(ident)
+                    best_cand = None
+                    for cand in cex_pool:
+                        ck = cand.market.key
+                        if cand.market.exchange in core_exchanges:
+                            continue
+                        already_in = ck in markets
+                        if already_in and ck not in active_pinned:
+                            continue
+                        if not _leg_open_ok(cand):
+                            continue
+                        evs = [edge_fn(cand, c) for c in core_cex]
+                        evs = [ev for ev in evs if ev.any_allowed]
+                        if not evs:
+                            continue
+                        any_ready = any(ev.ready for ev in evs)
+                        best_ex = max(ev.excess_bps for ev in evs if ev.ready) if any_ready else max(ev.excess_bps for ev in evs)
+                        crank = (ck == prev_k, any_ready, best_ex, _quote_volume(quotes, ck), ck)
+                        if best_cand is None or crank > best_cand[0]:
+                            best_cand = (crank, cand, already_in)
+                    if best_cand is None:
+                        continue
+                    _, chosen_5th, already_in = best_cand
+                    is_renewal = (chosen_5th.market.key == prev_k)
+                    is_prio = (ident in prio_set) or (core_cex[0].base in prio_set)
+                    pscore, _ = _pack_score(core_cex, quotes, edge_fn, is_dex=False, inst_keys=ik_arg)
+                    fifth_candidates.append((is_renewal, is_prio, pscore, ident, chosen_5th, already_in))
+
+                # 优先级：已挂载续保防抖 > 近期命中 ws_sync 缺腿组 > pack_score 降序 > identity
+                fifth_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+                added_this_round = 0
+                for is_renewal, _is_prio, _pscore, ident, chosen_5th, already_in in fifth_candidates:
+                    if len(new_fifth_extras) >= max_extra_cap:
+                        break
+                    if not is_renewal and added_this_round >= MAX_FIFTH_CEX_PER_ROUND:
+                        continue
+                    need_slot = 0 if already_in else 1
+                    if need_slot > 0 and len(markets) + need_slot > slot_cap:
+                        continue
+                    ck = chosen_5th.market.key
+                    if not already_in:
+                        markets[ck] = chosen_5th
+                        classes[ck] = ident
+                        bucket_counts["cex"] += 1
+                    new_fifth_extras[ident] = ck
+                    if not is_renewal:
+                        added_this_round += 1
+                        record_fast_path('s12_ws_fifth_leg', 'added')
+                    else:
+                        record_fast_path('s12_ws_fifth_leg', 'renewed')
+        self._fifth_cex_extras = new_fifth_extras
 
         # 3b) 全部 live 填槽与挑战完成后（且无在途未晋升 live 挑战连胜），依次执行：
         # ① 纯 shadow 空槽填补 -> ② shadow 间成熟替换 -> ③ 末段余槽旁路挂载影子 DEX 腿；

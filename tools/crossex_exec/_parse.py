@@ -144,6 +144,23 @@ def ws_prune_hopeless_enabled():
     return os.environ.get('CROSSEX_WS_PRUNE_HOPELESS', '0') != '0'
 
 
+def ws_fifth_leg_enabled():
+    """S12 ws_residency Stage B 余槽补齐 5-CEX 第 5 腿开关（D7 默认 '0' 关闭；单轮 <=5，总计 <=36）。"""
+    return os.environ.get('CROSSEX_WS_FIFTH_LEG', '0') != '0'
+
+
+def ws_fifth_cex_max_extra():
+    """S12 第 5 腿总新增硬顶 CROSSEX_WS_5TH_CEX_MAX_EXTRA（D7 默认 36，夹逼 [0, 36]）。"""
+    raw = os.environ.get('CROSSEX_WS_5TH_CEX_MAX_EXTRA', '36')
+    if raw is None:
+        return 36
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdecimal() or len(text) > 6:
+        return 36
+    val = int(text)
+    return max(0, min(36, val))
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64
