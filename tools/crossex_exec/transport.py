@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 from tools.fill_sim.network import DNS_RESOLVER, DeadlineSocket, connect_addresses, remaining_timeout
-from ._parse import shared_public_ssl_context, stage3d_perf_fast_path_enabled
+from ._parse import ioc_send_shrink_enabled, shared_public_ssl_context, stage3d_perf_fast_path_enabled
 from .security import REDACTOR
 
 
@@ -622,12 +622,14 @@ class Transport:
                 except Exception:
                     pass
 
-    def _send(self, conn, method, path, query, payload, before_send, deadline):
+    def _send(self, conn, method, path, query, payload, before_send, deadline, *, body=None):
         remaining_timeout(deadline, self.timeout, time.monotonic)
         if before_send is not None:
             before_send()
             # 风控和持久化完成后才签名，保留原有的独立发单时限。
             deadline = time.monotonic() + self.timeout
+        if payload is None:
+            payload = json.dumps(body, separators=(',', ':'), ensure_ascii=True) if body is not None else ''
         ts = str(int(time.time() * (1 if self.venue == 'gate' else 1000)))
         sign = gate_sign if self.venue == 'gate' else bitget_sign
         signature = sign(self.credentials.secret, method, path, query, payload, ts)
@@ -743,7 +745,10 @@ class Transport:
             self.admit(group, deadline)
             admitted = True
             try:
-                payload = json.dumps(body, separators=(',',':'), ensure_ascii=True) if body is not None else ''
+                defer_serialize = ioc_send_shrink_enabled() and before_send is not None
+                payload = None if defer_serialize else (
+                    json.dumps(body, separators=(',',':'), ensure_ascii=True) if body is not None else ''
+                )
                 query = urlencode(sorted((params or {}).items()))
                 if lease is not None:
                     lease.take(owner)
@@ -758,7 +763,10 @@ class Transport:
                     raise APIError('rate_limited')
                 raw_sock = owner.slot.conn.sock
                 try:
-                    response = self._send(owner.slot.conn, method, path, query, payload, before_send, deadline)
+                    if defer_serialize:
+                        response = self._send(owner.slot.conn, method, path, query, None, before_send, deadline, body=body)
+                    else:
+                        response = self._send(owner.slot.conn, method, path, query, payload, before_send, deadline)
                 except _DisconnectedBeforeResponse:
                     if method != 'GET' or before_send is not None or not owner.reused:
                         raise

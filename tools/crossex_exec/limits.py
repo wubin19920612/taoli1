@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import os
+import threading
 import time
 from tools.fill_sim.core import day, dec
 from . import external_fx as external_fx_module
@@ -211,6 +212,7 @@ class HardLimits:
         self._pairs_clean_ver=None
         self._active_pairs_res_cache=None
         self._override_books=None
+        self._override_intents_tls=threading.local()
         self.deploy_ceilings = deployment_ceilings(config)
         config=config or {}
         self.scope=config.get('CROSSEX_RISK_SCOPE','program')
@@ -631,8 +633,45 @@ class HardLimits:
             else:
                 self._pairs_clean_ver = cur_ver
 
+    @contextmanager
+    def override_intents(self, pair_id, mapping):
+        tls = getattr(self, '_override_intents_tls', None)
+        if tls is None:
+            tls = threading.local()
+            self._override_intents_tls = tls
+        prev = getattr(tls, 'active', None)
+        if pair_id is None or not mapping:
+            tls.active = None
+        else:
+            tls.active = (pair_id, dict(mapping))
+        try:
+            yield
+        finally:
+            tls.active = prev
+
     def _exposure(self,snapshot,intent,*,used_fx_coins=None,price_overrides=None,_proof=None):
         self._sync_store_caches()
+        intent_ov = getattr(getattr(self, '_override_intents_tls', None), 'active', None)
+        def _apply_intent_override(o):
+            if intent_ov is None:
+                return o
+            ov_pair_id, ov_map = intent_ov
+            if o.get('state') != 'INTENT' or o.get('pair_id') != ov_pair_id:
+                return o
+            cand = ov_map.get(o.get('cid'))
+            if cand is None:
+                return o
+            cand_qty_raw = cand.get('quantity') if isinstance(cand, dict) else cand
+            if not isinstance(cand_qty_raw, str):
+                return o
+            try:
+                cand_q = dec(cand_qty_raw)
+                row_q = dec(o['quantity'])
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                return o
+            if cand_q.is_finite() and row_q.is_finite() and 0 < cand_q < row_q:
+                return dict(o, quantity=cand_qty_raw)
+            return o
         # 整条敞口链路（父单预留 + 订单折叠 + intent 覆盖 + program_notionals 归属估值）均置于同一只读 SQLite MVCC 快照
         # 与高安全精度上下文内，既彻底消除跨连接撕裂读与低 prec 向下舍入，又在无 hook 时保持 O(1) 缓存命中。
         unhooked_iter_orders = method_unhooked(self.store, 'iter_orders', _ORIG_STORE_ITER_ORDERS)
@@ -662,7 +701,7 @@ class HardLimits:
             if (stage3d_perf_fast_path_enabled()
                     and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
                     and cached_fast is not None and cached_fast[1] is snapshot
-                    and intent is None and price_overrides is None and used_fx_coins is None
+                    and intent is None and price_overrides is None and intent_ov is None and used_fx_coins is None
                     and self._active_fx_coins is None
                     and type(_proof) is _PublishedSnapshotProof
                     and isinstance(self.store, Store)
@@ -780,7 +819,7 @@ class HardLimits:
             dec_ctx = decimal_context_key()
             full_key = None
             if (_immutable_snapshot is True and os.environ.get('CROSSEX_OPTW_P2_FAST_REVIEW', '1') != '0'
-                    and intent is None and price_overrides is None and used_fx_coins is None
+                    and intent is None and price_overrides is None and intent_ov is None and used_fx_coins is None
                     and self._active_fx_coins is None and type(snapshot.get('snapshot_version')) is int
                     and db is not None and (not db.in_transaction or (
                         hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()))
@@ -872,7 +911,7 @@ class HardLimits:
                                 and p.get('maker_reservation') is not None}
             res_ids = tuple(sorted(reservations))
             fast_override = None
-            if price_overrides and len(price_overrides) == 1 and unhooked_orders:
+            if price_overrides and len(price_overrides) == 1 and unhooked_orders and intent_ov is None:
                 ov_cid, ov_px = next(iter(price_overrides.items()))
                 cur_ov = self.store.order(ov_cid)
                 if cur_ov is None:
@@ -886,14 +925,14 @@ class HardLimits:
                     price_overrides = None
             unhooked_orders_ver = method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
             can_cache_orders = False
-            if db is not None and unhooked_orders and unhooked_orders_ver and not price_overrides:
+            if db is not None and unhooked_orders and unhooked_orders_ver and not price_overrides and intent_ov is None:
                 ver = db.execute(
                     "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0)"
                 ).fetchone()[0]
                 can_cache_orders = (not db.in_transaction) or (
                     hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
                 )
-            elif unhooked_orders and not price_overrides:
+            elif unhooked_orders and not price_overrides and intent_ov is None:
                 ver = self.store.orders_version()
                 can_cache_orders = ver is not None
             else:
@@ -905,10 +944,10 @@ class HardLimits:
                 pending_items = list(self._exposure_order_cache[2])
                 covered = dict(self._exposure_order_cache[3])
             else:
-                if price_overrides:
+                if price_overrides or intent_ov is not None:
                     db = getattr(self.store, 'db', None)
                     def _iter_overridden():
-                        if db is not None and unhooked_iter_orders:
+                        if db is not None and unhooked_iter_orders and intent_ov is None:
                             rows = db.execute(
                                 "SELECT cid, value FROM orders "
                                 "WHERE coalesce(json_extract(value,'$.state'),'') NOT IN ('SHADOW','UNSENT') "
@@ -926,9 +965,11 @@ class HardLimits:
                                 yield _exposure_fields(o)
                         else:
                             for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):
-                                ov = price_overrides.get(o.get('cid'))
-                                if ov is not None:
-                                    o = dict(o, price=str(max(dec(o['price']), ov)))
+                                o = _apply_intent_override(o)
+                                if price_overrides:
+                                    ov = price_overrides.get(o.get('cid'))
+                                    if ov is not None:
+                                        o = dict(o, price=str(max(dec(o['price']), ov)))
                                 yield _exposure_fields(o)
                     orders = _iter_overridden()
                 else:
@@ -1021,6 +1062,7 @@ class HardLimits:
                 credit = zero
                 for row in self.store.iter_orders(pair_id=slot['owner_pair_id'],
                                                   exclude_states=('SHADOW', 'UNSENT')):
+                    row = _apply_intent_override(row)
                     key, delta, upper, active, planned, filled, limit, *_ = _exposure_fields(row)
                     if not row['reduce_only']:
                         credit += converted(key, filled * upper)

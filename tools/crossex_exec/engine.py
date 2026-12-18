@@ -20,11 +20,11 @@ from decimal import Decimal, Inexact, Rounded, getcontext, ROUND_FLOOR, ROUND_CE
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from tools.fill_sim.network import PublicClient
-from tools.fill_sim.core import Book, Market, dec, walk, closing, track_interval, day, timestamp
+from tools.fill_sim.core import Book, Market, common_step, dec, walk, closing, track_interval, day, timestamp
 from .accounts import (Accounts, BitgetLeverageSkipped, LeverageMismatch, isolated_margin_coverage,
                        local_positions, position_attributes, record_leverage_outcome, remote_positions)
 from .policy import Instrument, close_net_bps, review, exit_reason, risk_decision, reduction_limit_price, send_review, _review_funding_cost
-from .adapters import Bitget, CrossEx
+from .adapters import Bitget, CrossEx, validate_intent
 from .execution import Executor, NONTERMINAL
 from . import maker, manual_open_policy, settings as exec_settings
 from .manual_open import _catalog, _digest as catalog_digest
@@ -43,6 +43,8 @@ from ._parse import (
     check_funding_blacklist_row,
     decimal_context_key,
     gate_lag_max_skew_ms,
+    ioc_send_shrink_enabled,
+    ioc_shrink_max_frac,
     maker_prewal_release_enabled,
     method_unhooked,
     reconcile_batch_enabled,
@@ -1877,14 +1879,80 @@ class Engine:
                 has_t_grant = pair.get('optw3_funding_grant') is not None
                 f_send_dec = self._check_funding(limits, pair['funding'], values=t_vals, now=now,
                                                  instruments=instruments, allow_favorable=has_t_grant, record_diag=False)
+                can_shrink = (
+                    ioc_send_shrink_enabled()
+                    and bool(self.executor.batch_sent())
+                    and bool(config)
+                    and pair.get('origin') != 'manual'
+                    and not (pair.get('sizing') or {}).get('send_resized_from')
+                    and not any('intent_quantity' in o for o in orders)
+                    and method_unhooked(self, 'check_send_size', _ORIG_ENGINE_CHECK_SEND_SIZE)
+                )
+                shrink_meta = None
+                active_orders = orders
                 try:
-                    self.check_send_size(pair, orders, instruments, fees=fees, now=now)
+                    if can_shrink:
+                        available = self._send_room(config, orders)
+                        raw_books = pair.get('last_books')
+                        validate_pair_books_sides(raw_books)
+                        common_books = [Book(**b) for b in raw_books]
+                        plan = self._send_plan(pair, instruments, common_books, available, now,
+                                               stage='send', fees=fees)
+                        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+                            q0_common = dec(orders[0]['quantity']) * instruments[0].multiplier
+                            q1_common = dec(orders[1]['quantity']) * instruments[1].multiplier
+                            plan_qty = dec(plan['quantity'])
+                            if q0_common > plan_qty or q1_common > plan_qty:
+                                if q0_common != q1_common:
+                                    raise ValueError('send_size_changed')
+                                q_orig = q0_common
+                                common_insts = [i.common() for i in instruments]
+                                c_step = common_step(*(c.spec.qty_step for c in common_insts))
+                                q_new = (plan_qty / c_step).to_integral_value(rounding=ROUND_FLOOR) * c_step
+                                max_frac = ioc_shrink_max_frac()
+                                if (q_new <= 0 or q_new >= q_orig or q_new > plan_qty
+                                        or q_new < q_orig * (dec(1) - max_frac)):
+                                    raise ValueError('send_size_changed')
+                                native_qty_strs = []
+                                for o, inst in zip(orders, instruments):
+                                    m = inst.multiplier
+                                    q_n = q_new / m
+                                    native_step = dec(inst.spec.qty_step)
+                                    if (q_n <= 0 or q_n >= dec(o['quantity'])
+                                            or q_n * m != q_new
+                                            or native_step <= 0
+                                            or q_n % native_step != 0
+                                            or ((q_n / native_step).to_integral_value(rounding=ROUND_FLOOR) * native_step) != q_n
+                                            or q_n < dec(inst.spec.min_qty)
+                                            or (inst.spec.max_qty is not None and q_n > dec(inst.spec.max_qty))
+                                            or q_n * dec(o['price']) < dec(inst.spec.min_notional)):
+                                        raise ValueError('send_size_changed')
+                                    q_str = fmt_decimal(q_n)
+                                    if dec(q_str) != q_n or dec(q_str) * m != q_new:
+                                        raise ValueError('send_size_changed')
+                                    native_qty_strs.append(q_str)
+                                if (dec(native_qty_strs[0]) * instruments[0].multiplier
+                                        != dec(native_qty_strs[1]) * instruments[1].multiplier):
+                                    raise ValueError('send_size_changed')
+                                cand_orders = [
+                                    dict(o, quantity=q_str, intent_quantity=o['quantity'])
+                                    for o, q_str in zip(orders, native_qty_strs)
+                                ]
+                                for c in cand_orders:
+                                    validate_intent(c)
+                                active_orders = cand_orders
+                                shrink_meta = dict(orig_qty=str(q_orig), new_qty=str(q_new))
+                        self.check_send_size(pair, active_orders, instruments, fees=fees, now=now,
+                                             available=available, _precomputed_plan=plan)
+                    else:
+                        self.check_send_size(pair, orders, instruments, fees=fees, now=now)
                 except ValueError as size_err:
                     if str(size_err) in ('send_size_changed', 'size_too_small', 'send_spread_or_limit_changed', 'review_rejected'):
                         self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
                     raise
                 if has_t_grant or (f_send_dec is not None and f_send_dec.used_favorable):
-                    if not check_favorable_reverse_liquidity(pair['last_books'], pair['fill']['quantity']):
+                    active_qty = shrink_meta['new_qty'] if shrink_meta is not None else pair['fill']['quantity']
+                    if not check_favorable_reverse_liquidity(pair['last_books'], active_qty):
                         self._record_optw3_diag('funding:favorable_6_to_8_reverse_depth_fail')
                         raise AdmissionError('funding_diff', subreason='favorable_6_to_8_reverse_depth_fail')
                     if not favorable_settlement_horizon_ok(
@@ -1898,7 +1966,7 @@ class Engine:
                 if fx_band is not None:
                     sr_opts['fx_band'] = fx_band
                 try:
-                    pricing = send_review(pair, orders, fees, now, **sr_opts)
+                    pricing = send_review(pair, active_orders, fees, now, **sr_opts)
                 except ValueError as sr_err:
                     if str(sr_err) in ('send_spread_or_limit_changed', 'send_size_changed', 'review_rejected', 'size_too_small'):
                         self._record_book_skew_diag('taker', instruments, pair['last_books'], 'adverse_or_limit_reject')
@@ -1926,6 +1994,44 @@ class Engine:
                                 or evidence.get('outlier_exchange') != prior_outlier):
                             raise AdmissionError('not_single_venue_outlier')
                         pair['ws_sync_3v_bound_outlier'] = prior_outlier
+                if shrink_meta is not None:
+                    resized_pair = deepcopy(pair)
+                    resized_pair.update(open_book_skew_ms=float(skew), outlier_at_open=evidence,
+                                        excess_at_open=pricing['excess_bps'])
+                    resized_pair['fill'].update(pricing, quantity=shrink_meta['new_qty'],
+                                                baseline_bps=str(resized_pair['baseline_at_open']))
+                    resized_pair['last_good'] = [b['received_at'] for b in resized_pair['last_books']]
+                    sizing_copy = dict(resized_pair.get('sizing') or {})
+                    sizing_copy['send_resized_from'] = shrink_meta['orig_qty']
+                    sizing_copy['quantity'] = shrink_meta['new_qty']
+                    resized_pair['sizing'] = sizing_copy
+                    # 缩量不提前写 store.pair：由 execution.authorize 与 SENT 在同一事务内原子提交。
+                    has_ov_books = hasattr(self.limits, '_override_books')
+                    prev_ov_books = getattr(self.limits, '_override_books', None) if has_ov_books else None
+                    if has_ov_books:
+                        self.limits._override_books = (resized_pair['id'], resized_pair['last_books'])
+                    ov_ctx = (
+                        self.limits.override_intents(resized_pair['id'], {c['cid']: c for c in active_orders})
+                        if hasattr(self.limits, 'override_intents') else nullcontext()
+                    )
+                    try:
+                        with ov_ctx:
+                            for order in active_orders:
+                                self.check_order(order)
+                    finally:
+                        if has_ov_books:
+                            self.limits._override_books = prev_ov_books
+                    limits.books(resized_pair['last_books'], self.clock(), send=True)
+                    self._check_open_config(config)
+                    self._check_watch_epoch(resized_pair)
+                    self.executor._pending_pair_resize = dict(
+                        pair_id=resized_pair['id'],
+                        pair=resized_pair,
+                        qty={c['cid']: c['quantity'] for c in active_orders},
+                        orig_qty=shrink_meta['orig_qty'],
+                        new_qty=shrink_meta['new_qty'],
+                    )
+                    return
                 pair.update(open_book_skew_ms=float(skew),outlier_at_open=evidence,
                             excess_at_open=pricing['excess_bps'])
                 pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
@@ -2376,7 +2482,55 @@ class Engine:
             room = cap - self.limits.exposure(snapshot) + own
         return max(dec(0), room)
 
-    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None):
+    def _send_plan(self, pair, instruments, common_books, available, now, *, stage='send', fees=None):
+        config = pair.get('config_at_open')
+        with risk_decimal_context(rounding=ROUND_HALF_EVEN):
+            # Journal books use common units; ratio validation expects native prices.
+            check_mapping_ratio(instruments, [Book([[str(dec(b.bids[0][0]) * i.multiplier), '1']],
+                [[str(dec(b.asks[0][0]) * i.multiplier), '1']], b.received_at, b.exchange_at)
+                for i, b in zip(instruments, common_books)])
+            common = [i.common() for i in instruments]
+            interests = pair['open_interests']
+            for idx, inst in enumerate(instruments):
+                if inst.market.exchange == 'lighter':
+                    expected_mid = self._expected_oi_market_id(inst)
+                    rec_ev = (interests[idx] or {}).get('evidence') if idx < len(interests) and isinstance(interests[idx], dict) else None
+                    if expected_mid < 0 or not isinstance(rec_ev, dict) or rec_ev.get('market_id') != expected_mid:
+                        raise oi_missing_error(instruments, [idx], stage, 'lighter_oi_routing_changed')
+            check_gate_send_oi(instruments, interests, now, stage, bounded_oi_failures)
+            # 旧计划使用原有的 3 bp。新计划在发送和放行时按当前成本及盘口复算，且不得扩大原预算带宽。
+            band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
+            if band > 3:
+                prices = _taker_top_prices(common_books)
+                fx_band = self._trading_fx_band(instruments, now)
+                fx_buf = entry_fx_buffer_bps(
+                    instruments[0].spec.quote, instruments[1].spec.quote,
+                    config['values'].get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS),
+                )
+                excess = entry_gross_bps(
+                    instruments[0].spec.quote, instruments[1].spec.quote,
+                    prices[0], prices[1], fx_band=fx_band, now=now,
+                ) - dec(pair['baseline_at_open'])
+                if fees is None:
+                    fees = self.fees_for(instruments, now)
+                fee_bps = 2 * sum(map(dec, fees)) * 10000
+                bq, sq = instruments[0].spec.quote, instruments[1].spec.quote
+                cross_bounds = (
+                    (quote_usdt_bounds(bq, fx_band, now=now), quote_usdt_bounds(sq, fx_band, now=now))
+                    if bq != sq else None
+                )
+                current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now,
+                                                    fx_buf=fx_buf, pricing_bounds=cross_bounds)
+                band = min(band, current_band)
+            plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
+                                   depth_band_bps=band)
+            missing = [n for n, i in enumerate(instruments) if is_oi_routed(i.market) and n not in plan['oi_legs_used']]
+            if missing:
+                raise oi_missing_error(instruments, missing, stage, 'not_used_by_sizing')
+            return plan
+
+    def check_send_size(self, pair, orders, instruments, *, stage='send', fees=None, now=None, available=None,
+                        _precomputed_plan=None):
         config=pair.get('config_at_open')
         if pair.get('origin') == 'manual':
             return self._manual_guard(pair, orders, instruments)
@@ -2392,47 +2546,9 @@ class Engine:
         common_books=[Book(**b) for b in raw_books]
         with risk_decimal_context(rounding=ROUND_HALF_EVEN):
             if config:
-                # Journal books use common units; ratio validation expects native prices.
-                check_mapping_ratio(instruments,[Book([[str(dec(b.bids[0][0])*i.multiplier),'1']],
-                    [[str(dec(b.asks[0][0])*i.multiplier),'1']],b.received_at,b.exchange_at) for i,b in zip(instruments,common_books)])
-                common=[i.common() for i in instruments]
-                interests = pair['open_interests']
-                for idx, inst in enumerate(instruments):
-                    if inst.market.exchange == 'lighter':
-                        expected_mid = self._expected_oi_market_id(inst)
-                        rec_ev = (interests[idx] or {}).get('evidence') if idx < len(interests) and isinstance(interests[idx], dict) else None
-                        if expected_mid < 0 or not isinstance(rec_ev, dict) or rec_ev.get('market_id') != expected_mid:
-                            raise oi_missing_error(instruments, [idx], stage, 'lighter_oi_routing_changed')
-                check_gate_send_oi(instruments,interests,now,stage,bounded_oi_failures)
-                # 旧计划使用原有的 3 bp。新计划在发送和放行时按当前成本及盘口复算，且不得扩大原预算带宽。
-                band = dec(pair.get('sizing', {}).get('depth_band_bps', 3))
-                if band > 3:
-                    prices = _taker_top_prices(common_books)
-                    fx_band = self._trading_fx_band(instruments, now)
-                    fx_buf = entry_fx_buffer_bps(
-                        instruments[0].spec.quote, instruments[1].spec.quote,
-                        config['values'].get('fx_drift_buffer_bps', DEFAULT_FX_DRIFT_BUFFER_BPS),
-                    )
-                    excess = entry_gross_bps(
-                        instruments[0].spec.quote, instruments[1].spec.quote,
-                        prices[0], prices[1], fx_band=fx_band, now=now,
-                    ) - dec(pair['baseline_at_open'])
-                    if fees is None:
-                        fees = self.fees_for(instruments, now)
-                    fee_bps = 2 * sum(map(dec, fees)) * 10000
-                    bq, sq = instruments[0].spec.quote, instruments[1].spec.quote
-                    cross_bounds = (
-                        (quote_usdt_bounds(bq, fx_band, now=now), quote_usdt_bounds(sq, fx_band, now=now))
-                        if bq != sq else None
-                    )
-                    current_band, _ = _taker_depth_band(prices, excess, fee_bps, pair['funding'], config['values'], now,
-                                                        fx_buf=fx_buf, pricing_bounds=cross_bounds)
-                    band = min(band, current_band)
-                plan = _call_size_plan(common, common_books, interests, config['values'], available, now, self.limits.leg,
-                                       depth_band_bps=band)
-                missing = [n for n, i in enumerate(instruments) if is_oi_routed(i.market) and n not in plan['oi_legs_used']]
-                if missing:
-                    raise oi_missing_error(instruments, missing, stage, 'not_used_by_sizing')
+                plan = (_precomputed_plan if _precomputed_plan is not None
+                        else self._send_plan(pair, instruments, common_books, available, now,
+                                             stage=stage, fees=fees))
                 if any(dec(o['quantity'])*i.multiplier>dec(plan['quantity']) for o,i in zip(orders,instruments)):
                     raise ValueError('send_size_changed')
             # 无论是否存在 config_at_open，均在高安全精度下按卖盘买档可执行名义额复核 150/600 USD 硬上限。
@@ -16914,6 +17030,7 @@ class Engine:
 
 _ORIG_EXECUTOR_ITER_ORDERS = Executor.iter_orders
 _ORIG_ENGINE_CHECK_ORDER = Engine.check_order
+_ORIG_ENGINE_CHECK_SEND_SIZE = Engine.check_send_size
 _ORIG_ENGINE_MAKER_RELEASE = Engine._maker_release
 _ORIG_ENGINE_WS_PAIR_BOOKS = Engine._ws_pair_books
 _ORIG_ENGINE_WS_PAIR_BOOKS_WITH_TOKEN = Engine._ws_pair_books_with_token

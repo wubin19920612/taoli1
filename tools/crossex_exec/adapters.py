@@ -5,8 +5,35 @@ import re
 import time
 from urllib.parse import quote
 from tools.fill_sim.core import dec
+from ._parse import ioc_send_shrink_enabled
 from .transport import APIError, REDACTOR
 from .history import history, page_rows
+
+
+def _wrap_shrink_before_send(i, body, before_send):
+    if not ioc_send_shrink_enabled() or before_send is None:
+        return before_send
+    q0 = dec(i['quantity'])
+    p0 = i['price']
+    cid0 = i['cid']
+
+    def _bs():
+        before_send()
+        q_raw = i.get('quantity')
+        try:
+            if not isinstance(q_raw, str):
+                raise ValueError('bad_qty')
+            q_now = dec(q_raw)
+        except Exception:
+            raise APIError('unknown') from None
+        if not q_now.is_finite() or not (0 < q_now <= q0) or i.get('price') != p0 or i.get('cid') != cid0:
+            raise APIError('unknown')
+        body['qty'] = q_raw
+
+    on_send = getattr(before_send, 'on_send', None)
+    if on_send is not None:
+        _bs.on_send = on_send
+    return _bs
 
 
 def _extract_venue_rejection(raw_reason):
@@ -252,12 +279,14 @@ class CrossEx:
         if (tif not in ('IOC', 'POC') or i['reduce_only'] and tif != 'IOC'
                 or i.get('role') == 'maker_open' and tif != 'POC'):
             raise ValueError('invalid_time_in_force')
-        data = self.http.request('POST','/api/v4/crossex/orders', body=dict(
+        body = dict(
             text=i['cid'], symbol=i['instrument']['symbol'], side=i['side'].upper(), type='LIMIT',
             time_in_force=tif, qty=i['quantity'], price=i['price'],
             reduce_only='true' if i['reduce_only'] else 'false',
-            position_side='NONE' if self.mode=='SINGLE' else i['position_side'].upper()),
-            before_send=before_send, group='write', **({'lease': lease} if lease is not None else {}))
+            position_side='NONE' if self.mode=='SINGLE' else i['position_side'].upper())
+        data = self.http.request('POST','/api/v4/crossex/orders', body=body,
+            before_send=_wrap_shrink_before_send(i, body, before_send), group='write',
+            **({'lease': lease} if lease is not None else {}))
         if data.get('text') != i['cid']:
             raise APIError('invalid_response')
         return identifier(data['order_id'])
@@ -444,7 +473,8 @@ class Bitget:
             data['posSide']=i['position_side']
         else:
             data['reduceOnly']='yes' if i['reduce_only'] else 'no'
-        response = self.http.request('POST','/api/v3/trade/place-order',body=data,before_send=before_send,group='write',
+        response = self.http.request('POST','/api/v3/trade/place-order',body=data,
+                                     before_send=_wrap_shrink_before_send(i, data, before_send),group='write',
                                      **({'lease': lease} if lease is not None else {}))
         if response.get('clientOid') != i['cid']:
             raise APIError('invalid_response')
