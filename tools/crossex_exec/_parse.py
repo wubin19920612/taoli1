@@ -66,6 +66,44 @@ def book_skew_diag_enabled():
     return os.environ.get('CROSSEX_BOOK_SKEW_DIAG', '1') != '0'
 
 
+_FAST_PATH_STATS_LOCK = threading.Lock()
+_FAST_PATH_STATS = {}
+_FAST_PATH_MAX_FEATURES = 64
+_FAST_PATH_MAX_OUTCOMES = 32
+
+
+def record_fast_path(feature, outcome):
+    """纯内存有界记录快路径命中/回落计数（默认开启、零 I/O、绝不抛异常）。"""
+    try:
+        with _FAST_PATH_STATS_LOCK:
+            bucket = _FAST_PATH_STATS.get(feature)
+            if bucket is None:
+                if len(_FAST_PATH_STATS) >= _FAST_PATH_MAX_FEATURES:
+                    return
+                bucket = {}
+                _FAST_PATH_STATS[feature] = bucket
+            if outcome in bucket:
+                bucket[outcome] += 1
+            elif len(bucket) < _FAST_PATH_MAX_OUTCOMES:
+                bucket[outcome] = 1
+            else:
+                bucket['other'] = bucket.get('other', 0) + 1
+    except Exception:
+        pass
+
+
+def fast_path_stats_snapshot():
+    """返回所有快路径 hit/fallback 计数的只读深拷贝快照。"""
+    with _FAST_PATH_STATS_LOCK:
+        return {k: dict(v) for k, v in _FAST_PATH_STATS.items()}
+
+
+def reset_fast_path_stats():
+    """清空快路径内存计数（仅用于测试或诊断重置）。"""
+    with _FAST_PATH_STATS_LOCK:
+        _FAST_PATH_STATS.clear()
+
+
 def _env_clamped_decimal(name, default, minimum, maximum):
     raw = os.environ.get(name)
     if raw is None:

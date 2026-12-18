@@ -42,6 +42,7 @@ from ._parse import (
     book_skew_diag_enabled,
     check_funding_blacklist_row,
     decimal_context_key,
+    fast_path_stats_snapshot,
     gate_lag_max_skew_ms,
     ioc_send_shrink_enabled,
     ioc_shrink_max_frac,
@@ -10736,6 +10737,10 @@ class Engine:
     def w7_diag_snapshot(self) -> dict:
         return dict(self._w7_diag)
 
+    @staticmethod
+    def fast_path_stats() -> dict:
+        return fast_path_stats_snapshot()
+
     def _w7_adopt_eligible(self, pair):
         if (not pair or not isinstance(pair.get('leg_routes'), dict)
                 or pair.get('state') in ('CLOSED', 'SKIPPED', 'FAILED', 'SHADOW')):
@@ -11028,9 +11033,26 @@ class Engine:
         except (KeyError, IndexError, AttributeError, TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _classify_w7_book_stale(bundle):
+        """P0 纯观测：将 Wave 7 book_stale 归因拆分为 fastio_rate_limited / prepare_cold_incomplete / prepare_book_failed / book_aged。"""
+        if bundle is None:
+            return 'prepare_book_failed'
+        if getattr(bundle, 'rate_limited', False):
+            return 'fastio_rate_limited'
+        errs = getattr(bundle, 'errors', None)
+        if isinstance(errs, Mapping) and any(v in ('fastio_rate_limited', 'rate_limited') for v in errs.values()):
+            return 'fastio_rate_limited'
+        if not getattr(bundle, 'cold_ok', True):
+            return 'prepare_cold_incomplete'
+        books = getattr(bundle, 'books', ())
+        if len(books) != 2 or any(b is None for b in books):
+            return 'prepare_book_failed'
+        return 'book_aged'
+
     def _w7_check_bundle(self, bundle, instruments, limits):
         if bundle is None:
-            raise AdmissionError('book_stale')
+            raise AdmissionError('book_stale', subreason='prepare_book_failed')
         if (bundle.leg_instruments != tuple(instruments)
                 or bundle.mapping_at is not None and bundle.mapping_at != self.store.meta_at('mapping')):
             raise AdmissionError('mapping_changed')
@@ -11072,7 +11094,7 @@ class Engine:
                 or not all(fresh(t) for t in bundle.recv_mono)
                 or any(b is None or b.received_at != wall or self._optw3_book_exch_ts(b, now, age) is None
                        for b, wall in zip(bundle.books, bundle.recv_wall))):
-            raise AdmissionError('book_stale')
+            raise AdmissionError('book_stale', subreason=self._classify_w7_book_stale(bundle))
         for ex, book in bundle.peer_books.items():
             if not fresh(bundle.peer_monos.get(ex)) or self._optw3_book_exch_ts(book, now, age) is None:
                 raise AdmissionError('book_stale')
@@ -11199,7 +11221,7 @@ class Engine:
 
     def _w7_review(self, instruments, config, bundle, fast_io):
         if bundle is None or not getattr(bundle, 'cold_ok', True):
-            raise AdmissionError('book_stale')
+            raise AdmissionError('book_stale', subreason=self._classify_w7_book_stale(bundle))
         values = config['values']
         limits = self._w7_limits(self.opening_limits.restricted(values))
         base = instruments[0].base
@@ -11233,6 +11255,7 @@ class Engine:
                                                 post_leverage, expected_stop_epoch)
 
     def _review_sentinel_locked(self, hint, bundle, w7_mode, w7_gen, fast_io, post_leverage, expected_stop_epoch):
+        subreason = None
         try:
             if w7_mode not in ('shadow', 'live') or (w7_gen is not None and w7_gen != self._w7_gate_gen):
                 raise AdmissionError('w7_mode_or_gen_invalid')
@@ -11242,11 +11265,15 @@ class Engine:
                                          post_leverage, expected_stop_epoch)
         except AdmissionError as error:
             reason = error.reason
+            subreason = getattr(error, 'subreason', None)
         except ValueError as error:
             reason = self._sanitize_reject_reason(error)
         except Exception:
             reason = 'review_failed_closed'
         _inc_bounded(self._w7_diag, f'reject:{reason}')
+        if reason == 'book_stale':
+            sub = subreason or self._classify_w7_book_stale(bundle)
+            _inc_bounded(self._w7_diag, f'reject:book_stale:{sub}')
         return dict(status='rejected', reason=reason, pair_id=None)
 
     def _ingest_sentinel(self, hint, bundle, mode, gen, fast_io, post_leverage, expected_stop_epoch):

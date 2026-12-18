@@ -442,30 +442,36 @@ class LiteTransport:
                     failed = True
 
         args = (ex, slots[ex], url, weight, deadline_mono, fail, cancelled)
+        reason_box = [None]
+        self._local.last_fail_reason = None
         try:
             self._remaining(deadline_mono)
             if direct or getattr(self._local, 'lane', None) == worker_lane:
-                return self._request(*args)
+                data = self._request(*args, reason_box=reason_box)
+                self._local.last_fail_reason = reason_box[0]
+                return data
             def queued_request():
                 # A timed-out waiter leaves its queue permit with the worker.
                 with self._lock:
                     if failed:
                         return None
-                return self._request(*args)
+                return self._request(*args, reason_box=reason_box)
 
             future = self._submit_to(pool or self.pool, permits or self._pending_sem, queued_request)
             if future is None:
                 fail()
                 return None
             data = future.result(timeout=self._remaining(deadline_mono))
+            self._local.last_fail_reason = reason_box[0]
             self._remaining(deadline_mono)
             return data
         except (CancelledError, RuntimeError, TimeoutError):
             # Queued work retains its permit until a worker checks the deadline.
+            self._local.last_fail_reason = reason_box[0]
             fail()
             return None
 
-    def _request(self, ex, slot, url, weight, deadline, fail, cancelled=None):
+    def _request(self, ex, slot, url, weight, deadline, fail, cancelled=None, *, reason_box=None):
         left = deadline - self._mono()
         if left <= 0 or not slot.lock.acquire(timeout=left):
             fail()
@@ -484,9 +490,13 @@ class LiteTransport:
                     now = self._mono()
                     if now < max(budget.rate_limited_until, slot.blocked_until):
                         self._count(circuit_open=1)
+                        if reason_box is not None:
+                            reason_box[0] = 'circuit_open'
                         return None
                     if not budget.admit(now, weight):
                         self._count(rate_limited=1)
+                        if reason_box is not None:
+                            reason_box[0] = 'rate_limited'
                         return None
                 self._count(requests=1)
                 reused = slot.conn is not None and slot.conn.sock is not None
@@ -504,6 +514,8 @@ class LiteTransport:
             self._count(bytes_read=len(body))
             if status == 429 or (status == 418 and self._handle_418_as_rate_limit):
                 self._count(rate_limited=1)
+                if reason_box is not None:
+                    reason_box[0] = 'rate_limited'
                 headers = headers or {}
                 retry = _parse_retry_after_seconds(
                     {'Retry-After': headers.get('Retry-After', headers.get('retry-after'))}, self._clock())
@@ -613,6 +625,7 @@ class FastBundle:
     peer_tokens: Mapping = field(default_factory=lambda: MappingProxyType({}))
     peer_instruments: Mapping = field(default_factory=lambda: MappingProxyType({}))
     mapping_rev: tuple | None = None
+    rate_limited: bool = False
 
 
 class FastIO:
@@ -653,6 +666,7 @@ class FastIO:
         self._io_metrics = dict(prepare_expired=0, prepare_cold_incomplete=0,
                                 prepare_book_failed=0, warm_queue_full=0,
                                 prepare_peer_pruned=0, prepare_leg_exch_stale=0)
+        self._flight_rl_local = threading.local()
 
     def _now_mono(self):
         return time.monotonic() if self._mono is None else self._mono()
@@ -797,6 +811,8 @@ class FastIO:
             if mono >= deadline_mono:
                 return None, None, 'timeout'
             if raw is None:
+                if getattr(getattr(self.transport, '_local', None), 'last_fail_reason', None) == 'rate_limited':
+                    return None, None, 'fastio_rate_limited'
                 return None, None, 'request_failed'
             if not _valid_stamp(mono) or not _valid_stamp(wall):
                 return None, None, 'invalid_timestamp'
@@ -968,6 +984,10 @@ class FastIO:
             if cancelled and cancelled():
                 raise TimeoutError
             if raw is None:
+                if getattr(getattr(self.transport, '_local', None), 'last_fail_reason', None) == 'rate_limited':
+                    rl_flag = getattr(self._flight_rl_local, 'flag', None)
+                    if rl_flag is not None:
+                        rl_flag[0] = True
                 raise OSError('cold_request_failed')
             data = json.loads(raw)
             check_response(ex, data)
@@ -1115,12 +1135,18 @@ class FastIO:
 
         def run():
             result = False
+            rl_flag = [False]
+            prev_flag = getattr(self._flight_rl_local, 'flag', None)
+            self._flight_rl_local.flag = rl_flag
             try:
                 if background:
                     result = bool(self._refresh_one(inst, deadline, accounts, force_refresh, True, warm_gen))
                 else:
                     result = bool(self._refresh_one(inst, deadline, accounts, force_refresh))
             finally:
+                self._flight_rl_local.flag = prev_flag
+                if rl_flag[0]:
+                    placeholder._fastio_rate_limited = True
                 finish(result)
 
         def completed(done):
@@ -1216,6 +1242,7 @@ class FastIO:
         closed_abort = self._closed
         stage1_expired = False
         fee_short_circuit = False
+        had_rate_limited = False
         if unique:
             cold = {key: self._flight(i, deadline, accounts) for key, i in unique.items()
                     if not self._closed and self._now_mono() < deadline}
@@ -1223,10 +1250,14 @@ class FastIO:
             status = self._cold_results(cold, cold_done)
             for key, ok in status.items():
                 if not ok:
-                    errors['cold:' + key] = (
-                        ('closed' if cold_closed else 'timeout')
-                        if cold[key] not in cold_done else 'cold_unavailable'
-                    )
+                    f_cold = cold[key]
+                    if f_cold not in cold_done:
+                        errors['cold:' + key] = 'closed' if cold_closed else 'timeout'
+                    elif getattr(f_cold, '_fastio_rate_limited', False):
+                        had_rate_limited = True
+                        errors['cold:' + key] = 'fastio_rate_limited'
+                    else:
+                        errors['cold:' + key] = 'cold_unavailable'
             closed_abort = cold_closed or self._closed
             stage1_expired = (not closed_abort) and (self._now_mono() >= deadline or bool(cold_not_done))
             if accounts is not None and not closed_abort and not stage1_expired:
@@ -1321,6 +1352,8 @@ class FastIO:
                 book, stamp, error = future.result()
                 if book is None:
                     errors[inst.market.key] = error
+                    if error == 'fastio_rate_limited':
+                        had_rate_limited = True
                 elif not _valid_stamp(stamp) or not _valid_stamp(book.received_at):
                     errors[inst.market.key] = 'invalid_timestamp'
                 elif pos is None:
@@ -1408,7 +1441,7 @@ class FastIO:
                           MappingProxyType(peers), MappingProxyType(sources), MappingProxyType(stamps),
                           cold_ok, (finished - start) * 1000, MappingProxyType(errors),
                           leg_instruments=legs, mapping_at=mapping_at, mapping_rev=mapping_rev, peer_tokens=MappingProxyType(tokens),
-                          peer_instruments=MappingProxyType(peer_instruments))
+                          peer_instruments=MappingProxyType(peer_instruments), rate_limited=had_rate_limited)
 
     def set_rate_limit_hook(self, callback):
         if isinstance(self.transport, LiteTransport):
