@@ -10,11 +10,13 @@ from ._parse import (
     coerce_finite_float as _safe_signed_float,
     coerce_nonneg_float as _safe_nonneg_float,
     coerce_pos_float as _safe_float,
+    record_fast_path,
     stage15_perf_fast_path_enabled,
     stage3_perf_fast_path_enabled,
     stage3c_perf_fast_path_enabled,
+    ws_prune_hopeless_enabled,
 )
-from .admission import OPEN_EXCLUDED_EXCHANGE_ALLOWLIST
+from .admission import MIN_VENUES, OPEN_EXCLUDED_EXCHANGE_ALLOWLIST
 from .baseline import (
     BATCH_URLS,
     instrument_cooldown_active,
@@ -1461,6 +1463,8 @@ class ResidencyPlanner:
         max_open_tick_bps=None,
         dex_quota_pct=None,
         inst_keys_hint=None,
+        min_venues=MIN_VENUES,
+        cex_only=True,
     ):
         self._prune_rotations(now)
         eligible_groups = tuple(eligible_groups)
@@ -1653,8 +1657,22 @@ class ResidencyPlanner:
         group_shadow_dex = {}  # identity -> 严格达标的非活 DEX 腿列表（供余槽旁路挂载，覆盖原驻留与新入场 live CEX）
         eligible_identities = set()
         retired_residents = set()
+        prune_hopeless = ws_prune_hopeless_enabled()
+        eff_min_venues = max(2, int(min_venues)) if isinstance(min_venues, int) and not isinstance(min_venues, bool) else MIN_VENUES
 
         for identity, group in eligible_groups:
+            hopeless_pure_cex = False
+            if prune_hopeless:
+                if cex_only:
+                    cat_ref_venues = {i.market.exchange for i in group if i.market.exchange not in DEX_VENUES}
+                else:
+                    cat_ref_venues = {
+                        i.market.exchange for i in group
+                        if (i.market.exchange not in DEX_VENUES)
+                        or (i.market.exchange in BATCH_URLS and not _leg_exchange_excluded(i, ex_excluded, exclude_all=exclude_all))
+                    }
+                if len(cat_ref_venues) < eff_min_venues:
+                    hopeless_pure_cex = True
             prev_res = self._resident_groups.get(identity)
             prev_keys = set(prev_res["keys"]) if prev_res is not None else set()
             if s3c_plan_fast:
@@ -1727,6 +1745,11 @@ class ResidencyPlanner:
             if prev_res is not None and len(prev_res["keys"]) >= 2:
                 group_by_key = {(inst_keys[id(i)] if s3c_plan_fast else i.market.key): i for i in filtered_group}
                 is_dex = bool(prev_res.get("is_dex"))
+                if not is_dex and hopeless_pure_cex:
+                    # S11: 已驻留的必败纯 CEX 包立即退出驻留（active_pinned 腿已在 Step 0 豁免保护）。
+                    record_fast_path('s11_ws_prune_hopeless', 'pruned_resident')
+                    retired_residents.add(identity)
+                    continue
                 kept_orig = tuple(group_by_key[k] for k in prev_res["keys"] if k in group_by_key)
                 surviving = _prune_resident_pack(kept_orig, quotes, edge_fn, is_dex=is_dex)
                 if surviving:
@@ -1763,18 +1786,20 @@ class ResidencyPlanner:
                     if now - prev_res["entered_at"] < self.min_residency_seconds and not downgraded_to_shadow:
                         if cur_shadow:
                             locked_shadow.append((identity, bname, surviving, score, is_dex, True, prev_res["entered_at"]))
-                            shadow_res_groups[identity] = strict_group
+                            if not hopeless_pure_cex:
+                                shadow_res_groups[identity] = strict_group
                         else:
                             locked_live.append((identity, bname, surviving, score, is_dex, False, prev_res["entered_at"], extra_inst, promoted_score))
-                            if is_dex:
+                            if is_dex and not hopeless_pure_cex:
                                 live_dex_res_groups[identity] = strict_group
                     else:
                         if cur_shadow:
                             mature_shadow.append((identity, bname, surviving, score, is_dex, True))
-                            shadow_res_groups[identity] = strict_group
+                            if not hopeless_pure_cex:
+                                shadow_res_groups[identity] = strict_group
                         else:
                             mature_live.append((identity, bname, surviving, score, is_dex, False, extra_inst, promoted_score))
-                            if is_dex:
+                            if is_dex and not hopeless_pure_cex:
                                 live_dex_res_groups[identity] = strict_group
                     eligible_identities.add(identity)
                     continue
@@ -1792,6 +1817,9 @@ class ResidencyPlanner:
                 if a_dex and b_dex:
                     continue
                 is_dex = a_dex or b_dex
+                if not is_dex and hopeless_pure_cex:
+                    record_fast_path('s11_ws_prune_hopeless', 'pruned')
+                    continue
                 pack = (b, a) if b_dex else (a, b)
                 if not edge_fn(*pack).any_allowed:
                     continue
@@ -1820,34 +1848,39 @@ class ResidencyPlanner:
                 if not is_shadow:
                     dex_challengers.append((identity, dpack, score, True, False))
                     # 若同币亦具备合法主流 CEX 包，同步录入独立 CEX 候补池，避免 DEX 配额满后将主流大币挡在 CEX 池外。
+                    if not hopeless_pure_cex:
+                        if s3c_plan_fast:
+                            cpack_fb, cscore_fb = _select_cex_pack(
+                                challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg, return_score=True)
+                            if len(cpack_fb) >= 2:
+                                cex_fallback_challengers.append((identity, cpack_fb, cscore_fb, False, False))
+                        else:
+                            cpack_fb = _select_cex_pack(challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg)
+                            if len(cpack_fb) >= 2:
+                                cscore_fb, _ = _pack_score(cpack_fb, quotes, edge_fn, is_dex=False, inst_keys=ik_arg)
+                                cex_fallback_challengers.append((identity, cpack_fb, cscore_fb, False, False))
+                    eligible_identities.add(identity)
+                    continue
+                if not hopeless_pure_cex:
                     if s3c_plan_fast:
-                        cpack_fb, cscore_fb = _select_cex_pack(
+                        cpack, cscore = _select_cex_pack(
                             challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg, return_score=True)
-                        if len(cpack_fb) >= 2:
-                            cex_fallback_challengers.append((identity, cpack_fb, cscore_fb, False, False))
                     else:
-                        cpack_fb = _select_cex_pack(challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg)
-                        if len(cpack_fb) >= 2:
-                            cscore_fb, _ = _pack_score(cpack_fb, quotes, edge_fn, is_dex=False, inst_keys=ik_arg)
-                            cex_fallback_challengers.append((identity, cpack_fb, cscore_fb, False, False))
-                    eligible_identities.add(identity)
-                    continue
-                if s3c_plan_fast:
-                    cpack, cscore = _select_cex_pack(
-                        challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg, return_score=True)
-                else:
-                    cpack = _select_cex_pack(challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg)
-                    cscore = _pack_score(cpack, quotes, edge_fn, is_dex=False, inst_keys=ik_arg)[0] if len(cpack) >= 2 else 0.0
-                if len(cpack) >= 2:
-                    # 只要同组存在合法 live CEX 包，一律直接进入 live CEX 优先通道（绝不被任何 shadow 抢槽）；
-                    # 其影子 DEX 腿统一由末段余槽旁路挂载逻辑按真实连通边与剩余硬顶处理。
-                    cex_challengers.append((identity, cpack, cscore, False, False))
-                    eligible_identities.add(identity)
-                    continue
+                        cpack = _select_cex_pack(challenger_group, quotes, edge_fn, locked_keys=None, inst_keys=ik_arg)
+                        cscore = _pack_score(cpack, quotes, edge_fn, is_dex=False, inst_keys=ik_arg)[0] if len(cpack) >= 2 else 0.0
+                    if len(cpack) >= 2:
+                        # 只要同组存在合法 live CEX 包，一律直接进入 live CEX 优先通道（绝不被任何 shadow 抢槽）；
+                        # 其影子 DEX 腿统一由末段余槽旁路挂载逻辑按真实连通边与剩余硬顶处理。
+                        cex_challengers.append((identity, cpack, cscore, False, False))
+                        eligible_identities.add(identity)
+                        continue
                 shadow_non_pinned = sum(1 for i in dpack if i.market.key not in active_pinned)
                 if shadow_non_pinned <= eff_shadow_cap:
                     dex_challengers.append((identity, dpack, score, True, True))
                     eligible_identities.add(identity)
+                continue
+            if hopeless_pure_cex:
+                record_fast_path('s11_ws_prune_hopeless', 'pruned')
                 continue
             if s3c_plan_fast:
                 cpack, score = _select_cex_pack(

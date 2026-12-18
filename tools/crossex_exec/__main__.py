@@ -125,7 +125,8 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_FAST_PAIR_READ_CTX', 'CROSSEX_FAST_IO_LANE_BUDGET',
                    'CROSSEX_PREWARM_PER_VENUE_CONCURRENCY',
                    'CROSSEX_PREWARM_BINANCE_GAP_S',
-                   'CROSSEX_BITGET_BATCH_OI')
+                   'CROSSEX_BITGET_BATCH_OI',
+                   'CROSSEX_WS_PRUNE_HOPELESS')
     )
 
 

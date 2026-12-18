@@ -139,6 +139,11 @@ def bitget_batch_oi_mode():
     return '0'
 
 
+def ws_prune_hopeless_enabled():
+    """S11 ws_residency 禁止不足 min_venues 的纯 CEX 必败包占槽开关（默认 '0' 关闭；active_pinned 豁免）。"""
+    return os.environ.get('CROSSEX_WS_PRUNE_HOPELESS', '0') != '0'
+
+
 _FAST_PATH_STATS_LOCK = threading.Lock()
 _FAST_PATH_STATS = {}
 _FAST_PATH_MAX_FEATURES = 64
