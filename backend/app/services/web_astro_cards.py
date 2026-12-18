@@ -19,7 +19,6 @@ import json
 import logging
 import os
 import secrets
-import sqlite3
 import time
 from typing import Any
 from uuid import uuid4
@@ -739,46 +738,46 @@ class WebAstroCardService:
     ) -> None:
         now_ms = int(time.time() * 1000)
         async with self._db_lock:
-            try:
-                await self.db.execute(
-                    """
-                    INSERT INTO astro_card_ops(
-                      id, idempotency_key, created_at_ms, updated_at_ms, source,
-                      session_hash_prefix, client_ip, browser_label, card_id, card_name,
-                      pair_type, kind, risk_level, risk_flag_codes, holding_at_write,
-                      diff_json, diff_hash, before_fp, after_fp, status, error_code, message
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitting', '', '')
-                    """,
-                    (
-                        op_id,
-                        idempotency_key,
-                        now_ms,
-                        now_ms,
-                        source,
-                        session_hash[:8],
-                        client_ip[:64],
-                        browser_label[:80],
-                        card_id,
-                        card_name,
-                        pair_type,
-                        kind,
-                        risk_level,
-                        json.dumps(list(risk_flag_codes), ensure_ascii=False),
-                        1 if holding_at_write else 0,
-                        json.dumps(diff, ensure_ascii=False),
-                        diff_hash,
-                        before_fp,
-                        after_fp,
-                    ),
-                )
-                await self.db.commit()
-            except sqlite3.IntegrityError:
-                await self.db.rollback()
-                raise WebAstroConflictError(
-                    409,
-                    "IDEMPOTENCY_CONFLICT",
-                    "检测到同幂等键并发提交，请刷新卡片状态后核实",
-                ) from None
+            cursor = await self.db.execute(
+                """
+                INSERT INTO astro_card_ops(
+                  id, idempotency_key, created_at_ms, updated_at_ms, source,
+                  session_hash_prefix, client_ip, browser_label, card_id, card_name,
+                  pair_type, kind, risk_level, risk_flag_codes, holding_at_write,
+                  diff_json, diff_hash, before_fp, after_fp, status, error_code, message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'submitting', '', '')
+                ON CONFLICT(idempotency_key) DO NOTHING
+                """,
+                (
+                    op_id,
+                    idempotency_key,
+                    now_ms,
+                    now_ms,
+                    source,
+                    session_hash[:8],
+                    client_ip[:64],
+                    browser_label[:80],
+                    card_id,
+                    card_name,
+                    pair_type,
+                    kind,
+                    risk_level,
+                    json.dumps(list(risk_flag_codes), ensure_ascii=False),
+                    1 if holding_at_write else 0,
+                    json.dumps(diff, ensure_ascii=False),
+                    diff_hash,
+                    before_fp,
+                    after_fp,
+                ),
+            )
+            inserted = int(cursor.rowcount or 0)
+            await self.db.commit()
+        if inserted == 0:
+            raise WebAstroConflictError(
+                409,
+                "IDEMPOTENCY_CONFLICT",
+                "检测到同幂等键并发提交，请刷新卡片状态后核实",
+            )
 
     async def _update_op_status(
         self,

@@ -9,6 +9,7 @@ vi.mock("../src/pages/GateTwapPage", () => ({ GateTwapPage: () => <div>Gate TWAP
 vi.mock("../src/pages/LiveExecPage", () => ({ LiveExecPage: () => <div>实盘页面测试</div> }));
 vi.mock("../src/pages/OptionsPutPage", () => ({ OptionsPutPage: () => <div>期权雷达测试</div> }));
 vi.mock("../src/pages/TriagePage", () => ({ TriagePage: () => <div>半自动研判测试</div> }));
+vi.mock("../src/pages/AstroCardsPage", () => ({ AstroCardsPage: () => <div>Astro 卡片测试</div> }));
 
 import { AppShell } from "../src/components/AppShell";
 
@@ -16,6 +17,7 @@ const navigationOrderStorageKey = "taoli1:navigation-order.v1";
 const defaultNavigationOrder = [
   "dashboard",
   "triage",
+  "astro-cards",
   "funding",
   "options-put",
   "instrument",
@@ -241,7 +243,7 @@ describe("AppShell", () => {
     await userEvent.click(screen.getByRole("button", { name: "保存菜单顺序" }));
 
     expect(JSON.parse(window.localStorage.getItem(navigationOrderStorageKey) ?? "[]")).toEqual(defaultNavigationOrder);
-    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "半自动研判", "资金费率套利", "期权雷达"]);
+    expect(visibleMenuLabels().slice(0, 4)).toEqual(["实时机会", "半自动研判", "Astro 卡片", "资金费率套利"]);
     expect(visibleMenuLabels().slice(-2)).toEqual(["账户连接", "参数与告警"]);
     expect(visibleMenuLabels()).not.toContain("告警历史");
   });
