@@ -26,6 +26,9 @@ interface AstroCardConfirmModalProps {
   onSuccess: (res: WebAstroCardCommitResponse) => void;
   onCardSynced?: (card: WebAstroCard) => void;
   onPreviewReplaced?: (nextPreview: WebAstroCardPreviewResponse) => void;
+  onDeleted?: (cardId: string) => void;
+  onUnknownOp?: (cardId: string, opId: string) => void;
+  onAfterDeleteRejected?: () => void;
 }
 
 export function AstroCardConfirmModal({
@@ -37,6 +40,9 @@ export function AstroCardConfirmModal({
   onSuccess,
   onCardSynced,
   onPreviewReplaced,
+  onDeleted,
+  onUnknownOp,
+  onAfterDeleteRejected,
 }: AstroCardConfirmModalProps) {
   const { token } = theme.useToken();
   const [confirmAck, setConfirmAck] = useState(false);
@@ -90,7 +96,7 @@ export function AstroCardConfirmModal({
       }
     }, 250);
     return () => window.clearInterval(timer);
-  }, [open, preview?.preview_token, preview?.card_id]);
+  }, [open, preview?.preview_token, preview?.card_id, preview?.kind]);
 
   const diffColumns: ColumnsType<WebAstroDiffItem> = useMemo(
     () => [
@@ -111,7 +117,12 @@ export function AstroCardConfirmModal({
         dataIndex: "after",
         key: "after",
         render: (val: string, row) => (
-          <Typography.Text strong style={{ color: row.direction === "loosen" ? token.colorError : token.colorPrimary }}>
+          <Typography.Text
+            strong
+            style={{
+              color: row.direction === "loosen" || row.direction === "delete" ? token.colorError : token.colorPrimary,
+            }}
+          >
             {val}
             {row.unit && !val.endsWith(row.unit) && val !== "不自动" ? ` ${row.unit}` : ""}
           </Typography.Text>
@@ -137,7 +148,7 @@ export function AstroCardConfirmModal({
               color={
                 row.direction === "tighten"
                   ? "green"
-                  : row.direction === "loosen"
+                  : row.direction === "loosen" || row.direction === "delete"
                     ? "red"
                     : "default"
               }
@@ -146,11 +157,13 @@ export function AstroCardConfirmModal({
                 ? "收紧"
                 : row.direction === "loosen"
                   ? "放宽/放大"
-                  : row.direction === "enable"
-                    ? "开启"
-                    : row.direction === "disable"
-                      ? "关闭"
-                      : "调整"}
+                  : row.direction === "delete"
+                    ? "永久删除"
+                    : row.direction === "enable"
+                      ? "开启"
+                      : row.direction === "disable"
+                        ? "关闭"
+                        : "调整"}
             </Tag>
           </Space>
         ),
@@ -161,13 +174,16 @@ export function AstroCardConfirmModal({
 
   if (!preview) return null;
 
+  const isDelete = preview.kind === "delete";
+  const deleteBlocked = isDelete && (Boolean(preview.allow_delete_card_blocked) || !preview.preview_token);
+  const isBlocked = Boolean(preview.allow_enable_live_blocked || deleteBlocked);
   const riskMeta = riskLevelMeta(preview.risk_level);
   const nameMatches = !preview.requires_card_name || cardNameInput.trim() === preview.card_name.trim();
   const ackMatches = !preview.requires_ack || confirmAck;
   const immMatches = !preview.requires_immediate_exec_ack || immediateAck;
   const canSubmit =
     preview.changed &&
-    !preview.allow_enable_live_blocked &&
+    !isBlocked &&
     !conflictCard &&
     !unknownOpId &&
     remainingCooldown <= 0 &&
@@ -204,6 +220,10 @@ export function AstroCardConfirmModal({
         }
         if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
           setUnknownOpId(err.opId);
+          onUnknownOp?.(preview.card_id, err.opId);
+        }
+        if (isDelete && err.status === 502) {
+          onAfterDeleteRejected?.();
         }
       } else {
         setErrorMsg(err instanceof Error ? err.message : "提交失败");
@@ -227,6 +247,10 @@ export function AstroCardConfirmModal({
       onCardSynced?.(next.card);
       onPreviewReplaced?.(next);
     } catch (err: unknown) {
+      if (err instanceof AstroCardApiError && err.conflictCard) {
+        setConflictCard(err.conflictCard);
+        onCardSynced?.(err.conflictCard);
+      }
       setErrorMsg(err instanceof Error ? err.message : "重新预览失败");
     } finally {
       setRepreviewing(false);
@@ -240,12 +264,18 @@ export function AstroCardConfirmModal({
     try {
       const rec = await reconcileWebAstroOp(unknownOpId);
       setReconcileNote(`对账结果：${rec.status} — ${rec.message}`);
-      if (rec.card) {
+      if (rec.deleted) {
+        onDeleted?.(rec.card_id);
+      } else if (rec.card) {
         onCardSynced?.(rec.card);
       }
       setUnknownOpId(null);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : "只读对账失败");
+      if (err instanceof AstroCardApiError && err.code === "RECONCILE_INCONCLUSIVE") {
+        setErrorMsg("远端返回异常空列表，暂无法确认删卡结果（op 保持未决），请稍后重试对账");
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "只读对账失败");
+      }
     } finally {
       setReconciling(false);
     }
@@ -259,8 +289,12 @@ export function AstroCardConfirmModal({
       destroyOnClose
       title={
         <Space size={8} wrap>
-          <span>变更确认 · {preview.card_name}</span>
-          <Tag color={riskMeta.color}>{riskMeta.label}</Tag>
+          <span>{isDelete ? `永久删除卡片 · ${preview.card_name}` : `变更确认 · ${preview.card_name}`}</span>
+          {isDelete ? (
+            <Tag color="red">L3 不可逆</Tag>
+          ) : (
+            <Tag color={riskMeta.color}>{riskMeta.label}</Tag>
+          )}
           {preview.card.holding ? <Tag color="orange">当前有持仓</Tag> : null}
         </Space>
       }
@@ -287,16 +321,35 @@ export function AstroCardConfirmModal({
             >
               {remainingCooldown > 0
                 ? `等待冷却 (${remainingCooldown}s)`
-                : preview.risk_level === "L3"
-                  ? "确认写入实盘"
-                  : "确认提交"}
+                : isDelete
+                  ? "永久删除卡片"
+                  : preview.risk_level === "L3"
+                    ? "确认写入实盘"
+                    : "确认提交"}
             </Button>
           )}
         </Space>
       }
     >
       <Space direction="vertical" size={12} style={{ width: "100%" }}>
-        {preview.summary_bullets.length > 0 ? (
+        {isDelete ? (
+          <Alert
+            type="error"
+            showIcon
+            message="高危不可逆警告：永久删除 Astro 卡片"
+            description={
+              preview.summary_bullets.length > 0 ? (
+                <ul style={{ margin: "4px 0 0 16px", padding: 0 }}>
+                  {preview.summary_bullets.map((b, idx) => (
+                    <li key={idx}>{b}</li>
+                  ))}
+                </ul>
+              ) : (
+                "删除后卡片将立即从 Astro 永久移除且无法自动恢复；提交前服务端将在锁内无缓存复核暂停态与双腿严格空仓。"
+              )
+            }
+          />
+        ) : preview.summary_bullets.length > 0 ? (
           <Alert
             type={preview.risk_level === "L3" ? "error" : preview.risk_level === "L2" ? "warning" : "info"}
             showIcon
@@ -317,6 +370,18 @@ export function AstroCardConfirmModal({
             showIcon
             message="服务端未放行网页端开启实盘"
             description="当前 WEB_ASTRO_ALLOW_ENABLE_LIVE=false，仅允许看卡、调参与刹车（禁开/停用）。"
+          />
+        ) : null}
+
+        {deleteBlocked ? (
+          <Alert
+            type="error"
+            showIcon
+            message="当前服务端策略阻断删卡提交"
+            description={
+              preview.risk_reasons.find((r) => r.includes("WEB_ASTRO_ALLOW_DELETE_CARD") || r.includes("只读")) ||
+              "服务端未开启 WEB_ASTRO_ALLOW_DELETE_CARD 开关或当前处于只读模式，仅展示安全预览，禁止提交删除。"
+            }
           />
         ) : null}
 
@@ -361,9 +426,11 @@ export function AstroCardConfirmModal({
           </div>
         ) : null}
 
-        {preview.requires_ack ? (
+        {preview.requires_ack && !isBlocked ? (
           <Checkbox checked={confirmAck} onChange={(e) => setConfirmAck(e.target.checked)}>
-            我已知晓该卡片当前处于运行可开仓态，并核对过上述参数差异
+            {isDelete
+              ? "我已确认该卡片已暂停且双腿持仓为 0，知晓永久删除不可逆"
+              : "我已知晓该卡片当前处于运行可开仓态，并核对过上述参数差异"}
           </Checkbox>
         ) : null}
 
@@ -375,16 +442,21 @@ export function AstroCardConfirmModal({
           </Checkbox>
         ) : null}
 
-        {preview.requires_card_name && !preview.allow_enable_live_blocked ? (
+        {preview.requires_card_name && !isBlocked ? (
           <div>
             <Typography.Text strong style={{ display: "block", marginBottom: 4 }}>
-              L3 高危确认：请手动输入卡片名称「{preview.card_name}」（禁止粘贴）
+              {isDelete
+                ? `L3 删除确认：请手动输入卡片名称「${preview.card_name}」（禁止粘贴/拖放）`
+                : `L3 高危确认：请手动输入卡片名称「${preview.card_name}」（禁止粘贴）`}
             </Typography.Text>
             <Input
               aria-label="L3确认卡片名称"
+              autoComplete="off"
               placeholder={`请输入 ${preview.card_name}`}
               value={cardNameInput}
               onPaste={(e) => e.preventDefault()}
+              onDrop={(e) => e.preventDefault()}
+              onDragOver={(e) => e.preventDefault()}
               onChange={(e) => setCardNameInput(e.target.value)}
             />
           </div>

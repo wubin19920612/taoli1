@@ -29,15 +29,23 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
+  AstroCardApiError,
+  previewWebAstroCard,
   updateWebAstroSwitch,
   type WebAstroCard,
   type WebAstroCardCommitResponse,
   type WebAstroCardParamChangesInput,
+  type WebAstroCardPreviewResponse,
 } from "../api/astroCards";
+import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
-import { AstroCardsGrid } from "../components/astro/AstroCardsGrid";
+import {
+  AstroCardsGrid,
+  type GridColsMode,
+  type GridDensityMode,
+} from "../components/astro/AstroCardsGrid";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
 import { astroCardsStore, useAstroCardsStore } from "../stores/astroCardsStore";
 
@@ -55,6 +63,10 @@ type ViewMode = "grid" | "table";
 
 const VIEW_STORAGE_KEY = "taoli1:astro-cards-view.v1";
 const PINNED_STORAGE_KEY = "taoli1:astro-cards-pinned.v1";
+const COLS_STORAGE_KEY = "taoli1:astro-cards-cols.v1";
+const DENSITY_STORAGE_KEY = "taoli1:astro-cards-density.v1";
+const VALID_GRID_COLS = new Set<GridColsMode>(["auto", "3", "4", "5", "6"]);
+const VALID_GRID_DENSITY = new Set<GridDensityMode>(["normal", "compact", "dense"]);
 
 function loadInitialViewMode(): ViewMode {
   try {
@@ -64,6 +76,32 @@ function loadInitialViewMode(): ViewMode {
     // ignore storage errors
   }
   return "grid";
+}
+
+function loadInitialGridCols(): GridColsMode {
+  try {
+    const raw = window.localStorage.getItem(COLS_STORAGE_KEY);
+    if (raw && VALID_GRID_COLS.has(raw as GridColsMode)) return raw as GridColsMode;
+  } catch {
+    // ignore storage errors
+  }
+  return "auto";
+}
+
+function loadInitialGridDensity(): GridDensityMode {
+  try {
+    const raw = window.localStorage.getItem(DENSITY_STORAGE_KEY);
+    if (raw && VALID_GRID_DENSITY.has(raw as GridDensityMode)) return raw as GridDensityMode;
+  } catch {
+    // ignore storage errors
+  }
+  return "normal";
+}
+
+function defaultDensityForCols(cols: GridColsMode): GridDensityMode {
+  if (cols === "5") return "compact";
+  if (cols === "6") return "dense";
+  return "normal";
 }
 
 function loadPinnedIds(): Set<string> {
@@ -91,16 +129,30 @@ export function AstroCardsPage() {
   const [exchangeFilter, setExchangeFilter] = useState<string | undefined>(undefined);
   const [sortMode, setSortMode] = useState<SortMode>("risk");
   const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
+  const [gridCols, setGridCols] = useState<GridColsMode>(loadInitialGridCols);
+  const [gridDensity, setGridDensity] = useState<GridDensityMode>(loadInitialGridDensity);
+  const [isWideViewport, setIsWideViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 680 : true
+  );
   const [pinnedIds, setPinnedIds] = useState<Set<string>>(loadPinnedIds);
   const [hideEmptyPaused, setHideEmptyPaused] = useState(false);
 
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
   const [editCard, setEditCard] = useState<WebAstroCard | null>(null);
   const [editInitialPatch, setEditInitialPatch] = useState<Partial<WebAstroCardParamChangesInput> | null>(null);
+  const [deletePreview, setDeletePreview] = useState<WebAstroCardPreviewResponse | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const deleteBusyRef = useRef(false);
   const [opsOpen, setOpsOpen] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
   const [enableSwitchModalOpen, setEnableSwitchModalOpen] = useState(false);
   const deepLinkAppliedRef = useRef(false);
+
+  useEffect(() => {
+    const onResize = () => setIsWideViewport(window.innerWidth >= 680);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const handleViewModeChange = (next: ViewMode) => {
     setViewMode(next);
@@ -109,6 +161,80 @@ export function AstroCardsPage() {
     } catch {
       // ignore storage errors
     }
+  };
+
+  const handleGridColsChange = (next: GridColsMode) => {
+    const linked = defaultDensityForCols(next);
+    setGridCols(next);
+    setGridDensity(linked);
+    try {
+      window.localStorage.setItem(COLS_STORAGE_KEY, next);
+      window.localStorage.setItem(DENSITY_STORAGE_KEY, linked);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleGridDensityChange = (next: GridDensityMode) => {
+    setGridDensity(next);
+    try {
+      window.localStorage.setItem(DENSITY_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleRequestDelete = async (card: WebAstroCard) => {
+    if (!card.id || deleteBusyRef.current || deletePreview !== null) return;
+    deleteBusyRef.current = true;
+    setDeleteBusy(true);
+    try {
+      const prev = await previewWebAstroCard(card.id, { kind: "delete" });
+      setDeletePreview(prev);
+    } catch (err: unknown) {
+      if (err instanceof AstroCardApiError) {
+        if (err.conflictCard) {
+          astroCardsStore.replaceCard(err.conflictCard);
+        }
+        message.error(err.message);
+      } else {
+        message.error(err instanceof Error ? err.message : "预览删卡失败");
+      }
+    } finally {
+      deleteBusyRef.current = false;
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleCardDeleted = (cardId: string) => {
+    if (!cardId) return;
+    astroCardsStore.removeCard(cardId);
+    setDetailCardId((prev) => (prev === cardId ? null : prev));
+    setEditCard((prev) => {
+      if (prev?.id === cardId) {
+        setEditInitialPatch(null);
+        return null;
+      }
+      return prev;
+    });
+    setDeletePreview((prev) => (prev?.card_id === cardId ? null : prev));
+    setPinnedIds((prev) => {
+      if (!prev.has(cardId)) return prev;
+      const next = new Set(prev);
+      next.delete(cardId);
+      try {
+        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(Array.from(next)));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+    void astroCardsStore.refresh({ silent: true, force: true });
+  };
+
+  const handleDeleteUnknown = (cardId: string, opId: string) => {
+    // 绝不乐观移除，原地标未决引导同步对账
+    astroCardsStore.markCardUnknown(cardId, opId);
   };
 
   const handleTogglePin = (cardId: string) => {
@@ -495,6 +621,35 @@ export function AstroCardsPage() {
                   隐藏空仓暂停卡
                 </Typography.Text>
               </Space>
+              {viewMode === "grid" && isWideViewport ? (
+                <>
+                  <Segmented
+                    size="small"
+                    aria-label="每行列数"
+                    value={gridCols}
+                    onChange={(v) => handleGridColsChange(v as GridColsMode)}
+                    options={[
+                      { value: "auto", label: "自动" },
+                      { value: "3", label: "3列" },
+                      { value: "4", label: "4列" },
+                      { value: "5", label: "5列" },
+                      { value: "6", label: "6列" },
+                    ]}
+                  />
+                  <Select
+                    size="small"
+                    aria-label="卡片缩放"
+                    style={{ width: 116 }}
+                    value={gridDensity}
+                    onChange={(v) => handleGridDensityChange(v as GridDensityMode)}
+                    options={[
+                      { value: "normal", label: "100% 标准" },
+                      { value: "compact", label: "90% 紧凑" },
+                      { value: "dense", label: "80% 超密" },
+                    ]}
+                  />
+                </>
+              ) : null}
               <Segmented
                 size="small"
                 aria-label="视图切换"
@@ -581,6 +736,19 @@ export function AstroCardsPage() {
             ) : null}
           </div>
 
+          {stateFilter === "unresolved" && filteredCards.length === 0 && snap.unknownCardIds.length > 0 ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={`当前列表未展示已移除或不可见的未决卡片（共 ${snap.unknownCardIds.length} 条待对账记录），请打开审计与对账抽屉完成同步对账`}
+              action={
+                <Button size="small" type="primary" danger onClick={() => setOpsOpen(true)}>
+                  打开审计抽屉对账
+                </Button>
+              }
+            />
+          ) : null}
+
           {viewMode === "grid" ? (
             <AstroCardsGrid
               cards={filteredCards}
@@ -589,10 +757,15 @@ export function AstroCardsPage() {
               highlightCardId={detailCardId}
               pinnedIds={pinnedIds}
               fetchedAtMs={snap.fetchedAtMs}
+              gridCols={gridCols}
+              gridDensity={gridDensity}
+              externalBusy={deleteBusy || deletePreview !== null}
               onTogglePin={handleTogglePin}
               onEditCard={(card, patch) => openEditModal(card, patch ?? null)}
               onInspectCard={(card) => setDetailCardId(card.id)}
               onCardMutated={(card) => astroCardsStore.replaceCard(card)}
+              onRequestDeleteCard={handleRequestDelete}
+              onCardDeleted={handleCardDeleted}
               onOpenOps={() => setOpsOpen(true)}
             />
           ) : (
@@ -614,9 +787,36 @@ export function AstroCardsPage() {
         open={detailCard !== null}
         card={detailCard}
         switchStatus={sw}
+        deleteBusy={deleteBusy}
         onClose={() => setDetailCardId(null)}
         onEdit={(card) => openEditModal(card, null)}
+        onDelete={(card) => void handleRequestDelete(card)}
         onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+        onCardDeleted={handleCardDeleted}
+      />
+
+      <AstroCardConfirmModal
+        open={deletePreview !== null}
+        preview={deletePreview}
+        onCancel={() => setDeletePreview(null)}
+        onPreviewReplaced={(nextPrev) => setDeletePreview(nextPrev)}
+        onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+        onDeleted={handleCardDeleted}
+        onUnknownOp={handleDeleteUnknown}
+        onAfterDeleteRejected={() => void astroCardsStore.refresh({ silent: true, force: true })}
+        onSuccess={(res) => {
+          const targetId = res.deleted_card_id || deletePreview?.card_id || "";
+          if (res.deleted && targetId) {
+            handleCardDeleted(targetId);
+          } else {
+            setDeletePreview(null);
+          }
+          if (res.warning) {
+            message.warning(res.warning, 6);
+          } else {
+            message.success("卡片已从 Astro 永久删除");
+          }
+        }}
       />
 
       <AstroCardEditModal
@@ -646,6 +846,7 @@ export function AstroCardsPage() {
         open={opsOpen}
         onClose={() => setOpsOpen(false)}
         onCardSynced={(card) => astroCardsStore.replaceCard(card)}
+        onCardDeleted={handleCardDeleted}
       />
 
       <Modal

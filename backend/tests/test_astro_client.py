@@ -271,3 +271,83 @@ async def test_list_pairs_explains_ssl_certificate_errors() -> None:
     assert "Astro TLS 证书校验失败" in exc_info.value.message
     assert "ASTRO_VERIFY_TLS=false" in exc_info.value.message
     assert "ASTRO_CA_BUNDLE" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_delete_pair_sends_minimal_signed_payload_and_clears_cache() -> None:
+    captured: dict[str, object] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["body"] = request.content.decode("utf-8")
+        return httpx.Response(200, json={"code": 0, "message": "pair deleted"})
+
+    client = AstroSdkClient(
+        AstroSdkConfig(
+            base_url="https://astro.example",
+            admin_prefix="admin",
+            api_key="secret-key",
+            verify_tls=False,
+        ),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    client._pairs_cache = [{"id": "Ab12Cd34Ef", "name": "BTC"}]
+
+    result = await client.delete_pair("  Ab12Cd34Ef  ")
+
+    assert result["code"] == 0
+    assert captured["path"] == "/admin/api/config/sdk-update-pair"
+    assert captured["body"] == '{"action":"delete","pair":{"id":"Ab12Cd34Ef"}}'
+    assert client._pairs_cache is None
+
+
+@pytest.mark.asyncio
+async def test_delete_pair_rejects_empty_id_without_network_call() -> None:
+    called = 0
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called += 1
+        return httpx.Response(200, json={"code": 0})
+
+    client = AstroSdkClient(
+        AstroSdkConfig(
+            base_url="https://astro.example",
+            admin_prefix="admin",
+            api_key="secret-key",
+        ),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    for bad_id in ("", "   ", None):
+        with pytest.raises(ValueError, match="non-empty"):
+            await client.delete_pair(bad_id)  # type: ignore[arg-type]
+    assert called == 0
+
+
+@pytest.mark.asyncio
+async def test_mutate_pair_http200_negative_code_sets_astro_code_without_breaking_explicitly_rejected() -> None:
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": -1, "message": "pair id not found for delete"})
+
+    client = AstroSdkClient(
+        AstroSdkConfig(
+            base_url="https://astro.example",
+            admin_prefix="admin",
+            api_key="secret-key",
+        ),
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    with pytest.raises(AstroClientError) as exc_del:
+        await client.delete_pair("card-404")
+    assert exc_del.value.astro_code == -1
+    assert exc_del.value.status_code == 502
+    assert exc_del.value.has_response_body is False
+    assert exc_del.value.explicitly_rejected is False
+
+    # update_pair 遇到同响应保持原 explicitly_rejected=False 语义
+    with pytest.raises(AstroClientError) as exc_upd:
+        await client.update_pair({"id": "card-404", "name": "BTC"})
+    assert exc_upd.value.astro_code == -1
+    assert exc_upd.value.explicitly_rejected is False

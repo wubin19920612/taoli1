@@ -10,11 +10,19 @@ import httpx
 
 
 class AstroClientError(RuntimeError):
-    def __init__(self, message: str, status_code: int = 502, *, has_response_body: bool = False):
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        *,
+        has_response_body: bool = False,
+        astro_code: int | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.has_response_body = has_response_body
+        self.astro_code = astro_code
 
     @property
     def explicitly_rejected(self) -> bool:
@@ -115,11 +123,21 @@ class AstroSdkClient:
     async def update_pair(self, pair: dict[str, Any]) -> dict[str, Any]:
         return await self._mutate_pair("update", pair)
 
+    async def delete_pair(self, card_id: str) -> dict[str, Any]:
+        clean_id = card_id.strip() if isinstance(card_id, str) else ""
+        if not clean_id:
+            raise ValueError("card_id must be a non-empty string")
+        return await self._mutate_pair("delete", {"id": clean_id})
+
     async def _mutate_pair(self, action: str, pair: dict[str, Any]) -> dict[str, Any]:
         try:
             response = await self._post(self.config.list_path, {"action": action, "pair": pair})
-            if response.get("code") != 0:
-                raise AstroClientError(response.get("message", f"Astro {action} request failed"))
+            code = response.get("code")
+            if code != 0:
+                raise AstroClientError(
+                    response.get("message", f"Astro {action} request failed"),
+                    astro_code=code if type(code) is int else None,
+                )
             return response
         finally:
             self._pairs_cache = None

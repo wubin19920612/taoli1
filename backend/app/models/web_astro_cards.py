@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CardToggleField = Literal["status", "disableOpen", "disableClose"]
 CardRiskLevel = Literal["L0", "L1", "L2", "L3"]
@@ -21,7 +21,7 @@ OpStatus = Literal[
     "not_applied",
     "diverged",
 ]
-OpKind = Literal["control", "params", "switch", "reconcile"]
+OpKind = Literal["control", "params", "switch", "reconcile", "delete"]
 OpSource = Literal["web", "web_l0", "mobile_kill"]
 ConditionInput = float | Literal["Infinity", "-Infinity"]
 
@@ -141,6 +141,8 @@ class WebAstroCard(BaseModel):
     config_fingerprint: str = ""
     has_unresolved_op: bool = False
     unresolved_op_id: str | None = None
+    delete_eligible: bool = False
+    delete_block_reason: str = ""
 
     # 数据质量
     snapshot_age_s: float | None = None
@@ -157,6 +159,8 @@ class WebAstroSwitchStatus(BaseModel):
     dry_run_only: bool
     single_worker_ok: bool
     allow_enable_live: bool
+    allow_delete_card: bool = False
+    delete_effective: bool = False
     max_leverage: int
     large_cap_usdt: float
     est_mmr_pct: float
@@ -225,21 +229,27 @@ class WebAstroDiffItem(BaseModel):
     raw_after: str | None = None
     ratio_multiplier: float | None = None
     unit: str = ""
-    direction: Literal["tighten", "loosen", "neutral", "enable", "disable"] = "neutral"
+    direction: Literal["tighten", "loosen", "neutral", "enable", "disable", "delete"] = "neutral"
 
 
 class WebAstroCardPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["control", "params"]
+    kind: Literal["control", "params", "delete"]
     toggle: WebAstroCardToggleInput | None = None
     changes: WebAstroCardParamChangesInput | None = None
+
+    @model_validator(mode="after")
+    def _validate_delete_preview(self) -> "WebAstroCardPreviewRequest":
+        if self.kind == "delete" and (self.toggle is not None or self.changes is not None):
+            raise ValueError("删除卡片预览不得携带 toggle 或 changes 参数")
+        return self
 
 
 class WebAstroCardPreviewResponse(BaseModel):
     card_id: str
     card_name: str
-    kind: Literal["control", "params"]
+    kind: Literal["control", "params", "delete"]
     changed: bool
     diff: list[WebAstroDiffItem] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -253,6 +263,7 @@ class WebAstroCardPreviewResponse(BaseModel):
     requires_card_name: bool = False
     requires_immediate_exec_ack: bool = False
     allow_enable_live_blocked: bool = False
+    allow_delete_card_blocked: bool = False
     is_l0_brake: bool = False
     preview_token: str | None = None
     token_issued_at_ms: int | None = None
@@ -263,7 +274,7 @@ class WebAstroCardPreviewResponse(BaseModel):
 class WebAstroCardCommitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    kind: Literal["control", "params"]
+    kind: Literal["control", "params", "delete"]
     idempotency_key: str = Field(..., min_length=8, max_length=128)
     preview_token: str | None = Field(default=None, max_length=2048)
     toggle: WebAstroCardToggleInput | None = None
@@ -273,6 +284,19 @@ class WebAstroCardCommitRequest(BaseModel):
     confirm_ack: bool = False
     immediate_exec_ack: bool = False
 
+    @model_validator(mode="after")
+    def _validate_delete_commit(self) -> "WebAstroCardCommitRequest":
+        if self.kind == "delete":
+            if self.toggle is not None or self.changes is not None or self.expected_value is not None:
+                raise ValueError("删除卡片提交不得携带 toggle、changes 或 expected_value")
+            if not isinstance(self.preview_token, str) or not self.preview_token.strip():
+                raise ValueError("删除卡片提交必须携带 preview_token")
+            if not isinstance(self.confirm_card_name, str) or not self.confirm_card_name.strip():
+                raise ValueError("删除卡片提交必须手动输入卡片名称（confirm_card_name）")
+            if self.confirm_ack is not True:
+                raise ValueError("删除卡片提交必须勾选不可逆风险确认（confirm_ack=true）")
+        return self
+
 
 class WebAstroCardCommitResponse(BaseModel):
     ok: bool = True
@@ -281,6 +305,8 @@ class WebAstroCardCommitResponse(BaseModel):
     status: OpStatus
     warning: str | None = None
     card: WebAstroCard | None = None
+    deleted: bool = False
+    deleted_card_id: str | None = None
 
 
 class WebAstroCardOpRecord(BaseModel):
@@ -318,6 +344,7 @@ class WebAstroCardReconcileResponse(BaseModel):
     status: Literal["confirmed", "not_applied", "diverged"]
     message: str
     card: WebAstroCard | None = None
+    deleted: bool = False
 
 
 class WebAstroSwitchUpdateRequest(BaseModel):

@@ -4,6 +4,7 @@ import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 
 import {
+  AstroCardApiError,
   fetchWebAstroOps,
   reconcileWebAstroOp,
   type WebAstroCard,
@@ -14,9 +15,10 @@ interface AstroCardOpsDrawerProps {
   open: boolean;
   onClose: () => void;
   onCardSynced?: (card: WebAstroCard) => void;
+  onCardDeleted?: (cardId: string) => void;
 }
 
-export function AstroCardOpsDrawer({ open, onClose, onCardSynced }: AstroCardOpsDrawerProps) {
+export function AstroCardOpsDrawer({ open, onClose, onCardSynced, onCardDeleted }: AstroCardOpsDrawerProps) {
   const [ops, setOps] = useState<WebAstroCardOpRecord[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
@@ -50,10 +52,18 @@ export function AstroCardOpsDrawer({ open, onClose, onCardSynced }: AstroCardOps
     try {
       const res = await reconcileWebAstroOp(opId);
       setBanner(`对账完成（${res.status}）：${res.message}`);
-      if (res.card) onCardSynced?.(res.card);
+      if (res.deleted) {
+        onCardDeleted?.(res.card_id);
+      } else if (res.card) {
+        onCardSynced?.(res.card);
+      }
       await load(statusFilter);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : "只读对账失败");
+      if (err instanceof AstroCardApiError && err.code === "RECONCILE_INCONCLUSIVE") {
+        setErrorMsg("远端返回异常空列表，暂无法确认删卡结果（op 保持未决），请稍后重试对账");
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "只读对账失败");
+      }
     } finally {
       setReconcilingId(null);
     }
@@ -69,10 +79,17 @@ export function AstroCardOpsDrawer({ open, onClose, onCardSynced }: AstroCardOps
     {
       title: "卡片 / 类型",
       key: "card",
-      width: 150,
+      width: 165,
       render: (_, r) => (
-        <Space direction="vertical" size={0}>
-          <strong>{r.card_name || r.card_id || "全局开关"}</strong>
+        <Space direction="vertical" size={2}>
+          <Space size={4} wrap>
+            <strong>{r.card_name || r.card_id || "全局开关"}</strong>
+            {r.kind === "delete" ? (
+              <Tag color="red" style={{ margin: 0, fontSize: 11 }}>
+                删卡
+              </Tag>
+            ) : null}
+          </Space>
           <Typography.Text type="secondary" style={{ fontSize: 11 }}>
             {r.kind} · {r.source} · {r.browser_label || "web"}
           </Typography.Text>

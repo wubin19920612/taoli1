@@ -23,9 +23,11 @@ import {
 import { getFeatures, getFloatingWatchSettings } from "../api/client";
 import { AppShell } from "../components/AppShell";
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
+import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
 import {
   buildTriageUrlForCard,
   computeRealOpenSpreadPct,
+  resolveDeleteActionState,
 } from "../components/astro/AstroCardFormatters";
 import { astroCardsStore } from "../stores/astroCardsStore";
 import { AstroCardsPage } from "./AstroCardsPage";
@@ -79,6 +81,8 @@ function makeSwitch(overrides?: Partial<WebAstroSwitchStatus>): WebAstroSwitchSt
     dry_run_only: false,
     single_worker_ok: true,
     allow_enable_live: true,
+    allow_delete_card: true,
+    delete_effective: true,
     max_leverage: 10,
     large_cap_usdt: 5000,
     est_mmr_pct: 1.0,
@@ -179,6 +183,8 @@ function makeCard(overrides?: Partial<WebAstroCard>): WebAstroCard {
     config_fingerprint: "fp-card-1",
     has_unresolved_op: false,
     unresolved_op_id: null,
+    delete_eligible: true,
+    delete_block_reason: "",
     snapshot_age_s: 2,
     cache_age_ms: 1500,
     stale: false,
@@ -191,6 +197,9 @@ function makeCard(overrides?: Partial<WebAstroCard>): WebAstroCard {
 describe("AstroCardsStore & AstroCardsPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(commitWebAstroCard).mockReset();
+    vi.mocked(previewWebAstroCard).mockReset();
+    vi.mocked(reconcileWebAstroOp).mockReset();
     astroCardsStore.resetForTest();
     window.localStorage.clear();
     vi.mocked(getFeatures).mockResolvedValue({ disabled: [] });
@@ -853,5 +862,447 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       card: cardA,
     });
     expect(await screen.findByText(/变更确认 · AAA/)).toBeTruthy();
+  });
+
+  it("resolveDeleteActionState 全分支优先级校验", () => {
+    const base = makeCard({ id: "c-1", delete_eligible: true, delete_block_reason: "" });
+    const swOk = makeSwitch({ allow_delete_card: true, delete_effective: true, effective: true, dry_run_only: false });
+
+    expect(resolveDeleteActionState(makeCard({ id: null }), swOk, false).enabled).toBe(false);
+    expect(resolveDeleteActionState(base, swOk, true).enabled).toBe(false);
+    expect(resolveDeleteActionState(makeCard({ has_unresolved_op: true }), swOk, false).tooltip).toContain("对账");
+    expect(
+      resolveDeleteActionState(
+        makeCard({ delete_eligible: false, delete_block_reason: "卡片当前存在持仓，严禁删除" }),
+        swOk,
+        false
+      )
+    ).toMatchObject({ enabled: false, tooltip: "卡片当前存在持仓，严禁删除" });
+    expect(resolveDeleteActionState(base, null, false).enabled).toBe(false);
+    expect(
+      resolveDeleteActionState(base, makeSwitch({ single_worker_ok: false, effective: false }), false).enabled
+    ).toBe(false);
+    expect(
+      resolveDeleteActionState(base, makeSwitch({ allow_delete_card: false, delete_effective: false }), false)
+    ).toMatchObject({ enabled: false, tooltip: "服务端未开启 WEB_ASTRO_ALLOW_DELETE_CARD" });
+    expect(
+      resolveDeleteActionState(
+        base,
+        makeSwitch({ effective: false, dry_run_only: true, allow_delete_card: true, delete_effective: false }),
+        false
+      )
+    ).toMatchObject({ enabled: true, isDryRun: true, tooltip: "演练删除 (Dry-Run)" });
+    expect(
+      resolveDeleteActionState(
+        base,
+        makeSwitch({ effective: false, dry_run_only: false, allow_delete_card: true, reason: "运行时只读" }),
+        false
+      )
+    ).toMatchObject({ enabled: false, tooltip: "运行时只读" });
+    expect(resolveDeleteActionState(base, swOk, false)).toMatchObject({ enabled: true, isDryRun: false });
+  });
+
+  it("删卡确认弹窗：禁粘贴/禁拖放/5s 冷却/ack+卡名/阻断横幅与黄色警告", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance", "Date"] });
+    const card = makeCard({ id: "c-del", name: "SOL", status: false, disable_open: false });
+    const deletePreview: WebAstroCardPreviewResponse = {
+      card_id: "c-del",
+      card_name: "SOL",
+      kind: "delete",
+      changed: true,
+      diff: [
+        {
+          field: "card_lifecycle",
+          astro_key: "id",
+          label: "卡片生命周期",
+          before: "已暂停 · 空仓（FF · binance→bybit）",
+          after: "永久删除（不可逆）",
+          raw_before: "c-del",
+          raw_after: "__DELETED__",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "delete",
+        },
+      ],
+      warnings: ["该卡总开关已关但「禁止开仓」未单独开启，请确认不再重新启用"],
+      risk_level: "L3",
+      risk_flag_codes: ["DELETE_PAUSED_EMPTY_CARD"],
+      risk_reasons: ["永久删除 Astro 卡片属于 L3 不可逆操作"],
+      summary_bullets: ["永久删除卡片「SOL」（ID: c-del）"],
+      immediate_exec_warning: null,
+      cooldown_seconds: 5,
+      requires_ack: true,
+      requires_card_name: true,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      allow_delete_card_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-del.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card,
+    };
+
+    const { rerender } = render(
+      <AstroCardConfirmModal open preview={deletePreview} onCancel={vi.fn()} onSuccess={vi.fn()} />
+    );
+
+    expect(screen.getByText(/永久删除卡片 · SOL/)).toBeTruthy();
+    expect(screen.getByText("L3 不可逆")).toBeTruthy();
+    expect(screen.getByText(/禁止开仓/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /等待冷却/ })).toBeTruthy();
+
+    const input = screen.getByLabelText("L3确认卡片名称") as HTMLInputElement;
+    expect(input.getAttribute("autocomplete")).toBe("off");
+    const pasteEv = new Event("paste", { bubbles: true, cancelable: true });
+    input.dispatchEvent(pasteEv);
+    expect(pasteEv.defaultPrevented).toBe(true);
+    const dropEv = new Event("drop", { bubbles: true, cancelable: true });
+    input.dispatchEvent(dropEv);
+    expect(dropEv.defaultPrevented).toBe(true);
+
+    // 走完 5s 冷却但缺 ack 与卡名，按钮仍禁用
+    await act(async () => {
+      vi.advanceTimersByTime(5500);
+    });
+    const submitBtn = screen.getByRole("button", { name: "永久删除卡片" }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    expect(submitBtn.disabled).toBe(true);
+    fireEvent.change(input, { target: { value: "SOL" } });
+    expect(submitBtn.disabled).toBe(false);
+
+    // 切换为 allow_delete_card_blocked=true 时展示阻断横幅且隐藏输入框、禁用提交
+    rerender(
+      <AstroCardConfirmModal
+        open
+        preview={{ ...deletePreview, allow_delete_card_blocked: true, preview_token: null, cooldown_seconds: 0 }}
+        onCancel={vi.fn()}
+        onSuccess={vi.fn()}
+      />
+    );
+    expect(screen.getByText(/当前服务端策略阻断删卡提交/)).toBeTruthy();
+    expect(screen.queryByLabelText("L3确认卡片名称")).toBeNull();
+    expect((screen.getByRole("button", { name: "永久删除卡片" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("删卡端到端联动：网格右上角删卡清除 Store/置顶/详情抽屉，unknown 不乐观移除且对账确认后移除", async () => {
+    const cardA = makeCard({ id: "c-del-a", name: "APT", status: false, disable_open: true, delete_eligible: true });
+    const cardB = makeCard({ id: "c-keep-b", name: "ARB", status: true, disable_open: false, delete_eligible: false, delete_block_reason: "卡片尚未暂停" });
+    window.localStorage.setItem("taoli1:astro-cards-pinned.v1", JSON.stringify(["c-del-a"]));
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [cardA, cardB],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch({ allow_delete_card: true, delete_effective: true }),
+      unknown_card_ids: [],
+    });
+
+    const delPreview: WebAstroCardPreviewResponse = {
+      card_id: "c-del-a",
+      card_name: "APT",
+      kind: "delete",
+      changed: true,
+      diff: [
+        {
+          field: "card_lifecycle",
+          astro_key: "id",
+          label: "卡片生命周期",
+          before: "已暂停 · 空仓（FF · binance→bybit）",
+          after: "永久删除（不可逆）",
+          raw_before: "c-del-a",
+          raw_after: "__DELETED__",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "delete",
+        },
+      ],
+      warnings: [],
+      risk_level: "L3",
+      risk_flag_codes: ["DELETE_PAUSED_EMPTY_CARD"],
+      risk_reasons: ["永久删除不可逆"],
+      summary_bullets: ["永久删除 APT"],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: true,
+      requires_card_name: true,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      allow_delete_card_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-apt.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card: cardA,
+    };
+    vi.mocked(previewWebAstroCard).mockResolvedValue(delPreview);
+
+    // 首次提交遇 409 WRITE_OUTCOME_UNKNOWN → 绝不乐观移除，原地标未决
+    vi.mocked(commitWebAstroCard).mockRejectedValueOnce(
+      new AstroCardApiError("删卡结果未明", 409, { code: "WRITE_OUTCOME_UNKNOWN", opId: "op_del_unk" })
+    );
+    // 弹窗内点击对账 → confirmed, deleted=True → 移除卡片、清置顶
+    vi.mocked(reconcileWebAstroOp).mockResolvedValueOnce({
+      op_id: "op_del_unk",
+      card_id: "c-del-a",
+      status: "confirmed",
+      message: "远端已删除",
+      card: null,
+      deleted: true,
+    });
+
+    render(<AstroCardsPage />);
+    await screen.findByTestId("astro-card-c-del-a");
+
+    // 不可删卡按钮置灰但不隐藏
+    const disabledDelBtn = screen.getByRole("button", { name: "删除卡片 ARB" }) as HTMLButtonElement;
+    expect(disabledDelBtn.disabled).toBe(true);
+
+    // 打开详情抽屉验证危险区存在
+    fireEvent.click(screen.getByRole("button", { name: "查看详情 APT" }));
+    expect(await screen.findByTestId("astro-detail-danger-zone")).toBeTruthy();
+
+    // 点击删除触发 preview
+    fireEvent.click(screen.getByRole("button", { name: "删除卡片 APT" }));
+    expect(await screen.findByText(/永久删除卡片 · APT/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.change(screen.getByLabelText("L3确认卡片名称"), { target: { value: "APT" } });
+    const delConfirmBtns = screen.getAllByRole("button", { name: "永久删除卡片" });
+    fireEvent.click(delConfirmBtns[delConfirmBtns.length - 1]);
+
+    // 遇 409 WRITE_OUTCOME_UNKNOWN：卡片仍在 store 中，但被标记未决
+    expect(await screen.findByRole("button", { name: "立即只读同步对账" })).toBeTruthy();
+    expect(astroCardsStore.getSnapshot().cards.some((c) => c.id === "c-del-a")).toBe(true);
+    expect(astroCardsStore.getSnapshot().unknownCardIds).toContain("c-del-a");
+
+    // 刷新列表时后端返回仅剩 cardB
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [cardB],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch({ allow_delete_card: true, delete_effective: true }),
+      unknown_card_ids: [],
+    });
+
+    // 弹窗内点击同步对账 → 确认删除，联动移除卡片、清置顶、关闭详情抽屉
+    fireEvent.click(screen.getByRole("button", { name: "立即只读同步对账" }));
+    await waitFor(() => expect(astroCardsStore.getSnapshot().cards.some((c) => c.id === "c-del-a")).toBe(false));
+    expect(JSON.parse(window.localStorage.getItem("taoli1:astro-cards-pinned.v1") || "[]")).toEqual([]);
+    expect(screen.queryByTestId("astro-detail-danger-zone")).toBeNull();
+  });
+
+  it("AstroCardOpsDrawer 红标「删卡」、RECONCILE_INCONCLUSIVE 提示与未决列表空时引导", async () => {
+    vi.mocked(fetchWebAstroOps).mockResolvedValue({
+      ops: [
+        {
+          id: "op_del_1",
+          idempotency_key: "idem_del_1",
+          created_at_ms: Date.now(),
+          updated_at_ms: Date.now(),
+          source: "web",
+          session_hash_prefix: "abcd1234",
+          client_ip: "127.0.0.1",
+          browser_label: "Chrome",
+          card_id: "c-gone",
+          card_name: "GONE",
+          pair_type: "FF",
+          kind: "delete",
+          risk_level: "L3",
+          risk_flag_codes: ["DELETE_PAUSED_EMPTY_CARD"],
+          holding_at_write: false,
+          diff: [{ label: "卡片生命周期", before: "已暂停", after: "永久删除" }],
+          before_fp: "fp1",
+          after_fp: "__DELETED__",
+          status: "unknown",
+          error_code: "WRITE_OUTCOME_UNKNOWN",
+          message: "结果未明",
+        },
+      ],
+      total_returned: 1,
+    });
+    vi.mocked(reconcileWebAstroOp).mockRejectedValueOnce(
+      new AstroCardApiError("空列表", 409, { code: "RECONCILE_INCONCLUSIVE", opId: "op_del_1" })
+    );
+
+    const onDeleted = vi.fn();
+    render(<AstroCardOpsDrawer open onClose={vi.fn()} onCardDeleted={onDeleted} />);
+    expect(await screen.findByText("删卡")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "同步对账" }));
+    expect(await screen.findByText(/远端返回异常空列表/)).toBeTruthy();
+    expect(onDeleted).not.toHaveBeenCalled();
+
+    // 测试页面「未决」筛选为空但 unknownCardIds 非空时的引导横幅
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [makeCard({ id: "c-ok", name: "BTC", has_unresolved_op: false })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: ["c-gone"],
+    });
+    render(<AstroCardsPage />);
+    const unkPill = await screen.findByRole("button", { name: /未决 \(1\)/ });
+    fireEvent.click(unkPill);
+    expect(await screen.findByRole("button", { name: "打开审计抽屉对账" })).toBeTruthy();
+  });
+
+  it("列数/缩放联动持久化、独立覆写、脏 localStorage 容错与切表格隐藏控件", async () => {
+    // 预写脏值验证回退默认
+    window.localStorage.setItem("taoli1:astro-cards-cols.v1", "99");
+    window.localStorage.setItem("taoli1:astro-cards-density.v1", "huge");
+    Object.defineProperty(window, "innerWidth", { value: 1440, writable: true, configurable: true });
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [makeCard({ id: "c-1", name: "BTC" })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    const grid = await screen.findByTestId("astro-cards-grid");
+    expect(grid.getAttribute("data-cols")).toBe("auto");
+    expect(grid.getAttribute("data-density")).toBe("normal");
+
+    // 切 5 列 → 默认联动 compact
+    fireEvent.click(screen.getByText("5列"));
+    expect(grid.getAttribute("data-cols")).toBe("5");
+    expect(grid.getAttribute("data-density")).toBe("compact");
+    expect(window.localStorage.getItem("taoli1:astro-cards-cols.v1")).toBe("5");
+    expect(window.localStorage.getItem("taoli1:astro-cards-density.v1")).toBe("compact");
+
+    // 切 6 列 → 默认联动 dense
+    fireEvent.click(screen.getByText("6列"));
+    expect(grid.getAttribute("data-cols")).toBe("6");
+    expect(grid.getAttribute("data-density")).toBe("dense");
+
+    // 切 4 列 → 回退 normal
+    fireEvent.click(screen.getByText("4列"));
+    expect(grid.getAttribute("data-cols")).toBe("4");
+    expect(grid.getAttribute("data-density")).toBe("normal");
+
+    // 独立覆写缩放为 80% 超密（列数仍保持 4）
+    const densitySelect = screen.getByRole("combobox", { name: "卡片缩放" });
+    fireEvent.mouseDown(densitySelect);
+    fireEvent.click(await screen.findByText("80% 超密"));
+    expect(grid.getAttribute("data-cols")).toBe("4");
+    expect(grid.getAttribute("data-density")).toBe("dense");
+    expect(window.localStorage.getItem("taoli1:astro-cards-density.v1")).toBe("dense");
+
+    // 切表格视图后隐藏列数/缩放控件，且主管控表格不放删卡按钮
+    fireEvent.click(screen.getByText("表格"));
+    expect(screen.queryByText("5列")).toBeNull();
+    expect(screen.queryByRole("button", { name: /删除卡片/ })).toBeNull();
+  });
+
+  it("费率结算 <15m 单腿独立标橙 5 场景（FF 单腿 / SF 现货腿 / 单腿缺失 / 异周期双缺失 / 分隔符不着色）", async () => {
+    const now = Date.now();
+    const soonIso = new Date(now + 600_000).toISOString(); // 10m (<15m)
+    const farIso = new Date(now + 7200_000).toISOString(); // 2h (>15m)
+
+    const cards: WebAstroCard[] = [
+      // 1. FF 仅 A 腿 <15m，B 腿 >15m
+      makeCard({
+        id: "f-ff",
+        name: "FF1",
+        type: "FF",
+        next_funding_at_a: soonIso,
+        next_funding_at_b: farIso,
+        funding_interval_h_a: 1,
+        funding_interval_h_b: 8,
+        next_settlement_in_s: 600,
+      }),
+      // 2. SF 现货腿（A 腿永显 --，B 腿 <15m 标橙）
+      makeCard({
+        id: "f-sf",
+        name: "SF1",
+        type: "SF",
+        next_funding_at_a: soonIso,
+        next_funding_at_b: soonIso,
+        funding_interval_h_a: null,
+        funding_interval_h_b: 4,
+        next_settlement_in_s: 600,
+      }),
+      // 3. 单腿 ISO 缺失（A 缺，B <15m）
+      makeCard({
+        id: "f-one-miss",
+        name: "MISS1",
+        type: "FF",
+        next_funding_at_a: null,
+        next_funding_at_b: soonIso,
+        funding_interval_h_a: 8,
+        funding_interval_h_b: 8,
+        next_settlement_in_s: 600,
+      }),
+      // 4. 异周期双 ISO 缺失（1h vs 8h，禁止误用 next_settlement_in_s）
+      makeCard({
+        id: "f-diff-miss",
+        name: "DIFF1",
+        type: "FF",
+        next_funding_at_a: null,
+        next_funding_at_b: null,
+        funding_interval_h_a: 1,
+        funding_interval_h_b: 8,
+        next_settlement_in_s: 300,
+      }),
+    ];
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards,
+      total_count: cards.length,
+      filtered_count: cards.length,
+      fetched_at_ms: now,
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    await screen.findByTestId("astro-card-f-ff");
+
+    const getLegSpans = (testId: string) => {
+      const cardEl = screen.getByTestId(testId);
+      const a = cardEl.querySelector('[data-testid="funding-countdown-a"]') as HTMLElement;
+      const b = cardEl.querySelector('[data-testid="funding-countdown-b"]') as HTMLElement;
+      const sep = a.nextElementSibling as HTMLElement;
+      return { a, b, sep };
+    };
+
+    // 场景 1 & 5：FF 仅 A 腿标橙、B 腿无橙、分隔符常规色不加粗
+    const s1 = getLegSpans("astro-card-f-ff");
+    expect(s1.a.style.fontWeight).toBe("600");
+    expect(s1.b.style.fontWeight).toBe("");
+    expect(s1.sep.textContent).toBe(" / ");
+    expect(s1.sep.style.fontWeight).toBe("");
+
+    // 场景 2：SF A 腿显示 -- 不着色，B 腿标橙
+    const s2 = getLegSpans("astro-card-f-sf");
+    expect(s2.a.textContent).toBe("--");
+    expect(s2.a.style.fontWeight).toBe("");
+    expect(s2.b.style.fontWeight).toBe("600");
+
+    // 场景 3：单腿缺失 A 显 -- 不着色，B 标橙
+    const s3 = getLegSpans("astro-card-f-one-miss");
+    expect(s3.a.textContent).toBe("--");
+    expect(s3.a.style.fontWeight).toBe("");
+    expect(s3.b.style.fontWeight).toBe("600");
+
+    // 场景 4：异周期双缺失均显 -- 且都不标橙
+    const s4 = getLegSpans("astro-card-f-diff-miss");
+    expect(s4.a.textContent).toBe("--");
+    expect(s4.b.textContent).toBe("--");
+    expect(s4.a.style.fontWeight).toBe("");
+    expect(s4.b.style.fontWeight).toBe("");
   });
 });

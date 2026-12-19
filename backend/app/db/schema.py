@@ -131,6 +131,129 @@ async def _ensure_options_monitor_state_columns(db: aiosqlite.Connection) -> Non
         )
 
 
+_ASTRO_CARD_OPS_COLS: tuple[str, ...] = (
+    "id",
+    "idempotency_key",
+    "created_at_ms",
+    "updated_at_ms",
+    "source",
+    "session_hash_prefix",
+    "client_ip",
+    "browser_label",
+    "card_id",
+    "card_name",
+    "pair_type",
+    "kind",
+    "risk_level",
+    "risk_flag_codes",
+    "holding_at_write",
+    "diff_json",
+    "diff_hash",
+    "before_fp",
+    "after_fp",
+    "status",
+    "error_code",
+    "message",
+)
+
+_ASTRO_CARD_OPS_DEFAULT_EMPTY_TEXT_COLS: frozenset[str] = frozenset(
+    {
+        "session_hash_prefix",
+        "client_ip",
+        "browser_label",
+        "card_id",
+        "card_name",
+        "pair_type",
+        "diff_hash",
+        "before_fp",
+        "after_fp",
+        "error_code",
+        "message",
+    }
+)
+
+
+def _astro_card_ops_ddl(table: str) -> str:
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+          id TEXT PRIMARY KEY,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          created_at_ms INTEGER NOT NULL,
+          updated_at_ms INTEGER NOT NULL,
+          source TEXT NOT NULL CHECK(source IN ('web','web_l0','mobile_kill')),
+          session_hash_prefix TEXT NOT NULL DEFAULT '',
+          client_ip TEXT NOT NULL DEFAULT '',
+          browser_label TEXT NOT NULL DEFAULT '',
+          card_id TEXT NOT NULL DEFAULT '',
+          card_name TEXT NOT NULL DEFAULT '',
+          pair_type TEXT NOT NULL DEFAULT '',
+          kind TEXT NOT NULL CHECK(kind IN ('control','params','switch','reconcile','delete')),
+          risk_level TEXT NOT NULL DEFAULT 'L0',
+          risk_flag_codes TEXT NOT NULL DEFAULT '[]',
+          holding_at_write INTEGER NOT NULL DEFAULT 0,
+          diff_json TEXT NOT NULL DEFAULT '[]',
+          diff_hash TEXT NOT NULL DEFAULT '',
+          before_fp TEXT NOT NULL DEFAULT '',
+          after_fp TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL CHECK(status IN ('submitting','confirmed','confirmed_by_recheck','failed','unknown','not_applied','diverged')),
+          error_code TEXT NOT NULL DEFAULT '',
+          message TEXT NOT NULL DEFAULT ''
+        );
+    """
+
+
+async def _migrate_astro_card_ops_kind_delete(db: aiosqlite.Connection) -> None:
+    """无损幂等迁移 astro_card_ops：扩展 kind CHECK 以支持 'delete'（零 rollback、零新连接、重跑自愈）。"""
+    async with db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='astro_card_ops'"
+    ) as cursor:
+        row = await cursor.fetchone()
+    if row is None:
+        return
+    table_sql = str(row["sql"] or "")
+    if "'delete'" in table_sql:
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_astro_card_ops_card_status ON astro_card_ops(card_id, status)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_astro_card_ops_created ON astro_card_ops(created_at_ms DESC)"
+        )
+        return
+
+    async with db.execute("PRAGMA table_info(astro_card_ops)") as cursor:
+        existing_cols = {str(r["name"]) for r in await cursor.fetchall()}
+
+    select_exprs: list[str] = []
+    for col in _ASTRO_CARD_OPS_COLS:
+        if col in existing_cols:
+            select_exprs.append(col)
+        elif col in _ASTRO_CARD_OPS_DEFAULT_EMPTY_TEXT_COLS:
+            select_exprs.append(f"'' AS {col}")
+        else:
+            raise RuntimeError(f"astro_card_ops 缺少必需列 {col}，无法安全迁移 kind CHECK 约束")
+
+    cols_csv = ", ".join(_ASTRO_CARD_OPS_COLS)
+    select_csv = ", ".join(select_exprs)
+    mig_ddl = _astro_card_ops_ddl("astro_card_ops__mig")
+    await db.commit()
+    await db.executescript(
+        f"""
+        BEGIN IMMEDIATE;
+        DROP TABLE IF EXISTS astro_card_ops__mig;
+        {mig_ddl}
+        INSERT INTO astro_card_ops__mig ({cols_csv})
+        SELECT {select_csv} FROM astro_card_ops;
+        DROP TABLE astro_card_ops;
+        ALTER TABLE astro_card_ops__mig RENAME TO astro_card_ops;
+        CREATE INDEX IF NOT EXISTS idx_astro_card_ops_card_status
+          ON astro_card_ops(card_id, status);
+        CREATE INDEX IF NOT EXISTS idx_astro_card_ops_created
+          ON astro_card_ops(created_at_ms DESC);
+        COMMIT;
+        """
+    )
+
+
 async def initialize_schema(db: aiosqlite.Connection) -> None:
     await db.executescript(
         """
@@ -1035,36 +1158,12 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         INSERT OR IGNORE INTO web_astro_control_switch(singleton, enabled, changed_at, changed_by)
           VALUES (1, 0, 0, 'init');
 
-        CREATE TABLE IF NOT EXISTS astro_card_ops (
-          id TEXT PRIMARY KEY,
-          idempotency_key TEXT NOT NULL UNIQUE,
-          created_at_ms INTEGER NOT NULL,
-          updated_at_ms INTEGER NOT NULL,
-          source TEXT NOT NULL CHECK(source IN ('web','web_l0','mobile_kill')),
-          session_hash_prefix TEXT NOT NULL DEFAULT '',
-          client_ip TEXT NOT NULL DEFAULT '',
-          browser_label TEXT NOT NULL DEFAULT '',
-          card_id TEXT NOT NULL DEFAULT '',
-          card_name TEXT NOT NULL DEFAULT '',
-          pair_type TEXT NOT NULL DEFAULT '',
-          kind TEXT NOT NULL CHECK(kind IN ('control','params','switch','reconcile')),
-          risk_level TEXT NOT NULL DEFAULT 'L0',
-          risk_flag_codes TEXT NOT NULL DEFAULT '[]',
-          holding_at_write INTEGER NOT NULL DEFAULT 0,
-          diff_json TEXT NOT NULL DEFAULT '[]',
-          diff_hash TEXT NOT NULL DEFAULT '',
-          before_fp TEXT NOT NULL DEFAULT '',
-          after_fp TEXT NOT NULL DEFAULT '',
-          status TEXT NOT NULL CHECK(status IN ('submitting','confirmed','confirmed_by_recheck','failed','unknown','not_applied','diverged')),
-          error_code TEXT NOT NULL DEFAULT '',
-          message TEXT NOT NULL DEFAULT ''
-        );
-        CREATE INDEX IF NOT EXISTS idx_astro_card_ops_card_status
-          ON astro_card_ops(card_id, status);
-        CREATE INDEX IF NOT EXISTS idx_astro_card_ops_created
-          ON astro_card_ops(created_at_ms DESC);
+        """
+        + _astro_card_ops_ddl("astro_card_ops")
+        + """
         """
     )
+    await _migrate_astro_card_ops_kind_delete(db)
     await _ensure_opportunity_history_columns(db)
     await _ensure_exchange_announcement_columns(db)
     await _ensure_second_level_sample_columns(db)

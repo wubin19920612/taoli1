@@ -115,6 +115,7 @@ class Settings:
     mobile_max_leverage: int = 10
     web_astro_card_control_enabled: bool = False
     web_astro_allow_enable_live: bool = False
+    web_astro_allow_delete_card: bool = False
     web_astro_max_leverage: int = 0
     web_astro_large_cap_usdt: float = 5000.0
     web_astro_est_mmr_pct: float = 1.0
@@ -539,6 +540,7 @@ def get_settings() -> Settings:
         mobile_max_leverage=int(os.getenv("MOBILE_MAX_LEVERAGE", "10")),
         web_astro_card_control_enabled=bool_env("WEB_ASTRO_CARD_CONTROL_ENABLED", False),
         web_astro_allow_enable_live=bool_env("WEB_ASTRO_ALLOW_ENABLE_LIVE", False),
+        web_astro_allow_delete_card=bool_env("WEB_ASTRO_ALLOW_DELETE_CARD", False),
         web_astro_max_leverage=int(os.getenv("WEB_ASTRO_MAX_LEVERAGE", "0")),
         web_astro_large_cap_usdt=float(os.getenv("WEB_ASTRO_LARGE_CAP_USDT", "5000")),
         web_astro_est_mmr_pct=float(os.getenv("WEB_ASTRO_EST_MMR_PCT", "1.0")),

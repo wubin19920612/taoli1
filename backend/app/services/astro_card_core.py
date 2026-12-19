@@ -21,6 +21,7 @@ from app.models.web_astro_cards import (
     WebAstroDiffItem,
 )
 from app.services.astro_thresholds import (
+    parse_finite_decimal,
     parse_positive_decimal,
     parse_rate_multiply,
     position_to_pct,
@@ -155,6 +156,108 @@ def pair_holding_and_imbalance(pair: dict[str, Any]) -> tuple[bool, bool, float]
         )
     )
     return holding, leg_imbalance, notional
+
+
+_DELETE_RESIDUE_ORDER_KEYS: tuple[str, ...] = (
+    "aExOpenOrders",
+    "bExOpenOrders",
+    "openOrders",
+    "openOrderCount",
+    "pendingOrders",
+)
+_DELETE_RESIDUE_BOOL_KEYS: tuple[str, ...] = ("hasPendingOrder", "inFlight")
+_DELETE_RESIDUE_UPROFIT_KEYS: tuple[str, ...] = ("unrealizedProfit", "uProfit")
+
+
+def verify_strict_zero_position(pair: dict[str, Any]) -> bool:
+    """严格 Fail-Closed 核验双腿持仓显式存在且均为有限 Decimal(0)。"""
+    for pos_key in ("aExPosition", "bExPosition"):
+        if pos_key not in pair:
+            return False
+        parsed = parse_finite_decimal(pair.get(pos_key))
+        if parsed is None or parsed != Decimal("0"):
+            return False
+    return True
+
+
+def check_delete_eligibility(pair: dict[str, Any]) -> tuple[bool, str, str]:
+    """物理可删资格单一真相源（严格 Fail-Closed，短路返回 (eligible, code, reason)）。
+
+    绝不复用 Fail-Open 的 pair_holding_and_imbalance，也不对 *Position 做后缀扫描，
+    避免误伤 openPosition / closePosition 阈值及历史统计字段。
+    """
+    card_id = pair.get("id")
+    if not isinstance(card_id, str) or not card_id.strip():
+        return False, "MISSING_CARD_ID", "卡片缺少有效 ID，无法安全删除"
+
+    card_name = pair.get("name")
+    if not isinstance(card_name, str) or not card_name.strip():
+        return False, "INVALID_CARD_NAME", "卡片名称缺失或无效，无法安全删除"
+
+    if type(pair.get("status")) is not bool or type(pair.get("disableOpen")) is not bool:
+        return False, "SWITCH_STATE_UNVERIFIED", "卡片开关状态未核实，已拒绝删卡"
+    if "disableClose" in pair and type(pair.get("disableClose")) is not bool:
+        return False, "SWITCH_STATE_UNVERIFIED", "卡片禁平开关状态未核实，已拒绝删卡"
+
+    if pair["status"] is not False:
+        return False, "CARD_NOT_PAUSED", "卡片尚未暂停（总开关仍为开启），请先关闭总开关后再删卡"
+
+    for pos_key in ("aExPosition", "bExPosition"):
+        if pos_key not in pair:
+            return False, "POSITION_DATA_UNVERIFIED", "持仓数据未核实（字段缺失），请前往 Astro 后台核实后再处理"
+        parsed = parse_finite_decimal(pair.get(pos_key))
+        if parsed is None:
+            return False, "POSITION_DATA_UNVERIFIED", "持仓数据未核实（为空或非有限数值），请前往 Astro 后台核实后再处理"
+        if parsed != Decimal("0"):
+            return False, "CARD_HAS_POSITION", "卡片当前存在持仓，严禁删除"
+
+    # 纵深防御：仅当对应运行时残留键显式存在时拦截
+    for key in _DELETE_RESIDUE_ORDER_KEYS:
+        if key not in pair:
+            continue
+        raw = pair.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            if raw is True:
+                return False, "ACTIVE_RUNTIME_RESIDUE", "检测到活跃挂单或在途订单残留，严禁删卡"
+            continue
+        if isinstance(raw, (list, tuple, dict, set)):
+            if len(raw) > 0:
+                return False, "ACTIVE_RUNTIME_RESIDUE", "检测到活跃挂单或在途订单残留，严禁删卡"
+            continue
+        dec = parse_finite_decimal(raw)
+        if dec is None or dec != Decimal("0"):
+            return False, "ACTIVE_RUNTIME_RESIDUE", "检测到活跃挂单或在途订单残留，严禁删卡"
+
+    for key in _DELETE_RESIDUE_BOOL_KEYS:
+        if key in pair and pair.get(key) is True:
+            return False, "ACTIVE_RUNTIME_RESIDUE", "检测到在途挂单或执行中标记，严禁删卡"
+
+    for key in _DELETE_RESIDUE_UPROFIT_KEYS:
+        if key not in pair:
+            continue
+        raw = pair.get(key)
+        if raw is None or raw == "":
+            continue
+        dec = parse_finite_decimal(raw)
+        if dec is not None and dec != Decimal("0"):
+            return False, "ACTIVE_RUNTIME_RESIDUE", "检测到未实现浮盈残留（可能仍有未平敞口），严禁删卡"
+
+    return True, "", ""
+
+
+def collect_delete_warnings(pair: dict[str, Any]) -> list[str]:
+    """删卡非阻断温和提示（进入 preview.warnings）。"""
+    warnings: list[str] = []
+    if pair.get("disableOpen") is False:
+        warnings.append("该卡总开关已关但「禁止开仓」未单独开启，请确认不再重新启用")
+    if (
+        parse_positive_decimal(pair.get("avgOpenAExPrice")) is not None
+        or parse_positive_decimal(pair.get("avgOpenBExPrice")) is not None
+    ):
+        warnings.append("该卡存在历史开仓均价记录，当前双腿持仓已核验为 0")
+    return warnings
 
 
 def is_live_switches_open(pair: dict[str, Any]) -> bool:

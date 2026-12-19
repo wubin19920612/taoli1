@@ -179,7 +179,10 @@ async def reconcile_web_astro_op(
     op_id: str,
     session_hash: str = Depends(require_web_full_session),
 ):
-    return await _service(request).reconcile_op(op_id, session_hash=session_hash)
+    try:
+        return await _service(request).reconcile_op(op_id, session_hash=session_hash)
+    except WebAstroConflictError as exc:
+        return _conflict_response(exc)
 
 
 @router.get("/{card_id}", response_model=WebAstroCardDetailResponse)
@@ -189,7 +192,10 @@ async def get_web_astro_card(
     fresh: bool = Query(default=False),
     session_hash: str = Depends(require_web_full_session),
 ):
-    return await _service(request).get_card(card_id, fresh=fresh, session_hash=session_hash)
+    try:
+        return await _service(request).get_card(card_id, fresh=fresh, session_hash=session_hash)
+    except WebAstroConflictError as exc:
+        return _conflict_response(exc)
 
 
 @router.post("/{card_id}/preview", response_model=WebAstroCardPreviewResponse)
@@ -199,7 +205,10 @@ async def preview_web_astro_card(
     body: WebAstroCardPreviewRequest,
     session_hash: str = Depends(require_web_full_session),
 ):
-    return await _service(request).preview(card_id, body, session_hash=session_hash)
+    try:
+        return await _service(request).preview(card_id, body, session_hash=session_hash)
+    except WebAstroConflictError as exc:
+        return _conflict_response(exc)
 
 
 @router.post(

@@ -6,6 +6,7 @@ import type {
   LiqLevel,
   PremiumSource,
   WebAstroCard,
+  WebAstroSwitchStatus,
 } from "../../api/astroCards";
 
 export function formatPct(val: number | null | undefined, digits = 2, signed = false): string {
@@ -271,4 +272,50 @@ export function buildTriageUrlForCard(card: WebAstroCard): string | null {
   if (card.dex_a) params.set("buy_hl_dex", card.dex_a);
   if (card.dex_b) params.set("sell_hl_dex", card.dex_b);
   return `/?${params.toString()}`;
+}
+
+export interface DeleteActionState {
+  enabled: boolean;
+  isDryRun: boolean;
+  tooltip: string;
+}
+
+/** 统一解析删卡按钮（网格右上角 🗑️ / 详情抽屉危险区）的可用态与 Tooltip 原因。 */
+export function resolveDeleteActionState(
+  card: WebAstroCard,
+  sw: WebAstroSwitchStatus | null,
+  busy: boolean
+): DeleteActionState {
+  if (!card.id) {
+    return { enabled: false, isDryRun: false, tooltip: "卡片缺少有效 ID，无法删除" };
+  }
+  if (busy) {
+    return { enabled: false, isDryRun: false, tooltip: "另一笔操作正在进行中，请稍候" };
+  }
+  if (card.has_unresolved_op) {
+    return { enabled: false, isDryRun: false, tooltip: "该卡片存在未决写操作，请先点击「同步对账」" };
+  }
+  if (card.delete_eligible !== true) {
+    return {
+      enabled: false,
+      isDryRun: false,
+      tooltip: card.delete_block_reason || "仅允许删除已暂停且双腿严格空仓的卡片",
+    };
+  }
+  if (!sw) {
+    return { enabled: false, isDryRun: false, tooltip: "控制开关状态加载中" };
+  }
+  if (!sw.single_worker_ok) {
+    return { enabled: false, isDryRun: false, tooltip: sw.reason || "检测到多 Worker 部署，已强制锁定只读" };
+  }
+  if (!sw.allow_delete_card) {
+    return { enabled: false, isDryRun: false, tooltip: "服务端未开启 WEB_ASTRO_ALLOW_DELETE_CARD" };
+  }
+  if (sw.dry_run_only && !sw.effective) {
+    return { enabled: true, isDryRun: true, tooltip: "演练删除 (Dry-Run)" };
+  }
+  if (!sw.effective) {
+    return { enabled: false, isDryRun: false, tooltip: sw.reason || "当前处于只读模式" };
+  }
+  return { enabled: true, isDryRun: false, tooltip: "永久删除空仓暂停卡（L3 不可逆）" };
 }

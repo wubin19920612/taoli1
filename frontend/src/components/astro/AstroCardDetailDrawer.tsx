@@ -1,9 +1,10 @@
-import { ReloadOutlined } from "@ant-design/icons";
-import { Alert, Button, Descriptions, Divider, Drawer, Space, Table, Tag, Tooltip, Typography } from "antd";
+import { DeleteOutlined, ReloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Descriptions, Divider, Drawer, Space, Table, Tag, Tooltip, Typography, theme } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 
 import {
+  AstroCardApiError,
   fetchWebAstroCardDetail,
   fetchWebAstroOps,
   reconcileWebAstroOp,
@@ -19,6 +20,7 @@ import {
   formatUsdt,
   liqLevelColor,
   premiumSourceLabel,
+  resolveDeleteActionState,
   stateTagMeta,
 } from "./AstroCardFormatters";
 
@@ -27,9 +29,12 @@ interface AstroCardDetailDrawerProps {
   card: WebAstroCard | null;
   switchStatus: WebAstroSwitchStatus | null;
   writeDisabledReason?: string | null;
+  deleteBusy?: boolean;
   onClose: () => void;
   onEdit: (card: WebAstroCard) => void;
+  onDelete?: (card: WebAstroCard) => void;
   onCardSynced?: (card: WebAstroCard) => void;
+  onCardDeleted?: (cardId: string) => void;
 }
 
 export function AstroCardDetailDrawer({
@@ -37,10 +42,14 @@ export function AstroCardDetailDrawer({
   card,
   switchStatus,
   writeDisabledReason,
+  deleteBusy = false,
   onClose,
   onEdit,
+  onDelete,
   onCardSynced,
+  onCardDeleted,
 }: AstroCardDetailDrawerProps) {
+  const { token } = theme.useToken();
   const [freshLoading, setFreshLoading] = useState(false);
   const [ops, setOps] = useState<WebAstroCardOpRecord[]>([]);
   const [opsLoading, setOpsLoading] = useState(false);
@@ -95,10 +104,18 @@ export function AstroCardDetailDrawer({
     try {
       const res = await reconcileWebAstroOp(opId);
       setNotice(`对账结果（${res.status}）：${res.message}`);
+      if (res.deleted) {
+        onCardDeleted?.(res.card_id);
+        return;
+      }
       if (res.card) onCardSynced?.(res.card);
       if (card.id) await loadCardOps(card.id);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : "对账失败");
+      if (err instanceof AstroCardApiError && err.code === "RECONCILE_INCONCLUSIVE") {
+        setErrorMsg("远端返回异常空列表，暂无法确认删卡结果（op 保持未决），请稍后重试对账");
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "对账失败");
+      }
     } finally {
       setReconcilingId(null);
     }
@@ -155,6 +172,9 @@ export function AstroCardDetailDrawer({
   ];
 
   const canEdit = Boolean(switchStatus?.effective || switchStatus?.dry_run_only) && !writeDisabledReason && !card.has_unresolved_op;
+  const deleteAction = writeDisabledReason
+    ? { enabled: false, isDryRun: false, tooltip: writeDisabledReason }
+    : resolveDeleteActionState(card, switchStatus, deleteBusy);
 
   return (
     <Drawer
@@ -303,6 +323,46 @@ export function AstroCardDetailDrawer({
           columns={opCols}
           dataSource={ops}
         />
+
+        {onDelete ? (
+          <div
+            data-testid="astro-detail-danger-zone"
+            style={{
+              marginTop: 4,
+              padding: "12px 14px",
+              borderRadius: token.borderRadius,
+              border: `1px solid ${token.colorErrorBorder}`,
+              background: token.colorErrorBg,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <Space direction="vertical" size={2}>
+              <Typography.Text strong type="danger">
+                危险区 · 永久删除卡片（L3 不可逆）
+              </Typography.Text>
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                仅允许删除已暂停且双腿严格空仓的卡片，删除前将锁内无缓存复核。
+              </Typography.Text>
+            </Space>
+            <Tooltip title={deleteAction.tooltip}>
+              <span className="astro-icon-btn-wrap">
+                <Button
+                  danger
+                  icon={<DeleteOutlined />}
+                  loading={deleteBusy}
+                  disabled={!deleteAction.enabled}
+                  onClick={() => onDelete(card)}
+                >
+                  {deleteAction.isDryRun ? "演练删除卡片" : "永久删除卡片"}
+                </Button>
+              </span>
+            </Tooltip>
+          </div>
+        ) : null}
       </Space>
     </Drawer>
   );

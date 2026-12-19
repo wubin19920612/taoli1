@@ -116,6 +116,8 @@ export interface WebAstroCard {
   config_fingerprint: string;
   has_unresolved_op: boolean;
   unresolved_op_id: string | null;
+  delete_eligible?: boolean;
+  delete_block_reason?: string;
 
   snapshot_age_s: number | null;
   cache_age_ms: number | null;
@@ -131,6 +133,8 @@ export interface WebAstroSwitchStatus {
   dry_run_only: boolean;
   single_worker_ok: boolean;
   allow_enable_live: boolean;
+  allow_delete_card?: boolean;
+  delete_effective?: boolean;
   max_leverage: number;
   large_cap_usdt: number;
   est_mmr_pct: number;
@@ -183,11 +187,11 @@ export interface WebAstroDiffItem {
   raw_after: string | null;
   ratio_multiplier: number | null;
   unit: string;
-  direction: "tighten" | "loosen" | "neutral" | "enable" | "disable";
+  direction: "tighten" | "loosen" | "neutral" | "enable" | "disable" | "delete";
 }
 
 export interface WebAstroCardPreviewRequest {
-  kind: "control" | "params";
+  kind: "control" | "params" | "delete";
   toggle?: WebAstroCardToggleInput;
   changes?: WebAstroCardParamChangesInput;
 }
@@ -195,7 +199,7 @@ export interface WebAstroCardPreviewRequest {
 export interface WebAstroCardPreviewResponse {
   card_id: string;
   card_name: string;
-  kind: "control" | "params";
+  kind: "control" | "params" | "delete";
   changed: boolean;
   diff: WebAstroDiffItem[];
   warnings: string[];
@@ -209,6 +213,7 @@ export interface WebAstroCardPreviewResponse {
   requires_card_name: boolean;
   requires_immediate_exec_ack: boolean;
   allow_enable_live_blocked: boolean;
+  allow_delete_card_blocked?: boolean;
   is_l0_brake: boolean;
   preview_token: string | null;
   token_issued_at_ms: number | null;
@@ -217,7 +222,7 @@ export interface WebAstroCardPreviewResponse {
 }
 
 export interface WebAstroCardCommitRequest {
-  kind: "control" | "params";
+  kind: "control" | "params" | "delete";
   idempotency_key: string;
   preview_token?: string | null;
   toggle?: WebAstroCardToggleInput;
@@ -235,6 +240,8 @@ export interface WebAstroCardCommitResponse {
   status: OpStatus;
   warning: string | null;
   card: WebAstroCard | null;
+  deleted?: boolean;
+  deleted_card_id?: string | null;
 }
 
 export interface WebAstroCardOpRecord {
@@ -249,7 +256,7 @@ export interface WebAstroCardOpRecord {
   card_id: string;
   card_name: string;
   pair_type: string;
-  kind: "control" | "params" | "switch" | "reconcile";
+  kind: "control" | "params" | "switch" | "reconcile" | "delete";
   risk_level: string;
   risk_flag_codes: string[];
   holding_at_write: boolean;
@@ -272,6 +279,7 @@ export interface WebAstroCardReconcileResponse {
   status: "confirmed" | "not_applied" | "diverged";
   message: string;
   card: WebAstroCard | null;
+  deleted?: boolean;
 }
 
 export class AstroCardApiError extends Error {

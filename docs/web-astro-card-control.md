@@ -11,6 +11,7 @@
 | `WEB_ASTRO_CARD_CONTROL_ENABLED` | `false` | Web 写控制总开关；为 `false` 时全接口降级只读 |
 | `ASTRO_DRY_RUN_ONLY` | `true` | 演练开关；为 `true` 时支持看卡与 `preview` 差异预览，禁止 `commit` |
 | `WEB_ASTRO_ALLOW_ENABLE_LIVE` | `false` | 实盘开仓子开关；为 `false` 时禁止从网页把卡片切入可自动开仓态（含把 `openPosition` 从 `Infinity` 改为有限值） |
+| `WEB_ASTRO_ALLOW_DELETE_CARD` | `false` | L3 安全删卡开关（仅启动读取、无运行时接口）；须同时满足 `effective=true`（`delete_effective = effective && allow_delete_card`）才放行删除提交 |
 | `WEB_ASTRO_MAX_LEVERAGE` | `0` | Web 端最大杠杆上限；`0` 回退至 `MOBILE_MAX_LEVERAGE`（默认 10） |
 | `WEB_ASTRO_LARGE_CAP_USDT` | `5000` | 大额仓位上限警戒线（触发 L3 高危确认） |
 | `WEB_ASTRO_EST_MMR_PCT` | `1.0` | 逐仓理论强平估算假设维持保证金率（仅前端灰斜体提示，不触发自动动作） |
@@ -22,7 +23,15 @@
 
 ## 2. 能力边界与核心不变量
 
-- **原地无重载**：写路径 100% 仅调用 `AstroSdkClient.update_pair`（完整回传锁内重读的 pair 字典并保留 `id` 及未触碰字段/存量 `Infinity`），禁用 `add_pair`，Phase 1 不开放删卡。
+- **原地无重载与 L3 安全删卡**：
+  - 改参与开关写路径 100% 仅调用 `AstroSdkClient.update_pair`（完整回传锁内重读的 pair 字典并保留 `id` 及未触碰字段/存量 `Infinity`），禁用 `add_pair`；
+  - 删卡写路径仅在 `WEB_ASTRO_ALLOW_DELETE_CARD=true` 且满足 `effective=true` 时开放，调用 `AstroSdkClient.delete_pair(card_id)` 发送最小载荷 `{"action":"delete","pair":{"id":"<card_id>"}}`，严格 Fail-Closed 仅允许删除 `status=false` 且双腿 `aExPosition`/`bExPosition` 显式存在且为有限 `0`、无活跃挂单/在途残留的卡片（若 `disableOpen=false` 则在弹窗给黄色提醒）；
+  - 删卡在 preview 与 commit 锁内双重校验三账本（`astro_card_ops` / `astro_draft_store` 保护态与未过期 pending / `astro_card_attempts` 缺失 503 Fail-Closed）、5s 服务端冷却、不可逆勾选 + 禁粘贴/拖放手输卡名、三道 `write_generation` 门禁，断链 2s 回查与反转三态对账（`confirmed` / `not_applied` / `diverged`）均内置瞬态空列表防护（`before_total_cards >= 2 and len(pairs) == 0` 返回 `409 RECONCILE_INCONCLUSIVE`）；
+  - **Astro `delete` 重载证据边界**：已只读核实官方 `astro-btc/Astro@main` 的 `SDK-API.md` 与 `sdk-demo.js`——仅 `add` 明确声明会重启 `astro-core`（需等 3s），`update` 与 `delete` 均无重启声明且 `sdk-demo.js` 在 `delete` 后 0ms 立即 `list` 校验；但 Astro 闭源服务端源码未反编译核验，运维变更前仍需保持谨慎、严禁在生产盲测真实删除。
+- **仿原生多列网格与纯 CSS 变量紧凑缩放**：
+  - 卡片网格默认最小卡宽 `265px`（常规 1440 屏 100% 即可排 4 列），顶栏提供独立「列数（自动/3/4/5/6）」+「缩放（100% 标准/90% 紧凑/80% 超密）」（切列默认联动：5→紧凑、6→超密、其余→标准，之后可独立覆写，持久化至 `taoli1:astro-cards-cols.v1` / `taoli1:astro-cards-density.v1`）；
+  - 缩放仅通过 `.astro-cards-grid[data-cols][data-density]` CSS 变量作用于网格子树，严禁 `transform: scale` / `zoom` / `container-type`，侧边栏/顶栏零缩放且 AntD 浮层锚点零偏移；费率结算 `<15m` 支持双腿独立标橙、分隔符保持常规色；
+  - 删卡入口仅限卡片网格右上角 `🗑️` 与详情抽屉底部「危险区」（主管控表格与 Triage 紧凑表不放）。
 - **新建暂停卡底线不变**：一屏研判新建卡片仍独占 `AstroDraftDrawer`（强制 `status=false, disableOpen=true`）。
 - **Android 契约零破坏**：`/api/mobile/*` 与 `models/mobile.py` 原样保留；Web 端统一使用真实语义标签：`maxTradeUSDT`=「总仓位上限(U)」，`minNotional ~ maxNotional`=「单笔下单范围(U)」，占用率按单腿成本口径展示。
 - **鉴权与防重**：`/api/astro/cards*`（含只读）强制 `session_only=True` 完整会话（拒绝静态 `X-API-Token` / dev bypass / `mobile_readonly`），写接口校验 `X-Taoli-Intent: astro-card-write` 与同源 `Origin`/`Sec-Fetch-Site`。
@@ -39,5 +48,5 @@
 ## 4. 已知限制
 
 - 依赖单 worker 部署（进程内 `pair_lock` 互斥）；多 worker 环境自动锁死只读。
-- Phase 1 不开放删卡；强平缓冲为理论估算、ADL 为市场级代理。
+- 强平缓冲为理论估算、ADL 为市场级代理；Astro 闭源服务端 `delete` 行为依据官方 `SDK-API.md` / `sdk-demo.js` 核实，未反编译闭源服务端。
 - `preview_token` 签名密钥随进程重启轮换，重启后需重新点击预览。

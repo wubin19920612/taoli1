@@ -135,6 +135,39 @@ class AstroCardsStore {
     this.replaceCard(conflictCard);
   };
 
+  removeCard = (cardId: string): void => {
+    if (!cardId) return;
+    const existed = this.snapshot.cards.some((c) => c.id === cardId);
+    const nextCards = this.snapshot.cards.filter((c) => c.id !== cardId);
+    const nextUnknown = this.snapshot.unknownCardIds.filter((id) => id !== cardId);
+    this.emit({
+      cards: nextCards,
+      totalCount: existed ? Math.max(0, this.snapshot.totalCount - 1) : this.snapshot.totalCount,
+      unknownCardIds: nextUnknown,
+    });
+  };
+
+  markCardUnknown = (cardId: string, opId?: string | null): void => {
+    if (!cardId) return;
+    const nextCards = this.snapshot.cards.map((c) =>
+      c.id === cardId
+        ? {
+            ...c,
+            has_unresolved_op: true,
+            unresolved_op_id: opId ?? c.unresolved_op_id,
+            delete_eligible: false,
+            delete_block_reason: "该卡片存在未决写操作，请先同步对账",
+          }
+        : c
+    );
+    const nextUnknown = new Set(this.snapshot.unknownCardIds);
+    nextUnknown.add(cardId);
+    this.emit({
+      cards: nextCards,
+      unknownCardIds: Array.from(nextUnknown),
+    });
+  };
+
   setSwitchStatus = (sw: WebAstroSwitchStatus): void => {
     this.emit({ switchStatus: sw });
   };

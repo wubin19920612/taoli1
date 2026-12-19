@@ -37,18 +37,23 @@ from app.models.web_astro_cards import (
     WebAstroCardPreviewResponse,
     WebAstroCardReconcileResponse,
     WebAstroCardsListResponse,
+    WebAstroDiffItem,
     WebAstroSwitchStatus,
 )
+from app.services.astro_alerts import _same_logical_route
 from app.services.astro_card_attempts import route_key
 from app.services.astro_card_core import (
     RISK_ORDER,
     WEB_TOGGLE_LABELS,
+    check_delete_eligibility,
+    collect_delete_warnings,
     compute_diff_hash,
     config_fingerprint,
     evaluate_web_risk,
     is_l0_brake,
     pair_holding_and_imbalance,
     prepare_web_mutation,
+    verify_strict_zero_position,
 )
 from app.services.astro_card_projection import (
     build_market_lookup_from_state,
@@ -238,9 +243,11 @@ class WebAstroCardService:
         env_enabled = bool(getattr(settings, "web_astro_card_control_enabled", False))
         dry_run = bool(getattr(settings, "astro_dry_run_only", True))
         allow_live = bool(getattr(settings, "web_astro_allow_enable_live", False))
+        allow_delete = bool(getattr(settings, "web_astro_allow_delete_card", False))
         single_worker = check_single_worker_env()
         runtime_enabled, changed_at, changed_by = await self._read_runtime_switch()
         effective = env_enabled and (not dry_run) and runtime_enabled and single_worker
+        delete_effective = effective and allow_delete
 
         reason = ""
         if not single_worker:
@@ -259,6 +266,8 @@ class WebAstroCardService:
             dry_run_only=dry_run,
             single_worker_ok=single_worker,
             allow_enable_live=allow_live,
+            allow_delete_card=allow_delete,
+            delete_effective=delete_effective,
             max_leverage=int(settings.effective_web_astro_max_leverage),
             large_cap_usdt=float(settings.web_astro_large_cap_usdt),
             est_mmr_pct=float(settings.web_astro_est_mmr_pct),
@@ -571,10 +580,18 @@ class WebAstroCardService:
         if not matches:
             raise HTTPException(404, "未找到对应的 Astro 卡片")
         if len(matches) != 1:
-            raise HTTPException(409, "Astro 返回重复卡片 ID，已中止以防误改")
+            raise WebAstroConflictError(
+                409,
+                "DUPLICATE_CARD_ID",
+                "Astro 返回重复卡片 ID，已中止以防误改",
+            )
         name = matches[0].get("name")
         if not isinstance(name, str) or not name.strip():
-            raise HTTPException(409, "卡片名称异常为空，已中止写入")
+            raise WebAstroConflictError(
+                409,
+                "INVALID_CARD_NAME",
+                "卡片名称异常为空，已中止写入",
+            )
         return matches[0]
 
     def _sign_preview_token(self, payload: dict[str, Any]) -> str:
@@ -609,6 +626,8 @@ class WebAstroCardService:
         session_hash: str,
     ) -> WebAstroCardPreviewResponse:
         """无副作用预览：仅走 list_pairs_cached（0 次无缓存 SDK 调用），签发带服务端冷却时间戳的 preview_token。"""
+        if req.kind == "delete":
+            return await self._preview_delete(card_id, session_hash=session_hash)
         client = self._astro_client()
         try:
             pairs = await client.list_pairs_cached()
@@ -705,6 +724,223 @@ class WebAstroCardService:
             if rec_route and rec_route == target_route:
                 return True
         return False
+
+    def _check_draft_conflict_for_delete(
+        self,
+        card_id: str,
+        pair: dict[str, Any],
+        now_ms: int | None = None,
+    ) -> tuple[str, str] | None:
+        """删卡专用草案账本冲突核查（拦截保护态/在途引用/跨型等价路由与未过期 pending）。"""
+        store = getattr(self.state, "astro_draft_store", None)
+        items = getattr(store, "_items", None)
+        if store is None or not isinstance(items, dict):
+            raise HTTPException(503, "建卡草案账本不可用，已拒绝删卡")
+        ts = int(time.time() * 1000) if now_ms is None else now_ms
+        target_route = route_key(pair)
+        eq_bases = build_equivalent_bases(str(pair.get("name") or ""))
+        pending_conflict: tuple[str, str] | None = None
+
+        for rec in list(items.values()):
+            auth_pair = getattr(rec, "authoritative_pair", None)
+            rec_card_id = getattr(rec, "expected_card_id", None)
+            rec_route = route_key(auth_pair) if isinstance(auth_pair, dict) else getattr(rec, "route_key", None)
+            rec_status = getattr(rec, "status", None)
+            in_flight_refs = int(getattr(rec, "in_flight_refs", 0) or 0)
+            is_protected = (
+                bool(getattr(rec, "is_protected", False))
+                or in_flight_refs > 0
+                or rec_status in ("submitting", "unknown")
+            )
+
+            eq_all = eq_bases
+            if isinstance(auth_pair, dict):
+                eq_all = eq_bases | build_equivalent_bases(str(auth_pair.get("name") or ""))
+
+            same_exact = (rec_card_id == card_id) or bool(rec_route and rec_route == target_route)
+            same_logical = isinstance(auth_pair, dict) and _same_logical_route(pair, auth_pair, eq_all)
+
+            if is_protected and (same_exact or same_logical):
+                return (
+                    "DRAFT_IN_FLIGHT",
+                    "同路由存在提交中、在途引用或结果未明的建卡草案，禁止删卡",
+                )
+
+            if rec_status == "pending":
+                is_expired_fn = getattr(rec, "is_expired", None)
+                if callable(is_expired_fn):
+                    expired = bool(is_expired_fn(ts))
+                else:
+                    exp_ms = getattr(rec, "expires_at_ms", None)
+                    expired = exp_ms is not None and int(exp_ms) <= ts
+                if not expired and same_exact:
+                    pending_conflict = (
+                        "DRAFT_PENDING_TARGET",
+                        "同路由存在未过期的待确认建卡草案，请等待草案过期或完成后再删卡",
+                    )
+
+        return pending_conflict
+
+    async def _has_unresolved_attempt(self, pair: dict[str, Any]) -> bool:
+        """检查 astro_card_attempts 是否存在同路由/等价路由未决尝试（账本缺失或异常严格 Fail-Closed 503）。"""
+        alert_svc = getattr(self.state, "astro_alert_service", None)
+        attempts = getattr(alert_svc, "attempts", None)
+        if alert_svc is None or attempts is None:
+            raise HTTPException(503, "建卡尝试账本不可用，已拒绝删卡")
+
+        target_rk = route_key(pair)
+        eq_bases = build_equivalent_bases(str(pair.get("name") or ""))
+        try:
+            exact = await attempts.get(target_rk)
+            if exact and exact.get("state") in ("pending", "unknown"):
+                return True
+            for st in ("pending", "unknown"):
+                rows = await attempts.list_attempts(limit=50, state=st)
+                for row in rows:
+                    if row.get("route_key") == target_rk:
+                        return True
+                    raw_req = row.get("request_json")
+                    if not isinstance(raw_req, str) or not raw_req.strip():
+                        continue
+                    try:
+                        planned = json.loads(raw_req)
+                    except ValueError:
+                        continue
+                    if isinstance(planned, dict):
+                        eq_all = eq_bases | build_equivalent_bases(str(planned.get("name") or ""))
+                        if _same_logical_route(pair, planned, eq_all):
+                            return True
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(503, "建卡尝试账本不可用，已拒绝删卡") from None
+        return False
+
+    @staticmethod
+    def _build_delete_diff_item(pair: dict[str, Any], card_id: str) -> WebAstroDiffItem:
+        pair_type = str(pair.get("type") or "FF")
+        buy_ex = str(pair.get("buyEx") or "")
+        sell_ex = str(pair.get("sellEx") or "")
+        return WebAstroDiffItem(
+            field="card_lifecycle",
+            astro_key="id",
+            label="卡片生命周期",
+            before=f"已暂停 · 空仓（{pair_type} · {buy_ex}→{sell_ex}）",
+            after="永久删除（不可逆）",
+            raw_before=card_id,
+            raw_after="__DELETED__",
+            direction="delete",
+        )
+
+    async def _preview_delete(
+        self,
+        card_id: str,
+        *,
+        session_hash: str,
+    ) -> WebAstroCardPreviewResponse:
+        """L3 安全删卡无副作用预览：校验物理可删资格与三账本，按 5 行开关矩阵签发或阻断 token。"""
+        client = self._astro_client()
+        try:
+            pairs = await client.list_pairs_cached()
+        except AstroClientError:
+            raise HTTPException(502, "获取 Astro 卡片缓存失败，无法生成删卡预览") from None
+        pair = self._match_pair_strict(pairs, card_id)
+        cache_age_ms = compute_pairs_cache_age_ms(client)
+        unresolved_id = await self._unresolved_op_for_card(card_id)
+        card = await self._project_single(pair, cache_age_ms=cache_age_ms, unresolved_op_id=unresolved_id)
+
+        eligible, code, reason = check_delete_eligibility(pair)
+        if not eligible:
+            raise WebAstroConflictError(409, code, reason, card=card)
+
+        if unresolved_id is not None:
+            raise WebAstroConflictError(
+                409,
+                "WRITE_OUTCOME_UNKNOWN",
+                "该卡片存在未决写操作（unknown），禁止删卡，请先点击「同步对账」核实",
+                card=card,
+                op_id=unresolved_id,
+            )
+
+        draft_conflict = self._check_draft_conflict_for_delete(card_id, pair)
+        if draft_conflict is not None:
+            raise WebAstroConflictError(409, draft_conflict[0], draft_conflict[1], card=card)
+
+        if await self._has_unresolved_attempt(pair):
+            raise WebAstroConflictError(
+                409,
+                "ATTEMPT_UNRESOLVED",
+                "同路由存在未决建卡尝试（pending/unknown），请核实后再执行删卡",
+                card=card,
+            )
+
+        sw = await self.switch_status()
+        card_name = str(pair["name"]).strip()
+        diff = [self._build_delete_diff_item(pair, card_id)]
+        warnings = collect_delete_warnings(pair)
+        risk_reasons: list[str] = ["永久删除 Astro 卡片属于 L3 不可逆操作，提交前将再次锁内无缓存复核空仓与暂停态"]
+        summary_bullets = [
+            f"永久删除卡片「{card_name}」（ID: {card_id}），删除后不可自动恢复",
+            "若后续重建同名卡片，Astro 新建路径将触发 astro-core 重载",
+            "提交前锁内将无缓存重查 Astro 核验空仓与暂停态",
+        ]
+
+        can_issue_token = sw.allow_delete_card and sw.single_worker_ok and (sw.effective or sw.dry_run_only)
+        allow_delete_blocked = not can_issue_token
+        if not sw.allow_delete_card:
+            risk_reasons.append("服务端未开启 WEB_ASTRO_ALLOW_DELETE_CARD 开关，禁止网页删卡")
+        elif not can_issue_token:
+            risk_reasons.append(sw.reason or "当前处于只读模式，禁止执行删卡")
+        elif sw.dry_run_only and not sw.effective:
+            warnings.append("当前处于 ASTRO_DRY_RUN_ONLY 演练模式：支持完整预览确认，实际提交将被拦截")
+
+        token: str | None = None
+        issued_ms: int | None = None
+        expires_ms: int | None = None
+        if can_issue_token:
+            now_s = time.time()
+            issued_ms = int(now_s * 1000)
+            expires_ms = int((now_s + PREVIEW_TOKEN_TTL_SECONDS) * 1000)
+            token_payload = {
+                "card_id": card_id,
+                "card_name": card_name,
+                "kind": "delete",
+                "fp": config_fingerprint(pair),
+                "holding": False,
+                "risk_level": "L3",
+                "risk_flag_codes": ["DELETE_PAUSED_EMPTY_CARD"],
+                "diff_hash": compute_diff_hash("delete", None, None),
+                "write_generation": self._write_generation,
+                "issued_at": round(now_s, 3),
+                "cooldown": 5,
+                "session": hashlib.sha256(session_hash.encode("utf-8")).hexdigest()[:16],
+            }
+            token = self._sign_preview_token(token_payload)
+
+        return WebAstroCardPreviewResponse(
+            card_id=card_id,
+            card_name=card_name,
+            kind="delete",
+            changed=True,
+            diff=diff,
+            warnings=warnings,
+            risk_level="L3",
+            risk_flag_codes=["DELETE_PAUSED_EMPTY_CARD"],
+            risk_reasons=risk_reasons,
+            summary_bullets=summary_bullets,
+            immediate_exec_warning=None,
+            cooldown_seconds=5,
+            requires_ack=True,
+            requires_card_name=True,
+            requires_immediate_exec_ack=False,
+            allow_enable_live_blocked=False,
+            allow_delete_card_blocked=allow_delete_blocked,
+            is_l0_brake=False,
+            preview_token=token,
+            token_issued_at_ms=issued_ms,
+            token_expires_at_ms=expires_ms,
+            card=card,
+        )
 
     async def _find_op_by_idempotency_key(self, key: str) -> dict[str, Any] | None:
         async with self._db_lock:
@@ -883,7 +1119,15 @@ class WebAstroCardService:
         client_ip: str,
         browser_label: str,
     ) -> WebAstroCardCommitResponse:
-        """执行实盘卡片修改/开关提交（严格遵循锁、CAS、幂等、unknown 兜底与 L0 绿色通道）。"""
+        """执行实盘卡片修改/开关/安全删卡提交（严格遵循锁、CAS、幂等、unknown 兜底与 L0 绿色通道）。"""
+        if req.kind == "delete":
+            return await self._commit_delete(
+                card_id,
+                req,
+                session_hash=session_hash,
+                client_ip=client_ip,
+                browser_label=browser_label,
+            )
         client = self._astro_client()
         alert_svc = self._alert_service()
         settings = self._settings()
@@ -1388,6 +1632,425 @@ class WebAstroCardService:
             card=projected,
         )
 
+    async def _commit_delete(
+        self,
+        card_id: str,
+        req: WebAstroCardCommitRequest,
+        *,
+        session_hash: str,
+        client_ip: str,
+        browser_label: str,
+    ) -> WebAstroCardCommitResponse:
+        """L3 安全删卡原子提交：仅允许空仓暂停卡，严禁自动重试，严格执行三账本与三道 write_generation 门禁。"""
+        # 1. 锁外开关门禁（零扣桶、零落盘）
+        sw = await self.switch_status()
+        if not sw.allow_delete_card:
+            raise WebAstroConflictError(
+                403,
+                "DELETE_DISABLED",
+                "服务端未开启 WEB_ASTRO_ALLOW_DELETE_CARD 开关，禁止删除卡片",
+            )
+        if not sw.effective:
+            raise HTTPException(503, sw.reason or "网页改卡当前处于只读模式")
+
+        # 2. 幂等键查询优先于冷却 / TTL / 缓存（确保已删卡片的重复回放仍返回 200）
+        req_diff_hash = compute_diff_hash("delete", None, None)
+        existing_op = await self._find_op_by_idempotency_key(req.idempotency_key)
+        if existing_op is not None:
+            same_binding = (
+                str(existing_op["card_id"]) == card_id
+                and str(existing_op["session_hash_prefix"]) == session_hash[:8]
+                and str(existing_op["kind"]) == "delete"
+                and str(existing_op.get("diff_hash") or "") == req_diff_hash
+            )
+            if not same_binding:
+                raise WebAstroConflictError(
+                    409,
+                    "IDEMPOTENCY_KEY_MISMATCH",
+                    "该幂等键已绑定其他卡片、会话或操作类型，严禁复用，请重新预览生成新键",
+                    op_id=str(existing_op["id"]),
+                )
+            st = str(existing_op["status"])
+            if st in ("confirmed", "confirmed_by_recheck"):
+                return WebAstroCardCommitResponse(
+                    ok=True,
+                    replayed=True,
+                    op_id=str(existing_op["id"]),
+                    status=st,  # type: ignore[arg-type]
+                    warning="命中幂等回放：该删卡操作此前已成功执行，未重复删除",
+                    card=None,
+                    deleted=True,
+                    deleted_card_id=card_id,
+                )
+            if st in ("submitting", "unknown"):
+                raise WebAstroConflictError(
+                    409,
+                    "WRITE_OUTCOME_UNKNOWN",
+                    "同幂等键删卡操作结果未明，严禁盲重试，请先只读对账",
+                    op_id=str(existing_op["id"]),
+                )
+            raise WebAstroConflictError(
+                409,
+                "IDEMPOTENCY_KEY_USED",
+                f"该幂等键此前已终结（{st}），请重新预览并生成新请求",
+                op_id=str(existing_op["id"]),
+            )
+
+        client = self._astro_client()
+        alert_svc = self._alert_service()
+
+        # 3. 会话级限频
+        if not self._rate_limiter.admit(f"commit:{session_hash}", limit=20, window_seconds=60.0):
+            raise HTTPException(429, "当前会话操作过于频繁，请稍后再试（上限 20 次/分钟）")
+
+        # 4. 锁前缓存定位与推导初始锁键
+        try:
+            cached_pairs = await client.list_pairs_cached()
+        except AstroClientError:
+            raise HTTPException(502, "获取 Astro 卡片缓存失败，无法定位待删卡片") from None
+        initial_pair = self._match_pair_strict(cached_pairs, card_id)
+        cache_age_ms = compute_pairs_cache_age_ms(client)
+
+        # 5. preview_token 完整预检（置于 SDK 令牌桶扣减前）
+        expected_session_digest = hashlib.sha256(session_hash.encode("utf-8")).hexdigest()[:16]
+        tok = self._verify_preview_token(req.preview_token)
+        if tok.get("card_id") != card_id:
+            raise HTTPException(400, "预览凭证与目标卡片不匹配，请重新预览")
+        if tok.get("session") != expected_session_digest:
+            raise HTTPException(403, "预览凭证不属于当前登录会话，请重新预览")
+        if tok.get("kind") != "delete":
+            raise HTTPException(400, "预览凭证类型不是删卡凭证，请重新预览")
+        if tok.get("diff_hash") != req_diff_hash:
+            raise HTTPException(400, "提交载荷与预览内容不一致，已拒绝删除")
+
+        now_s = time.time()
+        issued_at = float(tok.get("issued_at") or 0.0)
+        if now_s - issued_at > PREVIEW_TOKEN_TTL_SECONDS:
+            cached_card = await self._project_single(initial_pair, cache_age_ms=cache_age_ms)
+            raise WebAstroConflictError(
+                409,
+                "PREVIEW_EXPIRED",
+                "删卡预览凭证已过期（超过 120 秒），请重新预览",
+                card=cached_card,
+            )
+
+        tok_gen = tok.get("write_generation")
+        if type(tok_gen) is not int or tok_gen != self._write_generation:
+            cached_card = await self._project_single(initial_pair, cache_age_ms=cache_age_ms)
+            raise WebAstroConflictError(
+                409,
+                "PREVIEW_STALE",
+                "写控制代次已变更（曾触发只读急停），删卡预览凭证已失效，请重新预览",
+                card=cached_card,
+            )
+
+        required_cd = max(5, int(tok.get("cooldown") or 5))
+        if (now_s - issued_at) < required_cd - 0.05:
+            remain = max(1, int(round(required_cd - (now_s - issued_at))))
+            raise HTTPException(400, f"服务端 L3 冷却尚未结束，请等待 {remain} 秒后再提交")
+
+        if req.confirm_ack is not True:
+            raise HTTPException(400, "删卡必须勾选确认已知晓永久删除不可逆风险")
+
+        tok_card_name = str(tok.get("card_name") or "").strip()
+        if not tok_card_name or (req.confirm_card_name or "").strip() != tok_card_name:
+            raise WebAstroConflictError(
+                422,
+                "CARD_NAME_MISMATCH",
+                f"必须准确输入卡片名称「{tok_card_name or initial_pair['name']}」以确认删除",
+            )
+
+        # 6. 未决操作预检（删卡严禁穿透 unknown 闸门）
+        unresolved_id = await self._unresolved_op_for_card(card_id)
+        if unresolved_id is not None:
+            raise WebAstroConflictError(
+                409,
+                "WRITE_OUTCOME_UNKNOWN",
+                "该卡片存在未决写操作（unknown），禁止删卡，请先点击「同步对账」核实",
+                op_id=unresolved_id,
+            )
+
+        # 7. 常规 SDK 令牌桶扣减（绝不占用 L0 紧急刹车预留令牌）
+        if not self._sdk_bucket.acquire(2, is_l0=False):
+            raise HTTPException(429, "Web 改卡配额繁忙，请稍后再试")
+
+        locked_keys = self._pair_lock_keys(initial_pair)
+        gen_before_lock = int(tok_gen)
+        op_id = f"op_{uuid4().hex[:16]}"
+        card_name = tok_card_name
+        final_status: Any = "confirmed"
+
+        # 8. 锁内有序原子流程
+        async with AsyncExitStack() as stack:
+            for key in locked_keys:
+                await stack.enter_async_context(alert_svc.pair_lock(key))
+
+            # 门禁①：锁内复核 delete_effective 与 write_generation
+            sw_in_lock = await self.switch_status()
+            if not sw_in_lock.delete_effective or self._write_generation != gen_before_lock:
+                raise HTTPException(503, "删卡已在锁内被「一键只读」或开关变更中断，未向 Astro 发送删除请求")
+
+            # 无缓存重查 Astro 最新卡片列表
+            try:
+                live_pairs = await client.list_pairs()
+            except AstroClientError:
+                raise HTTPException(502, "锁内读取 Astro 最新卡片状态失败，已中止删卡") from None
+            before_total_cards = len(live_pairs)
+            pair = self._match_pair_strict(live_pairs, card_id)
+            card_name = str(pair["name"]).strip()
+            unresolved_in_lock = await self._unresolved_op_for_card(card_id)
+            fresh_card = await self._project_single(pair, cache_age_ms=0, unresolved_op_id=unresolved_in_lock)
+
+            fresh_keys = self._pair_lock_keys(pair)
+            if fresh_keys != locked_keys:
+                raise WebAstroConflictError(
+                    409,
+                    "CARD_IDENTITY_CHANGED",
+                    "卡片路由标识在排队期间已变化，已中止删卡，请重新预览",
+                    card=fresh_card,
+                )
+
+            # 锁内权威重跑物理资格 + 三账本 + 配置指纹 + 卡名（任一失败不落 op、不调 delete）
+            eligible, code, reason = check_delete_eligibility(pair)
+            if not eligible:
+                raise WebAstroConflictError(409, code, reason, card=fresh_card)
+
+            if unresolved_in_lock is not None:
+                raise WebAstroConflictError(
+                    409,
+                    "WRITE_OUTCOME_UNKNOWN",
+                    "该卡片存在未决写操作（unknown），禁止删卡，请先点击「同步对账」核实",
+                    card=fresh_card,
+                    op_id=unresolved_in_lock,
+                )
+
+            draft_conflict = self._check_draft_conflict_for_delete(card_id, pair)
+            if draft_conflict is not None:
+                raise WebAstroConflictError(409, draft_conflict[0], draft_conflict[1], card=fresh_card)
+
+            if await self._has_unresolved_attempt(pair):
+                raise WebAstroConflictError(
+                    409,
+                    "ATTEMPT_UNRESOLVED",
+                    "同路由存在未决建卡尝试（pending/unknown），已中止删卡",
+                    card=fresh_card,
+                )
+
+            current_fp = config_fingerprint(pair)
+            if tok.get("fp") != current_fp:
+                raise WebAstroConflictError(
+                    409,
+                    "CONFIG_CONFLICT",
+                    "远端卡片配置或开关在预览后已变化，已拒绝删卡，请重新预览",
+                    card=fresh_card,
+                )
+
+            if (req.confirm_card_name or "").strip() != card_name:
+                raise WebAstroConflictError(
+                    422,
+                    "CARD_NAME_MISMATCH",
+                    f"远端卡片名称与输入不一致，必须准确输入「{card_name}」",
+                    card=fresh_card,
+                )
+
+            # 门禁②：落盘前复核 delete_effective 与 write_generation
+            sw_pre_write = await self.switch_status()
+            if not sw_pre_write.delete_effective or self._write_generation != gen_before_lock:
+                raise HTTPException(503, "删卡已在发往 Astro 前被「一键只读」或开关变更中断，未发送删除请求")
+
+            diff_item = self._build_delete_diff_item(pair, card_id).model_dump(mode="json")
+            diff_item["before_total_cards"] = before_total_cards
+            diff_dicts = [diff_item]
+
+            await asyncio.shield(
+                self._insert_submitting_op(
+                    op_id=op_id,
+                    idempotency_key=req.idempotency_key,
+                    source="web",
+                    session_hash=session_hash,
+                    client_ip=client_ip,
+                    browser_label=browser_label,
+                    card_id=card_id,
+                    card_name=card_name,
+                    pair_type=str(pair.get("type") or ""),
+                    kind="delete",
+                    risk_level="L3",
+                    risk_flag_codes=("DELETE_PAUSED_EMPTY_CARD",),
+                    holding_at_write=False,
+                    diff=diff_dicts,
+                    diff_hash=req_diff_hash,
+                    before_fp=current_fp,
+                    after_fp="__DELETED__",
+                )
+            )
+
+            # 门禁③：紧贴 delete_pair 发出前最终核验
+            sw_final_gate = await self.switch_status()
+            if not sw_final_gate.delete_effective or self._write_generation != gen_before_lock:
+                await asyncio.shield(
+                    self._update_op_status(
+                        op_id,
+                        "not_applied",
+                        error_code="ABORTED_BY_READONLY",
+                        message="删卡最终门禁检测到已降级只读或关闭删卡开关，已中止且未向 Astro 发出删除请求",
+                    )
+                )
+                raise HTTPException(503, "删卡已在发出前被「一键只读」或开关变更中断，未向 Astro 发送删除请求")
+
+            # 单次调用 delete_pair（绝不自动重试；脱敏红线：绝不拼接 str(exc) 或上游原始 message）
+            delete_succeeded = False
+            try:
+                await client.delete_pair(card_id)
+                delete_succeeded = True
+            except AstroClientError as exc:
+                is_rejected = exc.explicitly_rejected or (
+                    type(exc.astro_code) is int and exc.astro_code != 0
+                )
+                if is_rejected:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "failed",
+                            error_code="ASTRO_REJECTED",
+                            message="Astro 上游明确拒绝删除请求（未发生变更）",
+                        )
+                    )
+                    raise HTTPException(502, "Astro 上游明确拒绝删除请求（未发生变更）") from None
+                try:
+                    confirmed_gone = await self._recheck_delete_after_ambiguous_error(
+                        client, card_id, before_total_cards=before_total_cards
+                    )
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="RECHECK_CANCELLED",
+                            message="删卡异常后回查被取消，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise
+                if confirmed_gone:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "confirmed_by_recheck",
+                            message="删卡响应异常，锁内只读回查确认目标卡片已从远端移除",
+                        )
+                    )
+                    final_status = "confirmed_by_recheck"
+                else:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="WRITE_OUTCOME_UNKNOWN",
+                            message="Astro 上游删卡响应异常或超时，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise WebAstroConflictError(
+                        409,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        "Astro 上游通信异常或超时，删卡结果未明（禁止盲重试），请点击「同步对账」核实",
+                        op_id=op_id,
+                    ) from None
+            except asyncio.CancelledError:
+                await asyncio.shield(
+                    self._update_op_status(
+                        op_id,
+                        "unknown",
+                        error_code="REQUEST_CANCELLED",
+                        message="删卡请求被中途取消，结果未明，禁止盲重试",
+                    )
+                )
+                raise
+            except Exception:
+                try:
+                    confirmed_gone = await self._recheck_delete_after_ambiguous_error(
+                        client, card_id, before_total_cards=before_total_cards
+                    )
+                except asyncio.CancelledError:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="RECHECK_CANCELLED",
+                            message="删卡异常后回查被取消，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise
+                if confirmed_gone:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "confirmed_by_recheck",
+                            message="删卡过程遇网络异常，锁内只读回查确认目标卡片已从远端移除",
+                        )
+                    )
+                    final_status = "confirmed_by_recheck"
+                else:
+                    await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "unknown",
+                            error_code="WRITE_OUTCOME_UNKNOWN",
+                            message="删卡发生未知异常，结果未明，禁止盲重试",
+                        )
+                    )
+                    raise WebAstroConflictError(
+                        409,
+                        "WRITE_OUTCOME_UNKNOWN",
+                        "Astro 上游通信异常或超时，删卡结果未明（禁止盲重试），请点击「同步对账」核实",
+                        op_id=op_id,
+                    ) from None
+
+            if delete_succeeded:
+                await asyncio.shield(self._update_op_status(op_id, "confirmed", message="已永久删除卡片"))
+                final_status = "confirmed"
+
+        # 9. 锁外 L3 急推与手机审计镜像（绝不泄露凭据或原始上游报错）
+        audit_logger.info(
+            "web_astro_delete op_id=%s card_id=%s status=%s",
+            op_id,
+            card_id,
+            final_status,
+        )
+        await self._emit_external_notice(
+            title=f"网页永久删卡：{card_name}",
+            body=f"[L3 不可逆] 卡片 {card_name}（ID: {card_id}）已永久删除（来源：{browser_label or 'web'}）",
+            card_id=card_id,
+            card_name=card_name,
+            send_push=True,
+        )
+        return WebAstroCardCommitResponse(
+            ok=True,
+            replayed=False,
+            op_id=op_id,
+            status=final_status,
+            warning=None,
+            card=None,
+            deleted=True,
+            deleted_card_id=card_id,
+        )
+
+    async def _recheck_delete_after_ambiguous_error(
+        self,
+        client: Any,
+        card_id: str,
+        *,
+        before_total_cards: int,
+    ) -> bool:
+        """删卡响应异常后锁内单次 2s 只读回查；含瞬态空列表防护，绝不重发删卡请求。"""
+        try:
+            pairs = await asyncio.wait_for(client.list_pairs(), timeout=RECHECK_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        if before_total_cards >= 2 and len(pairs) == 0:
+            return False
+        return not any(p.get("id") == card_id for p in pairs)
+
     async def _recheck_after_ambiguous_error(
         self,
         client: Any,
@@ -1445,49 +2108,69 @@ class WebAstroCardService:
                 pairs = await client.list_pairs()
             except AstroClientError:
                 raise HTTPException(502, "对账读取 Astro 最新状态失败，请稍后重试") from None
-            matches = [p for p in pairs if p.get("id") == card_id]
-            if len(matches) != 1:
+            if op["kind"] == "delete":
+                del_status, del_msg, del_pair, del_flag = await self._reconcile_delete_in_lock(op, pairs)
+            else:
+                del_status = del_msg = del_pair = del_flag = None
+                matches = [p for p in pairs if p.get("id") == card_id]
+                if len(matches) != 1:
+                    updated_rows = await asyncio.shield(
+                        self._update_op_status(
+                            op_id,
+                            "diverged",
+                            error_code="CARD_NOT_FOUND_ON_RECONCILE",
+                            message="对账时远端未找到唯一匹配卡片，已标为 diverged 解除阻塞，请核查 Astro 后台",
+                            expected_statuses=("submitting", "unknown"),
+                        )
+                    )
+                    if updated_rows == 0:
+                        raise HTTPException(409, "操作记录已终结，拒绝覆盖历史审计")
+                    return WebAstroCardReconcileResponse(
+                        op_id=op_id,
+                        card_id=card_id,
+                        status="diverged",
+                        message="远端未找到唯一匹配卡片，已标记为状态分歧（diverged）",
+                        card=None,
+                    )
+                pair = matches[0]
+                current_fp = config_fingerprint(pair)
+                before_fp = str(op["before_fp"] or "")
+                after_fp = str(op["after_fp"] or "")
+                if after_fp and current_fp == after_fp:
+                    result_status: Any = "confirmed"
+                    msg = "只读对账确认：远端配置与目标指纹完全一致（已生效）"
+                elif before_fp and current_fp == before_fp:
+                    result_status = "not_applied"
+                    msg = "只读对账确认：远端仍保持修改前指纹（未生效），已解除阻塞闸门"
+                else:
+                    result_status = "diverged"
+                    msg = "只读对账发现：远端指纹既非修改前也非目标值（可能已被其他端改动），已解除阻塞，请以最新快照为准重新预览"
                 updated_rows = await asyncio.shield(
                     self._update_op_status(
                         op_id,
-                        "diverged",
-                        error_code="CARD_NOT_FOUND_ON_RECONCILE",
-                        message="对账时远端未找到唯一匹配卡片，已标为 diverged 解除阻塞，请核查 Astro 后台",
+                        result_status,
+                        message=msg,
                         expected_statuses=("submitting", "unknown"),
                     )
                 )
                 if updated_rows == 0:
                     raise HTTPException(409, "操作记录已终结，拒绝覆盖历史审计")
-                return WebAstroCardReconcileResponse(
-                    op_id=op_id,
-                    card_id=card_id,
-                    status="diverged",
-                    message="远端未找到唯一匹配卡片，已标记为状态分歧（diverged）",
-                    card=None,
+
+        if del_status is not None:
+            projected_del: WebAstroCard | None = None
+            if del_pair is not None:
+                unresolved_after = await self._unresolved_op_for_card(card_id)
+                projected_del = await self._project_single(
+                    del_pair, cache_age_ms=0, unresolved_op_id=unresolved_after
                 )
-            pair = matches[0]
-            current_fp = config_fingerprint(pair)
-            before_fp = str(op["before_fp"] or "")
-            after_fp = str(op["after_fp"] or "")
-            if after_fp and current_fp == after_fp:
-                result_status: Any = "confirmed"
-                msg = "只读对账确认：远端配置与目标指纹完全一致（已生效）"
-            elif before_fp and current_fp == before_fp:
-                result_status = "not_applied"
-                msg = "只读对账确认：远端仍保持修改前指纹（未生效），已解除阻塞闸门"
-            else:
-                result_status = "diverged"
-                msg = "只读对账发现：远端指纹既非修改前也非目标值（可能已被其他端改动），已解除阻塞，请以最新快照为准重新预览"
-            updated_rows = await asyncio.shield(
-                self._update_op_status(
-                    op_id,
-                    result_status,
-                    message=msg,
-                    expected_statuses=("submitting", "unknown"),
-                )
+            return WebAstroCardReconcileResponse(
+                op_id=op_id,
+                card_id=card_id,
+                status=del_status,
+                message=del_msg,
+                card=projected_del,
+                deleted=bool(del_flag),
             )
-            if updated_rows == 0:
-                raise HTTPException(409, "操作记录已终结，拒绝覆盖历史审计")
 
         unresolved_after = await self._unresolved_op_for_card(card_id)
         projected = await self._project_single(pair, cache_age_ms=0, unresolved_op_id=unresolved_after)
@@ -1498,6 +2181,86 @@ class WebAstroCardService:
             message=msg,
             card=projected,
         )
+
+    async def _reconcile_delete_in_lock(
+        self,
+        op: dict[str, Any],
+        pairs: list[dict[str, Any]],
+    ) -> tuple[Any, str, dict[str, Any] | None, bool]:
+        """删卡反转三态只读对账（在锁内基于无缓存 pairs 判定并落盘；含瞬态空列表防护）。"""
+        op_id = str(op["id"])
+        card_id = str(op["card_id"] or "")
+        # Fail-Closed：若 diff_json 缺失或损坏无法读取 before_total_cards，按 >=2 处理防空列表假阳性确认
+        before_total_cards = 2
+        try:
+            parsed_diff = json.loads(op.get("diff_json") or "[]")
+            if isinstance(parsed_diff, list) and parsed_diff and isinstance(parsed_diff[0], dict):
+                btc = parsed_diff[0].get("before_total_cards")
+                if type(btc) is int and btc >= 0:
+                    before_total_cards = btc
+        except ValueError:
+            before_total_cards = 2
+
+        if before_total_cards >= 2 and len(pairs) == 0:
+            raise WebAstroConflictError(
+                409,
+                "RECONCILE_INCONCLUSIVE",
+                "对账时远端返回异常空列表，无法安全确认删卡结果（op 保持未决），请稍后重试",
+                op_id=op_id,
+            )
+
+        matches = [p for p in pairs if p.get("id") == card_id]
+        if len(matches) == 0:
+            msg = "只读对账确认：远端已不存在该卡片（永久删除已生效）"
+            updated_rows = await asyncio.shield(
+                self._update_op_status(
+                    op_id,
+                    "confirmed",
+                    message=msg,
+                    expected_statuses=("submitting", "unknown"),
+                )
+            )
+            if updated_rows == 0:
+                raise HTTPException(409, "操作记录已终结，拒绝覆盖历史审计")
+            return "confirmed", msg, None, True
+
+        if len(matches) > 1:
+            msg = "对账发现远端存在重复卡片 ID，已标为状态分歧（diverged），请核查 Astro 后台"
+            updated_rows = await asyncio.shield(
+                self._update_op_status(
+                    op_id,
+                    "diverged",
+                    error_code="DUPLICATE_CARD_ID_ON_RECONCILE",
+                    message=msg,
+                    expected_statuses=("submitting", "unknown"),
+                )
+            )
+            if updated_rows == 0:
+                raise HTTPException(409, "操作记录已终结，拒绝覆盖历史审计")
+            return "diverged", msg, None, False
+
+        pair = matches[0]
+        current_fp = config_fingerprint(pair)
+        before_fp = str(op.get("before_fp") or "")
+        zero_pos = verify_strict_zero_position(pair)
+        if before_fp and current_fp == before_fp and zero_pos:
+            result_status: Any = "not_applied"
+            msg = "只读对账确认：远端卡片仍在且配置指纹未变、持仓严格为零（删除未生效），已解除阻塞"
+        else:
+            result_status = "diverged"
+            msg = "只读对账发现：远端卡片仍在但配置指纹已变或持仓非零/未核实，已标为状态分歧（diverged）"
+
+        updated_rows = await asyncio.shield(
+            self._update_op_status(
+                op_id,
+                result_status,
+                message=msg,
+                expected_statuses=("submitting", "unknown"),
+            )
+        )
+        if updated_rows == 0:
+            raise HTTPException(409, "操作记录已终结，拒绝覆盖历史审计")
+        return result_status, msg, pair, False
 
     async def list_ops(
         self,

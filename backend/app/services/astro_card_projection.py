@@ -25,7 +25,7 @@ from app.models.web_astro_cards import (
     WebAstroCard,
     WebAstroCardRiskMetrics,
 )
-from app.services.astro_card_core import config_fingerprint, is_infinity_raw
+from app.services.astro_card_core import check_delete_eligibility, config_fingerprint, is_infinity_raw
 from app.services.astro_thresholds import effective_ratio_scale
 from app.services.funding_arbitrage import _adl_level, _adl_risk_score
 from app.services.mobile_summary import (
@@ -395,6 +395,11 @@ def project_web_astro_card(
         else None
     )
 
+    delete_ok, _del_code, delete_reason = check_delete_eligibility(pair)
+    if delete_ok and unresolved_op_id:
+        delete_ok = False
+        delete_reason = "该卡片存在未决写操作，请先同步对账"
+
     return WebAstroCard(
         id=text_field(pair, "id", None),
         name=text_field(pair, "name"),
@@ -470,6 +475,8 @@ def project_web_astro_card(
         config_fingerprint=config_fingerprint(pair),
         has_unresolved_op=bool(unresolved_op_id),
         unresolved_op_id=unresolved_op_id,
+        delete_eligible=delete_ok,
+        delete_block_reason="" if delete_ok else delete_reason,
         snapshot_age_s=round(snapshot_age_s, 1) if snapshot_age_s is not None else None,
         cache_age_ms=cache_age_ms,
         stale=stale,

@@ -1,4 +1,5 @@
 import {
+  DeleteOutlined,
   EditOutlined,
   EllipsisOutlined,
   ExclamationCircleOutlined,
@@ -15,6 +16,7 @@ import type { CSSProperties } from "react";
 import { useEffect, useRef, useState } from "react";
 
 import {
+  AstroCardApiError,
   commitWebAstroCard,
   createIdempotencyKey,
   previewWebAstroCard,
@@ -44,9 +46,13 @@ import {
   isL0Toggle,
   premiumSourceLabel,
   remainingSecondsFromIso,
+  resolveDeleteActionState,
   toggleFieldLabel,
 } from "./AstroCardFormatters";
 import "./AstroCardsGrid.css";
+
+export type GridColsMode = "auto" | "3" | "4" | "5" | "6";
+export type GridDensityMode = "normal" | "compact" | "dense";
 
 interface AstroCardsGridProps {
   cards: WebAstroCard[];
@@ -55,10 +61,15 @@ interface AstroCardsGridProps {
   highlightCardId?: string | null;
   pinnedIds: Set<string>;
   fetchedAtMs?: number | null;
+  gridCols?: GridColsMode;
+  gridDensity?: GridDensityMode;
+  externalBusy?: boolean;
   onTogglePin: (cardId: string) => void;
   onEditCard: (card: WebAstroCard, initialPatch?: Partial<WebAstroCardParamChangesInput> | null) => void;
   onInspectCard: (card: WebAstroCard) => void;
   onCardMutated: (card: WebAstroCard, meta?: { previousCard?: WebAstroCard; warning?: string | null }) => void;
+  onRequestDeleteCard?: (card: WebAstroCard) => Promise<void> | void;
+  onCardDeleted?: (cardId: string) => void;
   onOpenOps?: () => void;
 }
 
@@ -122,10 +133,15 @@ export function AstroCardsGrid({
   highlightCardId,
   pinnedIds,
   fetchedAtMs,
+  gridCols = "auto",
+  gridDensity = "normal",
+  externalBusy = false,
   onTogglePin,
   onEditCard,
   onInspectCard,
   onCardMutated,
+  onRequestDeleteCard,
+  onCardDeleted,
   onOpenOps,
 }: AstroCardsGridProps) {
   const { token } = theme.useToken();
@@ -152,7 +168,7 @@ export function AstroCardsGrid({
       : 0;
 
   const handleL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
-    if (!card.id || busyRef.current !== null || togglePreview !== null) return;
+    if (!card.id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
     const key = `${card.id}:${field}`;
     busyRef.current = key;
     setBusyKey(key);
@@ -183,7 +199,7 @@ export function AstroCardsGrid({
   };
 
   const handleNonL0Toggle = async (card: WebAstroCard, field: CardToggleField, nextValue: boolean) => {
-    if (!card.id || busyRef.current !== null || togglePreview !== null) return;
+    if (!card.id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
     const key = `${card.id}:${field}`;
     busyRef.current = key;
     setBusyKey(key);
@@ -208,19 +224,40 @@ export function AstroCardsGrid({
     }
   };
 
+  const handleDeleteClick = async (card: WebAstroCard) => {
+    if (!card.id || !onRequestDeleteCard || busyRef.current !== null || togglePreview !== null || externalBusy) return;
+    const key = `del:${card.id}`;
+    busyRef.current = key;
+    setBusyKey(key);
+    try {
+      await onRequestDeleteCard(card);
+    } finally {
+      if (busyRef.current === key) {
+        busyRef.current = null;
+        setBusyKey(null);
+      }
+    }
+  };
+
   const handleReconcile = async (card: WebAstroCard) => {
-    if (!card.unresolved_op_id || busyRef.current !== null || togglePreview !== null) return;
+    if (!card.unresolved_op_id || busyRef.current !== null || togglePreview !== null || externalBusy) return;
     const key = `rec:${card.id}`;
     busyRef.current = key;
     setBusyKey(key);
     try {
       const res = await reconcileWebAstroOp(card.unresolved_op_id);
       message.info(`对账结果（${res.status}）：${res.message}`);
-      if (res.card) {
+      if (res.deleted) {
+        onCardDeleted?.(res.card_id);
+      } else if (res.card) {
         onCardMutated(res.card, { previousCard: card });
       }
     } catch (err: unknown) {
-      message.error(err instanceof Error ? err.message : "只读对账失败");
+      if (err instanceof AstroCardApiError && err.code === "RECONCILE_INCONCLUSIVE") {
+        message.warning("远端返回异常空列表，暂无法确认删卡结果，请稍后重试对账");
+      } else {
+        message.error(err instanceof Error ? err.message : "只读对账失败");
+      }
     } finally {
       if (busyRef.current === key) {
         busyRef.current = null;
@@ -233,7 +270,7 @@ export function AstroCardsGrid({
     const nextValue = !checked;
     const isL0 = isL0Toggle(card, field, nextValue);
     const blockedByUnknown = card.has_unresolved_op && !isL0;
-    const lockedByInflight = busyKey !== null || togglePreview !== null;
+    const lockedByInflight = busyKey !== null || togglePreview !== null || externalBusy;
     const canInteract =
       (effectiveWritable || (previewOnlyDryRun && !isL0)) && !blockedByUnknown && !lockedByInflight && Boolean(card.id);
     const tip = lockedByInflight
@@ -263,10 +300,8 @@ export function AstroCardsGrid({
 
     return (
       <Tooltip title={tip}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-          <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
-            {shortLabel}
-          </Typography.Text>
+        <span className="astro-card-switch-item">
+          <span className="astro-card-switch-label">{shortLabel}</span>
           {isL0 && canInteract ? (
             <Popconfirm
               title={`确认立即执行 L0 刹车：${card.name} ${toggleFieldLabel(field)} → ${nextValue ? "开启" : "关闭"}？`}
@@ -274,7 +309,7 @@ export function AstroCardsGrid({
               cancelText="取消"
               onConfirm={() => void handleL0Toggle(card, field, nextValue)}
             >
-              <span>{sw}</span>
+              <span style={{ display: "inline-flex", alignItems: "center" }}>{sw}</span>
             </Popconfirm>
           ) : (
             sw
@@ -305,6 +340,9 @@ export function AstroCardsGrid({
     ["--ac-lev-bg" as string]: isDark ? "rgba(168, 85, 247, 0.22)" : "rgba(147, 51, 234, 0.1)",
     ["--ac-lev-fg" as string]: isDark ? "#d8b4fe" : "#7e22ce",
     ["--ac-step-border" as string]: token.colorBorder,
+    ["--ac-danger-icon" as string]: token.colorError,
+    ["--ac-danger-icon-hover" as string]: token.colorErrorHover,
+    ["--ac-danger-hover-bg" as string]: token.colorErrorBg,
   };
 
   if (loading && cards.length === 0) {
@@ -322,7 +360,13 @@ export function AstroCardsGrid({
   return (
     <>
       <Spin spinning={loading}>
-        <div className="astro-cards-grid" style={themeVars}>
+        <div
+          className="astro-cards-grid"
+          data-testid="astro-cards-grid"
+          data-cols={gridCols}
+          data-density={gridDensity}
+          style={themeVars}
+        >
           {cards.map((card) => {
             const cardKey = card.id || `${card.name}-${card.buy_ex}-${card.sell_ex}`;
             const isPinned = Boolean(card.id && pinnedIds.has(card.id));
@@ -330,27 +374,32 @@ export function AstroCardsGrid({
             const isHighlighted = Boolean(highlightCardId && card.id === highlightCardId);
             const editAllowed = (effectiveWritable || previewOnlyDryRun) && !card.has_unresolved_op && Boolean(card.id);
             const isSf = (card.type || "").toUpperCase() === "SF";
+            const anyBusy = busyKey !== null || togglePreview !== null || externalBusy;
+            const deleteAction = resolveDeleteActionState(card, switchStatus, anyBusy);
 
             const legANotional = card.leg_a_mark_notional ?? card.leg_a_notional ?? 0;
             const legBNotional = card.leg_b_mark_notional ?? card.leg_b_notional ?? 0;
             const realOpenSpread = computeRealOpenSpreadPct(card);
 
             const bothIsoMissing = !card.next_funding_at_a && !card.next_funding_at_b;
+            const sameFundingInterval =
+              card.funding_interval_h_a != null && card.funding_interval_h_a === card.funding_interval_h_b;
             const secA = isSf
               ? null
               : remainingSecondsFromIso(
                   card.next_funding_at_a,
                   tickNowMs,
-                  bothIsoMissing ? card.next_settlement_in_s : null,
+                  bothIsoMissing && sameFundingInterval ? card.next_settlement_in_s : null,
                   elapsedSinceFetchS
                 );
             const secB = remainingSecondsFromIso(
               card.next_funding_at_b,
               tickNowMs,
-              bothIsoMissing ? card.next_settlement_in_s : null,
+              bothIsoMissing && (isSf || sameFundingInterval) ? card.next_settlement_in_s : null,
               elapsedSinceFetchS
             );
-            const settleSoon = (secA !== null && secA <= 900) || (secB !== null && secB <= 900);
+            const settleSoonA = secA !== null && secA <= 900;
+            const settleSoonB = secB !== null && secB <= 900;
 
             const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
             const adlColor = adlDotColor(card.risk.adl_proxy_level);
@@ -479,6 +528,21 @@ export function AstroCardsGrid({
                         <EyeOutlined />
                       </button>
                     </Tooltip>
+                    {onRequestDeleteCard ? (
+                      <Tooltip title={deleteAction.tooltip}>
+                        <span className="astro-icon-btn-wrap">
+                          <button
+                            type="button"
+                            aria-label={`删除卡片 ${card.name}`}
+                            className="astro-icon-btn astro-icon-btn--danger"
+                            disabled={!deleteAction.enabled}
+                            onClick={() => void handleDeleteClick(card)}
+                          >
+                            <DeleteOutlined />
+                          </button>
+                        </span>
+                      </Tooltip>
+                    ) : null}
                     <Dropdown menu={{ items: moreMenuItems }} trigger={["click"]} placement="bottomRight">
                       <button type="button" aria-label={`更多操作 ${card.name}`} className="astro-icon-btn">
                         <EllipsisOutlined />
@@ -823,15 +887,24 @@ export function AstroCardsGrid({
                     </div>
                   </div>
 
-                  {/* 11. 费率结算：双腿 HH:MM:SS / HH:MM:SS 本地走表 */}
+                  {/* 11. 费率结算：双腿 HH:MM:SS / HH:MM:SS 本地走表（<15m 单腿独立标橙，分隔符保持常规色） */}
                   <div className="astro-card-row">
                     <div className="astro-card-row-main">
                       <span className="astro-row-label">费率结算:</span>
-                      <span
-                        className="astro-row-value"
-                        style={settleSoon ? { color: token.colorWarning, fontWeight: 600 } : undefined}
-                      >
-                        {formatHmsCountdown(secA)} / {formatHmsCountdown(secB)}
+                      <span className="astro-row-value">
+                        <span
+                          data-testid="funding-countdown-a"
+                          style={settleSoonA ? { color: token.colorWarning, fontWeight: 600 } : undefined}
+                        >
+                          {formatHmsCountdown(secA)}
+                        </span>
+                        <span style={{ color: token.colorText }}> / </span>
+                        <span
+                          data-testid="funding-countdown-b"
+                          style={settleSoonB ? { color: token.colorWarning, fontWeight: 600 } : undefined}
+                        >
+                          {formatHmsCountdown(secB)}
+                        </span>
                       </span>
                       <Tooltip
                         title={`买腿下次结算：${card.next_funding_at_a ? new Date(card.next_funding_at_a).toLocaleTimeString() : "—"} ｜ 卖腿下次结算：${card.next_funding_at_b ? new Date(card.next_funding_at_b).toLocaleTimeString() : "—"}`}
@@ -906,11 +979,11 @@ export function AstroCardsGrid({
                       <Tooltip
                         title={`${card.risk.liq_note} ｜ ADL代理（市场级）：${adlMeta.label}${card.risk.adl_proxy_score !== null ? ` (${card.risk.adl_proxy_score})` : ""}${card.risk.adl_proxy_drivers.length ? ` · ${card.risk.adl_proxy_drivers.join(" / ")}` : ""}`}
                       >
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 3, whiteSpace: "nowrap", flexShrink: 0 }}>
                           {hasWorstLiqFallback ? (
                             <span className="astro-adl-dot" style={{ background: adlColor }} />
                           ) : null}
-                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 11, whiteSpace: "nowrap" }}>
                             ADL代理
                           </Typography.Text>
                           <QuestionCircleOutlined className="astro-help-icon" />
