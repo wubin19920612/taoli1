@@ -3678,6 +3678,15 @@ class SemiSignalEngine:
                         funding_drag = min(funding_drag, float(regime.conservative_funding_drag_pct))
                     conservative_net = spread_net + funding_drag
 
+                exec_below_or_at_p50 = (
+                    not stats_before.new_listing_no_baseline
+                    and regime.code != "PREMIUM_COLLAPSE_LAG"
+                    and stats_before.p50 is not None
+                    and ref_tier is not None
+                    and ref_tier.executable_open_pct is not None
+                    and ref_tier.executable_open_pct <= stats_before.p50
+                )
+
                 if (
                     not ladder.ok
                     or ref_tier is None
@@ -3685,6 +3694,7 @@ class SemiSignalEngine:
                     or conservative_net is None
                     or conservative_net < th.min_net_edge_pct
                     or ladder.max_positive_edge_usdt < req_cap
+                    or exec_below_or_at_p50
                 ):
                     tier = "WATCH"
                 else:

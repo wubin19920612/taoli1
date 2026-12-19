@@ -39,6 +39,19 @@ BELOW_P50_FLAG_CODE = "BELOW_BASELINE_P50"
 QUOTE_STALE_FLAG_CODE = "QUOTE_STALE"
 BOTH_OUTLIER_FLAG_CODE = "BOTH_LEGS_OUTLIER"
 
+# PURE_SPREAD_IMPULSE（纯价差脉冲）防脏单收紧红线（基于 10.7 天跨所 1m K 线与溢价历史回测校准）：
+# - 单腿单次资费绝对值 <= 0.50% 且单腿小时费率 <= 0.10%/h（拦截双腿 -2% 抵消为 0 及 1h 高频单腿）
+# - 净资费逆风 > -0.05%/h、对称净资费差绝对值 <= 0.10%/h、4h 预计净资费 > -0.25%，且无周期错配、无触顶/触底
+# - 双腿当前及近 60m 溢价指数峰值均 <= 1.00%（实测 > 1.0% 后尾部回撤与胜率出现明显拐点）
+# - SPREAD_REVERSION 常态基线 |p50| <= 0.50%（不改动 structural_high_p50 >= 1.0% 契约）
+PURE_IMPULSE_MAX_ABS_FUNDING_RATE_PCT = 0.50
+PURE_IMPULSE_MAX_ABS_LEG_HOURLY_FR_PCT = 0.10
+PURE_IMPULSE_MIN_HOURLY_NET_FUNDING_PCT = -0.05
+PURE_IMPULSE_MAX_ABS_HOURLY_NET_FUNDING_PCT = 0.10
+PURE_IMPULSE_MIN_EXPECTED_4H_FUNDING_PCT = -0.25
+PURE_IMPULSE_MAX_ABS_PREMIUM_PCT = 1.00
+PURE_IMPULSE_MAX_ABS_P50_PCT = 0.50
+
 _PF_BUCKET_SECONDS = 60
 _PF_WINDOW_BUCKETS = 65  # 保留约 65 分钟 1m 桶
 _PF_MAX_MARKETS = 8_000
@@ -1224,8 +1237,39 @@ def analyze_arb_regime(
 
     abs_prems = [abs(x) for x in (buy_state.premium_pct, sell_state.premium_pct) if _is_finite_num(x)]
     max_abs_prem = max(abs_prems) if abs_prems else None
+    abs_prems_60m = [
+        abs(x)
+        for x in (
+            buy_state.premium_pct,
+            sell_state.premium_pct,
+            buy_state.premium_peak_60m_pct,
+            sell_state.premium_peak_60m_pct,
+        )
+        if _is_finite_num(x)
+    ]
+    max_abs_prem_60m = max(abs_prems_60m) if abs_prems_60m else None
     abs_frs = [abs(x) for x in (buy_state.effective_funding_rate_pct, sell_state.effective_funding_rate_pct) if _is_finite_num(x)]
     max_abs_fr = max(abs_frs) if abs_frs else None
+    abs_frs_strict = [
+        abs(x)
+        for x in (
+            buy_state.effective_funding_rate_pct,
+            sell_state.effective_funding_rate_pct,
+            buy_state.raw_funding_rate_pct,
+            sell_state.raw_funding_rate_pct,
+        )
+        if _is_finite_num(x)
+    ]
+    max_abs_fr_strict = max(abs_frs_strict) if abs_frs_strict else None
+    abs_leg_hourly_frs = [
+        abs(float(fr)) / float(leg.interval_hours)
+        for leg in (buy_state, sell_state)
+        if leg.market_type == "future" and leg.interval_hours and leg.interval_hours > 0
+        for fr in (leg.effective_funding_rate_pct, leg.raw_funding_rate_pct)
+        if _is_finite_num(fr)
+    ]
+    max_abs_leg_hourly_fr = max(abs_leg_hourly_frs) if abs_leg_hourly_frs else None
+    any_capped = bool(buy_state.is_capped or sell_state.is_capped)
 
     reasons: list[str] = []
     if buy_state.premium_pct is not None or sell_state.premium_pct is not None:
@@ -1273,6 +1317,39 @@ def analyze_arb_regime(
         (p50 is not None and p50 >= 1.0)
         or premium_trend == "sustained_extreme"
         or (max_abs_prem is not None and max_abs_prem >= 2.0 and net_after_4h is not None and net_after_4h <= 0.0)
+    )
+
+    pure_blockers: list[str] = []
+    if strategy_type == "SPREAD_REVERSION" and p50 is not None and abs(p50) > PURE_IMPULSE_MAX_ABS_P50_PCT:
+        pure_blockers.append(f"常态基线P50({p50:+.2f}%)超±{PURE_IMPULSE_MAX_ABS_P50_PCT:.2f}%")
+    if interval_mismatch is not None:
+        pure_blockers.append(f"结算周期错配({interval_mismatch})")
+    if any_capped:
+        pure_blockers.append("单腿费率逼近/触及上限")
+    if max_abs_fr_strict is not None and max_abs_fr_strict > PURE_IMPULSE_MAX_ABS_FUNDING_RATE_PCT:
+        pure_blockers.append(
+            f"单腿资费偏高({max_abs_fr_strict:.2f}%>{PURE_IMPULSE_MAX_ABS_FUNDING_RATE_PCT:.2f}%)"
+        )
+    elif max_abs_leg_hourly_fr is not None and max_abs_leg_hourly_fr > PURE_IMPULSE_MAX_ABS_LEG_HOURLY_FR_PCT:
+        pure_blockers.append(
+            f"单腿小时资费偏高({max_abs_leg_hourly_fr:.2f}%/h>{PURE_IMPULSE_MAX_ABS_LEG_HOURLY_FR_PCT:.2f}%/h)"
+        )
+    if hourly_net is not None and hourly_net <= PURE_IMPULSE_MIN_HOURLY_NET_FUNDING_PCT:
+        pure_blockers.append(f"净资费逆风({hourly_net:+.2f}%/h)")
+    elif hourly_net is not None and abs(hourly_net) > PURE_IMPULSE_MAX_ABS_HOURLY_NET_FUNDING_PCT:
+        pure_blockers.append(
+            f"净资费差偏大({hourly_net:+.2f}%/h超±{PURE_IMPULSE_MAX_ABS_HOURLY_NET_FUNDING_PCT:.2f}%/h)"
+        )
+    if exp_4h is not None and exp_4h <= PURE_IMPULSE_MIN_EXPECTED_4H_FUNDING_PCT:
+        pure_blockers.append(f"未来4h净资费逆风({exp_4h:+.2f}%)")
+    if max_abs_prem_60m is not None and max_abs_prem_60m > PURE_IMPULSE_MAX_ABS_PREMIUM_PCT:
+        pure_blockers.append(
+            f"当前/近60m溢价偏高({max_abs_prem_60m:.2f}%>{PURE_IMPULSE_MAX_ABS_PREMIUM_PCT:.2f}%)"
+        )
+
+    elif_funding_complete = (
+        (buy_state.market_type == "spot" or buy_state.effective_funding_rate_pct is not None)
+        and (sell_state.market_type == "spot" or sell_state.effective_funding_rate_pct is not None)
     )
 
     if (
@@ -1335,22 +1412,22 @@ def analyze_arb_regime(
         open_spread is not None
         and not structural_high_p50
         and not below_p50
-        and (hourly_net is None or hourly_net > -0.15)
-        and (exp_4h is None or exp_4h > -0.50)
-        and (max_abs_prem is None or max_abs_prem < 2.0)
         and not any_reset
+        and not pure_blockers
     ):
         code = "PURE_SPREAD_IMPULSE"
         label = "纯价差脉冲"
         direction_advice = "OPEN_FORWARD"
-        confidence = "high" if max_abs_prem is not None else "medium"
-        headline = "常规正开结构：基线位于正常回归区且无明显高溢价/资费周期错配，可按深度与滑点评估正开"
+        confidence = "high" if (max_abs_prem is not None and elif_funding_complete) else "medium"
+        headline = "纯价差脉冲结构：低溢价、低单腿资费、无周期错配且基线平稳，可按实时深度复核正开"
     else:
         code = "MANUAL_REVIEW"
         label = "指标复杂·人工研判"
         direction_advice = "MANUAL_REVIEW"
         confidence = "low"
-        headline = "当前盘面指标混合或超出单一规则边界，已列出全部溢价、资费周期与基线因子交由人工拍板"
+        if pure_blockers:
+            reasons.append("未达纯价差脉冲红线：" + "、".join(pure_blockers))
+        headline = "当前盘面指标混合或超出纯脉冲安全边界，已列出全部溢价、资费周期与基线因子交由人工拍板"
 
     return ArbitrageRegimeReport(
         code=code,

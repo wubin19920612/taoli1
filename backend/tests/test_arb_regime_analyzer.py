@@ -980,4 +980,196 @@ async def test_audit_p1_4_unbiased_kline_p50_overrides_biased_cold_start_baselin
     assert BELOW_P50_FLAG_CODE not in warn_codes
 
 
+def test_pure_spread_impulse_strict_gates_block_dirty_signals_and_pass_clean_ones() -> None:
+    """回测校准回归：严卡单腿绝对/小时资费、结算周期错配、当前/60m溢价峰值>1%及|P50|>0.5%，并放行真纯脉冲。"""
+    now = datetime(2026, 12, 18, 12, 30, 0, tzinfo=UTC)
+
+    def _run(
+        *,
+        b_fr: float | None = 0.01,
+        s_fr: float | None = 0.02,
+        b_iv: int = 8,
+        s_iv: int = 8,
+        b_prem: float | None = 0.15,
+        s_prem: float | None = 0.25,
+        p50: float | None = 0.10,
+        open_px_sell: float = 1.0085,
+        b_cap: float | None = 2.0,
+        s_cap: float | None = 2.0,
+        memory: RollingPremiumFundingMemory | None = None,
+    ):
+        mb = _mk_market(
+            "binance", "PUREUSDT", 0.9995, 1.0000,
+            fr=b_fr, iv=b_iv, cap=b_cap, floor=(-b_cap if b_cap else None),
+            prem=b_prem, next_time=now + timedelta(hours=max(1, b_iv) - 0.5), now=now,
+        )
+        ms = _mk_market(
+            "bybit", "PUREUSDT", open_px_sell, open_px_sell + 0.0005,
+            fr=s_fr, iv=s_iv, cap=s_cap, floor=(-s_cap if s_cap else None),
+            prem=s_prem, next_time=now + timedelta(hours=max(1, s_iv) - 0.5), now=now,
+        )
+        opp = build_directional_opportunity(mb, ms, mode="FF", buy_fee_pct=0.05, sell_fee_pct=0.05, validate_identity=False)
+        return analyze_arb_regime(
+            symbol="PUREUSDT",
+            buy_exchange="binance",
+            buy_market_type=MarketType.FUTURE,
+            sell_exchange="bybit",
+            sell_market_type=MarketType.FUTURE,
+            markets=[mb, ms],
+            opp=opp,
+            baseline_p50_pct=p50,
+            strategy_type="SPREAD_REVERSION",
+            memory=memory,
+            now=now,
+        )
+
+    # 1) 干净纯价差脉冲（如 EGLD/ARX）：单腿资费 <=0.50%、小时 <=0.10%、溢价 <=1.0%、|P50|<=0.50%、同周期 -> PURE_SPREAD_IMPULSE
+    clean = _run(b_fr=0.05, s_fr=0.32, b_iv=8, s_iv=8, b_prem=0.18, s_prem=0.56, p50=0.05)
+    assert clean.code == "PURE_SPREAD_IMPULSE"
+    assert clean.direction_advice == "OPEN_FORWARD"
+    assert clean.confidence == "high"
+
+    # 2) 双腿同时 -2.0% 极度畸形资费（净资费抵消为 0，原 NOTUSDT 漏洞）-> 严禁标纯脉冲
+    both_extreme = _run(b_fr=-2.0, s_fr=-2.0, b_iv=8, s_iv=8, b_prem=-0.4, s_prem=-0.5, p50=0.25)
+    assert both_extreme.code == "MANUAL_REVIEW"
+    assert any("单腿资费偏高" in r or "逼近/触及上限" in r for r in both_extreme.reasons)
+
+    # 3) 1h 高频单腿 0.25%/1h（单次虽 <=0.50% 但小时费率 0.25%/h > 0.10%/h）-> 拦截
+    fast_1h = _run(b_fr=-0.25, s_fr=-0.25, b_iv=1, s_iv=1, b_prem=-0.30, s_prem=-0.35, p50=0.10)
+    assert fast_1h.code == "MANUAL_REVIEW"
+    assert any("单腿小时资费偏高" in r for r in fast_1h.reasons)
+
+    # 4) 结算周期错配（1h vs 8h，哪怕当前净资费差很小）-> 拦截
+    iv_mis = _run(b_fr=0.01, s_fr=0.08, b_iv=1, s_iv=8, b_prem=0.20, s_prem=0.30, p50=0.10)
+    assert iv_mis.code == "MANUAL_REVIEW"
+    assert any("结算周期错配" in r for r in iv_mis.reasons)
+
+    # 5) 溢价指数 > 1.00%（原 BTWUSDT 1.32% 误放行漏洞）-> 拦截
+    high_prem = _run(b_fr=0.05, s_fr=0.08, b_iv=8, s_iv=8, b_prem=0.20, s_prem=1.25, p50=0.20)
+    assert high_prem.code == "MANUAL_REVIEW"
+    assert any("溢价偏高" in r for r in high_prem.reasons)
+
+    # 6) 近 60m 溢价峰值曾超 1.00%（当前虽短瞬回抽到 0.45%，记忆中峰值 1.35%）-> 拦截
+    mem_peak = RollingPremiumFundingMemory()
+    mem_peak.observe_markets([
+        _mk_market("binance", "PUREUSDT", 1.0, 1.0, fr=0.05, iv=8, prem=0.20, now=now - timedelta(minutes=20)),
+        _mk_market("bybit", "PUREUSDT", 1.008, 1.009, fr=0.08, iv=8, prem=1.35, now=now - timedelta(minutes=20)),
+    ], now=now - timedelta(minutes=20))
+    peak_blocked = _run(b_fr=0.05, s_fr=0.08, b_iv=8, s_iv=8, b_prem=0.20, s_prem=0.45, p50=0.20, memory=mem_peak)
+    assert peak_blocked.code == "MANUAL_REVIEW"
+    assert any("溢价偏高" in r for r in peak_blocked.reasons)
+
+    # 7) 高基线 P50 = +0.75%（介于 0.50% 与 1.00% 之间，structural_high_p50 仍保持 False 不破旧契约，但禁标纯脉冲）
+    mid_p50 = _run(b_fr=0.01, s_fr=0.02, b_iv=8, s_iv=8, b_prem=0.10, s_prem=0.20, p50=0.75, open_px_sell=1.012)
+    assert mid_p50.structural_high_p50 is False
+    assert mid_p50.code == "MANUAL_REVIEW"
+    assert any("常态基线P50" in r for r in mid_p50.reasons)
+
+    # 8) 强顺风但净资费差过大（buy=-0.45%/4h vs sell=+0.15%/4h -> hourly_net=+0.15%/h）-> 属于资费结构驱动非纯脉冲
+    huge_tailwind = _run(b_fr=-0.36, s_fr=0.12, b_iv=4, s_iv=4, b_prem=-0.20, s_prem=0.20, p50=0.10)
+    assert huge_tailwind.code == "MANUAL_REVIEW"
+    assert any("净资费差偏大" in r for r in huge_tailwind.reasons)
+
+    # 9) 缺失单腿资费时若其余干净可保持 medium 置信度
+    missing_fr = _run(b_fr=None, s_fr=0.02, b_iv=8, s_iv=8, b_prem=0.10, s_prem=0.20, p50=0.10)
+    assert missing_fr.code == "PURE_SPREAD_IMPULSE"
+    assert missing_fr.confidence == "medium"
+
+
+@pytest.mark.asyncio
+async def test_semi_signal_engine_downgrades_thin_book_exec_at_or_below_p50_to_watch() -> None:
+    """回测校准回归：BBO 看似突破 0.90%，但 500U 实深 executable_open_pct(0.38%) <= 24h P50(0.42%) 时必降级 WATCH；实深>P50 正常放行。"""
+    from app.models.settings import RiskSettings
+    from app.services.orderbook_validator import NotionalLadderResult, NotionalTierEvaluation
+    from app.services.semi_signal_engine import SemiSignalEngine, SemiSignalRepository
+
+    now = datetime(2026, 12, 18, 12, 30, 0, tzinfo=UTC)
+    now_ms = int(now.timestamp() * 1000)
+    db = await connect_database(":memory:")
+    await initialize_schema(db)
+    try:
+        repo = SemiSignalRepository(db)
+        baseline = RollingSpreadBaseline()
+        rk = baseline_route_key("FF", "RUNEUSDT", "binance", "future", "bybit", "future")
+        for i in range(40):
+            baseline.observe(rk, 0.42, int((now - timedelta(minutes=60 - i)).timestamp()))
+
+        def _mk_validator(exec_open: float):
+            class _Validator:
+                async def evaluate_notional_ladder(self, opp, risk_settings, **_kwargs):
+                    tier500 = NotionalTierEvaluation(
+                        notional_usdt=500.0,
+                        buy_filled_usdt=500.0,
+                        sell_filled_usdt=500.0,
+                        fully_filled=True,
+                        buy_vwap=1.0025,
+                        sell_vwap=1.0063,
+                        executable_open_pct=exec_open,
+                        slippage_loss_pct=max(0.0, 0.90 - exec_open),
+                        cost_pct=0.10,
+                        funding_edge_pct=0.0,
+                        net_edge_pct=exec_open - 0.10,
+                        spread_net_edge_pct=exec_open - 0.10,
+                    )
+                    return NotionalLadderResult(
+                        ok=True,
+                        fetched_at_ms=now_ms,
+                        price_band_pct=0.5,
+                        buy_depth_usdt=5000.0,
+                        sell_depth_usdt=5000.0,
+                        min_depth_usdt=5000.0,
+                        buy_book_age_ms=100,
+                        sell_book_age_ms=100,
+                        max_positive_edge_usdt=1200.0,
+                        tiers=(tier500,),
+                        top_open_pct=0.90,
+                        top_buy_ask=1.000,
+                        top_sell_bid=1.009,
+                    )
+            return _Validator()
+
+        mb = _mk_market("binance", "RUNEUSDT", 0.9995, 1.0000, fr=0.01, iv=8, prem=0.05, now=now)
+        ms = _mk_market("bybit", "RUNEUSDT", 1.0090, 1.0095, fr=0.01, iv=8, prem=0.05, now=now)
+        m3 = _mk_market("okx", "RUNEUSDT", 1.0000, 1.0005, fr=0.01, iv=8, prem=0.05, now=now)
+        mb = mb.model_copy(update={"volume_24h_usdt": 5_000_000.0})
+        ms = ms.model_copy(update={"volume_24h_usdt": 5_000_000.0})
+        m3 = m3.model_copy(update={"volume_24h_usdt": 5_000_000.0})
+        opp = build_directional_opportunity(mb, ms, mode="FF", buy_fee_pct=0.05, sell_fee_pct=0.05, validate_identity=False)
+
+        # 1) 薄盘口 500U 实深 0.38% <= P50 0.42% -> 必须降级 WATCH，不得作为 ACTIONABLE 推送
+        eng_thin = SemiSignalEngine(
+            repo=repo,
+            baseline=baseline,
+            event_intel=EventIntelContextReader(""),
+            orderbook_validator=_mk_validator(0.38),
+        )
+        act_thin = await eng_thin.evaluate_spread_opportunities(
+            [opp],
+            markets=[mb, ms, m3],
+            risk_settings=RiskSettings(),
+            now=now,
+        )
+        assert act_thin == []
+        assert any(c.symbol == "RUNEUSDT" and c.tier == "WATCH" for c in eng_thin._watch_queue)
+
+        # 2) 实深 0.72% > P50 0.42% -> 正常进入 ACTIONABLE 且标为 PURE_SPREAD_IMPULSE
+        eng_ok = SemiSignalEngine(
+            repo=repo,
+            baseline=baseline,
+            event_intel=EventIntelContextReader(""),
+            orderbook_validator=_mk_validator(0.72),
+        )
+        act_ok = await eng_ok.evaluate_spread_opportunities(
+            [opp],
+            markets=[mb, ms, m3],
+            risk_settings=RiskSettings(),
+            now=now + timedelta(seconds=5),
+        )
+        assert len(act_ok) == 1
+        assert act_ok[0].metrics["regime_code"] == "PURE_SPREAD_IMPULSE"
+    finally:
+        await db.close()
+
+
+
 
