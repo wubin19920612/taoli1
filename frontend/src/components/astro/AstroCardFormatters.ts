@@ -317,5 +317,23 @@ export function resolveDeleteActionState(
   if (!sw.effective) {
     return { enabled: false, isDryRun: false, tooltip: sw.reason || "当前处于只读模式" };
   }
-  return { enabled: true, isDryRun: false, tooltip: "永久删除空仓暂停卡（L3 不可逆）" };
+  const needConfirm = sw.confirm_delete ?? true;
+  return {
+    enabled: true,
+    isDryRun: false,
+    tooltip: needConfirm
+      ? "永久删除空仓暂停卡（弹窗确认，无冷却）"
+      : "免确认直删空仓暂停卡（点即永久删除，无冷却）",
+  };
+}
+
+/** 将指定卡片原地标记为未决写操作态，供 AstroCardsPage 与 TriagePage 双端统一同步（无需子组件直连 store）。 */
+export function toUnknownAstroCard(card: WebAstroCard, opId?: string | null): WebAstroCard {
+  return {
+    ...card,
+    has_unresolved_op: true,
+    unresolved_op_id: opId ?? card.unresolved_op_id,
+    delete_eligible: false,
+    delete_block_reason: "该卡片存在未决写操作，请先同步对账",
+  };
 }

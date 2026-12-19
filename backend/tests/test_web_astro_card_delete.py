@@ -180,9 +180,9 @@ async def test_delete_switch_matrix_and_put_switch_forbids_extra(delete_env):
     assert b1["allow_delete_card_blocked"] is True
     assert b1["preview_token"] is None
     assert b1["risk_level"] == "L3"
-    assert b1["cooldown_seconds"] == 5
-    assert b1["requires_ack"] is True
-    assert b1["requires_card_name"] is True
+    assert b1["cooldown_seconds"] == 0
+    assert b1["requires_ack"] is False
+    assert b1["requires_card_name"] is False
     assert b1["diff"][0]["direction"] == "delete"
 
     # ①-b 资格不通过（运行中卡）→ preview 409 CARD_NOT_PAUSED
@@ -447,7 +447,7 @@ async def test_delete_commit_adversarial_toctou_and_three_write_gen_gates(delete
     pair1 = _sample_pair(card_id="card-del-1", name="BTC", status=False, disable_open=True)
     pair2 = _sample_pair(card_id="card-keep-2", name="ETH", status=True, disable_open=False)
 
-    # Pydantic validator：delete 禁止携带 toggle / changes，且缺 confirm_ack 拒绝
+    # Pydantic validator：delete 禁止携带 toggle / changes，且缺 preview_token 拒绝
     assert (
         await client.post(
             f"{CARDS_API}/card-del-1/preview",
@@ -460,36 +460,20 @@ async def test_delete_commit_adversarial_toctou_and_three_write_gen_gates(delete
             headers=WRITE_HEADERS,
             json={
                 "kind": "delete",
-                "idempotency_key": "idem-bad-ack-1",
-                "preview_token": "a.b",
-                "confirm_card_name": "BTC",
-                "confirm_ack": False,
+                "idempotency_key": "idem-no-token-1",
             },
         )
     ).status_code == 422
 
-    # 正常预览
+    # 正常预览（无冷却、免勾选、免手输卡名）
     prev = await client.post(f"{CARDS_API}/card-del-1/preview", json={"kind": "delete"})
     assert prev.status_code == 200
+    assert prev.json()["cooldown_seconds"] == 0
+    assert prev.json()["requires_ack"] is False
+    assert prev.json()["requires_card_name"] is False
     tok = prev.json()["preview_token"]
 
-    # 冷却未到 (<5s) → 400
-    clk.now += 2
-    too_fast = await client.post(
-        f"{CARDS_API}/card-del-1/commit",
-        headers=WRITE_HEADERS,
-        json={
-            "kind": "delete",
-            "idempotency_key": "idem-cd-fast",
-            "preview_token": tok,
-            "confirm_card_name": "BTC",
-            "confirm_ack": True,
-        },
-    )
-    assert too_fast.status_code == 400 and "冷却" in too_fast.json()["detail"]
-
-    # 错卡名 → 422 CARD_NAME_MISMATCH
-    clk.now += 4
+    # 若显式传入错误卡名 → 仍返 422 CARD_NAME_MISMATCH（0s 不受冷却阻断）
     wrong_name = await client.post(
         f"{CARDS_API}/card-del-1/commit",
         headers=WRITE_HEADERS,
@@ -498,13 +482,26 @@ async def test_delete_commit_adversarial_toctou_and_three_write_gen_gates(delete
             "idempotency_key": "idem-wrong-name",
             "preview_token": tok,
             "confirm_card_name": "ETH",
-            "confirm_ack": True,
         },
     )
     assert wrong_name.status_code == 422
     assert wrong_name.json()["code"] == "CARD_NAME_MISMATCH"
 
-    # TOCTOU：锁内无缓存重读发现卡片产生持仓 → 409 CARD_HAS_POSITION（不落 op、不调 delete）
+    # 显式传入纯空白卡名 → 同样返 422 CARD_NAME_MISMATCH
+    blank_name = await client.post(
+        f"{CARDS_API}/card-del-1/commit",
+        headers=WRITE_HEADERS,
+        json={
+            "kind": "delete",
+            "idempotency_key": "idem-blank-name",
+            "preview_token": tok,
+            "confirm_card_name": "   ",
+        },
+    )
+    assert blank_name.status_code == 422
+    assert blank_name.json()["code"] == "CARD_NAME_MISMATCH"
+
+    # TOCTOU：锁内无缓存重读发现卡片产生持仓 → 409 CARD_HAS_POSITION（0s 无冷却、无需卡名/ack 仍严格执行物理检查）
     holding_pair = _sample_pair(card_id="card-del-1", name="BTC", status=False, disable_open=True, qty_a="0.5")
     app.state.astro_client.list_pairs = AsyncMock(return_value=[holding_pair, pair2.copy()])
     ops_before = len((await svc.list_ops()).ops)
@@ -515,8 +512,6 @@ async def test_delete_commit_adversarial_toctou_and_three_write_gen_gates(delete
             "kind": "delete",
             "idempotency_key": "idem-toctou-pos",
             "preview_token": tok,
-            "confirm_card_name": "BTC",
-            "confirm_ack": True,
         },
     )
     assert toctou.status_code == 409

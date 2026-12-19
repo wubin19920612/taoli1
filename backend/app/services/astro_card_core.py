@@ -714,13 +714,15 @@ def evaluate_web_risk(
     if cap_d is not None and max_n_d is not None and max_n_d > cap_d:
         flags.add("MAX_NOTIONAL_GT_CAP")
 
+    is_control = kind == "control"
     cooldown = 0
-    if level == "L3":
-        cooldown = 5
-    elif level == "L2":
-        cooldown = 2
-    elif level == "L1" and holding:
-        cooldown = 2
+    if not is_control:
+        if level == "L3":
+            cooldown = 5
+        elif level == "L2":
+            cooldown = 2
+        elif level == "L1" and holding:
+            cooldown = 2
 
     return RiskEvaluation(
         risk_level=level,
@@ -729,9 +731,9 @@ def evaluate_web_risk(
         summary_bullets=tuple(bullets),
         immediate_exec_warning=immediate_warning,
         cooldown_seconds=cooldown,
-        requires_ack=(level == "L2"),
-        requires_card_name=(level == "L3"),
-        requires_immediate_exec_ack=(immediate_warning is not None),
+        requires_ack=(not is_control) and (level == "L2"),
+        requires_card_name=(not is_control) and (level == "L3"),
+        requires_immediate_exec_ack=(not is_control) and (immediate_warning is not None),
         allow_enable_live_blocked=allow_enable_live_blocked,
         is_l0_brake=l0,
     )

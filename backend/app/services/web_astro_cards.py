@@ -193,6 +193,22 @@ class WebAstroCardService:
                 "INSERT OR IGNORE INTO web_astro_control_switch(singleton, enabled, changed_at, changed_by) "
                 "VALUES (1, 0, 0, 'init')"
             )
+            await self.db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS web_astro_control_preferences (
+                  singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                  confirm_delete INTEGER NOT NULL DEFAULT 1 CHECK(confirm_delete IN (0, 1)),
+                  confirm_toggle INTEGER NOT NULL DEFAULT 1 CHECK(confirm_toggle IN (0, 1)),
+                  updated_at REAL NOT NULL DEFAULT 0,
+                  updated_by TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            await self.db.execute(
+                "INSERT OR IGNORE INTO web_astro_control_preferences("
+                "singleton, confirm_delete, confirm_toggle, updated_at, updated_by"
+                ") VALUES (1, 1, 1, 0, 'init')"
+            )
             cursor = await self.db.execute(
                 """
                 UPDATE astro_card_ops
@@ -238,6 +254,37 @@ class WebAstroCardService:
         changed_at = float(row["changed_at"]) if row["changed_at"] else None
         return bool(row["enabled"]), changed_at, str(row["changed_by"] or "")
 
+    async def _read_preferences(self) -> tuple[bool, bool]:
+        async with self._db_lock:
+            async with self.db.execute(
+                "SELECT confirm_delete, confirm_toggle FROM web_astro_control_preferences WHERE singleton=1"
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return True, True
+        return bool(row["confirm_delete"]), bool(row["confirm_toggle"])
+
+    async def _read_switch_and_preferences(self) -> tuple[bool, float | None, str, bool, bool]:
+        async with self._db_lock:
+            async with self.db.execute(
+                "SELECT enabled, changed_at, changed_by FROM web_astro_control_switch WHERE singleton=1"
+            ) as cursor:
+                sw_row = await cursor.fetchone()
+            async with self.db.execute(
+                "SELECT confirm_delete, confirm_toggle FROM web_astro_control_preferences WHERE singleton=1"
+            ) as cursor:
+                pref_row = await cursor.fetchone()
+        if sw_row is None:
+            runtime_enabled, changed_at, changed_by = False, None, ""
+        else:
+            changed_at = float(sw_row["changed_at"]) if sw_row["changed_at"] else None
+            runtime_enabled, changed_by = bool(sw_row["enabled"]), str(sw_row["changed_by"] or "")
+        if pref_row is None:
+            confirm_delete, confirm_toggle = True, True
+        else:
+            confirm_delete, confirm_toggle = bool(pref_row["confirm_delete"]), bool(pref_row["confirm_toggle"])
+        return runtime_enabled, changed_at, changed_by, confirm_delete, confirm_toggle
+
     async def switch_status(self) -> WebAstroSwitchStatus:
         settings = self._settings()
         env_enabled = bool(getattr(settings, "web_astro_card_control_enabled", False))
@@ -245,7 +292,9 @@ class WebAstroCardService:
         allow_live = bool(getattr(settings, "web_astro_allow_enable_live", False))
         allow_delete = bool(getattr(settings, "web_astro_allow_delete_card", False))
         single_worker = check_single_worker_env()
-        runtime_enabled, changed_at, changed_by = await self._read_runtime_switch()
+        runtime_enabled, changed_at, changed_by, confirm_delete, confirm_toggle = (
+            await self._read_switch_and_preferences()
+        )
         effective = env_enabled and (not dry_run) and runtime_enabled and single_worker
         delete_effective = effective and allow_delete
 
@@ -268,6 +317,8 @@ class WebAstroCardService:
             allow_enable_live=allow_live,
             allow_delete_card=allow_delete,
             delete_effective=delete_effective,
+            confirm_delete=confirm_delete,
+            confirm_toggle=confirm_toggle,
             max_leverage=int(settings.effective_web_astro_max_leverage),
             large_cap_usdt=float(settings.web_astro_large_cap_usdt),
             est_mmr_pct=float(settings.web_astro_est_mmr_pct),
@@ -276,6 +327,51 @@ class WebAstroCardService:
             write_generation=self._write_generation,
             reason=reason,
         )
+
+    async def set_preferences(
+        self,
+        *,
+        confirm_delete: bool | None = None,
+        confirm_toggle: bool | None = None,
+        source: str,
+        session_hash: str,
+        client_ip: str,
+        browser_label: str,
+    ) -> WebAstroSwitchStatus:
+        """更新网页/桌面端 Astro 卡片操作确认偏好（服务端持久化，跨端同步）。"""
+        now_s = time.time()
+        actor = f"{source}:{browser_label or 'web'}"[:80]
+        async with self._switch_lock:
+            prev_del, prev_tog = await self._read_preferences()
+            next_del = prev_del if confirm_delete is None else bool(confirm_delete)
+            next_tog = prev_tog if confirm_toggle is None else bool(confirm_toggle)
+            async with self._db_lock:
+                await self.db.execute(
+                    """
+                    INSERT INTO web_astro_control_preferences(
+                      singleton, confirm_delete, confirm_toggle, updated_at, updated_by
+                    ) VALUES (1, ?, ?, ?, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET
+                      confirm_delete=excluded.confirm_delete,
+                      confirm_toggle=excluded.confirm_toggle,
+                      updated_at=excluded.updated_at,
+                      updated_by=excluded.updated_by
+                    """,
+                    (1 if next_del else 0, 1 if next_tog else 0, now_s, actor),
+                )
+                await self.db.commit()
+            status = await self.switch_status()
+        audit_logger.info(
+            "web_astro_preferences_updated session=%s ip=%s actor=%s confirm_delete=%s->%s confirm_toggle=%s->%s",
+            session_hash[:8],
+            client_ip[:64],
+            actor,
+            prev_del,
+            next_del,
+            prev_tog,
+            next_tog,
+        )
+        return status
 
     async def set_runtime_switch(
         self,
@@ -667,6 +763,7 @@ class WebAstroCardService:
             holding, leg_imbalance, _ = pair_holding_and_imbalance(pair)
             token_payload = {
                 "card_id": card_id,
+                "kind": req.kind,
                 "fp": config_fingerprint(pair),
                 "holding": holding,
                 "leg_imbalance": leg_imbalance,
@@ -912,7 +1009,7 @@ class WebAstroCardService:
                 "diff_hash": compute_diff_hash("delete", None, None),
                 "write_generation": self._write_generation,
                 "issued_at": round(now_s, 3),
-                "cooldown": 5,
+                "cooldown": 0,
                 "session": hashlib.sha256(session_hash.encode("utf-8")).hexdigest()[:16],
             }
             token = self._sign_preview_token(token_payload)
@@ -929,9 +1026,9 @@ class WebAstroCardService:
             risk_reasons=risk_reasons,
             summary_bullets=summary_bullets,
             immediate_exec_warning=None,
-            cooldown_seconds=5,
-            requires_ack=True,
-            requires_card_name=True,
+            cooldown_seconds=0,
+            requires_ack=False,
+            requires_card_name=False,
             requires_immediate_exec_ack=False,
             allow_enable_live_blocked=False,
             allow_delete_card_blocked=allow_delete_blocked,
@@ -1206,6 +1303,8 @@ class WebAstroCardService:
             pre_tok = self._verify_preview_token(req.preview_token)
             if pre_tok.get("card_id") != card_id:
                 raise HTTPException(400, "预览凭证与目标卡片不匹配，请重新预览")
+            if pre_tok.get("kind") != req.kind:
+                raise HTTPException(400, "预览凭证操作类型不匹配，请重新预览")
             if pre_tok.get("session") != expected_session_digest:
                 raise HTTPException(403, "预览凭证不属于当前登录会话，请重新预览")
             if pre_tok.get("diff_hash") != compute_diff_hash(req.kind, req.toggle, req.changes):
@@ -1231,12 +1330,13 @@ class WebAstroCardService:
                 remain = max(1, int(round(pre_cd - (pre_now - pre_issued))))
                 raise HTTPException(400, f"服务端冷却尚未结束，请等待 {remain} 秒后再提交")
             pre_level = str(pre_tok.get("risk_level") or "L0")
-            if pre_level == "L2" and not req.confirm_ack:
-                raise HTTPException(400, "L2 运行态修改必须勾选「已知晓运行态风险」")
-            if pre_level == "L3" and (req.confirm_card_name or "").strip() != str(initial_pair["name"]).strip():
-                raise HTTPException(400, f"L3 高危操作必须准确输入卡片名称「{initial_pair['name']}」")
-            if "IMMEDIATE_EXEC" in pre_flags and not req.immediate_exec_ack:
-                raise HTTPException(400, "触发立即成交预警，必须勾选确认「已知晓可能立即实盘成交」")
+            if req.kind == "params":
+                if pre_level == "L2" and not req.confirm_ack:
+                    raise HTTPException(400, "L2 运行态修改必须勾选「已知晓运行态风险」")
+                if pre_level == "L3" and (req.confirm_card_name or "").strip() != str(initial_pair["name"]).strip():
+                    raise HTTPException(400, f"L3 高危操作必须准确输入卡片名称「{initial_pair['name']}」")
+                if "IMMEDIATE_EXEC" in pre_flags and not req.immediate_exec_ack:
+                    raise HTTPException(400, "触发立即成交预警，必须勾选确认「已知晓可能立即实盘成交」")
 
         if not self._sdk_bucket.acquire(2, is_l0=provisional_l0):
             raise HTTPException(429, "Web 改卡配额繁忙，请稍后再试")
@@ -1341,6 +1441,8 @@ class WebAstroCardService:
                 tok = self._verify_preview_token(req.preview_token)
                 if tok.get("card_id") != card_id:
                     raise HTTPException(400, "预览凭证与目标卡片不匹配，请重新预览")
+                if tok.get("kind") != req.kind:
+                    raise HTTPException(400, "预览凭证操作类型不匹配，请重新预览")
                 if tok.get("session") != expected_session_digest:
                     raise HTTPException(403, "预览凭证不属于当前登录会话，请重新预览")
                 issued_at = float(tok.get("issued_at") or 0.0)
@@ -1744,20 +1846,16 @@ class WebAstroCardService:
                 card=cached_card,
             )
 
-        required_cd = max(5, int(tok.get("cooldown") or 5))
-        if (now_s - issued_at) < required_cd - 0.05:
-            remain = max(1, int(round(required_cd - (now_s - issued_at))))
-            raise HTTPException(400, f"服务端 L3 冷却尚未结束，请等待 {remain} 秒后再提交")
-
-        if req.confirm_ack is not True:
-            raise HTTPException(400, "删卡必须勾选确认已知晓永久删除不可逆风险")
-
         tok_card_name = str(tok.get("card_name") or "").strip()
-        if not tok_card_name or (req.confirm_card_name or "").strip() != tok_card_name:
+        if not tok_card_name:
+            raise HTTPException(400, "删卡预览凭证缺少卡片名称，请重新预览")
+        has_provided_name = req.confirm_card_name is not None and req.confirm_card_name != ""
+        provided_card_name = req.confirm_card_name.strip() if has_provided_name else ""
+        if has_provided_name and provided_card_name != tok_card_name:
             raise WebAstroConflictError(
                 422,
                 "CARD_NAME_MISMATCH",
-                f"必须准确输入卡片名称「{tok_card_name or initial_pair['name']}」以确认删除",
+                f"输入的卡片名称与目标不一致，应为「{tok_card_name}」",
             )
 
         # 6. 未决操作预检（删卡严禁穿透 unknown 闸门）
@@ -1845,11 +1943,11 @@ class WebAstroCardService:
                     card=fresh_card,
                 )
 
-            if (req.confirm_card_name or "").strip() != card_name:
+            if tok_card_name != card_name or (has_provided_name and provided_card_name != card_name):
                 raise WebAstroConflictError(
                     422,
                     "CARD_NAME_MISMATCH",
-                    f"远端卡片名称与输入不一致，必须准确输入「{card_name}」",
+                    f"远端卡片名称与输入不一致，应为「{card_name}」",
                     card=fresh_card,
                 )
 

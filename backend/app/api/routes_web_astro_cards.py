@@ -21,6 +21,7 @@ from app.models.web_astro_cards import (
     WebAstroCardPreviewResponse,
     WebAstroCardReconcileResponse,
     WebAstroCardsListResponse,
+    WebAstroPreferencesUpdateRequest,
     WebAstroSwitchStatus,
     WebAstroSwitchUpdateRequest,
 )
@@ -156,6 +157,26 @@ async def update_web_astro_switch(
         client_ip=client_ip(request),
         browser_label=_browser_label(request),
         confirm=body.confirm,
+    )
+
+
+@router.put(
+    "/preferences",
+    response_model=WebAstroSwitchStatus,
+    dependencies=[Depends(_verify_same_origin_intent)],
+)
+async def update_web_astro_preferences(
+    request: Request,
+    body: WebAstroPreferencesUpdateRequest,
+    session_hash: str = Depends(require_web_full_session),
+):
+    return await _service(request).set_preferences(
+        confirm_delete=body.confirm_delete,
+        confirm_toggle=body.confirm_toggle,
+        source="web",
+        session_hash=session_hash,
+        client_ip=client_ip(request),
+        browser_label=_browser_label(request),
     )
 
 

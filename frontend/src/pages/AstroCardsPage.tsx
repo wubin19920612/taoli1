@@ -6,6 +6,7 @@ import {
   LockOutlined,
   ReloadOutlined,
   SafetyOutlined,
+  SettingOutlined,
   UnlockOutlined,
   UnorderedListOutlined,
 } from "@ant-design/icons";
@@ -14,8 +15,10 @@ import {
   Badge,
   Button,
   Card,
+  Divider,
   Input,
   Modal,
+  Popover,
   Segmented,
   Select,
   Space,
@@ -26,11 +29,14 @@ import {
   message,
   theme,
 } from "antd";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   AstroCardApiError,
+  commitWebAstroCard,
+  createIdempotencyKey,
   previewWebAstroCard,
+  updateWebAstroPreferences,
   updateWebAstroSwitch,
   type WebAstroCard,
   type WebAstroCardCommitResponse,
@@ -143,8 +149,12 @@ export function AstroCardsPage() {
   const [deletePreview, setDeletePreview] = useState<WebAstroCardPreviewResponse | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const deleteBusyRef = useRef(false);
+  const [toggleBusy, setToggleBusy] = useState(false);
+  const toggleBusyRef = useRef(false);
   const [opsOpen, setOpsOpen] = useState(false);
   const [switchBusy, setSwitchBusy] = useState(false);
+  const [prefBusyKey, setPrefBusyKey] = useState<"confirm_delete" | "confirm_toggle" | null>(null);
+  const prefBusyRef = useRef(false);
   const [enableSwitchModalOpen, setEnableSwitchModalOpen] = useState(false);
   const deepLinkAppliedRef = useRef(false);
 
@@ -184,21 +194,60 @@ export function AstroCardsPage() {
     }
   };
 
+  const handleToggleBusyChange = useCallback((busy: boolean) => {
+    toggleBusyRef.current = busy;
+    setToggleBusy(busy);
+  }, []);
+
   const handleRequestDelete = async (card: WebAstroCard) => {
-    if (!card.id || deleteBusyRef.current || deletePreview !== null) return;
+    if (!card.id || deleteBusyRef.current || toggleBusyRef.current || deletePreview !== null) return;
     deleteBusyRef.current = true;
     setDeleteBusy(true);
     try {
       const prev = await previewWebAstroCard(card.id, { kind: "delete" });
-      setDeletePreview(prev);
+      const curSw = astroCardsStore.getSnapshot().switchStatus;
+      const needConfirm = curSw?.confirm_delete ?? true;
+      const isDryRunOnly = Boolean(curSw?.dry_run_only) && !curSw?.effective;
+      if (needConfirm || isDryRunOnly) {
+        setDeletePreview(prev);
+        return;
+      }
+      if (prev.allow_delete_card_blocked || !prev.preview_token) {
+        astroCardsStore.replaceCard(prev.card);
+        message.error(
+          prev.risk_reasons.find((r) => r.includes("WEB_ASTRO_ALLOW_DELETE_CARD") || r.includes("只读")) ||
+            "当前服务端策略阻断删卡提交"
+        );
+        return;
+      }
+      const res = await commitWebAstroCard(card.id, {
+        kind: "delete",
+        idempotency_key: createIdempotencyKey("web"),
+        preview_token: prev.preview_token,
+      });
+      const targetId = res.deleted_card_id || card.id;
+      if (res.deleted && targetId) {
+        handleCardDeleted(targetId);
+      }
+      if (res.warning) {
+        message.warning(res.warning, 6);
+      } else {
+        message.success(`卡片「${card.name}」已从 Astro 永久删除`);
+      }
     } catch (err: unknown) {
       if (err instanceof AstroCardApiError) {
         if (err.conflictCard) {
           astroCardsStore.replaceCard(err.conflictCard);
         }
+        if (err.code === "WRITE_OUTCOME_UNKNOWN" && err.opId) {
+          handleCardUnknown(card.id, err.opId);
+        }
+        if (err.status === 502) {
+          void astroCardsStore.refresh({ silent: true, force: true });
+        }
         message.error(err.message);
       } else {
-        message.error(err instanceof Error ? err.message : "预览删卡失败");
+        message.error(err instanceof Error ? err.message : "删除卡片失败");
       }
     } finally {
       deleteBusyRef.current = false;
@@ -232,7 +281,7 @@ export function AstroCardsPage() {
     void astroCardsStore.refresh({ silent: true, force: true });
   };
 
-  const handleDeleteUnknown = (cardId: string, opId: string) => {
+  const handleCardUnknown = (cardId: string, opId: string) => {
     // 绝不乐观移除，原地标未决引导同步对账
     astroCardsStore.markCardUnknown(cardId, opId);
   };
@@ -392,6 +441,43 @@ export function AstroCardsPage() {
   );
 
   const sw = snap.switchStatus;
+  const confirmDelete = sw?.confirm_delete ?? true;
+  const confirmToggle = sw?.confirm_toggle ?? true;
+  const fastModeLabels = [
+    ...(!confirmDelete ? ["删卡"] : []),
+    ...(!confirmToggle ? ["三开关"] : []),
+  ];
+
+  const handleUpdatePreference = async (
+    key: "confirm_delete" | "confirm_toggle",
+    nextVal: boolean
+  ) => {
+    if (prefBusyRef.current) return;
+    prefBusyRef.current = true;
+    setPrefBusyKey(key);
+    try {
+      const next = await updateWebAstroPreferences({ [key]: nextVal });
+      astroCardsStore.setSwitchStatus(next);
+      if (key === "confirm_delete") {
+        message.success(
+          nextVal
+            ? "已开启「删除卡片前需确认」（无冷却弹窗）"
+            : "已关闭「删除卡片前需确认」（点 🗑️ 直接安全删卡）"
+        );
+      } else {
+        message.success(
+          nextVal
+            ? "已开启「启用/禁开/禁平前需确认」（无冷却）"
+            : "已关闭「启用/禁开/禁平前需确认」（三开关直切生效）"
+        );
+      }
+    } catch (err: unknown) {
+      message.error(err instanceof Error ? err.message : "保存操作设置失败");
+    } finally {
+      prefBusyRef.current = false;
+      setPrefBusyKey(null);
+    }
+  };
 
   const handleForceReadonly = async () => {
     setSwitchBusy(true);
@@ -500,6 +586,73 @@ export function AstroCardsPage() {
         }
         extra={
           <Space size={8} wrap>
+            <Popover
+              trigger="click"
+              placement="bottomRight"
+              title={
+                <Space size={6}>
+                  <span>卡片操作确认设置</span>
+                  <Tag style={{ margin: 0, fontSize: 11 }}>服务端同步</Tag>
+                </Space>
+              }
+              content={
+                <div style={{ width: 296 }}>
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <Typography.Text strong style={{ display: "block", fontSize: 13 }}>
+                        删除卡片前需确认
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        关闭后点击 🗑️ 直接删除（均无冷却；后端仍强制校验已暂停与严格空仓）
+                      </Typography.Text>
+                    </div>
+                    <Switch
+                      size="small"
+                      aria-label="删除卡片前需确认"
+                      checked={confirmDelete}
+                      loading={prefBusyKey === "confirm_delete"}
+                      disabled={!sw || prefBusyKey !== null}
+                      onChange={(checked) => void handleUpdatePreference("confirm_delete", checked)}
+                    />
+                  </div>
+                  <Divider style={{ margin: "10px 0" }} />
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <Typography.Text strong style={{ display: "block", fontSize: 13 }}>
+                        启用 / 禁开 / 禁平前需确认
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        关闭后拨动卡片三开关直接生效（均无冷却；所有场景一律免确认）
+                      </Typography.Text>
+                    </div>
+                    <Switch
+                      size="small"
+                      aria-label="启用/禁开/禁平前需确认"
+                      checked={confirmToggle}
+                      loading={prefBusyKey === "confirm_toggle"}
+                      disabled={!sw || prefBusyKey !== null}
+                      onChange={(checked) => void handleUpdatePreference("confirm_toggle", checked)}
+                    />
+                  </div>
+                  <Divider style={{ margin: "10px 0 8px" }} />
+                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    高频连续操作仍受服务端 10s 配额与空仓/暂停硬锁保护。
+                  </Typography.Text>
+                </div>
+              }
+            >
+              <Button
+                size="small"
+                icon={<SettingOutlined />}
+                style={
+                  fastModeLabels.length > 0
+                    ? { borderColor: token.colorWarning, color: token.colorWarning }
+                    : undefined
+                }
+              >
+                {fastModeLabels.length > 0 ? `操作设置 · ${fastModeLabels.join("/")}免确认` : "操作设置"}
+              </Button>
+            </Popover>
             {sw && sw.env_enabled && !sw.dry_run_only && sw.single_worker_ok ? (
               sw.runtime_enabled ? (
                 <Button
@@ -766,6 +919,8 @@ export function AstroCardsPage() {
               onCardMutated={(card) => astroCardsStore.replaceCard(card)}
               onRequestDeleteCard={handleRequestDelete}
               onCardDeleted={handleCardDeleted}
+              onUnknownOp={handleCardUnknown}
+              onBusyChange={handleToggleBusyChange}
               onOpenOps={() => setOpsOpen(true)}
             />
           ) : (
@@ -775,9 +930,12 @@ export function AstroCardsPage() {
               switchStatus={sw}
               highlightCardId={detailCardId}
               fetchedAtMs={snap.fetchedAtMs}
+              externalBusy={deleteBusy || deletePreview !== null}
               onEditCard={(card) => openEditModal(card, null)}
               onInspectCard={(card) => setDetailCardId(card.id)}
               onCardMutated={(card) => astroCardsStore.replaceCard(card)}
+              onUnknownOp={handleCardUnknown}
+              onBusyChange={handleToggleBusyChange}
             />
           )}
         </Space>
@@ -788,6 +946,7 @@ export function AstroCardsPage() {
         card={detailCard}
         switchStatus={sw}
         deleteBusy={deleteBusy}
+        externalBusy={toggleBusy || deletePreview !== null}
         onClose={() => setDetailCardId(null)}
         onEdit={(card) => openEditModal(card, null)}
         onDelete={(card) => void handleRequestDelete(card)}
@@ -802,7 +961,7 @@ export function AstroCardsPage() {
         onPreviewReplaced={(nextPrev) => setDeletePreview(nextPrev)}
         onCardSynced={(card) => astroCardsStore.replaceCard(card)}
         onDeleted={handleCardDeleted}
-        onUnknownOp={handleDeleteUnknown}
+        onUnknownOp={handleCardUnknown}
         onAfterDeleteRejected={() => void astroCardsStore.refresh({ silent: true, force: true })}
         onSuccess={(res) => {
           const targetId = res.deleted_card_id || deletePreview?.card_id || "";

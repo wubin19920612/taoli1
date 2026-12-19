@@ -8,6 +8,7 @@ import {
   fetchWebAstroOps,
   previewWebAstroCard,
   reconcileWebAstroOp,
+  updateWebAstroPreferences,
   updateWebAstroSwitch,
   type WebAstroCard,
   type WebAstroCardPreviewResponse,
@@ -56,6 +57,7 @@ vi.mock("../api/astroCards", async () => {
     fetchWebAstroOps: vi.fn(),
     fetchWebAstroSwitch: vi.fn(),
     updateWebAstroSwitch: vi.fn(),
+    updateWebAstroPreferences: vi.fn(),
   };
 });
 
@@ -83,6 +85,8 @@ function makeSwitch(overrides?: Partial<WebAstroSwitchStatus>): WebAstroSwitchSt
     allow_enable_live: true,
     allow_delete_card: true,
     delete_effective: true,
+    confirm_delete: true,
+    confirm_toggle: true,
     max_leverage: 10,
     large_cap_usdt: 5000,
     est_mmr_pct: 1.0,
@@ -1304,5 +1308,414 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     expect(s4.b.textContent).toBe("--");
     expect(s4.a.style.fontWeight).toBe("");
     expect(s4.b.style.fontWeight).toBe("");
+  });
+
+  it("顶栏操作设置 Popover 同步服务端偏好，并支持删卡与三开关（网格+表格）免确认一键直切与安全阻断", async () => {
+    const pausedCard = makeCard({
+      id: "c-fast-del",
+      name: "AEON-AEON",
+      status: false,
+      disable_open: true,
+      disable_close: false,
+      holding: false,
+      delete_eligible: true,
+    });
+    const holdingCard = makeCard({
+      id: "c-fast-tog",
+      name: "SOL-SOL",
+      status: true,
+      disable_open: false,
+      disable_close: false,
+      holding: true,
+      delete_eligible: false,
+      delete_block_reason: "卡片尚未暂停",
+    });
+
+    const swDefault = makeSwitch({ confirm_delete: true, confirm_toggle: true });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [pausedCard, holdingCard],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: swDefault,
+      unknown_card_ids: [],
+    });
+
+    vi.mocked(updateWebAstroPreferences)
+      .mockResolvedValueOnce(makeSwitch({ confirm_delete: false, confirm_toggle: true }))
+      .mockResolvedValueOnce(makeSwitch({ confirm_delete: false, confirm_toggle: false }));
+
+    render(<AstroCardsPage />);
+    await screen.findByTestId("astro-card-c-fast-del");
+
+    // 1. 打开顶栏「操作设置」Popover 并依次关闭「删卡确认」与「三开关确认」
+    fireEvent.click(screen.getByRole("button", { name: /操作设置/ }));
+    const delPrefSwitch = await screen.findByRole("switch", { name: "删除卡片前需确认" });
+    const togPrefSwitch = screen.getByRole("switch", { name: "启用/禁开/禁平前需确认" });
+    expect(delPrefSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(togPrefSwitch.getAttribute("aria-checked")).toBe("true");
+
+    fireEvent.click(delPrefSwitch);
+    await waitFor(() =>
+      expect(updateWebAstroPreferences).toHaveBeenCalledWith({ confirm_delete: false })
+    );
+    expect(await screen.findByRole("button", { name: /操作设置 · 删卡免确认/ })).toBeTruthy();
+
+    fireEvent.click(togPrefSwitch);
+    await waitFor(() =>
+      expect(updateWebAstroPreferences).toHaveBeenCalledWith({ confirm_toggle: false })
+    );
+    expect(await screen.findByRole("button", { name: /操作设置 · 删卡\/三开关免确认/ })).toBeTruthy();
+
+    // 2. 免确认直删：点 🗑️ 不弹确认框，直接 preview → commit 删除卡片
+    const delPreviewNoConfirm: WebAstroCardPreviewResponse = {
+      card_id: "c-fast-del",
+      card_name: "AEON-AEON",
+      kind: "delete",
+      changed: true,
+      diff: [
+        {
+          field: "card_lifecycle",
+          astro_key: "id",
+          label: "卡片生命周期",
+          before: "已暂停 · 空仓",
+          after: "永久删除（不可逆）",
+          raw_before: "c-fast-del",
+          raw_after: "__DELETED__",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "delete",
+        },
+      ],
+      warnings: [],
+      risk_level: "L3",
+      risk_flag_codes: ["DELETE_PAUSED_EMPTY_CARD"],
+      risk_reasons: [],
+      summary_bullets: [],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: false,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      allow_delete_card_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-fast-del.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card: pausedCard,
+    };
+    vi.mocked(previewWebAstroCard).mockResolvedValueOnce(delPreviewNoConfirm);
+    vi.mocked(commitWebAstroCard).mockResolvedValueOnce({
+      ok: true,
+      replayed: false,
+      op_id: "op_fast_del_1",
+      status: "confirmed",
+      warning: null,
+      card: null,
+      deleted: true,
+      deleted_card_id: "c-fast-del",
+    });
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [holdingCard],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch({ confirm_delete: false, confirm_toggle: false }),
+      unknown_card_ids: [],
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "删除卡片 AEON-AEON" }));
+    await waitFor(() =>
+      expect(commitWebAstroCard).toHaveBeenCalledWith(
+        "c-fast-del",
+        expect.objectContaining({
+          kind: "delete",
+          preview_token: "tok-fast-del.sig",
+        })
+      )
+    );
+    expect(screen.queryByText(/永久删除卡片 · AEON-AEON/)).toBeNull();
+    await waitFor(() =>
+      expect(astroCardsStore.getSnapshot().cards.some((c) => c.id === "c-fast-del")).toBe(false)
+    );
+
+    // 3. 网格视图免确认直切：L0 禁开直接 commit（无 Popconfirm 气泡）
+    const holdingDisabledOpen = { ...holdingCard, disable_open: true, state: "open_disabled" as const };
+    vi.mocked(commitWebAstroCard).mockResolvedValueOnce({
+      ok: true,
+      replayed: false,
+      op_id: "op_l0_fast_1",
+      status: "confirmed",
+      warning: null,
+      card: holdingDisabledOpen,
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "SOL-SOL-禁开" }));
+    await waitFor(() =>
+      expect(commitWebAstroCard).toHaveBeenCalledWith(
+        "c-fast-tog",
+        expect.objectContaining({
+          kind: "control",
+          toggle: { field: "disableOpen", value: true },
+          expected_value: false,
+        })
+      )
+    );
+
+    // 4. 网格视图免确认直切：非 L0（开启禁平）直接 preview → commit（无确认弹窗）
+    const holdingDisabledClose = { ...holdingDisabledOpen, disable_close: true };
+    vi.mocked(previewWebAstroCard).mockResolvedValueOnce({
+      card_id: "c-fast-tog",
+      card_name: "SOL-SOL",
+      kind: "control",
+      changed: true,
+      diff: [
+        {
+          field: "disableClose",
+          astro_key: "disableClose",
+          label: "禁止平仓",
+          before: "关闭",
+          after: "开启",
+          raw_before: "false",
+          raw_after: "true",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "loosen",
+        },
+      ],
+      warnings: [],
+      risk_level: "L3",
+      risk_flag_codes: ["HOLDING_DISABLE_CLOSE"],
+      risk_reasons: [],
+      summary_bullets: [],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: false,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-ctrl-fast.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card: holdingDisabledOpen,
+    });
+    vi.mocked(commitWebAstroCard).mockResolvedValueOnce({
+      ok: true,
+      replayed: false,
+      op_id: "op_ctrl_fast_2",
+      status: "confirmed",
+      warning: null,
+      card: holdingDisabledClose,
+    });
+
+    fireEvent.click(screen.getByRole("switch", { name: "SOL-SOL-禁平" }));
+    await waitFor(() =>
+      expect(commitWebAstroCard).toHaveBeenCalledWith(
+        "c-fast-tog",
+        expect.objectContaining({
+          kind: "control",
+          preview_token: "tok-ctrl-fast.sig",
+          toggle: { field: "disableClose", value: true },
+        })
+      )
+    );
+    expect(screen.queryByText(/变更确认 · SOL-SOL/)).toBeNull();
+
+    // 5. 切到表格视图，验证 allow_enable_live_blocked 时绝不调 commit，且 WRITE_OUTCOME_UNKNOWN 原地标未决
+    fireEvent.click(screen.getByText("表格"));
+    const commitCallsBefore = vi.mocked(commitWebAstroCard).mock.calls.length;
+    vi.mocked(previewWebAstroCard).mockResolvedValueOnce({
+      card_id: "c-fast-tog",
+      card_name: "SOL-SOL",
+      kind: "control",
+      changed: true,
+      diff: [
+        {
+          field: "disableOpen",
+          astro_key: "disableOpen",
+          label: "禁止开仓",
+          before: "开启",
+          after: "关闭",
+          raw_before: "true",
+          raw_after: "false",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "loosen",
+        },
+      ],
+      warnings: [],
+      risk_level: "L3",
+      risk_flag_codes: ["ENTER_LIVE_OPEN", "ENABLE_LIVE_BLOCKED"],
+      risk_reasons: ["未开启 WEB_ASTRO_ALLOW_ENABLE_LIVE"],
+      summary_bullets: [],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: false,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: true,
+      is_l0_brake: false,
+      preview_token: "tok-blocked.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card: holdingDisabledClose,
+    });
+    fireEvent.click(screen.getByRole("switch", { name: "SOL-SOL-禁开" }));
+    await waitFor(() => expect(previewWebAstroCard).toHaveBeenCalledTimes(3));
+    expect(vi.mocked(commitWebAstroCard).mock.calls.length).toBe(commitCallsBefore);
+
+    // 表格视图直切遇 WRITE_OUTCOME_UNKNOWN → 同步标未决
+    vi.mocked(previewWebAstroCard).mockResolvedValueOnce({
+      card_id: "c-fast-tog",
+      card_name: "SOL-SOL",
+      kind: "control",
+      changed: true,
+      diff: [
+        {
+          field: "disableClose",
+          astro_key: "disableClose",
+          label: "禁止平仓",
+          before: "开启",
+          after: "关闭",
+          raw_before: "true",
+          raw_after: "false",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "tighten",
+        },
+      ],
+      warnings: [],
+      risk_level: "L1",
+      risk_flag_codes: [],
+      risk_reasons: [],
+      summary_bullets: [],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: false,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-tbl-unk.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card: holdingDisabledClose,
+    });
+    vi.mocked(commitWebAstroCard).mockRejectedValueOnce(
+      new AstroCardApiError("写结果未明", 409, { code: "WRITE_OUTCOME_UNKNOWN", opId: "op_tbl_unk_1" })
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "SOL-SOL-禁平" }));
+    await waitFor(() =>
+      expect(astroCardsStore.getSnapshot().unknownCardIds).toContain("c-fast-tog")
+    );
+  });
+
+  it("需确认模式下删卡弹窗无冷却、无勾选、无卡名输入框，可直接点击提交", async () => {
+    const card = makeCard({ id: "c-del-lite", name: "AEON-AEON", status: false, disable_open: true, delete_eligible: true });
+    const delPreviewLite: WebAstroCardPreviewResponse = {
+      card_id: "c-del-lite",
+      card_name: "AEON-AEON",
+      kind: "delete",
+      changed: true,
+      diff: [
+        {
+          field: "card_lifecycle",
+          astro_key: "id",
+          label: "卡片生命周期",
+          before: "已暂停 · 空仓",
+          after: "永久删除（不可逆）",
+          raw_before: "c-del-lite",
+          raw_after: "__DELETED__",
+          ratio_multiplier: null,
+          unit: "",
+          direction: "delete",
+        },
+      ],
+      warnings: [],
+      risk_level: "L3",
+      risk_flag_codes: ["DELETE_PAUSED_EMPTY_CARD"],
+      risk_reasons: ["永久删除 Astro 卡片属于 L3 不可逆操作"],
+      summary_bullets: ["永久删除卡片「AEON-AEON」"],
+      immediate_exec_warning: null,
+      cooldown_seconds: 0,
+      requires_ack: false,
+      requires_card_name: false,
+      requires_immediate_exec_ack: false,
+      allow_enable_live_blocked: false,
+      allow_delete_card_blocked: false,
+      is_l0_brake: false,
+      preview_token: "tok-lite.sig",
+      token_issued_at_ms: Date.now(),
+      token_expires_at_ms: Date.now() + 120_000,
+      card,
+    };
+
+    const onSuccess = vi.fn();
+    vi.mocked(commitWebAstroCard).mockResolvedValueOnce({
+      ok: true,
+      replayed: false,
+      op_id: "op_lite_del",
+      status: "confirmed",
+      warning: null,
+      card: null,
+      deleted: true,
+      deleted_card_id: "c-del-lite",
+    });
+
+    render(<AstroCardConfirmModal open preview={delPreviewLite} onCancel={vi.fn()} onSuccess={onSuccess} />);
+    expect(screen.queryByRole("button", { name: /等待冷却/ })).toBeNull();
+    expect(screen.queryByRole("checkbox")).toBeNull();
+    expect(screen.queryByLabelText("L3确认卡片名称")).toBeNull();
+
+    const btn = screen.getByRole("button", { name: "永久删除卡片" }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+
+    await waitFor(() =>
+      expect(commitWebAstroCard).toHaveBeenCalledWith(
+        "c-del-lite",
+        expect.objectContaining({
+          kind: "delete",
+          preview_token: "tok-lite.sig",
+          confirm_ack: false,
+        })
+      )
+    );
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+  });
+
+  it("store 在途轮询乱序回包不得覆写刚修改的操作确认偏好（switchMutationSeq 保护）", async () => {
+    let resolveFetch!: (val: Awaited<ReturnType<typeof fetchWebAstroCards>>) => void;
+    vi.mocked(fetchWebAstroCards).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFetch = resolve;
+        })
+    );
+
+    const refreshPromise = astroCardsStore.refresh({ force: true });
+    // 在旧轮询尚未回包前，用户更新了操作偏好并写入新 switchStatus
+    const updatedSw = makeSwitch({ confirm_delete: false, confirm_toggle: false });
+    astroCardsStore.setSwitchStatus(updatedSw);
+
+    // 先发后至的旧轮询携带旧偏好（confirm_delete=true, confirm_toggle=true）回包
+    resolveFetch({
+      cards: [makeCard({ id: "c-seq-1", name: "BTC" })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch({ confirm_delete: true, confirm_toggle: true }),
+      unknown_card_ids: [],
+    });
+    await refreshPromise;
+
+    const snap = astroCardsStore.getSnapshot();
+    expect(snap.cards.length).toBe(1);
+    expect(snap.switchStatus?.confirm_delete).toBe(false);
+    expect(snap.switchStatus?.confirm_toggle).toBe(false);
   });
 });

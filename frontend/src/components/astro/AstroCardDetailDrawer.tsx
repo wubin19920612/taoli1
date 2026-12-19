@@ -30,6 +30,7 @@ interface AstroCardDetailDrawerProps {
   switchStatus: WebAstroSwitchStatus | null;
   writeDisabledReason?: string | null;
   deleteBusy?: boolean;
+  externalBusy?: boolean;
   onClose: () => void;
   onEdit: (card: WebAstroCard) => void;
   onDelete?: (card: WebAstroCard) => void;
@@ -43,6 +44,7 @@ export function AstroCardDetailDrawer({
   switchStatus,
   writeDisabledReason,
   deleteBusy = false,
+  externalBusy = false,
   onClose,
   onEdit,
   onDelete,
@@ -174,7 +176,7 @@ export function AstroCardDetailDrawer({
   const canEdit = Boolean(switchStatus?.effective || switchStatus?.dry_run_only) && !writeDisabledReason && !card.has_unresolved_op;
   const deleteAction = writeDisabledReason
     ? { enabled: false, isDryRun: false, tooltip: writeDisabledReason }
-    : resolveDeleteActionState(card, switchStatus, deleteBusy);
+    : resolveDeleteActionState(card, switchStatus, deleteBusy || externalBusy);
 
   return (
     <Drawer
@@ -357,7 +359,11 @@ export function AstroCardDetailDrawer({
                   disabled={!deleteAction.enabled}
                   onClick={() => onDelete(card)}
                 >
-                  {deleteAction.isDryRun ? "演练删除卡片" : "永久删除卡片"}
+                  {deleteAction.isDryRun
+                    ? "演练删除卡片"
+                    : switchStatus?.confirm_delete === false
+                      ? "免确认删除卡片"
+                      : "永久删除卡片"}
                 </Button>
               </span>
             </Tooltip>

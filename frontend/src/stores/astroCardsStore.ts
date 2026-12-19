@@ -42,6 +42,7 @@ class AstroCardsStore {
   private stopPoll: (() => void) | null = null;
   private inflight: Promise<void> | null = null;
   private nextAllowedAtMs = 0;
+  private switchMutationSeq = 0;
 
   getSnapshot = (): AstroCardsStoreSnapshot => this.snapshot;
 
@@ -77,15 +78,18 @@ class AstroCardsStore {
     } else {
       this.emit({ refreshing: true });
     }
+    const seqAtStart = this.switchMutationSeq;
     this.inflight = fetchWebAstroCards()
       .then((res) => {
         this.nextAllowedAtMs = 0;
+        const switchStatus =
+          this.switchMutationSeq === seqAtStart ? res.switch : this.snapshot.switchStatus;
         this.emit({
           cards: res.cards,
           totalCount: res.total_count,
           fetchedAtMs: res.fetched_at_ms,
           cacheAgeMs: res.cache_age_ms,
-          switchStatus: res.switch,
+          switchStatus,
           unknownCardIds: res.unknown_card_ids,
           loading: false,
           refreshing: false,
@@ -169,6 +173,7 @@ class AstroCardsStore {
   };
 
   setSwitchStatus = (sw: WebAstroSwitchStatus): void => {
+    this.switchMutationSeq += 1;
     this.emit({ switchStatus: sw });
   };
 
@@ -205,6 +210,7 @@ class AstroCardsStore {
     this.pollSubscribers = 0;
     this.inflight = null;
     this.nextAllowedAtMs = 0;
+    this.switchMutationSeq = 0;
     this.snapshot = { ...INITIAL_SNAPSHOT };
     for (const listener of this.listeners) {
       listener();

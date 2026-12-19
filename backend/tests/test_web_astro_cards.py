@@ -442,26 +442,57 @@ async def test_cas_holding_transition_and_confirm_gates(web_env):
     )
     assert blocked.status_code == 403
 
-    # 开启 ALLOW_ENABLE_LIVE 后，验证立即成交预警 + 服务端冷却 + 卡名确认
+    # 开启 ALLOW_ENABLE_LIVE 后，验证三开关 control 去冷却且免手输卡名/勾选（但仍保留 L3 与立即成交警告文案）
     app.state.settings = replace(app.state.settings, web_astro_allow_enable_live=True)
-    # 当前实开价差 ≈ (101.5 - 100) / 100.75 * 100 ≈ 1.488% >= 1.0% (open_pos="0.01") → 触发立即成交！
+    # 当前实开价差 ≈ (101.5 - 100) / 100.75 * 100 ≈ 1.488% >= 1.0% (open_pos="0.01") → 触发立即成交预警
     prev_live2 = await client.post(
         f"{CARDS_API}/card-ff-1/preview",
         json={"kind": "control", "toggle": {"field": "disableOpen", "value": False}},
     )
     p2 = prev_live2.json()
-    assert p2["requires_immediate_exec_ack"] is True
-    assert p2["cooldown_seconds"] == 5
+    assert p2["risk_level"] == "L3"
+    assert p2["immediate_exec_warning"] is not None
+    assert p2["cooldown_seconds"] == 0
+    assert p2["requires_ack"] is False
+    assert p2["requires_card_name"] is False
+    assert p2["requires_immediate_exec_ack"] is False
+
+    # 三开关无需等待冷却、无需传 confirm_card_name / immediate_exec_ack，直接提交生效
+    ctrl_ok = await client.post(
+        f"{CARDS_API}/card-ff-1/commit",
+        headers=WRITE_HEADERS,
+        json={
+            "kind": "control",
+            "idempotency_key": "idem-ctrl-no-cooldown",
+            "preview_token": p2["preview_token"],
+            "toggle": {"field": "disableOpen", "value": False},
+        },
+    )
+    assert ctrl_ok.status_code == 200
+    assert ctrl_ok.json()["status"] == "confirmed"
+
+    # 验证 kind="params" 仍 100% 保留原有 L3 冷却 + 手输卡名 + 立即成交勾选保护（零回归）
+    app.state.astro_client._pairs_cache = None
+    app.state.astro_client.list_pairs = AsyncMock(return_value=[_sample_pair(status=True, disable_open=False, open_pos="0.03")])
+    prev_param_l3 = await client.post(
+        f"{CARDS_API}/card-ff-1/preview",
+        json={"kind": "params", "changes": {"open_condition_pct": 1.0}},
+    )
+    pp = prev_param_l3.json()
+    assert pp["risk_level"] == "L3"
+    assert pp["requires_card_name"] is True
+    assert pp["requires_immediate_exec_ack"] is True
+    assert pp["cooldown_seconds"] == 5
 
     # 未等冷却提交 → 400
     too_fast = await client.post(
         f"{CARDS_API}/card-ff-1/commit",
         headers=WRITE_HEADERS,
         json={
-            "kind": "control",
+            "kind": "params",
             "idempotency_key": "idem-too-fast",
-            "preview_token": p2["preview_token"],
-            "toggle": {"field": "disableOpen", "value": False},
+            "preview_token": pp["preview_token"],
+            "changes": {"open_condition_pct": 1.0},
             "confirm_card_name": "BTC",
             "immediate_exec_ack": True,
         },
@@ -474,10 +505,10 @@ async def test_cas_holding_transition_and_confirm_gates(web_env):
         f"{CARDS_API}/card-ff-1/commit",
         headers=WRITE_HEADERS,
         json={
-            "kind": "control",
+            "kind": "params",
             "idempotency_key": "idem-wrong-name",
-            "preview_token": p2["preview_token"],
-            "toggle": {"field": "disableOpen", "value": False},
+            "preview_token": pp["preview_token"],
+            "changes": {"open_condition_pct": 1.0},
             "confirm_card_name": "ETH",
             "immediate_exec_ack": True,
         },
@@ -487,15 +518,94 @@ async def test_cas_holding_transition_and_confirm_gates(web_env):
         f"{CARDS_API}/card-ff-1/commit",
         headers=WRITE_HEADERS,
         json={
-            "kind": "control",
+            "kind": "params",
             "idempotency_key": "idem-no-imm-ack",
-            "preview_token": p2["preview_token"],
-            "toggle": {"field": "disableOpen", "value": False},
+            "preview_token": pp["preview_token"],
+            "changes": {"open_condition_pct": 1.0},
             "confirm_card_name": "BTC",
             "immediate_exec_ack": False,
         },
     )
     assert no_imm_ack.status_code == 400
+
+
+async def test_confirm_preferences_crud_validation_and_persistence(web_env):
+    """验证服务端操作确认偏好表（confirm_delete / confirm_toggle）读写、局部更新、严格校验与持久化。"""
+    app, client, _clk = web_env
+
+    # 默认均为 True，同时透出在 GET /switch 与 GET /cards
+    sw0 = (await client.get(f"{CARDS_API}/switch")).json()
+    assert sw0["confirm_delete"] is True
+    assert sw0["confirm_toggle"] is True
+    cards0 = (await client.get(CARDS_API)).json()
+    assert cards0["switch"]["confirm_delete"] is True
+    assert cards0["switch"]["confirm_toggle"] is True
+
+    # 缺写操作意图头 → 403
+    no_hdr = await client.put(f"{CARDS_API}/preferences", json={"confirm_delete": False})
+    assert no_hdr.status_code == 403
+
+    # 空体 / 额外字段 / 非严格布尔值 → 422
+    assert (await client.put(f"{CARDS_API}/preferences", headers=WRITE_HEADERS, json={})).status_code == 422
+    assert (
+        await client.put(
+            f"{CARDS_API}/preferences",
+            headers=WRITE_HEADERS,
+            json={"confirm_delete": False, "unknown_flag": True},
+        )
+    ).status_code == 422
+    assert (
+        await client.put(
+            f"{CARDS_API}/preferences",
+            headers=WRITE_HEADERS,
+            json={"confirm_delete": 0},
+        )
+    ).status_code == 422
+    assert (
+        await client.put(
+            f"{CARDS_API}/preferences",
+            headers=WRITE_HEADERS,
+            json={"confirm_toggle": "false"},
+        )
+    ).status_code == 422
+
+    # 局部更新 confirm_delete=False，不应覆盖 confirm_toggle
+    res1 = await client.put(
+        f"{CARDS_API}/preferences",
+        headers=WRITE_HEADERS,
+        json={"confirm_delete": False},
+    )
+    assert res1.status_code == 200
+    assert res1.json()["confirm_delete"] is False
+    assert res1.json()["confirm_toggle"] is True
+
+    # 降级只读后仍允许调整操作偏好（仅改本地 SQLite，不触及远端 Astro）
+    await client.put(
+        f"{CARDS_API}/switch",
+        headers=WRITE_HEADERS,
+        json={"enabled": False, "confirm": False},
+    )
+    res2 = await client.put(
+        f"{CARDS_API}/preferences",
+        headers=WRITE_HEADERS,
+        json={"confirm_toggle": False},
+    )
+    assert res2.status_code == 200
+    assert res2.json()["confirm_delete"] is False
+    assert res2.json()["confirm_toggle"] is False
+    assert res2.json()["effective"] is False
+
+    # 核验 SQLite 持久化行与 GET /cards 透出
+    svc = app.state.web_astro_card_service
+    async with svc.db.execute(
+        "SELECT confirm_delete, confirm_toggle FROM web_astro_control_preferences WHERE singleton=1"
+    ) as cur:
+        row = await cur.fetchone()
+    assert row is not None
+    assert int(row[0]) == 0 and int(row[1]) == 0
+    cards1 = (await client.get(CARDS_API)).json()
+    assert cards1["switch"]["confirm_delete"] is False
+    assert cards1["switch"]["confirm_toggle"] is False
 
 
 # ---------------------------------------------------------------------------

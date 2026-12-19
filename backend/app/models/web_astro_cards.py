@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 CardToggleField = Literal["status", "disableOpen", "disableClose"]
 CardRiskLevel = Literal["L0", "L1", "L2", "L3"]
@@ -161,6 +161,8 @@ class WebAstroSwitchStatus(BaseModel):
     allow_enable_live: bool
     allow_delete_card: bool = False
     delete_effective: bool = False
+    confirm_delete: bool = True
+    confirm_toggle: bool = True
     max_leverage: int
     large_cap_usdt: float
     est_mmr_pct: float
@@ -240,9 +242,16 @@ class WebAstroCardPreviewRequest(BaseModel):
     changes: WebAstroCardParamChangesInput | None = None
 
     @model_validator(mode="after")
-    def _validate_delete_preview(self) -> "WebAstroCardPreviewRequest":
-        if self.kind == "delete" and (self.toggle is not None or self.changes is not None):
-            raise ValueError("删除卡片预览不得携带 toggle 或 changes 参数")
+    def _validate_kind_fields(self) -> "WebAstroCardPreviewRequest":
+        if self.kind == "delete":
+            if self.toggle is not None or self.changes is not None:
+                raise ValueError("删除卡片预览不得携带 toggle 或 changes 参数")
+        elif self.kind == "control":
+            if self.toggle is None or self.changes is not None:
+                raise ValueError("开关控制预览必须携带 toggle 且不得携带 changes")
+        elif self.kind == "params":
+            if self.changes is None or self.toggle is not None:
+                raise ValueError("参数修改预览必须携带 changes 且不得携带 toggle")
         return self
 
 
@@ -285,16 +294,20 @@ class WebAstroCardCommitRequest(BaseModel):
     immediate_exec_ack: bool = False
 
     @model_validator(mode="after")
-    def _validate_delete_commit(self) -> "WebAstroCardCommitRequest":
+    def _validate_kind_fields(self) -> "WebAstroCardCommitRequest":
         if self.kind == "delete":
             if self.toggle is not None or self.changes is not None or self.expected_value is not None:
                 raise ValueError("删除卡片提交不得携带 toggle、changes 或 expected_value")
             if not isinstance(self.preview_token, str) or not self.preview_token.strip():
                 raise ValueError("删除卡片提交必须携带 preview_token")
-            if not isinstance(self.confirm_card_name, str) or not self.confirm_card_name.strip():
-                raise ValueError("删除卡片提交必须手动输入卡片名称（confirm_card_name）")
-            if self.confirm_ack is not True:
-                raise ValueError("删除卡片提交必须勾选不可逆风险确认（confirm_ack=true）")
+        elif self.kind == "control":
+            if self.toggle is None or self.changes is not None:
+                raise ValueError("开关控制提交必须携带 toggle 且不得携带 changes")
+        elif self.kind == "params":
+            if self.changes is None or self.toggle is not None or self.expected_value is not None:
+                raise ValueError("参数修改提交必须携带 changes 且不得携带 toggle 或 expected_value")
+            if not isinstance(self.preview_token, str) or not self.preview_token.strip():
+                raise ValueError("参数修改提交必须携带 preview_token")
         return self
 
 
@@ -352,3 +365,16 @@ class WebAstroSwitchUpdateRequest(BaseModel):
 
     enabled: bool
     confirm: bool = False
+
+
+class WebAstroPreferencesUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_delete: StrictBool | None = None
+    confirm_toggle: StrictBool | None = None
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self) -> "WebAstroPreferencesUpdateRequest":
+        if self.confirm_delete is None and self.confirm_toggle is None:
+            raise ValueError("至少需要提供 confirm_delete 或 confirm_toggle 中的一项")
+        return self

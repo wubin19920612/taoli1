@@ -1158,6 +1158,17 @@ async def initialize_schema(db: aiosqlite.Connection) -> None:
         INSERT OR IGNORE INTO web_astro_control_switch(singleton, enabled, changed_at, changed_by)
           VALUES (1, 0, 0, 'init');
 
+        CREATE TABLE IF NOT EXISTS web_astro_control_preferences (
+          singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+          confirm_delete INTEGER NOT NULL DEFAULT 1 CHECK(confirm_delete IN (0, 1)),
+          confirm_toggle INTEGER NOT NULL DEFAULT 1 CHECK(confirm_toggle IN (0, 1)),
+          updated_at REAL NOT NULL DEFAULT 0,
+          updated_by TEXT NOT NULL DEFAULT ''
+        );
+        INSERT OR IGNORE INTO web_astro_control_preferences(
+          singleton, confirm_delete, confirm_toggle, updated_at, updated_by
+        ) VALUES (1, 1, 1, 0, 'init');
+
         """
         + _astro_card_ops_ddl("astro_card_ops")
         + """

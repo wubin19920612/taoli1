@@ -135,6 +135,8 @@ export interface WebAstroSwitchStatus {
   allow_enable_live: boolean;
   allow_delete_card?: boolean;
   delete_effective?: boolean;
+  confirm_delete?: boolean;
+  confirm_toggle?: boolean;
   max_leverage: number;
   large_cap_usdt: number;
   est_mmr_pct: number;
@@ -427,6 +429,18 @@ export async function updateWebAstroSwitch(
     method: "PUT",
     headers: writeHeaders(),
     body: JSON.stringify({ enabled, confirm }),
+  });
+  return parseJsonOrThrow<WebAstroSwitchStatus>(res);
+}
+
+export async function updateWebAstroPreferences(patch: {
+  confirm_delete?: boolean;
+  confirm_toggle?: boolean;
+}): Promise<WebAstroSwitchStatus> {
+  const res = await sessionFetch(`${API_BASE}/preferences`, {
+    method: "PUT",
+    headers: writeHeaders(),
+    body: JSON.stringify(patch),
   });
   return parseJsonOrThrow<WebAstroSwitchStatus>(res);
 }
