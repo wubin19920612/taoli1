@@ -25,6 +25,15 @@ LIGHTER_URL = "https://mainnet.zklighter.elliot.ai/api/v1"
 LIGHTER_WS_URL = "wss://mainnet.zklighter.elliot.ai/stream"
 RH_LIGHTER_URL = "https://api.rh.lighter.xyz/api/v1"
 RH_LIGHTER_WS_URL = "wss://api.rh.lighter.xyz/stream"
+# Lighter / RH-Lighter 的 /api/v1/funding-rates 返回 8h 等效小数，实盘每 1h 结算需除以 8 换算为 1h 费率
+LIGHTER_FUNDING_RATE_DIVISOR = 8.0
+
+
+def lighter_funding_rate_to_hourly_pct(rate_8h_decimal: float | None) -> float | None:
+    """将 Lighter / RH-Lighter /api/v1/funding-rates 返回的 8h 等效小数换算为 1h 百分比。"""
+    if rate_8h_decimal is None:
+        return None
+    return (rate_8h_decimal / LIGHTER_FUNDING_RATE_DIVISOR) * 100
 
 
 @dataclass(frozen=True)
@@ -380,7 +389,7 @@ class LighterAdapter(ExchangeAdapter):
                     bid_size=bid_size,
                     ask_size=ask_size,
                     volume_24h_usdt=parse_float(item.get("daily_quote_token_volume")),
-                    funding_rate_pct=rate * 100 if rate is not None else None,
+                    funding_rate_pct=lighter_funding_rate_to_hourly_pct(rate),
                     funding_interval_hours=1 if market_type == MarketType.FUTURE else None,
                     funding_next_time=(
                         next_aligned_funding_time(now, 1)

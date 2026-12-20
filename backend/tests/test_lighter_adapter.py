@@ -77,7 +77,7 @@ async def test_lighter_collects_active_perps_and_spot_with_real_book_and_funding
         assert [row.symbol for row in perps] == ["ETHUSDT"]
         assert perps[0].bid == 99 and perps[0].ask == 101
         assert perps[0].bid_size == 5
-        assert perps[0].funding_rate_pct == pytest.approx(0.0032)
+        assert perps[0].funding_rate_pct == pytest.approx(0.0004)
         assert perps[0].funding_interval_hours == 1
         assert perps[0].volume_24h_usdt == 500000
         assert [row.symbol for row in spot] == ["ETHUSDT"]
@@ -111,7 +111,19 @@ async def test_lighter_always_scans_priority_hood_market_within_perp_limit(monke
                 "spot_order_book_details": [],
             }
         if url.endswith("funding-rates"):
-            return {"code": 200, "funding_rates": []}
+            if url.startswith(RH_LIGHTER_URL):
+                return {
+                    "code": 200,
+                    "funding_rates": [
+                        {"exchange": "lighter", "market_id": rh_market_id, "rate": 0.0046},
+                    ],
+                }
+            return {
+                "code": 200,
+                "funding_rates": [
+                    {"exchange": "lighter", "market_id": regular_market_id, "rate": -0.000872},
+                ],
+            }
         raise AssertionError(url)
 
     monkeypatch.setattr(LighterAdapter, "get_json", fake_get)
@@ -171,7 +183,7 @@ async def test_lighter_always_scans_priority_contract_without_fabricating_rh_mar
         assert market.symbol == f"{symbol}USDT"
         assert market.raw_symbol == symbol
         assert market.contract_size_multiplier == 1
-        assert market.funding_rate_pct == pytest.approx(0.001)
+        assert market.funding_rate_pct == pytest.approx(0.000125)
         assert market.upstream_timestamp is not None
         assert "rh-lighter" not in market.model_dump_json()
     finally:
@@ -216,7 +228,7 @@ async def test_robinhood_lighter_uses_independent_rh_endpoints_and_usdg_spot(mon
     assert future.exchange == "rh-lighter"
     assert future.raw_symbol == "ANTHROPIC"
     assert future.bid == 2193.0
-    assert future.funding_rate_pct == pytest.approx(0.002)
+    assert future.funding_rate_pct == pytest.approx(0.00025)
     assert future.data_source == "Robinhood Lighter public orderBookDetails + WebSocket order_book (USDG)"
     assert spot.symbol == "ETHUSDT"
     assert spot.raw_symbol == "ETH/USDG"
@@ -237,7 +249,19 @@ async def test_lighter_fails_closed_when_priority_book_is_missing(
                 "spot_order_book_details": [],
             }
         if url.endswith("funding-rates"):
-            return {"code": 200, "funding_rates": []}
+            if url.startswith(RH_LIGHTER_URL):
+                return {
+                    "code": 200,
+                    "funding_rates": [
+                        {"exchange": "lighter", "market_id": rh_market_id, "rate": 0.0046},
+                    ],
+                }
+            return {
+                "code": 200,
+                "funding_rates": [
+                    {"exchange": "lighter", "market_id": regular_market_id, "rate": -0.000872},
+                ],
+            }
         raise AssertionError(url)
 
     async def fake_books(market_ids: list[int], **_kwargs):
@@ -354,7 +378,19 @@ async def test_lighter_concurrent_market_types_share_details_fetch(monkeypatch) 
             return {"code": 200, "order_book_details": [detail("ETH", 0)],
                     "spot_order_book_details": [detail("ETH/USDC", 2048, "spot")]}
         if url.endswith("funding-rates"):
-            return {"code": 200, "funding_rates": []}
+            if url.startswith(RH_LIGHTER_URL):
+                return {
+                    "code": 200,
+                    "funding_rates": [
+                        {"exchange": "lighter", "market_id": rh_market_id, "rate": 0.0046},
+                    ],
+                }
+            return {
+                "code": 200,
+                "funding_rates": [
+                    {"exchange": "lighter", "market_id": regular_market_id, "rate": -0.000872},
+                ],
+            }
         return book()
 
     monkeypatch.setattr(LighterAdapter, "get_json", fake_get)
@@ -386,7 +422,19 @@ async def test_lighter_405_uses_short_lived_details_but_refreshes_prices_and_rec
                 raise details_405()
             return {"code": 200, "order_book_details": [detail("ETH", 0)], "spot_order_book_details": []}
         if url.endswith("funding-rates"):
-            return {"code": 200, "funding_rates": []}
+            if url.startswith(RH_LIGHTER_URL):
+                return {
+                    "code": 200,
+                    "funding_rates": [
+                        {"exchange": "lighter", "market_id": rh_market_id, "rate": 0.0046},
+                    ],
+                }
+            return {
+                "code": 200,
+                "funding_rates": [
+                    {"exchange": "lighter", "market_id": regular_market_id, "rate": -0.000872},
+                ],
+            }
         return book(bid=price)
 
     async def fake_reset(self):
@@ -480,7 +528,7 @@ async def test_lighter_pair_query_current_candles_and_signed_historical_funding(
     try:
         current = await service._fetch_lighter_current("ETHUSDT")
         assert current.price == 100
-        assert current.funding_rate_pct == pytest.approx(-0.01)
+        assert current.funding_rate_pct == pytest.approx(-0.00125)
         assert current.open_interest_usdt == 1000
         assert current.contract_size_multiplier == 1
         assert current.data_source == "Lighter public orderBookDetails + WebSocket order_book"
@@ -550,7 +598,19 @@ async def test_pair_query_keeps_lighter_instances_and_market_ids_isolated(
                 "spot_order_book_details": [],
             }
         if url.endswith("funding-rates"):
-            return {"code": 200, "funding_rates": []}
+            if url.startswith(RH_LIGHTER_URL):
+                return {
+                    "code": 200,
+                    "funding_rates": [
+                        {"exchange": "lighter", "market_id": rh_market_id, "rate": 0.0046},
+                    ],
+                }
+            return {
+                "code": 200,
+                "funding_rates": [
+                    {"exchange": "lighter", "market_id": regular_market_id, "rate": -0.000872},
+                ],
+            }
         raise AssertionError(url)
 
     async def fake_books(market_ids: list[int], **kwargs):
@@ -572,8 +632,10 @@ async def test_pair_query_keeps_lighter_instances_and_market_ids_isolated(
 
     assert regular.exchange == "lighter"
     assert regular.bid_price == 2204.0
+    assert regular.funding_rate_pct == pytest.approx(-0.0109)
     assert robinhood.exchange == "rh-lighter"
     assert robinhood.bid_price == 2193.0
+    assert robinhood.funding_rate_pct == pytest.approx(0.0575)
     assert robinhood.data_source.endswith("(USDG)")
     assert len(detail_urls) == 2
     assert {market_ids[0] for market_ids, _ in websocket_calls} == {rh_market_id, regular_market_id}

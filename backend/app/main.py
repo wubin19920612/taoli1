@@ -92,7 +92,7 @@ from app.services.market_identity_catalog import OfficialMarketIdentityCatalog
 from app.models.alert import AlertEvent
 from app.models.orderbook import DepthValidationResult
 from app.models.phone_alert import PhonePriceAlertEvent
-from app.models.settings import AlertMessageTemplateSettings, AstroCardSettings, RiskSettings, normalize_mute_symbol
+from app.models.settings import AlertMessageTemplateSettings, AstroCardSettings, FeeSettings, RiskSettings, normalize_mute_symbol
 from app.services.account_positions import AccountPositionService, GateAccountPositionProvider
 from app.services.account_connections import AccountConnectionService
 from app.services.alert_delivery_store import AlertDeliveryState, AlertDeliveryStore
@@ -1886,12 +1886,17 @@ def create_app(
                                     try:
                                         risk = await app.state.settings_repo.get_risk_settings()
                                         f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
+                                        fee_settings = (
+                                            getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
+                                            or FeeSettings()
+                                        )
                                         sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
                                         trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
                                         await app.state.semi_signal_engine.evaluate_funding_opportunities(
                                             markets,
                                             risk,
                                             funding_settings=f_settings,
+                                            fee_settings=fee_settings,
                                             trading_schedule=trading_schedule,
                                             now=now,
                                         )
@@ -1901,8 +1906,18 @@ def create_app(
                                         logger.exception("semi-signal-loop funding evaluation failed")
                                 try:
                                     risk = await app.state.settings_repo.get_risk_settings()
+                                    f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
+                                    fee_settings = (
+                                        getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
+                                        or FeeSettings()
+                                    )
                                     await app.state.semi_signal_engine.reconcile_active_signals(
-                                        opps, markets=markets, risk_settings=risk, now=now
+                                        opps,
+                                        markets=markets,
+                                        risk_settings=risk,
+                                        funding_settings=f_settings,
+                                        fee_settings=fee_settings,
+                                        now=now,
                                     )
                                 except asyncio.CancelledError:
                                     raise

@@ -30,7 +30,7 @@ import httpx
 from app.models.funding_arbitrage import FundingArbitrageCandidate, FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
-from app.models.settings import BigSpreadMute, RiskSettings, normalize_mute_symbol
+from app.models.settings import BigSpreadMute, FeeSettings, RiskSettings, normalize_mute_symbol
 from app.services.arb_regime_analyzer import (
     ArbitrageRegimeReport,
     FUNDING_MISMATCH_FLAG_CODE,
@@ -67,6 +67,7 @@ from app.services.funding_arbitrage import (
     OFFHOURS_HALF_PREMIUM_TAG,
     POOR_REWARD_RISK_LABEL,
     build_funding_arbitrage_preview,
+    evaluate_funding_arbitrage_pair,
 )
 from app.services.market_sessions import is_opportunity_tradable
 from app.services.orderbook_validator import (
@@ -1431,6 +1432,48 @@ class SemiSignalRepository:
             await self.db.commit()
             return True
 
+    async def refresh_active_metrics(
+        self,
+        signal_id: str,
+        *,
+        metrics_patch: dict[str, Any],
+        score: float | None = None,
+        unset_keys: tuple[str, ...] = (),
+        now_ms: int | None = None,
+    ) -> bool:
+        """静默刷新 ACTIVE 信号的实时展示指标与评分：保留全部内部状态字段，不递增 source_version、不改 delivery_state 与 TTL。"""
+        ts = now_ms if now_ms is not None else int(time.time() * 1000)
+        async with self._lock:
+            async with self.db.execute(
+                "SELECT status, metrics_json, score FROM semi_signals WHERE signal_id = ?",
+                (signal_id,),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is None or str(row["status"]) != "ACTIVE":
+                return False
+            raw_metrics = json.loads(row["metrics_json"]) if row["metrics_json"] else {}
+            if not isinstance(raw_metrics, dict):
+                raw_metrics = {}
+            raw_metrics.update(metrics_patch)
+            for key in unset_keys:
+                raw_metrics.pop(key, None)
+            next_score = float(score) if score is not None else float(row["score"])
+            await self.db.execute(
+                """
+                UPDATE semi_signals
+                SET metrics_json=?, score=?, updated_at_ms=?
+                WHERE signal_id=? AND status='ACTIVE'
+                """,
+                (
+                    json.dumps(raw_metrics, ensure_ascii=False),
+                    next_score,
+                    ts,
+                    signal_id,
+                ),
+            )
+            await self.db.commit()
+            return True
+
     async def mark_dismiss_matching_symbol(
         self,
         symbol: str,
@@ -2769,6 +2812,8 @@ class SemiSignalEngine:
         self._runtime_muted_exchanges: frozenset[str] = frozenset()
         # 价差回落撤旧防抖计数：signal_id -> (source_version, 连续回落拍数)，巡检末尾按活跃集合裁剪保持有界
         self._spread_drop_streaks: dict[str, tuple[int, int]] = {}
+        # 资费净收益回落/失效撤旧防抖计数：signal_id -> (source_version, 连续失效拍数)，巡检末尾按活跃集合裁剪保持有界
+        self._funding_drop_streaks: dict[str, tuple[int, int]] = {}
         # 连续限价带临界撤旧防抖（0% < headroom <= 0.25% 需 2 拍确认，实质越界 <=0% 与离散禁开 1 拍即撤）
         self._price_limit_block_streaks: dict[str, tuple[int, int]] = {}
         # 活跃路线缺席计数：(symbol, strategy_type) -> (incumbent_signal_key, 连续缺席拍数)，防单拍掉队触发 5s 乒乓切换
@@ -3809,12 +3854,229 @@ class SemiSignalEngine:
         self._watch_queue = watch_items[:MAX_WATCH_IN_MEMORY]
         return actionable
 
+    @staticmethod
+    def _find_route_market(
+        sym_markets: list[MarketSnapshot],
+        *,
+        exchange: str,
+        market_type: MarketType,
+        raw_symbol: str | None = None,
+        hl_dex: str | None = None,
+    ) -> MarketSnapshot | None:
+        ex_l = exchange.strip().lower()
+        dex_norm = (hl_dex or "").strip().lower() or ("main" if ex_l == "hyperliquid" else None)
+        raw_norm = (raw_symbol or "").strip().lower() or None
+        matches: list[MarketSnapshot] = []
+        for m in sym_markets:
+            if m.exchange.lower() != ex_l or m.market_type != market_type:
+                continue
+            if dex_norm is not None:
+                m_dex = (m.dex or "").strip().lower() or ("main" if ex_l == "hyperliquid" else None)
+                if m_dex != dex_norm:
+                    continue
+            if raw_norm is not None and m.raw_symbol.strip().lower() != raw_norm:
+                continue
+            matches.append(m)
+        return max(matches, key=_market_observed_at, default=None)
+
+    @staticmethod
+    def _apply_funding_reset_guard_to_pair(
+        long_mkt: MarketSnapshot,
+        short_mkt: MarketSnapshot,
+        regime: ArbitrageRegimeReport,
+    ) -> tuple[MarketSnapshot, MarketSnapshot]:
+        guarded_long = long_mkt
+        guarded_short = short_mkt
+        if regime.buy_leg.reset_suspected and regime.buy_leg.effective_funding_rate_pct is not None:
+            guarded_long = long_mkt.model_copy(
+                update={
+                    "funding_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                    "funding_next_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                }
+            )
+        if regime.sell_leg.reset_suspected and regime.sell_leg.effective_funding_rate_pct is not None:
+            guarded_short = short_mkt.model_copy(
+                update={
+                    "funding_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                    "funding_next_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                }
+            )
+        return guarded_long, guarded_short
+
+    @staticmethod
+    def _build_funding_carry_live_metrics(
+        cand: FundingArbitrageCandidate,
+        settle_chk: ImmediateSettlementCheck,
+        fc_regime: ArbitrageRegimeReport,
+        current: datetime,
+    ) -> tuple[dict[str, Any], float, tuple[str, ...]]:
+        cons_pnl = (
+            float(settle_chk.conservative_expected_pnl_pct)
+            if settle_chk.conservative_expected_pnl_pct is not None
+            else float(cand.expected_cycle_pnl_pct)
+        )
+        vol_bonus = 5.0 if (cand.volume_24h_usdt is not None and cand.volume_24h_usdt >= 2_000_000) else 0.0
+        score = round(min(100.0, max(0.0, 45.0 + cons_pnl * 80.0 + vol_bonus)), 2)
+        fc_buy_is_spot = cand.long_market_type == "spot"
+        fc_sell_is_spot = cand.short_market_type == "spot"
+        fc_buy_rate = (
+            0.0
+            if fc_buy_is_spot
+            else (
+                cand.long_next_funding_pct
+                if cand.long_next_funding_pct is not None
+                else (
+                    cand.long_current_funding_pct
+                    if cand.long_current_funding_pct is not None
+                    else fc_regime.buy_leg.effective_funding_rate_pct
+                )
+            )
+        )
+        fc_sell_rate = (
+            0.0
+            if fc_sell_is_spot
+            else (
+                cand.short_next_funding_pct
+                if cand.short_next_funding_pct is not None
+                else (
+                    cand.short_current_funding_pct
+                    if cand.short_current_funding_pct is not None
+                    else fc_regime.sell_leg.effective_funding_rate_pct
+                )
+            )
+        )
+        fc_buy_iv = None if fc_buy_is_spot else (
+            _positive_hours(cand.long_funding_interval_hours)
+            or _positive_hours(fc_regime.buy_leg.interval_hours if fc_regime.buy_leg.raw_funding_rate_pct is not None else None)
+        )
+        fc_sell_iv = None if fc_sell_is_spot else (
+            _positive_hours(cand.short_funding_interval_hours)
+            or _positive_hours(fc_regime.sell_leg.interval_hours if fc_regime.sell_leg.raw_funding_rate_pct is not None else None)
+        )
+        fc_buy_next_t = None if fc_buy_is_spot else _advance_future_settlement(
+            fc_regime.buy_leg.next_settlement_time or _parse_utc_datetime(cand.long_next_settlement_time),
+            fc_buy_iv,
+            current,
+        )
+        fc_sell_next_t = None if fc_sell_is_spot else _advance_future_settlement(
+            fc_regime.sell_leg.next_settlement_time or _parse_utc_datetime(cand.short_next_settlement_time),
+            fc_sell_iv,
+            current,
+        )
+        fc_hourly = fc_regime.hourly_net_funding_pct
+        if fc_hourly is None:
+            b_hr = 0.0 if fc_buy_is_spot else ((fc_buy_rate / fc_buy_iv) if (fc_buy_rate is not None and fc_buy_iv) else None)
+            s_hr = 0.0 if fc_sell_is_spot else ((fc_sell_rate / fc_sell_iv) if (fc_sell_rate is not None and fc_sell_iv) else None)
+            if b_hr is not None and s_hr is not None:
+                fc_hourly = s_hr - b_hr
+        fc_next_t = _parse_utc_datetime(settle_chk.next_settlement_time)
+        fc_metrics: dict[str, Any] = {
+            "open_spread_pct": round(cand.entry_basis_pct, 4),
+            "close_spread_pct": round(cand.exit_basis_pct, 4),
+            "net_edge_pct": round(cons_pnl, 4),
+            "conservative_net_edge_pct": round(cons_pnl, 4),
+            "immediate_settlement_net_cashflow_pct": settle_chk.immediate_net_cashflow_pct,
+            "minutes_to_settlement": settle_chk.minutes_to_settlement,
+            "next_settlement_time": fc_next_t.isoformat() if fc_next_t is not None else None,
+            "next_funding_edge_pct": cand.next_funding_edge_pct,
+            "long_funding_interval_hours": cand.long_funding_interval_hours,
+            "short_funding_interval_hours": cand.short_funding_interval_hours,
+            "buy_funding_rate_pct": round(float(fc_buy_rate), 4) if _finite_float(fc_buy_rate) is not None else None,
+            "sell_funding_rate_pct": round(float(fc_sell_rate), 4) if _finite_float(fc_sell_rate) is not None else None,
+            "buy_funding_interval_hours": (
+                (int(round(fc_buy_iv)) if abs(fc_buy_iv - round(fc_buy_iv)) < 1e-6 else fc_buy_iv)
+                if fc_buy_iv is not None
+                else None
+            ),
+            "sell_funding_interval_hours": (
+                (int(round(fc_sell_iv)) if abs(fc_sell_iv - round(fc_sell_iv)) < 1e-6 else fc_sell_iv)
+                if fc_sell_iv is not None
+                else None
+            ),
+            "buy_next_settlement_time": fc_buy_next_t.isoformat() if fc_buy_next_t is not None else None,
+            "sell_next_settlement_time": fc_sell_next_t.isoformat() if fc_sell_next_t is not None else None,
+            "buy_minutes_to_settlement": (
+                round(max(0.0, (fc_buy_next_t - current).total_seconds() / 60.0), 1)
+                if fc_buy_next_t is not None
+                else None
+            ),
+            "sell_minutes_to_settlement": (
+                round(max(0.0, (fc_sell_next_t - current).total_seconds() / 60.0), 1)
+                if fc_sell_next_t is not None
+                else None
+            ),
+            "funding_interval_mismatch": fc_regime.interval_mismatch,
+            "volume_24h_usdt": cand.volume_24h_usdt,
+            "depth_usdt": cand.depth_usdt,
+            "regime_code": fc_regime.code,
+            "regime_label": fc_regime.label,
+            "direction_advice": fc_regime.direction_advice,
+            "rule_change_active": fc_regime.rule_change_active,
+        }
+        unset_keys: list[str] = []
+        if fc_hourly is not None and isfinite(fc_hourly):
+            fc_metrics["hourly_net_funding_pct"] = round(float(fc_hourly), 4)
+        else:
+            unset_keys.append("hourly_net_funding_pct")
+        if fc_regime.expected_4h_net_funding_pct is not None and isfinite(fc_regime.expected_4h_net_funding_pct):
+            fc_metrics["expected_4h_net_funding_pct"] = round(float(fc_regime.expected_4h_net_funding_pct), 4)
+        else:
+            unset_keys.append("expected_4h_net_funding_pct")
+        if fc_regime.buy_leg.reset_suspected:
+            fc_metrics["buy_funding_reset_suspected"] = True
+        else:
+            unset_keys.append("buy_funding_reset_suspected")
+        if fc_regime.sell_leg.reset_suspected:
+            fc_metrics["sell_funding_reset_suspected"] = True
+        else:
+            unset_keys.append("sell_funding_reset_suspected")
+        return fc_metrics, score, tuple(unset_keys)
+
+    @staticmethod
+    def _funding_metrics_need_refresh(
+        existing_metrics: dict[str, Any],
+        existing_score: float,
+        existing_updated_at_ms: int,
+        live_metrics: dict[str, Any],
+        live_score: float,
+        unset_keys: tuple[str, ...],
+        now_ms: int,
+    ) -> bool:
+        """节流判定活跃 FUNDING_CARRY 指标是否值得写盘（防每 5s 写放大，同时保证关键变动即时刷新）。"""
+        if now_ms - existing_updated_at_ms >= 60_000:
+            return True
+        if abs(float(live_score) - float(existing_score)) >= 0.5:
+            return True
+        numeric_deltas = (
+            ("net_edge_pct", 0.01),
+            ("conservative_net_edge_pct", 0.01),
+            ("open_spread_pct", 0.02),
+            ("buy_funding_rate_pct", 0.005),
+            ("sell_funding_rate_pct", 0.005),
+            ("immediate_settlement_net_cashflow_pct", 0.01),
+        )
+        for key, eps in numeric_deltas:
+            old_v = _finite_float(existing_metrics.get(key))
+            new_v = _finite_float(live_metrics.get(key))
+            if (old_v is None) != (new_v is None):
+                return True
+            if old_v is not None and new_v is not None and abs(new_v - old_v) >= eps:
+                return True
+        for key in ("regime_code", "buy_funding_reset_suspected", "sell_funding_reset_suspected"):
+            if existing_metrics.get(key) != live_metrics.get(key):
+                return True
+        for key in unset_keys:
+            if key in existing_metrics:
+                return True
+        return False
+
     async def evaluate_funding_opportunities(
         self,
         markets: list[MarketSnapshot],
         risk_settings: RiskSettings,
         *,
         funding_settings: FundingArbitrageSettings | None = None,
+        fee_settings: FeeSettings | None = None,
         trading_schedule: Any = None,
         now: datetime | None = None,
     ) -> list[SemiAutoSignalCandidate]:
@@ -3824,6 +4086,7 @@ class SemiSignalEngine:
         ignored = ignored_exchange_set(risk_settings)
         effective_excluded = self._effective_excluded_exchanges(risk_settings)
         resolved_f_settings = funding_settings or FundingArbitrageSettings()
+        resolved_fee_settings = fee_settings or FeeSettings()
         min_f_vol = max(0.0, float(getattr(resolved_f_settings, "min_volume_24h_usdt", 0.0) or 0.0))
 
         # 主线程无损预筛（禁所/黑名单/成交额不足/无合约或单所标的），大幅削减 O(N^2) 配对输入
@@ -3853,6 +4116,7 @@ class SemiSignalEngine:
             settings=resolved_f_settings,
             now=current,
             trading_schedule=trading_schedule,
+            fee_settings=resolved_fee_settings,
         )
         market_by_key = {
             (m.exchange.lower(), m.market_type.value, m.raw_symbol): m for m in filtered_markets
@@ -3929,27 +4193,45 @@ class SemiSignalEngine:
             )
             if fc_regime.code == "PRICED_IN_FUNDING_TRAP":
                 continue
-            # 若任一腿命中整点重置防抖或周期初 TWAP 爬升保守折算，更新实际参与近端结算的 *_next_funding_pct 字段
+            # 若任一腿命中整点重置防抖或周期初 TWAP 爬升保守折算，用同源评估函数按防抖有效费率重算（保证跨周期与巡检严格对齐）
             if fc_regime.buy_leg.reset_suspected or fc_regime.sell_leg.reset_suspected:
-                updates: dict[str, Any] = {}
-                new_long_next = cand.long_next_funding_pct
-                new_short_next = cand.short_next_funding_pct
-                if fc_regime.buy_leg.reset_suspected and fc_regime.buy_leg.effective_funding_rate_pct is not None:
-                    new_long_next = fc_regime.buy_leg.effective_funding_rate_pct
-                    updates["long_current_funding_pct"] = new_long_next
-                    updates["long_next_funding_pct"] = new_long_next
-                if fc_regime.sell_leg.reset_suspected and fc_regime.sell_leg.effective_funding_rate_pct is not None:
-                    new_short_next = fc_regime.sell_leg.effective_funding_rate_pct
-                    updates["short_current_funding_pct"] = new_short_next
-                    updates["short_next_funding_pct"] = new_short_next
-                if updates:
-                    old_edge = cand.next_funding_edge_pct
-                    if new_long_next is not None or new_short_next is not None:
-                        new_edge = (new_short_next or 0.0) - (new_long_next or 0.0)
-                        updates["next_funding_edge_pct"] = new_edge
-                        if old_edge is not None and new_edge < old_edge:
-                            updates["expected_cycle_pnl_pct"] = cand.expected_cycle_pnl_pct - (old_edge - new_edge)
-                    cand = cand.model_copy(update=updates)
+                if long_mkt is not None and short_mkt is not None:
+                    guarded_long, guarded_short = self._apply_funding_reset_guard_to_pair(
+                        long_mkt, short_mkt, fc_regime
+                    )
+                    cand = evaluate_funding_arbitrage_pair(
+                        cand.type,
+                        cand.symbol,
+                        guarded_long,
+                        guarded_short,
+                        settings=resolved_f_settings,
+                        now=current,
+                        trading_schedule=trading_schedule,
+                        fee_settings=resolved_fee_settings,
+                    )
+                else:
+                    updates: dict[str, Any] = {}
+                    new_long_next = cand.long_next_funding_pct
+                    new_short_next = cand.short_next_funding_pct
+                    if fc_regime.buy_leg.reset_suspected and fc_regime.buy_leg.effective_funding_rate_pct is not None:
+                        new_long_next = fc_regime.buy_leg.effective_funding_rate_pct
+                        updates["long_current_funding_pct"] = new_long_next
+                        updates["long_next_funding_pct"] = new_long_next
+                    if fc_regime.sell_leg.reset_suspected and fc_regime.sell_leg.effective_funding_rate_pct is not None:
+                        new_short_next = fc_regime.sell_leg.effective_funding_rate_pct
+                        updates["short_current_funding_pct"] = new_short_next
+                        updates["short_next_funding_pct"] = new_short_next
+                    if updates:
+                        old_edge = cand.next_funding_edge_pct
+                        if new_long_next is not None or new_short_next is not None:
+                            new_edge = (new_short_next or 0.0) - (new_long_next or 0.0)
+                            updates["next_funding_edge_pct"] = new_edge
+                            if old_edge is not None and new_edge < old_edge:
+                                updates["expected_cycle_pnl_pct"] = cand.expected_cycle_pnl_pct - (old_edge - new_edge)
+                        cand = cand.model_copy(update=updates)
+                # 防抖重算后必须复验风控门禁，阻断新触发的 BLOCKED / POOR_REWARD_RISK / ADL_RISK_BLOCKED 绕行放行
+                if cand.decision != "ENTER" or POOR_REWARD_RISK_LABEL in cand.risk_labels:
+                    continue
 
             settle_chk = compute_immediate_settlement_check(cand, current)
             if not settle_chk.ok:
@@ -4058,112 +4340,7 @@ class SemiSignalEngine:
             if expires_ms <= now_ms:
                 continue
 
-            vol_bonus = 5.0 if (cand.volume_24h_usdt is not None and cand.volume_24h_usdt >= 2_000_000) else 0.0
-            score = min(100.0, 45.0 + float(settle_chk.conservative_expected_pnl_pct) * 80.0 + vol_bonus)
-            fc_buy_is_spot = cand.long_market_type == "spot"
-            fc_sell_is_spot = cand.short_market_type == "spot"
-            fc_buy_rate = (
-                0.0
-                if fc_buy_is_spot
-                else (
-                    cand.long_next_funding_pct
-                    if cand.long_next_funding_pct is not None
-                    else (
-                        cand.long_current_funding_pct
-                        if cand.long_current_funding_pct is not None
-                        else fc_regime.buy_leg.effective_funding_rate_pct
-                    )
-                )
-            )
-            fc_sell_rate = (
-                0.0
-                if fc_sell_is_spot
-                else (
-                    cand.short_next_funding_pct
-                    if cand.short_next_funding_pct is not None
-                    else (
-                        cand.short_current_funding_pct
-                        if cand.short_current_funding_pct is not None
-                        else fc_regime.sell_leg.effective_funding_rate_pct
-                    )
-                )
-            )
-            fc_buy_iv = None if fc_buy_is_spot else (
-                _positive_hours(cand.long_funding_interval_hours)
-                or _positive_hours(fc_regime.buy_leg.interval_hours if fc_regime.buy_leg.raw_funding_rate_pct is not None else None)
-            )
-            fc_sell_iv = None if fc_sell_is_spot else (
-                _positive_hours(cand.short_funding_interval_hours)
-                or _positive_hours(fc_regime.sell_leg.interval_hours if fc_regime.sell_leg.raw_funding_rate_pct is not None else None)
-            )
-            fc_buy_next_t = None if fc_buy_is_spot else _advance_future_settlement(
-                fc_regime.buy_leg.next_settlement_time or _parse_utc_datetime(cand.long_next_settlement_time),
-                fc_buy_iv,
-                current,
-            )
-            fc_sell_next_t = None if fc_sell_is_spot else _advance_future_settlement(
-                fc_regime.sell_leg.next_settlement_time or _parse_utc_datetime(cand.short_next_settlement_time),
-                fc_sell_iv,
-                current,
-            )
-            fc_hourly = fc_regime.hourly_net_funding_pct
-            if fc_hourly is None:
-                b_hr = 0.0 if fc_buy_is_spot else ((fc_buy_rate / fc_buy_iv) if (fc_buy_rate is not None and fc_buy_iv) else None)
-                s_hr = 0.0 if fc_sell_is_spot else ((fc_sell_rate / fc_sell_iv) if (fc_sell_rate is not None and fc_sell_iv) else None)
-                if b_hr is not None and s_hr is not None:
-                    fc_hourly = s_hr - b_hr
-            fc_next_t = _parse_utc_datetime(settle_chk.next_settlement_time)
-            fc_metrics: dict[str, Any] = {
-                "open_spread_pct": round(cand.entry_basis_pct, 4),
-                "close_spread_pct": round(cand.exit_basis_pct, 4),
-                "net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
-                "conservative_net_edge_pct": round(float(settle_chk.conservative_expected_pnl_pct), 4),
-                "immediate_settlement_net_cashflow_pct": settle_chk.immediate_net_cashflow_pct,
-                "minutes_to_settlement": settle_chk.minutes_to_settlement,
-                "next_settlement_time": fc_next_t.isoformat() if fc_next_t is not None else None,
-                "next_funding_edge_pct": cand.next_funding_edge_pct,
-                "long_funding_interval_hours": cand.long_funding_interval_hours,
-                "short_funding_interval_hours": cand.short_funding_interval_hours,
-                "buy_funding_rate_pct": round(float(fc_buy_rate), 4) if _finite_float(fc_buy_rate) is not None else None,
-                "sell_funding_rate_pct": round(float(fc_sell_rate), 4) if _finite_float(fc_sell_rate) is not None else None,
-                "buy_funding_interval_hours": (
-                    (int(round(fc_buy_iv)) if abs(fc_buy_iv - round(fc_buy_iv)) < 1e-6 else fc_buy_iv)
-                    if fc_buy_iv is not None
-                    else None
-                ),
-                "sell_funding_interval_hours": (
-                    (int(round(fc_sell_iv)) if abs(fc_sell_iv - round(fc_sell_iv)) < 1e-6 else fc_sell_iv)
-                    if fc_sell_iv is not None
-                    else None
-                ),
-                "buy_next_settlement_time": fc_buy_next_t.isoformat() if fc_buy_next_t is not None else None,
-                "sell_next_settlement_time": fc_sell_next_t.isoformat() if fc_sell_next_t is not None else None,
-                "buy_minutes_to_settlement": (
-                    round(max(0.0, (fc_buy_next_t - current).total_seconds() / 60.0), 1)
-                    if fc_buy_next_t is not None
-                    else None
-                ),
-                "sell_minutes_to_settlement": (
-                    round(max(0.0, (fc_sell_next_t - current).total_seconds() / 60.0), 1)
-                    if fc_sell_next_t is not None
-                    else None
-                ),
-                "funding_interval_mismatch": fc_regime.interval_mismatch,
-                "volume_24h_usdt": cand.volume_24h_usdt,
-                "depth_usdt": cand.depth_usdt,
-                "regime_code": fc_regime.code,
-                "regime_label": fc_regime.label,
-                "direction_advice": fc_regime.direction_advice,
-                "rule_change_active": fc_regime.rule_change_active,
-            }
-            if fc_hourly is not None and isfinite(fc_hourly):
-                fc_metrics["hourly_net_funding_pct"] = round(float(fc_hourly), 4)
-            if fc_regime.expected_4h_net_funding_pct is not None and isfinite(fc_regime.expected_4h_net_funding_pct):
-                fc_metrics["expected_4h_net_funding_pct"] = round(float(fc_regime.expected_4h_net_funding_pct), 4)
-            if fc_regime.buy_leg.reset_suspected:
-                fc_metrics["buy_funding_reset_suspected"] = True
-            if fc_regime.sell_leg.reset_suspected:
-                fc_metrics["sell_funding_reset_suspected"] = True
+            fc_metrics, score, _ = self._build_funding_carry_live_metrics(cand, settle_chk, fc_regime, current)
             signal_cand = SemiAutoSignalCandidate(
                 signal_id=uuid4().hex[:16],
                 signal_key=sig_key,
@@ -4185,7 +4362,7 @@ class SemiSignalEngine:
                 },
                 metrics=fc_metrics,
                 red_flags=tuple(flags),
-                score=round(score, 2),
+                score=score,
                 expires_at_ms=expires_ms,
                 created_at_ms=now_ms,
             )
@@ -4214,14 +4391,18 @@ class SemiSignalEngine:
         *,
         markets: list[MarketSnapshot] | None = None,
         risk_settings: RiskSettings | None = None,
+        funding_settings: FundingArbitrageSettings | None = None,
+        fee_settings: FeeSettings | None = None,
         now: datetime | None = None,
     ) -> int:
-        """每 5s 巡检全部 ACTIVE 信号（按 status='ACTIVE' 索引查询防漏检）：到期、禁所/静音、价差回落、硬红灯或转入错配僵局立即标 pending_dismiss。"""
+        """每 5s 巡检全部 ACTIVE 信号（按 status='ACTIVE' 索引查询防漏检）：到期、禁所/静音、价差/资费回落、硬红灯或转入错配僵局立即标 pending_dismiss。"""
         if self.repo is None:
             return 0
         current = now or datetime.now(UTC)
         now_ms = int(current.timestamp() * 1000)
         now_s = int(current.timestamp())
+        resolved_f_settings = funding_settings or FundingArbitrageSettings()
+        resolved_fee_settings = fee_settings or FeeSettings()
         active = await self.repo.list_status_active(limit=500)
         effective_excluded = self._effective_excluded_exchanges(risk_settings)
         markets_by_sym: dict[str, list[MarketSnapshot]] = {}
@@ -4249,6 +4430,7 @@ class SemiSignalEngine:
             sig_id = str(sig["signal_id"])
             if int(sig["expires_at_ms"]) <= now_ms:
                 self._spread_drop_streaks.pop(sig_id, None)
+                self._funding_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="EXPIRED", reason="已超过有效时间窗口", now_ms=now_ms
                 )
@@ -4260,6 +4442,7 @@ class SemiSignalEngine:
             sell_ex = str(route.get("sell_exchange", "")).lower()
             if {buy_ex, sell_ex} & effective_excluded:
                 self._spread_drop_streaks.pop(sig_id, None)
+                self._funding_drop_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="INVALIDATED", reason="交易所已被排除/忽略", now_ms=now_ms
                 )
@@ -4268,6 +4451,7 @@ class SemiSignalEngine:
             if risk_settings is not None:
                 if symbol_is_excluded(sig["symbol"], risk_settings):
                     self._spread_drop_streaks.pop(sig_id, None)
+                    self._funding_drop_streaks.pop(sig_id, None)
                     await self.repo.mark_pending_dismiss(
                         sig_id, status="INVALIDATED", reason="标的已加入排除黑名单", now_ms=now_ms
                     )
@@ -4284,6 +4468,7 @@ class SemiSignalEngine:
                     for m in risk_settings.big_spread_alert_mutes
                 ):
                     self._spread_drop_streaks.pop(sig_id, None)
+                    self._funding_drop_streaks.pop(sig_id, None)
                     await self.repo.mark_pending_dismiss(
                         sig_id, status="DISMISSED", reason="路线已处于静音名单", now_ms=now_ms
                     )
@@ -4302,6 +4487,7 @@ class SemiSignalEngine:
             if any(f.severity == "hard" for f in intel_ctx.red_flags):
                 titles = "、".join(f.title for f in intel_ctx.red_flags if f.severity == "hard")
                 self._spread_drop_streaks.pop(sig_id, None)
+                self._funding_drop_streaks.pop(sig_id, None)
                 self._price_limit_block_streaks.pop(sig_id, None)
                 await self.repo.mark_pending_dismiss(
                     sig_id, status="INVALIDATED", reason=f"触发防雷硬红灯：{titles}", now_ms=now_ms
@@ -4347,6 +4533,7 @@ class SemiSignalEngine:
                 )
                 if gate_live is not None and (gate_live.is_discrete_blocked or gate_live.is_hard_price_breach):
                     self._spread_drop_streaks.pop(sig_id, None)
+                    self._funding_drop_streaks.pop(sig_id, None)
                     self._price_limit_block_streaks.pop(sig_id, None)
                     await self.repo.mark_pending_dismiss(
                         sig_id,
@@ -4363,6 +4550,7 @@ class SemiSignalEngine:
                     streak = (prev_cnt + 1) if prev_ver == sig_ver else 1
                     if streak >= 2:
                         self._spread_drop_streaks.pop(sig_id, None)
+                        self._funding_drop_streaks.pop(sig_id, None)
                         self._price_limit_block_streaks.pop(sig_id, None)
                         await self.repo.mark_pending_dismiss(
                             sig_id,
@@ -4449,11 +4637,15 @@ class SemiSignalEngine:
                     continue
                 self._spread_drop_streaks.pop(sig_id, None)
                 seen_active_ids.add(sig_id)
-            elif sig["strategy_type"] == "FUNDING_CARRY" and markets is not None:
+            elif sig["strategy_type"] == "FUNDING_CARRY":
+                if markets is None:
+                    seen_active_ids.add(sig_id)
+                    continue
                 b_mt = MarketType(str(route.get("buy_market_type") or "future"))
                 s_mt = MarketType(str(route.get("sell_market_type") or "future"))
+                fc_kind = "SF" if sig["pair_type"] == "SF" else "FF"
                 rk_fc = baseline_route_key(
-                    "SF" if sig["pair_type"] == "SF" else "FF",
+                    fc_kind,
                     sig["symbol"],
                     buy_ex,
                     b_mt.value,
@@ -4461,14 +4653,31 @@ class SemiSignalEngine:
                     s_mt.value,
                 )
                 latest_fc = opp_by_route.get(rk_fc)
+                sym_mkts = markets_by_sym.get(str(sig["symbol"]).upper(), [])
+                long_mkt = self._find_route_market(
+                    sym_mkts,
+                    exchange=buy_ex,
+                    market_type=b_mt,
+                    raw_symbol=route.get("buy_raw_symbol"),
+                    hl_dex=route.get("buy_hl_dex"),
+                )
+                short_mkt = self._find_route_market(
+                    sym_mkts,
+                    exchange=sell_ex,
+                    market_type=s_mt,
+                    raw_symbol=route.get("sell_raw_symbol"),
+                    hl_dex=route.get("sell_hl_dex"),
+                )
                 live_fc_regime = analyze_arb_regime(
                     symbol=str(sig["symbol"]),
                     buy_exchange=buy_ex,
                     buy_market_type=b_mt,
                     sell_exchange=sell_ex,
                     sell_market_type=s_mt,
-                    markets=markets_by_sym.get(str(sig["symbol"]).upper(), []),
+                    markets=sym_mkts,
                     opp=latest_fc,
+                    buy_market=long_mkt,
+                    sell_market=short_mkt,
                     strategy_type="FUNDING_CARRY",
                     memory=self.premium_funding_memory,
                     funding_rule_index=self.funding_rule_index,
@@ -4476,6 +4685,7 @@ class SemiSignalEngine:
                     now=current,
                 )
                 if live_fc_regime.code == "PRICED_IN_FUNDING_TRAP":
+                    self._funding_drop_streaks.pop(sig_id, None)
                     await self.repo.mark_pending_dismiss(
                         sig_id,
                         status="INVALIDATED",
@@ -4483,9 +4693,154 @@ class SemiSignalEngine:
                         now_ms=now_ms,
                     )
                     dismissed += 1
+                    continue
+
+                live_cand: FundingArbitrageCandidate | None = None
+                live_settle: ImmediateSettlementCheck | None = None
+                live_metrics: dict[str, Any] | None = None
+                live_score: float | None = None
+                unset_keys: tuple[str, ...] = ()
+                stale_limit_s = (
+                    float(risk_settings.stale_after_seconds)
+                    if (
+                        risk_settings is not None
+                        and getattr(risk_settings, "stale_after_seconds", None) is not None
+                        and float(risk_settings.stale_after_seconds) > 0
+                    )
+                    else None
+                )
+                is_stale_quote = False
+                if (
+                    long_mkt is not None
+                    and short_mkt is not None
+                    and isfinite(long_mkt.bid)
+                    and isfinite(long_mkt.ask)
+                    and isfinite(short_mkt.bid)
+                    and isfinite(short_mkt.ask)
+                    and long_mkt.bid > 0
+                    and long_mkt.ask > 0
+                    and short_mkt.bid > 0
+                    and short_mkt.ask > 0
+                    and long_mkt.bid <= long_mkt.ask
+                    and short_mkt.bid <= short_mkt.ask
+                ):
+                    if stale_limit_s is not None and (
+                        (current - _market_observed_at(long_mkt)).total_seconds() > stale_limit_s
+                        or (current - _market_observed_at(short_mkt)).total_seconds() > stale_limit_s
+                    ):
+                        is_stale_quote = True
+                    else:
+                        guarded_long, guarded_short = self._apply_funding_reset_guard_to_pair(
+                            long_mkt, short_mkt, live_fc_regime
+                        )
+                        live_cand = evaluate_funding_arbitrage_pair(
+                            fc_kind,
+                            str(sig["symbol"]),
+                            guarded_long,
+                            guarded_short,
+                            settings=resolved_f_settings,
+                            now=current,
+                            fee_settings=resolved_fee_settings,
+                        )
+                        live_settle = compute_immediate_settlement_check(live_cand, current)
+                        live_metrics, live_score, unset_keys = self._build_funding_carry_live_metrics(
+                            live_cand, live_settle, live_fc_regime, current
+                        )
+
+                min_pnl = float(self.thresholds.funding_min_conservative_pnl_pct)
+                cons_pnl = (
+                    live_settle.conservative_expected_pnl_pct
+                    if live_settle is not None
+                    else None
+                )
+                funding_dropped = (
+                    is_stale_quote
+                    or live_cand is None
+                    or live_settle is None
+                    or not live_settle.ok
+                    or cons_pnl is None
+                    or not isfinite(cons_pnl)
+                    or cons_pnl < min_pnl
+                )
+                if funding_dropped:
+                    sig_ver = int(sig.get("source_version") or 0)
+                    prev_ver, prev_cnt = self._funding_drop_streaks.get(sig_id, (-1, 0))
+                    streak = (prev_cnt + 1) if prev_ver == sig_ver else 1
+                    if streak < confirm_ticks:
+                        self._funding_drop_streaks[sig_id] = (sig_ver, streak)
+                        seen_active_ids.add(sig_id)
+                        # 仅对已送达 active_pushed 行静默刷新展示指标，严禁污染 pending_push 待发载荷与已送达基准值
+                        if (
+                            sig.get("delivery_state") == "active_pushed"
+                            and live_metrics is not None
+                            and live_score is not None
+                            and self._funding_metrics_need_refresh(
+                                sig["metrics"],
+                                float(sig.get("score") or 0.0),
+                                int(sig.get("updated_at_ms") or 0),
+                                live_metrics,
+                                live_score,
+                                unset_keys,
+                                now_ms,
+                            )
+                        ):
+                            await self.repo.refresh_active_metrics(
+                                sig_id,
+                                metrics_patch=live_metrics,
+                                score=live_score,
+                                unset_keys=unset_keys,
+                                now_ms=now_ms,
+                            )
+                        continue
+                    self._funding_drop_streaks.pop(sig_id, None)
+                    streak_note = f"，连续 {streak} 拍" if confirm_ticks > 1 else ""
+                    if is_stale_quote:
+                        stale_note = f"超过 {int(stale_limit_s)}s" if stale_limit_s is not None else "超龄"
+                        drop_reason = f"资费行情陈旧或断流（{stale_note}{streak_note}）"
+                    elif live_cand is None or live_settle is None:
+                        drop_reason = f"资费行情缺失或盘口失效（{streak} 拍确认）" if confirm_ticks > 1 else "资费行情缺失或盘口失效"
+                    elif not live_settle.ok:
+                        drop_reason = f"资费机会失效（{live_settle.reason}{streak_note}）"
+                    else:
+                        cur_str = f"{cons_pnl:+.2f}%" if cons_pnl is not None and isfinite(cons_pnl) else "缺失"
+                        drop_reason = f"资费净收益回落（当前 {cur_str} < 门槛 {min_pnl:+.2f}%{streak_note}）"
+                    await self.repo.mark_pending_dismiss(
+                        sig_id,
+                        status="INVALIDATED",
+                        reason=drop_reason,
+                        now_ms=now_ms,
+                    )
+                    dismissed += 1
+                    continue
+
+                self._funding_drop_streaks.pop(sig_id, None)
+                seen_active_ids.add(sig_id)
+                if (
+                    live_metrics is not None
+                    and live_score is not None
+                    and self._funding_metrics_need_refresh(
+                        sig["metrics"],
+                        float(sig.get("score") or 0.0),
+                        int(sig.get("updated_at_ms") or 0),
+                        live_metrics,
+                        live_score,
+                        unset_keys,
+                        now_ms,
+                    )
+                ):
+                    await self.repo.refresh_active_metrics(
+                        sig_id,
+                        metrics_patch=live_metrics,
+                        score=live_score,
+                        unset_keys=unset_keys,
+                        now_ms=now_ms,
+                    )
         if self._spread_drop_streaks:
             for stale_id in [sid for sid in self._spread_drop_streaks if sid not in seen_active_ids]:
                 self._spread_drop_streaks.pop(stale_id, None)
+        if self._funding_drop_streaks:
+            for stale_id in [sid for sid in self._funding_drop_streaks if sid not in seen_active_ids]:
+                self._funding_drop_streaks.pop(stale_id, None)
         if self._price_limit_block_streaks:
             for stale_id in [sid for sid in self._price_limit_block_streaks if sid not in seen_active_ids]:
                 self._price_limit_block_streaks.pop(stale_id, None)

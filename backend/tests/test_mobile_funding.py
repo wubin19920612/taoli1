@@ -107,10 +107,10 @@ async def test_mobile_funding_matches_web_preview_and_filters(phone, web_client)
         notional_per_symbol_usdt=120, leverage=2,
     ))
     await app.state.settings_repo.set_risk_settings(RiskSettings(ignored_exchanges=["gate"]))
-    hood = markets_for("HOOD")
+    hood = markets_for("HOOD", rate=0.5)
     hyperliquid = hood[1].model_copy(update={
         "exchange": "hyperliquid", "dex": "xyz", "raw_symbol": "xyz:HOOD",
-        "funding_interval_hours": 1, "funding_next_rate_pct": 0.2,
+        "funding_interval_hours": 1, "funding_next_rate_pct": 0.45,
     })
     app.state.snapshot_store.set_markets([
         *hood, hyperliquid, hood[1].model_copy(update={"exchange": "gate"}),

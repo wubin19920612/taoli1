@@ -13,6 +13,7 @@ from app.models.funding_arbitrage import (
     FundingSource,
 )
 from app.models.market import MarketSnapshot, MarketType
+from app.models.settings import FeeSettings
 from app.services.binance_tradfi_schedule import (
     BinanceTradingScheduleSnapshot,
     resolve_binance_tradfi_regime,
@@ -22,10 +23,34 @@ from app.services.pair_validation import same_asset_eligible, validate_pair
 
 HYPERLIQUID_EXCHANGE = "hyperliquid"
 GATE_EXCHANGE = "gate"
-DEFAULT_OPEN_COST_PCT = 0.02
-DEFAULT_CLOSE_COST_PCT = 0.02
 POOR_REWARD_RISK_LABEL = "POOR_REWARD_RISK"
 OFFHOURS_HALF_PREMIUM_TAG = "OFFHOURS_HALF_PREMIUM"
+
+
+def _leg_fee_pct(fee_settings: FeeSettings, exchange: str, market_type: MarketType) -> float:
+    """与 triage_dossier / triage_equilibrium 同源的单腿保守 Taker 费率读取（兼容自定义 fee_for）。"""
+    fee_for = getattr(fee_settings, "fee_for", None)
+    if callable(fee_for):
+        return float(fee_for(exchange, market_type))
+    return float(
+        fee_settings.spot_fee_pct
+        if market_type == MarketType.SPOT
+        else fee_settings.future_fee_pct
+    )
+
+
+def _round_trip_leg_fees_pct(
+    long_leg: MarketSnapshot,
+    short_leg: MarketSnapshot,
+    fee_settings: FeeSettings,
+) -> tuple[float, float]:
+    """按 FeeSettings 保守 Taker 口径计算开仓与平仓各自双腿手续费合计（百分比）。"""
+    one_way_fee_pct = round(
+        _leg_fee_pct(fee_settings, long_leg.exchange, long_leg.market_type)
+        + _leg_fee_pct(fee_settings, short_leg.exchange, short_leg.market_type),
+        10,
+    )
+    return one_way_fee_pct, one_way_fee_pct
 
 
 def _candidate_id(kind: str, symbol: str, long_leg: MarketSnapshot, short_leg: MarketSnapshot) -> str:
@@ -328,6 +353,7 @@ def _build_candidate(
     settings: FundingArbitrageSettings,
     now: datetime,
     trading_schedule: BinanceTradingScheduleSnapshot | None,
+    fee_settings: FeeSettings,
 ) -> FundingArbitrageCandidate:
     long_next, long_source = _side_next_funding_pct(long_leg)
     short_next, short_source = _side_next_funding_pct(short_leg)
@@ -381,16 +407,18 @@ def _build_candidate(
     adl_score = _adl_risk_score(next_edge, basis_width, volume, long_leg, short_leg, settings)
     adl_level = _adl_level(adl_score, settings)
     adl_penalty = adl_score / 100 * 0.02
+    open_cost_pct, close_cost_pct = _round_trip_leg_fees_pct(long_leg, short_leg, fee_settings)
+    adverse_entry_basis = _adverse_entry_basis_pct(entry_basis)
     expected_pnl = (
         (next_edge or 0.0)
-        - DEFAULT_OPEN_COST_PCT
-        - DEFAULT_CLOSE_COST_PCT
+        - open_cost_pct
+        - close_cost_pct
         - settings.slippage_buffer_pct
         - basis_penalty
         - adl_penalty
         - confidence_penalty
+        - adverse_entry_basis
     )
-    adverse_entry_basis = _adverse_entry_basis_pct(entry_basis)
     reward_risk_ratio = _conflicted_reward_risk_ratio(expected_pnl, adverse_entry_basis)
 
     risk_labels: list[str] = []
@@ -495,8 +523,8 @@ def _build_candidate(
         exit_basis_pct=exit_basis,
         basis_width_pct=basis_width,
         basis_risk_penalty_pct=basis_penalty,
-        estimated_open_cost_pct=DEFAULT_OPEN_COST_PCT,
-        estimated_close_cost_pct=DEFAULT_CLOSE_COST_PCT,
+        estimated_open_cost_pct=open_cost_pct,
+        estimated_close_cost_pct=close_cost_pct,
         slippage_buffer_pct=settings.slippage_buffer_pct,
         confidence_penalty_pct=confidence_penalty,
         adl_risk_penalty_pct=adl_penalty,
@@ -519,6 +547,29 @@ def _build_candidate(
     )
 
 
+def evaluate_funding_arbitrage_pair(
+    kind: str,
+    symbol: str,
+    long_leg: MarketSnapshot,
+    short_leg: MarketSnapshot,
+    settings: FundingArbitrageSettings | None = None,
+    now: datetime | None = None,
+    trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+    fee_settings: FeeSettings | None = None,
+) -> FundingArbitrageCandidate:
+    """按给定方向（严禁自动翻转多空腿）评估单条资费套利路由，供活跃信号巡检与扫描同源复用。"""
+    return _build_candidate(
+        kind,
+        symbol,
+        long_leg,
+        short_leg,
+        settings or FundingArbitrageSettings(),
+        now or datetime.now(UTC),
+        trading_schedule,
+        fee_settings or FeeSettings(),
+    )
+
+
 def _future_funding_per_hour_for_orientation(snapshot: MarketSnapshot) -> float | None:
     value, _ = _side_next_funding_pct(snapshot)
     interval = _funding_interval_hours(snapshot)
@@ -533,6 +584,7 @@ def _build_candidates_for_symbol(
     settings: FundingArbitrageSettings,
     now: datetime,
     trading_schedule: BinanceTradingScheduleSnapshot | None,
+    fee_settings: FeeSettings,
 ) -> list[FundingArbitrageCandidate]:
     candidates: list[FundingArbitrageCandidate] = []
     spots = [item for item in markets if item.market_type == MarketType.SPOT]
@@ -544,7 +596,9 @@ def _build_candidates_for_symbol(
                 continue
             if (spot.identity_enforced or future.identity_enforced) and not validate_pair(spot, future, now=now).capabilities.same_asset_opportunity:
                 continue
-            candidates.append(_build_candidate("SF", symbol, spot, future, settings, now, trading_schedule))
+            candidates.append(
+                _build_candidate("SF", symbol, spot, future, settings, now, trading_schedule, fee_settings)
+            )
 
     for first, second in combinations(futures, 2):
         if not same_asset_eligible(first, second):
@@ -563,7 +617,9 @@ def _build_candidates_for_symbol(
             long_leg, short_leg = second, first
         else:
             long_leg, short_leg = first, second
-        candidates.append(_build_candidate("FF", symbol, long_leg, short_leg, settings, now, trading_schedule))
+        candidates.append(
+            _build_candidate("FF", symbol, long_leg, short_leg, settings, now, trading_schedule, fee_settings)
+        )
 
     return candidates
 
@@ -573,8 +629,10 @@ def build_funding_arbitrage_preview(
     settings: FundingArbitrageSettings | None = None,
     now: datetime | None = None,
     trading_schedule: BinanceTradingScheduleSnapshot | None = None,
+    fee_settings: FeeSettings | None = None,
 ) -> FundingArbitragePreview:
     resolved_settings = settings or FundingArbitrageSettings()
+    resolved_fees = fee_settings or FeeSettings()
     current = now or datetime.now(UTC)
     by_symbol: dict[str, list[MarketSnapshot]] = defaultdict(list)
     for market in markets:
@@ -584,7 +642,7 @@ def build_funding_arbitrage_preview(
     total_pairs = 0
     for symbol, symbol_markets in by_symbol.items():
         symbol_candidates = _build_candidates_for_symbol(
-            symbol, symbol_markets, resolved_settings, current, trading_schedule
+            symbol, symbol_markets, resolved_settings, current, trading_schedule, resolved_fees
         )
         total_pairs += len(symbol_candidates)
         candidates.extend(symbol_candidates)

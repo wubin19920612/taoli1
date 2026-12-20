@@ -1832,7 +1832,7 @@ def test_funding_arbitrage_preview_returns_independent_candidates() -> None:
                 volume_24h_usdt=5_000_000,
                 bid_size=200,
                 ask_size=200,
-                funding_next_rate_pct=0.12,
+                funding_next_rate_pct=0.45,
                 funding_interval_hours=8,
                 funding_next_time=now + timedelta(minutes=30),
                 mark_price=100.3,
@@ -1858,6 +1858,8 @@ def test_funding_arbitrage_preview_returns_independent_candidates() -> None:
     payload = response.json()
     assert payload["displayed_candidates"] == 1
     assert payload["candidates"][0]["type"] == "SF"
+    assert payload["candidates"][0]["estimated_open_cost_pct"] == pytest.approx(0.15)
+    assert payload["candidates"][0]["estimated_close_cost_pct"] == pytest.approx(0.15)
     assert payload["candidates"][0]["decision"] in {"ENTER", "HOLD", "BLOCKED"}
     assert "combined_open_edge_pct" not in payload["candidates"][0]
 

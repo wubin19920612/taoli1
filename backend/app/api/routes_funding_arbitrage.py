@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Request
 
 from app.models.funding_arbitrage import FundingArbitragePreview, FundingArbitrageSettings
-from app.models.settings import RiskSettings
+from app.models.settings import FeeSettings, RiskSettings
 from app.services.data_filters import filter_markets
 from app.services.funding_arbitrage import build_funding_arbitrage_preview
 
@@ -51,6 +51,10 @@ async def get_funding_arbitrage_preview(request: Request) -> FundingArbitragePre
     )
     schedule_cache = getattr(request.app.state, "binance_trading_schedule_cache", None)
     trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
+    collector = getattr(request.app.state, "market_collector", None)
+    fee_settings = getattr(collector, "fee_settings", None) or FeeSettings()
     if trading_schedule is not None:
-        return build_funding_arbitrage_preview(markets, settings, trading_schedule=trading_schedule)
-    return build_funding_arbitrage_preview(markets, settings)
+        return build_funding_arbitrage_preview(
+            markets, settings, trading_schedule=trading_schedule, fee_settings=fee_settings
+        )
+    return build_funding_arbitrage_preview(markets, settings, fee_settings=fee_settings)

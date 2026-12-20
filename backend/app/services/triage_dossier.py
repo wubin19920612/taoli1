@@ -17,6 +17,7 @@ from math import isfinite
 from time import monotonic
 from typing import Any
 
+from app.models.funding_arbitrage import FundingArbitrageSettings
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity, OpportunityType
 from app.models.pair_spread import PairSpreadLegQuery, SUPPORTED_PAIR_SPREAD_EXCHANGES
@@ -55,7 +56,10 @@ from app.services.exchange_open_gate import (
     RouteOpenGateReport,
 )
 from app.services.fake_opportunity import FakeOpportunityScorer, opportunity_keys
-from app.services.funding_arbitrage import build_funding_arbitrage_preview
+from app.services.funding_arbitrage import (
+    build_funding_arbitrage_preview,
+    evaluate_funding_arbitrage_pair,
+)
 from app.services.funding_edge import current_cycle_funding_edge_pct, next_cycle_funding_edge_pct
 from app.services.gate_crossex_hyperliquid import GateCrossExHyperliquidCatalog
 from app.services.market_sessions import is_opportunity_tradable
@@ -570,6 +574,11 @@ class TriageDossierService:
 
         settings_repo = getattr(app_state, "settings_repo", None)
         risk_settings = await settings_repo.get_risk_settings() if settings_repo is not None else RiskSettings()
+        funding_settings = FundingArbitrageSettings()
+        if settings_repo is not None and callable(getattr(settings_repo, "get_funding_arbitrage_settings", None)):
+            loaded_f_settings = await settings_repo.get_funding_arbitrage_settings()
+            if isinstance(loaded_f_settings, FundingArbitrageSettings):
+                funding_settings = loaded_f_settings
         fee_settings = getattr(getattr(app_state, "market_collector", None), "fee_settings", None) or FeeSettings()
         card_settings = None
         if settings_repo is not None:
@@ -1289,58 +1298,107 @@ class TriageDossierService:
         schedule_cache = getattr(app_state, "binance_trading_schedule_cache", None)
         trading_schedule = schedule_cache.get_cached() if schedule_cache is not None else None
         if opp is not None:
-            # 若任一腿处于整点重置防抖态，用防抖有效费率构造只读副本代入近端结算预览，防止重置瞬时归零渲染绿色“近端结算通过”冲突框
-            guarded_peer_markets = list(peer_markets)
-            if regime.buy_leg.reset_suspected or regime.sell_leg.reset_suspected:
-                guarded_peer_markets = []
-                for m in peer_markets:
-                    ex_l = m.exchange.lower()
-                    if (
-                        regime.buy_leg.reset_suspected
-                        and ex_l == spec.buy_exchange.lower()
-                        and m.market_type == spec.buy_market_type
-                        and regime.buy_leg.effective_funding_rate_pct is not None
-                    ):
-                        guarded_peer_markets.append(
-                            m.model_copy(
-                                update={
-                                    "funding_rate_pct": regime.buy_leg.effective_funding_rate_pct,
-                                    "funding_next_rate_pct": regime.buy_leg.effective_funding_rate_pct,
-                                }
-                            )
+            matched_fc = None
+            if buy_leg is not None and sell_leg is not None:
+                is_valid_fc_pair = (
+                    (buy_leg.market_type == MarketType.SPOT and sell_leg.market_type == MarketType.FUTURE)
+                    or (buy_leg.market_type == MarketType.FUTURE and sell_leg.market_type == MarketType.FUTURE)
+                )
+                has_valid_prices = (
+                    isfinite(buy_leg.bid)
+                    and isfinite(buy_leg.ask)
+                    and isfinite(sell_leg.bid)
+                    and isfinite(sell_leg.ask)
+                    and buy_leg.bid > 0
+                    and buy_leg.ask > 0
+                    and sell_leg.bid > 0
+                    and sell_leg.ask > 0
+                    and buy_leg.bid <= buy_leg.ask
+                    and sell_leg.bid <= sell_leg.ask
+                )
+                if is_valid_fc_pair and has_valid_prices:
+                    guarded_buy = buy_leg
+                    guarded_sell = sell_leg
+                    if regime.buy_leg.reset_suspected and regime.buy_leg.effective_funding_rate_pct is not None:
+                        guarded_buy = buy_leg.model_copy(
+                            update={
+                                "funding_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                                "funding_next_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                            }
                         )
-                    elif (
-                        regime.sell_leg.reset_suspected
-                        and ex_l == spec.sell_exchange.lower()
-                        and m.market_type == spec.sell_market_type
-                        and regime.sell_leg.effective_funding_rate_pct is not None
-                    ):
-                        guarded_peer_markets.append(
-                            m.model_copy(
-                                update={
-                                    "funding_rate_pct": regime.sell_leg.effective_funding_rate_pct,
-                                    "funding_next_rate_pct": regime.sell_leg.effective_funding_rate_pct,
-                                }
-                            )
+                    if regime.sell_leg.reset_suspected and regime.sell_leg.effective_funding_rate_pct is not None:
+                        guarded_sell = sell_leg.model_copy(
+                            update={
+                                "funding_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                                "funding_next_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                            }
                         )
-                    else:
-                        guarded_peer_markets.append(m)
-            f_preview = build_funding_arbitrage_preview(
-                guarded_peer_markets,
-                now=now,
-                trading_schedule=trading_schedule,
-            )
-            matched_fc = next(
-                (
-                    c
-                    for c in f_preview.candidates
-                    if c.long_exchange.lower() == spec.buy_exchange.lower()
-                    and c.short_exchange.lower() == spec.sell_exchange.lower()
-                    and c.long_market_type == spec.buy_market_type.value
-                    and c.short_market_type == spec.sell_market_type.value
-                ),
-                None,
-            )
+                    fc_kind = "SF" if buy_leg.market_type == MarketType.SPOT else "FF"
+                    matched_fc = evaluate_funding_arbitrage_pair(
+                        fc_kind,
+                        spec.symbol,
+                        guarded_buy,
+                        guarded_sell,
+                        settings=funding_settings,
+                        now=now,
+                        trading_schedule=trading_schedule,
+                        fee_settings=fee_settings,
+                    )
+            else:
+                # 兜底路径：仅当双腿快照未能直接定位时退回整币预览匹配
+                guarded_peer_markets = list(peer_markets)
+                if regime.buy_leg.reset_suspected or regime.sell_leg.reset_suspected:
+                    guarded_peer_markets = []
+                    for m in peer_markets:
+                        ex_l = m.exchange.lower()
+                        if (
+                            regime.buy_leg.reset_suspected
+                            and ex_l == spec.buy_exchange.lower()
+                            and m.market_type == spec.buy_market_type
+                            and regime.buy_leg.effective_funding_rate_pct is not None
+                        ):
+                            guarded_peer_markets.append(
+                                m.model_copy(
+                                    update={
+                                        "funding_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                                        "funding_next_rate_pct": regime.buy_leg.effective_funding_rate_pct,
+                                    }
+                                )
+                            )
+                        elif (
+                            regime.sell_leg.reset_suspected
+                            and ex_l == spec.sell_exchange.lower()
+                            and m.market_type == spec.sell_market_type
+                            and regime.sell_leg.effective_funding_rate_pct is not None
+                        ):
+                            guarded_peer_markets.append(
+                                m.model_copy(
+                                    update={
+                                        "funding_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                                        "funding_next_rate_pct": regime.sell_leg.effective_funding_rate_pct,
+                                    }
+                                )
+                            )
+                        else:
+                            guarded_peer_markets.append(m)
+                f_preview = build_funding_arbitrage_preview(
+                    guarded_peer_markets,
+                    settings=funding_settings,
+                    now=now,
+                    trading_schedule=trading_schedule,
+                    fee_settings=fee_settings,
+                )
+                matched_fc = next(
+                    (
+                        c
+                        for c in f_preview.candidates
+                        if c.long_exchange.lower() == spec.buy_exchange.lower()
+                        and c.short_exchange.lower() == spec.sell_exchange.lower()
+                        and c.long_market_type == spec.buy_market_type.value
+                        and c.short_market_type == spec.sell_market_type.value
+                    ),
+                    None,
+                )
             if matched_fc is not None:
                 settle_dict = compute_immediate_settlement_check(matched_fc, now).to_dict()
                 if regime.code == "PRICED_IN_FUNDING_TRAP" and settle_dict.get("ok"):

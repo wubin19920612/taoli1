@@ -32,6 +32,7 @@ from app.exchanges.base import (
 from app.exchanges.lighter import (
     lighter_best_prices,
     lighter_endpoint_profile,
+    lighter_funding_rate_to_hourly_pct,
     lighter_order_books,
     lighter_symbol,
     lighter_upstream_timestamp,
@@ -3443,7 +3444,7 @@ class PairSpreadQueryService:
             mid_price=(bid + ask) / 2, mark_price=mark,
             index_price=parse_float(market.get("index_price")),
             last_price=parse_float(market.get("last_trade_price")),
-            funding_rate_pct=funding * 100 if funding is not None else None,
+            funding_rate_pct=lighter_funding_rate_to_hourly_pct(funding),
             funding_next_rate_pct=None,
             funding_next_time=next_aligned_funding_time(utc_now(), 1) if market_type == MarketType.FUTURE else None,
             contract_size_multiplier=1.0,
