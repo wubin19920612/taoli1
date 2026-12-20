@@ -1,6 +1,8 @@
 """按持久化订单和活跃双腿预留认领原生合约。"""
 import logging
+from operator import itemgetter
 import os
+import sys
 from collections import OrderedDict
 from contextlib import nullcontext
 from decimal import ROUND_FLOOR
@@ -10,6 +12,7 @@ from . import background as background_module
 from . import cash_identity as cash_identity_module
 from ._parse import (
     decimal_context_key,
+    fast_clean_txn_probes_enabled,
     fast_journal_fp_enabled,
     fast_orders_aux_delta_enabled,
     fast_ownership_delta_enabled,
@@ -38,12 +41,14 @@ from .storage import (
     _ORIG_STORE_META_IF_CHANGED,
     _ORIG_STORE_META_READONLY,
     _ORIG_STORE_META_REVISION_ONLY,
+    _ORIG_STORE_META_REVISIONS_PROBE,
     _ORIG_STORE_META_WITH_REVISION,
     _ORIG_STORE_ORDERS_DELTA_SINCE,
     _ORIG_STORE_ORDERS_FULL_VERSION,
     _ORIG_STORE_ORDERS_VERSION,
     _ORIG_STORE_PAGES,
     _ORIG_STORE_PAIRS,
+    _ORIG_STORE_PAIRS_VERSION_FAST,
     _ORIG_STORE_READ_META_REVISION,
     _ORIG_STORE_SAVE_ORDER,
     _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED,
@@ -620,15 +625,19 @@ def retain_crash_claims(store):
             store.event('PROGRAM_CRASH_CLAIMS',dict(contracts=value))
 
 
+_ZERO_DEC = dec(0)
+_ITEM0 = itemgetter(0)
+
+
 def _extract_journal_row_entry(row):
     """提取单笔订单对 journal_positions 生命周期的增量贡献 (lc, key, qty, unres)。"""
-    key = '|'.join((*route_symbol(row['instrument']), row['position_side']))
+    key = sys.intern('|'.join((*route_symbol(row['instrument']), row['position_side'])))
     lc = (row['pair_id'], row.get('leg'), key)
     reduce_only = row['reduce_only']
     qty = dec(row.get('filled', 0)) * (-1 if reduce_only else 1)
-    unres = dec(0)
+    unres = _ZERO_DEC
     if not reduce_only and row['state'] in ('SENT', 'ACK', 'UNKNOWN'):
-        unres = max(dec(0), dec(row['quantity']) - qty)
+        unres = max(_ZERO_DEC, dec(row['quantity']) - qty)
     return lc, key, qty, unres
 
 
@@ -651,6 +660,18 @@ class _JournalPositionsDeltaState:
         self.bad_lifecycles = set()
         self.positions = {}
 
+    def _drop_lc_from_key(self, lc, key, dirty_keys):
+        key_lcs = self.by_key.get(key)
+        if key_lcs is not None:
+            key_lcs.discard(lc)
+            if not key_lcs:
+                del self.by_key[key]
+                self.positions.pop(key, None)
+            else:
+                dirty_keys.add(key)
+        else:
+            self.positions.pop(key, None)
+
     def _recompute_lifecycle(self, lc, dirty_keys):
         od = self.by_lifecycle.get(lc)
         key = lc[2]
@@ -659,39 +680,34 @@ class _JournalPositionsDeltaState:
             self.by_lifecycle.pop(lc, None)
             self.lc_state.pop(lc, None)
             self.bad_lifecycles.discard(lc)
-            key_lcs = self.by_key.get(key)
-            if key_lcs is not None:
-                key_lcs.discard(lc)
-                if not key_lcs:
-                    del self.by_key[key]
-                    self.positions.pop(key, None)
-                else:
-                    dirty_keys.add(key)
-            else:
-                self.positions.pop(key, None)
+            self._drop_lc_from_key(lc, key, dirty_keys)
             return
-        zero = dec(0)
-        total_qty = zero
-        total_unres = zero
-        for _rowid, (q, u) in od.values():
-            total_qty = total_qty + q
-            total_unres = total_unres + u
-        if total_qty < zero:
-            if -total_qty > total_unres:
-                self.bad_lifecycles.add(lc)
-                self.lc_state[lc] = zero
-            else:
-                self.bad_lifecycles.discard(lc)
-                self.lc_state[lc] = zero
+        if len(od) == 1:
+            _rowid, q, u = next(iter(od.values()))
+            total_qty = _ZERO_DEC + q
+            total_unres = _ZERO_DEC + u
         else:
+            total_qty = _ZERO_DEC
+            total_unres = _ZERO_DEC
+            for _rowid, q, u in sorted(od.values(), key=_ITEM0):
+                total_qty = total_qty + q
+                total_unres = total_unres + u
+        if total_qty > _ZERO_DEC:
             self.bad_lifecycles.discard(lc)
             self.lc_state[lc] = total_qty
-        key_lcs = self.by_key.get(key)
-        if key_lcs is None:
-            key_lcs = set()
-            self.by_key[key] = key_lcs
-        key_lcs.add(lc)
-        dirty_keys.add(key)
+            key_lcs = self.by_key.get(key)
+            if key_lcs is None:
+                key_lcs = set()
+                self.by_key[key] = key_lcs
+            key_lcs.add(lc)
+            dirty_keys.add(key)
+        else:
+            if total_qty < _ZERO_DEC and -total_qty > total_unres:
+                self.bad_lifecycles.add(lc)
+            else:
+                self.bad_lifecycles.discard(lc)
+            if self.lc_state.pop(lc, None) is not None:
+                self._drop_lc_from_key(lc, key, dirty_keys)
 
     def _recompute_key(self, key):
         key_lcs = self.by_key.get(key)
@@ -699,10 +715,13 @@ class _JournalPositionsDeltaState:
             self.by_key.pop(key, None)
             self.positions.pop(key, None)
             return
-        zero = dec(0)
-        total = zero
-        for lc in key_lcs:
-            total = total + self.lc_state.get(lc, zero)
+        if len(key_lcs) == 1:
+            total = _ZERO_DEC + self.lc_state[next(iter(key_lcs))]
+        else:
+            ordered = sorted(key_lcs, key=lambda lc: min(v[0] for v in self.by_lifecycle[lc].values()))
+            total = _ZERO_DEC
+            for lc in ordered:
+                total = total + self.lc_state[lc]
         if total:
             self.positions[key] = total
         else:
@@ -716,9 +735,9 @@ class _JournalPositionsDeltaState:
             lc, _key, qty, unres = _extract_journal_row_entry(row)
             od = state.by_lifecycle.get(lc)
             if od is None:
-                od = OrderedDict()
+                od = {}
                 state.by_lifecycle[lc] = od
-            od[cid] = (rowid, (qty, unres))
+            od[cid] = (rowid, qty, unres)
             state.by_cid[cid] = lc
             dirty_lcs.add(lc)
         dirty_keys = set()
@@ -748,9 +767,9 @@ class _JournalPositionsDeltaState:
                 dirty_lcs.add(prev_lc)
             od = self.by_lifecycle.get(lc)
             if od is None:
-                od = OrderedDict()
+                od = {}
                 self.by_lifecycle[lc] = od
-            _od_put_by_rowid(od, cid, rowid, (qty, unres))
+            od[cid] = (rowid, qty, unres)
             self.by_cid[cid] = lc
             dirty_lcs.add(lc)
         dirty_keys = set()
@@ -1050,8 +1069,17 @@ class ProgramOwnership(ExternalRegistry):
                 records_rev, ext_rows, _ = self._records_bundle()
                 snap_ver = snapshot.get('snapshot_version')
                 ord_ver = self.store.orders_full_version()
-                pairs_ver = self.store._table_cache_version_locked('pairs')
-                claims_rev = self.store.meta_revision_only('program_crash_claims')
+                clean_probes_on = (
+                    fast_clean_txn_probes_enabled()
+                    and method_unhooked(self.store, 'pairs_version_fast', _ORIG_STORE_PAIRS_VERSION_FAST)
+                    and method_unhooked(self.store, 'meta_revisions_probe', _ORIG_STORE_META_REVISIONS_PROBE)
+                )
+                if clean_probes_on:
+                    pairs_ver = self.store.pairs_version_fast()
+                    claims_rev = self.store.meta_revisions_probe(('program_crash_claims',))
+                else:
+                    pairs_ver = self.store._table_cache_version_locked('pairs')
+                    claims_rev = self.store.meta_revision_only('program_crash_claims')
                 if (snap_ver is not None and ord_ver is not None and pairs_ver is not None
                         and claims_rev is not None and records_rev is not None):
                     memo_key = (
@@ -1067,6 +1095,7 @@ class ProgramOwnership(ExternalRegistry):
                         owned = cached[3]
                         memo_hit = True
             else:
+                clean_probes_on = False
                 ext_rows = None
             if not memo_hit:
                 meta = getattr(self.store, 'cached_meta', self.store.meta)
@@ -1098,15 +1127,21 @@ class ProgramOwnership(ExternalRegistry):
                     external_upnl_by_position={k:floating.get(k) for k in external},
                     external_upnl=None)  # observation only; never a risk input
             if (memo_key is not None and not memo_hit
-                    and getattr(self.store, '_read_snapshot_depth', 0) == 0
+                    and (getattr(self.store, '_read_snapshot_depth', 0) == 0 or clean_probes_on)
                     and getattr(self.store, 'db', None) is store_db
                     and background_module.latest_published(self.store) is snapshot):
                 try:
                     prev = _SPLIT_VERIFIED_CACHE.get(self.store)
-                    should_store = True
-                    if (prev is not None and prev[2] is store_db
-                            and prev[0][2][1:] == ord_ver[1:] and prev[0][2][0] > ord_ver[0]):
-                        should_store = False
+                    if clean_probes_on:
+                        prev_ord = prev[0][2] if (prev is not None and prev[2] is store_db) else None
+                        should_store = can_commit_orders_delta(
+                            self.store, ord_ver, prev_ord, allow_clean_prewrite=True,
+                        )
+                    else:
+                        should_store = True
+                        if (prev is not None and prev[2] is store_db
+                                and prev[0][2][1:] == ord_ver[1:] and prev[0][2][0] > ord_ver[0]):
+                            should_store = False
                     if should_store:
                         _SPLIT_VERIFIED_CACHE[self.store] = (memo_key, snapshot, store_db, frozenset(owned))
                 except TypeError:

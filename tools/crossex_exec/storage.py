@@ -2871,10 +2871,10 @@ class Store(PublicStore):
 
     def _frozen_probe_key_locked(self):
         """CVR 阶段 2 模块 1：在洁净只读快照或全归账受控 Store.transaction() 内返回探针记忆绑定键，否则返回 None。"""
-        if (not fast_clean_txn_probes_enabled()
+        if (not self.db.in_transaction
                 or self.closed
                 or self._rollback_poisoned
-                or not self.db.in_transaction):
+                or not fast_clean_txn_probes_enabled()):
             return None
         if self._in_clean_read_snapshot():
             if self.db.total_changes != self._accounted_total_changes:
@@ -3002,7 +3002,8 @@ class Store(PublicStore):
 
     def _probe_meta_keys_cte_locked(self, keys, dv, sv, tsv, *, in_txn, in_ro_snap):
         """单键缓存 _meta_key_rev_cache（<=64 键）+ CTE LEFT JOIN 单 SQL 查回缺失键，严格保真已删键 rev。"""
-        meta_ctx = (dv, sv, tsv, self._local_write_seq, self.db.total_changes, in_txn, in_ro_snap)
+        in_write_txn = bool(in_txn and not in_ro_snap)
+        meta_ctx = (dv, sv, tsv, self._local_write_seq, self.db.total_changes, in_write_txn)
         if self._meta_key_rev_ctx != meta_ctx:
             self._meta_key_rev_ctx = meta_ctx
             self._meta_key_rev_cache.clear()
@@ -3010,10 +3011,9 @@ class Store(PublicStore):
         missing = tuple(dict.fromkeys(k for k in keys if k not in key_cache))
         if missing:
             if (not key_cache
-                    and in_txn
                     and fast_clean_txn_probes_enabled()
                     and all(k in _HOT_META_REV_PREFETCH_SET for k in missing)):
-                dirty = self._txn_meta_dirty
+                dirty = self._txn_meta_dirty if in_write_txn else ()
                 missing = tuple(dict.fromkeys((
                     *missing,
                     *(k for k in _HOT_META_REV_PREFETCH_KEYS if k not in dirty),
@@ -3300,22 +3300,21 @@ class Store(PublicStore):
         with self.lock:
             self._ensure_not_poisoned()
             in_ro_snap = self._in_clean_read_snapshot()
-            if (fast_clean_txn_probes_enabled()
-                    and self.db.in_transaction
-                    and (in_ro_snap or (self._in_store_txn and key not in self._txn_meta_dirty))
+            if self.db.in_transaction and not in_ro_snap:
+                return None
+            if (in_ro_snap
+                    and fast_clean_txn_probes_enabled()
                     and self._frozen_probe_key_locked() is not None
                     and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
                     and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
                     and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)):
-                hdr = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
-                if hdr is not None and (not in_ro_snap or hdr[3] == self._last_data_version):
+                hdr = self._ensure_frozen_header_locked(in_ro_snap=True)
+                if hdr is not None and hdr[3] == self._last_data_version:
                     res = self._probe_meta_keys_cte_locked(
-                        (key,), hdr[3], hdr[4], hdr[5], in_txn=True, in_ro_snap=in_ro_snap,
+                        (key,), hdr[3], hdr[4], hdr[5], in_txn=True, in_ro_snap=True,
                     )
                     if res is not None:
                         return res[0]
-            if self.db.in_transaction and not in_ro_snap:
-                return None
             cache_key = (key, _RAW_META_CACHE)
             review = self._review_cache_valid_locked()
             if review and cache_key in self._review_reads:

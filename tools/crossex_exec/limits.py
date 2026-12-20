@@ -488,6 +488,10 @@ def _active_journal_exposure():
     return _journal_exposure_wide if send_latency_trim_enabled() else _journal_exposure_base
 
 
+class _ReadSnapshotWriteNeeded(Exception):
+    """内部控制哨兵：B1/B4 单次 read_snapshot 只读快路径遇需写库分支时退出快照重跑原路径。"""
+
+
 _S3B_PROCESS_DISABLED = False
 _S3B_SHADOW_INTERVAL = 20
 _S16_PROCESS_DISABLED = False
@@ -997,6 +1001,7 @@ class HardLimits:
         self._exposure_full_cache=None
         self._exposure_inc_index=None
         self._s3b_call_count=0
+        self._allow_ro_snap_write_abort=False
         self._active_fx_coins=None
         self._last_reserved_proof=None
         self._open_certs={}
@@ -1258,6 +1263,10 @@ class HardLimits:
             except Exception:
                 continue
         if updates:
+            if (self._allow_ro_snap_write_abort
+                    and isinstance(self.store, Store)
+                    and self.store._in_clean_read_snapshot()):
+                raise _ReadSnapshotWriteNeeded()
             try:
                 tx = self.store.transaction() if hasattr(self.store, 'transaction') else nullcontext()
                 with tx:
@@ -1411,6 +1420,12 @@ class HardLimits:
         snap_liabs=snapshot['liabilities']
         snap_ver=snapshot.get('snapshot_version')
         wrote_meta = False
+        in_ro_abort = (
+            not persist_unchanged
+            and self._allow_ro_snap_write_abort
+            and isinstance(self.store, Store)
+            and self.store._in_clean_read_snapshot()
+        )
         if persist_unchanged:
             wrote_meta = True
             self.store.set_meta('account_equity_current',dict(equities))
@@ -1426,8 +1441,12 @@ class HardLimits:
             liab_changed=cur_liab!=snap_liabs
             try:
                 debts=self.liabilities(snapshot)
+            except _ReadSnapshotWriteNeeded:
+                raise
             except BaseException:
                 if eq_changed or liab_changed:
+                    if in_ro_abort:
+                        raise _ReadSnapshotWriteNeeded()
                     with _commit_on_error(self.store):
                         if eq_changed:
                             self.store.set_meta('account_equity_current',dict(equities))
@@ -1442,6 +1461,8 @@ class HardLimits:
                        and math.isfinite(cur_attr['at'])
                        and all(cur_attr.get(k)==v for k,v in expected_attr.items()))
             if eq_changed or liab_changed or not attr_same:
+                if in_ro_abort:
+                    raise _ReadSnapshotWriteNeeded()
                 wrote_meta = True
                 tx=self.store.transaction() if hasattr(self.store,'transaction') else nullcontext()
                 with tx:
@@ -1462,8 +1483,14 @@ class HardLimits:
             if need_warn:
                 defer_warn.append(copy.deepcopy(debts))
         else:
-            self._handle_external_liability_warning(debts)
+            if in_ro_abort:
+                if debts['external'] or _external_liability_prior(self.store)[0]:
+                    raise _ReadSnapshotWriteNeeded()
+            else:
+                self._handle_external_liability_warning(debts)
         if debts['blocking']:
+            if in_ro_abort:
+                raise _ReadSnapshotWriteNeeded()
             tx=_commit_on_error(self.store,self._stops_owner()) if not persist_unchanged else nullcontext()
             with tx:
                 if self.alert:
@@ -1493,6 +1520,8 @@ class HardLimits:
             else:
                 breached=[v for v in equities if dec(baseline[v])-dec(equities[v])>=threshold]
         if breached:
+            if in_ro_abort:
+                raise _ReadSnapshotWriteNeeded()
             # The coordinator flattens AFTER concurrent IOC workers join. Never
             # close an in-flight pair recursively from inside a send callback.
             self._persist_equity_halt(snapshot, breached, equities=equities, baseline=baseline,
@@ -2013,7 +2042,7 @@ class HardLimits:
                                         if ref_ver == cur_ver_5 and ref_raw_rows is not None:
                                             ref_positions, ref_pending, ref_covered = {}, [], {}
                                             for r_row_cid, r_raw in ref_raw_rows:
-                                                if has_override:
+                                                if has_override and r_row_cid in target_ov_cids:
                                                     r_o = json.loads(r_raw, object_pairs_hook=_no_dup_pairs, parse_float=str)
                                                     if r_o.get('state') in ('SHADOW', 'UNSENT'):
                                                         continue
@@ -2311,6 +2340,13 @@ class HardLimits:
                 else:
                     snapshot=self.snapshot()  # Engine supplies a <=10s cache; never private I/O here.
             reserved = intent.get('role') == 'hedge_open' and intent.get('reserved_hedge_authorized') is True
+            in_ro_abort = (
+                self._allow_ro_snap_write_abort
+                and isinstance(self.store, Store)
+                and self.store._in_clean_read_snapshot()
+            )
+            if reserved and in_ro_abort:
+                raise _ReadSnapshotWriteNeeded()
             pair=self.store.get_pair(intent['pair_id']) or {}
             stops_owner = self._stops_owner()
             if reserved:
@@ -2567,14 +2603,20 @@ class HardLimits:
             finally:
                 self._active_fx_coins = prev_fx_coins
             if final_dedicated_breach is not None:
+                if in_ro_abort:
+                    raise _ReadSnapshotWriteNeeded()
                 breached_venues, eq_snap, base_snap = final_dedicated_breach
                 self._persist_equity_halt(snapshot, breached_venues, equities=eq_snap, baseline=base_snap, persist_unchanged=False)
                 raise ValueError('account_equity_halt')
             if need_margin_reject:
+                if margin_low2 and in_ro_abort:
+                    raise _ReadSnapshotWriteNeeded()
                 if margin_low2:
                     self.store.set_meta('flatten_requested', True)
                 raise ValueError('margin_open_limit')
             if final_equity_breach is not None:
+                if in_ro_abort:
+                    raise _ReadSnapshotWriteNeeded()
                 self._persist_equity_halt(snapshot, ['program'], loss=final_equity_breach, persist_unchanged=False)
                 raise ValueError('account_equity_halt')
             if final_loss_breach:

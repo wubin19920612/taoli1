@@ -158,8 +158,14 @@ class Executor:
                 with (self.lock,
                       self.pair_risk_journal() if self.pair_risk_journal else nullcontext(),
                       self.pair_read_ctx() if self.pair_read_ctx else nullcontext()):
-                    for i in intents:
-                        self.check_order(i)
+                    co_owner = getattr(self.check_order, '__self__', None)
+                    if (self.checked_order_gate == self.check_order
+                            and co_owner is not None
+                            and hasattr(co_owner, '_check_orders_in_ro_snapshot')):
+                        co_owner._check_orders_in_ro_snapshot(intents)
+                    else:
+                        for i in intents:
+                            self.check_order(i)
             except Exception:
                 results=[]
                 for i in intents:

@@ -1661,6 +1661,47 @@ class Engine:
                     self.external.split(self.account_cache.read())
             self.limits.check_order(intent)
 
+    def _check_orders_in_ro_snapshot(self, intents, *, post_check=None):
+        """B1/B4 洁净单快照复用：无写热路径全段共享 1 次 read_snapshot（命中 _frozen_probe_memo），需写库时立刻退回原路径。"""
+        store = getattr(self, 'store', None)
+        lim = getattr(self, 'limits', None)
+        can_ro = (
+            fast_clean_txn_probes_enabled()
+            and isinstance(store, Store)
+            and not store.db.in_transaction
+            and method_unhooked(store, 'read_snapshot', _ORIG_STORE_READ_SNAPSHOT)
+            and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+            and isinstance(lim, HardLimits)
+            and method_unhooked(lim, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+            and method_unhooked(lim, 'check_equity', limits_module._ORIG_CHECK_EQUITY)
+            and method_unhooked(lim, '_check_equity', limits_module._ORIG_HARD_LIMITS__CHECK_EQUITY)
+            and method_unhooked(lim, '_record_zero_usdc_liabilities', limits_module._ORIG_HARD_LIMITS_RECORD_ZERO_USDC)
+            and method_unhooked(lim, '_handle_external_liability_warning', limits_module._ORIG_HARD_LIMITS_HANDLE_EXT_WARN)
+            and not any(
+                i.get('role') == 'hedge_open' and i.get('reserved_hedge_authorized') is True
+                for i in intents
+            )
+        )
+        if can_ro:
+            prev_abort = lim._allow_ro_snap_write_abort
+            try:
+                lim._allow_ro_snap_write_abort = True
+                with store.read_snapshot():
+                    for intent in intents:
+                        self.check_order(intent)
+                    if post_check is not None:
+                        return post_check()
+                    return None
+            except limits_module._ReadSnapshotWriteNeeded:
+                pass
+            finally:
+                lim._allow_ro_snap_write_abort = prev_abort
+        for intent in intents:
+            self.check_order(intent)
+        if post_check is not None:
+            return post_check()
+        return None
+
     def _runtime_current(self):
         row = phase3_runtime(self.store, self.phase3_env)
         return (row.get('source') != 'invalid' and row['version'] == self.phase3_version
@@ -2201,12 +2242,16 @@ class Engine:
                 if config:
                     self.check_cached_volumes(instruments,config['values'])
                 with self._risk_journal(False):
-                    for intent in intents:
-                        self.check_order(intent)
-                # 在前置检查结束后取时，让最终定仓和收益复核共用同一时点和费率。
-                self._check_watch_epoch(pair)
+                    if hot:
+                        def _post_hot_release():
+                            self._check_watch_epoch(pair)
+                            return self._send_room(config, ordered)
+                        available = self._check_orders_in_ro_snapshot(intents, post_check=_post_hot_release)
+                    else:
+                        self._check_orders_in_ro_snapshot(intents)
+                        # 在前置检查结束后取时，让最终定仓和收益复核共用同一时点和费率。
+                        self._check_watch_epoch(pair)
                 if hot:
-                    available = self._send_room(config, ordered)
                     references = self.reference_snapshot(instruments)
                     prev_books = pair.get('last_books')
                     prev_sell_raw = json.dumps(prev_books[1], sort_keys=True) if isinstance(prev_books, list) and len(prev_books) == 2 else None

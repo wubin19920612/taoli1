@@ -11,109 +11,132 @@ import threading
 from tools.fill_sim.core import dec
 
 
+_OS_ENVIRON_TYPE = type(os.environ)
+_IS_POSIX_ENV = os.name == 'posix'
+_ENV_RAW_KEYS = {}
+_ENV_ZERO = b'0' if _IS_POSIX_ENV else '0'
+
+
+def _env_flag_ne_zero(name, default_on):
+    """动态读取布尔开关（兼容 patch.dict(os.environ)），避免高频热路径重复 UTF-8 编解码。"""
+    env = os.environ
+    if type(env) is _OS_ENVIRON_TYPE:
+        data = getattr(env, '_data', None)
+        if type(data) is dict:
+            raw_key = _ENV_RAW_KEYS.get(name)
+            if raw_key is None:
+                raw_key = name.encode('utf-8') if _IS_POSIX_ENV else name.upper()
+                _ENV_RAW_KEYS[name] = raw_key
+            raw = data.get(raw_key)
+            if raw is None:
+                return default_on
+            return raw != _ENV_ZERO
+    return env.get(name, '1' if default_on else '0') != '0'
+
+
 def stage1_perf_fast_path_enabled():
     """阶段 1 性能优化总开关（动态读取，默认开启；设 '0' 100% 退回基线行为）。"""
-    return os.environ.get('CROSSEX_STAGE1_PERF_FAST_PATH', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_STAGE1_PERF_FAST_PATH', True)
 
 
 def stage15_perf_fast_path_enabled():
     """阶段 1.5 尾延迟削峰总开关（动态读取，默认开启；设 '0' 100% 退回 6a328f0 基线行为）。"""
-    return os.environ.get('CROSSEX_STAGE15_PERF_FAST_PATH', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_STAGE15_PERF_FAST_PATH', True)
 
 
 def stage3_perf_fast_path_enabled():
     """阶段 3A CPU/唤醒优化总开关（动态读取，默认开启；设 '0' 100% 退回 7a31d7b 基线语义）。"""
-    return os.environ.get('CROSSEX_STAGE3_PERF_FAST_PATH', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_STAGE3_PERF_FAST_PATH', True)
 
 
 def stage3c_perf_fast_path_enabled():
     """阶段 3C 纯 Python 瘦身总开关（默认开启，受阶段 3A 总开关门控；设 '0' 100% 退回 0bc337d 语义）。"""
-    return stage3_perf_fast_path_enabled() and os.environ.get('CROSSEX_STAGE3C_PERF_FAST_PATH', '1') != '0'
+    return stage3_perf_fast_path_enabled() and _env_flag_ne_zero('CROSSEX_STAGE3C_PERF_FAST_PATH', True)
 
 
 def stage3d_perf_fast_path_enabled():
     """阶段 3D crossex-exec 深度降耗总开关（默认开启，受阶段 3A 总开关门控；设 '0' 秒级回退 3C 语义）。"""
-    return stage3_perf_fast_path_enabled() and os.environ.get('CROSSEX_STAGE3D_PERF_FAST_PATH', '1') != '0'
+    return stage3_perf_fast_path_enabled() and _env_flag_ne_zero('CROSSEX_STAGE3D_PERF_FAST_PATH', True)
 
 
 def send_latency_trim_enabled():
     """发单门禁延迟专项总闸：每次调用动态读取；'0' 时 100% 退回 0231fc9。"""
-    return os.environ.get('CROSSEX_SEND_LATENCY_TRIM', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_SEND_LATENCY_TRIM', True)
 
 
 def ioc_adaptive_pad_enabled():
     """主线①a INTENT 阶段自适应保护限价垫开关（默认 '1' 开启；设 '0' 退回固定 3bps）。"""
-    return os.environ.get('CROSSEX_IOC_ADAPTIVE_PAD', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_IOC_ADAPTIVE_PAD', True)
 
 
 def ioc_send_shrink_enabled():
     """主线①b stage='send' 写 SENT 前原子向下缩量开关（默认 '1' 开启；设 '0' 退回原路径）。"""
-    return os.environ.get('CROSSEX_IOC_SEND_SHRINK', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_IOC_SEND_SHRINK', True)
 
 
 def maker_prewal_release_enabled():
     """主线②a/②b maker_open 门禁前置、check_order 去重与零拷贝快照开关（默认 '1' 开启；设 '0' 退回基线）。"""
-    return os.environ.get('CROSSEX_MAKER_PREWAL_RELEASE', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_MAKER_PREWAL_RELEASE', True)
 
 
 def reconcile_batch_enabled():
     """主线②c 5s reconcile 三段合批开关（默认 '1' 开启；设 '0' 退回逐条写盘原路径）。"""
-    return os.environ.get('CROSSEX_RECONCILE_BATCH', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_RECONCILE_BATCH', True)
 
 
 def book_skew_diag_enabled():
     """主线③ open_book_skew_ms 滞后盘口内存分桶诊断开关（默认 '1' 开启；设 '0' 关计数且旁路 gate_lag 阈值）。"""
-    return os.environ.get('CROSSEX_BOOK_SKEW_DIAG', '1') != '0'
+    return _env_flag_ne_zero('CROSSEX_BOOK_SKEW_DIAG', True)
 
 
 def fast_txn_meta_readonly_enabled():
     """S1 事务内只读 meta 冻结缓存与私有 memo 复用开关（默认 '0' 关闭；设 '1' 开启）。"""
-    return os.environ.get('CROSSEX_FAST_TXN_META_READONLY', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_TXN_META_READONLY', False)
 
 
 def fast_income_readonly_enabled():
     """S2 _require_external_income 与 Maker 建单证明只读快照复用开关（默认 '0' 关闭；设 '1' 开启）。"""
-    return os.environ.get('CROSSEX_FAST_INCOME_READONLY', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_INCOME_READONLY', False)
 
 
 def fast_exposure_rows_enabled():
     """S3 内存非排除订单缓存直供 exposure_rows 与覆写分支开关（默认 '0' 关闭；设 '1' 开启）。"""
-    return os.environ.get('CROSSEX_FAST_EXPOSURE_ROWS', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_EXPOSURE_ROWS', False)
 
 
 def fast_exposure_delta_enabled():
     """S3B 增量敞口折叠索引开关（默认 '0' 关闭；设 '1' 开启，配 S3 回落与 1/20 影子自降）。"""
-    return os.environ.get('CROSSEX_FAST_EXPOSURE_DELTA', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_EXPOSURE_DELTA', False)
 
 
 def fast_journal_fp_enabled():
     """S4 journal_positions 白名单 journal_fill_fp 开关（默认 '0' 关闭；设 '1' 开启，严禁 split/identities 复用）。"""
-    return os.environ.get('CROSSEX_FAST_JOURNAL_FP', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_JOURNAL_FP', False)
 
 
 def fast_ownership_delta_enabled():
     """S5 _orders_crossex_identities_snapshot 与 _orders_contracts_snapshot 增量维护开关（默认 '0' 关闭；设 '1' 开启）。"""
-    return os.environ.get('CROSSEX_FAST_OWNERSHIP_DELTA', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_OWNERSHIP_DELTA', False)
 
 
 def fast_pair_read_ctx_enabled():
     """S6 双腿/同调用栈 PairReadCtx 只读输入复用开关（默认 '0' 关闭；设 '1' 开启，绝不跳过任何风控谓词）。"""
-    return os.environ.get('CROSSEX_FAST_PAIR_READ_CTX', '0') != '0'
+    return _env_flag_ne_zero('CROSSEX_FAST_PAIR_READ_CTX', False)
 
 
 def fast_clean_txn_probes_enabled():
     """CVR 阶段 2 模块 1：写前洁净门禁对齐、惰性冻结探针记忆、CTE 单键 Meta 缓存与 risk_settings 零深拷贝缓存（默认 '0'，受总闸统辖）。"""
-    return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_CLEAN_TXN_PROBES', '0') != '0'
+    return send_latency_trim_enabled() and _env_flag_ne_zero('CROSSEX_FAST_CLEAN_TXN_PROBES', False)
 
 
 def fast_orders_aux_delta_enabled():
     """CVR 阶段 2 模块 2：journal_positions S13 与 _usdc_max_order_ms S16 O(1) 增量索引（默认 '0'，受总闸统辖）。"""
-    return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_ORDERS_AUX_DELTA', '0') != '0'
+    return send_latency_trim_enabled() and _env_flag_ne_zero('CROSSEX_FAST_ORDERS_AUX_DELTA', False)
 
 
 def fast_exposure_override_enabled():
     """CVR 阶段 2 模块 3：override_intents / price_overrides S15 S3B 纯读投影与 S3 判空兜底（默认 '0'，受总闸统辖）。"""
-    return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_EXPOSURE_OVERRIDE', '0') != '0'
+    return send_latency_trim_enabled() and _env_flag_ne_zero('CROSSEX_FAST_EXPOSURE_OVERRIDE', False)
 
 
 def fast_io_lane_budget_enabled():
