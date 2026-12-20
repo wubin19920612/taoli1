@@ -111,6 +111,11 @@ def fast_orders_aux_delta_enabled():
     return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_ORDERS_AUX_DELTA', '0') != '0'
 
 
+def fast_exposure_override_enabled():
+    """CVR 阶段 2 模块 3：override_intents / price_overrides S15 S3B 纯读投影与 S3 判空兜底（默认 '0'，受总闸统辖）。"""
+    return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_EXPOSURE_OVERRIDE', '0') != '0'
+
+
 def fast_io_lane_budget_enabled():
     """S7 FastIO 单桶后台保留水位让路 + 前台有界等待可取消退票开关（默认 '0' 关闭；设 '1' 开启，速率/burst/429 联锁不变）。"""
     return os.environ.get('CROSSEX_FAST_IO_LANE_BUDGET', '0') != '0'

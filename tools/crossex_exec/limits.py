@@ -17,7 +17,7 @@ from . import position_values as position_values_module
 from . import program_risk as program_risk_module
 from . import settings as settings_module
 from ._parse import (MISSING, decimal_context_key, fast_clean_txn_probes_enabled,
-                     fast_exposure_delta_enabled,
+                     fast_exposure_delta_enabled, fast_exposure_override_enabled,
                      fast_exposure_rows_enabled, fast_orders_aux_delta_enabled,
                      fast_pair_read_ctx_enabled,
                      has_fill_evidence, method_unhooked, record_fast_path,
@@ -40,6 +40,7 @@ from .ownership import MAKER_RESERVED_PHASES, ProgramOwnership
 from .storage import (Store, _EXCLUDED_STATE_INDEXES,
                       _ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS,
                       _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS,
+                      _ORIG_STORE_CACHED_RAW_ORDERS_BY_CIDS,
                       _ORIG_STORE_EXPOSURE_ROWS,
                       _ORIG_STORE_GET_OPEN_SLOT, _ORIG_STORE_ITER_ORDERS,
                       _ORIG_STORE_ITER_ORDERS_READONLY, _ORIG_STORE_ITER_PAIRS,
@@ -768,19 +769,141 @@ class _ExposureIncrementalIndex:
                 idx.by_cid[cid] = (key, None)
         return idx
 
-    def snapshot_for_reservations(self, reservations):
+    def snapshot_for_reservations(self, reservations, overrides_by_cid=None):
+        if not overrides_by_cid:
+            positions = dict(self.positions)
+            pending_items = [item for _, item in self.pending_by_cid.values()]
+            covered = {}
+            if reservations:
+                zero = dec(0)
+                for pid in reservations:
+                    pod = self.opening_by_pair.get(pid)
+                    if not pod:
+                        continue
+                    for _rowid, leg, planned in pod.values():
+                        alloc = (pid, leg)
+                        covered[alloc] = covered.get(alloc, zero) + planned
+            return positions, pending_items, covered
+
+        # S15 零内部突变纯读投影（不修改 self 任何字段）
+        zero = dec(0)
         positions = dict(self.positions)
-        pending_items = [item for _, item in self.pending_by_cid.values()]
+        dirty_pos_keys = set()
+        ov_by_pos_key = {}
+        ov_pending = {}
+        ov_opening_by_pair = {}
+        for cid, (ov_rowid, fields) in overrides_by_cid.items():
+            prev = self.by_cid.get(cid)
+            old_pk = prev[0] if prev is not None else None
+            if old_pk is not None:
+                dirty_pos_keys.add(old_pk)
+            if fields is None:
+                if old_pk is not None:
+                    ov_by_pos_key.setdefault(old_pk, {})[cid] = None
+                ov_pending[cid] = None
+                continue
+            key, delta, upper, is_pending, planned, filled, limit, pair_id, leg, opening, ocid = fields
+            dirty_pos_keys.add(key)
+            if old_pk is not None and old_pk != key:
+                ov_by_pos_key.setdefault(old_pk, {})[cid] = None
+            ov_by_pos_key.setdefault(key, {})[cid] = (ov_rowid, delta, upper)
+            if is_pending:
+                rem = max(zero, planned - filled) * limit
+                if rem:
+                    ov_pending[cid] = (ov_rowid, (ocid, key, rem))
+                else:
+                    ov_pending[cid] = None
+            else:
+                ov_pending[cid] = None
+            if opening and pair_id is not None and reservations and pair_id in reservations:
+                ov_opening_by_pair.setdefault(pair_id, []).append((cid, ov_rowid, leg, planned))
+
+        # 1) positions：仅对受影响 dirty_pos_keys（通常 <=2）按 rowid 升序精确重算 (sum(delta), max(upper))
+        for pk in dirty_pos_keys:
+            repl_map = ov_by_pos_key.get(pk, {})
+            base_od = self.by_pos_key.get(pk)
+            qty = zero
+            price = zero
+            any_row = False
+            added = [
+                (r_cid, entry[0], entry[1], entry[2])
+                for r_cid, entry in repl_map.items()
+                if entry is not None and (base_od is None or r_cid not in base_od)
+            ]
+            if added:
+                added.sort(key=lambda x: x[1])
+            add_idx = 0
+            n_add = len(added)
+            if base_od:
+                for b_cid, (b_rowid, b_delta, b_upper) in base_od.items():
+                    while add_idx < n_add and added[add_idx][1] < b_rowid:
+                        _, _, a_delta, a_upper = added[add_idx]
+                        qty = qty + a_delta
+                        price = max(price, a_upper)
+                        any_row = True
+                        add_idx += 1
+                    if b_cid in repl_map:
+                        ov_e = repl_map[b_cid]
+                        if ov_e is not None:
+                            qty = qty + ov_e[1]
+                            price = max(price, ov_e[2])
+                            any_row = True
+                    else:
+                        qty = qty + b_delta
+                        price = max(price, b_upper)
+                        any_row = True
+            while add_idx < n_add:
+                _, _, a_delta, a_upper = added[add_idx]
+                qty = qty + a_delta
+                price = max(price, a_upper)
+                any_row = True
+                add_idx += 1
+            if any_row:
+                positions[pk] = (qty, price)
+            else:
+                positions.pop(pk, None)
+
+        # 2) pending_items (P1-4)：剥离 pending_by_cid 外层 rowid，单趟有序归并输出纯 3 元组 (ocid, key, rem)
+        new_pending = [
+            (ov_e[0], ov_e[1])
+            for cid, ov_e in ov_pending.items()
+            if ov_e is not None and cid not in self.pending_by_cid
+        ]
+        if new_pending:
+            new_pending.sort(key=lambda x: x[0])
+        np_idx = 0
+        n_np = len(new_pending)
+        pending_items = []
+        for p_cid, (p_rowid, p_item) in self.pending_by_cid.items():
+            while np_idx < n_np and new_pending[np_idx][0] < p_rowid:
+                pending_items.append(new_pending[np_idx][1])
+                np_idx += 1
+            if p_cid in ov_pending:
+                ov_e = ov_pending[p_cid]
+                if ov_e is not None:
+                    pending_items.append(ov_e[1])
+            else:
+                pending_items.append(p_item)
+        while np_idx < n_np:
+            pending_items.append(new_pending[np_idx][1])
+            np_idx += 1
+
+        # 3) covered (P1-4)：跳过 overrides_by_cid 中 cid 的旧值，再用覆写后新 planned 计入（杜绝双计）
         covered = {}
         if reservations:
-            zero = dec(0)
             for pid in reservations:
                 pod = self.opening_by_pair.get(pid)
-                if not pod:
-                    continue
-                for _rowid, leg, planned in pod.values():
-                    alloc = (pid, leg)
-                    covered[alloc] = covered.get(alloc, zero) + planned
+                if pod:
+                    for c_cid, (_rowid, leg, planned) in pod.items():
+                        if c_cid in overrides_by_cid:
+                            continue
+                        alloc = (pid, leg)
+                        covered[alloc] = covered.get(alloc, zero) + planned
+                ov_list = ov_opening_by_pair.get(pid)
+                if ov_list:
+                    for _cid, _rowid, leg, planned in ov_list:
+                        alloc = (pid, leg)
+                        covered[alloc] = covered.get(alloc, zero) + planned
         return positions, pending_items, covered
 
 
@@ -1726,8 +1849,23 @@ class HardLimits:
                                 if p.get('entry_mode') == 'maker_taker' and p.get('maker_phase') in MAKER_RESERVED_PHASES
                                 and p.get('maker_reservation') is not None}
             res_ids = tuple(sorted(reservations))
+            global _S3B_PROCESS_DISABLED
+            exp_override_on = fast_exposure_override_enabled()
+            s3b_on = fast_exposure_delta_enabled()
             fast_override = None
-            if price_overrides and len(price_overrides) == 1 and unhooked_orders and intent_ov is None:
+            # P1-4: S15 开启且 S3B 可用时旁路旧单条 fast_override，避免多余 store.order(ov_cid) SQL 与双重修补
+            bypass_old_fast_override = (
+                exp_override_on
+                and s3b_on
+                and not _S3B_PROCESS_DISABLED
+                and isinstance(self.store, Store)
+                and db is not None
+                and unhooked_orders
+                and method_unhooked(self.store, 'cached_raw_orders_by_cids', _ORIG_STORE_CACHED_RAW_ORDERS_BY_CIDS)
+            )
+            if (not bypass_old_fast_override
+                    and price_overrides and len(price_overrides) == 1
+                    and unhooked_orders and intent_ov is None):
                 ov_cid, ov_px = next(iter(price_overrides.items()))
                 cur_ov = self.store.order(ov_cid)
                 if cur_ov is None:
@@ -1767,10 +1905,18 @@ class HardLimits:
                 covered = dict(self._exposure_order_cache[3])
             else:
                 s3b_resolved = False
-                if not price_overrides and intent_ov is None and fast_exposure_delta_enabled():
-                    global _S3B_PROCESS_DISABLED
+                has_override = bool(price_overrides) or (intent_ov is not None)
+                if s3b_on and (not has_override or exp_override_on):
+                    target_ov_cids = set()
+                    if has_override:
+                        if intent_ov is not None:
+                            target_ov_cids.update(intent_ov[1].keys())
+                        if price_overrides:
+                            target_ov_cids.update(price_overrides.keys())
                     if _S3B_PROCESS_DISABLED:
                         record_fast_path('s3b_exposure_delta', 'fallback.process_disabled')
+                    elif has_override and len(target_ov_cids) > 64:
+                        record_fast_path('s15_exposure_override', 'fallback.too_many_overrides')
                     elif not (isinstance(self.store, Store)
                               and db is not None
                               and unhooked_orders
@@ -1783,7 +1929,10 @@ class HardLimits:
                               and method_unhooked(self.store, 'orders_delta_since',
                                                   _ORIG_STORE_ORDERS_DELTA_SINCE)
                               and method_unhooked(self.store, 'cached_exposure_raw_rows',
-                                                  _ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS)):
+                                                  _ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS)
+                              and (not has_override
+                                   or method_unhooked(self.store, 'cached_raw_orders_by_cids',
+                                                      _ORIG_STORE_CACHED_RAW_ORDERS_BY_CIDS))):
                         record_fast_path('s3b_exposure_delta', 'fallback.hooked')
                     else:
                         idx_cur = self._exposure_inc_index
@@ -1825,60 +1974,101 @@ class HardLimits:
                                     self._exposure_inc_index = rebuilt_idx
                                 idx_used = rebuilt_idx
                             if idx_used is not None:
-                                positions, pending_items, covered = idx_used.snapshot_for_reservations(reservations)
-                                self._s3b_call_count += 1
-                                if was_incremental:
-                                    record_fast_path('s3b_exposure_delta', 'hit')
-                                else:
-                                    record_fast_path('s3b_exposure_delta', 'rebuild')
-                                # 1/20 灰度影子全量校验：任一字段不一致立即告警并在本进程内永久自降禁用 S3B
-                                if self._s3b_call_count % _S3B_SHADOW_INTERVAL == 0 and was_incremental:
-                                    ref_ver, ref_raw_rows = self.store.cached_exposure_raw_rows()
-                                    if ref_ver == cur_ver_5 and ref_raw_rows is not None:
-                                        ref_positions, ref_pending, ref_covered = {}, [], {}
-                                        for _, r_raw in ref_raw_rows:
-                                            r_fields = exp_decode_s3b(r_raw)
-                                            if r_fields is None:
+                                overrides_by_cid = None
+                                override_ready = True
+                                if has_override:
+                                    raw_by_cid = self.store.cached_raw_orders_by_cids(cur_ver_5, target_ov_cids)
+                                    if raw_by_cid is None:
+                                        record_fast_path('s15_exposure_override', 'fallback.raw_by_cid_unavailable')
+                                        override_ready = False
+                                    else:
+                                        overrides_by_cid = {}
+                                        for ov_cid, (ov_rowid, raw_val) in raw_by_cid.items():
+                                            o = json.loads(raw_val, object_pairs_hook=_no_dup_pairs, parse_float=str)
+                                            if o.get('state') in ('SHADOW', 'UNSENT'):
+                                                overrides_by_cid[ov_cid] = (ov_rowid, None)
                                                 continue
-                                            r_k, r_d, r_u, r_p, r_pl, r_f, r_l, r_pid, r_leg, r_op, r_cid = r_fields
-                                            rq, rp = ref_positions.get(r_k, (zero, zero))
-                                            ref_positions[r_k] = (rq + r_d, max(rp, r_u))
-                                            if r_op and r_pid in reservations:
-                                                r_alloc = (r_pid, r_leg)
-                                                ref_covered[r_alloc] = ref_covered.get(r_alloc, zero) + r_pl
-                                            if r_p:
-                                                r_rem = max(zero, r_pl - r_f) * r_l
-                                                if r_rem:
-                                                    ref_pending.append((r_cid, r_k, r_rem))
-                                        if (positions != ref_positions
-                                                or pending_items != ref_pending
-                                                or covered != ref_covered):
-                                            _S3B_PROCESS_DISABLED = True
-                                            self._exposure_inc_index = None
-                                            record_fast_path('s3b_exposure_delta', 'fallback.shadow_mismatch_disabled')
-                                            logging.getLogger(__name__).error(
-                                                's3b_exposure_delta_shadow_mismatch_disabled ver=%s', cur_ver_5,
-                                            )
-                                            try:
-                                                self.store.defer_event(
-                                                    'EXPOSURE_DELTA_SHADOW_MISMATCH',
-                                                    dict(ver=list(cur_ver_5)),
+                                            o = _apply_intent_override(o)
+                                            if price_overrides:
+                                                ov_px = price_overrides.get(ov_cid)
+                                                if ov_px is None:
+                                                    ov_px = price_overrides.get(o.get('cid'))
+                                                if ov_px is not None:
+                                                    o = dict(o, price=str(max(dec(o['price']), ov_px)))
+                                            overrides_by_cid[ov_cid] = (ov_rowid, _exposure_fields(o))
+                                if override_ready:
+                                    positions, pending_items, covered = idx_used.snapshot_for_reservations(
+                                        reservations, overrides_by_cid=overrides_by_cid,
+                                    )
+                                    self._s3b_call_count += 1
+                                    if was_incremental:
+                                        record_fast_path('s3b_exposure_delta', 'hit')
+                                    else:
+                                        record_fast_path('s3b_exposure_delta', 'rebuild')
+                                    if has_override:
+                                        record_fast_path('s15_exposure_override', 'hit')
+                                    # 1/20 灰度影子全量校验：任一字段不一致立即告警并在本进程内永久自降禁用 S3B
+                                    if self._s3b_call_count % _S3B_SHADOW_INTERVAL == 0 and was_incremental:
+                                        ref_ver, ref_raw_rows = self.store.cached_exposure_raw_rows()
+                                        if ref_ver == cur_ver_5 and ref_raw_rows is not None:
+                                            ref_positions, ref_pending, ref_covered = {}, [], {}
+                                            for r_row_cid, r_raw in ref_raw_rows:
+                                                if has_override:
+                                                    r_o = json.loads(r_raw, object_pairs_hook=_no_dup_pairs, parse_float=str)
+                                                    if r_o.get('state') in ('SHADOW', 'UNSENT'):
+                                                        continue
+                                                    r_o = _apply_intent_override(r_o)
+                                                    if price_overrides:
+                                                        r_ov = price_overrides.get(r_row_cid)
+                                                        if r_ov is None:
+                                                            r_ov = price_overrides.get(r_o.get('cid'))
+                                                        if r_ov is not None:
+                                                            r_o = dict(r_o, price=str(max(dec(r_o['price']), r_ov)))
+                                                    r_fields = _exposure_fields(r_o)
+                                                else:
+                                                    r_fields = exp_decode_s3b(r_raw)
+                                                if r_fields is None:
+                                                    continue
+                                                r_k, r_d, r_u, r_p, r_pl, r_f, r_l, r_pid, r_leg, r_op, r_cid = r_fields
+                                                rq, rp = ref_positions.get(r_k, (zero, zero))
+                                                ref_positions[r_k] = (rq + r_d, max(rp, r_u))
+                                                if r_op and r_pid in reservations:
+                                                    r_alloc = (r_pid, r_leg)
+                                                    ref_covered[r_alloc] = ref_covered.get(r_alloc, zero) + r_pl
+                                                if r_p:
+                                                    r_rem = max(zero, r_pl - r_f) * r_l
+                                                    if r_rem:
+                                                        ref_pending.append((r_cid, r_k, r_rem))
+                                            if (positions != ref_positions
+                                                    or pending_items != ref_pending
+                                                    or covered != ref_covered):
+                                                _S3B_PROCESS_DISABLED = True
+                                                self._exposure_inc_index = None
+                                                record_fast_path('s3b_exposure_delta', 'fallback.shadow_mismatch_disabled')
+                                                logging.getLogger(__name__).error(
+                                                    's3b_exposure_delta_shadow_mismatch_disabled ver=%s', cur_ver_5,
                                                 )
-                                            except Exception:
-                                                pass
-                                            positions, pending_items, covered = ref_positions, ref_pending, ref_covered
-                                if can_cache_orders and cache_key is not None and self.store.orders_version() == ver:
-                                    prev = self._exposure_order_cache
-                                    if prev is None or ver >= prev[0][0]:
-                                        self._exposure_order_cache = (
-                                            cache_key, dict(positions), tuple(pending_items), dict(covered),
-                                        )
-                                s3b_resolved = True
+                                                try:
+                                                    self.store.defer_event(
+                                                        'EXPOSURE_DELTA_SHADOW_MISMATCH',
+                                                        dict(ver=list(cur_ver_5)),
+                                                    )
+                                                except Exception:
+                                                    pass
+                                                positions, pending_items, covered = ref_positions, ref_pending, ref_covered
+                                    if (not has_override and can_cache_orders
+                                            and cache_key is not None and self.store.orders_version() == ver):
+                                        prev = self._exposure_order_cache
+                                        if prev is None or ver >= prev[0][0]:
+                                            self._exposure_order_cache = (
+                                                cache_key, dict(positions), tuple(pending_items), dict(covered),
+                                            )
+                                    s3b_resolved = True
                 if not s3b_resolved:
                     if price_overrides or intent_ov is not None:
                         db = getattr(self.store, 'db', None)
                         def _iter_overridden():
-                            if db is not None and unhooked_iter_orders and intent_ov is None:
+                            if db is not None and unhooked_iter_orders and (intent_ov is None or exp_override_on):
                                 if fast_exposure_rows_enabled():
                                     if (isinstance(self.store, Store)
                                             and unhooked_exp_rows
@@ -1892,11 +2082,14 @@ class HardLimits:
                                                 o = json.loads(raw_val, object_pairs_hook=_no_dup_pairs, parse_float=str)
                                                 if o.get('state') in ('SHADOW', 'UNSENT'):
                                                     continue
-                                                ov = price_overrides.get(row_cid)
-                                                if ov is None:
-                                                    ov = price_overrides.get(o.get('cid'))
-                                                if ov is not None:
-                                                    o = dict(o, price=str(max(dec(o['price']), ov)))
+                                                # P0-1: 先执行 _apply_intent_override(o) 再给 price_overrides 判空守卫
+                                                o = _apply_intent_override(o)
+                                                if price_overrides:
+                                                    ov = price_overrides.get(row_cid)
+                                                    if ov is None:
+                                                        ov = price_overrides.get(o.get('cid'))
+                                                    if ov is not None:
+                                                        o = dict(o, price=str(max(dec(o['price']), ov)))
                                                 yield _exposure_fields(o)
                                             return
                                         record_fast_path('s3_exposure_rows', 'fallback.override_cache_unavailable')
@@ -1911,11 +2104,14 @@ class HardLimits:
                                     o = json.loads(raw_val, object_pairs_hook=_no_dup_pairs, parse_float=str)
                                     if o.get('state') in ('SHADOW', 'UNSENT'):
                                         continue
-                                    ov = price_overrides.get(row_cid)
-                                    if ov is None:
-                                        ov = price_overrides.get(o.get('cid'))
-                                    if ov is not None:
-                                        o = dict(o, price=str(max(dec(o['price']), ov)))
+                                    # P0-1: 先执行 _apply_intent_override(o) 再给 price_overrides 判空守卫
+                                    o = _apply_intent_override(o)
+                                    if price_overrides:
+                                        ov = price_overrides.get(row_cid)
+                                        if ov is None:
+                                            ov = price_overrides.get(o.get('cid'))
+                                        if ov is not None:
+                                            o = dict(o, price=str(max(dec(o['price']), ov)))
                                     yield _exposure_fields(o)
                             else:
                                 for o in self.store.iter_orders(exclude_states=('SHADOW', 'UNSENT')):

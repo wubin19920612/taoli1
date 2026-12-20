@@ -26,6 +26,7 @@ from ._parse import (
     coerce_pos_float,
     fast_clean_txn_probes_enabled,
     fast_exposure_delta_enabled,
+    fast_exposure_override_enabled,
     fast_exposure_rows_enabled,
     fast_journal_fp_enabled,
     fast_orders_aux_delta_enabled,
@@ -292,12 +293,13 @@ class _NonExcludedOrdersCache:
 
 
 def _orders_cache_store_raw() -> bool:
-    """仅在 S3/S3B/S5/S13/S16 任一快路径启用时在非排除订单缓存中保留原始 JSON 字符串，关开关零额外内存开销。"""
+    """仅在 S3/S3B/S5/S13/S16/S15 任一快路径启用时在非排除订单缓存中保留原始 JSON 字符串，关开关零额外内存开销。"""
     return (
         fast_exposure_rows_enabled()
         or fast_exposure_delta_enabled()
         or fast_ownership_delta_enabled()
         or fast_orders_aux_delta_enabled()
+        or fast_exposure_override_enabled()
     )
 _EXPECTED_ORDERS_TRIGGER_SQL = {
     name: _normalize_trigger_sql(sql)
@@ -4591,6 +4593,7 @@ class Store(PublicStore):
                 or fast_exposure_delta_enabled()
                 or fast_ownership_delta_enabled()
                 or fast_orders_aux_delta_enabled()
+                or fast_exposure_override_enabled()
             )
             if not cvr_orders_on and cache is None:
                 self._journal_fill_fp_seq += 1
@@ -4768,6 +4771,7 @@ class Store(PublicStore):
                 or fast_exposure_delta_enabled()
                 or fast_ownership_delta_enabled()
                 or fast_orders_aux_delta_enabled()
+                or fast_exposure_override_enabled()
             )
             if not cvr_orders_on and cache is None:
                 self._journal_fill_fp_seq += 1
@@ -5268,6 +5272,38 @@ class Store(PublicStore):
                 cache.rev_epoch,
             )
             return ver, cache.raw_snapshot
+
+    def cached_raw_orders_by_cids(self, expected_ver, cids):
+        """S15 只读按 CID 精确查询非排除订单缓存的 (rowid, raw_str)；版本不一致、缺 raw 或超 64 上限返回 None。"""
+        if expected_ver is None or len(expected_ver) != 5:
+            return None
+        cids_tuple = tuple(cids)
+        if len(cids_tuple) > 64:
+            return None
+        with self.lock:
+            self._ensure_not_poisoned()
+            if self.closed:
+                return None
+            cache = self._non_excluded_orders_cache
+            if cache is None or not cache.has_raw:
+                return None
+            cur_ver = (
+                cache.orders_rev,
+                cache.data_version,
+                cache.schema_version,
+                cache.temp_schema_version,
+                cache.rev_epoch,
+            )
+            if cur_ver != expected_ver:
+                return None
+            out = {}
+            for cid in cids_tuple:
+                entry = cache.rows_by_cid.get(cid)
+                if entry is not None:
+                    if entry[3] is None:
+                        return None
+                    out[cid] = (entry[0], entry[3])
+            return out
 
     def orders_delta_since(self, from_ver, from_cache_gen=None):
         """S3B/S5 只读增量接口：返回 (cur_ver, cur_cache_gen, deltas_or_None, rowid_raw_rows_or_None, snap_or_None)。
@@ -6766,6 +6802,7 @@ _ORIG_STORE_UNIVERSE_DECISIONS_SNAPSHOT = Store.universe_decisions_snapshot
 _ORIG_STORE_SYMBOL_MAPPINGS_SNAPSHOT = Store.symbol_mappings_snapshot
 _ORIG_STORE_GET_OPEN_SLOT = Store.get_open_slot
 _ORIG_STORE_CACHED_EXPOSURE_RAW_ROWS = Store.cached_exposure_raw_rows
+_ORIG_STORE_CACHED_RAW_ORDERS_BY_CIDS = Store.cached_raw_orders_by_cids
 _ORIG_STORE_ORDERS_DELTA_SINCE = Store.orders_delta_since
 _ORIG_STORE_JOURNAL_FILL_FP = Store.journal_fill_fp
 _ORIG_STORE_META_REVISIONS_PROBE = Store.meta_revisions_probe
