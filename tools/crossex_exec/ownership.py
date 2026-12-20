@@ -45,6 +45,7 @@ from .storage import (
     _ORIG_STORE_READ_META_REVISION,
     _ORIG_STORE_SAVE_ORDER,
     _ORIG_STORE_TABLE_CACHE_VERSION_LOCKED,
+    can_commit_orders_delta,
     orders_fast_guard_ok,
     readonly_non_excluded_orders,
 )
@@ -284,22 +285,12 @@ class _OrdersCrossexIdsDeltaState:
 
 
 def _can_commit_ownership_delta(store, cur_ver, prev_state):
-    db = getattr(store, 'db', None)
-    if db is None:
-        return False
-    clean_ctx = (
-        (not db.in_transaction)
-        or (hasattr(store, '_in_clean_read_snapshot') and store._in_clean_read_snapshot())
-        or (hasattr(store, '_in_clean_prewrite_txn') and store._in_clean_prewrite_txn())
+    return can_commit_orders_delta(
+        store,
+        cur_ver,
+        prev_state.ver if prev_state is not None else None,
+        allow_clean_prewrite=True,
     )
-    if not clean_ctx:
-        return False
-    if prev_state is not None:
-        if cur_ver[1] < prev_state.ver[1]:
-            return False
-        if prev_state.ver[1:] == cur_ver[1:] and cur_ver[0] < prev_state.ver[0]:
-            return False
-    return True
 
 
 def _orders_contracts_snapshot(store):

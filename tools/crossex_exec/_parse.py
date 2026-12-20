@@ -101,6 +101,11 @@ def fast_pair_read_ctx_enabled():
     return os.environ.get('CROSSEX_FAST_PAIR_READ_CTX', '0') != '0'
 
 
+def fast_clean_txn_probes_enabled():
+    """CVR 阶段 2 模块 1：写前洁净门禁对齐、惰性冻结探针记忆、CTE 单键 Meta 缓存与 risk_settings 零深拷贝缓存（默认 '0'，受总闸统辖）。"""
+    return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_CLEAN_TXN_PROBES', '0') != '0'
+
+
 def fast_io_lane_budget_enabled():
     """S7 FastIO 单桶后台保留水位让路 + 前台有界等待可取消退票开关（默认 '0' 关闭；设 '1' 开启，速率/burst/429 联锁不变）。"""
     return os.environ.get('CROSSEX_FAST_IO_LANE_BUDGET', '0') != '0'

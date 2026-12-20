@@ -16,7 +16,8 @@ from . import ownership as ownership_module
 from . import position_values as position_values_module
 from . import program_risk as program_risk_module
 from . import settings as settings_module
-from ._parse import (MISSING, decimal_context_key, fast_exposure_delta_enabled,
+from ._parse import (MISSING, decimal_context_key, fast_clean_txn_probes_enabled,
+                     fast_exposure_delta_enabled,
                      fast_exposure_rows_enabled, fast_pair_read_ctx_enabled,
                      has_fill_evidence, method_unhooked, record_fast_path,
                      risk_decimal_context, send_latency_trim_enabled,
@@ -50,6 +51,7 @@ from .storage import (Store, _EXCLUDED_STATE_INDEXES,
                       _ORIG_STORE_META_READONLY, _ORIG_STORE_PAIRS_VERSION_FAST,
                       _ORIG_STORE_ACTIVE_PAIRS_RO, _ORIG_STORE_JOURNAL_FP_VERSION,
                       _SUSPECT_DUP_STATE_SQL,
+                      can_commit_orders_delta,
                       orders_fast_guard_ok)
 
 _ORIG_PROGRAM_OWNERSHIP_SPLIT = ProgramOwnership.split
@@ -109,6 +111,16 @@ _EQUITY_META_KEYS = (
     'runtime_config',
 )
 _NOTIONALS_META_KEYS = ('program_crash_claims', 'external_contracts')
+_CHECK_ORDER_META_KEYS = _EQUITY_META_KEYS + (
+    'state',
+    'stop_locks',
+    'flatten_requested',
+    'position_mismatch',
+    'stop_reason',
+    'open_slot',
+    'account_snapshot',
+)
+_CHECK_ORDER_META_KEYS_SET = frozenset(_CHECK_ORDER_META_KEYS)
 
 
 def active_pair_read_ctx(store=None):
@@ -132,6 +144,7 @@ class PairReadCtx:
         '_proof_cache',
         '_notionals_cache',
         '_equity_key', '_equity_res', '_equity_fx_now',
+        '_warmed_meta_keys',
     )
 
     def __init__(self, store, account_cache, clock):
@@ -147,12 +160,20 @@ class PairReadCtx:
         self._equity_key = None
         self._equity_res = None
         self._equity_fx_now = None
+        self._warmed_meta_keys = False
 
     def _probe_meta(self, keys):
         store = self.store
         if not (isinstance(store, Store)
                 and method_unhooked(store, 'meta_revisions_probe', _ORIG_STORE_META_REVISIONS_PROBE)):
             return None
+        if (fast_clean_txn_probes_enabled()
+                and not self._warmed_meta_keys
+                and all(k in _CHECK_ORDER_META_KEYS_SET for k in keys)):
+            warm = store.meta_revisions_probe(_CHECK_ORDER_META_KEYS)
+            if warm is not None:
+                self._warmed_meta_keys = True
+                return store.meta_revisions_probe(keys)
         return store.meta_revisions_probe(keys)
 
     def _probe_pairs(self):
@@ -1178,15 +1199,24 @@ class HardLimits:
         db = getattr(self.store, 'db', None)
         if db is None:
             return
-        cur_ver = db.execute(
-            "SELECT coalesce((SELECT rev FROM table_revision WHERE name=?), 0)", (table,),
-        ).fetchone()[0]
+        cur_ver = None
+        clean_probes_on = fast_clean_txn_probes_enabled()
+        if clean_probes_on and isinstance(self.store, Store):
+            cur_ver = self.store.frozen_table_rev(table)
+        if cur_ver is None:
+            cur_ver = db.execute(
+                "SELECT coalesce((SELECT rev FROM table_revision WHERE name=?), 0)", (table,),
+            ).fetchone()[0]
         cached_ver = self._orders_clean_ver if table == 'orders' else self._pairs_clean_ver
-        # 已提交版本仅在非写事务/只读快照下写入缓存；写事务内表未改动时 rev 必与已提交版本一致，只读命中严格等价且无回滚污染风险。
+        # 已提交版本仅在非写事务/只读快照/（模块 1 开启时的洁净写前事务）下写入缓存；写事务内表未改动时 rev 必与已提交版本一致，只读命中严格等价且无回滚污染风险。
         if cached_ver == cur_ver:
             return
-        can_cache = (not db.in_transaction) or (
-            hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
+        can_cache = (
+            (not db.in_transaction)
+            or (hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot())
+            or (clean_probes_on
+                and hasattr(self.store, '_in_clean_prewrite_txn')
+                and self.store._in_clean_prewrite_txn())
         )
         idx_spec = _EXCLUDED_STATE_INDEXES.get((table, tuple(excluded_states)))
         if idx_spec is not None:
@@ -1456,12 +1486,19 @@ class HardLimits:
             if unhooked_iter_pairs:
                 self._ensure_table_states_clean('pairs', ('CLOSED', 'SHADOW', 'SKIPPED'))
             zero = dec(0)
+            clean_probes_on = fast_clean_txn_probes_enabled()
             if db is not None and unhooked_iter_pairs:
-                pairs_ver = db.execute(
-                    "SELECT coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0)"
-                ).fetchone()[0]
-                can_cache_pairs = (not db.in_transaction) or (
-                    hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
+                pairs_ver = self.store.frozen_table_rev('pairs') if (clean_probes_on and isinstance(self.store, Store)) else None
+                if pairs_ver is None:
+                    pairs_ver = db.execute(
+                        "SELECT coalesce((SELECT rev FROM table_revision WHERE name='pairs'), 0)"
+                    ).fetchone()[0]
+                can_cache_pairs = (
+                    (not db.in_transaction)
+                    or (hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot())
+                    or (clean_probes_on
+                        and hasattr(self.store, '_in_clean_prewrite_txn')
+                        and self.store._in_clean_prewrite_txn())
                 )
                 if (self._active_pairs_res_cache is not None
                         and self._active_pairs_res_cache[0] == pairs_ver):
@@ -1503,11 +1540,17 @@ class HardLimits:
             unhooked_orders_ver = method_unhooked(self.store, 'orders_version', _ORIG_STORE_ORDERS_VERSION)
             can_cache_orders = False
             if db is not None and unhooked_orders and unhooked_orders_ver and not price_overrides and intent_ov is None:
-                ver = db.execute(
-                    "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0)"
-                ).fetchone()[0]
-                can_cache_orders = (not db.in_transaction) or (
-                    hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot()
+                ver = self.store.frozen_table_rev('orders') if (clean_probes_on and isinstance(self.store, Store)) else None
+                if ver is None:
+                    ver = db.execute(
+                        "SELECT coalesce((SELECT rev FROM table_revision WHERE name='orders'), 0)"
+                    ).fetchone()[0]
+                can_cache_orders = (
+                    (not db.in_transaction)
+                    or (hasattr(self.store, '_in_clean_read_snapshot') and self.store._in_clean_read_snapshot())
+                    or (clean_probes_on
+                        and hasattr(self.store, '_in_clean_prewrite_txn')
+                        and self.store._in_clean_prewrite_txn())
                 )
             elif unhooked_orders and not price_overrides and intent_ov is None:
                 ver = self.store.orders_version()
@@ -1548,13 +1591,11 @@ class HardLimits:
                         if cur_ver_5 is None:
                             record_fast_path('s3b_exposure_delta', 'fallback.cache_unavailable')
                         else:
-                            can_commit_idx = (
-                                (not db.in_transaction
-                                 or (hasattr(self.store, '_in_clean_read_snapshot')
-                                     and self.store._in_clean_read_snapshot()))
-                                and (idx_cur is None
-                                     or idx_cur.ver[1:] != cur_ver_5[1:]
-                                     or cur_ver_5[0] >= idx_cur.ver[0])
+                            can_commit_idx = can_commit_orders_delta(
+                                self.store,
+                                cur_ver_5,
+                                idx_cur.ver if idx_cur is not None else None,
+                                allow_clean_prewrite=clean_probes_on,
                             )
                             exp_decode_s3b = _active_journal_exposure()
                             idx_used = None

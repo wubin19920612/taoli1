@@ -24,6 +24,7 @@ from ._parse import (
     PlannerBaselineRow,
     coerce_nonneg_float,
     coerce_pos_float,
+    fast_clean_txn_probes_enabled,
     fast_exposure_delta_enabled,
     fast_exposure_rows_enabled,
     fast_journal_fp_enabled,
@@ -99,6 +100,32 @@ _ORDER_FP_HARMLESS_STATES = frozenset(('INTENT', 'SENT', 'ACK', 'UNKNOWN', 'SHAD
 _NON_EXCLUDED_ORDERS_EXCLUDED = frozenset(('SHADOW', 'UNSENT'))
 _NON_EXCLUDED_ORDERS_MAX_ROWS = 4096
 _NON_EXCLUDED_ORDERS_MAX_BYTES = 16 * 1024 * 1024
+_HOT_META_REV_PREFETCH_KEYS = (
+    'external_contracts',
+    'account_snapshot',
+    'account_equity_baseline',
+    'account_equity_current',
+    'liabilities',
+    'liability_attribution',
+    'external_income',
+    'account_snapshot_version',
+    'account_snapshot_error',
+    'external_attribution_revision',
+    'equity_baseline_revision',
+    'program_funding_ownership',
+    'external_liability_active',
+    'external_liability_allowances',
+    'program_crash_claims',
+    'usdc_liability_zero_at',
+    'runtime_config',
+    'state',
+    'stop_locks',
+    'flatten_requested',
+    'position_mismatch',
+    'stop_reason',
+    'open_slot',
+)
+_HOT_META_REV_PREFETCH_SET = frozenset(_HOT_META_REV_PREFETCH_KEYS)
 _TXN_ORDER_OPS_MAX = 16
 _JSON_SCALAR_TYPES = (str, int, float, bool, type(None))
 
@@ -1240,6 +1267,9 @@ class Store(PublicStore):
         self._ro_cache = {}
         self._ro_frozen_cache = {}
         self._meta_probe_cache = {}
+        self._meta_key_rev_cache = {}
+        self._meta_key_rev_ctx = None
+        self._frozen_probe_memo = {}
         self._baseline_planner_cache = None
         self._baseline_planner_cache_ver = None
         self._baseline_planner_cache_epoch = 0
@@ -1623,6 +1653,9 @@ class Store(PublicStore):
             self._ro_cache.clear()
             self._ro_frozen_cache.clear()
             self._meta_probe_cache.clear()
+            self._meta_key_rev_cache.clear()
+            self._meta_key_rev_ctx = None
+            self._frozen_probe_memo.clear()
             self._baseline_planner_cache = None
             self._baseline_planner_cache_ver = None
             self._txn_baseline_planner_ops = None
@@ -1654,6 +1687,9 @@ class Store(PublicStore):
         self._ro_frozen_cache.clear()
         self._txn_ro_frozen_memo.clear()
         self._meta_probe_cache.clear()
+        self._meta_key_rev_cache.clear()
+        self._meta_key_rev_ctx = None
+        self._frozen_probe_memo.clear()
         self._journal_fill_fp_ctx = None
         self._baseline_planner_cache = None
         self._baseline_planner_cache_ver = None
@@ -1684,6 +1720,9 @@ class Store(PublicStore):
     def _safe_rollback_or_poison_locked(self):
         """统一回滚封装：ROLLBACK 异常或结束后仍处于事务中，立即隔离连接并向上传播。"""
         self._meta_probe_cache.clear()
+        self._meta_key_rev_cache.clear()
+        self._meta_key_rev_ctx = None
+        self._frozen_probe_memo.clear()
         if not self.db.in_transaction:
             return
         try:
@@ -1835,6 +1874,9 @@ class Store(PublicStore):
         self._review_reads.clear()
         self._review_reads_epoch = None
         self._review_cache_epoch = None
+        self._frozen_probe_memo.clear()
+        self._meta_key_rev_cache.clear()
+        self._meta_key_rev_ctx = None
 
     def _observe_hint_data_version_locked(self, dv: int):
         """推进独立 _hint_seen_data_version 水位：仅首次观测到新外连 dv 时清 active_pairs 缓存并推进一次计数。"""
@@ -2134,6 +2176,8 @@ class Store(PublicStore):
                 yield not in_outer_tx
             finally:
                 self._read_snapshot_depth -= 1
+                if self._read_snapshot_depth == 0 and not self._in_store_txn:
+                    self._frozen_probe_memo.clear()
                 self._deferred_snapshot_events = None
                 owns_tx = self._read_snap_owns_tx
                 self._read_snap_owns_tx = False
@@ -2218,9 +2262,13 @@ class Store(PublicStore):
                     self._non_excluded_orders_cache = None
                     self._txn_ro_frozen_memo.clear()
                     self._meta_probe_cache.clear()
+                    self._meta_key_rev_cache.clear()
+                    self._meta_key_rev_ctx = None
+                    self._frozen_probe_memo.clear()
                     self._txn_fill_fp_harmless = False
                     raise
                 return
+            self._frozen_probe_memo.clear()
             self._txn_baseline_dirty = False
             self._txn_meta_dirty = set()
             self._txn_ro_frozen_memo = {}
@@ -2244,16 +2292,29 @@ class Store(PublicStore):
             self.db.execute('BEGIN IMMEDIATE')
             self._in_store_txn = True
             committed = False
+            rb_had_orders_ops = False
+            rb_txn_accounted = False
             try:
                 yield
                 self.db.execute('COMMIT')
                 committed = True
             except BaseException as exc:
+                rb_had_orders_ops = bool(
+                    self._txn_order_ops or self._txn_standalone_order_op or self._txn_fp_harmless_inc
+                )
+                rb_txn_accounted = (
+                    self._trusted_write_depth == 0
+                    and self._txn_start_changes == self._accounted_total_changes
+                    and (self.db.total_changes - self._txn_start_changes) == self._txn_trusted_changes
+                )
                 self._invalidate_review_on_write_locked()
                 self._ro_cache.clear()
                 self._ro_frozen_cache.clear()
                 self._txn_ro_frozen_memo.clear()
                 self._meta_probe_cache.clear()
+                self._meta_key_rev_cache.clear()
+                self._meta_key_rev_ctx = None
+                self._frozen_probe_memo.clear()
                 self._baseline_planner_cache = None
                 self._baseline_planner_cache_ver = None
                 self._baseline_planner_cache_epoch += 1
@@ -2344,6 +2405,7 @@ class Store(PublicStore):
             finally:
                 txn_meta_dirty = self._txn_meta_dirty
                 self._in_store_txn = False
+                self._frozen_probe_memo.clear()
                 self._txn_baseline_dirty = False
                 self._txn_meta_dirty = set()
                 self._txn_ro_frozen_memo.clear()
@@ -2452,9 +2514,22 @@ class Store(PublicStore):
                     self._pending_audit_events.extend(post_events)
                 if not self._rollback_poisoned:
                     self._drain_pending_audit_events()
+                # P1-6: 非 orders 受控事务回滚后恢复触发器 schema 水位，防止后续 read_snapshot 连环重扫 sqlite_master。
+                if (not committed
+                        and fast_clean_txn_probes_enabled()
+                        and not rb_had_orders_ops
+                        and rb_txn_accounted
+                        and not self._rollback_poisoned
+                        and not self.db.in_transaction):
+                    self._rebaseline_fp_hwm_after_epoch_bump_locked()
 
     def _meta_cache_schema_locked(self):
         """校验 main/TEMP 触发器及同名遮蔽完整性并返回 (schema_ver, temp_schema_ver)；任一异常立即失效 _ro_cache 返回 None。"""
+        if fast_clean_txn_probes_enabled() and self._frozen_probe_key_locked() is not None:
+            hdr = self._ensure_frozen_header_locked(in_ro_snap=self._in_clean_read_snapshot())
+            if hdr is None:
+                return None
+            return (hdr[4], hdr[5])
         try:
             sv_row = self.db.execute("PRAGMA main.schema_version").fetchone()
             tsv_row = self.db.execute("PRAGMA temp.schema_version").fetchone()
@@ -2790,6 +2865,215 @@ class Store(PublicStore):
                 self._expected_fp_harmless_rev = fp_harmless_rev
         return self._orders_rev_epoch
 
+    def _frozen_probe_key_locked(self):
+        """CVR 阶段 2 模块 1：在洁净只读快照或全归账受控 Store.transaction() 内返回探针记忆绑定键，否则返回 None。"""
+        if (not fast_clean_txn_probes_enabled()
+                or self.closed
+                or self._rollback_poisoned
+                or not self.db.in_transaction):
+            return None
+        if self._in_clean_read_snapshot():
+            if self.db.total_changes != self._accounted_total_changes:
+                return None
+            return (False, True, self.db.total_changes, self._local_write_seq, self._orders_rev_epoch)
+        if (self._in_store_txn
+                and not self._txn_orders_cache_tainted
+                and self._trusted_write_depth == 0
+                and self._txn_start_changes == self._accounted_total_changes
+                and (self.db.total_changes - self._txn_start_changes) == self._txn_trusted_changes):
+            return (True, False, self.db.total_changes, self._local_write_seq, self._orders_rev_epoch)
+        return None
+
+    def _ensure_frozen_header_locked(self, *, in_ro_snap):
+        """锁内惰性冻结探针头：完整校验触发器与 HWM 后按 fkey 缓存 (orders_rev, fp_rev, pairs_rev, dv, sv, tsv, rev_epoch)。"""
+        fkey = self._frozen_probe_key_locked()
+        if fkey is None:
+            return None
+        bucket = self._frozen_probe_memo.get(fkey)
+        if bucket is not None and 'header' in bucket:
+            return bucket['header']
+        if self._data_version_auth_denied_until:
+            if time.monotonic() < self._data_version_auth_denied_until:
+                return None
+            self._data_version_auth_denied_until = 0.0
+        try:
+            row = self.db.execute(
+                "SELECT (SELECT count(*) FROM main.table_revision WHERE name='orders'),"
+                " (SELECT rev FROM main.table_revision WHERE name='orders'),"
+                " (SELECT count(*) FROM main.table_revision WHERE name='orders_fp_harmless'),"
+                " (SELECT rev FROM main.table_revision WHERE name='orders_fp_harmless'),"
+                " (SELECT count(*) FROM main.table_revision WHERE name='pairs'),"
+                " (SELECT rev FROM main.table_revision WHERE name='pairs'),"
+                " (SELECT count(*) FROM main.table_revision),"
+                " (SELECT count(name) FROM main.table_revision),"
+                " (SELECT data_version FROM pragma_data_version),"
+                " (SELECT schema_version FROM pragma_schema_version)"
+            ).fetchone()
+            temp_row = self.db.execute("PRAGMA temp.schema_version").fetchone()
+        except sqlite3.DatabaseError as err:
+            if self._is_auth_denied_error(err):
+                self._data_version_auth_denied_until = time.monotonic() + 1.0
+            self._ro_cache.clear()
+            self._meta_probe_cache.clear()
+            self._meta_key_rev_cache.clear()
+            self._meta_key_rev_ctx = None
+            self._frozen_probe_memo.clear()
+            return None
+        if row is None or len(row) != 10 or temp_row is None or len(temp_row) != 1:
+            return None
+        (ord_cnt, ord_rev, fp_cnt, fp_rev, pairs_cnt, pairs_rev_raw,
+         total_rev_cnt, named_rev_cnt, data_ver, schema_ver) = row
+        temp_schema_ver = temp_row[0]
+        if (type(ord_cnt) is not int or type(fp_cnt) is not int or type(pairs_cnt) is not int
+                or type(total_rev_cnt) is not int or type(named_rev_cnt) is not int
+                or total_rev_cnt != named_rev_cnt
+                or type(data_ver) is not int or type(schema_ver) is not int
+                or type(temp_schema_ver) is not int):
+            return None
+        if ord_cnt == 0:
+            orders_rev = 0
+        elif ord_cnt == 1 and type(ord_rev) is int:
+            orders_rev = ord_rev
+        else:
+            return None
+        if fp_cnt == 0:
+            fp_harmless_rev = 0
+        elif fp_cnt == 1 and type(fp_rev) is int:
+            fp_harmless_rev = fp_rev
+        else:
+            return None
+        if pairs_cnt == 0:
+            pairs_rev = 0
+        elif pairs_cnt == 1 and type(pairs_rev_raw) is int:
+            pairs_rev = pairs_rev_raw
+        else:
+            return None
+        reuse_ok = (
+            send_latency_trim_enabled()
+            and stage1_perf_fast_path_enabled()
+            and self._trigger_cache_reuse_ok_locked()
+        )
+        try:
+            if not self._orders_triggers_intact_locked(
+                schema_ver, temp_schema_ver, allow_trusted_txn_cache=reuse_ok
+            ):
+                self._meta_probe_cache.clear()
+                self._meta_key_rev_cache.clear()
+                self._meta_key_rev_ctx = None
+                self._frozen_probe_memo.clear()
+                return None
+        except sqlite3.DatabaseError:
+            self._frozen_probe_memo.clear()
+            return None
+        in_clean_prewrite = self._in_clean_prewrite_txn()
+        if in_ro_snap or in_clean_prewrite:
+            rev_epoch = self._observe_orders_revs_locked(
+                orders_rev, fp_harmless_rev, data_ver, schema_ver, temp_schema_ver,
+                in_ro_snap=in_ro_snap,
+            )
+        elif self._orders_cache_clean_in_txn_locked():
+            ctx = (data_ver, schema_ver, temp_schema_ver)
+            if (self._orders_rev_hwm_ctx == ctx
+                    and self._expected_fp_harmless_rev is not None
+                    and orders_rev == self._orders_rev_hwm
+                    and fp_harmless_rev == self._expected_fp_harmless_rev
+                    and fp_harmless_rev >= self._fp_harmless_hwm
+                    and fp_harmless_rev <= orders_rev):
+                rev_epoch = self._orders_rev_epoch
+            else:
+                rev_epoch = None
+        else:
+            rev_epoch = None
+        hdr = (orders_rev, fp_harmless_rev, pairs_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch)
+        fkey_post = self._frozen_probe_key_locked()
+        if fkey_post is not None:
+            if len(self._frozen_probe_memo) >= 4:
+                self._frozen_probe_memo.clear()
+            b = self._frozen_probe_memo.get(fkey_post)
+            if b is None:
+                b = {}
+                self._frozen_probe_memo[fkey_post] = b
+            b['header'] = hdr
+        return hdr
+
+    def _probe_meta_keys_cte_locked(self, keys, dv, sv, tsv, *, in_txn, in_ro_snap):
+        """单键缓存 _meta_key_rev_cache（<=64 键）+ CTE LEFT JOIN 单 SQL 查回缺失键，严格保真已删键 rev。"""
+        meta_ctx = (dv, sv, tsv, self._local_write_seq, self.db.total_changes, in_txn, in_ro_snap)
+        if self._meta_key_rev_ctx != meta_ctx:
+            self._meta_key_rev_ctx = meta_ctx
+            self._meta_key_rev_cache.clear()
+        key_cache = self._meta_key_rev_cache
+        missing = tuple(dict.fromkeys(k for k in keys if k not in key_cache))
+        if missing:
+            if (not key_cache
+                    and in_txn
+                    and fast_clean_txn_probes_enabled()
+                    and all(k in _HOT_META_REV_PREFETCH_SET for k in missing)):
+                dirty = self._txn_meta_dirty
+                missing = tuple(dict.fromkeys((
+                    *missing,
+                    *(k for k in _HOT_META_REV_PREFETCH_KEYS if k not in dirty),
+                )))
+            vals_sql = ','.join('(?)' for _ in missing)
+            rows = self.db.execute(
+                f'WITH req(k) AS (VALUES {vals_sql}) '
+                'SELECT req.k, (r.rowid IS NOT NULL), r.rev, (m.key IS NOT NULL) '
+                'FROM req '
+                'LEFT JOIN main.meta_revision r ON r.key = req.k '
+                'LEFT JOIN main.meta m ON m.key = req.k',
+                missing,
+            ).fetchall()
+            if len(rows) != len(missing):
+                return None
+            fetched = {}
+            for r in rows:
+                if len(r) != 4:
+                    return None
+                rk, r_has, r_rev, m_has = r
+                if type(rk) is not str or m_has not in (0, 1) or r_has not in (0, 1):
+                    return None
+                if r_has == 0:
+                    if r_rev is not None:
+                        return None
+                    rev_num = 0
+                else:
+                    if type(r_rev) is not int:
+                        return None
+                    rev_num = r_rev
+                fetched[rk] = (rev_num, bool(m_has))
+            if len(fetched) != len(missing) or any(k not in fetched for k in missing):
+                return None
+            if len(fetched) <= 64:
+                if len(key_cache) + len(fetched) > 64:
+                    key_cache.clear()
+                key_cache.update(fetched)
+                return tuple(key_cache[k] for k in keys)
+            return tuple(key_cache[k] if k in key_cache else fetched[k] for k in keys)
+        return tuple(key_cache[k] for k in keys)
+
+    def frozen_table_rev(self, name):
+        """CVR 阶段 2 模块 1：若冻结探针头已校验且表在当前上下文洁净，O(1) 返回 orders/pairs revision，否则 None。"""
+        if name not in ('orders', 'pairs') or not fast_clean_txn_probes_enabled():
+            return None
+        with self.lock:
+            fkey = self._frozen_probe_key_locked()
+            if fkey is None:
+                return None
+            if (name == 'pairs' and self.db.in_transaction
+                    and not self._in_clean_read_snapshot()
+                    and not self._in_clean_prewrite_txn()):
+                return None
+            if (name == 'orders' and self.db.in_transaction
+                    and not self._in_clean_read_snapshot()
+                    and not self._in_clean_prewrite_txn()
+                    and not self._orders_cache_clean_in_txn_locked()):
+                return None
+            bucket = self._frozen_probe_memo.get(fkey)
+            if bucket is None or 'header' not in bucket:
+                return None
+            hdr = bucket['header']
+            return hdr[0] if name == 'orders' else hdr[2]
+
     def _orders_version_tuple_locked(self, *, subtract_fp_harmless):
         """内部统一 orders 版本探针（调用方已持 self.lock）：返回 5 元组或 None。"""
         self._ensure_not_poisoned()
@@ -2797,6 +3081,16 @@ class Store(PublicStore):
             return None
         in_ro_snap = self._in_clean_read_snapshot()
         in_clean_prewrite = self._in_clean_prewrite_txn()
+        if (fast_clean_txn_probes_enabled()
+                and self.db.in_transaction
+                and (in_ro_snap or in_clean_prewrite or self._orders_cache_clean_in_txn_locked())
+                and self._frozen_probe_key_locked() is not None):
+            hdr = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
+            if hdr is None or hdr[6] is None:
+                return None
+            orders_rev, fp_harmless_rev, _pairs_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch = hdr
+            first = (orders_rev - fp_harmless_rev) if subtract_fp_harmless else orders_rev
+            return (first, data_ver, schema_ver, temp_schema_ver, rev_epoch)
         if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
             if not self._orders_cache_clean_in_txn_locked():
                 return None
@@ -2878,6 +3172,18 @@ class Store(PublicStore):
         in_clean_prewrite = self._in_clean_prewrite_txn()
         if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
             return None
+        if (fast_clean_txn_probes_enabled()
+                and name in ('orders', 'pairs')
+                and self._frozen_probe_key_locked() is not None):
+            hdr = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
+            if hdr is None:
+                return None
+            rev = hdr[0] if name == 'orders' else hdr[2]
+            data_ver, sv, tsv = hdr[3], hdr[4], hdr[5]
+            unaccounted = self.db.total_changes - self._accounted_total_changes
+            if in_ro_snap and (data_ver != self._last_data_version or unaccounted != 0):
+                return None
+            return (rev, data_ver, sv, tsv, unaccounted)
         if self._data_version_auth_denied_until:
             if time.monotonic() < self._data_version_auth_denied_until:
                 return None
@@ -2930,6 +3236,17 @@ class Store(PublicStore):
         if self._review_cache_valid_locked():
             versions = self._orders_pairs_versions_locked(review=True)
             return versions[0] if name == 'orders' else versions[1]
+        if fast_clean_txn_probes_enabled() and name in ('orders', 'pairs'):
+            fkey = self._frozen_probe_key_locked()
+            if fkey is not None:
+                bucket = self._frozen_probe_memo.get(fkey)
+                if bucket is not None and 'header' in bucket:
+                    hdr = bucket['header']
+                    if (not self.db.in_transaction
+                            or self._in_clean_read_snapshot()
+                            or self._in_clean_prewrite_txn()
+                            or (name == 'orders' and self._orders_cache_clean_in_txn_locked())):
+                        return hdr[0] if name == 'orders' else hdr[2]
         if name == 'orders':
             return self._orders_rev_locked()
         row = self.db.execute('SELECT rev FROM table_revision WHERE name=?', (name,)).fetchone()
@@ -2978,7 +3295,22 @@ class Store(PublicStore):
             return self.meta_with_revision(key)[0]
         with self.lock:
             self._ensure_not_poisoned()
-            if self.db.in_transaction and not self._in_clean_read_snapshot():
+            in_ro_snap = self._in_clean_read_snapshot()
+            if (fast_clean_txn_probes_enabled()
+                    and self.db.in_transaction
+                    and (in_ro_snap or (self._in_store_txn and key not in self._txn_meta_dirty))
+                    and self._frozen_probe_key_locked() is not None
+                    and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                    and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                    and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)):
+                hdr = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
+                if hdr is not None and (not in_ro_snap or hdr[3] == self._last_data_version):
+                    res = self._probe_meta_keys_cte_locked(
+                        (key,), hdr[3], hdr[4], hdr[5], in_txn=True, in_ro_snap=in_ro_snap,
+                    )
+                    if res is not None:
+                        return res[0]
+            if self.db.in_transaction and not in_ro_snap:
                 return None
             cache_key = (key, _RAW_META_CACHE)
             review = self._review_cache_valid_locked()
@@ -3026,40 +3358,64 @@ class Store(PublicStore):
                 return None
             if clean_ro and self.db.total_changes != self._accounted_total_changes:
                 return None
-            if self._data_version_auth_denied_until:
-                if time.monotonic() < self._data_version_auth_denied_until:
+            use_cte_fast = fast_clean_txn_probes_enabled()
+            hdr = None
+            if use_cte_fast and self._frozen_probe_key_locked() is not None:
+                hdr = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
+                if hdr is None:
                     return None
-                self._data_version_auth_denied_until = 0.0
-            try:
-                probe_row = self.db.execute(
-                    'SELECT (SELECT data_version FROM pragma_data_version),'
-                    ' (SELECT schema_version FROM pragma_schema_version)'
-                ).fetchone()
-                temp_row = self.db.execute('PRAGMA temp.schema_version').fetchone()
-            except sqlite3.DatabaseError as err:
-                if self._is_auth_denied_error(err):
-                    self._data_version_auth_denied_until = time.monotonic() + 1.0
-                self._ro_cache.clear()
-                self._meta_probe_cache.clear()
-                return None
-            if (probe_row is None or len(probe_row) != 2
-                    or temp_row is None or len(temp_row) != 1):
-                self._ro_cache.clear()
-                self._meta_probe_cache.clear()
-                return None
-            dv, sv = probe_row
-            tsv = temp_row[0]
-            if type(dv) is not int or type(sv) is not int or type(tsv) is not int:
-                self._ro_cache.clear()
-                self._meta_probe_cache.clear()
-                return None
-            schema_key = (sv, tsv)
-            if not self._meta_triggers_intact_locked(sv, tsv):
-                self._meta_probe_cache.clear()
-                return None
+                dv, sv, tsv = hdr[3], hdr[4], hdr[5]
+                schema_key = (sv, tsv)
+            else:
+                if self._data_version_auth_denied_until:
+                    if time.monotonic() < self._data_version_auth_denied_until:
+                        return None
+                    self._data_version_auth_denied_until = 0.0
+                try:
+                    probe_row = self.db.execute(
+                        'SELECT (SELECT data_version FROM pragma_data_version),'
+                        ' (SELECT schema_version FROM pragma_schema_version)'
+                    ).fetchone()
+                    temp_row = self.db.execute('PRAGMA temp.schema_version').fetchone()
+                except sqlite3.DatabaseError as err:
+                    if self._is_auth_denied_error(err):
+                        self._data_version_auth_denied_until = time.monotonic() + 1.0
+                    self._ro_cache.clear()
+                    self._meta_probe_cache.clear()
+                    self._meta_key_rev_cache.clear()
+                    self._meta_key_rev_ctx = None
+                    return None
+                if (probe_row is None or len(probe_row) != 2
+                        or temp_row is None or len(temp_row) != 1):
+                    self._ro_cache.clear()
+                    self._meta_probe_cache.clear()
+                    self._meta_key_rev_cache.clear()
+                    self._meta_key_rev_ctx = None
+                    return None
+                dv, sv = probe_row
+                tsv = temp_row[0]
+                if type(dv) is not int or type(sv) is not int or type(tsv) is not int:
+                    self._ro_cache.clear()
+                    self._meta_probe_cache.clear()
+                    self._meta_key_rev_cache.clear()
+                    self._meta_key_rev_ctx = None
+                    return None
+                schema_key = (sv, tsv)
+                if not self._meta_triggers_intact_locked(sv, tsv):
+                    self._meta_probe_cache.clear()
+                    self._meta_key_rev_cache.clear()
+                    self._meta_key_rev_ctx = None
+                    return None
             if in_ro_snap and dv != self._last_data_version:
                 return None
             in_txn = bool(self.db.in_transaction)
+            if use_cte_fast:
+                result_revs = self._probe_meta_keys_cte_locked(
+                    keys, dv, sv, tsv, in_txn=in_txn, in_ro_snap=in_ro_snap,
+                )
+                if result_revs is None:
+                    return None
+                return (dv, schema_key, result_revs)
             cache_key = (
                 keys, dv, sv, tsv,
                 self._local_write_seq, self.db.total_changes, in_txn, in_ro_snap,
@@ -3155,21 +3511,34 @@ class Store(PublicStore):
                             if denied_until:
                                 self._data_version_auth_denied_until = 0.0
                             probe = None
-                            try:
-                                probe = self.db.execute(
-                                    'SELECT coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0),'
-                                    ' (SELECT 1 FROM main.meta WHERE key=?),'
-                                    ' (SELECT data_version FROM pragma_data_version)',
-                                    (key, key),
-                                ).fetchone()
-                            except sqlite3.DatabaseError as err:
-                                if self._is_auth_denied_error(err):
-                                    self._data_version_auth_denied_until = time.monotonic() + 1.0
-                                probe = None
-                            if (probe is not None and len(probe) == 3
-                                    and type(probe[0]) is int and type(probe[2]) is int):
-                                version = (probe[0], probe[1] is not None)
-                                data_ver = probe[2]
+                            version = None
+                            data_ver = None
+                            if fast_clean_txn_probes_enabled() and self._frozen_probe_key_locked() is not None:
+                                hdr_m = self._ensure_frozen_header_locked(in_ro_snap=False)
+                                if hdr_m is not None:
+                                    res_m = self._probe_meta_keys_cte_locked(
+                                        (key,), hdr_m[3], hdr_m[4], hdr_m[5], in_txn=True, in_ro_snap=False,
+                                    )
+                                    if res_m is not None:
+                                        version = res_m[0]
+                                        data_ver = hdr_m[3]
+                            if version is None:
+                                try:
+                                    probe = self.db.execute(
+                                        'SELECT coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0),'
+                                        ' (SELECT 1 FROM main.meta WHERE key=?),'
+                                        ' (SELECT data_version FROM pragma_data_version)',
+                                        (key, key),
+                                    ).fetchone()
+                                except sqlite3.DatabaseError as err:
+                                    if self._is_auth_denied_error(err):
+                                        self._data_version_auth_denied_until = time.monotonic() + 1.0
+                                    probe = None
+                                if (probe is not None and len(probe) == 3
+                                        and type(probe[0]) is int and type(probe[2]) is int):
+                                    version = (probe[0], probe[1] is not None)
+                                    data_ver = probe[2]
+                            if version is not None and data_ver is not None:
                                 if not version[1]:
                                     self._txn_ro_frozen_memo[key] = ((version, data_ver), _META_MISSING)
                                     record_fast_path('s1_txn_meta', 'hit')
@@ -3179,6 +3548,16 @@ class Store(PublicStore):
                                     if cached_view is not None and cached_view[0] == version:
                                         record_fast_path('s1_txn_meta', 'hit')
                                         return None, cached_view[1], True
+                                    if fast_clean_txn_probes_enabled():
+                                        cached_raw = self._ro_cache.get((key, _RAW_META_CACHE))
+                                        if cached_raw is not None and cached_raw[0] == version:
+                                            val_raw = cached_raw[1]
+                                            if val_raw is _META_MISSING:
+                                                record_fast_path('s1_txn_meta', 'hit')
+                                                return None, default, True
+                                            if val_raw is None or type(val_raw) in _IMMUTABLE_SCALAR_TYPES:
+                                                record_fast_path('s1_txn_meta', 'hit')
+                                                return None, val_raw, True
                                 memo_entry = self._txn_ro_frozen_memo.get(key)
                                 if memo_entry is not None and memo_entry[0] == (version, data_ver):
                                     record_fast_path('s1_txn_meta', 'hit')
@@ -3203,6 +3582,58 @@ class Store(PublicStore):
                             record_fast_path('s1_txn_meta', 'fallback.probe_failed')
                     else:
                         record_fast_path('s1_txn_meta', f'fallback.{fb_reason}')
+                elif (copy_value
+                        and fast_clean_txn_probes_enabled()
+                        and self._in_store_txn
+                        and key not in PUBLIC_KEYS
+                        and key not in self._txn_meta_dirty
+                        and self._frozen_probe_key_locked() is not None
+                        and method_unhooked(self, 'meta', _ORIG_STORE_META)
+                        and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                        and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                        and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                        and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                        and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
+                    hdr_c = self._ensure_frozen_header_locked(in_ro_snap=False)
+                    if hdr_c is not None:
+                        res_c = self._probe_meta_keys_cte_locked(
+                            (key,), hdr_c[3], hdr_c[4], hdr_c[5], in_txn=True, in_ro_snap=False,
+                        )
+                        if res_c is not None:
+                            version_c = res_c[0]
+                            data_ver_c = hdr_c[3]
+                            if not version_c[1]:
+                                self._txn_ro_frozen_memo[key] = ((version_c, data_ver_c), _META_MISSING)
+                                return None, default, True
+                            if data_ver_c == self._last_data_version:
+                                cached_c = self._ro_cache.get((key, _RAW_META_CACHE))
+                                if cached_c is not None and cached_c[0] == version_c:
+                                    val_c = cached_c[1]
+                                    if val_c is _META_MISSING:
+                                        return None, default, True
+                                    if val_c is None or type(val_c) in _IMMUTABLE_SCALAR_TYPES:
+                                        return None, val_c, True
+                                    return None, deepcopy(val_c), True
+                            memo_c = self._txn_ro_frozen_memo.get(key)
+                            if memo_c is not None and memo_c[0] == (version_c, data_ver_c):
+                                val_c = memo_c[1]
+                                if val_c is _META_MISSING:
+                                    return None, default, True
+                                if val_c is None or type(val_c) in _IMMUTABLE_SCALAR_TYPES:
+                                    return None, val_c, True
+                                return None, deepcopy(val_c), True
+                            row_c = self.db.execute('SELECT value FROM main.meta WHERE key=?', (key,)).fetchone()
+                            if row_c is None:
+                                self._txn_ro_frozen_memo[key] = ((version_c, data_ver_c), _META_MISSING)
+                                return None, default, True
+                            val_c = json.loads(row_c[0])
+                            if val_c is None or type(val_c) in _IMMUTABLE_SCALAR_TYPES:
+                                self._txn_ro_frozen_memo[key] = ((version_c, data_ver_c), val_c)
+                                return None, val_c, True
+                            frozen_c = freeze_json_strict(val_c)
+                            if frozen_c is not None:
+                                self._txn_ro_frozen_memo[key] = ((version_c, data_ver_c), frozen_c)
+                            return None, val_c, True
                 row = self.db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
                 val = json.loads(row[0]) if row else default
                 if not copy_value and row and val is not None and type(val) not in _IMMUTABLE_SCALAR_TYPES:
@@ -3216,12 +3647,30 @@ class Store(PublicStore):
             if review and cache_key in self._review_reads:
                 version = self._review_reads[cache_key]
             else:
-                probe = self.db.execute(
-                    'SELECT coalesce((SELECT rev FROM meta_revision WHERE key=?), 0),'
-                    ' (SELECT 1 FROM meta WHERE key=?)',
-                    (key, key),
-                ).fetchone()
-                version = (probe[0], probe[1] is not None)
+                version = None
+                if (in_ro_snap
+                        and fast_clean_txn_probes_enabled()
+                        and self._frozen_probe_key_locked() is not None
+                        and method_unhooked(self, 'meta', _ORIG_STORE_META)
+                        and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                        and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                        and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                        and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                        and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
+                    hdr_r = self._ensure_frozen_header_locked(in_ro_snap=True)
+                    if hdr_r is not None and hdr_r[3] == self._last_data_version:
+                        res_r = self._probe_meta_keys_cte_locked(
+                            (key,), hdr_r[3], hdr_r[4], hdr_r[5], in_txn=True, in_ro_snap=True,
+                        )
+                        if res_r is not None:
+                            version = res_r[0]
+                if version is None:
+                    probe = self.db.execute(
+                        'SELECT coalesce((SELECT rev FROM meta_revision WHERE key=?), 0),'
+                        ' (SELECT 1 FROM meta WHERE key=?)',
+                        (key, key),
+                    ).fetchone()
+                    version = (probe[0], probe[1] is not None)
                 if review:
                     self._review_reads[cache_key] = version
             if version == known_rev:
@@ -3340,6 +3789,11 @@ class Store(PublicStore):
 
     # Admission only. Never publish these contracts to the ownership journal.
     def get_open_slot(self):
+        if (fast_clean_txn_probes_enabled()
+                and method_unhooked(self, 'meta', _ORIG_STORE_META)
+                and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)):
+            return self.cached_meta('open_slot')
         return self.meta('open_slot')
 
     def set_open_slot(self, slot):
@@ -3370,6 +3824,18 @@ class Store(PublicStore):
             return self.read_public(key,default)
         with self.lock:
             self._ensure_not_poisoned()
+            if (fast_clean_txn_probes_enabled()
+                    and self.db.in_transaction
+                    and key not in self._txn_meta_dirty
+                    and method_unhooked(self, 'meta', _ORIG_STORE_META)
+                    and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                    and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                    and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                    and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                    and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
+                fkey = self._frozen_probe_key_locked()
+                if fkey is not None and 'header' in self._frozen_probe_memo.get(fkey, ()):
+                    return self._read_meta_revision(key, None, default, copy_value=True)[1]
             row = self.db.execute('SELECT value FROM main.meta WHERE key=?',(key,)).fetchone()
             return json.loads(row[0]) if row else default
 
@@ -3772,6 +4238,22 @@ class Store(PublicStore):
     def order(self, cid):
         with self.lock:
             self._ensure_not_poisoned()
+            if fast_clean_txn_probes_enabled() and method_unhooked(self, 'order', _ORIG_STORE_ORDER):
+                fkey = self._frozen_probe_key_locked()
+                if fkey is not None:
+                    bucket = self._frozen_probe_memo.get(fkey)
+                    hdr = bucket.get('header') if bucket is not None else None
+                    if hdr is not None and hdr[6] is not None:
+                        cache = self._non_excluded_orders_cache
+                        if (cache is not None
+                                and cache.orders_rev == hdr[0]
+                                and cache.data_version == hdr[3]
+                                and cache.schema_version == hdr[4]
+                                and cache.temp_schema_version == hdr[5]
+                                and cache.rev_epoch == hdr[6]):
+                            entry = cache.rows_by_cid.get(cid)
+                            if entry is not None:
+                                return _safe_json_loads(entry[3]) if entry[3] is not None else deepcopy(entry[1])
             row = self.db.execute('SELECT value FROM orders WHERE cid=?',(cid,)).fetchone()
             return _safe_json_loads(row[0]) if row else None
 
@@ -4384,6 +4866,26 @@ class Store(PublicStore):
                 return None
             in_ro_snap = self._in_clean_read_snapshot()
             in_clean_prewrite = self._in_clean_prewrite_txn()
+            if (fast_clean_txn_probes_enabled()
+                    and self.db.in_transaction
+                    and (in_ro_snap or in_clean_prewrite or self._orders_cache_clean_in_txn_locked())
+                    and self._frozen_probe_key_locked() is not None):
+                hdr_ord = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
+                if hdr_ord is None or hdr_ord[6] is None:
+                    return None
+                cur_rev, _cur_fp_rev, _, cur_dv, cur_sv, cur_tsv, cur_epoch = hdr_ord
+                cache = self._non_excluded_orders_cache
+                if (cache is not None
+                        and cache.orders_rev == cur_rev
+                        and cache.data_version == cur_dv
+                        and cache.schema_version == cur_sv
+                        and cache.temp_schema_version == cur_tsv
+                        and cache.rev_epoch == cur_epoch):
+                    if cache.snapshot is None:
+                        cache.snapshot = tuple(entry[1] for entry in cache.rows_by_cid.values())
+                    return cache.snapshot
+                if not in_ro_snap and not in_clean_prewrite:
+                    return None
             if self.db.in_transaction and not in_ro_snap and not in_clean_prewrite:
                 if not self._orders_cache_clean_in_txn_locked():
                     return None
@@ -5419,6 +5921,23 @@ class Store(PublicStore):
 
     def get_pair(self, pair_id):
         with self.lock:
+            if fast_clean_txn_probes_enabled() and method_unhooked(self, 'get_pair', _ORIG_STORE_GET_PAIR):
+                fkey = self._frozen_probe_key_locked()
+                if fkey is not None:
+                    bucket = self._frozen_probe_memo.get(fkey)
+                    if bucket is not None and 'header' in bucket:
+                        pm = bucket.get('pairs')
+                        if pm is not None and pair_id in pm:
+                            raw = pm[pair_id]
+                            return _safe_json_loads(raw) if raw is not None else None
+                        row = self.db.execute('SELECT value FROM pairs WHERE id=?', (pair_id,)).fetchone()
+                        raw = row[0] if row else None
+                        if pm is None:
+                            pm = {}
+                            bucket['pairs'] = pm
+                        if len(pm) < 16:
+                            pm[pair_id] = raw
+                        return _safe_json_loads(raw) if raw is not None else None
             row = self.db.execute('SELECT value FROM pairs WHERE id=?', (pair_id,)).fetchone()
             return _safe_json_loads(row[0]) if row else None
 
@@ -5443,6 +5962,15 @@ class Store(PublicStore):
         if review_valid:
             epoch = self._review_cache_epoch
             ver_key = (epoch[0], epoch[1], epoch[2])
+        elif fast_clean_txn_probes_enabled() and self._frozen_probe_key_locked() is not None:
+            hdr_ap = self._ensure_frozen_header_locked(in_ro_snap=in_ro_snap)
+            if hdr_ap is None:
+                return None
+            dv = hdr_ap[3]
+            self._observe_hint_data_version_locked(dv)
+            if in_ro_snap and dv != self._last_data_version:
+                return None
+            ver_key = (dv, self.db.total_changes, self._local_write_seq)
         else:
             try:
                 dv_row = self.db.execute('PRAGMA data_version').fetchone()
@@ -5959,6 +6487,8 @@ _ORIG_STORE_ITER_ORDERS_IMPL = Store._iter_orders_impl
 _ORIG_STORE_ITER_ORDERS_READONLY = Store.iter_orders_readonly
 _ORIG_STORE_CACHED_NON_EXCLUDED_ORDERS = Store._cached_non_excluded_orders_snapshot
 _ORIG_STORE_ITER_PAIRS = Store.iter_pairs
+_ORIG_STORE_PAIR = Store.pair
+_ORIG_STORE_GET_PAIR = Store.get_pair
 _ORIG_STORE_PAIRS = Store.pairs
 _ORIG_STORE_ACTIVE_PAIRS_RO = Store.active_pairs_ro
 _ORIG_STORE_PAGES = Store._pages
@@ -5978,6 +6508,31 @@ _ORIG_STORE_INST_COOLDOWNS = Store.instrument_cooldowns
 _ORIG_STORE_READ_SNAPSHOT = Store.read_snapshot
 _ORIG_STORE_READ_META_REVISION = getattr(Store, '_read_meta_revision', None)
 _ORIG_STORE_BASELINE_REVISION = Store.baseline_revision
+
+
+def can_commit_orders_delta(store, cur_ver, prev_ver=None, *, allow_clean_prewrite=True):
+    """统一校验 orders 增量索引是否允许写回缓存：非写事务/洁净只读快照/（可选）洁净写前事务，且 (data_ver, rev_epoch, orders_rev) 单调不倒退。"""
+    db = getattr(store, 'db', None)
+    if db is None or cur_ver is None or len(cur_ver) != 5:
+        return False
+    clean_ctx = (
+        (not db.in_transaction)
+        or (hasattr(store, '_in_clean_read_snapshot') and store._in_clean_read_snapshot())
+        or (allow_clean_prewrite
+            and hasattr(store, '_in_clean_prewrite_txn')
+            and store._in_clean_prewrite_txn())
+    )
+    if not clean_ctx:
+        return False
+    if prev_ver is not None:
+        # cur_ver = (orders_rev, data_ver, schema_ver, temp_schema_ver, rev_epoch)
+        if cur_ver[1] < prev_ver[1]:
+            return False
+        if cur_ver[4] < prev_ver[4]:
+            return False
+        if prev_ver[1:] == cur_ver[1:] and cur_ver[0] < prev_ver[0]:
+            return False
+    return True
 
 
 def orders_fast_guard_ok(store):

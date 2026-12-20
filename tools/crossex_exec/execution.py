@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import chain
 from tools.fill_sim.core import dec
-from ._parse import NONTERMINAL, ioc_send_shrink_enabled, send_latency_trim_enabled
+from ._parse import NONTERMINAL, fast_clean_txn_probes_enabled, ioc_send_shrink_enabled, send_latency_trim_enabled
 from .adapters import _extract_venue_rejection, validate_intent
 from .transport import APIError, Transport, try_reserve_batch
 from .stops import StopLocks
@@ -51,6 +51,8 @@ class Executor:
         self._cancel_unknown_state = {}
         self._pending_pair_resize = None
         self._active_pair_shrink = None
+        self._pending_pair_update = None
+        self._defer_pair_write = False
 
     def order(self,cid):
         with self.lock:
@@ -188,7 +190,12 @@ class Executor:
                     self._pending_pair_resize = None
                     prev_pair_shrink = getattr(self, '_active_pair_shrink', None)
                     self._active_pair_shrink = pair_shrink_enabled
+                    prev_pending_pair_update = getattr(self, '_pending_pair_update', None)
+                    prev_defer_pair_write = getattr(self, '_defer_pair_write', False)
+                    self._pending_pair_update = None
+                    self._defer_pair_write = fast_clean_txn_probes_enabled() and bool(self.batch_sent())
                     pending_resize = None
+                    pending_pair_update = None
                     eff = intents
                     try:
                         with self.store.transaction() if self.batch_sent() else nullcontext():
@@ -203,6 +210,8 @@ class Executor:
                                     self.check_pair(intents)
                                 cand_resize = self._pending_pair_resize
                                 self._pending_pair_resize = None
+                                cand_pair_update = self._pending_pair_update
+                                self._pending_pair_update = None
                                 if cand_resize is not None:
                                     valid_resize = (
                                         pair_shrink_enabled
@@ -231,11 +240,18 @@ class Executor:
                                              intent_quantity=i['quantity'])
                                         for i in intents
                                     ]
+                                elif cand_pair_update is not None:
+                                    if not (self._defer_pair_write
+                                            and isinstance(cand_pair_update, dict)
+                                            and cand_pair_update.get('id') == intents[0]['pair_id']):
+                                        raise ValueError('invalid_pair_update')
+                                    pending_pair_update = cand_pair_update
                                 if not (self.batch_can_open(eff) if self.batch_can_open else self.can_open()):
                                     raise APIError('rejected')
                             except Exception as error:
                                 # Commit preflight stop locks. A failed SENT insert always rolls back both legs.
                                 pending_resize = None
+                                pending_pair_update = None
                                 eff = intents
                                 failure = error
                             timing['check_pair_ms'] = round((time.monotonic() - t_auth_lock) * 1000, 2)
@@ -251,6 +267,8 @@ class Executor:
                                         for i in intents
                                     ]
                                 else:
+                                    if pending_pair_update is not None:
+                                        self.store.pair(pending_pair_update)
                                     sent_rows = [dict(self.order(i['cid']), state='SENT', sent_persisted_ms=sent_at)
                                                  for i in intents]
                                 self.store.save_orders(sent_rows, 'SENT')
@@ -308,6 +326,8 @@ class Executor:
                     finally:
                         self._pending_pair_resize = None
                         self._active_pair_shrink = prev_pair_shrink
+                        self._pending_pair_update = prev_pending_pair_update
+                        self._defer_pair_write = prev_defer_pair_write
             gate=threading.Barrier(len(intents),action=authorize,timeout=max(3,self.confirm_timeout))
             gate.approved=approved
             gate.shrink_enabled=pair_shrink_enabled

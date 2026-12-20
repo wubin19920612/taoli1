@@ -43,6 +43,7 @@ from ._parse import (
     book_skew_diag_enabled,
     check_funding_blacklist_row,
     decimal_context_key,
+    fast_clean_txn_probes_enabled,
     fast_income_readonly_enabled,
     fast_pair_read_ctx_enabled,
     fast_path_stats_snapshot,
@@ -75,7 +76,8 @@ from .storage import (BaselineReader, Store, _ORIG_STORE_BASELINE_REVISION, _ORI
                       _ORIG_STORE_META, _ORIG_STORE_META_IF_CHANGED, _ORIG_STORE_META_READONLY,
                       _ORIG_STORE_META_REVISION_ONLY, _ORIG_STORE_META_WITH_REVISION,
                       _ORIG_STORE_MUTATION_TOKEN, _ORIG_STORE_ORDERS_VERSION,
-                      _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIRS,
+                      _ORIG_STORE_PAGES as _ORIG_STORE__PAGES, _ORIG_STORE_PAIR,
+                      _ORIG_STORE_GET_PAIR, _ORIG_STORE_PAIRS,
                       _ORIG_STORE_READ_META_REVISION, _ORIG_STORE_READ_SNAPSHOT,
                       _ORIG_STORE_SAVE_ORDER, _ORIG_STORE_SET_META, _clone_json_tree)
 from .public_store import (PublicStore, _ORIGINAL_BASELINE_STATE_ROW, _ORIGINAL_SAVE_BASELINE_STATES,
@@ -1868,6 +1870,8 @@ class Engine:
         # The API writer shares this path-scoped lock. One version/decision set
         # is observed at the shared admission linearization point for BOTH legs.
         with self.executor.lock, self._risk_journal(False), self._pair_read_context():
+            prev_refreshed = getattr(self, '_refreshed_check_pair', None)
+            self._refreshed_check_pair = None
             try:
                 return self._check_pair(intents)
             except ValueError as error:
@@ -1875,15 +1879,22 @@ class Engine:
                 reason=raw_reason
                 if reason == 'opening_pair_missing':
                     raise
-                pair=self.store.get_pair(intents[0]['pair_id']) or {}
+                refreshed = getattr(self, '_refreshed_check_pair', None)
+                using_refreshed = isinstance(refreshed, dict) and refreshed.get('id') == intents[0]['pair_id']
+                pair = refreshed if using_refreshed else (self.store.get_pair(intents[0]['pair_id']) or {})
+                wrote_pair = False
                 if pair.get('w7_source') == 'sentinel':
                     pair['send_rejection'] = reason
                     self.store.pair(pair)
+                    wrote_pair = True
                 if 'ws_epochs' in pair:
                     reason = self._ws_gate_reason(reason)
                     pair['send_rejection'] = reason
                     if raw_reason != reason:
                         pair['send_raw_rejection'] = self._sanitize_reject_reason(error)
+                    self.store.pair(pair)
+                    wrote_pair = True
+                if using_refreshed and not wrote_pair:
                     self.store.pair(pair)
                 if reason in SKIP_REASONS or 'watch_pause_epoch' in pair or 'ws_epochs' in pair:
                     extra = dict(getattr(error,'gate_oi_details',{}))
@@ -1892,6 +1903,8 @@ class Engine:
                     self.store.skip(pair.get('trigger_id','pair:'+str(pair.get('id'))),reason,
                                     stage='send',pair_id=pair.get('id'),**extra)
                 raise
+            finally:
+                self._refreshed_check_pair = prev_refreshed
 
     def _check_pair(self,intents):
         if len(intents)!=2 or {i['leg'] for i in intents}!={0,1} or len({i['pair_id'] for i in intents})!=1:
@@ -2108,6 +2121,39 @@ class Engine:
                             excess_at_open=pricing['excess_bps'])
                 pair['fill'].update(pricing, baseline_bps=str(pair['baseline_at_open']))
                 pair['last_good']=[b['received_at'] for b in pair['last_books']]
+                defer_clean_pair = (
+                    fast_clean_txn_probes_enabled()
+                    and isinstance(self.store, Store)
+                    and method_unhooked(self.store, 'pair', _ORIG_STORE_PAIR)
+                    and method_unhooked(self.store, 'get_pair', _ORIG_STORE_GET_PAIR)
+                    and method_unhooked(self, 'check_order', _ORIG_ENGINE_CHECK_ORDER)
+                    and isinstance(self.limits, HardLimits)
+                    and method_unhooked(self.limits, 'check_order', _ORIG_HARD_LIMITS_CHECK_ORDER)
+                    and hasattr(self.limits, '_override_books')
+                    and not any(
+                        o.get('role') == 'hedge_open' and o.get('reserved_hedge_authorized') is True
+                        for o in orders
+                    )
+                )
+                if defer_clean_pair:
+                    self._refreshed_check_pair = pair
+                    prev_ov_books = self.limits._override_books
+                    self.limits._override_books = (pair['id'], pair['last_books'])
+                    try:
+                        # 零写入洁净态下完成双腿 check_order 与最终门禁；若处于 authorize 批处理则交由 batch_can_open 后与 SENT 同事务落库。
+                        with self._pair_read_context():
+                            for order in orders:
+                                self.check_order(order)
+                    finally:
+                        self.limits._override_books = prev_ov_books
+                    limits.books(pair['last_books'], self.clock(), send=True)
+                    self._check_open_config(config)
+                    self._check_watch_epoch(pair)
+                    if getattr(self.executor, '_defer_pair_write', False):
+                        self.executor._pending_pair_update = pair
+                    else:
+                        self.store.pair(pair)
+                    return
                 self.store.pair(pair)
                 # A retry may spend time waiting on the public limiter. Recheck
                 # original hard limits and final book age before releasing BOTH senders.

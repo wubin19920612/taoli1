@@ -8,6 +8,7 @@ import time
 from weakref import WeakKeyDictionary
 
 from tools.fill_sim.core import dec
+from ._parse import fast_clean_txn_probes_enabled, method_unhooked, record_fast_path
 
 
 def rule(default, minimum, maximum=None, integer=False):
@@ -230,6 +231,9 @@ def check_dex_open_switches(instruments, values, *, maker_open=False):
         raise ValueError('usdc_maker_disabled')
 
 
+_RISK_SETTINGS_CACHE = WeakKeyDictionary()
+
+
 def risk_settings(store):
     """Global account stops use the strictest OPEN position's frozen version.
 
@@ -237,6 +241,67 @@ def risk_settings(store):
     positions, current settings apply. Changing a setting cannot rewrite an
     existing position's stop policy; immutable code/env ceilings still apply.
     """
+    if fast_clean_txn_probes_enabled():
+        from . import storage as storage_mod
+        if (isinstance(store, storage_mod.Store)
+                and Settings.read is _ORIG_SETTINGS_READ
+                and method_unhooked(store, 'pairs', storage_mod._ORIG_STORE_PAIRS)
+                and method_unhooked(store, 'iter_pairs', storage_mod._ORIG_STORE_ITER_PAIRS)
+                and method_unhooked(store, 'active_pairs_ro', storage_mod._ORIG_STORE_ACTIVE_PAIRS_RO)
+                and method_unhooked(store, 'pairs_version_fast', storage_mod._ORIG_STORE_PAIRS_VERSION_FAST)
+                and method_unhooked(store, 'meta_revisions_probe', storage_mod._ORIG_STORE_META_REVISIONS_PROBE)
+                and method_unhooked(store, 'meta', storage_mod._ORIG_STORE_META)
+                and method_unhooked(store, 'set_meta', storage_mod._ORIG_STORE_SET_META)
+                and method_unhooked(store, 'meta_with_revision', storage_mod._ORIG_STORE_META_WITH_REVISION)
+                and method_unhooked(store, 'cached_meta', storage_mod._ORIG_STORE_CACHED_META)
+                and method_unhooked(store, 'meta_readonly', storage_mod._ORIG_STORE_META_READONLY)
+                and method_unhooked(store, '_read_meta_revision', storage_mod._ORIG_STORE_READ_META_REVISION)
+                and method_unhooked(store, '_pages', storage_mod._ORIG_STORE_PAGES)):
+            with store.lock:
+                store_db = getattr(store, 'db', None)
+                pver = store.pairs_version_fast()
+                mver = store.meta_revisions_probe(('runtime_config',))
+                cache_key = (pver, mver) if (pver is not None and mver is not None) else None
+                if cache_key is not None:
+                    try:
+                        cached = _RISK_SETTINGS_CACHE.get(store)
+                    except TypeError:
+                        cached = None
+                    if cached is not None and cached[0] == cache_key and cached[1] is store_db:
+                        record_fast_path('fast_clean_txn_probes', 'risk_settings_hit')
+                        return dict(cached[2])
+                positions = store.active_pairs_ro()
+                versions = [p.get('config_at_open', {}).get('values', {}) for p in positions]
+                fallback = False
+                if not versions:
+                    cfg = Settings(store, config={}).read()
+                    fallback = bool(cfg.get('fallback'))
+                    versions = [cfg['values']]
+                res = {k: min(v.get(k, SCHEMA[k]['default']) for v in versions) for k in RISK_NAMES}
+                # P1-6: fallback=True 绝不写入缓存，确保损坏 runtime_config 持续触发 CONFIG_DEFAULTS_ALERT。
+                if (not fallback
+                        and cache_key is not None
+                        and store_db is not None
+                        and (not store_db.in_transaction or store._in_clean_read_snapshot())):
+                    try:
+                        if (store.pairs_version_fast() == pver
+                                and store.meta_revisions_probe(('runtime_config',)) == mver):
+                            prev = _RISK_SETTINGS_CACHE.get(store)
+                            should_store = True
+                            if prev is not None and prev[1] is store_db:
+                                prev_pver, prev_mver = prev[0]
+                                if pver[1] < prev_pver[1] or mver[0] < prev_mver[0]:
+                                    should_store = False
+                                elif prev_pver[1:] == pver[1:] and pver[0] < prev_pver[0]:
+                                    should_store = False
+                                elif (prev_mver[0] == mver[0] and prev_mver[1] == mver[1]
+                                      and mver[2][0][0] < prev_mver[2][0][0]):
+                                    should_store = False
+                            if should_store:
+                                _RISK_SETTINGS_CACHE[store] = (cache_key, store_db, dict(res))
+                    except TypeError:
+                        pass
+                return res
     positions = store.pairs(active=True)
     versions = [p.get('config_at_open', {}).get('values', {}) for p in positions]
     if not versions:
@@ -348,6 +413,9 @@ class Settings:
 
     def audit(self):
         return [json.loads(e['value']) for e in self.store.events() if e['kind'] in ('CONFIG_CHANGED', 'CONFIG_CONFLICT')]
+
+
+_ORIG_SETTINGS_READ = Settings.read
 
 
 _W7_KEYS = frozenset('CROSSEX_W7_' + key for key in (

@@ -128,6 +128,7 @@ def _apply_optw_env_overrides(config):
                    'CROSSEX_FAST_EXPOSURE_ROWS', 'CROSSEX_FAST_EXPOSURE_DELTA',
                    'CROSSEX_FAST_JOURNAL_FP', 'CROSSEX_FAST_OWNERSHIP_DELTA',
                    'CROSSEX_FAST_PAIR_READ_CTX', 'CROSSEX_FAST_IO_LANE_BUDGET',
+                   'CROSSEX_FAST_CLEAN_TXN_PROBES',
                    'CROSSEX_PREWARM_PER_VENUE_CONCURRENCY',
                    'CROSSEX_PREWARM_BINANCE_GAP_S',
                    'CROSSEX_BITGET_BATCH_OI',
