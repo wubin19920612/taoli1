@@ -18,7 +18,8 @@ from . import program_risk as program_risk_module
 from . import settings as settings_module
 from ._parse import (MISSING, decimal_context_key, fast_clean_txn_probes_enabled,
                      fast_exposure_delta_enabled,
-                     fast_exposure_rows_enabled, fast_pair_read_ctx_enabled,
+                     fast_exposure_rows_enabled, fast_orders_aux_delta_enabled,
+                     fast_pair_read_ctx_enabled,
                      has_fill_evidence, method_unhooked, record_fast_path,
                      risk_decimal_context, send_latency_trim_enabled,
                      stage1_perf_fast_path_enabled, stage3d_perf_fast_path_enabled,
@@ -30,6 +31,7 @@ from .stops import StopLocks
 from .settings import deployment_ceiling_breaches, deployment_ceilings, risk_settings
 from .position_values import notional_values, key_currency, usd_value
 from .program_risk import (PROGRAM_USDC_LIABILITY_GROUPS, _ORIG_REQUIRE_PROGRAM_PROOF,
+                           _ORIG_VALID_ORDER_TIMESTAMP_MS,
                            USDC_LIABILITY_ZERO_KEY, debt_attribution,
                            program_notionals, require_program_proof,
                            valid_order_timestamp_ms)
@@ -487,12 +489,129 @@ def _active_journal_exposure():
 
 _S3B_PROCESS_DISABLED = False
 _S3B_SHADOW_INTERVAL = 20
+_S16_PROCESS_DISABLED = False
+_S16_SHADOW_INTERVAL = 20
 
 
 def _reset_s3b_process_state():
     """重置进程级 S3B 自降熔断锁（仅用于单元测试隔离）。"""
     global _S3B_PROCESS_DISABLED
     _S3B_PROCESS_DISABLED = False
+
+
+def _reset_s16_process_state():
+    """重置进程级 S16 自降熔断锁（仅用于单元测试隔离）。"""
+    global _S16_PROCESS_DISABLED
+    _S16_PROCESS_DISABLED = False
+
+
+def _extract_usdc_order_grp_ts(o):
+    """提取白名单 USDC 域订单的 (grp, ts_or_None)；非 USDC 域订单返回 (None, None)。"""
+    try:
+        grp = (o['instrument']['market']['exchange'].upper(), o['instrument'].get('spec', {}).get('quote'))
+    except Exception:
+        return None, None
+    if grp not in PROGRAM_USDC_LIABILITY_GROUPS:
+        return None, None
+    return grp, valid_order_timestamp_ms(o)
+
+
+class _UsdcOrderMsDeltaState:
+    """S16 _usdc_max_order_ms O(1) 增量索引：仅收录白名单 USDC 域订单，变更前必先双桶清理。"""
+    __slots__ = ('ver', 'cache_gen', 'store_db', 'by_cid', 'ts_by_grp', 'bad_by_grp', 'max_ms', 'frozen_bad')
+
+    def __init__(self, ver, cache_gen, store_db):
+        self.ver = ver
+        self.cache_gen = cache_gen
+        self.store_db = store_db
+        self.by_cid = {}
+        self.ts_by_grp = {}
+        self.bad_by_grp = {}
+        self.max_ms = {}
+        self.frozen_bad = frozenset()
+
+    def _remove_cid(self, cid, dirty_ts_grps):
+        old_grp = self.by_cid.pop(cid, None)
+        if old_grp is None:
+            return False
+        tmap = self.ts_by_grp.get(old_grp)
+        if tmap is not None and cid in tmap:
+            del tmap[cid]
+            if not tmap:
+                del self.ts_by_grp[old_grp]
+            dirty_ts_grps.add(old_grp)
+        bset = self.bad_by_grp.get(old_grp)
+        if bset is not None and cid in bset:
+            bset.discard(cid)
+            if not bset:
+                del self.bad_by_grp[old_grp]
+        return True
+
+    @classmethod
+    def build(cls, ver, cache_gen, store_db, snap):
+        state = cls(ver, cache_gen, store_db)
+        for o in snap:
+            grp, ts = _extract_usdc_order_grp_ts(o)
+            if grp is None:
+                continue
+            cid = o.get('cid')
+            if cid is None:
+                continue
+            state.by_cid[cid] = grp
+            if ts is None:
+                bset = state.bad_by_grp.get(grp)
+                if bset is None:
+                    bset = set()
+                    state.bad_by_grp[grp] = bset
+                bset.add(cid)
+            else:
+                tmap = state.ts_by_grp.get(grp)
+                if tmap is None:
+                    tmap = {}
+                    state.ts_by_grp[grp] = tmap
+                tmap[cid] = ts
+                prev_ts = state.max_ms.get(grp)
+                if prev_ts is None or ts > prev_ts:
+                    state.max_ms[grp] = ts
+        state.frozen_bad = frozenset(state.bad_by_grp)
+        return state
+
+    def apply_deltas(self, deltas, new_ver, new_gen):
+        dirty_ts_grps = set()
+        bad_changed = False
+        for cid, rowid, _raw, frozen_row in deltas:
+            if self._remove_cid(cid, dirty_ts_grps):
+                bad_changed = True
+            if rowid is None or frozen_row is None:
+                continue
+            grp, ts = _extract_usdc_order_grp_ts(frozen_row)
+            if grp is None:
+                continue
+            self.by_cid[cid] = grp
+            if ts is None:
+                bset = self.bad_by_grp.get(grp)
+                if bset is None:
+                    bset = set()
+                    self.bad_by_grp[grp] = bset
+                bset.add(cid)
+                bad_changed = True
+            else:
+                tmap = self.ts_by_grp.get(grp)
+                if tmap is None:
+                    tmap = {}
+                    self.ts_by_grp[grp] = tmap
+                tmap[cid] = ts
+                dirty_ts_grps.add(grp)
+        for grp in dirty_ts_grps:
+            tmap = self.ts_by_grp.get(grp)
+            if not tmap:
+                self.max_ms.pop(grp, None)
+            else:
+                self.max_ms[grp] = max(tmap.values())
+        if bad_changed:
+            self.frozen_bad = frozenset(self.bad_by_grp)
+        self.ver = new_ver
+        self.cache_gen = new_gen
 
 
 def _od_upsert_ordered(od, key, rowid, payload):
@@ -749,6 +868,8 @@ class HardLimits:
         self._last_equity_halt=None
         self._program_scope_cache=None
         self._usdc_order_ms_cache=None
+        self._usdc_order_ms_delta=None
+        self._s16_call_count=0
         self._exposure_order_cache=None
         self._exposure_full_cache=None
         self._exposure_inc_index=None
@@ -784,6 +905,7 @@ class HardLimits:
         owner = (self.store, getattr(self.store, 'db', None))
         if owner != self._store_cache_owner:
             self._program_scope_cache = self._usdc_order_ms_cache = None
+            self._usdc_order_ms_delta = None
             self._exposure_order_cache = self._exposure_full_cache = None
             self._exposure_inc_index = None
             self._active_pairs_res_cache = None
@@ -834,6 +956,86 @@ class HardLimits:
 
     def _usdc_max_order_ms(self):
         """单趟统计各白名单 USDC 域最新非影子订单毫秒戳，按 (exchange, quote) 隔离损坏时间戳，绝不因单市场坏数据阻塞另一市场锚点推进。"""
+        if fast_orders_aux_delta_enabled():
+            global _S16_PROCESS_DISABLED
+            if _S16_PROCESS_DISABLED:
+                record_fast_path('s16_usdc_order_ms_delta', 'fallback.process_disabled')
+            elif not (orders_fast_guard_ok(self.store)
+                      and method_unhooked(self.store, 'orders_delta_since', _ORIG_STORE_ORDERS_DELTA_SINCE)
+                      and valid_order_timestamp_ms is _ORIG_VALID_ORDER_TIMESTAMP_MS
+                      and program_risk_module.valid_order_timestamp_ms is _ORIG_VALID_ORDER_TIMESTAMP_MS):
+                record_fast_path('s16_usdc_order_ms_delta', 'fallback.hooked')
+            else:
+                # P1-5: 全程在 self.store.lock 下操作增量状态，彻底消除无锁原地突变竞态
+                with self.store.lock:
+                    self._sync_store_caches()
+                    store_db = getattr(self.store, 'db', None)
+                    prev = self._usdc_order_ms_delta
+                    if prev is not None and prev.store_db is not store_db:
+                        prev = None
+                    from_ver = prev.ver if prev is not None else None
+                    from_gen = prev.cache_gen if prev is not None else None
+                    cur_ver, cur_gen, deltas, _rowid_raw_rows, snap = self.store.orders_delta_since(from_ver, from_gen)
+                    if cur_ver is None:
+                        record_fast_path('s16_usdc_order_ms_delta', 'fallback.cache_unavailable')
+                    else:
+                        can_commit = can_commit_orders_delta(
+                            self.store, cur_ver, prev.ver if prev is not None else None,
+                            allow_clean_prewrite=True,
+                        )
+                        state_used = None
+                        was_incremental = False
+                        if deltas is not None and prev is not None:
+                            if not deltas:
+                                state_used = prev
+                                was_incremental = True
+                            elif can_commit:
+                                prev.apply_deltas(deltas, cur_ver, cur_gen)
+                                state_used = prev
+                                was_incremental = True
+                            else:
+                                record_fast_path('s16_usdc_order_ms_delta', 'fallback.write_txn_delta')
+                        elif snap is not None:
+                            new_state = _UsdcOrderMsDeltaState.build(cur_ver, cur_gen, store_db, snap)
+                            if can_commit:
+                                self._usdc_order_ms_delta = new_state
+                            state_used = new_state
+                        if state_used is not None:
+                            self._s16_call_count += 1
+                            if was_incremental:
+                                record_fast_path('s16_usdc_order_ms_delta', 'hit')
+                            else:
+                                record_fast_path('s16_usdc_order_ms_delta', 'rebuild')
+                            if was_incremental and self._s16_call_count % _S16_SHADOW_INTERVAL == 0:
+                                ref_max = {}
+                                ref_bad = set()
+                                for o in self.store.iter_orders_readonly(exclude_states=('SHADOW', 'UNSENT')):
+                                    r_grp, r_ts = _extract_usdc_order_grp_ts(o)
+                                    if r_grp is None:
+                                        continue
+                                    if r_ts is None:
+                                        ref_bad.add(r_grp)
+                                        continue
+                                    prev_r = ref_max.get(r_grp)
+                                    if prev_r is None or r_ts > prev_r:
+                                        ref_max[r_grp] = r_ts
+                                ref_frozen_bad = frozenset(ref_bad)
+                                if state_used.max_ms != ref_max or state_used.frozen_bad != ref_frozen_bad:
+                                    _S16_PROCESS_DISABLED = True
+                                    self._usdc_order_ms_delta = None
+                                    record_fast_path('s16_usdc_order_ms_delta', 'fallback.shadow_mismatch_disabled')
+                                    logging.getLogger(__name__).error(
+                                        's16_usdc_order_ms_delta_shadow_mismatch_disabled ver=%s', cur_ver,
+                                    )
+                                    try:
+                                        self.store.defer_event(
+                                            'USDC_ORDER_MS_DELTA_SHADOW_MISMATCH',
+                                            dict(ver=list(cur_ver)),
+                                        )
+                                    except Exception:
+                                        pass
+                                    return dict(ref_max), ref_frozen_bad
+                            return dict(state_used.max_ms), state_used.frozen_bad
         trim_on = send_latency_trim_enabled()
         if trim_on:
             self._sync_store_caches()

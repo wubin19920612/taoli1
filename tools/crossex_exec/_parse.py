@@ -106,6 +106,11 @@ def fast_clean_txn_probes_enabled():
     return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_CLEAN_TXN_PROBES', '0') != '0'
 
 
+def fast_orders_aux_delta_enabled():
+    """CVR 阶段 2 模块 2：journal_positions S13 与 _usdc_max_order_ms S16 O(1) 增量索引（默认 '0'，受总闸统辖）。"""
+    return send_latency_trim_enabled() and os.environ.get('CROSSEX_FAST_ORDERS_AUX_DELTA', '0') != '0'
+
+
 def fast_io_lane_budget_enabled():
     """S7 FastIO 单桶后台保留水位让路 + 前台有界等待可取消退票开关（默认 '0' 关闭；设 '1' 开启，速率/burst/429 联锁不变）。"""
     return os.environ.get('CROSSEX_FAST_IO_LANE_BUDGET', '0') != '0'

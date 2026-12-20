@@ -28,6 +28,7 @@ from ._parse import (
     fast_exposure_delta_enabled,
     fast_exposure_rows_enabled,
     fast_journal_fp_enabled,
+    fast_orders_aux_delta_enabled,
     fast_ownership_delta_enabled,
     fast_txn_meta_readonly_enabled,
     freeze_json_strict,
@@ -291,11 +292,12 @@ class _NonExcludedOrdersCache:
 
 
 def _orders_cache_store_raw() -> bool:
-    """仅在 S3/S3B/S5 任一快路径启用时在非排除订单缓存中保留原始 JSON 字符串，关开关零额外内存开销。"""
+    """仅在 S3/S3B/S5/S13/S16 任一快路径启用时在非排除订单缓存中保留原始 JSON 字符串，关开关零额外内存开销。"""
     return (
         fast_exposure_rows_enabled()
         or fast_exposure_delta_enabled()
         or fast_ownership_delta_enabled()
+        or fast_orders_aux_delta_enabled()
     )
 _EXPECTED_ORDERS_TRIGGER_SQL = {
     name: _normalize_trigger_sql(sql)
@@ -4588,6 +4590,7 @@ class Store(PublicStore):
                 fast_journal_fp_enabled()
                 or fast_exposure_delta_enabled()
                 or fast_ownership_delta_enabled()
+                or fast_orders_aux_delta_enabled()
             )
             if not cvr_orders_on and cache is None:
                 self._journal_fill_fp_seq += 1
@@ -4764,6 +4767,7 @@ class Store(PublicStore):
                 fast_journal_fp_enabled()
                 or fast_exposure_delta_enabled()
                 or fast_ownership_delta_enabled()
+                or fast_orders_aux_delta_enabled()
             )
             if not cvr_orders_on and cache is None:
                 self._journal_fill_fp_seq += 1

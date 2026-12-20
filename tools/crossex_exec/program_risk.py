@@ -89,6 +89,9 @@ def valid_order_timestamp_ms(order):
     return ts
 
 
+_ORIG_VALID_ORDER_TIMESTAMP_MS = valid_order_timestamp_ms
+
+
 def journal_fingerprint(store):
     # New unfilled INTENT/SENT rows are admitted by the existing shared barrier.
     # Any subsequent fill/accounting change revokes the old income proof.

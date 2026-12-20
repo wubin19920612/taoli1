@@ -1,4 +1,5 @@
 """按持久化订单和活跃双腿预留认领原生合约。"""
+import logging
 import os
 from collections import OrderedDict
 from contextlib import nullcontext
@@ -10,6 +11,7 @@ from . import cash_identity as cash_identity_module
 from ._parse import (
     decimal_context_key,
     fast_journal_fp_enabled,
+    fast_orders_aux_delta_enabled,
     fast_ownership_delta_enabled,
     method_unhooked,
     record_fast_path,
@@ -54,6 +56,18 @@ from .storage import (
 MAKER_RESERVED_PHASES = frozenset(('RESERVED', 'POST_SENT', 'RESTING', 'CANCEL_PENDING', 'HEDGE_PENDING'))
 MAKER_ACTIVE_PHASES = MAKER_RESERVED_PHASES | frozenset(('REDUCING', 'SETTLING', 'RECOVERY'))
 _JOURNAL_POS_CACHE = WeakKeyDictionary()
+_JOURNAL_POS_DELTA_CACHE = WeakKeyDictionary()
+_S13_PROCESS_DISABLED = False
+_S13_SHADOW_INTERVAL = 20
+_S13_CALL_COUNT = 0
+
+
+def _reset_s13_process_state():
+    """重置进程级 S13 自降熔断锁与影子计数（仅用于单元测试隔离）。"""
+    global _S13_PROCESS_DISABLED, _S13_CALL_COUNT
+    _S13_PROCESS_DISABLED = False
+    _S13_CALL_COUNT = 0
+    _JOURNAL_POS_DELTA_CACHE.clear()
 _ORDER_CONTRACTS_CACHE = WeakKeyDictionary()
 _ORDER_CROSSEX_IDS_CACHE = WeakKeyDictionary()
 _ORDER_CONTRACTS_DELTA_CACHE = WeakKeyDictionary()
@@ -606,6 +620,148 @@ def retain_crash_claims(store):
             store.event('PROGRAM_CRASH_CLAIMS',dict(contracts=value))
 
 
+def _extract_journal_row_entry(row):
+    """提取单笔订单对 journal_positions 生命周期的增量贡献 (lc, key, qty, unres)。"""
+    key = '|'.join((*route_symbol(row['instrument']), row['position_side']))
+    lc = (row['pair_id'], row.get('leg'), key)
+    reduce_only = row['reduce_only']
+    qty = dec(row.get('filled', 0)) * (-1 if reduce_only else 1)
+    unres = dec(0)
+    if not reduce_only and row['state'] in ('SENT', 'ACK', 'UNKNOWN'):
+        unres = max(dec(0), dec(row['quantity']) - qty)
+    return lc, key, qty, unres
+
+
+class _JournalPositionsDeltaState:
+    """S13 journal_positions O(1) 有序增量索引：直接消费 frozen_row/snap，空 lifecycle 彻底回收 4 处引用。"""
+    __slots__ = (
+        'ver', 'cache_gen', 'store_db', 'dec_ctx',
+        'by_cid', 'by_lifecycle', 'lc_state', 'by_key', 'bad_lifecycles', 'positions',
+    )
+
+    def __init__(self, ver, cache_gen, store_db, dec_ctx):
+        self.ver = ver
+        self.cache_gen = cache_gen
+        self.store_db = store_db
+        self.dec_ctx = dec_ctx
+        self.by_cid = {}
+        self.by_lifecycle = {}
+        self.lc_state = {}
+        self.by_key = {}
+        self.bad_lifecycles = set()
+        self.positions = {}
+
+    def _recompute_lifecycle(self, lc, dirty_keys):
+        od = self.by_lifecycle.get(lc)
+        key = lc[2]
+        if not od:
+            # P0-2: 空 od 立即彻底弹出 4 处引用，零 StopIteration / UUID 泄漏
+            self.by_lifecycle.pop(lc, None)
+            self.lc_state.pop(lc, None)
+            self.bad_lifecycles.discard(lc)
+            key_lcs = self.by_key.get(key)
+            if key_lcs is not None:
+                key_lcs.discard(lc)
+                if not key_lcs:
+                    del self.by_key[key]
+                    self.positions.pop(key, None)
+                else:
+                    dirty_keys.add(key)
+            else:
+                self.positions.pop(key, None)
+            return
+        zero = dec(0)
+        total_qty = zero
+        total_unres = zero
+        for _rowid, (q, u) in od.values():
+            total_qty = total_qty + q
+            total_unres = total_unres + u
+        if total_qty < zero:
+            if -total_qty > total_unres:
+                self.bad_lifecycles.add(lc)
+                self.lc_state[lc] = zero
+            else:
+                self.bad_lifecycles.discard(lc)
+                self.lc_state[lc] = zero
+        else:
+            self.bad_lifecycles.discard(lc)
+            self.lc_state[lc] = total_qty
+        key_lcs = self.by_key.get(key)
+        if key_lcs is None:
+            key_lcs = set()
+            self.by_key[key] = key_lcs
+        key_lcs.add(lc)
+        dirty_keys.add(key)
+
+    def _recompute_key(self, key):
+        key_lcs = self.by_key.get(key)
+        if not key_lcs:
+            self.by_key.pop(key, None)
+            self.positions.pop(key, None)
+            return
+        zero = dec(0)
+        total = zero
+        for lc in key_lcs:
+            total = total + self.lc_state.get(lc, zero)
+        if total:
+            self.positions[key] = total
+        else:
+            self.positions.pop(key, None)
+
+    @classmethod
+    def build(cls, ver, cache_gen, store_db, dec_ctx, rowid_raw_rows, snap):
+        state = cls(ver, cache_gen, store_db, dec_ctx)
+        dirty_lcs = set()
+        for (cid, rowid, _raw), row in zip(rowid_raw_rows, snap):
+            lc, _key, qty, unres = _extract_journal_row_entry(row)
+            od = state.by_lifecycle.get(lc)
+            if od is None:
+                od = OrderedDict()
+                state.by_lifecycle[lc] = od
+            od[cid] = (rowid, (qty, unres))
+            state.by_cid[cid] = lc
+            dirty_lcs.add(lc)
+        dirty_keys = set()
+        for lc in dirty_lcs:
+            state._recompute_lifecycle(lc, dirty_keys)
+        for key in dirty_keys:
+            state._recompute_key(key)
+        return state
+
+    def apply_decoded(self, decoded_changes, new_ver, new_gen):
+        dirty_lcs = set()
+        for cid, rowid, entry in decoded_changes:
+            prev_lc = self.by_cid.get(cid)
+            if rowid is None or entry is None:
+                if prev_lc is not None:
+                    del self.by_cid[cid]
+                    old_od = self.by_lifecycle.get(prev_lc)
+                    if old_od is not None:
+                        old_od.pop(cid, None)
+                    dirty_lcs.add(prev_lc)
+                continue
+            lc, _key, qty, unres = entry
+            if prev_lc is not None and prev_lc != lc:
+                old_od = self.by_lifecycle.get(prev_lc)
+                if old_od is not None:
+                    old_od.pop(cid, None)
+                dirty_lcs.add(prev_lc)
+            od = self.by_lifecycle.get(lc)
+            if od is None:
+                od = OrderedDict()
+                self.by_lifecycle[lc] = od
+            _od_put_by_rowid(od, cid, rowid, (qty, unres))
+            self.by_cid[cid] = lc
+            dirty_lcs.add(lc)
+        dirty_keys = set()
+        for lc in dirty_lcs:
+            self._recompute_lifecycle(lc, dirty_keys)
+        for key in dirty_keys:
+            self._recompute_key(key)
+        self.ver = new_ver
+        self.cache_gen = new_gen
+
+
 def _journal_positions_from_rows(rows):
     lifecycles, unresolved = {}, {}
     for row in rows:
@@ -629,10 +785,104 @@ def _journal_positions_from_rows(rows):
 
 
 def journal_positions(store, *, pair_id=None):
+    store_db = getattr(store, 'db', None)
+    if pair_id is None and fast_orders_aux_delta_enabled():
+        global _S13_PROCESS_DISABLED, _S13_CALL_COUNT
+        if _S13_PROCESS_DISABLED:
+            record_fast_path('s13_journal_pos_delta', 'fallback.process_disabled')
+        elif not (orders_fast_guard_ok(store)
+                  and method_unhooked(store, 'orders_delta_since', _ORIG_STORE_ORDERS_DELTA_SINCE)
+                  and route_symbol is _ORIG_ROUTE_SYMBOL):
+            record_fast_path('s13_journal_pos_delta', 'fallback.hooked')
+        else:
+            with risk_decimal_context(rounding=ROUND_FLOOR), store.lock:
+                dec_ctx = decimal_context_key()
+                try:
+                    prev_state = _JOURNAL_POS_DELTA_CACHE.get(store)
+                except TypeError:
+                    prev_state = None
+                if prev_state is not None and (prev_state.store_db is not store_db or prev_state.dec_ctx != dec_ctx):
+                    prev_state = None
+                from_ver = prev_state.ver if prev_state is not None else None
+                from_gen = prev_state.cache_gen if prev_state is not None else None
+                cur_ver, cur_gen, deltas, rowid_raw_rows, snap = store.orders_delta_since(from_ver, from_gen)
+                if cur_ver is None:
+                    record_fast_path('s13_journal_pos_delta', 'fallback.cache_unavailable')
+                else:
+                    can_commit = can_commit_orders_delta(
+                        store, cur_ver, prev_state.ver if prev_state is not None else None,
+                        allow_clean_prewrite=True,
+                    )
+                    state_used = None
+                    was_incremental = False
+                    if deltas is not None and prev_state is not None:
+                        if not deltas:
+                            state_used = prev_state
+                            was_incremental = True
+                        elif can_commit:
+                            # 先完成全部 delta 严格提取再提交变更，异常零污染原索引
+                            decoded = [
+                                (cid, None, None) if (rowid is None or frozen_row is None)
+                                else (cid, rowid, _extract_journal_row_entry(frozen_row))
+                                for cid, rowid, _raw, frozen_row in deltas
+                            ]
+                            prev_state.apply_decoded(decoded, cur_ver, cur_gen)
+                            state_used = prev_state
+                            was_incremental = True
+                        else:
+                            record_fast_path('s13_journal_pos_delta', 'fallback.write_txn_delta')
+                    elif rowid_raw_rows is not None and snap is not None:
+                        new_state = _JournalPositionsDeltaState.build(
+                            cur_ver, cur_gen, store_db, dec_ctx, rowid_raw_rows, snap,
+                        )
+                        if can_commit:
+                            try:
+                                _JOURNAL_POS_DELTA_CACHE[store] = new_state
+                            except TypeError:
+                                pass
+                        state_used = new_state
+                    if state_used is not None:
+                        _S13_CALL_COUNT += 1
+                        if was_incremental:
+                            record_fast_path('s13_journal_pos_delta', 'hit')
+                        else:
+                            record_fast_path('s13_journal_pos_delta', 'rebuild')
+                        # P1-1: 1/20 影子全量自检前置至 bad_lifecycles 抛错之前，对称比对 ('ok', val)/('err', type, str)
+                        if was_incremental and _S13_CALL_COUNT % _S13_SHADOW_INTERVAL == 0:
+                            if state_used.bad_lifecycles:
+                                s13_outcome = ('err', 'ValueError', 'negative_local_position')
+                            else:
+                                s13_outcome = ('ok', dict(state_used.positions))
+                            ref_exc_obj = None
+                            try:
+                                ref_val = _journal_positions_from_rows(readonly_non_excluded_orders(store))
+                                ref_outcome = ('ok', ref_val)
+                            except Exception as ref_exc:
+                                ref_outcome = ('err', type(ref_exc).__name__, str(ref_exc))
+                                ref_exc_obj = ref_exc
+                            if s13_outcome != ref_outcome:
+                                _S13_PROCESS_DISABLED = True
+                                _JOURNAL_POS_DELTA_CACHE.clear()
+                                record_fast_path('s13_journal_pos_delta', 'fallback.shadow_mismatch_disabled')
+                                logging.getLogger(__name__).error(
+                                    's13_journal_pos_delta_shadow_mismatch_disabled ver=%s', cur_ver,
+                                )
+                                try:
+                                    store.defer_event(
+                                        'JOURNAL_POS_DELTA_SHADOW_MISMATCH',
+                                        dict(ver=list(cur_ver)),
+                                    )
+                                except Exception:
+                                    pass
+                                if ref_exc_obj is not None:
+                                    raise ref_exc_obj
+                                return dict(ref_outcome[1])
+                        if state_used.bad_lifecycles:
+                            raise ValueError('negative_local_position')
+                        return dict(state_used.positions)
     ro_ok = (not isinstance(store, Store)
              or method_unhooked(store, 'iter_orders_readonly', _ORIG_STORE_ITER_ORDERS_READONLY))
     trim = send_latency_trim_enabled() and stage1_perf_fast_path_enabled()
-    store_db = getattr(store, 'db', None)
     if trim:
         use_full = (
             pair_id is None
