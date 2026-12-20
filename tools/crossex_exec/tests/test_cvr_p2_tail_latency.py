@@ -1037,6 +1037,83 @@ class TestP2NineAdversarialGuards(unittest.TestCase):
             finally:
                 world.close()
 
+    def test_adv11_redteam_r1_open_slot_temp_shadow_cross_conn_aba_and_covered_ulp(self):
+        """红队 R1 闭环回归：P1-RT1(get_open_slot+main.meta)、P1-RT2(read_snapshot 跨连接 ABA 禁污缓存)、P2-RT3(covered 按 rowid 归并防 1 ULP 偏差)。"""
+        # RT1: TEMP TABLE meta 遮蔽与 DROP TRIGGER meta_update 下，get_open_slot 与 meta_readonly 均严格读 main.meta，绝不误读 temp.meta 或陈旧缓存
+        with _p2_env('1', '1', '1'), Store(':memory:') as store:
+            slot_real = {'owner_pair_id': 'pair-real', 'reserved_usd': '50'}
+            store.set_open_slot(slot_real)
+            self.assertEqual(store.get_open_slot(), slot_real)
+            self.assertEqual(store.meta_readonly('open_slot'), slot_real)
+            # 注入 TEMP TABLE meta 伪造空 open_slot
+            store.db.execute("CREATE TEMP TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            store.db.execute("INSERT INTO temp.meta VALUES ('open_slot', 'null')")
+            self.assertEqual(store.get_open_slot(), slot_real)
+            with store.read_snapshot():
+                self.assertEqual(store.get_open_slot(), slot_real)
+                self.assertEqual(store.meta_readonly('open_slot'), slot_real)
+            # 删除 meta_update 触发器并原地改写 main.meta（rev 不动），get_open_slot 必须立即看到新值而非陈旧 _ro_cache
+            store.db.execute("DROP TRIGGER meta_update")
+            slot_new = {'owner_pair_id': 'pair-new', 'reserved_usd': '88'}
+            store.db.execute("UPDATE main.meta SET value=? WHERE key='open_slot'", (json.dumps(slot_new),))
+            self.assertEqual(store.get_open_slot(), slot_new)
+            with store.read_snapshot():
+                self.assertEqual(store.get_open_slot(), slot_new)
+                self.assertEqual(store.meta_readonly('open_slot'), slot_new)
+
+        # RT2: 跨连接写库且同 rev ABA 场景下，read_snapshot 内 store.meta / meta_readonly 必须读到新值且绝不反向污染 _ro_cache
+        with _p2_env('1', '1', '1'), TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / 'rt2_aba.db'
+            with Store(db_path) as s1, Store(db_path) as s2:
+                s1.set_meta('k_rt2', {'v': 'old'})
+                # 预热 s1 的 _ro_cache 与 _ro_frozen_cache（rev=1）
+                self.assertEqual(s1.meta_readonly('k_rt2')['v'], 'old')
+                # s2 跨连接写库并模拟同 rev=1 的 ABA 重置（data_version 推进，rev 仍为 1）
+                with s2.lock:
+                    s2.db.execute('BEGIN IMMEDIATE')
+                    s2.db.execute("UPDATE main.meta SET value=? WHERE key='k_rt2'", (json.dumps({'v': 'fresh_from_s2'}),))
+                    s2.db.execute("UPDATE main.meta_revision SET rev=1 WHERE key='k_rt2'")
+                    s2.db.execute('COMMIT')
+                    s2._accounted_total_changes = s2.db.total_changes
+                with s1.read_snapshot():
+                    # 先触发 header 缓存（此时 hdr[3] != s1._last_data_version）
+                    _ = s1.orders_full_version()
+                    self.assertEqual(s1.meta('k_rt2'), {'v': 'fresh_from_s2'})
+                    self.assertEqual(s1.meta_readonly('k_rt2')['v'], 'fresh_from_s2')
+
+        # RT3: ROUND_CEILING(prec=50) 下同一 (pair_id, leg) 含 3 笔开仓单与 1e-400 极小量，covered 按 rowid 归并与全量参考 0 ULP 偏差
+        _reset_all_caches()
+        with _p2_env('1', '1', '1'), Store(':memory:') as store:
+            snap = _empty_snap()
+            lim = HardLimits(store, lambda: snap, clock=lambda: NOW)
+            store.pair(_maker_pair('p-ulp', qty='1e45', upper='1'))
+            # rowid 顺序：o0=1e-400 (将被覆写为 0.5e-400), o1=1e45, o2=1e-400
+            # ROUND_CEILING(prec=50):
+            #   顺序 (0.5e-400 + 1e45) + 1e-400 = (1e45 + 1e-4) + 1e-400 = 1e45 + 2e-4
+            #   乱序追加 (1e45 + 1e-400) + 0.5e-400 = 1e45 + 2e-4；而若 o0=1e45(覆写为 1e45-1), o1=1e-400, o2=1e-400：
+            #   顺序 (o0 + 1e-400) + 1e-400 会连续向上进位 2 ULP；若把 o0 追到末尾则 (1e-400+1e-400)+o0 仅进位 1 ULP！
+            o0 = _sample_order('ulp-0', state='INTENT', filled='0', pair_id='p-ulp',
+                               sym='BINANCE_FUTURE_BTC_USDT', extra={'leg': 0, 'quantity': '2e45', 'price': '1'})
+            o1 = _sample_order('ulp-1', state='TERMINAL', filled='0', pair_id='p-ulp',
+                               sym='BINANCE_FUTURE_BTC_USDT', extra={'leg': 0, 'quantity': '1e-400', 'price': '1'})
+            o2 = _sample_order('ulp-2', state='TERMINAL', filled='0', pair_id='p-ulp',
+                               sym='BINANCE_FUTURE_BTC_USDT', extra={'leg': 0, 'quantity': '1e-400', 'price': '1'})
+            store.save_orders([o0, o1, o2], 'INTENT')
+            # 预热 S3B 索引
+            _ = lim._exposure(snap, None)
+            # 覆写 ulp-0（rowid 最早的 1e45 量级单）为 1e45，验证与 0 态基准及 1/20 影子全量自检 100% 比特级一致（0 ULP 偏差、0 熔断）
+            ov_map = {'ulp-0': dict(o0, quantity='1e45')}
+            with lim.override_intents('p-ulp', ov_map):
+                # 跑满 25 次强制触发 1/20 影子全量比对
+                vals_p2 = [lim._exposure(snap, None) for _ in range(25)]
+            self.assertFalse(limits_mod._S3B_PROCESS_DISABLED)
+            self.assertFalse(any(e['kind'] == 'EXPOSURE_DELTA_SHADOW_MISMATCH' for e in store.events()))
+            with _p2_env('0', '0', '0', extra={'CROSSEX_FAST_EXPOSURE_DELTA': '0', 'CROSSEX_FAST_EXPOSURE_ROWS': '0'}):
+                lim_ref = HardLimits(store, lambda: snap, clock=lambda: NOW)
+                with lim_ref.override_intents('p-ulp', ov_map):
+                    val_ref = lim_ref._exposure(snap, None)
+            self.assertEqual(vals_p2[0], val_ref)
+
 
 if __name__ == '__main__':
     unittest.main()

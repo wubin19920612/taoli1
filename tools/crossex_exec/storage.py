@@ -3645,32 +3645,37 @@ class Store(PublicStore):
                         val = frozen
                 return None, val, True
             cache_key = (key, _RAW_META_CACHE)
+            can_use_ro_cache = True
             review = (self._review_cache_valid_locked()
                       and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION))
             if review and cache_key in self._review_reads:
                 version = self._review_reads[cache_key]
             else:
                 version = None
-                if (in_ro_snap
-                        and fast_clean_txn_probes_enabled()
-                        and self._frozen_probe_key_locked() is not None
-                        and method_unhooked(self, 'meta', _ORIG_STORE_META)
-                        and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
-                        and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
-                        and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
-                        and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
-                        and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
-                    hdr_r = self._ensure_frozen_header_locked(in_ro_snap=True)
-                    if hdr_r is not None and hdr_r[3] == self._last_data_version:
-                        res_r = self._probe_meta_keys_cte_locked(
-                            (key,), hdr_r[3], hdr_r[4], hdr_r[5], in_txn=True, in_ro_snap=True,
-                        )
-                        if res_r is not None:
-                            version = res_r[0]
+                if in_ro_snap and fast_clean_txn_probes_enabled():
+                    if (self._frozen_probe_key_locked() is not None
+                            and method_unhooked(self, 'meta', _ORIG_STORE_META)
+                            and method_unhooked(self, 'set_meta', _ORIG_STORE_SET_META)
+                            and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
+                            and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)
+                            and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
+                            and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
+                        hdr_r = self._ensure_frozen_header_locked(in_ro_snap=True)
+                        if hdr_r is None or hdr_r[3] != self._last_data_version:
+                            # P1-RT2: 触发器/TEMP 篡改或跨连接 data_version 推进时严禁读写全局 _ro_cache/_ro_frozen_cache
+                            can_use_ro_cache = False
+                        else:
+                            res_r = self._probe_meta_keys_cte_locked(
+                                (key,), hdr_r[3], hdr_r[4], hdr_r[5], in_txn=True, in_ro_snap=True,
+                            )
+                            if res_r is not None:
+                                version = res_r[0]
+                    else:
+                        can_use_ro_cache = False
                 if version is None:
                     probe = self.db.execute(
-                        'SELECT coalesce((SELECT rev FROM meta_revision WHERE key=?), 0),'
-                        ' (SELECT 1 FROM meta WHERE key=?)',
+                        'SELECT coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0),'
+                        ' (SELECT 1 FROM main.meta WHERE key=?)',
                         (key, key),
                     ).fetchone()
                     version = (probe[0], probe[1] is not None)
@@ -3678,13 +3683,13 @@ class Store(PublicStore):
                     self._review_reads[cache_key] = version
             if version == known_rev:
                 return version, None, False
-            cached = self._ro_cache.get(cache_key)
+            cached = self._ro_cache.get(cache_key) if can_use_ro_cache else None
             if cached is not None and cached[0] == version:
                 val = cached[1]
             else:
                 row = self.db.execute(
-                    'SELECT (SELECT value FROM meta WHERE key=?),'
-                    ' coalesce((SELECT rev FROM meta_revision WHERE key=?), 0)',
+                    'SELECT (SELECT value FROM main.meta WHERE key=?),'
+                    ' coalesce((SELECT rev FROM main.meta_revision WHERE key=?), 0)',
                     (key, key),
                 ).fetchone()
                 raw, rev_num = row[0], row[1]
@@ -3694,19 +3699,19 @@ class Store(PublicStore):
                 if version == known_rev:
                     return version, None, False
                 val = _META_MISSING if raw is None else json.loads(raw)
-                if not in_ro_snap or cached is None or version[0] > cached[0][0]:
+                if can_use_ro_cache and (not in_ro_snap or cached is None or version[0] > cached[0][0]):
                     self._ro_cache[cache_key] = (version, val)
             if val is _META_MISSING:
                 return version, default, True
             if val is None or type(val) in _IMMUTABLE_SCALAR_TYPES:
                 return version, val, True
             if not copy_value:
-                cached_view = self._ro_frozen_cache.get(cache_key)
+                cached_view = self._ro_frozen_cache.get(cache_key) if can_use_ro_cache else None
                 if cached_view is not None and cached_view[0] == version:
                     return version, cached_view[1], True
                 frozen = freeze_json_strict(val)
                 if frozen is not None:
-                    if not in_ro_snap or cached_view is None or version[0] > cached_view[0][0]:
+                    if can_use_ro_cache and (not in_ro_snap or cached_view is None or version[0] > cached_view[0][0]):
                         self._ro_frozen_cache[cache_key] = (version, frozen)
                     return version, frozen, True
             return version, deepcopy(val), True
@@ -3792,11 +3797,6 @@ class Store(PublicStore):
 
     # Admission only. Never publish these contracts to the ownership journal.
     def get_open_slot(self):
-        if (fast_clean_txn_probes_enabled()
-                and method_unhooked(self, 'meta', _ORIG_STORE_META)
-                and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION)
-                and method_unhooked(self, 'cached_meta', _ORIG_STORE_CACHED_META)):
-            return self.cached_meta('open_slot')
         return self.meta('open_slot')
 
     def set_open_slot(self, slot):
@@ -3837,7 +3837,9 @@ class Store(PublicStore):
                     and method_unhooked(self, 'meta_readonly', _ORIG_STORE_META_READONLY)
                     and method_unhooked(self, '_read_meta_revision', _ORIG_STORE_READ_META_REVISION)):
                 fkey = self._frozen_probe_key_locked()
-                if fkey is not None and 'header' in self._frozen_probe_memo.get(fkey, ()):
+                bucket = self._frozen_probe_memo.get(fkey) if fkey is not None else None
+                hdr_m = bucket.get('header') if bucket is not None else None
+                if hdr_m is not None and (not self._in_clean_read_snapshot() or hdr_m[3] == self._last_data_version):
                     return self._read_meta_revision(key, None, default, copy_value=True)[1]
             row = self.db.execute('SELECT value FROM main.meta WHERE key=?',(key,)).fetchone()
             return json.loads(row[0]) if row else default

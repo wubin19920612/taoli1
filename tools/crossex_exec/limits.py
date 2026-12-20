@@ -892,22 +892,34 @@ class _ExposureIncrementalIndex:
             pending_items.append(new_pending[np_idx][1])
             np_idx += 1
 
-        # 3) covered (P1-4)：跳过 overrides_by_cid 中 cid 的旧值，再用覆写后新 planned 计入（杜绝双计）
+        # 3) covered (P1-4 / P2-RT3)：跳过 overrides_by_cid 中 cid 的旧值，并与覆写新 planned 按 rowid 升序单趟归并（杜绝双计与 ROUND_CEILING 非结合律 1 ULP 漂移）
         covered = {}
         if reservations:
             for pid in reservations:
                 pod = self.opening_by_pair.get(pid)
+                ov_list = ov_opening_by_pair.get(pid)
+                if ov_list:
+                    ov_sorted = sorted(ov_list, key=lambda x: x[1])
+                else:
+                    ov_sorted = ()
+                ov_idx = 0
+                n_ov = len(ov_sorted)
                 if pod:
-                    for c_cid, (_rowid, leg, planned) in pod.items():
+                    for c_cid, (c_rowid, leg, planned) in pod.items():
+                        while ov_idx < n_ov and ov_sorted[ov_idx][1] < c_rowid:
+                            _, _, o_leg, o_planned = ov_sorted[ov_idx]
+                            alloc = (pid, o_leg)
+                            covered[alloc] = covered.get(alloc, zero) + o_planned
+                            ov_idx += 1
                         if c_cid in overrides_by_cid:
                             continue
                         alloc = (pid, leg)
                         covered[alloc] = covered.get(alloc, zero) + planned
-                ov_list = ov_opening_by_pair.get(pid)
-                if ov_list:
-                    for _cid, _rowid, leg, planned in ov_list:
-                        alloc = (pid, leg)
-                        covered[alloc] = covered.get(alloc, zero) + planned
+                while ov_idx < n_ov:
+                    _, _, o_leg, o_planned = ov_sorted[ov_idx]
+                    alloc = (pid, o_leg)
+                    covered[alloc] = covered.get(alloc, zero) + o_planned
+                    ov_idx += 1
         return positions, pending_items, covered
 
 
