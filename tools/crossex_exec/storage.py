@@ -2539,10 +2539,12 @@ class Store(PublicStore):
             tsv_row = self.db.execute("PRAGMA temp.schema_version").fetchone()
         except sqlite3.DatabaseError:
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             return None
         if (sv_row is None or len(sv_row) != 1 or type(sv_row[0]) is not int
                 or tsv_row is None or len(tsv_row) != 1 or type(tsv_row[0]) is not int):
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             return None
         sv, tsv = sv_row[0], tsv_row[0]
         reuse_ok = (
@@ -2799,6 +2801,7 @@ class Store(PublicStore):
             self._orders_rev_epoch += 1
             self._non_excluded_orders_cache = None
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             self._review_reads.clear()
             return False
         return True
@@ -2842,6 +2845,8 @@ class Store(PublicStore):
             if unexplained_changes or fp_harmless_rev > orders_rev:
                 self._orders_rev_epoch += 1
                 self._non_excluded_orders_cache = None
+                self._ro_cache.clear()
+                self._ro_frozen_cache.clear()
                 self._accounted_total_changes = cur_total_changes
             return self._orders_rev_epoch
         unexpected_fp = (
@@ -2856,6 +2861,7 @@ class Store(PublicStore):
             self._orders_rev_epoch += 1
             self._non_excluded_orders_cache = None
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             self._orders_rev_hwm = orders_rev
             self._fp_harmless_hwm = fp_harmless_rev
             self._expected_fp_harmless_rev = fp_harmless_rev
@@ -2918,6 +2924,7 @@ class Store(PublicStore):
             if self._is_auth_denied_error(err):
                 self._data_version_auth_denied_until = time.monotonic() + 1.0
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             self._meta_probe_cache.clear()
             self._meta_key_rev_cache.clear()
             self._meta_key_rev_ctx = None
@@ -3204,15 +3211,18 @@ class Store(PublicStore):
             if self._is_auth_denied_error(err):
                 self._data_version_auth_denied_until = time.monotonic() + 1.0
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             return None
         if (row is None or len(row) != 3 or temp_row is None or len(temp_row) != 1):
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             return None
         rev, data_ver, sv = row
         tsv = temp_row[0]
         if (type(rev) is not int or type(data_ver) is not int
                 or type(sv) is not int or type(tsv) is not int):
             self._ro_cache.clear()
+            self._ro_frozen_cache.clear()
             return None
         reuse_ok = (
             send_latency_trim_enabled()
@@ -3384,6 +3394,7 @@ class Store(PublicStore):
                     if self._is_auth_denied_error(err):
                         self._data_version_auth_denied_until = time.monotonic() + 1.0
                     self._ro_cache.clear()
+                    self._ro_frozen_cache.clear()
                     self._meta_probe_cache.clear()
                     self._meta_key_rev_cache.clear()
                     self._meta_key_rev_ctx = None
@@ -3391,6 +3402,7 @@ class Store(PublicStore):
                 if (probe_row is None or len(probe_row) != 2
                         or temp_row is None or len(temp_row) != 1):
                     self._ro_cache.clear()
+                    self._ro_frozen_cache.clear()
                     self._meta_probe_cache.clear()
                     self._meta_key_rev_cache.clear()
                     self._meta_key_rev_ctx = None
@@ -3399,6 +3411,7 @@ class Store(PublicStore):
                 tsv = temp_row[0]
                 if type(dv) is not int or type(sv) is not int or type(tsv) is not int:
                     self._ro_cache.clear()
+                    self._ro_frozen_cache.clear()
                     self._meta_probe_cache.clear()
                     self._meta_key_rev_cache.clear()
                     self._meta_key_rev_ctx = None
@@ -3645,7 +3658,7 @@ class Store(PublicStore):
                         val = frozen
                 return None, val, True
             cache_key = (key, _RAW_META_CACHE)
-            can_use_ro_cache = True
+            can_use_ro_cache = (self.db.total_changes == self._accounted_total_changes)
             review = (self._review_cache_valid_locked()
                       and method_unhooked(self, 'meta_with_revision', _ORIG_STORE_META_WITH_REVISION))
             if review and cache_key in self._review_reads:
@@ -3684,7 +3697,8 @@ class Store(PublicStore):
             if version == known_rev:
                 return version, None, False
             cached = self._ro_cache.get(cache_key) if can_use_ro_cache else None
-            if cached is not None and cached[0] == version:
+            ro_cache_hit = (cached is not None and cached[0] == version)
+            if ro_cache_hit:
                 val = cached[1]
             else:
                 row = self.db.execute(
@@ -3706,7 +3720,7 @@ class Store(PublicStore):
             if val is None or type(val) in _IMMUTABLE_SCALAR_TYPES:
                 return version, val, True
             if not copy_value:
-                cached_view = self._ro_frozen_cache.get(cache_key) if can_use_ro_cache else None
+                cached_view = self._ro_frozen_cache.get(cache_key) if (can_use_ro_cache and ro_cache_hit) else None
                 if cached_view is not None and cached_view[0] == version:
                     return version, cached_view[1], True
                 frozen = freeze_json_strict(val)

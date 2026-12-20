@@ -1045,20 +1045,29 @@ class TestP2NineAdversarialGuards(unittest.TestCase):
             store.set_open_slot(slot_real)
             self.assertEqual(store.get_open_slot(), slot_real)
             self.assertEqual(store.meta_readonly('open_slot'), slot_real)
-            # 注入 TEMP TABLE meta 伪造空 open_slot
+            # 注入 TEMP TABLE meta 伪造空 open_slot：get_open_slot 在事务外/快照内/写事务内均严格读 main.meta
             store.db.execute("CREATE TEMP TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             store.db.execute("INSERT INTO temp.meta VALUES ('open_slot', 'null')")
             self.assertEqual(store.get_open_slot(), slot_real)
             with store.read_snapshot():
                 self.assertEqual(store.get_open_slot(), slot_real)
                 self.assertEqual(store.meta_readonly('open_slot'), slot_real)
-            # 删除 meta_update 触发器并原地改写 main.meta（rev 不动），get_open_slot 必须立即看到新值而非陈旧 _ro_cache
+            with store.transaction():
+                self.assertEqual(store.get_open_slot(), slot_real)
+            store.db.execute("DROP TABLE temp.meta")
+            # 删除 meta_update 触发器并原地改写 main.meta（rev 不动），get_open_slot 与事务外/快照内/事务内 meta_readonly 均须立即看到新值而非陈旧 _ro_frozen_cache
             store.db.execute("DROP TRIGGER meta_update")
             slot_new = {'owner_pair_id': 'pair-new', 'reserved_usd': '88'}
             store.db.execute("UPDATE main.meta SET value=? WHERE key='open_slot'", (json.dumps(slot_new),))
             self.assertEqual(store.get_open_slot(), slot_new)
+            self.assertEqual(store.meta_readonly('open_slot'), slot_new)
             with store.read_snapshot():
                 self.assertEqual(store.get_open_slot(), slot_new)
+                self.assertEqual(store.meta_readonly('open_slot'), slot_new)
+            # 触发 _observe_orders_revs_locked 重基线后，_ro_frozen_cache 也必须已同步清空，绝不回吐旧冻结值
+            _ = store.orders_full_version()
+            self.assertEqual(store.meta_readonly('open_slot'), slot_new)
+            with store.transaction():
                 self.assertEqual(store.meta_readonly('open_slot'), slot_new)
 
         # RT2: 跨连接写库且同 rev ABA 场景下，read_snapshot 内 store.meta / meta_readonly 必须读到新值且绝不反向污染 _ro_cache
