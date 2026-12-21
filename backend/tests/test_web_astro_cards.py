@@ -1280,3 +1280,39 @@ async def test_redteam_p1_and_p2_regressions(web_env):
         assert blocked_d.json()["code"] == "DRAFT_IN_FLIGHT"
     finally:
         app.state.astro_draft_store._items.pop("draft-inflight-1", None)
+
+
+@pytest.mark.asyncio
+async def test_list_cards_preserves_astro_upstream_order_without_alphabetical_sort(web_env):
+    """列表接口默认保留 Astro 上游新增倒序与 upstream_order，不再按卡名字母排序。"""
+    app, client, _clk = web_env
+    pairs = [
+        _sample_pair(card_id="c-zro", name="ZRO-ZRO", pair_type="FR", status=False, disable_open=True),
+        _sample_pair(card_id="c-xdp", name="XDP-XDP", pair_type="SR", status=False, disable_open=True),
+        _sample_pair(card_id="c-aeon", name="AEON-AEON", pair_type="FF", status=True, disable_open=False, qty_a="1", qty_b="1", avg_a="10", avg_b="10"),
+        _sample_pair(card_id="c-open", name="OAI-OPENAI", pair_type="FR", status=False, disable_open=True),
+    ]
+    app.state.astro_client = _make_real_astro_client(pairs)
+
+    res = await client.get(CARDS_API)
+    assert res.status_code == 200
+    cards = res.json()["cards"]
+    assert [(c["id"], c["upstream_order"]) for c in cards] == [
+        ("c-zro", 0),
+        ("c-xdp", 1),
+        ("c-aeon", 2),
+        ("c-open", 3),
+    ]
+
+    # 按类型过滤 SR 与 FR 时同样保留上游相对顺序与原始 upstream_order
+    res_sr = await client.get(f"{CARDS_API}?type=SR")
+    assert res_sr.status_code == 200
+    assert [(c["id"], c["upstream_order"]) for c in res_sr.json()["cards"]] == [("c-xdp", 1)]
+
+    res_fr = await client.get(f"{CARDS_API}?type=FR")
+    assert res_fr.status_code == 200
+    assert [(c["id"], c["upstream_order"]) for c in res_fr.json()["cards"]] == [
+        ("c-zro", 0),
+        ("c-open", 3),
+    ]
+

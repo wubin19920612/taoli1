@@ -40,6 +40,73 @@ export function formatCountdown(seconds: number | null | undefined): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+export interface CardTypeMeta {
+  code: string;
+  shortTitle: string;
+  cssMod: "ff" | "sf" | "fr" | "sr" | "fs" | "ss" | "other";
+  color: string;
+}
+
+/** 统一卡片类型元数据：FF/SF/FR/SR（含 FS/SS 兜底）四色高辨识度徽章与中文含义 */
+export function cardTypeMeta(pairType: string | null | undefined): CardTypeMeta {
+  const up = (pairType || "FF").trim().toUpperCase();
+  switch (up) {
+    case "FF":
+      return { code: "FF", shortTitle: "永续-永续 · 价差", cssMod: "ff", color: "#2563eb" };
+    case "SF":
+      return { code: "SF", shortTitle: "现货-永续 · 价差", cssMod: "sf", color: "#10b981" };
+    case "FR":
+      return { code: "FR", shortTitle: "永续-永续 · 比值", cssMod: "fr", color: "#8b5cf6" };
+    case "SR":
+      return { code: "SR", shortTitle: "现货-永续 · 比值", cssMod: "sr", color: "#f97316" };
+    case "FS":
+      return { code: "FS", shortTitle: "永续-现货 · 价差", cssMod: "fs", color: "#0ea5e9" };
+    case "SS":
+      return { code: "SS", shortTitle: "现货-现货 · 价差", cssMod: "ss", color: "#14b8a6" };
+    default:
+      return { code: up || "FF", shortTitle: up || "未知类型", cssMod: "other", color: "#64748b" };
+  }
+}
+
+/** 买腿是否为现货（覆盖 SF / SR / SS） */
+export function isSpotBuyLeg(pairType: string | null | undefined): boolean {
+  return (pairType || "").trim().toUpperCase().startsWith("S");
+}
+
+/** 卖腿是否为现货（覆盖 FS / SS） */
+export function isSpotSellLeg(pairType: string | null | undefined): boolean {
+  const up = (pairType || "").trim().toUpperCase();
+  return up.length >= 2 && up[1] === "S";
+}
+
+/**
+ * 纯展示卡名格式化：
+ * - 两腿交易对相同（如 XDP-XDP / AEON-AEON / A-B-A-B）折叠为单个（XDP / AEON / A-B）；
+ * - 两腿交易对不同（如 OAI-OPENAI / GOLD-XAU / 1000PEPE-PEPE）完整双列；
+ * - 仅用于 UI 展示，底层写接口与 L3 删卡/改参校验仍使用原始 card.name。
+ */
+export function formatCardDisplayTitle(card: Pick<WebAstroCard, "name">): string {
+  const raw = (card.name || "").trim();
+  if (!raw) return "(未命名)";
+  const hyphenIdx = raw.indexOf("-");
+  if (hyphenIdx > 0) {
+    const mid = Math.floor(raw.length / 2);
+    if (raw.length % 2 === 1 && raw[mid] === "-") {
+      const leftHalf = raw.slice(0, mid).trim();
+      const rightHalf = raw.slice(mid + 1).trim();
+      if (leftHalf && rightHalf && leftHalf.toUpperCase() === rightHalf.toUpperCase()) {
+        return leftHalf;
+      }
+    }
+    const left = raw.slice(0, hyphenIdx).trim();
+    const right = raw.slice(hyphenIdx + 1).trim();
+    if (left && right && left.toUpperCase() === right.toUpperCase()) {
+      return left;
+    }
+  }
+  return raw;
+}
+
 export function stateTagMeta(state: CardState): { label: string; color: string } {
   switch (state) {
     case "running":
@@ -264,9 +331,9 @@ export function buildTriageUrlForCard(card: WebAstroCard): string | null {
   params.set("symbol", symbol);
   params.set("pair_type", (card.type || "FF").toUpperCase());
   params.set("buy_exchange", buyEx);
-  params.set("buy_market_type", (card.type || "").toUpperCase() === "SF" ? "spot" : "future");
+  params.set("buy_market_type", isSpotBuyLeg(card.type) ? "spot" : "future");
   params.set("sell_exchange", sellEx);
-  params.set("sell_market_type", "future");
+  params.set("sell_market_type", isSpotSellLeg(card.type) ? "spot" : "future");
   if (card.raw_symbol_a) params.set("buy_raw_symbol", card.raw_symbol_a);
   if (card.raw_symbol_b) params.set("sell_raw_symbol", card.raw_symbol_b);
   if (card.dex_a) params.set("buy_hl_dex", card.dex_a);

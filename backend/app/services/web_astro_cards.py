@@ -546,8 +546,9 @@ class WebAstroCardService:
                 est_mmr_pct=est_mmr,
                 cache_age_ms=cache_age_ms,
                 unresolved_op_id=unresolved.get(str(pair.get("id") or "")),
+                upstream_order=idx,
             )
-            for pair in pairs
+            for idx, pair in enumerate(pairs)
         ]
         total_count = len(cards)
 
@@ -611,20 +612,7 @@ class WebAstroCardService:
                 continue
             filtered.append(card)
 
-        # 智能风险排序：未决 > 失衡 > 高危强平 > 持仓 > 运行 > 暂停
-        def _sort_key(c: WebAstroCard):
-            liq_pri = {"breached": 0, "danger": 1, "warn": 2, "safe": 3, "unknown": 4}[c.risk.liq_level]
-            return (
-                0 if c.has_unresolved_op else 1,
-                0 if c.leg_imbalance else 1,
-                liq_pri,
-                0 if c.holding else 1,
-                0 if (c.status and not c.disable_open) else (1 if c.status else 2),
-                -c.notional_usdt,
-                c.name,
-            )
-
-        filtered.sort(key=_sort_key)
+        # 默认严格保留 Astro 上游原生顺位（最新新增在前），不再按卡名字母排序打乱新增顺序
         return WebAstroCardsListResponse(
             cards=filtered,
             total_count=total_count,

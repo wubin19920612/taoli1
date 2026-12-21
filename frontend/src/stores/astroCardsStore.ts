@@ -117,16 +117,30 @@ class AstroCardsStore {
   };
 
   replaceCard = (nextCard: WebAstroCard): void => {
-    if (!nextCard.id) return;
-    const exists = this.snapshot.cards.some((c) => c.id === nextCard.id);
+    const cardId = nextCard.id;
+    if (!cardId) return;
+    const prevCard = this.snapshot.cards.find((c) => c.id === cardId);
+    let normalizedCard = nextCard;
+    if (nextCard.upstream_order === undefined || nextCard.upstream_order === null) {
+      if (prevCard && typeof prevCard.upstream_order === "number") {
+        normalizedCard = { ...nextCard, upstream_order: prevCard.upstream_order };
+      } else if (!prevCard) {
+        const orders = this.snapshot.cards
+          .map((c) => c.upstream_order)
+          .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+        const nextTopOrder = orders.length > 0 ? Math.min(...orders) - 1 : -1;
+        normalizedCard = { ...nextCard, upstream_order: nextTopOrder };
+      }
+    }
+    const exists = Boolean(prevCard);
     const nextCards = exists
-      ? this.snapshot.cards.map((c) => (c.id === nextCard.id ? nextCard : c))
-      : [nextCard, ...this.snapshot.cards];
+      ? this.snapshot.cards.map((c) => (c.id === cardId ? normalizedCard : c))
+      : [normalizedCard, ...this.snapshot.cards];
     const nextUnknown = new Set(this.snapshot.unknownCardIds);
-    if (nextCard.has_unresolved_op) {
-      nextUnknown.add(nextCard.id);
+    if (normalizedCard.has_unresolved_op) {
+      nextUnknown.add(cardId);
     } else {
-      nextUnknown.delete(nextCard.id);
+      nextUnknown.delete(cardId);
     }
     this.emit({
       cards: nextCards,

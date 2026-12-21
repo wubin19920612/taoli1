@@ -1,4 +1,4 @@
-/* Astro 仿原生多列卡片网格样式（纯 CSS 变量紧凑缩放，兼容浅色/暗夜/低调三主题；严禁 transform:scale / zoom / container-type） */
+/* Astro 仿原生多列卡片网格样式（晴空鲜亮 / 提亮暗夜 / 低调三主题，纯 CSS 变量紧凑缩放；严禁 transform:scale / zoom / container-type） */
 
 .astro-cards-grid {
   --ac-min-card-w: 265px;
@@ -13,10 +13,47 @@
   --ac-row-gap: 3px;
   --ac-header-mb: 8px;
 
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--ac-stage-bg, #edf4ff);
+}
+
+.astro-cards-grid-section {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--ac-min-card-w)), 1fr));
   gap: var(--ac-grid-gap);
   width: 100%;
+}
+
+/* 置顶区 / 全部卡片轻分组分割标题（仅同时存在置顶卡与普通卡时渲染） */
+.astro-cards-section-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ac-text-secondary, #475569);
+  margin: 0 0 8px;
+  line-height: 18px;
+}
+
+.astro-cards-section-header--rest {
+  margin-top: 14px;
+}
+
+.astro-cards-section-header::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--ac-divider, #d5e3f7);
+}
+
+.astro-section-pin-icon {
+  color: #f59e0b;
+  font-size: 12px;
 }
 
 /* 三档纯 CSS 变量紧凑缩放（仅作用于网格子树，侧边栏/顶栏/弹窗零变化，浮层锚点零偏移） */
@@ -32,6 +69,7 @@
   --ac-switches-gap: 6px;
   --ac-row-gap: 2px;
   --ac-header-mb: 6px;
+  padding: 10px;
 }
 
 .astro-cards-grid[data-density="dense"] {
@@ -46,23 +84,27 @@
   --ac-switches-gap: 4px;
   --ac-row-gap: 1.5px;
   --ac-header-mb: 5px;
+  padding: 8px;
 }
 
 /* 确定性固定列 */
-.astro-cards-grid[data-cols="3"] {
+.astro-cards-grid[data-cols="3"] .astro-cards-grid-section {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.astro-cards-grid[data-cols="4"] {
+.astro-cards-grid[data-cols="4"] .astro-cards-grid-section {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
-.astro-cards-grid[data-cols="5"] {
+.astro-cards-grid[data-cols="5"] .astro-cards-grid-section {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .astro-cards-grid[data-cols="6"] {
   --ac-grid-gap: 8px;
+}
+
+.astro-cards-grid[data-cols="6"] .astro-cards-grid-section {
   grid-template-columns: repeat(6, minmax(0, 1fr));
 }
 
@@ -74,42 +116,47 @@
 
 /* 视口阶梯退化，防窄屏挤压溢出 */
 @media (max-width: 1360px) {
-  .astro-cards-grid[data-cols="6"] {
+  .astro-cards-grid[data-cols="6"] .astro-cards-grid-section {
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 1140px) {
-  .astro-cards-grid[data-cols="5"],
-  .astro-cards-grid[data-cols="6"] {
+  .astro-cards-grid[data-cols="5"] .astro-cards-grid-section,
+  .astro-cards-grid[data-cols="6"] .astro-cards-grid-section {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 920px) {
-  .astro-cards-grid[data-cols="4"],
-  .astro-cards-grid[data-cols="5"],
-  .astro-cards-grid[data-cols="6"] {
+  .astro-cards-grid[data-cols="4"] .astro-cards-grid-section,
+  .astro-cards-grid[data-cols="5"] .astro-cards-grid-section,
+  .astro-cards-grid[data-cols="6"] .astro-cards-grid-section {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 680px) {
-  .astro-cards-grid[data-cols] {
+  .astro-cards-grid {
+    padding: 8px;
+  }
+  .astro-cards-grid[data-cols] .astro-cards-grid-section {
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
   }
 }
 
+/* 单张卡片本体（纯白立体卡片 + 柔和投影） */
 .astro-native-card {
   position: relative;
   display: flex;
   flex-direction: column;
   background: var(--ac-bg, #ffffff);
-  border: 1px solid var(--ac-border, #eceef3);
-  border-radius: 10px;
+  border: 1px solid var(--ac-border, #d5e3f7);
+  border-radius: 11px;
   padding: var(--ac-card-pad);
+  box-shadow: var(--ac-shadow, 0 2px 8px rgba(37, 99, 235, 0.06));
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
-  color: var(--ac-text, #1f2937);
+  color: var(--ac-text, #0f172a);
   font-size: var(--ac-font-base);
   line-height: 1.45;
   min-width: 0;
@@ -117,25 +164,74 @@
 }
 
 .astro-native-card:hover {
-  border-color: var(--ac-hover-border, #c5d4f5);
-  box-shadow: var(--ac-hover-shadow, 0 4px 14px rgba(15, 23, 42, 0.06));
+  border-color: var(--ac-hover-border, #60a5fa);
+  box-shadow: var(--ac-hover-shadow, 0 8px 22px rgba(37, 99, 235, 0.13));
 }
 
-.astro-native-card--holding {
-  border-top: 2px solid var(--ac-holding-accent, #22c55e);
+/* 持仓卡（非置顶时亮翠绿顶条） */
+.astro-native-card--holding:not(.astro-native-card--pinned)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background: linear-gradient(90deg, #10b981, #34d399);
+  pointer-events: none;
 }
 
-.astro-native-card--danger {
-  border-color: var(--ac-danger-border, rgba(239, 68, 68, 0.55));
-  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.12);
+/* 置顶卡：通过 --ac-pin-* 变量同步适配浅色/暗夜/低调三主题，保持单类权重不压制危险态红框 */
+.astro-native-card--pinned {
+  background: var(--ac-pin-bg, linear-gradient(180deg, #fef9c3 0%, #fffdf2 32%, #ffffff 76%));
+  border: 1.5px solid var(--ac-pin-border, #f59e0b);
+  box-shadow: var(--ac-pin-shadow, 0 5px 18px rgba(245, 158, 11, 0.22));
 }
 
-.astro-native-card--highlighted {
-  border-color: var(--ac-primary, #1677ff);
-  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.14);
+.astro-native-card--pinned::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3.5px;
+  background: var(--ac-pin-top, linear-gradient(90deg, #f59e0b, #fbbf24));
+  pointer-events: none;
 }
 
-/* 顶部栏：状态胶囊 + 币名 + 轻图标组 */
+.astro-native-card--pinned:hover {
+  border-color: var(--ac-pin-hover-border, #d97706);
+  box-shadow: var(--ac-pin-hover-shadow, 0 8px 22px rgba(245, 158, 11, 0.28));
+}
+
+/* 详情高亮态（绝不覆盖危险态红框） */
+.astro-native-card--highlighted:not(.astro-native-card--danger) {
+  border-color: var(--ac-primary, #2563eb);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
+/* 危险态（未决 / 单腿失衡 / 高危强平）始终拥有最高边框与顶条优先级，绝不被置顶框或高亮框遮盖 */
+.astro-native-card.astro-native-card--danger {
+  border: 1.5px solid #ef4444;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.16);
+}
+
+.astro-native-card.astro-native-card--danger::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3.5px;
+  background: linear-gradient(90deg, #ef4444, #f87171);
+  pointer-events: none;
+}
+
+.astro-native-card.astro-native-card--danger:hover {
+  border-color: #dc2626;
+  box-shadow: 0 4px 16px rgba(239, 68, 68, 0.24);
+}
+
+/* 顶部栏：状态胶囊 + 四类鲜彩徽章 + 币名 + 轻图标组 */
 .astro-card-header {
   display: flex;
   align-items: center;
@@ -149,7 +245,7 @@
 .astro-card-header-left {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
   overflow: hidden;
@@ -161,9 +257,10 @@
   gap: 3px;
   padding: 1px 6px;
   border-radius: 5px;
+  border: 1px solid transparent;
   font-size: var(--ac-pill-font);
-  font-weight: 500;
-  line-height: calc(var(--ac-row-lh) - 2px);
+  font-weight: 600;
+  line-height: calc(var(--ac-row-lh) - 3px);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -184,30 +281,117 @@
 }
 
 .astro-status-pill--paused {
-  background: var(--ac-paused-bg, rgba(244, 63, 94, 0.08));
-  color: var(--ac-paused-fg, #e26d75);
+  background: #f1f5f9;
+  color: #475569;
+  border-color: #cbd5e1;
 }
 
 .astro-status-pill--running {
-  background: var(--ac-running-bg, rgba(34, 197, 94, 0.12));
-  color: var(--ac-running-fg, #16a34a);
+  background: #dcfce7;
+  color: #15803d;
+  border-color: #86efac;
 }
 
 .astro-status-pill--open_disabled {
-  background: var(--ac-open-disabled-bg, rgba(22, 119, 255, 0.1));
-  color: var(--ac-open-disabled-fg, #1677ff);
+  background: #e0f2fe;
+  color: #0369a1;
+  border-color: #7dd3fc;
 }
 
 .astro-status-pill--close_disabled {
-  background: var(--ac-close-disabled-bg, rgba(249, 115, 22, 0.14));
-  color: var(--ac-close-disabled-fg, #ea580c);
+  background: #ffedd5;
+  color: #c2410c;
+  border-color: #fdba74;
 }
 
-.astro-type-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 1.5px;
+.astro-cards-grid[data-theme="dark"] .astro-status-pill--paused {
+  background: rgba(148, 163, 184, 0.2);
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.35);
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-status-pill--running {
+  background: rgba(34, 197, 94, 0.24);
+  color: #4ade80;
+  border-color: rgba(74, 222, 128, 0.5);
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-status-pill--open_disabled {
+  background: rgba(56, 189, 248, 0.24);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-status-pill--close_disabled {
+  background: rgba(251, 146, 60, 0.24);
+  color: #fb923c;
+  border-color: rgba(251, 146, 60, 0.5);
+}
+
+/* 鲜亮实心卡片类型徽章（FF 宝蓝 / SF 翡翠绿 / FR 亮紫 / SR 活力橙） */
+.astro-type-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: 4.5px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  line-height: 1;
+  color: #ffffff;
   flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+}
+
+.astro-cards-grid[data-density="compact"] .astro-type-badge {
+  height: 17px;
+  padding: 0 4.5px;
+  font-size: 10.5px;
+}
+
+.astro-cards-grid[data-density="dense"] .astro-type-badge {
+  height: 16px;
+  padding: 0 4px;
+  font-size: 10px;
+}
+
+.astro-type-badge--ff {
+  background: #2563eb;
+}
+
+.astro-type-badge--sf {
+  background: #10b981;
+}
+
+.astro-type-badge--fr {
+  background: #8b5cf6;
+}
+
+.astro-type-badge--sr {
+  background: #f97316;
+}
+
+.astro-type-badge--fs {
+  background: #0ea5e9;
+}
+
+.astro-type-badge--ss {
+  background: #14b8a6;
+}
+
+.astro-type-badge--other {
+  background: #64748b;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-type-badge--ff {
+  background: #3b82f6;
+}
+
+.astro-cards-grid[data-theme="dark"] .astro-type-badge--fr {
+  background: #a855f7;
 }
 
 .astro-card-title-btn {
@@ -217,7 +401,7 @@
   margin: 0;
   font-size: var(--ac-title-size);
   font-weight: 700;
-  color: var(--ac-text, #111827);
+  color: var(--ac-text, #0f172a);
   cursor: pointer;
   text-align: left;
   overflow: hidden;
@@ -228,13 +412,13 @@
 }
 
 .astro-card-title-btn:hover {
-  color: var(--ac-primary, #1677ff);
+  color: var(--ac-primary, #2563eb);
 }
 
 .astro-card-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
@@ -252,21 +436,21 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: var(--ac-icon-btn-size);
+  min-width: var(--ac-icon-btn-size);
   height: var(--ac-icon-btn-size);
-  border: none;
-  border-radius: 5px;
+  border: 1px solid transparent;
+  border-radius: 6px;
   background: transparent;
-  color: var(--ac-icon, #6b7280);
+  color: var(--ac-icon, #64748b);
   cursor: pointer;
-  padding: 0;
+  padding: 0 3px;
   font-size: calc(var(--ac-font-base) + 0.5px);
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
 .astro-icon-btn:hover:not(:disabled) {
-  background: var(--ac-icon-hover-bg, rgba(15, 23, 42, 0.06));
-  color: var(--ac-text, #111827);
+  background: var(--ac-icon-hover-bg, #eff6ff);
+  color: var(--ac-text, #0f172a);
 }
 
 .astro-icon-btn:disabled {
@@ -274,21 +458,52 @@
   cursor: not-allowed;
 }
 
+/* 置顶按钮激活态：亮金阳渐变实心「📌 置顶」徽章 */
 .astro-icon-btn--pinned {
-  color: var(--ac-primary, #1677ff);
+  background: linear-gradient(135deg, #f59e0b, #fbbf24);
+  color: var(--ac-pin-badge-fg, #ffffff);
+  border-color: var(--ac-pin-badge-bd, #d97706);
+  padding: 0 6px;
+  gap: 2px;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 1px 4px rgba(245, 158, 11, 0.3);
 }
 
+.astro-icon-btn--pinned:hover:not(:disabled) {
+  background: linear-gradient(135deg, #d97706, #f59e0b);
+  color: var(--ac-pin-badge-fg, #ffffff);
+  border-color: var(--ac-pin-hover-border, #b45309);
+}
+
+.astro-pin-text {
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* 超密或 6 列时置顶按钮收紧为纯亮金实心图钉，避免挤压标题 */
+.astro-cards-grid[data-density="dense"] .astro-pin-text,
+.astro-cards-grid[data-cols="6"] .astro-pin-text {
+  display: none;
+}
+
+.astro-cards-grid[data-density="dense"] .astro-icon-btn--pinned,
+.astro-cards-grid[data-cols="6"] .astro-icon-btn--pinned {
+  padding: 0 3px;
+}
+
+/* 删除按钮默认降噪中性灰，仅 hover 时亮红 */
 .astro-icon-btn--danger {
-  color: var(--ac-danger-icon, #ef4444);
+  color: var(--ac-icon, #64748b);
 }
 
 .astro-icon-btn--danger:hover:not(:disabled) {
-  background: var(--ac-danger-hover-bg, rgba(239, 68, 68, 0.12));
+  background: var(--ac-danger-hover-bg, #fef2f2);
   color: var(--ac-danger-icon-hover, #dc2626);
 }
 
 .astro-icon-btn--danger:disabled {
-  color: var(--ac-icon, #6b7280);
+  color: var(--ac-icon, #64748b);
   opacity: 0.34;
 }
 
@@ -330,13 +545,14 @@
 }
 
 .astro-row-label {
-  color: var(--ac-text-secondary, #6b7280);
+  color: var(--ac-text-secondary, #475569);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .astro-row-value {
-  color: var(--ac-text, #1f2937);
+  color: var(--ac-text, #0f172a);
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -344,22 +560,23 @@
 }
 
 .astro-row-right {
-  color: var(--ac-text, #374151);
-  font-weight: 500;
+  color: var(--ac-text, #0f172a);
+  font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
   font-size: var(--ac-pill-font);
 }
 
-/* 交易所胶囊：现货浅绿 / 合约浅黄，对齐 Astro 视觉习惯 */
+/* 交易所胶囊：现货鲜嫩绿 / 合约通透明黄 */
 .astro-ex-pill {
   display: inline-flex;
   align-items: center;
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: 5px;
+  border: 1px solid transparent;
   font-size: var(--ac-pill-font);
-  line-height: calc(var(--ac-row-lh) - 1px);
-  font-weight: 500;
+  line-height: calc(var(--ac-row-lh) - 2px);
+  font-weight: 600;
   white-space: nowrap;
   max-width: 88px;
   overflow: hidden;
@@ -373,28 +590,31 @@
 }
 
 .astro-ex-pill--perp {
-  background: var(--ac-ex-perp-bg, #fdf4dc);
-  color: var(--ac-ex-perp-fg, #a16207);
+  background: var(--ac-ex-perp-bg, #fef3c7);
+  color: var(--ac-ex-perp-fg, #b45309);
+  border-color: var(--ac-ex-perp-bd, #fde68a);
 }
 
 .astro-ex-pill--spot {
-  background: var(--ac-ex-spot-bg, #e6f7ed);
-  color: var(--ac-ex-spot-fg, #15803d);
+  background: var(--ac-ex-spot-bg, #d1fae5);
+  color: var(--ac-ex-spot-fg, #047857);
+  border-color: var(--ac-ex-spot-bd, #6ee7b7);
 }
 
-/* 开清条件旁小紫块（杠杆倍数） */
+/* 开清条件旁清亮杠杆徽章 */
 .astro-lev-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 3px;
+  min-width: 22px;
+  height: 17px;
+  padding: 0 4.5px;
   border-radius: 4px;
-  background: var(--ac-lev-bg, rgba(147, 51, 234, 0.1));
-  color: var(--ac-lev-fg, #7e22ce);
+  background: var(--ac-lev-bg, #ede9fe);
+  color: var(--ac-lev-fg, #6d28d9);
+  border: 1px solid var(--ac-lev-bd, #c4b5fd);
   font-size: var(--ac-pill-font);
-  font-weight: 600;
+  font-weight: 700;
   line-height: 1;
   flex-shrink: 0;
 }
@@ -424,9 +644,9 @@
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  border: 1px solid var(--ac-step-border, #9ca3af);
+  border: 1px solid var(--ac-step-border, #94a3b8);
   background: transparent;
-  color: var(--ac-text-secondary, #4b5563);
+  color: var(--ac-text-secondary, #475569);
   font-size: 10.5px;
   line-height: 1;
   cursor: pointer;
@@ -435,12 +655,12 @@
 }
 
 .astro-step-btn:hover {
-  border-color: var(--ac-primary, #1677ff);
-  color: var(--ac-primary, #1677ff);
+  border-color: var(--ac-primary, #2563eb);
+  color: var(--ac-primary, #2563eb);
 }
 
 .astro-help-icon {
-  color: var(--ac-muted, #9ca3af);
+  color: var(--ac-muted, #94a3b8);
   font-size: var(--ac-pill-font);
   cursor: help;
   display: inline-flex;
@@ -466,8 +686,8 @@
   justify-content: space-between;
   gap: 4px;
   margin-top: 7px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--ac-divider, #edf0f5);
+  padding-top: 7px;
+  border-top: 1px dashed var(--ac-divider, #e2ecf8);
   min-width: 0;
 }
 
@@ -490,8 +710,34 @@
 
 .astro-card-switch-label {
   font-size: var(--ac-pill-font);
-  color: var(--ac-text-secondary, #6b7280);
+  color: var(--ac-text-secondary, #475569);
+  font-weight: 500;
   line-height: 1;
+}
+
+/* 三开关语义分色：启用=翡翠绿 / 禁开=亮琥珀 / 禁平=鲜红（摆脱全排墨绿） */
+.astro-card-switch--status.ant-switch-checked {
+  background: #10b981 !important;
+}
+
+.astro-card-switch--status.ant-switch-checked:hover:not(.ant-switch-disabled) {
+  background: #059669 !important;
+}
+
+.astro-card-switch--disableOpen.ant-switch-checked {
+  background: #f59e0b !important;
+}
+
+.astro-card-switch--disableOpen.ant-switch-checked:hover:not(.ant-switch-disabled) {
+  background: #d97706 !important;
+}
+
+.astro-card-switch--disableClose.ant-switch-checked {
+  background: #f43f5e !important;
+}
+
+.astro-card-switch--disableClose.ant-switch-checked:hover:not(.ant-switch-disabled) {
+  background: #e11d48 !important;
 }
 
 .astro-cards-grid[data-density="dense"] .astro-card-switches,
@@ -541,9 +787,9 @@
   gap: 5px;
   padding: 2px 10px;
   border-radius: 6px;
-  border: 1px solid var(--ac-border, #e5e7eb);
+  border: 1px solid var(--ac-border, #d5e3f7);
   background: var(--ac-pill-bg, #f8fafc);
-  color: var(--ac-text-secondary, #4b5563);
+  color: var(--ac-text-secondary, #475569);
   font-size: 12px;
   cursor: pointer;
   transition: all 0.14s ease;
@@ -551,14 +797,14 @@
 }
 
 .astro-quick-pill:hover {
-  border-color: var(--ac-primary, #1677ff);
-  color: var(--ac-text, #111827);
+  border-color: var(--ac-primary, #2563eb);
+  color: var(--ac-text, #0f172a);
 }
 
 .astro-quick-pill--active {
-  border-color: var(--ac-primary, #1677ff);
-  background: var(--ac-pill-active-bg, rgba(22, 119, 255, 0.08));
-  color: var(--ac-primary, #1677ff);
+  border-color: var(--ac-primary, #2563eb);
+  background: var(--ac-pill-active-bg, rgba(37, 99, 235, 0.1));
+  color: var(--ac-primary, #2563eb);
   font-weight: 600;
 }
 

@@ -145,6 +145,7 @@ class WebAstroCard(BaseModel):
     delete_block_reason: str = ""
 
     # 数据质量
+    upstream_order: int | None = None
     snapshot_age_s: float | None = None
     cache_age_ms: int | None = None
     stale: bool = False

@@ -46,6 +46,7 @@ import {
 import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal";
 import { AstroCardDetailDrawer } from "../components/astro/AstroCardDetailDrawer";
 import { AstroCardEditModal } from "../components/astro/AstroCardEditModal";
+import { formatCardDisplayTitle } from "../components/astro/AstroCardFormatters";
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
 import {
   AstroCardsGrid,
@@ -64,7 +65,7 @@ type StateFilter =
   | "risk_imbalance"
   | "unresolved";
 
-type SortMode = "risk" | "state" | "venues";
+type SortMode = "newest" | "risk" | "state" | "venues";
 type ViewMode = "grid" | "table";
 
 const VIEW_STORAGE_KEY = "taoli1:astro-cards-view.v1";
@@ -110,19 +111,41 @@ function defaultDensityForCols(cols: GridColsMode): GridDensityMode {
   return "normal";
 }
 
-function loadPinnedIds(): Set<string> {
+function loadPinnedOrder(): string[] {
   try {
     const raw = window.localStorage.getItem(PINNED_STORAGE_KEY);
-    if (!raw) return new Set();
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((v): v is string => typeof v === "string" && v.length > 0));
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const v of parsed) {
+        if (typeof v === "string" && v.length > 0 && !seen.has(v)) {
+          seen.add(v);
+          out.push(v);
+        }
+      }
+      return out;
     }
   } catch {
     // ignore storage errors
   }
-  return new Set();
+  return [];
 }
+
+function cardOrderIndex(card: WebAstroCard, fallbackIdx: number): number {
+  return typeof card.upstream_order === "number" && Number.isFinite(card.upstream_order)
+    ? card.upstream_order
+    : fallbackIdx;
+}
+
+const LIQ_LEVEL_RANK: Record<string, number> = {
+  breached: 0,
+  danger: 1,
+  warn: 2,
+  safe: 3,
+  unknown: 4,
+};
 
 export function AstroCardsPage() {
   const { token } = theme.useToken();
@@ -133,14 +156,15 @@ export function AstroCardsPage() {
   const [typeFilter, setTypeFilter] = useState<string>("ALL");
   const [routeFilter, setRouteFilter] = useState<string>("all");
   const [exchangeFilter, setExchangeFilter] = useState<string | undefined>(undefined);
-  const [sortMode, setSortMode] = useState<SortMode>("risk");
+  const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
   const [gridCols, setGridCols] = useState<GridColsMode>(loadInitialGridCols);
   const [gridDensity, setGridDensity] = useState<GridDensityMode>(loadInitialGridDensity);
   const [isWideViewport, setIsWideViewport] = useState<boolean>(() =>
     typeof window !== "undefined" ? window.innerWidth >= 680 : true
   );
-  const [pinnedIds, setPinnedIds] = useState<Set<string>>(loadPinnedIds);
+  const [pinnedOrder, setPinnedOrder] = useState<string[]>(loadPinnedOrder);
+  const pinnedIds = useMemo(() => new Set(pinnedOrder), [pinnedOrder]);
   const [hideEmptyPaused, setHideEmptyPaused] = useState(false);
 
   const [detailCardId, setDetailCardId] = useState<string | null>(null);
@@ -267,12 +291,11 @@ export function AstroCardsPage() {
       return prev;
     });
     setDeletePreview((prev) => (prev?.card_id === cardId ? null : prev));
-    setPinnedIds((prev) => {
-      if (!prev.has(cardId)) return prev;
-      const next = new Set(prev);
-      next.delete(cardId);
+    setPinnedOrder((prev) => {
+      if (!prev.includes(cardId)) return prev;
+      const next = prev.filter((id) => id !== cardId);
       try {
-        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(Array.from(next)));
+        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
       } catch {
         // ignore storage errors
       }
@@ -287,15 +310,12 @@ export function AstroCardsPage() {
   };
 
   const handleTogglePin = (cardId: string) => {
-    setPinnedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(cardId)) {
-        next.delete(cardId);
-      } else {
-        next.add(cardId);
-      }
+    setPinnedOrder((prev) => {
+      const next = prev.includes(cardId)
+        ? prev.filter((id) => id !== cardId)
+        : [cardId, ...prev];
       try {
-        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(Array.from(next)));
+        window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(next));
       } catch {
         // ignore storage errors
       }
@@ -320,6 +340,22 @@ export function AstroCardsPage() {
     } catch {
       // ignore URL parsing issues
     }
+  }, [snap.cards]);
+
+  const typeOptions = useMemo(() => {
+    const base = ["FF", "SF", "FR", "SR"];
+    const extra: string[] = [];
+    for (const c of snap.cards) {
+      const up = (c.type || "").trim().toUpperCase();
+      if (up && !base.includes(up) && !extra.includes(up)) {
+        extra.push(up);
+      }
+    }
+    return [
+      { value: "ALL", label: "全部类型" },
+      ...base.map((t) => ({ value: t, label: t })),
+      ...extra.sort().map((t) => ({ value: t, label: t })),
+    ];
   }, [snap.cards]);
 
   const exchangeOptions = useMemo(() => {
@@ -364,71 +400,118 @@ export function AstroCardsPage() {
 
   const filteredCards = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    const list = snap.cards.filter((c) => {
-      if (hideEmptyPaused && !c.holding && !c.status && c.disable_open) {
-        return false;
-      }
-      if (q) {
-        const hay = [
-          c.name,
-          c.id ?? "",
-          c.symbol_a ?? "",
-          c.symbol_b ?? "",
-          c.raw_symbol_a ?? "",
-          c.raw_symbol_b ?? "",
-          c.buy_ex,
-          c.sell_ex,
-          c.venue_a,
-          c.venue_b,
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      if (typeFilter !== "ALL" && c.type.toUpperCase() !== typeFilter) return false;
-      if (routeFilter !== "all" && c.route_variant !== routeFilter) return false;
-      if (exchangeFilter && c.venue_a !== exchangeFilter && c.venue_b !== exchangeFilter) {
-        return false;
-      }
-      switch (stateFilter) {
-        case "holding":
-          return c.holding;
-        case "live_open":
-          return c.status && !c.disable_open;
-        case "open_disabled":
-          return c.status && c.disable_open;
-        case "paused":
-          return !c.status;
-        case "risk_imbalance":
-          return c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached";
-        case "unresolved":
-          return c.has_unresolved_op;
-        default:
-          return true;
-      }
-    });
-
-    const sorted = [...list];
-    if (sortMode === "state") {
-      const rank: Record<string, number> = {
-        running: 0,
-        close_disabled: 1,
-        open_disabled: 2,
-        paused: 3,
-      };
-      sorted.sort((a, b) => (rank[a.state] ?? 9) - (rank[b.state] ?? 9) || b.notional_usdt - a.notional_usdt);
-    } else if (sortMode === "venues") {
-      sorted.sort((a, b) => `${a.venue_a}-${a.venue_b}`.localeCompare(`${b.venue_a}-${b.venue_b}`) || a.name.localeCompare(b.name));
-    }
-    if (pinnedIds.size > 0) {
-      sorted.sort((a, b) => {
-        const pa = a.id && pinnedIds.has(a.id) ? 0 : 1;
-        const pb = b.id && pinnedIds.has(b.id) ? 0 : 1;
-        return pa - pb;
+    const indexed = snap.cards
+      .map((card, idx) => ({ card, order: cardOrderIndex(card, idx) }))
+      .filter(({ card: c }) => {
+        if (hideEmptyPaused && !c.holding && !c.status && c.disable_open) {
+          return false;
+        }
+        if (q) {
+          const hay = [
+            c.name,
+            formatCardDisplayTitle(c),
+            c.id ?? "",
+            c.symbol_a ?? "",
+            c.symbol_b ?? "",
+            c.raw_symbol_a ?? "",
+            c.raw_symbol_b ?? "",
+            c.buy_ex,
+            c.sell_ex,
+            c.venue_a,
+            c.venue_b,
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        if (typeFilter !== "ALL" && c.type.toUpperCase() !== typeFilter) return false;
+        if (routeFilter !== "all" && c.route_variant !== routeFilter) return false;
+        if (exchangeFilter && c.venue_a !== exchangeFilter && c.venue_b !== exchangeFilter) {
+          return false;
+        }
+        switch (stateFilter) {
+          case "holding":
+            return c.holding;
+          case "live_open":
+            return c.status && !c.disable_open;
+          case "open_disabled":
+            return c.status && c.disable_open;
+          case "paused":
+            return !c.status;
+          case "risk_imbalance":
+            return c.leg_imbalance || c.risk.liq_level === "danger" || c.risk.liq_level === "breached";
+          case "unresolved":
+            return c.has_unresolved_op;
+          default:
+            return true;
+        }
       });
+
+    const compareUnpinned = (
+      a: { card: WebAstroCard; order: number },
+      b: { card: WebAstroCard; order: number }
+    ): number => {
+      if (sortMode === "risk") {
+        const ua = a.card.has_unresolved_op ? 0 : 1;
+        const ub = b.card.has_unresolved_op ? 0 : 1;
+        if (ua !== ub) return ua - ub;
+        const ia = a.card.leg_imbalance ? 0 : 1;
+        const ib = b.card.leg_imbalance ? 0 : 1;
+        if (ia !== ib) return ia - ib;
+        const la = LIQ_LEVEL_RANK[a.card.risk.liq_level] ?? 9;
+        const lb = LIQ_LEVEL_RANK[b.card.risk.liq_level] ?? 9;
+        if (la !== lb) return la - lb;
+        const ha = a.card.holding ? 0 : 1;
+        const hb = b.card.holding ? 0 : 1;
+        if (ha !== hb) return ha - hb;
+        const sa = a.card.status && !a.card.disable_open ? 0 : a.card.status ? 1 : 2;
+        const sb = b.card.status && !b.card.disable_open ? 0 : b.card.status ? 1 : 2;
+        if (sa !== sb) return sa - sb;
+        if (b.card.notional_usdt !== a.card.notional_usdt) {
+          return b.card.notional_usdt - a.card.notional_usdt;
+        }
+        return a.order - b.order;
+      }
+      if (sortMode === "state") {
+        const rank: Record<string, number> = {
+          running: 0,
+          close_disabled: 1,
+          open_disabled: 2,
+          paused: 3,
+        };
+        return (
+          (rank[a.card.state] ?? 9) - (rank[b.card.state] ?? 9) ||
+          b.card.notional_usdt - a.card.notional_usdt ||
+          a.order - b.order
+        );
+      }
+      if (sortMode === "venues") {
+        return (
+          `${a.card.venue_a}-${a.card.venue_b}`.localeCompare(`${b.card.venue_a}-${b.card.venue_b}`) ||
+          a.order - b.order
+        );
+      }
+      // newest（默认）：严格遵循 Astro 上游新增倒序，绝不按字母排序
+      return a.order - b.order;
+    };
+
+    const pinRank = new Map<string, number>();
+    pinnedOrder.forEach((id, idx) => pinRank.set(id, idx));
+
+    const pinned: Array<{ card: WebAstroCard; order: number }> = [];
+    const unpinned: Array<{ card: WebAstroCard; order: number }> = [];
+    for (const item of indexed) {
+      if (item.card.id && pinRank.has(item.card.id)) {
+        pinned.push(item);
+      } else {
+        unpinned.push(item);
+      }
     }
-    return sorted;
-  }, [snap.cards, searchText, stateFilter, typeFilter, routeFilter, exchangeFilter, hideEmptyPaused, sortMode, pinnedIds]);
+    pinned.sort((a, b) => (pinRank.get(a.card.id!) ?? 0) - (pinRank.get(b.card.id!) ?? 0));
+    unpinned.sort(compareUnpinned);
+
+    return [...pinned, ...unpinned].map((item) => item.card);
+  }, [snap.cards, searchText, stateFilter, typeFilter, routeFilter, exchangeFilter, hideEmptyPaused, sortMode, pinnedOrder]);
 
   const detailCard = useMemo(
     () => (detailCardId ? snap.cards.find((c) => c.id === detailCardId) ?? null : null),
@@ -719,15 +802,11 @@ export function AstroCardsPage() {
               />
               <Select
                 size="small"
+                aria-label="卡片类型筛选"
                 style={{ width: 106 }}
                 value={typeFilter}
                 onChange={setTypeFilter}
-                options={[
-                  { value: "ALL", label: "全部类型" },
-                  { value: "FF", label: "FF" },
-                  { value: "FR", label: "FR" },
-                  { value: "SF", label: "SF" },
-                ]}
+                options={typeOptions}
               />
               <Select
                 size="small"
@@ -754,11 +833,13 @@ export function AstroCardsPage() {
             <Space size={8} wrap>
               <Select
                 size="small"
-                style={{ width: 126 }}
+                aria-label="卡片排序方式"
+                style={{ width: 136 }}
                 value={sortMode}
                 onChange={(v) => setSortMode(v as SortMode)}
                 options={[
-                  { value: "risk", label: "智能风险排序" },
+                  { value: "newest", label: "最新新增优先" },
+                  { value: "risk", label: "智能风险/持仓优先" },
                   { value: "state", label: "按卡片状态" },
                   { value: "venues", label: "按交易所组合" },
                 ]}

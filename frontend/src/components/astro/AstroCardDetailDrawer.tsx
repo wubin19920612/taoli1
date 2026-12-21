@@ -14,6 +14,8 @@ import {
 } from "../../api/astroCards";
 import {
   adlLevelMeta,
+  cardTypeMeta,
+  formatCardDisplayTitle,
   formatCompactNum,
   formatCountdown,
   formatPct,
@@ -82,6 +84,9 @@ export function AstroCardDetailDrawer({
   if (!card) return null;
 
   const stMeta = stateTagMeta(card.state);
+  const typeMeta = cardTypeMeta(card.type);
+  const displayTitle = formatCardDisplayTitle(card);
+  const titleCollapsed = displayTitle !== (card.name || "").trim();
   const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
 
   const handleFreshRefresh = async () => {
@@ -185,8 +190,20 @@ export function AstroCardDetailDrawer({
       width={680}
       title={
         <Space size={8} wrap>
-          <span>{card.name}</span>
-          <Tag>{card.type}</Tag>
+          <span>{displayTitle}</span>
+          {titleCollapsed ? (
+            <Typography.Text type="secondary" style={{ fontSize: 12, fontWeight: 400 }}>
+              ({card.name})
+            </Typography.Text>
+          ) : null}
+          <Tooltip title={`${typeMeta.code}（${typeMeta.shortTitle}）`}>
+            <Tag
+              color={typeMeta.color}
+              style={{ margin: 0, fontWeight: 700, fontFamily: "ui-monospace, monospace" }}
+            >
+              {typeMeta.code}
+            </Tag>
+          </Tooltip>
           <Tag color={stMeta.color}>{stMeta.label}</Tag>
           <Tag color={card.route_variant === "gc" ? "purple" : "default"}>
             {card.route_variant === "gc" ? "GC 跨所共享" : "原生路由"}

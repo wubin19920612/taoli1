@@ -119,6 +119,7 @@ export interface WebAstroCard {
   delete_eligible?: boolean;
   delete_block_reason?: string;
 
+  upstream_order?: number | null;
   snapshot_age_s: number | null;
   cache_age_ms: number | null;
   stale: boolean;

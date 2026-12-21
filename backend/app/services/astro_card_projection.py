@@ -222,6 +222,7 @@ def project_web_astro_card(
     est_mmr_pct: float = 1.0,
     cache_age_ms: int | None = None,
     unresolved_op_id: str | None = None,
+    upstream_order: int | None = None,
 ) -> WebAstroCard:
     """将单张 Astro pair 与当前内存快照投影为完整 WebAstroCard。"""
     current_now = now or datetime.now(UTC)
@@ -477,6 +478,7 @@ def project_web_astro_card(
         unresolved_op_id=unresolved_op_id,
         delete_eligible=delete_ok,
         delete_block_reason="" if delete_ok else delete_reason,
+        upstream_order=upstream_order,
         snapshot_age_s=round(snapshot_age_s, 1) if snapshot_age_s is not None else None,
         cache_age_ms=cache_age_ms,
         stale=stale,

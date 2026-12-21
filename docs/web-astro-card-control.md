@@ -29,9 +29,11 @@
   - 删卡在 preview 与 commit 锁内双重校验三账本（`astro_card_ops` / `astro_draft_store` 保护态与未过期 pending / `astro_card_attempts` 缺失 503 Fail-Closed）、三道 `write_generation` 门禁、配置指纹 CAS 与严格空仓+暂停物理检查，断链 2s 回查与反转三态对账（`confirmed` / `not_applied` / `diverged`）均内置瞬态空列表防护（`before_total_cards >= 2 and len(pairs) == 0` 返回 `409 RECONCILE_INCONCLUSIVE`）；
   - **去冷却与操作确认设置（`web_astro_control_preferences`）**：删卡（`kind="delete"`）与卡片三开关（`kind="control"`：启用 / 禁开 / 禁平）统一 **0s 冷却、免手输卡名与免勾选**；支持通过顶栏「操作设置」及 `PUT /api/astro/cards/preferences` 在服务端持久化独立配置 `confirm_delete` / `confirm_toggle`（默认均为 `true`，随 `WebAstroSwitchStatus` 跨网页与桌面端同步）：开启时保留无冷却差异预览弹窗（L0 刹车保留气泡确认），关闭时零弹窗直接执行（仍完整保留 `preview_token` CAS、锁内空仓/暂停重查、`WEB_ASTRO_ALLOW_ENABLE_LIVE` 环境闸门、10s 配额保护与审计对账）；「编辑参数」（`kind="params"`）保持原有 L1/L2/L3 冷却与高危确认机制不变。
   - **Astro `delete` 重载证据边界**：已只读核实官方 `astro-btc/Astro@main` 的 `SDK-API.md` 与 `sdk-demo.js`——仅 `add` 明确声明会重启 `astro-core`（需等 3s），`update` 与 `delete` 均无重启声明且 `sdk-demo.js` 在 `delete` 后 0ms 立即 `list` 校验；但 Astro 闭源服务端源码未反编译核验，运维变更前仍需保持谨慎、严禁在生产盲测真实删除。
-- **仿原生多列网格与纯 CSS 变量紧凑缩放**：
+- **仿原生多列网格、晴空鲜亮主题与新增序排序**：
   - 卡片网格默认最小卡宽 `265px`（常规 1440 屏 100% 即可排 4 列），顶栏提供独立「列数（自动/3/4/5/6）」+「缩放（100% 标准/90% 紧凑/80% 超密）」（切列默认联动：5→紧凑、6→超密、其余→标准，之后可独立覆写，持久化至 `taoli1:astro-cards-cols.v1` / `taoli1:astro-cards-density.v1`）；
   - 缩放仅通过 `.astro-cards-grid[data-cols][data-density]` CSS 变量作用于网格子树，严禁 `transform: scale` / `zoom` / `container-type`，侧边栏/顶栏零缩放且 AntD 浮层锚点零偏移；费率结算 `<15m` 支持双腿独立标橙、分隔符保持常规色；
+  - 卡片网格采用「晴空鲜亮 / 提亮暗夜 / 柔和低调」三主题（纯 AntD token 同步推导），置顶卡以暖金阳顶条、浅暖底色、实心「📌 置顶」徽标及「已置顶 / 全部卡片」轻分组清晰分层（危险态红框与红顶条保持最高优先级，不被置顶或选中高亮覆盖），底部三开关按启用(绿)/禁开(琥珀)/禁平(红)语义分色；
+  - 排序与展示：后端透传 Astro `list_pairs` 上游原生顺位 `upstream_order`（`0` = 最新新增）且不再按卡名字母排序；前端默认「最新新增优先」（置顶卡按置顶序在前，未置顶卡严格按新增倒序，所有排序模式均禁用字母兜底，单卡原地更新保留原顺位）；`FF` / `SF` / `FR` / `SR` 统一采用四色实心文字徽章并补齐 `SR` 筛选与现货买腿识别；两腿同名交易对（如 `XDP-XDP`、`AEON-AEON`）在展示层折叠为单个（`XDP`、`AEON`），异名（如 `OAI-OPENAI`）保留双列，底层写接口与 L3 校验保持原始 `card.name`；
   - 删卡入口仅限卡片网格右上角 `🗑️` 与详情抽屉底部「危险区」（主管控表格与 Triage 紧凑表不放）。
 - **新建暂停卡底线不变**：一屏研判新建卡片仍独占 `AstroDraftDrawer`（强制 `status=false, disableOpen=true`）。
 - **Android 契约零破坏**：`/api/mobile/*` 与 `models/mobile.py` 原样保留；Web 端统一使用真实语义标签：`maxTradeUSDT`=「总仓位上限(U)」，`minNotional ~ maxNotional`=「单笔下单范围(U)」，占用率按单腿成本口径展示。

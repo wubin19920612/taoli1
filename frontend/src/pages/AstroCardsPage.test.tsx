@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ConfigProvider, theme as antdTheme } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -27,7 +28,11 @@ import { AstroCardConfirmModal } from "../components/astro/AstroCardConfirmModal
 import { AstroCardOpsDrawer } from "../components/astro/AstroCardOpsDrawer";
 import {
   buildTriageUrlForCard,
+  cardTypeMeta,
   computeRealOpenSpreadPct,
+  formatCardDisplayTitle,
+  isSpotBuyLeg,
+  isSpotSellLeg,
   resolveDeleteActionState,
 } from "../components/astro/AstroCardFormatters";
 import { astroCardsStore } from "../stores/astroCardsStore";
@@ -1717,5 +1722,191 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     expect(snap.cards.length).toBe(1);
     expect(snap.switchStatus?.confirm_delete).toBe(false);
     expect(snap.switchStatus?.confirm_toggle).toBe(false);
+  });
+
+  it("卡名同名折叠与异名双列、四类徽章（FF/SF/FR/SR）与现货腿识别边界校验", () => {
+    expect(formatCardDisplayTitle({ name: "XDP-XDP" })).toBe("XDP");
+    expect(formatCardDisplayTitle({ name: "AEON-AEON" })).toBe("AEON");
+    expect(formatCardDisplayTitle({ name: "aeon - AEON" })).toBe("aeon");
+    expect(formatCardDisplayTitle({ name: "USD-C-USD-C" })).toBe("USD-C");
+    expect(formatCardDisplayTitle({ name: "OAI-OPENAI" })).toBe("OAI-OPENAI");
+    expect(formatCardDisplayTitle({ name: "1000PEPE-PEPE" })).toBe("1000PEPE-PEPE");
+    expect(formatCardDisplayTitle({ name: "BTC" })).toBe("BTC");
+    expect(formatCardDisplayTitle({ name: "" })).toBe("(未命名)");
+
+    expect(cardTypeMeta("FF")).toMatchObject({ code: "FF", cssMod: "ff" });
+    expect(cardTypeMeta("SF")).toMatchObject({ code: "SF", cssMod: "sf" });
+    expect(cardTypeMeta("FR")).toMatchObject({ code: "FR", cssMod: "fr" });
+    expect(cardTypeMeta("SR")).toMatchObject({ code: "SR", cssMod: "sr" });
+
+    expect(isSpotBuyLeg("SF")).toBe(true);
+    expect(isSpotBuyLeg("SR")).toBe(true);
+    expect(isSpotBuyLeg("FF")).toBe(false);
+    expect(isSpotBuyLeg("FR")).toBe(false);
+    expect(isSpotSellLeg("FS")).toBe(true);
+    expect(isSpotSellLeg("SR")).toBe(false);
+
+    // SR 跳一屏研判时买腿必须识别为 spot
+    const srUrl = buildTriageUrlForCard(makeCard({ type: "SR", buy_ex: "binance", sell_ex: "gc-bybit" }));
+    expect(srUrl).toContain("pair_type=SR");
+    expect(srUrl).toContain("buy_market_type=spot");
+    expect(srUrl).toContain("sell_market_type=future");
+  });
+
+  it("默认最新新增优先不按字母排、置顶高亮与轻分组线、FF/SF/FR/SR 徽章及 SR 现货腿与同名折叠展示", async () => {
+    const now = Date.now();
+    const soonIso = new Date(now + 600_000).toISOString();
+    const cards: WebAstroCard[] = [
+      makeCard({ id: "c-zro", name: "ZRO-ZRO", type: "FF", upstream_order: 0 }),
+      makeCard({
+        id: "c-sr",
+        name: "SPCX-SPCX",
+        type: "SR",
+        buy_ex: "binance",
+        sell_ex: "gc-bybit",
+        upstream_order: 1,
+        next_funding_at_a: soonIso,
+        next_funding_at_b: soonIso,
+      }),
+      makeCard({ id: "c-diff", name: "OAI-OPENAI", type: "FR", upstream_order: 2 }),
+      makeCard({ id: "c-aeon", name: "AEON-AEON", type: "SF", upstream_order: 3 }),
+    ];
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards,
+      total_count: cards.length,
+      filtered_count: cards.length,
+      fetched_at_ms: now,
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    await screen.findByTestId("astro-card-c-zro");
+
+    // 1. 默认顺序严格保持最新新增在前（ZRO 在 AEON 之前，绝不按字母排）
+    const initialOrder = screen.getAllByTestId(/^astro-card-/).map((el) => el.getAttribute("data-testid"));
+    expect(initialOrder).toEqual([
+      "astro-card-c-zro",
+      "astro-card-c-sr",
+      "astro-card-c-diff",
+      "astro-card-c-aeon",
+    ]);
+    expect(screen.queryByTestId("astro-section-pinned")).toBeNull();
+
+    // 2. 同名折叠与异名双列验证
+    expect(screen.getByRole("button", { name: "ZRO" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "SPCX" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "OAI-OPENAI" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "AEON" })).toBeTruthy();
+    expect(screen.queryByText("ZRO-ZRO")).toBeNull();
+    expect(screen.queryByText("AEON-AEON")).toBeNull();
+
+    // 3. 四类实心文字徽章与 SR 现货买腿倒计时校验
+    expect(screen.getByTestId("astro-type-badge-c-zro").textContent).toBe("FF");
+    expect(screen.getByTestId("astro-type-badge-c-sr").textContent).toBe("SR");
+    expect(screen.getByTestId("astro-type-badge-c-diff").textContent).toBe("FR");
+    expect(screen.getByTestId("astro-type-badge-c-aeon").textContent).toBe("SF");
+    const srCardEl = screen.getByTestId("astro-card-c-sr");
+    expect(srCardEl.querySelector('[data-testid="funding-countdown-a"]')?.textContent).toBe("--");
+    expect(srCardEl.querySelector(".astro-ex-pill--spot")?.textContent).toBe("binance");
+
+    // 4. 置顶 AEON 后出现置顶卡样式、置顶徽标与轻分组线，且 ZRO 紧跟在置顶下第一位
+    fireEvent.click(screen.getByRole("button", { name: "置顶 AEON-AEON" }));
+    expect(screen.getByTestId("astro-section-pinned").textContent).toContain("已置顶 (1)");
+    expect(screen.getByTestId("astro-section-rest").textContent).toContain("全部卡片 (3)");
+    const pinnedCardEl = screen.getByTestId("astro-card-c-aeon");
+    expect(pinnedCardEl.className).toContain("astro-native-card--pinned");
+    expect(pinnedCardEl.getAttribute("data-pinned")).toBe("true");
+    const afterPinOrder = screen.getAllByTestId(/^astro-card-/).map((el) => el.getAttribute("data-testid"));
+    expect(afterPinOrder).toEqual([
+      "astro-card-c-aeon",
+      "astro-card-c-zro",
+      "astro-card-c-sr",
+      "astro-card-c-diff",
+    ]);
+
+    // 5. 单卡更新不含 upstream_order 时保留原顺位，不会导致卡片乱跳
+    act(() => {
+      astroCardsStore.replaceCard({ ...cards[0], upstream_order: null, max_trade_usdt: 2500 });
+    });
+    const afterReplaceOrder = screen.getAllByTestId(/^astro-card-/).map((el) => el.getAttribute("data-testid"));
+    expect(afterReplaceOrder).toEqual(afterPinOrder);
+    expect(astroCardsStore.getSnapshot().cards.find((c) => c.id === "c-zro")?.upstream_order).toBe(0);
+
+    // 6. 顶栏类型筛选支持 SR
+    const typeSelect = screen.getByRole("combobox", { name: "卡片类型筛选" });
+    fireEvent.mouseDown(typeSelect);
+    fireEvent.click(await screen.findByTitle("SR"));
+    expect(screen.getAllByTestId(/^astro-card-/).map((el) => el.getAttribute("data-testid"))).toEqual([
+      "astro-card-c-sr",
+    ]);
+  });
+
+  it("红队回归：三主题由 AntD token 同步推导无 DOM 滞后，置顶危险卡同时保留危险态类且不被置顶覆盖", async () => {
+    const dangerPinnedCard = makeCard({
+      id: "c-pin-danger",
+      name: "XDP-XDP",
+      type: "FR",
+      leg_imbalance: true,
+      holding: true,
+    });
+    window.localStorage.setItem("taoli1:astro-cards-pinned.v1", JSON.stringify(["c-pin-danger"]));
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [dangerPinnedCard],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 0,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    // 即使 document.documentElement 残留旧 taoli-theme-dark，切回 quiet/standard 时仍应立即同步生效
+    document.documentElement.classList.add("taoli-theme-dark");
+    try {
+      const { rerender } = render(
+        <ConfigProvider
+          theme={{
+            algorithm: antdTheme.darkAlgorithm,
+            token: { colorBgContainer: "#111a2e", colorPrimary: "#10b981" },
+          }}
+        >
+          <AstroCardsPage />
+        </ConfigProvider>
+      );
+      const grid = await screen.findByTestId("astro-cards-grid");
+      expect(grid.getAttribute("data-theme")).toBe("dark");
+      const cardEl = screen.getByTestId("astro-card-c-pin-danger");
+      expect(cardEl.className).toContain("astro-native-card--pinned");
+      expect(cardEl.className).toContain("astro-native-card--danger");
+
+      // 同步切换为 quiet 主题（此时 DOM 仍残留旧 dark class）
+      rerender(
+        <ConfigProvider
+          theme={{
+            token: { colorBgContainer: "#f7f8f7", colorPrimary: "#586b66" },
+          }}
+        >
+          <AstroCardsPage />
+        </ConfigProvider>
+      );
+      expect(screen.getByTestId("astro-cards-grid").getAttribute("data-theme")).toBe("quiet");
+
+      // 同步切换回 standard 晴空鲜亮主题
+      rerender(
+        <ConfigProvider
+          theme={{
+            token: { colorBgContainer: "#ffffff", colorPrimary: "#0f766e" },
+          }}
+        >
+          <AstroCardsPage />
+        </ConfigProvider>
+      );
+      expect(screen.getByTestId("astro-cards-grid").getAttribute("data-theme")).toBe("light");
+    } finally {
+      document.documentElement.classList.remove("taoli-theme-dark");
+    }
   });
 });

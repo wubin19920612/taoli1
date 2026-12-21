@@ -19,6 +19,8 @@ import {
 import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
 import {
   adlLevelMeta,
+  cardTypeMeta,
+  formatCardDisplayTitle,
   formatCompactNum,
   formatCountdown,
   formatPct,
@@ -301,18 +303,30 @@ export function AstroCardsTable({
       fixed: compact ? undefined : "left",
       render: (_, card) => {
         const st = stateTagMeta(card.state);
+        const typeMeta = cardTypeMeta(card.type);
+        const displayTitle = formatCardDisplayTitle(card);
+        const titleCollapsed = displayTitle !== (card.name || "").trim();
         return (
           <Space direction="vertical" size={2}>
             <Space size={4} wrap>
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: 0, height: "auto", fontWeight: 600 }}
-                onClick={() => onInspectCard(card)}
-              >
-                {card.name || "(未命名)"}
-              </Button>
-              <Tag style={{ margin: 0 }}>{card.type}</Tag>
+              <Tooltip title={titleCollapsed ? `原始名：${card.name}` : undefined}>
+                <Button
+                  type="link"
+                  size="small"
+                  style={{ padding: 0, height: "auto", fontWeight: 600 }}
+                  onClick={() => onInspectCard(card)}
+                >
+                  {displayTitle}
+                </Button>
+              </Tooltip>
+              <Tooltip title={`${typeMeta.code}（${typeMeta.shortTitle}）`}>
+                <Tag
+                  color={typeMeta.color}
+                  style={{ margin: 0, fontWeight: 700, fontFamily: "ui-monospace, monospace" }}
+                >
+                  {typeMeta.code}
+                </Tag>
+              </Tooltip>
               <Tag color={st.color} style={{ margin: 0 }}>
                 {st.label}
               </Tag>
