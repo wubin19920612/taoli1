@@ -567,6 +567,7 @@ async def mobile_triage_dossier(
     buy_hl_dex: str | None = Query(default=None),
     sell_hl_dex: str | None = Query(default=None),
     strategy_type: str = Query(default="SPREAD_REVERSION"),
+    trigger_mode: str | None = Query(default=None),
     hours: int = Query(default=24, ge=6, le=72),
     target_rr: float = Query(default=2.0, ge=1.0, le=5.0),
     force_refresh: bool = Query(default=False),
@@ -587,6 +588,7 @@ async def mobile_triage_dossier(
         buy_hl_dex=buy_hl_dex,
         sell_hl_dex=sell_hl_dex,
         strategy_type=strategy_type,
+        trigger_mode=trigger_mode,
     )
     return await _triage_service(request).build_dossier(
         request.app.state,

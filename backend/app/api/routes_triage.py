@@ -41,6 +41,163 @@ def _triage_service(request: Request) -> TriageDossierService:
     return svc
 
 
+def _matches_route_fields(
+    route_obj: dict,
+    *,
+    sym_u: str,
+    buy_ex: str,
+    buy_mt: str,
+    sell_ex: str,
+    sell_mt: str,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+) -> bool:
+    if str(route_obj.get("symbol") or "").strip().upper() != sym_u:
+        return False
+    if str(route_obj.get("buy_exchange") or "").strip().lower() != buy_ex:
+        return False
+    if str(route_obj.get("sell_exchange") or "").strip().lower() != sell_ex:
+        return False
+    if str(route_obj.get("buy_market_type") or "future").strip().lower() != buy_mt:
+        return False
+    if str(route_obj.get("sell_market_type") or "future").strip().lower() != sell_mt:
+        return False
+    if buy_hl_dex and (str(route_obj.get("buy_hl_dex") or "main").strip().lower() != buy_hl_dex.strip().lower()):
+        return False
+    if sell_hl_dex and (str(route_obj.get("sell_hl_dex") or "main").strip().lower() != sell_hl_dex.strip().lower()):
+        return False
+    return True
+
+
+def _extract_trigger_mode_from_signals(
+    signals: list[dict],
+    *,
+    sym_u: str,
+    buy_ex: str,
+    buy_mt: str,
+    sell_ex: str,
+    sell_mt: str,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+) -> str | None:
+    for sig in signals:
+        if str(sig.get("strategy_type") or "").strip().upper() != "FUNDING_CARRY":
+            continue
+        metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+        sig_tm = str(metrics.get("trigger_mode") or "").strip().upper() or None
+        route = sig.get("route") if isinstance(sig.get("route"), dict) else {}
+        route_with_sym = {**route, "symbol": route.get("symbol") or sig.get("symbol")}
+        if _matches_route_fields(
+            route_with_sym,
+            sym_u=sym_u,
+            buy_ex=buy_ex,
+            buy_mt=buy_mt,
+            sell_ex=sell_ex,
+            sell_mt=sell_mt,
+            buy_hl_dex=buy_hl_dex,
+            sell_hl_dex=sell_hl_dex,
+        ):
+            if sig_tm:
+                return sig_tm
+        alt_routes = metrics.get("alt_routes")
+        if isinstance(alt_routes, list):
+            for alt in alt_routes:
+                if not isinstance(alt, dict):
+                    continue
+                if _matches_route_fields(
+                    alt,
+                    sym_u=sym_u,
+                    buy_ex=buy_ex,
+                    buy_mt=buy_mt,
+                    sell_ex=sell_ex,
+                    sell_mt=sell_mt,
+                    buy_hl_dex=buy_hl_dex,
+                    sell_hl_dex=sell_hl_dex,
+                ):
+                    alt_tm = str(alt.get("trigger_mode") or "").strip().upper() or sig_tm
+                    if alt_tm:
+                        return alt_tm
+    return None
+
+
+async def _infer_funding_trigger_mode(
+    request: Request,
+    *,
+    symbol: str,
+    buy_exchange: str,
+    buy_market_type: str,
+    sell_exchange: str,
+    sell_market_type: str,
+    buy_hl_dex: str | None = None,
+    sell_hl_dex: str | None = None,
+) -> str | None:
+    """零前端改动下，纯路线参数切换 alt_routes 或 WATCH 缓存回退时自动回查活跃/观察信号推断 trigger_mode。"""
+    sym_u = symbol.strip().upper()
+    buy_ex = buy_exchange.strip().lower()
+    sell_ex = sell_exchange.strip().lower()
+    buy_mt = buy_market_type.strip().lower()
+    sell_mt = sell_market_type.strip().lower()
+
+    # 1) 优先查活跃 DB 信号（短超时保护，确保现役主推或 alt_routes 精确匹配）
+    repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
+    if repo is not None:
+        list_recent = getattr(repo, "list_recent", None)
+        if callable(list_recent):
+            try:
+                now_ms = int(datetime.now(UTC).timestamp() * 1000)
+                active_sigs = await asyncio.wait_for(
+                    list_recent(active_only=True, limit=50, now_ms=now_ms),
+                    timeout=0.8,
+                )
+                inferred = _extract_trigger_mode_from_signals(
+                    active_sigs,
+                    sym_u=sym_u,
+                    buy_ex=buy_ex,
+                    buy_mt=buy_mt,
+                    sell_ex=sell_ex,
+                    sell_mt=sell_mt,
+                    buy_hl_dex=buy_hl_dex,
+                    sell_hl_dex=sell_hl_dex,
+                )
+                if inferred:
+                    return inferred
+            except Exception:  # noqa: BLE001 - 推断降级绝不阻断研判主链路
+                pass
+
+    # 2) 再零锁查内存 WATCH 队列与近期有界缓存
+    engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+    if engine is not None:
+        watch_list = list(getattr(engine, "watch_queue", ()) or ())
+        inferred = _extract_trigger_mode_from_signals(
+            watch_list,
+            sym_u=sym_u,
+            buy_ex=buy_ex,
+            buy_mt=buy_mt,
+            sell_ex=sell_ex,
+            sell_mt=sell_mt,
+            buy_hl_dex=buy_hl_dex,
+            sell_hl_dex=sell_hl_dex,
+        )
+        if inferred:
+            return inferred
+        recent_map = getattr(engine, "_recent_watch_by_id", None)
+        if isinstance(recent_map, dict) and recent_map:
+            recent_sigs = [entry[1] for entry in reversed(list(recent_map.values())) if isinstance(entry, tuple) and len(entry) >= 2 and isinstance(entry[1], dict)]
+            inferred = _extract_trigger_mode_from_signals(
+                recent_sigs,
+                sym_u=sym_u,
+                buy_ex=buy_ex,
+                buy_mt=buy_mt,
+                sell_ex=sell_ex,
+                sell_mt=sell_mt,
+                buy_hl_dex=buy_hl_dex,
+                sell_hl_dex=sell_hl_dex,
+            )
+            if inferred:
+                return inferred
+    return None
+
+
 async def resolve_dossier_spec(
     request: Request,
     *,
@@ -57,6 +214,7 @@ async def resolve_dossier_spec(
     buy_hl_dex: str | None = None,
     sell_hl_dex: str | None = None,
     strategy_type: str = "SPREAD_REVERSION",
+    trigger_mode: str | None = None,
 ) -> DossierRouteSpec:
     has_route_fallback = bool(symbol and buy_exchange and sell_exchange)
     if signal_id:
@@ -81,6 +239,12 @@ async def resolve_dossier_spec(
                     sig = None
         if sig is not None:
             route = sig["route"]
+            sig_metrics = sig.get("metrics") if isinstance(sig.get("metrics"), dict) else {}
+            resolved_trigger_mode = (
+                str(sig_metrics.get("trigger_mode") or "").strip().upper()
+                or str(trigger_mode or "").strip().upper()
+                or None
+            )
             return DossierRouteSpec(
                 symbol=str(route.get("symbol") or sig["symbol"]),
                 pair_type=str(route.get("pair_type") or sig["pair_type"]),
@@ -94,6 +258,7 @@ async def resolve_dossier_spec(
                 sell_hl_dex=route.get("sell_hl_dex"),
                 strategy_type=str(sig.get("strategy_type") or strategy_type),
                 signal_id=signal_id,
+                trigger_mode=resolved_trigger_mode,
             )
         if not has_route_fallback:
             raise HTTPException(status_code=404, detail="未找到对应的半自动信号")
@@ -135,6 +300,18 @@ async def resolve_dossier_spec(
         s_mt = MarketType(sell_market_type.lower())
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="market_type 仅支持 spot 或 future") from exc
+    resolved_tm = str(trigger_mode or "").strip().upper() or None
+    if resolved_tm is None and str(strategy_type or "").strip().upper() == "FUNDING_CARRY":
+        resolved_tm = await _infer_funding_trigger_mode(
+            request,
+            symbol=symbol,
+            buy_exchange=buy_exchange,
+            buy_market_type=b_mt.value,
+            sell_exchange=sell_exchange,
+            sell_market_type=s_mt.value,
+            buy_hl_dex=buy_hl_dex,
+            sell_hl_dex=sell_hl_dex,
+        )
     return DossierRouteSpec(
         symbol=symbol.strip().upper(),
         pair_type=pair_type.strip().upper(),
@@ -147,6 +324,7 @@ async def resolve_dossier_spec(
         buy_hl_dex=buy_hl_dex,
         sell_hl_dex=sell_hl_dex,
         strategy_type=strategy_type,
+        trigger_mode=resolved_tm,
     )
 
 
@@ -319,6 +497,7 @@ async def get_triage_dossier(
     buy_hl_dex: str | None = Query(default=None),
     sell_hl_dex: str | None = Query(default=None),
     strategy_type: str = Query(default="SPREAD_REVERSION"),
+    trigger_mode: str | None = Query(default=None),
     hours: int = Query(default=24, ge=6, le=72),
     target_rr: float = Query(default=2.0, ge=1.0, le=5.0),
     force_refresh: bool = Query(default=False),
@@ -338,6 +517,7 @@ async def get_triage_dossier(
         buy_hl_dex=buy_hl_dex,
         sell_hl_dex=sell_hl_dex,
         strategy_type=strategy_type,
+        trigger_mode=trigger_mode,
     )
     return await _triage_service(request).build_dossier(
         request.app.state,

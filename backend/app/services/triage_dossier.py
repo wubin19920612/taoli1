@@ -262,6 +262,7 @@ class DossierRouteSpec:
     strategy_type: str = "SPREAD_REVERSION"
     signal_id: str | None = None
     draft_id: str | None = None
+    trigger_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -476,6 +477,7 @@ class TriageDossierService:
             (spec.sell_hl_dex or "main").lower(),
             hours_clamped,
             spec.strategy_type,
+            (spec.trigger_mode or "").strip().upper(),
         )
         now_mono = monotonic()
         if force_refresh:
@@ -1491,6 +1493,7 @@ class TriageDossierService:
                 ladder=ladder,
                 hl_gc_supported=hl_gc_supported,
                 max_leverage_limit=max_lev,
+                trigger_mode=spec.trigger_mode,
             )
             eq_bases = build_equivalent_bases(
                 base_rec.pair_name,
@@ -1983,6 +1986,11 @@ class TriageDossierService:
                     eq_warnings.append(
                         "72h 规则变更联动：近期存在资费周期/费率上限切换，历史 24h 基差分布可能失效，请以当前新周期终值资费为准"
                     )
+                if (ev.spec.trigger_mode or "").strip().upper() == "BASIS_FUNDING_CONFLUENCE":
+                    eq_rationale.insert(
+                        0,
+                        "双正共振模式说明：本机会以正基差垫底 + 持续顺风吃息为核心，不以短线回归 P50 为唯一退出前提；下方短线回归 R:R 仅供参考",
+                    )
                 eq_dict["warnings"] = list(dict.fromkeys(eq_warnings))
                 eq_dict["rationale"] = list(dict.fromkeys(eq_rationale))
                 if ev.reverse_open_gate_block_reason and isinstance(eq_dict.get("reverse_evaluation"), dict):
@@ -2038,6 +2046,15 @@ class TriageDossierService:
 
         recommended = None
         if opp is not None:
+            hist_stats = ev.hist_data.get("stats") if isinstance(ev.hist_data, dict) else None
+            hist_sample_cnt = int((hist_stats or {}).get("sample_count") or 0)
+            history_unbiased = (
+                ev.history_source == "exchange_light_kline"
+                and ev.censored_below_pct is None
+                and hist_sample_cnt >= 12
+            )
+            unbiased_p10 = (hist_stats or {}).get("p10") if history_unbiased else None
+            unbiased_p25 = (hist_stats or {}).get("p25") if history_unbiased else None
             recommended = recommend_astro_params(
                 opp,
                 strategy_type=ev.spec.strategy_type,
@@ -2047,6 +2064,10 @@ class TriageDossierService:
                 hl_gc_supported=ev.hl_gc_supported,
                 max_leverage_limit=ev.max_leverage_limit,
                 equilibrium=eq_analysis,
+                trigger_mode=ev.spec.trigger_mode,
+                unbiased_p10_pct=unbiased_p10,
+                unbiased_p25_pct=unbiased_p25,
+                history_unbiased=history_unbiased,
             )
 
         quote_age_ms = max(0, int((ev.now - opp.last_seen_at).total_seconds() * 1000)) if opp else None
@@ -2111,6 +2132,7 @@ class TriageDossierService:
                 "status": "ok" if opp is not None else "unavailable",
                 "fetched_at_ms": now_ms,
                 "strategy_type": ev.spec.strategy_type,
+                "trigger_mode": ev.spec.trigger_mode,
                 "level": verdict_level,
                 "label": verdict_label,
                 "muted": ev.is_muted,

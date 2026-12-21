@@ -1417,6 +1417,7 @@ def create_app(
             premium_funding_memory=app.state.premium_funding_memory,
             funding_rule_index=app.state.funding_rule_index,
             open_gate_index=app.state.exchange_open_gate,
+            semi_confluence_mode=app_settings.semi_confluence_mode,
         )
         app.state.alert_rule_repo = AlertRuleRepository(db)
         app.state.alert_event_repo = AlertEventRepository(db)
@@ -1883,15 +1884,15 @@ def create_app(
                                 now_m = monotonic()
                                 if now_m - last_funding_scan >= 30.0:
                                     last_funding_scan = now_m
+                                    fee_settings = (
+                                        getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
+                                        or FeeSettings()
+                                    )
+                                    sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
+                                    trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
                                     try:
                                         risk = await app.state.settings_repo.get_risk_settings()
                                         f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
-                                        fee_settings = (
-                                            getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
-                                            or FeeSettings()
-                                        )
-                                        sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
-                                        trading_schedule = sched_cache.get_cached() if sched_cache is not None else None
                                         await app.state.semi_signal_engine.evaluate_funding_opportunities(
                                             markets,
                                             risk,
@@ -1904,6 +1905,20 @@ def create_app(
                                         raise
                                     except Exception:
                                         logger.exception("semi-signal-loop funding evaluation failed")
+                                    try:
+                                        await app.state.semi_signal_engine.evaluate_confluence_opportunities(
+                                            opps,
+                                            markets,
+                                            risk,
+                                            fee_settings=fee_settings,
+                                            trading_schedule=trading_schedule,
+                                            fake_scorer=app.state.fake_opportunity_scorer,
+                                            now=now,
+                                        )
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception:
+                                        logger.exception("semi-signal-loop confluence evaluation failed")
                                 try:
                                     risk = await app.state.settings_repo.get_risk_settings()
                                     f_settings = await app.state.settings_repo.get_funding_arbitrage_settings()
@@ -1911,12 +1926,15 @@ def create_app(
                                         getattr(getattr(app.state, "market_collector", None), "fee_settings", None)
                                         or FeeSettings()
                                     )
+                                    sched_cache = getattr(app.state, "binance_trading_schedule_cache", None)
+                                    reconcile_schedule = sched_cache.get_cached() if sched_cache is not None else None
                                     await app.state.semi_signal_engine.reconcile_active_signals(
                                         opps,
                                         markets=markets,
                                         risk_settings=risk,
                                         funding_settings=f_settings,
                                         fee_settings=fee_settings,
+                                        trading_schedule=reconcile_schedule,
                                         now=now,
                                     )
                                 except asyncio.CancelledError:

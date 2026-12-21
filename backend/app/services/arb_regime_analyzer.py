@@ -485,6 +485,206 @@ class RollingPremiumFundingMemory:
             out.append((int(b) * _PF_BUCKET_SECONDS * 1000, p_val, i_val))
         return out
 
+    def index_amplitude_60m(
+        self,
+        key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+        lookback_minutes: int = 60,
+        current_index_price: float | None = None,
+    ) -> tuple[float | None, int]:
+        """计算近 lookback_minutes 分钟标的指数振幅 (max - min) / min * 100%，供双正共振拦截单边暴拉/瀑布币。"""
+        ring = self._lookup_ring(key)
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - max(5, int(lookback_minutes))
+        min_idx: float | None = None
+        max_idx: float | None = None
+        count = 0
+        if ring is not None and ring.buckets:
+            for idx in range(len(ring.buckets)):
+                b = ring.buckets[idx]
+                if b < min_b or b > cur_b:
+                    continue
+                val = ring.index_prices[idx]
+                if isnan(val) or val <= 0:
+                    continue
+                fval = float(val)
+                count += 1
+                if min_idx is None or fval < min_idx:
+                    min_idx = fval
+                if max_idx is None or fval > max_idx:
+                    max_idx = fval
+        if _is_finite_num(current_index_price) and float(current_index_price) > 0:
+            cval = float(current_index_price)
+            count += 1
+            if min_idx is None or cval < min_idx:
+                min_idx = cval
+            if max_idx is None or cval > max_idx:
+                max_idx = cval
+        if count < 2 or min_idx is None or max_idx is None or min_idx <= 0:
+            return None, count
+        return (max_idx - min_idx) / min_idx * 100.0, count
+
+    def confluence_persistence_stats(
+        self,
+        buy_key: tuple[str, str, str, str, str],
+        sell_key: tuple[str, str, str, str, str],
+        *,
+        now_s: int,
+        buy_exchange: str,
+        sell_exchange: str,
+        buy_formula_type: str | None = None,
+        sell_formula_type: str | None = None,
+        buy_cap_pct: float | None = None,
+        buy_floor_pct: float | None = None,
+        sell_cap_pct: float | None = None,
+        sell_floor_pct: float | None = None,
+        buy_interval_hours: int | None = None,
+        sell_interval_hours: int | None = None,
+        lookback_minutes: int = 30,
+        min_buckets: int = 15,
+        min_premium_gap_pct: float = 0.40,
+        min_steady_hourly_net_pct: float = 0.020,
+        min_pass_ratio: float = 0.80,
+    ) -> "ConfluencePersistenceReport":
+        """无状态纯只读校验近 20~30m 桶级实时溢价差与隐含稳态净息持续达标占比及收敛斜率（零新增易失状态字典）。"""
+        from app.services.triage_equilibrium import _formula_steady_rate_pct
+
+        b_ring = self._lookup_ring(buy_key)
+        s_ring = self._lookup_ring(sell_key)
+        if b_ring is None or s_ring is None or not b_ring.buckets or not s_ring.buckets:
+            return ConfluencePersistenceReport(
+                ok=False,
+                valid_buckets=0,
+                passed_buckets=0,
+                pass_ratio=0.0,
+                early_gap_pct=None,
+                late_gap_pct=None,
+                rapidly_collapsing=False,
+                reason="近 30m 双腿溢价记忆不足（0 桶）",
+            )
+
+        cur_b = now_s // _PF_BUCKET_SECONDS
+        min_b = cur_b - max(10, int(lookback_minutes))
+        b_map: dict[int, tuple[float, int]] = {}
+        for idx in range(len(b_ring.buckets)):
+            b = int(b_ring.buckets[idx])
+            if b < min_b or b > cur_b:
+                continue
+            p = b_ring.premiums[idx]
+            if isnan(p):
+                continue
+            b_map[b] = (float(p), int(b_ring.intervals[idx]))
+
+        s_map: dict[int, tuple[float, int]] = {}
+        for idx in range(len(s_ring.buckets)):
+            b = int(s_ring.buckets[idx])
+            if b < min_b or b > cur_b:
+                continue
+            p = s_ring.premiums[idx]
+            if isnan(p):
+                continue
+            s_map[b] = (float(p), int(s_ring.intervals[idx]))
+
+        common_buckets = sorted(set(b_map.keys()) & set(s_map.keys()))
+        if not common_buckets:
+            return ConfluencePersistenceReport(
+                ok=False,
+                valid_buckets=0,
+                passed_buckets=0,
+                pass_ratio=0.0,
+                early_gap_pct=None,
+                late_gap_pct=None,
+                rapidly_collapsing=False,
+                reason="近 30m 双腿无重叠溢价观测桶",
+            )
+
+        b_ex = buy_exchange.strip().lower()
+        s_ex = sell_exchange.strip().lower()
+        b_cap = float(buy_cap_pct) if (_is_finite_num(buy_cap_pct) and float(buy_cap_pct) > 0) else (4.0 if b_ex == "hyperliquid" else 2.0)
+        b_floor = float(buy_floor_pct) if (_is_finite_num(buy_floor_pct) and float(buy_floor_pct) < 0) else -b_cap
+        s_cap = float(sell_cap_pct) if (_is_finite_num(sell_cap_pct) and float(sell_cap_pct) > 0) else (4.0 if s_ex == "hyperliquid" else 2.0)
+        s_floor = float(sell_floor_pct) if (_is_finite_num(sell_floor_pct) and float(sell_floor_pct) < 0) else -s_cap
+        b_iv_fb = int(buy_interval_hours) if (buy_interval_hours and buy_interval_hours > 0) else 8
+        s_iv_fb = int(sell_interval_hours) if (sell_interval_hours and sell_interval_hours > 0) else 8
+
+        passed = 0
+        gaps: list[float] = []
+        for b in common_buckets:
+            b_prem, b_iv_raw = b_map[b]
+            s_prem, s_iv_raw = s_map[b]
+            gap = s_prem - b_prem
+            gaps.append(gap)
+            b_iv = b_iv_raw if b_iv_raw > 0 else b_iv_fb
+            s_iv = s_iv_raw if s_iv_raw > 0 else s_iv_fb
+            b_steady = _formula_steady_rate_pct(
+                b_ex,
+                premium_pct=b_prem,
+                interval_hours=b_iv,
+                floor_pct=b_floor,
+                cap_pct=b_cap,
+                formula_type=buy_formula_type,
+            )
+            s_steady = _formula_steady_rate_pct(
+                s_ex,
+                premium_pct=s_prem,
+                interval_hours=s_iv,
+                floor_pct=s_floor,
+                cap_pct=s_cap,
+                formula_type=sell_formula_type,
+            )
+            steady_hr_net = (-b_steady / float(b_iv)) + (s_steady / float(s_iv))
+            if gap >= min_premium_gap_pct and steady_hr_net >= min_steady_hourly_net_pct:
+                passed += 1
+
+        valid_cnt = len(common_buckets)
+        ratio = passed / valid_cnt if valid_cnt > 0 else 0.0
+        early_gap: float | None = None
+        late_gap: float | None = None
+        rapidly_collapsing = False
+        if valid_cnt >= 6:
+            seg = max(3, valid_cnt // 3)
+            early_gap = sum(gaps[:seg]) / seg
+            late_gap = sum(gaps[-seg:]) / seg
+            if early_gap >= 0.80 and late_gap <= early_gap * 0.50 and (early_gap - late_gap) >= 0.50:
+                rapidly_collapsing = True
+
+        if valid_cnt < min_buckets:
+            reason = f"近 {lookback_minutes}m 有效溢价桶不足（{valid_cnt}/{min_buckets}）"
+            ok = False
+        elif ratio < min_pass_ratio:
+            reason = f"近 {lookback_minutes}m 持续达标占比偏低（{ratio * 100:.0f}% < {min_pass_ratio * 100:.0f}%）"
+            ok = False
+        elif rapidly_collapsing:
+            reason = f"近 {lookback_minutes}m 双腿溢价差快速收敛（{early_gap:+.2f}% → {late_gap:+.2f}%）"
+            ok = False
+        else:
+            reason = ""
+            ok = True
+
+        return ConfluencePersistenceReport(
+            ok=ok,
+            valid_buckets=valid_cnt,
+            passed_buckets=passed,
+            pass_ratio=ratio,
+            early_gap_pct=early_gap,
+            late_gap_pct=late_gap,
+            rapidly_collapsing=rapidly_collapsing,
+            reason=reason,
+        )
+
+
+@dataclass(frozen=True)
+class ConfluencePersistenceReport:
+    ok: bool
+    valid_buckets: int
+    passed_buckets: int
+    pass_ratio: float
+    early_gap_pct: float | None
+    late_gap_pct: float | None
+    rapidly_collapsing: bool
+    reason: str = ""
+
 
 @dataclass(frozen=True)
 class FundingRuleChangeNotice:

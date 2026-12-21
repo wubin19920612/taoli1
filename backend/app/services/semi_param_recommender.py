@@ -47,11 +47,13 @@ class RecommendedAstroParams:
     global_defaults: dict[str, Any] = field(default_factory=dict)
     equilibrium_open_pct: float | None = None
     equilibrium_close_pct: float | None = None
+    trigger_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "strategy_type": self.strategy_type,
             "strategy_intent": self.strategy_intent,
+            "trigger_mode": self.trigger_mode,
             "pair_type": self.pair_type,
             "pair_name": self.pair_name,
             "card_variant": self.card_variant,
@@ -167,6 +169,37 @@ def _anchor_carry_close_spread(
     return round(open_pct - min_step, 4), f"最小步长 {min_step:.2f}% 占位"
 
 
+def _anchor_confluence_close_spread(
+    *,
+    open_pct: float,
+    exit_book_width_pct: float,
+    unbiased_p10_pct: float | None,
+    unbiased_p25_pct: float | None,
+    history_unbiased: bool,
+) -> tuple[float, str, bool]:
+    """双正共振清仓占位：仅在无偏历史可用时锚定 P10~P25 + 平仓宽，左截断时绝不盲目回落 0.00% 误导归零预期。"""
+    min_step = 0.05
+    if open_pct < 0:
+        return round(open_pct - min_step, 4), f"最小步长 {min_step:.2f}% 占位", False
+    width = max(0.0, float(exit_book_width_pct)) if isfinite(exit_book_width_pct) else 0.0
+    if history_unbiased:
+        p10 = float(unbiased_p10_pct) if (unbiased_p10_pct is not None and isfinite(unbiased_p10_pct)) else None
+        p25 = float(unbiased_p25_pct) if (unbiased_p25_pct is not None and isfinite(unbiased_p25_pct)) else None
+        candidates: list[tuple[float, str]] = []
+        if p10 is not None and p25 is not None:
+            candidates.append(((p10 + p25) * 0.5 + width, "无偏历史 P10~P25 中值 + 平仓宽"))
+            candidates.append((p10 + width, "无偏历史 P10 + 平仓宽"))
+        elif p25 is not None:
+            candidates.append((p25 + width, "无偏历史 P25 + 平仓宽"))
+        elif p10 is not None:
+            candidates.append((p10 + width, "无偏历史 P10 + 平仓宽"))
+        for candidate, label in candidates:
+            rounded = round(candidate, 4)
+            if rounded < open_pct - 1e-6:
+                return rounded, label, True
+    return round(open_pct - min_step, 4), "仅吃息占位（不设归零预期，满足 open > close 契约）", False
+
+
 def recommend_astro_params(
     opportunity: Opportunity,
     *,
@@ -178,6 +211,10 @@ def recommend_astro_params(
     min_net_edge_pct: float = 0.15,
     max_leverage_limit: int = 10,
     equilibrium: EquilibriumAnalysis | None = None,
+    trigger_mode: str | None = None,
+    unbiased_p10_pct: float | None = None,
+    unbiased_p25_pct: float | None = None,
+    history_unbiased: bool = False,
 ) -> RecommendedAstroParams:
     """结合策略类型、实时多档深度、24h 基线与资费方向计算安全合理的 Astro 起步推荐参数。"""
     settings = card_settings or AstroCardSettings()
@@ -286,34 +323,65 @@ def recommend_astro_params(
             can_create_paused = False
             warnings.append("平衡点引擎判定保本线或目标开仓价差超出合理上限（>30%），已阻断半自动建暂停卡")
 
+    norm_trigger_mode = str(trigger_mode or "").strip().upper() or None
+    is_confluence = norm_trigger_mode == "BASIS_FUNDING_CONFLUENCE"
+
     if strategy_type == "FUNDING_CARRY":
         strategy_intent = "REVERSE_FUNDING_CAPTURE"
         # 顶档/适配档为正价差时，留 0.03% 吃单余量但不把正价差压成倒挂负值；仅真实倒挂负基差保留负开仓线
         open_pct = round(max(0.0, vwap_open - 0.03), 4) if vwap_open >= 0 else round(vwap_open - 0.03, 4)
         disable_close = True
-        close_pct, close_source = _anchor_carry_close_spread(
-            open_pct=open_pct,
-            equilibrium=equilibrium,
-            baseline=baseline,
-            close_floor_pct=settings.close_position_floor_pct,
-        )
-        if close_pct >= open_pct:
-            close_pct = round(open_pct - 0.05, 4)
-            close_source = "最小步长 0.05% 占位"
-        if open_pct < 0:
-            rationale.append(
-                f"负基差吃息模式：已强锁禁止自动清仓（disableClose=True）；清仓线 {close_pct:+.2f}% 仅作占位值（{close_source}，满足 Astro open > close 契约，不触发自动平仓）"
-            )
-            warnings.append("开仓条件为负值：手动开启后价差倒挂也可能立即开仓，且已锁定禁止自动清仓")
-        else:
-            rationale.append(
-                f"资费套利模式：默认锁定禁止自动清仓（disableClose=True）；清仓线 {close_pct:+.2f}% 为占位参考（{close_source}，不触发自动平仓），待吃满目标资费周期后再手动设清仓线退出"
-            )
-        if equilibrium is not None and equilibrium.status in {"ok", "degraded"}:
-            if (equilibrium.current_rr is None or equilibrium.current_rr < 1.0) or equilibrium.current_reward_pct <= 0:
-                warnings.append(
-                    "平衡点引擎警示：当前资费套利预期盈亏比 < 1.0 或呈负期望，且本模式无自动退出机制，一旦资费翻转将持续流血"
+        if is_confluence:
+            eq_width = (
+                float(equilibrium.exit_book_width_pct)
+                if (
+                    equilibrium is not None
+                    and equilibrium.status in {"ok", "degraded"}
+                    and isfinite(equilibrium.exit_book_width_pct)
+                    and equilibrium.exit_book_width_pct >= 0
                 )
+                else max(0.0, float(opportunity.close_spread_pct) - float(opportunity.open_spread_pct))
+            )
+            close_pct, close_source, used_unbiased_band = _anchor_confluence_close_spread(
+                open_pct=open_pct,
+                exit_book_width_pct=eq_width,
+                unbiased_p10_pct=unbiased_p10_pct,
+                unbiased_p25_pct=unbiased_p25_pct,
+                history_unbiased=history_unbiased,
+            )
+            if close_pct >= open_pct:
+                close_pct = round(open_pct - 0.05, 4)
+                close_source = "仅吃息占位（不设归零预期，满足 open > close 契约）"
+                used_unbiased_band = False
+            rationale.append(
+                f"双正共振模式（正基差垫底 + 顺风吃息）：默认锁定禁止自动清仓（disableClose=True），不假设价差归零；清仓线 {close_pct:+.2f}% 仅作占位（{close_source}），可按「持续吃息」或「波段收敛至历史低位」双路径手动择机平仓"
+            )
+            if not used_unbiased_band:
+                rationale.append("当前 24h 历史受左截断影响或未低于开仓位，已严禁回退 0.00% 诱导归零预期，仅按吃息占位保留 Astro open > close 契约")
+        else:
+            close_pct, close_source = _anchor_carry_close_spread(
+                open_pct=open_pct,
+                equilibrium=equilibrium,
+                baseline=baseline,
+                close_floor_pct=settings.close_position_floor_pct,
+            )
+            if close_pct >= open_pct:
+                close_pct = round(open_pct - 0.05, 4)
+                close_source = "最小步长 0.05% 占位"
+            if open_pct < 0:
+                rationale.append(
+                    f"负基差吃息模式：已强锁禁止自动清仓（disableClose=True）；清仓线 {close_pct:+.2f}% 仅作占位值（{close_source}，满足 Astro open > close 契约，不触发自动平仓）"
+                )
+                warnings.append("开仓条件为负值：手动开启后价差倒挂也可能立即开仓，且已锁定禁止自动清仓")
+            else:
+                rationale.append(
+                    f"资费套利模式：默认锁定禁止自动清仓（disableClose=True）；清仓线 {close_pct:+.2f}% 为占位参考（{close_source}，不触发自动平仓），待吃满目标资费周期后再手动设清仓线退出"
+                )
+            if equilibrium is not None and equilibrium.status in {"ok", "degraded"}:
+                if (equilibrium.current_rr is None or equilibrium.current_rr < 1.0) or equilibrium.current_reward_pct <= 0:
+                    warnings.append(
+                        "平衡点引擎警示：当前资费套利预期盈亏比 < 1.0 或呈负期望，且本模式无自动退出机制，一旦资费翻转将持续流血"
+                    )
     else:
         # SPREAD_REVERSION / EVENT_DRIVEN 价差回归
         use_eq_exit = (
@@ -396,12 +464,14 @@ def recommend_astro_params(
 
     # 5) Astro 真实语义金额与杠杆保守自适应（maxTradeUSDT=总仓位上限，min/maxNotional=单笔拆单额）
     # 严格自顶向下单调钳位，100% 保证 0 < min_notional <= max_notional <= max_trade_usdt
-    semi_conservative_lev_cap = 3
+    semi_conservative_lev_cap = 2 if is_confluence else 3
     lev_ceiling = max(1, int(max_leverage_limit))
     global_leverage = max(1, min(int(settings.leverage), lev_ceiling))
     leverage = max(1, min(global_leverage, semi_conservative_lev_cap))
     if global_leverage > leverage:
         rationale.append(f"半自动默认杠杆已从全局 {global_leverage}x 保守收紧至 {leverage}x（可按需手动调高）")
+    if is_confluence:
+        rationale.append("中线跨所吃息持仓（4h~24h）默认上限 2x 杠杆，请重点关注双所隔离保证金水位防单边急拉强平/ADL")
 
     is_carry_mode = strategy_type == "FUNDING_CARRY" or strategy_intent == "REVERSE_FUNDING_CAPTURE" or open_pct < 0
     has_depth = False
@@ -482,4 +552,5 @@ def recommend_astro_params(
         global_defaults=global_defaults,
         equilibrium_open_pct=eq_open_out,
         equilibrium_close_pct=eq_close_out,
+        trigger_mode=norm_trigger_mode,
     )

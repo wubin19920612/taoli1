@@ -133,6 +133,7 @@ class Settings:
     mobile_card_create_enabled: bool = False
     semi_auto_push_enabled: bool = False
     semi_signal_supersede_legacy_spread_push: bool = False
+    semi_confluence_mode: Literal["off", "watch_only", "active"] = "watch_only"
     event_intel_export_dir: str = ""
     event_intel_stale_seconds: float = 30.0
     pingdeck_base_url: str = ""
@@ -242,6 +243,10 @@ class Settings:
             raise ValueError("memory_tracemalloc_seconds must be finite and nonnegative")
         if self.collector_post_publish_mode not in {"background", "inline"}:
             raise ValueError("collector_post_publish_mode must be background or inline")
+        confluence_mode = str(self.semi_confluence_mode or "").strip().lower()
+        if confluence_mode not in {"off", "watch_only", "active"}:
+            raise ValueError("SEMI_CONFLUENCE_MODE must be off, watch_only, or active")
+        object.__setattr__(self, "semi_confluence_mode", confluence_mode)
         limit = self.collector_max_due_adapters_per_cycle
         if type(limit) is not int or limit < 1:
             raise ValueError("collector_max_due_adapters_per_cycle must be a positive integer")
@@ -562,6 +567,7 @@ def get_settings() -> Settings:
         semi_signal_supersede_legacy_spread_push=bool_env(
             "SEMI_SIGNAL_SUPERSEDE_LEGACY_SPREAD_PUSH", False
         ),
+        semi_confluence_mode=(os.getenv("SEMI_CONFLUENCE_MODE") or "watch_only").strip().lower(),
         event_intel_export_dir=os.getenv("EVENT_INTEL_EXPORT_DIR", "").strip(),
         event_intel_stale_seconds=float(os.getenv("EVENT_INTEL_STALE_SECONDS", "30")),
         pingdeck_base_url=os.getenv("PINGDECK_BASE_URL", "").strip(),
