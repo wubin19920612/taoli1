@@ -112,14 +112,15 @@ class SnapshotStore:
     def get_instrument_symbol_index(self) -> MappingProxyType[str, tuple[MarketSnapshot, ...]]:
         """按 generation/markets_version 缓存仪表盘/卡片只读浅索引，避免高频轮询全表扫描。"""
         with self._lock:
-            markets = self._all_markets if self._all_markets is not None else self._markets
-            cache_key = (self.generation, self.markets_version, len(markets))
+            raw_markets = self._all_markets if self._all_markets is not None else self._markets
+            cache_key = (self.generation, self.markets_version, len(raw_markets))
             if (
                 self._instrument_index_key == cache_key
-                and self._instrument_index_source is markets
+                and self._instrument_index_source is raw_markets
                 and self._instrument_by_symbol_view is not None
             ):
                 return self._instrument_by_symbol_view
+            markets = self.get_all_markets()
             grouped: dict[str, list[MarketSnapshot]] = {}
             for market in markets:
                 if market.exchange in _INSTRUMENT_LOOKUP_EXCHANGE_SET:
@@ -128,7 +129,7 @@ class SnapshotStore:
             view = MappingProxyType(frozen)
             self._instrument_by_symbol = frozen
             self._instrument_by_symbol_view = view
-            self._instrument_index_source = markets
+            self._instrument_index_source = raw_markets
             self._instrument_index_key = cache_key
             return view
 
