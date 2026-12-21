@@ -1421,7 +1421,9 @@ async def test_redteam_p1_top3_depth_fairness_no_starvation_by_single_symbol_or_
 @pytest.mark.asyncio
 async def test_redteam_p1_resolve_dossier_spec_infers_trigger_mode_on_alt_route_and_watch_fallback() -> None:
     now = datetime(2026, 12, 21, 10, 12, 0, tzinfo=UTC)
-    now_ms = int(now.timestamp() * 1000)
+    # resolve_dossier_spec -> _infer_funding_trigger_mode 查 DB 活跃信号按实时 UTC 判断未过期，
+    # 因此写入 DB 的信号时间戳必须基于当前 UTC，避免超过硬编码时间 + TTL 后变成时间炸弹。
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
     db = await connect_database(":memory:")
     await initialize_schema(db)
     try:
