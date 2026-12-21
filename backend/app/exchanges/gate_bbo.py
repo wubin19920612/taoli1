@@ -1,8 +1,9 @@
 """Spawn-only Gate sockets. Public wire parsing never runs in the parent loop.
 
 IPC quotes are (bid, bid_size, ask, ask_size, t_ms, update_id, connection_generation).
-Futures sizes remain contracts on this wire; the adapter converts them to base units.
-None is a tombstone, so malformed updates cannot leave an old book executable.
+Futures sizes remain contracts on this wire (None on a positive-priced level marks
+<1 contract truncated to 0 by Gate WS); the adapter converts known sizes to base units.
+None as a whole quote is a tombstone, so malformed or crossed updates cannot leave an old book executable.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ URLS = {"future": "wss://fx-ws.gateio.ws/v4/ws/usdt", "spot": "wss://api.gateio.
 CHANNELS = {"future": "futures", "spot": "spot"}
 
 
-def _side(price, size):
+def _side(price, size, *, allow_zero_size=False):
     if isinstance(price, bool) or isinstance(size, bool):
         raise TypeError("boolean level")
     if price == "" or size == "":
@@ -29,7 +30,12 @@ def _side(price, size):
     price, size = float(price), float(size)
     if not math.isfinite(price) or not math.isfinite(size) or price < 0 or size < 0:
         raise ValueError("invalid level")
-    return (price, size) if price and size else (None, None)
+    if price == 0:
+        return None, None
+    if size == 0:
+        # Gate futures.book_ticker truncates <1 contract quantities to integer 0 while prices stay live.
+        return (price, None) if allow_zero_size else (None, None)
+    return price, size
 
 
 class GateBboWorker:
@@ -102,9 +108,13 @@ class GateBboWorker:
             if previous is not None and (update <= previous[0] or stamp < previous[1]):
                 return
             self._versions[key] = update, stamp
-            bid, bid_size = _side(result["b"], result["B"])
-            ask, ask_size = _side(result["a"], result["A"])
-            quote = (bid, bid_size, ask, ask_size, stamp, update, self.states[kind]["generation"])
+            allow_zero_size = kind == "future"
+            bid, bid_size = _side(result["b"], result["B"], allow_zero_size=allow_zero_size)
+            ask, ask_size = _side(result["a"], result["A"], allow_zero_size=allow_zero_size)
+            if bid is not None and ask is not None and bid >= ask:
+                quote = None
+            else:
+                quote = (bid, bid_size, ask, ask_size, stamp, update, self.states[kind]["generation"])
         except (ValueError, TypeError, KeyError, OverflowError):
             quote = None
         self.quotes[key] = self.dirty[key] = quote

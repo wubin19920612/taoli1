@@ -62,19 +62,27 @@ class GateAdapter(ExchangeAdapter):
         stage = "get_fresh"
         try:
             bbo = self.bbo_runtime.get_fresh(kind, raw_symbol) if self.bbo_runtime else None
-            # Futures B/A are contracts; snapshots store base quantity. Reject
-            # missing metadata and overflow/underflow rather than invent depth.
+            allow_unknown_size = str(kind) == "future"
+            # Futures B/A are contracts (None marks <1 contract truncated to 0 by Gate WS);
+            # snapshots store base quantity. Reject missing metadata and overflow/underflow
+            # rather than invent depth.
             if bbo is not None and (
-                scale is None or not math.isfinite(scale) or scale <= 0
-                or any(not math.isfinite(size * scale) or size * scale <= 0
-                       for size in (bbo[1], bbo[3]))
+                scale is None or isinstance(scale, bool) or not math.isfinite(scale) or scale <= 0
+                or any(
+                    (not allow_unknown_size) if size is None
+                    else (isinstance(size, bool) or not math.isfinite(size * scale) or size * scale <= 0)
+                    for size in (bbo[1], bbo[3])
+                )
             ):
                 bbo = None
             fields = None
             if bbo is not None:
                 bid, bid_size, ask, ask_size, stamp, _, _ = bbo
                 fields = {
-                    "bid": bid, "ask": ask, "bid_size": bid_size * scale, "ask_size": ask_size * scale,
+                    "bid": bid,
+                    "ask": ask,
+                    "bid_size": None if bid_size is None else bid_size * scale,
+                    "ask_size": None if ask_size is None else ask_size * scale,
                     "upstream_timestamp": datetime.fromtimestamp(stamp / 1000, tz=UTC),
                     "quote_time_source": "ws",
                 }

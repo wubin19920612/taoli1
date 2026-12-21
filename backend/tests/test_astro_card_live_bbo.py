@@ -964,3 +964,92 @@ async def test_astro_card_funding_cap_projection_and_aster_funding_info():
         assert rows[0].funding_floor_pct == pytest.approx(-2.0)
 
 
+@pytest.mark.parametrize("raw_bs,raw_as", [(1.0, None), (None, 2.0), (None, None)])
+def test_layer1_gate_future_fractional_zero_size_overlay_and_card_spread(monkeypatch, raw_bs, raw_as):
+    now = datetime(2026, 12, 21, 12, 0, 10, tzinfo=UTC)
+    ts_old = now - timedelta(seconds=5)
+    ts_ws = now - timedelta(milliseconds=200)
+    monkeypatch.setattr(gate_rt_module, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(gate_rt_module, "time", lambda: now.timestamp())
+
+    gate_rt = GateBboRuntime(Settings(gate_bbo_enabled=True))
+    gate_rt.set_subscriptions({"spot": ["BTW_USDT"], "future": ["BTW_USDT"]})
+    gate_rt._process = SimpleNamespace(is_alive=lambda: True, pid=99)
+    gate_rt._connections = {
+        "spot": {"connected": True, "last_message_at": 99.8, "generation": 1},
+        "future": {"connected": True, "last_message_at": 99.8, "generation": 1},
+    }
+    gate_rt._quotes = {
+        ("future", "BTW_USDT"): (1.366423, raw_bs, 1.368179, raw_as, int(ts_ws.timestamp() * 1000), 100, 1),
+        ("spot", "BTW_USDT"): (1.36, None, 1.37, 1.0, int(ts_ws.timestamp() * 1000), 101, 1),
+    }
+
+    stale_gate_rest = _snap(
+        exchange="gate",
+        market_type=MarketType.FUTURE,
+        symbol="BTWUSDT",
+        base="BTW",
+        raw_symbol="BTW_USDT",
+        bid=1.34,
+        ask=1.345,
+        bid_size=500.0,
+        ask_size=600.0,
+        now=ts_old,
+        upstream_timestamp=ts_old,
+        contract_size_multiplier=100.0,
+        quote_time_source="received_batch",
+        is_estimated=True,
+    )
+    bybit_live = _snap(
+        exchange="bybit",
+        market_type=MarketType.FUTURE,
+        symbol="BTWUSDT",
+        base="BTW",
+        raw_symbol="BTWUSDT",
+        bid=1.375,
+        ask=1.377,
+        now=ts_ws,
+        upstream_timestamp=ts_ws,
+    )
+    store = SnapshotStore()
+    store.set_all_markets([stale_gate_rest, bybit_live])
+    state = SimpleNamespace(snapshot_store=store, gate_bbo_runtime=gate_rt)
+
+    overlaid = apply_live_bbo_overlay(stale_gate_rest, app_state=state, now=now, stale_after=120.0)
+    assert overlaid.bid == pytest.approx(1.366423)
+    assert overlaid.ask == pytest.approx(1.368179)
+    assert overlaid.bid_size == (None if raw_bs is None else pytest.approx(raw_bs * 100.0))
+    assert overlaid.ask_size == (None if raw_as is None else pytest.approx(raw_as * 100.0))
+    assert overlaid.quote_time_source == "ws"
+    assert overlaid.is_estimated is False
+    assert overlaid.estimated_fields == []
+    assert overlaid.book_timestamp == ts_ws
+    assert overlaid.timestamp == ts_old
+
+    # FR BTW 卡片价差必须基于实时 Gate WS (ask=1.368179 / bid=1.366423) 而非滞后 REST (1.345 / 1.34)
+    lookup = build_market_lookup_from_state(state, RiskSettings(), now=now, stale_after=120.0)
+    card = project_web_astro_card(
+        _sample_pair(card_id="fr-btw", name="BTW", pair_type="FF", buy_ex="gc-gate", sell_ex="gc-bybit"),
+        lookup,
+        now=now,
+    )
+    expected_open = round((1.375 - 1.368179) / ((1.375 + 1.368179) / 2.0) * 100.0, 4)
+    expected_close = round((1.377 - 1.366423) / ((1.377 + 1.366423) / 2.0) * 100.0, 4)
+    assert card.open_spread_now == pytest.approx(expected_open)
+    assert card.close_spread_now == pytest.approx(expected_close)
+
+    # 守卫：缺失乘数、现货 None size、绕过 get_fresh 的 0/bool size 均严格 fail-closed
+    no_mult = stale_gate_rest.model_copy(update={"contract_size_multiplier": None})
+    assert apply_live_bbo_overlay(no_mult, app_state=state, now=now, stale_after=120.0) is no_mult
+    spot_row = stale_gate_rest.model_copy(update={"market_type": MarketType.SPOT, "contract_size_multiplier": None})
+    assert apply_live_bbo_overlay(spot_row, app_state=state, now=now, stale_after=120.0) is spot_row
+    for bad_size in (0, -1.0, True, float("nan")):
+        bad_rt = SimpleNamespace(
+            get_fresh=lambda *_args, s=bad_size: (1.366, s, 1.368, 1.0, int(ts_ws.timestamp() * 1000), 1, 1)
+        )
+        assert apply_live_bbo_overlay(
+            stale_gate_rest, app_state=SimpleNamespace(gate_bbo_runtime=bad_rt), now=now, stale_after=120.0
+        ) is stale_gate_rest
+
+
+

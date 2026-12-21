@@ -99,7 +99,7 @@ def _scaled_overlay_prices(
 
 
 def _scaled_overlay_size(raw_size: float | None, *, multiplier: float, alias_mult: float) -> float | None:
-    if raw_size is None or not isfinite(raw_size) or raw_size <= 0:
+    if isinstance(raw_size, bool) or raw_size is None or not isfinite(raw_size) or raw_size <= 0:
         return None
     scaled = raw_size * multiplier / alias_mult
     if not isfinite(scaled) or scaled <= 0:
@@ -169,12 +169,26 @@ def apply_live_bbo_overlay(
                 scale = positive(row.contract_size_multiplier)
                 if scale is None:
                     return row  # fail-closed，与 GateAdapter._bbo_fields 保持一致
+                allow_unknown_size = True
             else:
                 scale = 1.0
-            adj_bid_size = _scaled_overlay_size(raw_bid_size, multiplier=scale, alias_mult=alias_mult)
-            adj_ask_size = _scaled_overlay_size(raw_ask_size, multiplier=scale, alias_mult=alias_mult)
-            if adj_bid_size is None or adj_ask_size is None:
-                return row
+                allow_unknown_size = False
+            if raw_bid_size is None:
+                if not allow_unknown_size:
+                    return row
+                adj_bid_size = None
+            else:
+                adj_bid_size = _scaled_overlay_size(raw_bid_size, multiplier=scale, alias_mult=alias_mult)
+                if adj_bid_size is None:
+                    return row
+            if raw_ask_size is None:
+                if not allow_unknown_size:
+                    return row
+                adj_ask_size = None
+            else:
+                adj_ask_size = _scaled_overlay_size(raw_ask_size, multiplier=scale, alias_mult=alias_mult)
+                if adj_ask_size is None:
+                    return row
             return row.model_copy(
                 update={
                     "bid": adj_bid,

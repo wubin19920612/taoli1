@@ -109,23 +109,32 @@ class GateBboRuntime:
         return self._process is not None and self._process.is_alive()
 
     def get_fresh(self, kind, raw_symbol):
+        kind_str = str(kind)
         if (not self.settings.gate_bbo_enabled or self._closing or not self._alive()
-                or (str(kind), raw_symbol) not in self._allowed):
+                or (kind_str, raw_symbol) not in self._allowed):
             return None
-        state = self._connections.get(str(kind), {})
+        state = self._connections.get(kind_str, {})
         received = state.get("last_message_at")
         if (not state.get("connected") or received is None
                 or not 0 <= monotonic() - received <= 5):
             return None
-        quote = self._quotes.get((str(kind), raw_symbol))
+        quote = self._quotes.get((kind_str, raw_symbol))
         if quote is None or quote[6] != state.get("generation"):
             return None
         bid, bid_size, ask, ask_size, stamp, _, _ = quote
         if not -2 <= time() - stamp / 1000 <= self.settings.gate_bbo_quote_max_age_seconds:
             return None
-        if (any(value is None or not math.isfinite(value) or value <= 0
-                for value in (bid, bid_size, ask, ask_size)) or bid >= ask):
+        if (any(isinstance(value, bool) or value is None or not math.isfinite(value) or value <= 0
+                for value in (bid, ask)) or bid >= ask):
             return None
+        allow_unknown_size = kind_str == "future"
+        for size in (bid_size, ask_size):
+            if size is None:
+                if allow_unknown_size:
+                    continue
+                return None
+            if isinstance(size, bool) or not math.isfinite(size) or size <= 0:
+                return None
         return quote
 
     def record_merge(self, hit):

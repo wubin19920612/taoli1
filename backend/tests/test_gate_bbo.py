@@ -295,3 +295,132 @@ def test_config_defaults_environment_and_invalid_bool(monkeypatch):
     monkeypatch.setenv("GATE_BBO_ENABLED", "typo")
     with pytest.raises(ValueError, match="GATE_BBO_ENABLED"):
         get_settings.__wrapped__()
+
+
+@pytest.mark.parametrize("bid_size,ask_size", [(0, 1), (1, 0), (0, 0), ("0", "0")])
+def test_future_fractional_zero_size_preserves_price_with_unknown_size(bid_size, ask_size):
+    child = worker()
+    child.handle_message("future", wire("future", s="BTC_USDT", b="1.366423", B=bid_size, a="1.368179", A=ask_size))
+    quote = child.quotes[("future", "BTC_USDT")]
+    expected_bs = None if float(bid_size) == 0 else float(bid_size)
+    expected_as = None if float(ask_size) == 0 else float(ask_size)
+    assert quote[:6] == (1.366423, expected_bs, 1.368179, expected_as, STAMP, 10)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("b", ""), ("b", "0"), ("b", 0), ("a", ""), ("a", "0"), ("a", 0),
+    ("B", ""), ("A", ""),
+])
+def test_future_true_empty_level_still_clears_side(monkeypatch, field, value):
+    child = worker()
+    child.handle_message("future", wire("future", b="1.36", B=2, a="1.37", A=3))
+    updates = {"u": 11, "b": "1.36", "B": 2, "a": "1.37", "A": 3}
+    updates[field] = value
+    child.handle_message("future", wire("future", **updates))
+    quote = child.quotes[("future", "BTC_USDT")]
+    assert quote[:2] == (None, None) if field in {"b", "B"} else quote[2:4] == (None, None)
+    rt = ready_runtime(monkeypatch)
+    rt._quotes[("future", "BTC_USDT")] = quote
+    assert rt.get_fresh("future", "BTC_USDT") is None
+
+
+@pytest.mark.parametrize("bid,bid_size,ask,ask_size", [
+    ("1.37", 1, "1.36", 0),
+    ("1.36", 0, "1.36", 0),
+])
+def test_future_crossed_or_locked_with_zero_size_writes_tombstone(monkeypatch, bid, bid_size, ask, ask_size):
+    child = worker()
+    child.handle_message("future", wire("future", b="1.35", B=1, a="1.36", A=2))
+    child.handle_message("future", wire("future", u=12, b=bid, B=bid_size, a=ask, A=ask_size))
+    assert child.quotes[("future", "BTC_USDT")] is None
+    assert child.dirty[("future", "BTC_USDT")] is None
+    # 旧序号包不得复活被 tombstone 清空的报价
+    child.handle_message("future", wire("future", u=11, b="1.35", B=1, a="1.36", A=2))
+    assert child.quotes[("future", "BTC_USDT")] is None
+    rt = ready_runtime(monkeypatch)
+    rt._quotes[("future", "BTC_USDT")] = child.quotes[("future", "BTC_USDT")]
+    assert rt.get_fresh("future", "BTC_USDT") is None
+
+
+@pytest.mark.parametrize("kind,bid_size,ask_size,expected", [
+    ("spot", None, 3.0, False),
+    ("spot", 2.0, None, False),
+    ("future", None, 1.0, True),
+    ("future", 1.0, None, True),
+    ("future", None, None, True),
+    ("future", 0, 1.0, False),
+    ("future", 1.0, 0, False),
+    ("future", -1.0, 1.0, False),
+    ("future", float("nan"), 1.0, False),
+    ("future", float("inf"), 1.0, False),
+    ("future", True, 1.0, False),
+    ("future", 1.0, False, False),
+])
+def test_get_fresh_size_validation_by_market_type(monkeypatch, kind, bid_size, ask_size, expected):
+    rt = ready_runtime(monkeypatch)
+    rt._quotes[(kind, "BTC_USDT")] = (100.0, bid_size, 101.0, ask_size, STAMP, 10, 1)
+    assert (rt.get_fresh(kind, "BTC_USDT") is not None) is expected
+
+
+@pytest.mark.parametrize("bid_size,ask_size", [(1.0, None), (None, 2.0), (None, None)])
+async def test_gate_adapter_future_fractional_zero_size_uses_ws_without_fake_depth(monkeypatch, bid_size, ask_size):
+    from app.services.funding_arbitrage import _depth_usdt
+    from app.services.spread_engine import _depth_notional_usdt, build_directional_opportunity
+
+    rt = ready_runtime(monkeypatch)
+    rt.set_subscriptions({"spot": ["BTW_USDT"], "future": ["BTW_USDT"]})
+    rt._quotes[("future", "BTW_USDT")] = (1.366423, bid_size, 1.368179, ask_size, STAMP, 42, 1)
+    adapter = GateAdapter(bbo_runtime=rt)
+    adapter.get_json = AsyncMock(return_value=[{
+        "contract": "BTW_USDT", "highest_bid": "1.34", "lowest_ask": "1.35", "volume_24h_quote": "5000000",
+    }])
+    adapter._fetch_contract_info = AsyncMock(return_value={"BTW_USDT": {"quanto_multiplier": "100"}})
+    monkeypatch.setattr("app.exchanges.gate.utc_now", lambda: NOW)
+    try:
+        rows = await adapter.fetch_future_tickers()
+    finally:
+        await adapter.client.aclose()
+    row = rows[0]
+    assert row.quote_time_source == "ws"
+    assert row.is_estimated is False
+    assert row.estimated_fields == []
+    assert (row.bid, row.ask) == (1.366423, 1.368179)
+    assert row.bid_size == (None if bid_size is None else bid_size * 100.0)
+    assert row.ask_size == (None if ask_size is None else ask_size * 100.0)
+    assert _has_executable_book(row) is True
+    assert rt.merge_hits == 1
+    assert _depth_notional_usdt(row.bid, row.bid_size) == (None if bid_size is None else pytest.approx(1.366423 * 100.0))
+    assert _depth_notional_usdt(row.ask, row.ask_size) == (None if ask_size is None else pytest.approx(1.368179 * 200.0))
+    if bid_size is None and ask_size is None:
+        other = row.model_copy(update={"exchange": "bybit", "bid": 1.38, "ask": 1.39, "bid_size": None, "ask_size": None})
+        opp = build_directional_opportunity(row, other, mode="FF", validate_identity=False)
+        assert opp.buy_ask_depth_usdt is None
+        assert opp.sell_bid_depth_usdt is None
+        assert opp.min_open_depth_usdt is None
+        assert _depth_usdt(row, other) is None
+
+    # _merge_bbo 必须显式把原行残留的旧深度清为 None
+    stale_row = row.model_copy(update={"bid": 1.34, "ask": 1.35, "bid_size": 999.0, "ask_size": 888.0})
+    merged = adapter._merge_bbo(stale_row)
+    assert (merged.bid, merged.ask) == (1.366423, 1.368179)
+    assert merged.bid_size == (None if bid_size is None else bid_size * 100.0)
+    assert merged.ask_size == (None if ask_size is None else ask_size * 100.0)
+
+
+@pytest.mark.parametrize("kind,bid_size,ask_size,scale", [
+    (MarketType.SPOT, None, 2.0, 1.0),
+    (MarketType.FUTURE, None, None, None),
+    (MarketType.FUTURE, None, None, float("inf")),
+    (MarketType.FUTURE, None, 2.0, 1e308),
+    (MarketType.FUTURE, None, None, True),
+])
+def test_gate_adapter_bbo_fields_fail_closed_for_invalid_scale_or_spot_none_size(
+    monkeypatch, kind, bid_size, ask_size, scale,
+):
+    rt = ready_runtime(monkeypatch)
+    rt._quotes[(str(kind), "BTC_USDT")] = (100.0, bid_size, 101.0, ask_size, STAMP, 10, 1)
+    adapter = GateAdapter.__new__(GateAdapter)
+    adapter.bbo_runtime, adapter.batch_quotes_executable = rt, False
+    fields = adapter._bbo_fields(kind, "BTC_USDT", scale)
+    assert fields == {"is_estimated": True, "estimated_fields": ["bid", "ask"], "quote_time_source": "received_batch"}
+    assert rt.merge_fallbacks == 1
