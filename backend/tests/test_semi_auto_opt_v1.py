@@ -1666,6 +1666,13 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
         assert payload["card"]["fields"][0]["tone"] == "danger"
 
         # 4) /api/mobile/triage/signals 对旧持久化未带标信号也能即时补全下架标，且 TriageDossier 降级黄灯并带出 >24h 下架公告
+        # 锚定 delisting_idx 时钟至测试基准 now，避免硬编码 2026-12-16 样例随真实墙钟推移超 72h 被 refresh/match 淘汰
+        _orig_refresh = delisting_idx.refresh_if_stale
+        _orig_match_route = delisting_idx.match_route
+        _orig_build_red_flag = delisting_idx.build_red_flag
+        delisting_idx.refresh_if_stale = lambda repo, *args, **kwargs: _orig_refresh(repo, *args, **{**kwargs, "now": now})  # type: ignore[method-assign]
+        delisting_idx.match_route = lambda *args, **kwargs: _orig_match_route(*args, **{**kwargs, "now": now})  # type: ignore[method-assign]
+        delisting_idx.build_red_flag = lambda *args, **kwargs: _orig_build_red_flag(*args, **{**kwargs, "now": now})  # type: ignore[method-assign]
         sig_old = SemiAutoSignalCandidate(
             signal_id="sig-lyn-old",
             signal_key=signal_key_for_route("SPREAD_REVERSION", "FF", "LYNUSDT", "gate", "future", "bybit", "future"),
@@ -1752,6 +1759,7 @@ async def test_delisting_announcement_warning_filters_noise_and_surfaces_across_
                 sell_exchange="gate",
                 sell_market_type=MarketType.FUTURE,
             ),
+            now=now,
         )
         assert dossier_gua["verdict"]["level"] == "AMBER_CAUTION"
         assert any(w["code"] == DELISTING_FLAG_CODE for w in dossier_gua["verdict"]["soft_warnings"])
