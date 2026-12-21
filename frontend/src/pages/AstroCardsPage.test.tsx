@@ -35,7 +35,10 @@ import {
   isSpotSellLeg,
   resolveDeleteActionState,
 } from "../components/astro/AstroCardFormatters";
-import { astroCardsStore } from "../stores/astroCardsStore";
+import {
+  ASTRO_CARDS_POLL_STORAGE_KEY,
+  astroCardsStore,
+} from "../stores/astroCardsStore";
 import { AstroCardsPage } from "./AstroCardsPage";
 import { TriagePage } from "./TriagePage";
 
@@ -1912,5 +1915,105 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     } finally {
       document.documentElement.classList.remove("taoli-theme-dark");
     }
+  });
+
+  it("轮询提速至默认 2s/5s/2s，支持顶栏一键切换 1s/2s 并持久化，静默轮询不闪烁刷新按钮", async () => {
+    vi.useFakeTimers();
+    const makeResp = (spread: number) => ({
+      cards: [makeCard({ id: "c-fast", name: "BTC", open_spread_now: spread })],
+      total_count: 1,
+      filtered_count: 1,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 2000,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    vi.mocked(fetchWebAstroCards).mockResolvedValue(makeResp(0.5));
+
+    const { unmount } = render(<AstroCardsPage />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(1);
+    expect(astroCardsStore.getSnapshot().pollMode).toBe("2s");
+
+    // 1.5s 时未到达 2s 轮询周期
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_500);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(1);
+
+    // 2s 到点触发静默轮询，且在途期间不触发 refreshing（避免刷新按钮每 2s 闪烁）
+    let resolveSilent!: (val: ReturnType<typeof makeResp>) => void;
+    vi.mocked(fetchWebAstroCards).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSilent = resolve;
+        })
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(2);
+    expect(astroCardsStore.getSnapshot().refreshing).toBe(false);
+
+    await act(async () => {
+      resolveSilent(makeResp(0.8));
+      await Promise.resolve();
+    });
+    expect(astroCardsStore.getSnapshot().cards[0].open_spread_now).toBe(0.8);
+
+    // 窗口失焦后平滑降频至 5s（2s 不触发，5s 触发）
+    vi.mocked(fetchWebAstroCards).mockResolvedValue(makeResp(0.9));
+    fireEvent(window, new Event("blur"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_500);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(3);
+
+    // 切回聚焦并超过 2s 立刻触发 focus catch-up
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_100);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      fireEvent(window, new Event("focus"));
+      await Promise.resolve();
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(4);
+
+    // 顶栏切换至 1s 档位并写入 localStorage，按 1s 周期轮询
+    const oneSecOption = screen.getByText("1s");
+    fireEvent.click(oneSecOption);
+    expect(astroCardsStore.getSnapshot().pollMode).toBe("1s");
+    expect(window.localStorage.getItem(ASTRO_CARDS_POLL_STORAGE_KEY)).toBe("1s");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(5);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(6);
+
+    // 卸载重挂应从 localStorage 自动恢复 1s 档位
+    unmount();
+    astroCardsStore.resetForTest();
+    render(<AstroCardsPage />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(astroCardsStore.getSnapshot().pollMode).toBe("1s");
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(7);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(fetchWebAstroCards).toHaveBeenCalledTimes(8);
   });
 });

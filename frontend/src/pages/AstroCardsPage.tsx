@@ -54,7 +54,11 @@ import {
   type GridDensityMode,
 } from "../components/astro/AstroCardsGrid";
 import { AstroCardsTable } from "../components/astro/AstroCardsTable";
-import { astroCardsStore, useAstroCardsStore } from "../stores/astroCardsStore";
+import {
+  astroCardsStore,
+  useAstroCardsStore,
+  type AstroCardsPollMode,
+} from "../stores/astroCardsStore";
 
 type StateFilter =
   | "all"
@@ -661,9 +665,11 @@ export function AstroCardsPage() {
               </Tag>
             ) : null}
             {snap.cacheAgeMs !== null ? (
-              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                缓存 {Math.round(snap.cacheAgeMs / 1000)}s
-              </Typography.Text>
+              <Tooltip title="Astro 卡片列表缓存（上游 10s 缓存保护）；盘口价差按当前刷新档位实时重算">
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  缓存 {Math.round(snap.cacheAgeMs / 1000)}s
+                </Typography.Text>
+              </Tooltip>
             ) : null}
           </Space>
         }
@@ -764,6 +770,20 @@ export function AstroCardsPage() {
                 审计与对账
               </Button>
             </Badge>
+            <Tooltip title="前台价差轮询频率（失焦自动降频至 5s，后台标签页暂停；不增加 Astro 上游 10s 缓存请求）">
+              <span style={{ display: "inline-flex" }}>
+                <Segmented
+                  size="small"
+                  aria-label="价差刷新频率"
+                  value={snap.pollMode}
+                  onChange={(v) => astroCardsStore.setPollMode(v as AstroCardsPollMode)}
+                  options={[
+                    { value: "2s", label: "2s" },
+                    { value: "1s", label: "1s" },
+                  ]}
+                />
+              </span>
+            </Tooltip>
             <Button
               size="small"
               icon={<ReloadOutlined />}

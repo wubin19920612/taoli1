@@ -7,6 +7,44 @@ import {
 } from "../api/astroCards";
 import { startAdaptivePoll } from "../utils/pageVisibility";
 
+export type AstroCardsPollMode = "2s" | "1s";
+
+export interface AstroCardsPollPreset {
+  mode: AstroCardsPollMode;
+  activeMs: number;
+  blurredMs: number;
+  focusCatchupMinAgeMs: number;
+}
+
+export const ASTRO_CARDS_POLL_STORAGE_KEY = "taoli1:astro-cards-poll-mode.v1";
+
+export const ASTRO_CARDS_POLL_PRESETS: Record<AstroCardsPollMode, AstroCardsPollPreset> = {
+  "2s": {
+    mode: "2s",
+    activeMs: 2_000,
+    blurredMs: 5_000,
+    focusCatchupMinAgeMs: 2_000,
+  },
+  "1s": {
+    mode: "1s",
+    activeMs: 1_000,
+    blurredMs: 5_000,
+    focusCatchupMinAgeMs: 1_000,
+  },
+};
+
+export function loadInitialPollMode(): AstroCardsPollMode {
+  try {
+    if (typeof window !== "undefined") {
+      const raw = window.localStorage.getItem(ASTRO_CARDS_POLL_STORAGE_KEY);
+      if (raw === "1s" || raw === "2s") return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "2s";
+}
+
 export interface AstroCardsStoreSnapshot {
   cards: WebAstroCard[];
   totalCount: number;
@@ -18,6 +56,7 @@ export interface AstroCardsStoreSnapshot {
   refreshing: boolean;
   error: string | null;
   consecutiveFailures: number;
+  pollMode: AstroCardsPollMode;
 }
 
 const INITIAL_SNAPSHOT: AstroCardsStoreSnapshot = {
@@ -31,15 +70,20 @@ const INITIAL_SNAPSHOT: AstroCardsStoreSnapshot = {
   refreshing: false,
   error: null,
   consecutiveFailures: 0,
+  pollMode: "2s",
 };
 
 type Listener = () => void;
 
 class AstroCardsStore {
-  private snapshot: AstroCardsStoreSnapshot = { ...INITIAL_SNAPSHOT };
+  private snapshot: AstroCardsStoreSnapshot = {
+    ...INITIAL_SNAPSHOT,
+    pollMode: loadInitialPollMode(),
+  };
   private listeners = new Set<Listener>();
   private pollSubscribers = 0;
   private stopPoll: (() => void) | null = null;
+  private pollModeExplicit = false;
   private inflight: Promise<void> | null = null;
   private nextAllowedAtMs = 0;
   private switchMutationSeq = 0;
@@ -75,8 +119,6 @@ class AstroCardsStore {
     const isInitial = this.snapshot.fetchedAtMs === null;
     if (!options?.silent) {
       this.emit({ loading: isInitial, refreshing: !isInitial, error: null });
-    } else {
-      this.emit({ refreshing: true });
     }
     const seqAtStart = this.switchMutationSeq;
     this.inflight = fetchWebAstroCards()
@@ -191,21 +233,53 @@ class AstroCardsStore {
     this.emit({ switchStatus: sw });
   };
 
+  private startPollTimer(): void {
+    if (this.stopPoll) {
+      this.stopPoll();
+      this.stopPoll = null;
+    }
+    const preset = ASTRO_CARDS_POLL_PRESETS[this.snapshot.pollMode] ?? ASTRO_CARDS_POLL_PRESETS["2s"];
+    this.stopPoll = startAdaptivePoll(
+      () => {
+        void this.refresh({ silent: true });
+      },
+      {
+        activeMs: preset.activeMs,
+        blurredMs: preset.blurredMs,
+        focusCatchupMinAgeMs: preset.focusCatchupMinAgeMs,
+        refreshOnVisible: true,
+      }
+    );
+  }
+
+  setPollMode = (mode: AstroCardsPollMode): void => {
+    if (mode !== "2s" && mode !== "1s") return;
+    this.pollModeExplicit = true;
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(ASTRO_CARDS_POLL_STORAGE_KEY, mode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    if (this.snapshot.pollMode === mode) return;
+    this.emit({ pollMode: mode });
+    if (this.pollSubscribers > 0) {
+      this.startPollTimer();
+    }
+  };
+
   retainPolling(): () => void {
     this.pollSubscribers += 1;
     if (this.pollSubscribers === 1) {
-      void this.refresh({ force: true });
-      this.stopPoll = startAdaptivePoll(
-        () => {
-          void this.refresh({ silent: true });
-        },
-        {
-          activeMs: 10_000,
-          blurredMs: 30_000,
-          focusCatchupMinAgeMs: 10_000,
-          refreshOnVisible: true,
+      if (!this.pollModeExplicit) {
+        const storedMode = loadInitialPollMode();
+        if (storedMode !== this.snapshot.pollMode) {
+          this.emit({ pollMode: storedMode });
         }
-      );
+      }
+      void this.refresh({ force: true });
+      this.startPollTimer();
     }
     return () => {
       this.pollSubscribers = Math.max(0, this.pollSubscribers - 1);
@@ -222,6 +296,7 @@ class AstroCardsStore {
       this.stopPoll = null;
     }
     this.pollSubscribers = 0;
+    this.pollModeExplicit = false;
     this.inflight = null;
     this.nextAllowedAtMs = 0;
     this.switchMutationSeq = 0;
