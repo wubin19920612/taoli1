@@ -231,15 +231,23 @@
   box-shadow: 0 4px 16px rgba(239, 68, 68, 0.24);
 }
 
-/* 顶部栏：状态胶囊 + 四类鲜彩徽章 + 币名 + 轻图标组 */
+/* 顶部栏第 1 行：状态胶囊 + 右侧操作按钮组 */
 .astro-card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  margin-bottom: var(--ac-header-mb);
+  margin-bottom: 5px;
   min-height: var(--ac-icon-btn-size);
   min-width: 0;
+}
+
+.astro-cards-grid[data-density="compact"] .astro-card-header {
+  margin-bottom: 4px;
+}
+
+.astro-cards-grid[data-density="dense"] .astro-card-header {
+  margin-bottom: 3px;
 }
 
 .astro-card-header-left {
@@ -249,6 +257,21 @@
   min-width: 0;
   flex: 1;
   overflow: hidden;
+}
+
+/* 顶部栏第 2 行：四类鲜彩徽章 + 标的名独占全宽，杜绝长币名与异名双列截断 */
+.astro-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: var(--ac-header-mb);
+  min-height: 21px;
+  min-width: 0;
+}
+
+.astro-cards-grid[data-density="dense"] .astro-card-title-row {
+  gap: 4px;
+  min-height: 18px;
 }
 
 .astro-status-pill {
@@ -399,8 +422,9 @@
   background: transparent;
   padding: 0;
   margin: 0;
-  font-size: var(--ac-title-size);
+  font-size: calc(var(--ac-title-size) + 1px);
   font-weight: 700;
+  line-height: 1.25;
   color: var(--ac-text, #0f172a);
   cursor: pointer;
   text-align: left;

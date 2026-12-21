@@ -1795,13 +1795,17 @@ describe("AstroCardsStore & AstroCardsPage", () => {
     ]);
     expect(screen.queryByTestId("astro-section-pinned")).toBeNull();
 
-    // 2. 同名折叠与异名双列验证
+    // 2. 同名折叠与异名双列验证，且标的名与类型徽章位于独立全宽标题行（不与状态/操作按钮同排抢宽）
     expect(screen.getByRole("button", { name: "ZRO" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "SPCX" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "OAI-OPENAI" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "AEON" })).toBeTruthy();
     expect(screen.queryByText("ZRO-ZRO")).toBeNull();
     expect(screen.queryByText("AEON-AEON")).toBeNull();
+    const zroTitleRow = screen.getByTestId("astro-title-row-c-zro");
+    expect(zroTitleRow.textContent).toContain("FF");
+    expect(zroTitleRow.textContent).toContain("ZRO");
+    expect(zroTitleRow.querySelector('[aria-label^="置顶 "]')).toBeNull();
 
     // 3. 四类实心文字徽章与 SR 现货买腿倒计时校验
     expect(screen.getByTestId("astro-type-badge-c-zro").textContent).toBe("FF");

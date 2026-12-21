@@ -573,7 +573,7 @@ export function AstroCardsGrid({
         data-pinned={isPinned ? "true" : "false"}
         data-testid={`astro-card-${card.id ?? card.name}`}
       >
-        {/* 顶栏：状态胶囊 + 四类鲜彩徽章 + 币名 + 右侧轻图标 */}
+        {/* 顶栏第 1 行：状态胶囊 + 右侧操作按钮组（不与标的名抢宽） */}
         <div className="astro-card-header">
           <div className="astro-card-header-left">
             <Tooltip
@@ -583,31 +583,6 @@ export function AstroCardsGrid({
                 <SwapOutlined style={{ fontSize: 11 }} />
                 <span>{astroStateLabel(card.state)}</span>
               </span>
-            </Tooltip>
-            <Tooltip
-              title={`${typeMeta.code}（${typeMeta.shortTitle}）${card.route_variant === "gc" ? " · GC 跨所共享" : ""}`}
-            >
-              <span
-                className={`astro-type-badge astro-type-badge--${typeMeta.cssMod}`}
-                data-testid={`astro-type-badge-${card.id ?? card.name}`}
-              >
-                {typeMeta.code}
-              </span>
-            </Tooltip>
-            <Tooltip
-              title={
-                titleCollapsed
-                  ? `${displayTitle}（原始名：${card.name}，点击查看完整详情）`
-                  : `${card.name || "(未命名)"}（点击查看完整详情）`
-              }
-            >
-              <button
-                type="button"
-                className="astro-card-title-btn"
-                onClick={() => onInspectCard(card)}
-              >
-                {displayTitle}
-              </button>
             </Tooltip>
           </div>
 
@@ -682,6 +657,35 @@ export function AstroCardsGrid({
               </button>
             </Dropdown>
           </div>
+        </div>
+
+        {/* 顶栏第 2 行：四类鲜彩徽章 + 标的名独占全宽，长币名与异名双列完整展示不截断 */}
+        <div className="astro-card-title-row" data-testid={`astro-title-row-${card.id ?? card.name}`}>
+          <Tooltip
+            title={`${typeMeta.code}（${typeMeta.shortTitle}）${card.route_variant === "gc" ? " · GC 跨所共享" : ""}`}
+          >
+            <span
+              className={`astro-type-badge astro-type-badge--${typeMeta.cssMod}`}
+              data-testid={`astro-type-badge-${card.id ?? card.name}`}
+            >
+              {typeMeta.code}
+            </span>
+          </Tooltip>
+          <Tooltip
+            title={
+              titleCollapsed
+                ? `${displayTitle}（原始名：${card.name}，点击查看完整详情）`
+                : `${card.name || "(未命名)"}（点击查看完整详情）`
+            }
+          >
+            <button
+              type="button"
+              className="astro-card-title-btn"
+              onClick={() => onInspectCard(card)}
+            >
+              {displayTitle}
+            </button>
+          </Tooltip>
         </div>
 
         {/* 仅异常时出现的微警徽条 */}
