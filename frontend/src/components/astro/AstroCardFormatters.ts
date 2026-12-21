@@ -270,6 +270,70 @@ export function formatAstroFunding(val: number | null | undefined, signed = fals
   return signed && rounded > 0 ? `+${str}` : str;
 }
 
+function formatCompactCapMag(val: number): string {
+  return Number(Math.abs(val).toFixed(3)).toString();
+}
+
+/** 单腿费率上下限紧凑格式：对称显 ±0.3% / ±2%，非对称显 -0.5%~+0.75%，现货或未知显 -- */
+export function formatAstroFundingCap(
+  capPct: number | null | undefined,
+  floorPct?: number | null | undefined,
+  isSpot = false
+): string {
+  if (isSpot) return "--";
+  const cap = capPct !== null && capPct !== undefined && Number.isFinite(capPct) && capPct > 0 ? capPct : null;
+  const floor =
+    floorPct !== null && floorPct !== undefined && Number.isFinite(floorPct) && floorPct < 0 ? floorPct : null;
+  if (cap === null && floor === null) return "--";
+  if (cap !== null && (floor === null || Math.abs(cap + floor) < 1e-4)) {
+    return `±${formatCompactCapMag(cap)}%`;
+  }
+  if (cap !== null && floor !== null) {
+    return `-${formatCompactCapMag(floor)}%~+${formatCompactCapMag(cap)}%`;
+  }
+  return `-${formatCompactCapMag(floor!)}%`;
+}
+
+/** 详情/Tooltip 费率上限完整说明 */
+export function formatAstroFundingCapDetail(
+  capPct: number | null | undefined,
+  floorPct?: number | null | undefined,
+  isSpot = false
+): string {
+  if (isSpot) return "现货腿无费率上限";
+  const cap = capPct !== null && capPct !== undefined && Number.isFinite(capPct) && capPct > 0 ? capPct : null;
+  const floor =
+    floorPct !== null && floorPct !== undefined && Number.isFinite(floorPct) && floorPct < 0 ? floorPct : null;
+  if (cap === null && floor === null) return "暂无数据";
+  const effCap = cap ?? Math.abs(floor!);
+  const effFloor = floor ?? -cap!;
+  if (Math.abs(effCap + effFloor) < 1e-4) {
+    const mag = formatCompactCapMag(effCap);
+    return `±${mag}%（下限 -${mag}% / 上限 +${mag}%）`;
+  }
+  return `下限 -${formatCompactCapMag(effFloor)}% / 上限 +${formatCompactCapMag(effCap)}%`;
+}
+
+/** 单腿实时费率是否已逼近/触及上下限（阈值对齐后端 arb_regime_analyzer 的 92%） */
+export function isNearFundingCap(
+  ratePct: number | null | undefined,
+  capPct: number | null | undefined,
+  floorPct?: number | null | undefined,
+  isSpot = false
+): boolean {
+  if (isSpot || ratePct === null || ratePct === undefined || !Number.isFinite(ratePct)) return false;
+  const cap = capPct !== null && capPct !== undefined && Number.isFinite(capPct) && capPct > 0 ? capPct : null;
+  const floor =
+    floorPct !== null && floorPct !== undefined && Number.isFinite(floorPct) && floorPct < 0
+      ? floorPct
+      : cap !== null
+        ? -cap
+        : null;
+  if (cap !== null && ratePct >= cap * 0.92) return true;
+  if (floor !== null && ratePct <= floor * 0.92) return true;
+  return false;
+}
+
 /** 仅按平均开仓价与卡片倍率推导有持仓时的实开价差（空仓或比值卡缺倍率返回 null，与后端 mobile_summary.spread_pct 对称中点口径一致） */
 export function computeRealOpenSpreadPct(card: WebAstroCard): number | null {
   if (!card.holding) return null;

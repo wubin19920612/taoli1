@@ -905,3 +905,62 @@ async def test_redteam_p1_p2_regressions(monkeypatch):
     ).model_copy(update={"quote_conversion_valid_until": now - timedelta(seconds=1)})
     assert apply_live_bbo_overlay(expired_fx_row, app_state=state, now=now, stale_after=120.0) is expired_fx_row
 
+
+async def test_astro_card_funding_cap_projection_and_aster_funding_info():
+    from app.exchanges.aster import AsterAdapter
+
+    now = datetime.now(UTC)
+    store = SnapshotStore()
+    store.set_all_markets([
+        _snap(exchange="binance", market_type=MarketType.FUTURE, symbol="INITUSDT", raw_symbol="INITUSDT", now=now).model_copy(
+            update={"funding_cap_pct": 2.0, "funding_floor_pct": -2.0}
+        ),
+        _snap(exchange="bybit", market_type=MarketType.FUTURE, symbol="INITUSDT", raw_symbol="INITUSDT", now=now).model_copy(
+            update={"funding_cap_pct": 0.75, "funding_floor_pct": -0.5}
+        ),
+        _snap(exchange="binance", market_type=MarketType.SPOT, symbol="ETHUSDT", raw_symbol="ETHUSDT", now=now),
+        _snap(exchange="okx", market_type=MarketType.FUTURE, symbol="ETHUSDT", raw_symbol="ETH-USDT-SWAP", now=now).model_copy(
+            update={"funding_cap_pct": 0.375, "funding_floor_pct": None}
+        ),
+    ])
+    lookup = build_market_lookup_from_state(SimpleNamespace(snapshot_store=store), RiskSettings(), now=now)
+
+    ff = project_web_astro_card(
+        _sample_pair(card_id="cap-ff", name="INIT", pair_type="FF", buy_ex="binance", sell_ex="bybit"),
+        lookup,
+        now=now,
+    )
+    assert (ff.funding_cap_pct_a, ff.funding_floor_pct_a) == (2.0, -2.0)
+    assert (ff.funding_cap_pct_b, ff.funding_floor_pct_b) == (0.75, -0.5)
+
+    sf = project_web_astro_card(
+        _sample_pair(card_id="cap-sf", name="ETH", pair_type="SF", buy_ex="binance", sell_ex="okx"),
+        lookup,
+        now=now,
+    )
+    assert (sf.funding_cap_pct_a, sf.funding_floor_pct_a) == (None, None)
+    assert (sf.funding_cap_pct_b, sf.funding_floor_pct_b) == (0.375, -0.375)
+
+    # 验证 AsterAdapter 从 /fapi/v1/fundingInfo 零额外请求解析 fundingFeeCap / fundingFeeFloor
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/ticker/bookTicker" in url:
+            return httpx.Response(200, json=[{"symbol": "BTCUSDT", "bidPrice": "100", "bidQty": "1", "askPrice": "101", "askQty": "1"}])
+        if "/fundingInfo" in url:
+            return httpx.Response(200, json=[{"symbol": "BTCUSDT", "fundingIntervalHours": 4, "fundingFeeCap": 0.02, "fundingFeeFloor": -0.02}])
+        if "/premiumIndex" in url:
+            return httpx.Response(200, json=[{"symbol": "BTCUSDT", "lastFundingRate": "0.0001", "markPrice": "100.5", "indexPrice": "100.4"}])
+        if "/ticker/24hr" in url:
+            return httpx.Response(200, json=[{"symbol": "BTCUSDT", "quoteVolume": "5000000"}])
+        if "/exchangeInfo" in url:
+            return httpx.Response(200, json={"symbols": []})
+        raise AssertionError(url)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        rows = await AsterAdapter(client=client).fetch_future_tickers()
+        assert len(rows) == 1
+        assert rows[0].funding_interval_hours == 4
+        assert rows[0].funding_cap_pct == pytest.approx(2.0)
+        assert rows[0].funding_floor_pct == pytest.approx(-2.0)
+
+

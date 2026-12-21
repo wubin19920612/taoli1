@@ -43,16 +43,24 @@ class AsterAdapter(ExchangeAdapter):
     async def fetch_future_tickers(self) -> list[MarketSnapshot]:
         data = await self.get_json(f"{self.futures_base_url}/fapi/v1/ticker/bookTicker")
         rows = self._parse_book(data if isinstance(data, list) else [], MarketType.FUTURE)
-        intervals, premium, volumes, _ = await asyncio.gather(
-            self._fetch_funding_intervals(),
+        use_info = type(self)._fetch_funding_intervals is AsterAdapter._fetch_funding_intervals
+        funding_meta, premium, volumes, _ = await asyncio.gather(
+            self._fetch_funding_info() if use_info else self._fetch_funding_intervals(),
             self._fetch_premium_index(),
             self._fetch_future_24h_volumes(),
             self._refresh_open_rules_if_stale(),
         )
+        if use_info:
+            intervals = {sym: info[0] for sym, info in funding_meta.items() if info[0] is not None}
+            caps_by_symbol = {sym: (info[1], info[2]) for sym, info in funding_meta.items()}
+        else:
+            intervals = funding_meta
+            caps_by_symbol = {}
         enriched: list[MarketSnapshot] = []
         for row in rows:
             item = premium.get(row.raw_symbol, {})
             funding = parse_float(item.get("lastFundingRate"))
+            cap_pct, floor_pct = caps_by_symbol.get(row.raw_symbol, (None, None))
             enriched.append(
                 row.model_copy(
                     update={
@@ -61,6 +69,8 @@ class AsterAdapter(ExchangeAdapter):
                         ),
                         "funding_rate_pct": funding * 100 if funding is not None else None,
                         "funding_next_time": parse_datetime_ms(item.get("nextFundingTime")),
+                        "funding_cap_pct": cap_pct,
+                        "funding_floor_pct": floor_pct,
                         "mark_price": parse_float(item.get("markPrice")),
                         "index_price": parse_float(item.get("indexPrice")),
                         "volume_24h_usdt": volumes.get(row.raw_symbol),
@@ -121,20 +131,35 @@ class AsterAdapter(ExchangeAdapter):
             )
         return rows
 
-    async def _fetch_funding_intervals(self) -> dict[str, int]:
+    async def _fetch_funding_info(self) -> dict[str, tuple[int | None, float | None, float | None]]:
         try:
             rows = await self.get_json(f"{self.futures_base_url}/fapi/v1/fundingInfo")
         except (ExchangeRequestError, httpx.RequestError):
             return {}
-        intervals: dict[str, int] = {}
+        result: dict[str, tuple[int | None, float | None, float | None]] = {}
         for item in rows if isinstance(rows, list) else []:
             if not isinstance(item, dict):
                 continue
             symbol = item.get("symbol")
+            if not symbol:
+                continue
             interval = parse_float(item.get("fundingIntervalHours"))
-            if symbol and interval is not None and interval > 0:
-                intervals[symbol] = int(interval)
-        return intervals
+            interval_hours = int(interval) if interval is not None and interval > 0 else None
+            raw_cap = parse_float(item.get("fundingFeeCap") if item.get("fundingFeeCap") is not None else item.get("adjustedFundingRateCap"))
+            raw_floor = parse_float(item.get("fundingFeeFloor") if item.get("fundingFeeFloor") is not None else item.get("adjustedFundingRateFloor"))
+            cap_pct = abs(raw_cap) * 100 if raw_cap is not None and raw_cap > 0 else None
+            floor_pct = -abs(raw_floor) * 100 if raw_floor is not None and raw_floor != 0 else None
+            if cap_pct is not None and floor_pct is None:
+                floor_pct = -cap_pct
+            elif floor_pct is not None and cap_pct is None:
+                cap_pct = abs(floor_pct)
+            if interval_hours is not None or cap_pct is not None or floor_pct is not None:
+                result[str(symbol)] = (interval_hours, cap_pct, floor_pct)
+        return result
+
+    async def _fetch_funding_intervals(self) -> dict[str, int]:
+        info = await self._fetch_funding_info()
+        return {sym: hours for sym, (hours, _, _) in info.items() if hours is not None}
 
     async def _fetch_premium_index(self) -> dict[str, dict]:
         try:

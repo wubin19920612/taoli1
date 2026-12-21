@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ConfigProvider, theme as antdTheme } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -2015,5 +2015,64 @@ describe("AstroCardsStore & AstroCardsPage", () => {
       await vi.advanceTimersByTimeAsync(1_000);
     });
     expect(fetchWebAstroCards).toHaveBeenCalledTimes(8);
+  });
+
+  it("网格卡片、表格与详情抽屉均展示双腿费率上限，现货显 -- 且逼近上限高亮", async () => {
+    vi.mocked(fetchWebAstroCards).mockResolvedValue({
+      cards: [
+        makeCard({
+          id: "c-ff-cap",
+          name: "INIT",
+          type: "FF",
+          funding_rate_a: 1.9,
+          funding_rate_b: -0.2,
+          funding_cap_pct_a: 2.0,
+          funding_floor_pct_a: -2.0,
+          funding_cap_pct_b: 0.75,
+          funding_floor_pct_b: -0.5,
+        }),
+        makeCard({
+          id: "c-sf-cap",
+          name: "ETH",
+          type: "SF",
+          funding_rate_a: 0,
+          funding_rate_b: 0.05,
+          funding_cap_pct_a: null,
+          funding_floor_pct_a: null,
+          funding_cap_pct_b: 0.375,
+          funding_floor_pct_b: -0.375,
+        }),
+      ],
+      total_count: 2,
+      filtered_count: 2,
+      fetched_at_ms: Date.now(),
+      cache_age_ms: 500,
+      switch: makeSwitch(),
+      unknown_card_ids: [],
+    });
+
+    render(<AstroCardsPage />);
+    const ffCard = await screen.findByTestId("astro-card-c-ff-cap");
+    const capA = within(ffCard).getByTestId("funding-cap-a");
+    const capB = within(ffCard).getByTestId("funding-cap-b");
+    expect(capA.textContent).toBe("±2%");
+    expect(capB.textContent).toBe("-0.5%~+0.75%");
+    // 买腿 1.9% >= 2.0% * 0.92，应标粗标红高亮；卖腿 -0.2% 未逼近 -0.5%
+    expect(capA.style.fontWeight).toBe("600");
+    expect(capB.style.fontWeight).toBe("");
+
+    const sfCard = screen.getByTestId("astro-card-c-sf-cap");
+    expect(within(sfCard).getByTestId("funding-cap-a").textContent).toBe("--");
+    expect(within(sfCard).getByTestId("funding-cap-b").textContent).toBe("±0.375%");
+
+    // 打开详情抽屉确认展示双腿上限与逼近上限红标
+    fireEvent.click(screen.getByRole("button", { name: "查看详情 INIT" }));
+    expect(await screen.findByText("费率上限 (A / B)")).toBeTruthy();
+    expect(screen.getByText("逼近上限")).toBeTruthy();
+
+    // 切换表格视图确认展示上限
+    fireEvent.click(screen.getByText("表格"));
+    expect(await screen.findByText("±2%")).toBeTruthy();
+    expect(screen.getByText("-0.5%~+0.75%")).toBeTruthy();
   });
 });

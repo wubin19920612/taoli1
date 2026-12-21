@@ -350,6 +350,26 @@ def _hourly_funding_pct(market: MarketSnapshot | None) -> float | None:
     return float(rate) / float(interval)
 
 
+def _funding_bounds(market: MarketSnapshot | None) -> tuple[float | None, float | None]:
+    if market is None or market.market_type == MarketType.SPOT:
+        return None, None
+    cap = (
+        round(float(market.funding_cap_pct), 4)
+        if market.funding_cap_pct is not None and isfinite(market.funding_cap_pct) and market.funding_cap_pct > 0
+        else None
+    )
+    floor = (
+        round(float(market.funding_floor_pct), 4)
+        if market.funding_floor_pct is not None and isfinite(market.funding_floor_pct) and market.funding_floor_pct < 0
+        else None
+    )
+    if cap is not None and floor is None:
+        floor = -cap
+    elif floor is not None and cap is None:
+        cap = abs(floor)
+    return cap, floor
+
+
 def _mark_price(market: MarketSnapshot | None, fallback_side: str) -> float | None:
     if market is None:
         return None
@@ -618,6 +638,9 @@ def project_web_astro_card(
     if funding_diff is not None:
         funding_diff = round(funding_diff, 5)
 
+    funding_cap_a, funding_floor_a = _funding_bounds(a)
+    funding_cap_b, funding_floor_b = _funding_bounds(b)
+
     hourly_a = _hourly_funding_pct(a)
     hourly_b = _hourly_funding_pct(b)
     net_hourly = round(hourly_b - hourly_a, 6) if (hourly_a is not None and hourly_b is not None) else None
@@ -733,6 +756,10 @@ def project_web_astro_card(
         funding_diff_pct=funding_diff,
         funding_interval_h_a=a.funding_interval_hours if a else None,
         funding_interval_h_b=b.funding_interval_hours if b else None,
+        funding_cap_pct_a=funding_cap_a,
+        funding_floor_pct_a=funding_floor_a,
+        funding_cap_pct_b=funding_cap_b,
+        funding_floor_pct_b=funding_floor_b,
         net_funding_hourly_pct=net_hourly,
         next_funding_at_a=next_at_a,
         next_funding_at_b=next_at_b,

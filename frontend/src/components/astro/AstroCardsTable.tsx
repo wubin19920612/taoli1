@@ -20,12 +20,16 @@ import { AstroCardConfirmModal } from "./AstroCardConfirmModal";
 import {
   adlLevelMeta,
   cardTypeMeta,
+  formatAstroFundingCap,
   formatCardDisplayTitle,
   formatCompactNum,
   formatCountdown,
   formatPct,
   formatUsdt,
   isL0Toggle,
+  isNearFundingCap,
+  isSpotBuyLeg,
+  isSpotSellLeg,
   liqLevelColor,
   premiumSourceLabel,
   stateTagMeta,
@@ -529,6 +533,12 @@ export function AstroCardsTable({
           card.next_settlement_in_s !== null
             ? Math.max(0, card.next_settlement_in_s - elapsedSinceFetchS)
             : null;
+        const isSpotA = isSpotBuyLeg(card.type);
+        const isSpotB = isSpotSellLeg(card.type);
+        const capA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+        const capB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+        const nearCapA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+        const nearCapB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
         return (
           <Space direction="vertical" size={2}>
             <div style={{ fontSize: 12 }}>
@@ -550,6 +560,12 @@ export function AstroCardsTable({
             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
               A {formatPct(card.funding_rate_a, 3, true)}({card.funding_interval_h_a ?? "—"}h) / B{" "}
               {formatPct(card.funding_rate_b, 3, true)}({card.funding_interval_h_b ?? "—"}h)
+            </Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              上限：
+              <span style={nearCapA ? { color: token.colorError, fontWeight: 600 } : undefined}>{capA}</span>
+              {" / "}
+              <span style={nearCapB ? { color: token.colorError, fontWeight: 600 } : undefined}>{capB}</span>
             </Typography.Text>
             <Typography.Text type="secondary" style={{ fontSize: 11 }}>
               结算：{formatCountdown(liveCountdown)}

@@ -131,6 +131,10 @@ class WebAstroCard(BaseModel):
     funding_diff_pct: float | None = None
     funding_interval_h_a: int | None = None
     funding_interval_h_b: int | None = None
+    funding_cap_pct_a: float | None = None
+    funding_floor_pct_a: float | None = None
+    funding_cap_pct_b: float | None = None
+    funding_floor_pct_b: float | None = None
     net_funding_hourly_pct: float | None = None
     next_funding_at_a: datetime | None = None
     next_funding_at_b: datetime | None = None

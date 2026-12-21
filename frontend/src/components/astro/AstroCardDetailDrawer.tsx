@@ -15,11 +15,15 @@ import {
 import {
   adlLevelMeta,
   cardTypeMeta,
+  formatAstroFundingCap,
   formatCardDisplayTitle,
   formatCompactNum,
   formatCountdown,
   formatPct,
   formatUsdt,
+  isNearFundingCap,
+  isSpotBuyLeg,
+  isSpotSellLeg,
   liqLevelColor,
   premiumSourceLabel,
   resolveDeleteActionState,
@@ -290,6 +294,24 @@ export function AstroCardDetailDrawer({
           <Descriptions.Item label="费率差 / 最近结算">
             {formatPct(card.funding_diff_pct, 4, true)}（净时 {formatPct(card.net_funding_hourly_pct, 4, true)}）· 倒计时{" "}
             {formatCountdown(card.next_settlement_in_s)}
+          </Descriptions.Item>
+          <Descriptions.Item label="费率上限 (A / B)" span={2}>
+            {(() => {
+              const isSpotA = isSpotBuyLeg(card.type);
+              const isSpotB = isSpotSellLeg(card.type);
+              const capA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+              const capB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+              const nearA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+              const nearB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+              return (
+                <Space size={6} wrap>
+                  <span>
+                    买腿 {capA} / 卖腿 {capB}
+                  </span>
+                  {nearA || nearB ? <Tag color="red">逼近上限</Tag> : null}
+                </Space>
+              );
+            })()}
           </Descriptions.Item>
           <Descriptions.Item label="理论强平缓冲（估）" span={2}>
             <Space direction="vertical" size={2}>

@@ -107,6 +107,10 @@ export interface WebAstroCard {
   funding_diff_pct: number | null;
   funding_interval_h_a: number | null;
   funding_interval_h_b: number | null;
+  funding_cap_pct_a?: number | null;
+  funding_floor_pct_a?: number | null;
+  funding_cap_pct_b?: number | null;
+  funding_floor_pct_b?: number | null;
   net_funding_hourly_pct: number | null;
   next_funding_at_a: string | null;
   next_funding_at_b: string | null;

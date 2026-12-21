@@ -38,6 +38,8 @@ import {
   computeRealOpenSpreadPct,
   formatAstroAmount,
   formatAstroFunding,
+  formatAstroFundingCap,
+  formatAstroFundingCapDetail,
   formatAstroPremium,
   formatAstroPrice,
   formatAstroQty,
@@ -46,6 +48,7 @@ import {
   formatPct,
   formatUsdt,
   isL0Toggle,
+  isNearFundingCap,
   isSpotBuyLeg,
   isSpotSellLeg,
   premiumSourceLabel,
@@ -507,6 +510,10 @@ export function AstroCardsGrid({
         );
     const settleSoonA = secA !== null && secA <= 900;
     const settleSoonB = secB !== null && secB <= 900;
+    const fundingCapTextA = formatAstroFundingCap(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+    const fundingCapTextB = formatAstroFundingCap(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
+    const nearCapA = isNearFundingCap(card.funding_rate_a, card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA);
+    const nearCapB = isNearFundingCap(card.funding_rate_b, card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB);
 
     const adlMeta = adlLevelMeta(card.risk.adl_proxy_level);
     const adlColor = adlDotColor(card.risk.adl_proxy_level);
@@ -1019,6 +1026,32 @@ export function AstroCardsGrid({
                       </span>
                     </>
                   ) : null}
+                </span>
+              </Tooltip>
+            </div>
+          </div>
+
+          {/* 10.5 费率上限：双腿 ±上限% | ±上限%（现货/缺失显 --，实时费率逼近 ≥92% 标红警示） */}
+          <div className="astro-card-row">
+            <div className="astro-card-row-main">
+              <span className="astro-row-label">费率上限:</span>
+              <Tooltip
+                title={`买腿（${card.venue_a || card.buy_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_a, card.funding_floor_pct_a, isSpotA)}${nearCapA ? " [逼近上限]" : ""} ｜ 卖腿（${card.venue_b || card.sell_ex}）：${formatAstroFundingCapDetail(card.funding_cap_pct_b, card.funding_floor_pct_b, isSpotB)}${nearCapB ? " [逼近上限]" : ""}`}
+              >
+                <span className="astro-row-value">
+                  <span
+                    data-testid="funding-cap-a"
+                    style={nearCapA ? { color: token.colorError, fontWeight: 600 } : undefined}
+                  >
+                    {fundingCapTextA}
+                  </span>
+                  <span style={{ margin: "0 4px", color: token.colorTextQuaternary }}>|</span>
+                  <span
+                    data-testid="funding-cap-b"
+                    style={nearCapB ? { color: token.colorError, fontWeight: 600 } : undefined}
+                  >
+                    {fundingCapTextB}
+                  </span>
                 </span>
               </Tooltip>
             </div>
