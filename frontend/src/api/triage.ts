@@ -919,6 +919,9 @@ function parseStructuredError(text: string, status: number): TriageApiError {
   return new TriageApiError(raw, status);
 }
 
+export const DEFAULT_TRIAGE_DOSSIER_TIMEOUT_MS = 12_000;
+export const DEFAULT_TRIAGE_LIST_TIMEOUT_MS = 10_000;
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -926,21 +929,60 @@ async function requestJson<T>(
     params?: Record<string, string | number | boolean | null | undefined>;
     body?: unknown;
     signal?: AbortSignal;
+    timeoutMs?: number;
   } = {}
 ): Promise<T> {
   const url = buildApiUrl(path, options.params);
+  const timeoutMs = options.timeoutMs;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  let onCallerAbort: (() => void) | null = null;
+  let effectiveSignal = options.signal;
+
+  if (timeoutMs && timeoutMs > 0) {
+    const localController = new AbortController();
+    effectiveSignal = localController.signal;
+    if (options.signal) {
+      if (options.signal.aborted) {
+        localController.abort(options.signal.reason);
+      } else {
+        onCallerAbort = () => localController.abort(options.signal?.reason);
+        options.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      localController.abort();
+    }, timeoutMs);
+  }
+
   const init: RequestInit = {
     method: options.method ?? "GET",
-    signal: options.signal,
+    signal: effectiveSignal,
     headers: options.body !== undefined ? { "Content-Type": "application/json" } : undefined,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined
   };
-  const response = await sessionFetch(url, init);
-  if (!response.ok) {
-    const text = await response.text();
-    throw parseStructuredError(text, response.status);
+  try {
+    const response = await sessionFetch(url, init);
+    if (!response.ok) {
+      const text = await response.text();
+      throw parseStructuredError(text, response.status);
+    }
+    return (await response.json()) as T;
+  } catch (err) {
+    if (timedOut && !options.signal?.aborted) {
+      throw new TriageApiError(
+        `请求超时（>${Math.max(1, Math.round((timeoutMs ?? 0) / 1000))}s），服务端或网络较慢，请点击重试`,
+        504
+      );
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (onCallerAbort && options.signal) {
+      options.signal.removeEventListener("abort", onCallerAbort);
+    }
   }
-  return (await response.json()) as T;
 }
 
 export function listTriageSignals(
@@ -953,7 +995,8 @@ export function listTriageSignals(
       include_watch: params.include_watch ?? true,
       limit: params.limit ?? 50
     },
-    signal
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
   });
 }
 
@@ -980,12 +1023,16 @@ export function getTriageDossier(
       target_rr: query.target_rr,
       force_refresh: query.force_refresh ? true : undefined
     },
-    signal
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_DOSSIER_TIMEOUT_MS
   });
 }
 
 export function listTriageMutes(signal?: AbortSignal): Promise<TriageMutesResponse> {
-  return requestJson<TriageMutesResponse>("/triage/mutes", { signal });
+  return requestJson<TriageMutesResponse>("/triage/mutes", {
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
+  });
 }
 
 export function muteTriageRoute(payload: TriageMuteRequest): Promise<TriageMuteResponse> {
@@ -1005,7 +1052,8 @@ export function removeTriageMute(payload: TriageUnmuteRequest): Promise<TriageUn
 export function listAstroDrafts(limit = 30, signal?: AbortSignal): Promise<AstroDraftRecord[]> {
   return requestJson<AstroDraftRecord[]>("/astro/drafts", {
     params: { limit },
-    signal
+    signal,
+    timeoutMs: DEFAULT_TRIAGE_LIST_TIMEOUT_MS
   });
 }
 

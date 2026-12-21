@@ -382,25 +382,49 @@ function readTriageQueryFromUrl(): TriageDossierQuery | null {
   const symbol = sp.get("symbol");
   const buyEx = sp.get("buy_exchange");
   const sellEx = sp.get("sell_exchange");
-  if (signalId) return { signal_id: signalId, deadline_ms: deadlineMs };
+  const routeFields: Partial<TriageDossierQuery> =
+    symbol && buyEx && sellEx
+      ? {
+          symbol,
+          pair_type: sp.get("pair_type") || "FF",
+          buy_exchange: buyEx,
+          buy_market_type: sp.get("buy_market_type") || "future",
+          sell_exchange: sellEx,
+          sell_market_type: sp.get("sell_market_type") || "future",
+          buy_raw_symbol: sp.get("buy_raw_symbol"),
+          sell_raw_symbol: sp.get("sell_raw_symbol"),
+          buy_hl_dex: sp.get("buy_hl_dex"),
+          sell_hl_dex: sp.get("sell_hl_dex"),
+          strategy_type: sp.get("strategy_type") || "SPREAD_REVERSION"
+        }
+      : {};
+  if (signalId) return { signal_id: signalId, ...routeFields, deadline_ms: deadlineMs };
   if (draftId) return { draft_id: draftId, deadline_ms: deadlineMs };
   if (symbol && buyEx && sellEx) {
     return {
-      symbol,
-      pair_type: sp.get("pair_type") || "FF",
-      buy_exchange: buyEx,
-      buy_market_type: sp.get("buy_market_type") || "future",
-      sell_exchange: sellEx,
-      sell_market_type: sp.get("sell_market_type") || "future",
-      buy_raw_symbol: sp.get("buy_raw_symbol"),
-      sell_raw_symbol: sp.get("sell_raw_symbol"),
-      buy_hl_dex: sp.get("buy_hl_dex"),
-      sell_hl_dex: sp.get("sell_hl_dex"),
-      strategy_type: sp.get("strategy_type") || "SPREAD_REVERSION",
+      ...routeFields,
       deadline_ms: deadlineMs
     };
   }
   return null;
+}
+
+function buildSignalDossierQuery(sig: TriageSignalItem): TriageDossierQuery {
+  const r = sig.route;
+  return {
+    signal_id: sig.signal_id,
+    symbol: r?.symbol || sig.symbol,
+    pair_type: r?.pair_type || sig.pair_type,
+    buy_exchange: r?.buy_exchange,
+    buy_market_type: r?.buy_market_type || "future",
+    sell_exchange: r?.sell_exchange,
+    sell_market_type: r?.sell_market_type || "future",
+    buy_raw_symbol: r?.buy_raw_symbol ?? null,
+    sell_raw_symbol: r?.sell_raw_symbol ?? null,
+    buy_hl_dex: r?.buy_hl_dex ?? null,
+    sell_hl_dex: r?.sell_hl_dex ?? null,
+    strategy_type: sig.strategy_type || "SPREAD_REVERSION"
+  };
 }
 
 function queryIdentityKey(q: TriageDossierQuery | null): string {
@@ -502,6 +526,7 @@ export function TriagePage() {
 
   const signalsSeqRef = useRef(0);
   const signalsAbortRef = useRef<AbortController | null>(null);
+  const signalsInFlightSinceRef = useRef(0);
   const dossierSeqRef = useRef(0);
   const dossierAbortRef = useRef<AbortController | null>(null);
   const dossierInFlightRef = useRef(false);
@@ -524,11 +549,21 @@ export function TriagePage() {
     setMutatedCardsOverlay({});
   }, [dossier?.generated_at_ms]);
 
-  const loadSignals = useCallback(async (opts: { silent?: boolean; skipMutes?: boolean } = {}) => {
+  const loadSignals = useCallback(
+    async (opts: { silent?: boolean; skipMutes?: boolean; skipIfInFlight?: boolean } = {}) => {
+      // 定时静默轮询若上一批队列请求在 10s 内仍在途，跳过本拍避免每 5s 反复中止自身导致左侧快照停滞
+      if (
+        opts.skipIfInFlight &&
+        signalsInFlightSinceRef.current > 0 &&
+        Date.now() - signalsInFlightSinceRef.current < 10_000
+      ) {
+        return;
+      }
     const seq = ++signalsSeqRef.current;
     signalsAbortRef.current?.abort();
     const controller = new AbortController();
     signalsAbortRef.current = controller;
+    signalsInFlightSinceRef.current = Date.now();
     if (!opts.silent) setSignalsLoading(true);
     try {
       const [sigResp, draftsResp, mutesResp] = await Promise.all([
@@ -550,18 +585,21 @@ export function TriagePage() {
       setQueueNowMs(Date.now());
       setSignalsError(null);
 
-      // 首次打开且 URL 未指定标的时，自动选中队列首条高分信号避免空屏
+      // 首次打开且 URL 未指定标的时，自动选中队列首条高分信号并附带路线参数防 404
       if (!activeQueryRef.current) {
         const first = sigResp.actionable[0] ?? sigResp.watch[0];
         if (first) {
-          setActiveQuery({ signal_id: first.signal_id });
+          setActiveQuery(buildSignalDossierQuery(first));
         }
       }
     } catch (err) {
       if (controller.signal.aborted || seq !== signalsSeqRef.current) return;
       setSignalsError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (seq === signalsSeqRef.current) setSignalsLoading(false);
+      if (seq === signalsSeqRef.current) {
+        signalsInFlightSinceRef.current = 0;
+        setSignalsLoading(false);
+      }
     }
   }, []);
 
@@ -767,12 +805,13 @@ export function TriagePage() {
     void loadSignals();
     const stop = startAdaptivePoll(
       () => {
-        void loadSignals({ silent: true });
+        void loadSignals({ silent: true, skipIfInFlight: true });
       },
       { activeMs: 5_000, blurredMs: 20_000, refreshOnVisible: true }
     );
     return () => {
       stop();
+      signalsInFlightSinceRef.current = 0;
       signalsAbortRef.current?.abort();
     };
   }, [loadSignals]);
@@ -839,12 +878,25 @@ export function TriagePage() {
   }, []);
 
   const selectSignal = (sig: TriageSignalItem) => {
-    const next: TriageDossierQuery = { signal_id: sig.signal_id };
+    const next = buildSignalDossierQuery(sig);
     setActiveQuery(next);
     setSelectedDraft(null);
     const url = new URL("/", window.location.origin);
     url.searchParams.set("page", "triage");
     url.searchParams.set("signal_id", sig.signal_id);
+    if (next.symbol && next.buy_exchange && next.sell_exchange) {
+      url.searchParams.set("symbol", next.symbol);
+      url.searchParams.set("pair_type", next.pair_type || "FF");
+      url.searchParams.set("buy_exchange", next.buy_exchange);
+      url.searchParams.set("buy_market_type", next.buy_market_type || "future");
+      url.searchParams.set("sell_exchange", next.sell_exchange);
+      url.searchParams.set("sell_market_type", next.sell_market_type || "future");
+      if (next.buy_raw_symbol) url.searchParams.set("buy_raw_symbol", next.buy_raw_symbol);
+      if (next.sell_raw_symbol) url.searchParams.set("sell_raw_symbol", next.sell_raw_symbol);
+      if (next.buy_hl_dex) url.searchParams.set("buy_hl_dex", next.buy_hl_dex);
+      if (next.sell_hl_dex) url.searchParams.set("sell_hl_dex", next.sell_hl_dex);
+      if (next.strategy_type) url.searchParams.set("strategy_type", next.strategy_type);
+    }
     window.history.replaceState({}, "", `${url.pathname}${url.search}`);
   };
 
@@ -1946,7 +1998,23 @@ export function TriagePage() {
         {/* 右侧：极简大白话 5 区块一屏研判工作区 */}
         <main className="triage-dossier-col">
           {dossierError ? (
-            <Alert type="error" showIcon message="加载研判单失败" description={dossierError} />
+            <Alert
+              type="error"
+              showIcon
+              message="加载研判单失败"
+              description={dossierError}
+              action={
+                activeQuery ? (
+                  <Button
+                    size="small"
+                    loading={dossierLoading}
+                    onClick={() => void loadDossier(activeQuery, { forceRefresh: true })}
+                  >
+                    重试
+                  </Button>
+                ) : undefined
+              }
+            />
           ) : null}
 
           {!dossier && dossierLoading ? (

@@ -2829,4 +2829,120 @@ describe("TriagePage & AstroDraftDrawer (Phase 2)", () => {
     expect(gateChip.className).not.toContain("is-suspended");
     expect(gateChip.className).toContain("is-muted");
   });
+
+  it("passes full route fallback params when selecting a watch card and exposes one-click retry on error", async () => {
+    const signalsWithWatch = makeSignalsResp();
+    signalsWithWatch.watch = [
+      {
+        signal_id: "w_init0011223344",
+        signal_key: "semi:spread_reversion:INITUSDT:SF:bybit:spot:main:okx:future:main",
+        strategy_type: "SPREAD_REVERSION",
+        tier: "WATCH",
+        symbol: "INITUSDT",
+        pair_type: "SF",
+        route: {
+          symbol: "INITUSDT",
+          pair_type: "SF",
+          buy_exchange: "bybit",
+          buy_market_type: "spot",
+          buy_raw_symbol: "INITUSDT",
+          sell_exchange: "okx",
+          sell_market_type: "future",
+          sell_raw_symbol: "INIT-USDT-SWAP"
+        },
+        metrics: {
+          executable_open_pct: 7.53,
+          conservative_net_edge_pct: 7.26,
+          max_positive_edge_usdt: 51
+        },
+        red_flags: [],
+        score: 73,
+        status: "WATCH",
+        delivery_state: "watch",
+        source_version: 1,
+        expires_at_ms: Date.now() + 170_000,
+        created_at_ms: Date.now() - 10_000,
+        updated_at_ms: Date.now() - 10_000
+      }
+    ];
+    vi.mocked(listTriageSignals).mockResolvedValue(signalsWithWatch);
+    vi.mocked(getTriageDossier)
+      .mockResolvedValueOnce(makeDossier())
+      .mockRejectedValueOnce(new TriageApiError("请求超时（>12s），服务端或网络较慢，请点击重试", 504))
+      .mockResolvedValueOnce(makeDossier({ route: { ...makeDossier().route, symbol: "INITUSDT" } }));
+
+    render(<TriagePage />);
+    expect(await screen.findByText("本地历史库")).toBeTruthy();
+
+    fireEvent.click(screen.getByText(/观察/));
+    const watchBtn = await screen.findByRole("button", { name: /INITUSDT/ });
+    fireEvent.click(watchBtn);
+
+    await waitFor(() => {
+      expect(getTriageDossier).toHaveBeenCalledWith(
+        expect.objectContaining({
+          signal_id: "w_init0011223344",
+          symbol: "INITUSDT",
+          pair_type: "SF",
+          buy_exchange: "bybit",
+          buy_market_type: "spot",
+          sell_exchange: "okx",
+          sell_market_type: "future",
+          buy_raw_symbol: "INITUSDT",
+          sell_raw_symbol: "INIT-USDT-SWAP",
+          strategy_type: "SPREAD_REVERSION"
+        }),
+        expect.any(AbortSignal)
+      );
+    });
+
+    expect(await screen.findByText(/加载研判单失败/)).toBeTruthy();
+    const retryBtn = screen.getByRole("button", { name: /重\s*试/ });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(getTriageDossier).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          signal_id: "w_init0011223344",
+          symbol: "INITUSDT",
+          buy_exchange: "bybit",
+          sell_exchange: "okx",
+          force_refresh: true
+        }),
+        expect.any(AbortSignal)
+      );
+    });
+  });
+
+  it("does not abort an in-flight slow listTriageSignals request on the 5s background poll tick", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let firstAborted = false;
+    let resolveFirst!: (val: ReturnType<typeof makeSignalsResp>) => void;
+    vi.mocked(listTriageSignals).mockImplementationOnce(
+      (_params, signal) =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+          signal?.addEventListener("abort", () => {
+            firstAborted = true;
+          });
+        })
+    );
+
+    try {
+      render(<TriagePage />);
+      expect(vi.mocked(listTriageSignals)).toHaveBeenCalledTimes(1);
+
+      // 推进 6 秒跨过 5s 静默轮询节拍：上一请求仍在途(<10s)，不得被中止且不重复发第二拍
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(firstAborted).toBe(false);
+      expect(vi.mocked(listTriageSignals)).toHaveBeenCalledTimes(1);
+
+      resolveFirst(makeSignalsResp());
+      await waitFor(() => {
+        expect(screen.getByText("SOLUSDT")).toBeTruthy();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

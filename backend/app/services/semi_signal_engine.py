@@ -87,6 +87,8 @@ BASELINE_BUCKET_SECONDS = 900
 BASELINE_MIN_VOLUME_USDT = 50_000.0
 MAX_STORED_SEMI_SIGNALS = 1_000
 MAX_WATCH_IN_MEMORY = 120
+RECENT_WATCH_TTL_SECONDS = 600.0
+RECENT_WATCH_MAX_ENTRIES = 512
 DEFAULT_EXCLUDED_REF_EXCHANGES = frozenset({"aster"})
 DEFAULT_EXCLUDED_SIGNAL_EXCHANGES = frozenset({"aster"})
 SEMI_OPP_CHANNEL_SLUG = "semi-opp"
@@ -159,6 +161,17 @@ def signal_key_for_route(
         f"{sell_exchange.lower()}:{sell_market_type.lower()}:{(sell_hl_dex or 'main').lower()}"
     )
     return f"{base}:{epoch_tag}" if epoch_tag else base
+
+
+def watch_signal_id(
+    signal_key: str,
+    *,
+    buy_raw_symbol: str | None = None,
+    sell_raw_symbol: str | None = None,
+) -> str:
+    """为内存 WATCH 队列生成跨扫描轮次稳定的确定性 ID（w_ 前缀与 SQLite 随机主键隔离）。"""
+    material = f"{signal_key}|{buy_raw_symbol or ''}|{sell_raw_symbol or ''}"
+    return "w_" + hashlib.sha1(material.encode("utf-8")).hexdigest()[:14]
 
 
 def _percentile(sorted_values: list[float], p: float) -> float:
@@ -2807,6 +2820,8 @@ class SemiSignalEngine:
         # 有界追踪突发偏离首次出现时间与最近确认时间（区分 3m 脉冲与 >15m 持续结构性脱锚，抗单拍闪断清零）
         self._breakout_state: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._watch_queue: list[SemiAutoSignalCandidate] = []
+        # 近期 WATCH 信号有界兜底索引（避免观察项短时抖动出队或轮换瞬间触发研判单 404）
+        self._recent_watch_by_id: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
         # 实时运行时静音/黑名单快照（防 evaluate 在途挂起恢复后用旧 risk_settings 复活刚屏蔽信号）
         self._runtime_mutes: dict[tuple[str, str, str], BigSpreadMute] = {}
         self._runtime_muted_exchanges: frozenset[str] = frozenset()
@@ -2855,6 +2870,34 @@ class SemiSignalEngine:
     @property
     def watch_queue(self) -> list[dict[str, Any]]:
         return [item.to_dict() for item in self._watch_queue]
+
+    def _record_recent_watch(self, items: list[SemiAutoSignalCandidate]) -> None:
+        now_mono = time.monotonic()
+        for item in items:
+            self._recent_watch_by_id[item.signal_id] = (now_mono, item.to_dict())
+            self._recent_watch_by_id.move_to_end(item.signal_id)
+        cutoff = now_mono - RECENT_WATCH_TTL_SECONDS
+        while self._recent_watch_by_id:
+            oldest_key, (stored_mono, _) = next(iter(self._recent_watch_by_id.items()))
+            if stored_mono < cutoff or len(self._recent_watch_by_id) > RECENT_WATCH_MAX_ENTRIES:
+                self._recent_watch_by_id.pop(oldest_key, None)
+            else:
+                break
+
+    def get_watch_signal(self, signal_id: str) -> dict[str, Any] | None:
+        """零锁内存查找 WATCH 信号（先查当前队列，再查近期有界缓存），避免阻塞于 SQLite。"""
+        for item in self._watch_queue:
+            if item.signal_id == signal_id:
+                return item.to_dict()
+        cached = self._recent_watch_by_id.get(signal_id)
+        if cached is None:
+            return None
+        stored_mono, payload = cached
+        if (time.monotonic() - stored_mono) > RECENT_WATCH_TTL_SECONDS:
+            self._recent_watch_by_id.pop(signal_id, None)
+            return None
+        self._recent_watch_by_id.move_to_end(signal_id)
+        return dict(payload)
 
     def prune_watch_matching(
         self,
@@ -3225,7 +3268,11 @@ class SemiSignalEngine:
                             if suppressed_out is not None:
                                 suppressed_out.append(
                                     SemiAutoSignalCandidate(
-                                        signal_id=chosen.signal_id,
+                                        signal_id=watch_signal_id(
+                                            chosen.signal_key,
+                                            buy_raw_symbol=chosen.route.get("buy_raw_symbol"),
+                                            sell_raw_symbol=chosen.route.get("sell_raw_symbol"),
+                                        ),
                                         signal_key=chosen.signal_key,
                                         strategy_type=chosen.strategy_type,
                                         tier="WATCH",
@@ -3287,7 +3334,11 @@ class SemiSignalEngine:
                             if suppressed_out is not None:
                                 suppressed_out.append(
                                     SemiAutoSignalCandidate(
-                                        signal_id=chosen.signal_id,
+                                        signal_id=watch_signal_id(
+                                            chosen.signal_key,
+                                            buy_raw_symbol=chosen.route.get("buy_raw_symbol"),
+                                            sell_raw_symbol=chosen.route.get("sell_raw_symbol"),
+                                        ),
                                         signal_key=chosen.signal_key,
                                         strategy_type=chosen.strategy_type,
                                         tier="WATCH",
@@ -3851,7 +3902,17 @@ class SemiSignalEngine:
             watch_items.extend(cooldown_suppressed)
 
         watch_items.sort(key=lambda item: item.score, reverse=True)
-        self._watch_queue = watch_items[:MAX_WATCH_IN_MEMORY]
+        dedup_watch: list[SemiAutoSignalCandidate] = []
+        seen_watch_ids: set[str] = set()
+        for item in watch_items:
+            if item.signal_id in seen_watch_ids:
+                continue
+            seen_watch_ids.add(item.signal_id)
+            dedup_watch.append(item)
+            if len(dedup_watch) >= MAX_WATCH_IN_MEMORY:
+                break
+        self._watch_queue = dedup_watch
+        self._record_recent_watch(dedup_watch)
         return actionable
 
     @staticmethod
@@ -5071,8 +5132,17 @@ class SemiSignalEngine:
                 metrics["buy_funding_reset_suspected"] = True
             if regime.sell_leg.reset_suspected:
                 metrics["sell_funding_reset_suspected"] = True
+        sig_id = (
+            watch_signal_id(
+                sig_key,
+                buy_raw_symbol=opp.buy_raw_symbol or opp.symbol,
+                sell_raw_symbol=opp.sell_raw_symbol or opp.symbol,
+            )
+            if tier == "WATCH"
+            else uuid4().hex[:16]
+        )
         return SemiAutoSignalCandidate(
-            signal_id=uuid4().hex[:16],
+            signal_id=sig_id,
             signal_key=sig_key,
             strategy_type="SPREAD_REVERSION",
             tier=tier,

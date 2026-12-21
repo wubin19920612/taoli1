@@ -90,6 +90,8 @@ _DOSSIER_CACHE_MAX_ENTRIES = 128
 _DOSSIER_CACHE_TTL_SECONDS = 3.0
 _FORCE_REFRESH_COOLDOWN_SECONDS = 1.0
 _DOSSIER_TOTAL_BUDGET_SECONDS = 2.5
+_DOSSIER_META_DB_TIMEOUT_SECONDS = 0.8
+_DOSSIER_CANCEL_GRACE_SECONDS = 0.25
 _MAX_SERIES_POINTS = 120
 
 
@@ -314,6 +316,12 @@ class _DossierBaseEvidence:
     spot_transfers_dict: dict[str, Any] | None = None
 
 
+@dataclass
+class _InFlightDossier:
+    task: asyncio.Task[_DossierBaseEvidence]
+    waiters: int = 0
+
+
 class TriageDossierService:
     """并发聚合 6 大研判区块与高盈亏比平衡点（不可变缓存 + 同 key 并发合并 + 2.5s 总硬超时降级）。"""
 
@@ -322,7 +330,7 @@ class TriageDossierService:
         *,
         baseline: RollingSpreadBaseline,
         event_intel: EventIntelContextReader,
-        max_concurrency: int = 2,
+        max_concurrency: int = 4,
         cache_ttl_seconds: float = _DOSSIER_CACHE_TTL_SECONDS,
         total_budget_seconds: float = _DOSSIER_TOTAL_BUDGET_SECONDS,
         excluded_signal_exchanges: frozenset[str] = DEFAULT_EXCLUDED_SIGNAL_EXCHANGES,
@@ -344,7 +352,7 @@ class TriageDossierService:
         self._cache_ttl = cache_ttl_seconds
         self._total_budget = total_budget_seconds
         self._cache: OrderedDict[tuple[object, ...], tuple[float, _DossierBaseEvidence]] = OrderedDict()
-        self._in_flight: dict[tuple[object, ...], asyncio.Task[_DossierBaseEvidence]] = {}
+        self._in_flight: dict[tuple[object, ...], _InFlightDossier] = {}
         self._last_force_refresh: OrderedDict[tuple[object, ...], float] = OrderedDict()
 
     @staticmethod
@@ -487,11 +495,6 @@ class TriageDossierService:
                 self._cache.move_to_end(cache_key)
                 dossier = self._project_dossier(cached[1], spec=spec, target_rr=rr_norm)
                 return await self._attach_web_card_live_state(dossier, app_state)
-            existing_flight = self._in_flight.get(cache_key)
-            if existing_flight is not None and not existing_flight.done():
-                evidence = await asyncio.shield(existing_flight)
-                dossier = self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
-                return await self._attach_web_card_live_state(dossier, app_state)
 
         async def _run_assemble() -> _DossierBaseEvidence:
             async with self._sem:
@@ -515,13 +518,21 @@ class TriageDossierService:
             dossier = self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
             return await self._attach_web_card_live_state(dossier, app_state)
 
-        task = asyncio.create_task(_run_assemble())
-        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-        self._in_flight[cache_key] = task
+        # 引用计数 single-flight：多端同查共享结果；全部调用方断开（如前端快速切卡）时立刻取消任务释放并发槽
+        entry = self._in_flight.get(cache_key)
+        if entry is None or entry.task.done():
+            task = asyncio.create_task(_run_assemble())
+            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+            entry = _InFlightDossier(task=task, waiters=0)
+            self._in_flight[cache_key] = entry
+        entry.waiters += 1
         try:
-            evidence = await asyncio.shield(task)
+            evidence = await asyncio.shield(entry.task)
         finally:
-            if self._in_flight.get(cache_key) is task:
+            entry.waiters -= 1
+            if entry.waiters <= 0 and not entry.task.done():
+                entry.task.cancel()
+            if (entry.task.done() or entry.waiters <= 0) and self._in_flight.get(cache_key) is entry:
                 self._in_flight.pop(cache_key, None)
         dossier = self._project_dossier(evidence, spec=spec, target_rr=rr_norm)
         return await self._attach_web_card_live_state(dossier, app_state)
@@ -536,25 +547,34 @@ class TriageDossierService:
             astro_ctx.setdefault("web_control_switch", None)
             return dossier
         try:
-            sw = await web_svc.switch_status()
-            astro_ctx["web_control_switch"] = sw.model_dump(mode="json")
-        except Exception:  # noqa: BLE001
-            astro_ctx.setdefault("web_control_switch", None)
-        cards = astro_ctx.get("same_symbol_cards")
-        if isinstance(cards, list) and cards:
-            try:
-                unresolved = await web_svc._unresolved_ops_by_card()
+            cards = astro_ctx.get("same_symbol_cards")
+            has_cards = isinstance(cards, list) and bool(cards)
+            sw_coro = asyncio.wait_for(web_svc.switch_status(), timeout=_DOSSIER_META_DB_TIMEOUT_SECONDS)
+            if has_cards:
+                ops_coro = asyncio.wait_for(
+                    web_svc._unresolved_ops_by_card(),
+                    timeout=_DOSSIER_META_DB_TIMEOUT_SECONDS,
+                )
+                sw_res, ops_res = await asyncio.gather(sw_coro, ops_coro, return_exceptions=True)
+            else:
+                sw_res = (await asyncio.gather(sw_coro, return_exceptions=True))[0]
+                ops_res = None
+            if not isinstance(sw_res, BaseException):
+                astro_ctx["web_control_switch"] = sw_res.model_dump(mode="json")
+            else:
+                astro_ctx.setdefault("web_control_switch", None)
+            if has_cards and isinstance(ops_res, dict):
                 for item in cards:
                     if not isinstance(item, dict):
                         continue
                     wc = item.get("web_card")
                     cid = str(item.get("id") or "")
                     if isinstance(wc, dict) and cid:
-                        uop = unresolved.get(cid)
+                        uop = ops_res.get(cid)
                         wc["has_unresolved_op"] = bool(uop)
                         wc["unresolved_op_id"] = uop
-            except Exception:  # noqa: BLE001
-                pass
+        except Exception:  # noqa: BLE001
+            astro_ctx.setdefault("web_control_switch", None)
         return dossier
 
     async def _assemble_evidence(
@@ -573,19 +593,54 @@ class TriageDossierService:
         opportunities: list[Opportunity] = store.get_opportunities() if store is not None else []
 
         settings_repo = getattr(app_state, "settings_repo", None)
-        risk_settings = await settings_repo.get_risk_settings() if settings_repo is not None else RiskSettings()
+        risk_settings = RiskSettings()
         funding_settings = FundingArbitrageSettings()
-        if settings_repo is not None and callable(getattr(settings_repo, "get_funding_arbitrage_settings", None)):
-            loaded_f_settings = await settings_repo.get_funding_arbitrage_settings()
-            if isinstance(loaded_f_settings, FundingArbitrageSettings):
-                funding_settings = loaded_f_settings
-        fee_settings = getattr(getattr(app_state, "market_collector", None), "fee_settings", None) or FeeSettings()
         card_settings = None
         if settings_repo is not None:
-            if hasattr(settings_repo, "find_astro_card_settings"):
-                card_settings = await settings_repo.find_astro_card_settings()
-            elif hasattr(settings_repo, "get_astro_card_settings"):
-                card_settings = await settings_repo.get_astro_card_settings()
+            async def _read_risk() -> RiskSettings:
+                try:
+                    risk_fn = settings_repo.get_risk_settings
+                    if "persist_cleanup" in inspect.signature(risk_fn).parameters:
+                        coro = risk_fn(persist_cleanup=False)
+                    else:
+                        coro = risk_fn()
+                    return await asyncio.wait_for(
+                        coro,
+                        timeout=_DOSSIER_META_DB_TIMEOUT_SECONDS,
+                    )
+                except Exception:  # noqa: BLE001 - SQLite 锁竞争时短超时优先复用缓存风控设置，避免丢静音/黑名单
+                    cached_risk = getattr(settings_repo, "_cached_risk_settings", None)
+                    return (
+                        cached_risk.model_copy(deep=True)
+                        if isinstance(cached_risk, RiskSettings)
+                        else RiskSettings()
+                    )
+
+            async def _read_funding() -> FundingArbitrageSettings:
+                getter = getattr(settings_repo, "get_funding_arbitrage_settings", None)
+                if not callable(getter):
+                    return FundingArbitrageSettings()
+                try:
+                    loaded = await asyncio.wait_for(getter(), timeout=_DOSSIER_META_DB_TIMEOUT_SECONDS)
+                    return loaded if isinstance(loaded, FundingArbitrageSettings) else FundingArbitrageSettings()
+                except Exception:  # noqa: BLE001
+                    return FundingArbitrageSettings()
+
+            async def _read_card() -> Any:
+                getter = getattr(settings_repo, "find_astro_card_settings", None) or getattr(
+                    settings_repo, "get_astro_card_settings", None
+                )
+                if not callable(getter):
+                    return None
+                try:
+                    return await asyncio.wait_for(getter(), timeout=_DOSSIER_META_DB_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001
+                    return None
+
+            risk_settings, funding_settings, card_settings = await asyncio.gather(
+                _read_risk(), _read_funding(), _read_card()
+            )
+        fee_settings = getattr(getattr(app_state, "market_collector", None), "fee_settings", None) or FeeSettings()
         if card_settings is None:
             app_settings = getattr(app_state, "settings", None)
             card_settings = getattr(app_settings, "astro_card_settings", None) or AstroCardSettings()
@@ -1139,11 +1194,28 @@ class TriageDossierService:
             asyncio.create_task(_load_bybit_premium()),
             asyncio.create_task(_load_spot_transfers()),
         ]
-        done, pending = await asyncio.wait(tasks, timeout=self._total_budget)
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=self._total_budget)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if t.done():
+                    if not t.cancelled():
+                        t.exception()
+                else:
+                    t.cancel()
+                    t.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+            raise
         for p in pending:
             p.cancel()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            # 仅给被取消子任务极短收尾窗口（0.25s），防止不可中断 aiosqlite 查询拖破 2.5s 总预算
+            await asyncio.wait(pending, timeout=_DOSSIER_CANCEL_GRACE_SECONDS)
+            for p in pending:
+                if p.done():
+                    if not p.cancelled():
+                        p.exception()
+                else:
+                    p.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
 
         def _unpack(task: asyncio.Task, fallback: Any) -> Any:
             if task in done and not task.cancelled():

@@ -1731,11 +1731,11 @@ class SettingsRepository:
             await self.db.commit()
             return updated
 
-    async def get_risk_settings(self) -> RiskSettings:
+    async def get_risk_settings(self, *, persist_cleanup: bool = True) -> RiskSettings:
         async with self._risk_settings_lock:
-            return await self._get_risk_settings_unlocked()
+            return await self._get_risk_settings_unlocked(persist_cleanup=persist_cleanup)
 
-    async def _get_risk_settings_unlocked(self) -> RiskSettings:
+    async def _get_risk_settings_unlocked(self, *, persist_cleanup: bool = True) -> RiskSettings:
         cursor = await self.db.execute("SELECT payload FROM app_settings WHERE key = ?", ("risk",))
         row = await cursor.fetchone()
         if row is None:
@@ -1757,7 +1757,9 @@ class SettingsRepository:
         payload = json.loads(raw_payload)
         settings = RiskSettings.model_validate(payload)
         if len(payload.get("big_spread_alert_mutes", [])) != len(settings.big_spread_alert_mutes):
-            return await self._save_risk_settings_unlocked(settings)
+            if persist_cleanup:
+                return await self._save_risk_settings_unlocked(settings)
+            return settings.model_copy(deep=True)
         self._cached_risk_raw_payload = raw_payload
         self._cached_risk_settings = settings
         return settings.model_copy(deep=True)
@@ -1777,15 +1779,15 @@ class SettingsRepository:
 
     async def _save_risk_settings_unlocked(self, settings: RiskSettings) -> RiskSettings:
         raw_payload = settings.model_dump_json()
-        await self.db.execute(
-            """
-            INSERT INTO app_settings (key, payload)
-            VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
-            """,
-            ("risk", raw_payload),
-        )
-        await self.db.commit()
+        async with isolated_write_transaction(self.db):
+            await self.db.execute(
+                """
+                INSERT INTO app_settings (key, payload)
+                VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET payload = excluded.payload
+                """,
+                ("risk", raw_payload),
+            )
         self._cached_risk_raw_payload = raw_payload
         self._cached_risk_settings = settings.model_copy(deep=True)
         return settings.model_copy(deep=True)

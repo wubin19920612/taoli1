@@ -58,32 +58,46 @@ async def resolve_dossier_spec(
     sell_hl_dex: str | None = None,
     strategy_type: str = "SPREAD_REVERSION",
 ) -> DossierRouteSpec:
+    has_route_fallback = bool(symbol and buy_exchange and sell_exchange)
     if signal_id:
-        repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
-        sig = await repo.get(signal_id) if repo is not None else None
-        if sig is None:
-            engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
-            if engine is not None:
+        sig: dict | None = None
+        engine: SemiSignalEngine | None = getattr(request.app.state, "semi_signal_engine", None)
+        if engine is not None:
+            # 优先零锁查内存 WATCH 队列与近期缓存，避免被 SQLite 写锁拖慢甚至把观察 ID 拖过期
+            finder = getattr(engine, "get_watch_signal", None)
+            if callable(finder):
+                sig = finder(signal_id)
+            else:
                 sig = next((item for item in engine.watch_queue if item["signal_id"] == signal_id), None)
         if sig is None:
+            repo: SemiSignalRepository | None = getattr(request.app.state, "semi_signal_repo", None)
+            if repo is not None:
+                try:
+                    if has_route_fallback:
+                        sig = await asyncio.wait_for(repo.get(signal_id), timeout=1.5)
+                    else:
+                        sig = await repo.get(signal_id)
+                except TimeoutError:
+                    sig = None
+        if sig is not None:
+            route = sig["route"]
+            return DossierRouteSpec(
+                symbol=str(route.get("symbol") or sig["symbol"]),
+                pair_type=str(route.get("pair_type") or sig["pair_type"]),
+                buy_exchange=str(route["buy_exchange"]),
+                buy_market_type=MarketType(str(route.get("buy_market_type") or "future")),
+                sell_exchange=str(route["sell_exchange"]),
+                sell_market_type=MarketType(str(route.get("sell_market_type") or "future")),
+                buy_raw_symbol=route.get("buy_raw_symbol"),
+                sell_raw_symbol=route.get("sell_raw_symbol"),
+                buy_hl_dex=route.get("buy_hl_dex"),
+                sell_hl_dex=route.get("sell_hl_dex"),
+                strategy_type=str(sig.get("strategy_type") or strategy_type),
+                signal_id=signal_id,
+            )
+        if not has_route_fallback:
             raise HTTPException(status_code=404, detail="未找到对应的半自动信号")
-        route = sig["route"]
-        return DossierRouteSpec(
-            symbol=str(route.get("symbol") or sig["symbol"]),
-            pair_type=str(route.get("pair_type") or sig["pair_type"]),
-            buy_exchange=str(route["buy_exchange"]),
-            buy_market_type=MarketType(str(route.get("buy_market_type") or "future")),
-            sell_exchange=str(route["sell_exchange"]),
-            sell_market_type=MarketType(str(route.get("sell_market_type") or "future")),
-            buy_raw_symbol=route.get("buy_raw_symbol"),
-            sell_raw_symbol=route.get("sell_raw_symbol"),
-            buy_hl_dex=route.get("buy_hl_dex"),
-            sell_hl_dex=route.get("sell_hl_dex"),
-            strategy_type=str(sig.get("strategy_type") or strategy_type),
-            signal_id=signal_id,
-        )
-
-    if draft_id:
+    elif draft_id:
         store = getattr(request.app.state, "astro_draft_store", None)
         rec = await store.get_async(draft_id) if store is not None else None
         if rec is None:
