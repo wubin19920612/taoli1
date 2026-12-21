@@ -82,6 +82,7 @@ from app.exchanges.hyperliquid_bbo import HyperliquidBboStream
 from app.exchanges.gate import GateAdapter
 from app.services.gate_bbo_runtime import GateBboRuntime
 from app.services.astro_card_attempts import AstroCardAttemptRepository
+from app.services.astro_card_live_bbo import AstroCardLiveBboService
 from app.services.web_astro_cards import WebAstroCardService
 from app.db.ah_close_anchor_repo import AhCloseAnchorRepository
 from app.db.bn_offhours_funding_repo import BnOffhoursFundingRepository
@@ -1342,6 +1343,8 @@ def create_app(
             injected_stats_query_service = True
         app.state.hyperliquid_bbo_stream = None
         app.state.gate_bbo_runtime = GateBboRuntime(app_settings, store)
+        if getattr(app.state, "astro_card_live_bbo", None) is None:
+            app.state.astro_card_live_bbo = AstroCardLiveBboService()
         if not app.state.settings.dashboard_password:
             logger.warning("DASHBOARD_PASSWORD is empty; protected API routes deny access unless explicit non-production auth bypass is enabled")
         db_path = _sqlite_path(app_settings)
@@ -1770,6 +1773,13 @@ def create_app(
                 _start_background_task(
                     supervisor, lambda: bbo_stream.run(stop_event), name="hyperliquid-bbo",
                 )
+            if start_background_workers and getattr(app.state, "astro_card_live_bbo", None) is not None:
+                live_bbo_service = app.state.astro_card_live_bbo
+                _start_background_task(
+                    supervisor,
+                    lambda: live_bbo_service.run(stop_event),
+                    name="astro-card-live-bbo",
+                )
             app.state.market_validation.set_adapters(exchange_adapters)
             history_recorder = OpportunityHistoryRecorder(
                 app.state.history_repo,
@@ -2101,6 +2111,7 @@ def create_app(
                 await _close_state_resources(
                     app,
                     "astro_client",
+                    "astro_card_live_bbo",
                     "service_controller",
                     # The manager owns client shutdown when present.
                     "gate_twap_manager" if app.state.gate_twap_manager is not None else "gate_twap_client",
@@ -2221,6 +2232,7 @@ def create_app(
         app.state.astro_client, app_settings, hl_gc_catalog=app.state.astro_hl_gc_catalog,
     )
     app.state.astro_preadd_service = None
+    app.state.astro_card_live_bbo = AstroCardLiveBboService()
     app.state.web_astro_card_service = None
     app.state.service_controller = DockerServiceController(
         ServiceControlConfig(

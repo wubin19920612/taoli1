@@ -156,4 +156,10 @@ async def detail(
             result["collector_runtime"] = collector.runtime_stats()
         except Exception:
             pass
+    live_bbo = getattr(state, "astro_card_live_bbo", None)
+    if live_bbo is not None:
+        try:
+            result["astro_card_live_bbo"] = live_bbo.status()
+        except Exception:
+            pass
     return result

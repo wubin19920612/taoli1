@@ -20,28 +20,55 @@ if not logger.handlers:
     logger.addHandler(logging.StreamHandler())
 
 
-def select_subscriptions(markets, previous, settings):
-    """Exact Gate wire IDs; normalized symbols are used only for the cross-venue filter."""
+MAX_PINNED_SUBSCRIPTIONS = 64
+PIN_TTL_SECONDS = 900.0
+
+
+def select_subscriptions(markets, previous, settings, pinned=None):
+    """Exact Gate wire IDs; normalized symbols are used only for the cross-venue filter.
+
+    Pinned card symbols bypass the volume threshold and cross-venue filter, but
+    must still exist in the live Gate market list so delisted symbols cannot
+    trigger Gate WS subscription-error reconnect loops.
+    """
     others = {m.symbol for m in markets if m.exchange != "gate"}
+    valid_gate = {"spot": set(), "future": set()}
     candidates = {"spot": {}, "future": {}}
     for market in markets:
-        volume = market.volume_24h_usdt
-        if (market.exchange == "gate" and market.symbol in others
-                and market.market_type in candidates and market.raw_symbol.endswith("_USDT")
-                and volume is not None and math.isfinite(volume)
-                and volume >= settings.gate_bbo_min_volume_usd):
-            candidates[market.market_type][market.raw_symbol] = volume
+        if (market.exchange == "gate" and market.market_type in candidates
+                and market.raw_symbol.endswith("_USDT")):
+            valid_gate[market.market_type].add(market.raw_symbol)
+            volume = market.volume_24h_usdt
+            if (market.symbol in others
+                    and volume is not None and math.isfinite(volume)
+                    and volume >= settings.gate_bbo_min_volume_usd):
+                candidates[market.market_type][market.raw_symbol] = volume
     selected = {}
+    pinned_map = pinned or {}
     for kind, cap in (("spot", settings.gate_bbo_max_spot), ("future", settings.gate_bbo_max_futures)):
+        pinned_valid = []
+        pinned_seen = set()
+        for symbol in pinned_map.get(kind, ()):
+            if isinstance(symbol, str) and symbol in valid_gate[kind] and symbol not in pinned_seen:
+                pinned_seen.add(symbol)
+                pinned_valid.append(symbol)
+                if len(pinned_valid) >= cap:
+                    break
         retained = set(previous.get(kind, ()))
-        selected[kind] = sorted(candidates[kind], key=lambda symbol: (
-            symbol not in retained, -candidates[kind][symbol], symbol))[:cap]
+        remaining_cap = max(0, cap - len(pinned_valid))
+        volume_ranked = sorted(
+            (sym for sym in candidates[kind] if sym not in pinned_seen),
+            key=lambda symbol: (symbol not in retained, -candidates[kind][symbol], symbol),
+        )[:remaining_cap]
+        selected[kind] = pinned_valid + volume_ranked
     return selected
 
 
 class GateBboRuntime:
     refresh_seconds = 600
     stats_seconds = 300
+    max_pinned_subscriptions = MAX_PINNED_SUBSCRIPTIONS
+    pin_ttl_seconds = PIN_TTL_SECONDS
 
     def __init__(self, settings, store=None):
         self.settings, self.store = settings, store
@@ -50,6 +77,9 @@ class GateBboRuntime:
         self._quotes = {}
         self._connections = {}
         self._subscriptions = {"spot": [], "future": []}
+        self._pinned = {"spot": [], "future": []}
+        self._pinned_at = None
+        self._pinned_applied = False
         self._allowed = frozenset()
         self._subscription_pending = True
         self._epoch = 0
@@ -116,6 +146,78 @@ class GateBboRuntime:
                 "merge_errors": self.merge_errors, "last_merge_error": self.last_merge_error,
             }}, separators=(",", ":")))
 
+    def _active_pinned(self, now=None):
+        current = monotonic() if now is None else now
+        if self._pinned_at is not None and (current - self._pinned_at) > self.pin_ttl_seconds:
+            self._pinned = {"spot": [], "future": []}
+            self._pinned_at = None
+        return self._pinned
+
+    def pin_subscriptions(self, pinned, *, replace=True):
+        """有界 Astro 卡片白名单（总上限 64）：绕开 5M 成交额门槛，仍严格校验在架与 300 硬顶。"""
+        if self._closing:
+            return
+        now = monotonic()
+        base = {"spot": [], "future": []} if replace else {
+            kind: list(symbols) for kind, symbols in self._active_pinned(now).items()
+        }
+        seen = {(kind, sym) for kind, symbols in base.items() for sym in symbols}
+        total = len(seen)
+        if isinstance(pinned, dict):
+            raw_pairs = (
+                (kind, symbol)
+                for kind in ("spot", "future")
+                for symbol in pinned.get(kind, ())
+            )
+        else:
+            raw_pairs = (
+                (str(item[0]), item[1])
+                for item in pinned
+                if isinstance(item, tuple) and len(item) == 2
+            )
+        new_items = []
+        new_seen = set()
+        for kind, symbol in raw_pairs:
+            if (kind not in base or not isinstance(symbol, str)
+                    or not symbol.endswith("_USDT") or (kind, symbol) in seen or (kind, symbol) in new_seen):
+                continue
+            new_seen.add((kind, symbol))
+            new_items.append((kind, symbol))
+            if len(new_items) >= self.max_pinned_subscriptions:
+                break
+        if new_items:
+            if not replace:
+                # 满 64 键时按先尾后新一次性裁剪旧条目，避免单卡双腿互相挤出
+                keep_budget = max(0, self.max_pinned_subscriptions - len(new_items))
+                existing_ordered = [
+                    (kind, sym) for kind in ("spot", "future") for sym in base[kind]
+                ][:keep_budget]
+                base = {"spot": [], "future": []}
+                for kind, sym in existing_ordered:
+                    base[kind].append(sym)
+            for kind, sym in new_items:
+                base[kind].append(sym)
+        total = len(base["spot"]) + len(base["future"])
+        prev_sets = {kind: set(self._pinned[kind]) for kind in ("spot", "future")}
+        next_sets = {kind: set(base[kind]) for kind in ("spot", "future")}
+        pinned_changed = next_sets != prev_sets
+        self._pinned = base
+        self._pinned_at = now if total > 0 else None
+        if not self.settings.gate_bbo_enabled or self.store is None:
+            self._pinned_applied = False
+            return
+        if not pinned_changed and self._pinned_applied:
+            return
+        markets = self.store.get_all_markets()
+        if not markets:
+            # 首轮采集前绝不绕过在架校验直接塞入未验证符号，待 refresh_subscriptions 1s 内合并
+            self._pinned_applied = False
+            return
+        next_subs = select_subscriptions(markets, self._subscriptions, self.settings, pinned=self._pinned)
+        self._pinned_applied = True
+        if any(set(next_subs[kind]) != set(self._subscriptions[kind]) for kind in ("spot", "future")):
+            self.set_subscriptions(next_subs)
+
     def set_subscriptions(self, selected):
         self._subscriptions = {kind: list(selected.get(kind, ()))[:cap] for kind, cap in (
             ("spot", self.settings.gate_bbo_max_spot), ("future", self.settings.gate_bbo_max_futures))}
@@ -133,7 +235,10 @@ class GateBboRuntime:
         # Retry until the first publication; do not wait ten minutes on an empty startup store.
         self._refresh_at = monotonic() + (self.refresh_seconds if markets else 1)
         if markets:
-            self.set_subscriptions(select_subscriptions(markets, self._subscriptions, self.settings))
+            self.set_subscriptions(
+                select_subscriptions(markets, self._subscriptions, self.settings, pinned=self._active_pinned())
+            )
+            self._pinned_applied = True
 
     async def start(self):
         if self._closing or self._supervisor is not None:

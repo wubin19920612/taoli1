@@ -1,8 +1,12 @@
 from datetime import UTC, datetime
 from threading import RLock
+from types import MappingProxyType
 
+from app.models.instrument import INSTRUMENT_LOOKUP_EXCHANGES
 from app.models.market import MarketSnapshot, MarketType
 from app.models.opportunity import Opportunity
+
+_INSTRUMENT_LOOKUP_EXCHANGE_SET = frozenset(INSTRUMENT_LOOKUP_EXCHANGES)
 
 
 class SnapshotStore:
@@ -18,14 +22,25 @@ class SnapshotStore:
         self._exact_index_version = -1
         self._market_by_exact_key: dict[tuple[str, str, str, str], MarketSnapshot] = {}
         self._market_by_raw_key: dict[tuple[str, str, str], MarketSnapshot] = {}
+        self._instrument_index_key: tuple[int, int, int] | None = None
+        self._instrument_index_source: list[MarketSnapshot] | None = None
+        self._instrument_by_symbol: dict[str, tuple[MarketSnapshot, ...]] = {}
+        self._instrument_by_symbol_view: MappingProxyType[str, tuple[MarketSnapshot, ...]] | None = None
         self._opportunities: list[Opportunity] = []
         self._opportunities_version = 0
         self._exchange_errors: dict[str, str] = {}
+
+    def _clear_instrument_index(self) -> None:
+        self._instrument_index_key = None
+        self._instrument_index_source = None
+        self._instrument_by_symbol = {}
+        self._instrument_by_symbol_view = None
 
     def set_markets(self, markets: list[MarketSnapshot]) -> None:
         with self._lock:
             self._markets = markets
             self.markets_version += 1
+            self._clear_instrument_index()
 
     def get_markets(self) -> list[MarketSnapshot]:
         with self._lock:
@@ -35,6 +50,7 @@ class SnapshotStore:
         with self._lock:
             self._all_markets = list(markets)
             self.markets_version += 1
+            self._clear_instrument_index()
 
     def get_all_markets(self) -> list[MarketSnapshot]:
         with self._lock:
@@ -92,6 +108,29 @@ class SnapshotStore:
             if dex_key is not None:
                 return self._market_by_exact_key.get((ex_key, mt_key, dex_key, raw_key))
             return self._market_by_raw_key.get((ex_key, mt_key, raw_key))
+
+    def get_instrument_symbol_index(self) -> MappingProxyType[str, tuple[MarketSnapshot, ...]]:
+        """按 generation/markets_version 缓存仪表盘/卡片只读浅索引，避免高频轮询全表扫描。"""
+        with self._lock:
+            markets = self._all_markets if self._all_markets is not None else self._markets
+            cache_key = (self.generation, self.markets_version, len(markets))
+            if (
+                self._instrument_index_key == cache_key
+                and self._instrument_index_source is markets
+                and self._instrument_by_symbol_view is not None
+            ):
+                return self._instrument_by_symbol_view
+            grouped: dict[str, list[MarketSnapshot]] = {}
+            for market in markets:
+                if market.exchange in _INSTRUMENT_LOOKUP_EXCHANGE_SET:
+                    grouped.setdefault(market.symbol.upper(), []).append(market)
+            frozen = {symbol: tuple(rows) for symbol, rows in grouped.items()}
+            view = MappingProxyType(frozen)
+            self._instrument_by_symbol = frozen
+            self._instrument_by_symbol_view = view
+            self._instrument_index_source = markets
+            self._instrument_index_key = cache_key
+            return view
 
     def set_opportunities(self, opportunities: list[Opportunity]) -> None:
         with self._lock:

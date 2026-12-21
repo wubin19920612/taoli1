@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import cache
 from math import isfinite
 from time import monotonic
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from app.models.web_astro_cards import (
     WebAstroCardRiskMetrics,
 )
 from app.services.astro_card_core import check_delete_eligibility, config_fingerprint, is_infinity_raw
+from app.services.astro_card_live_bbo import SUPPORTED_EXCHANGES as LIVE_BBO_EXCHANGES
 from app.services.astro_thresholds import effective_ratio_scale
 from app.services.funding_arbitrage import _adl_level, _adl_risk_score
 from app.services.mobile_summary import (
@@ -45,13 +47,276 @@ from app.services.mobile_summary import (
 )
 
 
-def build_market_lookup_from_state(app_state: Any, risk_settings: Any):
-    """无需 FastAPI Request 即可构造与 mobile_summary 完全同源的行情查找函数。"""
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _fx_factors_for_overlay(row: MarketSnapshot, current_now: datetime) -> tuple[float, float] | None:
+    """严格保真 quote_conversion_bid/ask；非 USDT 计价缺失有效转换源或汇率已过期时 fail-closed 返回 None。"""
+    original_quote = (row.original_quote_currency or "").strip().upper()
+    requires_fx = original_quote not in ("", "USDT")
+    if requires_fx and not row.quote_conversion_source:
+        return None
+    if row.quote_conversion_source:
+        if (
+            row.quote_conversion_valid_until is not None
+            and _ensure_utc(row.quote_conversion_valid_until) <= current_now
+        ):
+            return None
+        fx_bid = positive(row.quote_conversion_bid)
+        fx_ask = positive(row.quote_conversion_ask)
+        if fx_bid is None or fx_ask is None or not (0.5 < fx_bid <= fx_ask < 1.5):
+            return None
+        return fx_bid, fx_ask
+    return 1.0, 1.0
+
+
+def _scaled_overlay_prices(
+    row: MarketSnapshot,
+    raw_bid: float | None,
+    raw_ask: float | None,
+    *,
+    current_now: datetime,
+) -> tuple[float, float, float] | None:
+    if (
+        raw_bid is None
+        or raw_ask is None
+        or not isfinite(raw_bid)
+        or not isfinite(raw_ask)
+        or not (0 < raw_bid < raw_ask)
+    ):
+        return None
+    alias_mult = positive(row.symbol_alias_price_multiplier) or 1.0
+    fx = _fx_factors_for_overlay(row, current_now)
+    if fx is None:
+        return None
+    fx_bid, fx_ask = fx
+    adj_bid = raw_bid * alias_mult * fx_bid
+    adj_ask = raw_ask * alias_mult * fx_ask
+    if not (isfinite(adj_bid) and isfinite(adj_ask) and 0 < adj_bid < adj_ask):
+        return None
+    return adj_bid, adj_ask, alias_mult
+
+
+def _scaled_overlay_size(raw_size: float | None, *, multiplier: float, alias_mult: float) -> float | None:
+    if raw_size is None or not isfinite(raw_size) or raw_size <= 0:
+        return None
+    scaled = raw_size * multiplier / alias_mult
+    if not isfinite(scaled) or scaled <= 0:
+        return None
+    return scaled
+
+
+def apply_live_bbo_overlay(
+    row: MarketSnapshot,
+    *,
+    app_state: Any,
+    now: datetime,
+    stale_after: float | None = None,
+) -> MarketSnapshot:
+    """在 validator.annotate 之后叠加 Layer 1 (Gate/HL WS) 或 Layer 2 (CEX 增量 BBO)。
+
+    铁律：
+    - 绝不回写 SnapshotStore，绝不触发 HTTP；
+    - 绝不篡改 row.timestamp 与 row.upstream_timestamp（保真底层资费/标价年龄）；
+    - 严格保真 symbol_alias_price_multiplier、quote_conversion_bid/ask 与合约乘数；
+    - 同源时钟比较防旧数据倒盖；估算/参考快照允许真实可执行 book 直接升级。
+    """
+    try:
+        current_now = _ensure_utc(now)
+        if stale_after is not None and _market_age_seconds(row, current_now) > stale_after:
+            return row
+
+        exchange = (row.exchange or "").strip().lower()
+        row_is_estimated = bool(
+            row.is_estimated
+            or row.quote_kind != "book"
+            or row.quote_time_source == "received_batch"
+        )
+        baseline_book_ts = (
+            _ensure_utc(row.book_timestamp)
+            if row.book_timestamp is not None
+            else (
+                _ensure_utc(row.upstream_timestamp)
+                if row.upstream_timestamp is not None
+                else None
+            )
+        )
+        baseline_local_ts = _ensure_utc(row.timestamp)
+
+        # Layer 1-A: Gate WS 内存直读
+        if exchange == "gate":
+            gate_rt = getattr(app_state, "gate_bbo_runtime", None)
+            get_fresh = getattr(gate_rt, "get_fresh", None)
+            if not callable(get_fresh):
+                return row
+            bbo = get_fresh(row.market_type.value, row.raw_symbol)
+            if bbo is None:
+                return row
+            raw_bid, raw_bid_size, raw_ask, raw_ask_size, stamp_ms, _, _ = bbo
+            quote_time = datetime.fromtimestamp(stamp_ms / 1000.0, tz=UTC)
+            if stale_after is not None and max(0.0, (current_now - quote_time).total_seconds()) > stale_after:
+                return row
+            if not row_is_estimated:
+                compare_base = baseline_book_ts or baseline_local_ts
+                if quote_time <= compare_base:
+                    return row
+            prices = _scaled_overlay_prices(row, raw_bid, raw_ask, current_now=current_now)
+            if prices is None:
+                return row
+            adj_bid, adj_ask, alias_mult = prices
+            if row.market_type == MarketType.FUTURE:
+                scale = positive(row.contract_size_multiplier)
+                if scale is None:
+                    return row  # fail-closed，与 GateAdapter._bbo_fields 保持一致
+            else:
+                scale = 1.0
+            adj_bid_size = _scaled_overlay_size(raw_bid_size, multiplier=scale, alias_mult=alias_mult)
+            adj_ask_size = _scaled_overlay_size(raw_ask_size, multiplier=scale, alias_mult=alias_mult)
+            if adj_bid_size is None or adj_ask_size is None:
+                return row
+            return row.model_copy(
+                update={
+                    "bid": adj_bid,
+                    "ask": adj_ask,
+                    "bid_size": adj_bid_size,
+                    "ask_size": adj_ask_size,
+                    "book_timestamp": quote_time,
+                    "quote_time_source": "ws",
+                    "quote_kind": "book",
+                    "is_estimated": False,
+                    "estimated_fields": [],
+                }
+            )
+
+        # Layer 1-B: Hyperliquid WS 内存直读（仅永续，严格保留 DEX 与 raw_symbol，零 REST）
+        if exchange == "hyperliquid":
+            if row.market_type != MarketType.FUTURE or not row.raw_symbol:
+                return row
+            hl_stream = getattr(app_state, "hyperliquid_bbo_stream", None)
+            get_fresh = getattr(hl_stream, "get_fresh", None)
+            if not callable(get_fresh):
+                return row
+            bbo = get_fresh(row.raw_symbol)
+            if bbo is None:
+                return row
+            raw_bid, raw_bid_size, raw_ask, raw_ask_size, exchange_time_ms, _ = bbo
+            quote_time = datetime.fromtimestamp(exchange_time_ms / 1000.0, tz=UTC)
+            if stale_after is not None and max(0.0, (current_now - quote_time).total_seconds()) > stale_after:
+                return row
+            if not row_is_estimated:
+                compare_base = baseline_book_ts or baseline_local_ts
+                if quote_time <= compare_base:
+                    return row
+            prices = _scaled_overlay_prices(row, raw_bid, raw_ask, current_now=current_now)
+            if prices is None:
+                return row
+            adj_bid, adj_ask, alias_mult = prices
+            adj_bid_size = _scaled_overlay_size(raw_bid_size, multiplier=1.0, alias_mult=alias_mult)
+            adj_ask_size = _scaled_overlay_size(raw_ask_size, multiplier=1.0, alias_mult=alias_mult)
+            if adj_bid_size is None or adj_ask_size is None:
+                return row
+            return row.model_copy(
+                update={
+                    "bid": adj_bid,
+                    "ask": adj_ask,
+                    "bid_size": adj_bid_size,
+                    "ask_size": adj_ask_size,
+                    "book_timestamp": quote_time,
+                    "quote_time_source": "upstream",
+                    "quote_kind": "book",
+                    "is_estimated": False,
+                    "estimated_fields": [],
+                }
+            )
+
+        # Layer 2: 按需轻量 CEX BBO 缓存直读（零 HTTP）
+        if exchange in LIVE_BBO_EXCHANGES and row.raw_symbol:
+            live_bbo = getattr(app_state, "astro_card_live_bbo", None)
+            get_fresh = getattr(live_bbo, "get_fresh", None)
+            if not callable(get_fresh):
+                return row
+            quote = get_fresh(exchange, row.market_type.value, row.raw_symbol)
+            if quote is None:
+                return row
+            overlay_upstream = (
+                _ensure_utc(quote.upstream_timestamp)
+                if quote.upstream_timestamp is not None
+                else None
+            )
+            overlay_fetched = _ensure_utc(quote.fetched_at)
+            if not row_is_estimated:
+                if baseline_book_ts is not None and overlay_upstream is not None:
+                    # 双方同为交易所时钟（Binance Future 优先比较 book_timestamp）
+                    if overlay_upstream <= baseline_book_ts:
+                        return row
+                else:
+                    # 原快照无交易所盘口时间（Binance Spot/Bybit/Aster）：同属本地时钟比较
+                    if overlay_fetched <= baseline_local_ts:
+                        return row
+            prices = _scaled_overlay_prices(row, quote.bid, quote.ask, current_now=current_now)
+            if prices is None:
+                return row
+            adj_bid, adj_ask, alias_mult = prices
+            update: dict[str, Any] = {
+                "bid": adj_bid,
+                "ask": adj_ask,
+                "book_timestamp": overlay_upstream or overlay_fetched,
+                "quote_time_source": "upstream" if overlay_upstream is not None else "received",
+                "quote_kind": "book",
+                "is_estimated": False,
+                "estimated_fields": [],
+            }
+            if quote.bid_size is not None:
+                scaled_bs = _scaled_overlay_size(quote.bid_size, multiplier=1.0, alias_mult=alias_mult)
+                if scaled_bs is not None:
+                    update["bid_size"] = scaled_bs
+            if quote.ask_size is not None:
+                scaled_as = _scaled_overlay_size(quote.ask_size, multiplier=1.0, alias_mult=alias_mult)
+                if scaled_as is not None:
+                    update["ask_size"] = scaled_as
+            return row.model_copy(update=update)
+    except Exception:  # noqa: BLE001 - 任何叠加异常无感回退 SnapshotStore
+        return row
+    return row
+
+
+def build_market_lookup_from_state(
+    app_state: Any,
+    risk_settings: Any,
+    *,
+    now: datetime | None = None,
+    stale_after: float | None = None,
+):
+    """无需 FastAPI Request 即可构造与 mobile_summary 同源且叠加 Layer 1/2 实时 BBO 的行情查找函数。"""
     store = getattr(app_state, "snapshot_store", None)
     if store is None:
         return lambda _leg: []
     fake_request = SimpleNamespace(app=SimpleNamespace(state=app_state))
-    return market_lookup(fake_request, risk_settings)
+    base_lookup = market_lookup(fake_request, risk_settings)
+    current_now = now or datetime.now(UTC)
+    effective_stale = (
+        float(stale_after)
+        if stale_after is not None
+        else float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
+    )
+
+    @cache
+    def lookup_with_overlay(leg):
+        rows = base_lookup(leg)
+        if not rows:
+            return rows
+        return [
+            apply_live_bbo_overlay(
+                row,
+                app_state=app_state,
+                now=current_now,
+                stale_after=effective_stale,
+            )
+            for row in rows
+        ]
+
+    return lookup_with_overlay
 
 
 async def load_risk_settings_from_state(app_state: Any):

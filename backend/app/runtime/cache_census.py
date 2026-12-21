@@ -251,6 +251,7 @@ def run_census(
 # so replaced containers are never pinned by the registry's getter closures.
 SERVICE_PATHS = (
     "snapshot_store._markets", "snapshot_store._all_markets",
+    "snapshot_store._instrument_by_symbol",
     "snapshot_store._opportunities", "snapshot_store._exchange_errors",
     "market_collector._poll_states", "market_collector._exchange_snapshots",
     "market_collector._exchange_errors", "account_position_service._cache",
@@ -278,6 +279,9 @@ SERVICE_PATHS = (
     "exchange_open_gate._rules", "exchange_open_gate._probe_cache",
     "service_controller._tasks",
     "web_astro_card_service._rate_windows",
+    "astro_card_live_bbo._quotes",
+    "astro_card_live_bbo._targets",
+    "astro_card_live_bbo._invalid_targets",
     "astro_alert_service._pair_locks",
     "astro_client._pairs_cache",
 

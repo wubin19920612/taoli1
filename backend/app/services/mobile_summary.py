@@ -215,13 +215,23 @@ def infer_hyperliquid_card_dex_from_store(request, settings, resolver, leg) -> t
         return "main", False
     candidates = _candidate_symbols(requested, settings, None)
     candidate_set = set(candidates)
-    rows = [
-        row
-        for row in store.get_all_markets()
-        if row.exchange == "hyperliquid"
-        and row.market_type == leg.market_type
-        and row.symbol.upper() in candidate_set
-    ]
+    index_getter = getattr(store, "get_instrument_symbol_index", None)
+    if callable(index_getter):
+        by_symbol = index_getter()
+        rows = [
+            row
+            for sym in dict.fromkeys(candidates)
+            for row in by_symbol.get(sym, ())
+            if row.exchange == "hyperliquid" and row.market_type == leg.market_type
+        ]
+    else:
+        rows = [
+            row
+            for row in store.get_all_markets()
+            if row.exchange == "hyperliquid"
+            and row.market_type == leg.market_type
+            and row.symbol.upper() in candidate_set
+        ]
     if not rows:
         return "main", False
     best = _best_symbol(candidates, rows)
@@ -235,10 +245,15 @@ def market_lookup(request, settings):
     # Index the same collector publication once. The instrument page selects
     # its canonical candidate within the requested DEX, then the latest row per
     # exact raw identity. Avoid building unrelated spreads or fetching routes.
-    by_symbol = defaultdict(list)
-    for market in request.app.state.snapshot_store.get_all_markets():
-        if market.exchange in INSTRUMENT_LOOKUP_EXCHANGES:
-            by_symbol[market.symbol.upper()].append(market)
+    store = request.app.state.snapshot_store
+    index_getter = getattr(store, "get_instrument_symbol_index", None)
+    if callable(index_getter):
+        by_symbol = index_getter()
+    else:
+        by_symbol = defaultdict(list)
+        for market in store.get_all_markets():
+            if market.exchange in INSTRUMENT_LOOKUP_EXCHANGES:
+                by_symbol[market.symbol.upper()].append(market)
     resolver = SymbolAliasResolver(settings.symbol_aliases)
     validator = getattr(request.app.state, "market_validation", None)
     by_query = {}
@@ -261,7 +276,7 @@ def market_lookup(request, settings):
             rows = [
                 row
                 for symbol in dict.fromkeys(candidates)
-                for row in by_symbol[symbol]
+                for row in by_symbol.get(symbol, ())
                 if _matches_hyperliquid_dex(row, scope)
             ]
             best = _best_symbol(candidates, rows)

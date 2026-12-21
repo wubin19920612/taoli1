@@ -55,6 +55,7 @@ from app.services.astro_card_core import (
     prepare_web_mutation,
     verify_strict_zero_position,
 )
+from app.services.astro_card_live_bbo import extract_live_bbo_targets
 from app.services.astro_card_projection import (
     build_market_lookup_from_state,
     compute_pairs_cache_age_ms,
@@ -495,6 +496,27 @@ class WebAstroCardService:
                 row = await cursor.fetchone()
         return str(row["id"]) if row is not None else None
 
+    def _touch_live_bbo_sources(self, cards: list[WebAstroCard], *, replace: bool) -> None:
+        """非阻塞通知 Gate WS 白名单与 Layer 2 CEX BBO 服务，任何异常静默隔离。"""
+        try:
+            gate_pins, cex_targets = extract_live_bbo_targets(cards)
+        except Exception:  # noqa: BLE001
+            return
+        gate_rt = getattr(self.state, "gate_bbo_runtime", None)
+        pin_fn = getattr(gate_rt, "pin_subscriptions", None)
+        if callable(pin_fn):
+            try:
+                pin_fn(gate_pins, replace=replace)
+            except Exception:  # noqa: BLE001
+                logger.debug("Gate BBO pin_subscriptions failed", exc_info=False)
+        live_bbo = getattr(self.state, "astro_card_live_bbo", None)
+        touch_fn = getattr(live_bbo, "touch", None)
+        if callable(touch_fn):
+            try:
+                touch_fn(cex_targets, replace=replace)
+            except Exception:  # noqa: BLE001
+                logger.debug("AstroCardLiveBbo touch failed", exc_info=False)
+
     async def _project_single(
         self,
         pair: dict[str, Any],
@@ -502,13 +524,19 @@ class WebAstroCardService:
         cache_age_ms: int | None = None,
         unresolved_op_id: str | None = None,
     ) -> WebAstroCard:
+        now = datetime.now(UTC)
         risk_settings = await load_risk_settings_from_state(self.state)
-        lookup = build_market_lookup_from_state(self.state, risk_settings)
         stale_after = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
+        lookup = build_market_lookup_from_state(
+            self.state,
+            risk_settings,
+            now=now,
+            stale_after=stale_after,
+        )
         return project_web_astro_card(
             pair,
             lookup,
-            now=datetime.now(UTC),
+            now=now,
             stale_after=stale_after,
             est_mmr_pct=float(self._settings().web_astro_est_mmr_pct),
             cache_age_ms=cache_age_ms,
@@ -530,12 +558,17 @@ class WebAstroCardService:
         except AstroClientError:
             raise HTTPException(502, "获取 Astro 卡片列表失败（上游不可用或超时）") from None
         cache_age_ms = compute_pairs_cache_age_ms(client)
+        now = datetime.now(UTC)
         risk_settings = await load_risk_settings_from_state(self.state)
-        lookup = build_market_lookup_from_state(self.state, risk_settings)
         stale_after = float(getattr(risk_settings, "stale_after_seconds", 120.0) or 120.0)
+        lookup = build_market_lookup_from_state(
+            self.state,
+            risk_settings,
+            now=now,
+            stale_after=stale_after,
+        )
         est_mmr = float(self._settings().web_astro_est_mmr_pct)
         unresolved = await self._unresolved_ops_by_card()
-        now = datetime.now(UTC)
 
         cards = [
             project_web_astro_card(
@@ -550,6 +583,7 @@ class WebAstroCardService:
             )
             for idx, pair in enumerate(pairs)
         ]
+        self._touch_live_bbo_sources(cards, replace=True)
         total_count = len(cards)
 
         # 轻过滤
@@ -651,6 +685,7 @@ class WebAstroCardService:
         pair = self._match_pair_strict(pairs, card_id)
         unresolved_id = await self._unresolved_op_for_card(card_id)
         card = await self._project_single(pair, cache_age_ms=cache_age_ms, unresolved_op_id=unresolved_id)
+        self._touch_live_bbo_sources([card], replace=False)
         return WebAstroCardDetailResponse(
             card=card,
             fetched_at_ms=int(time.time() * 1000),
