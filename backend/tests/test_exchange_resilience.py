@@ -1069,6 +1069,7 @@ async def test_hyperliquid_uses_predicted_fundings_for_next_rate_and_time() -> N
 )
 def test_exchange_adapters_use_shared_get_json(adapter_cls, monkeypatch) -> None:
     called_urls: list[str] = []
+    called_post_urls: list[str] = []
 
     async def fake_get_json(self, url: str):
         called_urls.append(url)
@@ -1084,7 +1085,12 @@ def test_exchange_adapters_use_shared_get_json(adapter_cls, monkeypatch) -> None
             return {"data": [], "ticks": []}
         return {}
 
+    async def fake_post_json(self, url: str, payload: dict):
+        called_post_urls.append(url)
+        return {"data": {"brackets": []}}
+
     monkeypatch.setattr(adapter_cls, "get_json", fake_get_json)
+    monkeypatch.setattr(adapter_cls, "post_json", fake_post_json)
 
     adapter = adapter_cls()
     if adapter_cls is HTXAdapter:
@@ -1105,3 +1111,4 @@ def test_exchange_adapters_use_shared_get_json(adapter_cls, monkeypatch) -> None
     }
     expected_calls = expected_calls_by_adapter[adapter_cls]
     assert len(called_urls) == expected_calls
+    assert len(called_post_urls) == (1 if adapter_cls is AsterAdapter else 0)

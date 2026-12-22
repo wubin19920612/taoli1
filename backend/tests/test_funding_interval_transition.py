@@ -296,7 +296,11 @@ async def test_aster_adapter_parses_funding_fee_cap_floor_and_reuses_cache() -> 
             return [{"symbol": "BTWUSDT", "fundingIntervalHours": 1, "fundingFeeCap": "0.025", "fundingFeeFloor": "-0.025"}]
         return {}
 
+    async def fake_post_json(url: str, payload: dict, **kwargs):
+        return {"data": {"brackets": []}}
+
     adapter.get_json = fake_get_json  # type: ignore[method-assign]
+    adapter.post_json = fake_post_json  # type: ignore[method-assign]
     first = await adapter.fetch_future_tickers()
     assert len(first) == 1
     assert first[0].funding_interval_hours == 1
